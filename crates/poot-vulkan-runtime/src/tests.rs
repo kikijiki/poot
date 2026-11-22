@@ -1118,7 +1118,7 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
         matches!(result, Err(RuntimeError::ForeignObject("pipeline"))),
         "got {result:?}"
     );
-    let result = context.record_copy(&mut own_graph, &own, &foreign);
+    let result = context.record_copy(&mut own_graph, &own, 0, &foreign);
     assert!(
         matches!(result, Err(RuntimeError::ForeignObject("buffer"))),
         "got {result:?}"

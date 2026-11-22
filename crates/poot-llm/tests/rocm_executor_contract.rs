@@ -614,6 +614,96 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps_on_rocm() {
     }
 }
 
+/// SC-h (device half, POOT-1573): a carried state whose next value is a window of a larger value (the conv window of
+/// every GDN layer) plans as a view, and the commit copies it from the window's byte offset: the state evolves as the
+/// oracle says over four steps. `ext = concat(s, s + bias)` is `[8, 16]`, the next state is its rows 3 to 7 (192 bytes
+/// in, straddling both parts so no pass folds it), and the result reads `ext` whole. Mutation: commit from byte 0
+/// (`Commit::src_offset` is `0` in `Engine::load_entry`): the state never moves off its first value, and the third
+/// row of the result stays equal to the first.
+#[test]
+fn a_state_window_commits_from_its_offset_on_rocm() {
+    let Some(device) = require_rocm() else {
+        return;
+    };
+    let target = device.target();
+    let mut engine = Engine::new(device);
+
+    let b = poot_graph_ir::Builder::for_tests();
+    let s = b
+        .state_input("s", TensorType::f32(vec![4, 16]), StateRole::Recurrent)
+        .unwrap();
+    let bias = b.constant("bias", TensorType::f32(vec![4, 16])).unwrap();
+    let x = b.binary(poot_graph_ir::BinOp::Add, s, bias).unwrap();
+    let ext = b.concat(0, &[s, x]).unwrap();
+    let next = b.slice(ext, 0, 3, 7).unwrap();
+    let output = b.unary(poot_graph_ir::UnOp::Neg, ext).unwrap();
+    let g = b
+        .finish(poot_graph_ir::Outputs::new(output).with_state(&[(s, next)]))
+        .unwrap();
+
+    let bias_value: Vec<f32> = (0..64).map(|i| 1.0 + i as f32).collect();
+    let mut builder = WeightStore::builder();
+    builder
+        .insert(
+            "bias",
+            WeightEntry::Dense(
+                DenseWeight::try_new(
+                    DType::F32,
+                    vec![4, 16],
+                    StoredBytes::from(
+                        bias_value
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                    ),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let store = Arc::new(builder.build());
+    let planned = poot_graph_plan::compile(
+        &g,
+        &target,
+        &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
+    )
+    .unwrap();
+    let window = planned
+        .planned()
+        .find(|(eqn, _)| eqn.out == next.id())
+        .map(|(_, plan)| plan.kind());
+    assert_eq!(
+        window,
+        Some(poot_graph_plan::PlanKind::View),
+        "the window is a view of `ext`, so the commit reads it at an offset"
+    );
+    let mut weights = ConstWeights::new(&store);
+    let named = weights.graph(&g);
+    let exe = engine
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .unwrap();
+    let entry = engine
+        .add_entry(exe, &decode_staged(&named, target))
+        .unwrap();
+
+    let mut oracle = vec![0.0f32; 64];
+    for _ in 0..4 {
+        let shifted: Vec<f32> = oracle.iter().zip(&bias_value).map(|(v, b)| v + b).collect();
+        let ext: Vec<f32> = oracle.iter().chain(&shifted).copied().collect();
+        let expected: Vec<f32> = ext.iter().map(|v| -v).collect();
+        let got = bytemuck_f32(
+            &engine
+                .step(exe, entry, &StepInputs::new(), &mut NoSync)
+                .unwrap()
+                .read()
+                .unwrap(),
+        );
+        assert_close_rel(&got, &expected, 1e-6);
+        // Rows 3 to 7 of `ext`, 48 elements in.
+        oracle = ext[48..112].to_vec();
+    }
+}
+
 /// Card 548: `Device::copy` dispatches the engine's `copy_words` kernel, whose
 /// `&[u32]` parameters take a WORD count, not the buffer's logical element count - the two disagree
 /// for any element narrower than 4 bytes (bf16/f16: 2 bytes, elem_count is 2x words; i8/raw bytes: 1
@@ -663,7 +753,7 @@ fn copy_round_trips_every_narrow_element_width_with_no_sentinel_corruption() {
         poot_executor_parity::copy_probe::load_copy_kernel(&mut device);
         device.begin().unwrap();
         device
-            .copy(&src, &dst)
+            .copy(&src, 0, &dst)
             .unwrap_or_else(|e| panic!("{name}: copy: {e}"));
         let recording = device.finish().unwrap();
         device

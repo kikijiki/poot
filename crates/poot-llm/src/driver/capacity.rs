@@ -1201,7 +1201,12 @@ impl Device for PlanningDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &PlanningBuffer, _dst: &PlanningBuffer) -> Result<(), PlanningError> {
+    fn copy(
+        &mut self,
+        _src: &PlanningBuffer,
+        _src_offset: u64,
+        _dst: &PlanningBuffer,
+    ) -> Result<(), PlanningError> {
         Ok(())
     }
 

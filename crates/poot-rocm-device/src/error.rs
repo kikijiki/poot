@@ -29,12 +29,14 @@ pub enum RocmGpuError {
     /// ([`poot_executor::Device::copy_mechanism`]).
     #[error("rocm device: copy before the copy kernel was loaded")]
     CopyKernelMissing,
-    /// `copy` between buffers of different byte capacity.
-    #[error("rocm device: copy of a {src}-byte buffer into a {dst}-byte buffer")]
-    CopyLength {
+    /// `copy` whose source window ends past the source.
+    #[error("rocm device: copy of {dst} bytes from byte {src_offset} of a {src}-byte buffer")]
+    CopyWindow {
         /// Byte capacity of the source.
         src: usize,
-        /// Byte capacity of the destination.
+        /// The byte offset in the source the copy starts at.
+        src_offset: u64,
+        /// Byte capacity of the destination, which the copy fills.
         dst: usize,
     },
     /// `copy` between buffers whose byte capacity is not a whole number of `u32` words: the copy kernel moves

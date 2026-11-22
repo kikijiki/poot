@@ -178,7 +178,8 @@ enum Recorded {
         inputs: Vec<Buf>,
         output: Buf,
     },
-    Copy(Buf, Buf),
+    /// A copy of all of the destination from the source, from the byte offset.
+    Copy(Buf, usize, Buf),
     PeerCopy {
         src: Buf,
         dst: Buf,
@@ -310,11 +311,15 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn copy(&mut self, src: &Buf, dst: &Buf) -> Result<(), Injected> {
+    fn copy(&mut self, src: &Buf, src_offset: u64, dst: &Buf) -> Result<(), Injected> {
         self.open
             .as_mut()
             .expect("a copy inside a recording")
-            .push(Recorded::Copy(Rc::clone(src), Rc::clone(dst)));
+            .push(Recorded::Copy(
+                Rc::clone(src),
+                src_offset as usize,
+                Rc::clone(dst),
+            ));
         Ok(())
     }
 
@@ -363,9 +368,10 @@ impl Device for FakeDevice {
                     }
                     seams.push(Seam::Dispatch);
                 }
-                Recorded::Copy(src, dst) => {
-                    let bytes = src.data.borrow().clone();
-                    dst.data.borrow_mut()[..bytes.len()].copy_from_slice(&bytes);
+                Recorded::Copy(src, offset, dst) => {
+                    let len = dst.data.borrow().len();
+                    let bytes = src.data.borrow()[*offset..*offset + len].to_vec();
+                    dst.data.borrow_mut().copy_from_slice(&bytes);
                     seams.push(Seam::Copy);
                 }
                 Recorded::PeerCopy { src, dst, bytes } => {

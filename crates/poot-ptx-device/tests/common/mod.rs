@@ -443,8 +443,13 @@ impl Device for PtxDeviceProxy<'_> {
             work: d.work,
         })
     }
-    fn copy(&mut self, src: &Self::Buffer, dst: &Self::Buffer) -> Result<(), Self::Error> {
-        self.0.copy(src, dst)
+    fn copy(
+        &mut self,
+        src: &Self::Buffer,
+        src_offset: u64,
+        dst: &Self::Buffer,
+    ) -> Result<(), Self::Error> {
+        self.0.copy(src, src_offset, dst)
     }
     fn finish(&mut self) -> Result<Self::Recording, Self::Error> {
         self.0.finish()

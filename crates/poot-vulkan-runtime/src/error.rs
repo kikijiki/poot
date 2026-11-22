@@ -85,12 +85,14 @@ pub enum RuntimeError {
         /// The pipeline cache key that was reused.
         key: String,
     },
-    /// A device-side buffer copy between buffers of different byte sizes.
-    #[error("a copy needs equal sizes, got a {src}-byte source and a {dst}-byte destination")]
-    CopySizeMismatch {
+    /// A device-side buffer copy whose source window ends past the source buffer.
+    #[error("cannot copy {dst} bytes from byte {src_offset} of a {src}-byte buffer")]
+    CopyWindow {
         /// Byte size of the source buffer.
         src: usize,
-        /// Byte size of the destination buffer.
+        /// The byte offset in the source the copy starts at.
+        src_offset: u64,
+        /// Byte size of the destination buffer, which the copy fills.
         dst: usize,
     },
     /// A buffer copy whose source and destination are the same buffer, which Vulkan forbids for

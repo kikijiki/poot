@@ -380,7 +380,7 @@ impl Device for CountingDevice {
     fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), CountingError> {
         Ok(())
     }
-    fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), CountingError> {
+    fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), CountingError> {
         Ok(())
     }
     fn finish(&mut self) -> Result<(), CountingError> {

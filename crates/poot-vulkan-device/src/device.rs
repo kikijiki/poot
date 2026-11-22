@@ -286,13 +286,19 @@ impl Device for VulkanDevice {
         Ok(())
     }
 
-    fn copy(&mut self, src: &DeviceBuffer, dst: &DeviceBuffer) -> Result<(), VulkanGpuError> {
+    fn copy(
+        &mut self,
+        src: &DeviceBuffer,
+        src_offset: u64,
+        dst: &DeviceBuffer,
+    ) -> Result<(), VulkanGpuError> {
         self.make_room("copy", 0)?;
         let step = self
             .open
             .as_mut()
             .ok_or(VulkanGpuError::NotRecording { op: "copy" })?;
-        self.ctx.record_copy(&mut step.graph, src, dst)?;
+        self.ctx
+            .record_copy(&mut step.graph, src, src_offset, dst)?;
         step.commands_since_cut += 1;
         Ok(())
     }

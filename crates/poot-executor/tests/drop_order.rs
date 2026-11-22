@@ -129,7 +129,12 @@ impl Device for LoggingDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &LoggedBuffer, _dst: &LoggedBuffer) -> Result<(), Failed> {
+    fn copy(
+        &mut self,
+        _src: &LoggedBuffer,
+        _src_offset: u64,
+        _dst: &LoggedBuffer,
+    ) -> Result<(), Failed> {
         Ok(())
     }
 

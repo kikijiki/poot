@@ -141,7 +141,7 @@ impl Device for FaultyDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), FaultyError> {
+    fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FaultyError> {
         if self.control.failures.borrow().copy {
             return Err(FaultyError("copy"));
         }

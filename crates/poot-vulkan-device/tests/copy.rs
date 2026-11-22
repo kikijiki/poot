@@ -1,7 +1,7 @@
 //! POOT-1235: `Device::copy` on Vulkan, driven through the production `begin`/`copy`/`finish`/`replay`. The
 //! probes are `poot_executor_parity::copy_probe`, the same on every backend: a copy of a byte length that is
-//! not a whole number of `u32` words arrives whole, and a copy between buffers of different byte lengths is
-//! refused when recorded.
+//! not a whole number of `u32` words arrives whole, and a copy fills its destination from the source window at the offset it is
+//! given, and a window that ends past the source is refused when recorded.
 
 use poot_executor_parity::copy_probe;
 use poot_runtime_common::DeviceBackend;
@@ -17,14 +17,24 @@ fn copy_of_an_odd_byte_length_is_exact_on_vulkan() {
     copy_probe::odd_width_copy_is_exact(&mut device);
 }
 
-/// A copy between buffers of different byte lengths is a device error at record time, not at replay.
-/// Mutation: drop the `byte_len` comparison in `Context::record_copy`.
+/// A copy reads its source from the byte offset it is given, never from the first byte. Mutation: bind the copy's
+/// source at byte 0 in `Context::record_copy` (ignore `src_offset`): the destination holds the first bytes of the source.
 #[test]
-fn copy_between_unequal_lengths_is_refused_on_vulkan() {
+fn copy_from_an_offset_reads_the_source_window_on_vulkan() {
     let Some(mut device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
         return;
     };
-    copy_probe::copy_of_unequal_lengths_is_refused(&mut device);
+    copy_probe::copy_from_an_offset_reads_the_source_window(&mut device);
+}
+
+/// A copy whose source window ends past the source is a device error at record time, not at replay.
+/// Mutation: drop the window check (`byte_len` comparison in `Context::record_copy`).
+#[test]
+fn copy_window_past_the_source_is_refused_on_vulkan() {
+    let Some(mut device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
+        return;
+    };
+    copy_probe::copy_window_past_the_source_is_refused(&mut device);
 }
 
 /// Misuse of the recording transaction is a typed error, never a panic. Mutation: restore
@@ -46,7 +56,7 @@ fn transaction_misuse_is_a_typed_error_on_vulkan() {
         .allocate(BufferRole::Activation, BufferStorage::f32(), 4)
         .expect("allocate dst");
     assert!(matches!(
-        device.copy(&src, &dst),
+        device.copy(&src, 0, &dst),
         Err(VulkanGpuError::NotRecording { op: "copy" })
     ));
     assert!(matches!(

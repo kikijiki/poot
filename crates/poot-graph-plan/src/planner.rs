@@ -290,7 +290,7 @@ pub(crate) fn plan_graph(
 ) -> Result<PlannedGraph, CompileError> {
     check_kv_head_strides(g, target)?;
     let views = compute_views(g, target);
-    check_operand_layouts(GraphTables::from(g), &views, target, *limits)?;
+    check_operand_layouts(g, &views, target, *limits)?;
     // Each equation generates its own bodies; a model repeats every kernel in every layer, so the plan keeps one
     // body per kernel key and the rest are dropped as each equation finishes, not all held until the graph is done.
     let bodies = std::cell::RefCell::new(SharedBodies::default());

@@ -856,10 +856,15 @@ impl PtxContext {
         Ok(())
     }
 
-    /// Record a copy of all of `src` into `dst`, both buffers of this context and of equal byte capacity, in
-    /// the open capture: a native device-to-device copy node, ordered after everything captured before it,
+    /// Record a copy of all of `dst` from `src`, starting `src_offset` bytes into it, both buffers of this context,
+    /// in the open capture: a native device-to-device copy node, ordered after everything captured before it,
     /// of any byte length and whatever either buffer's element kind. The graph keeps both buffers alive.
-    pub fn copy_buffer(&self, src: &PtxBuffer, dst: &PtxBuffer) -> Result<(), PtxError> {
+    pub fn copy_buffer(
+        &self,
+        src: &PtxBuffer,
+        src_offset: u64,
+        dst: &PtxBuffer,
+    ) -> Result<(), PtxError> {
         self.require_capture("copy_buffer")?;
         let owned = |buffer: &PtxBuffer| {
             buffer
@@ -871,23 +876,37 @@ impl PtxContext {
         if !owned(src) || !owned(dst) {
             return Err(PtxError::ForeignHandle { op: "copy_buffer" });
         }
-        let bytes = src.byte_capacity();
-        if bytes != dst.byte_capacity() {
-            return Err(PtxError::CopyLength {
-                src: bytes,
-                dst: dst.byte_capacity(),
-            });
+        let bytes = dst.byte_capacity();
+        let window = PtxError::CopyWindow {
+            src: src.byte_capacity(),
+            src_offset,
+            dst: bytes,
+        };
+        if src_offset.saturating_add(bytes as u64) > src.byte_capacity() as u64 {
+            return Err(window);
         }
-        // The same allocation is already its own copy, and overlapping ranges are not a legal memcpy.
+        // The same allocation is already its own copy from its first byte; from any other, the ranges overlap,
+        // which is not a legal memcpy.
+        if src.ptr() == dst.ptr() && src_offset != 0 {
+            return Err(window);
+        }
         if bytes == 0 || src.ptr() == dst.ptr() {
             return Ok(());
         }
         self.bind()?;
-        // SAFETY: both ranges are the whole of live allocations of this context (checked above), distinct
-        // allocations so they do not overlap, and the copy is enqueued on this context's live stream
-        // (current, bound above) in capture mode; the graph retains both buffers below.
-        unsafe { result::memcpy_dtod_async(dst.ptr(), src.ptr(), bytes, self.owner.stream) }
-            .map_err(|error| self.owner.observe(error))?;
+        // SAFETY: the destination range is the whole of a live allocation of this context and the source range
+        // lies inside one (checked above), distinct allocations so they do not overlap, and the copy is enqueued
+        // on this context's live stream (current, bound above) in capture mode; the graph retains both buffers
+        // below.
+        unsafe {
+            result::memcpy_dtod_async(
+                dst.ptr(),
+                src.ptr() + src_offset as sys::CUdeviceptr,
+                bytes,
+                self.owner.stream,
+            )
+        }
+        .map_err(|error| self.owner.observe(error))?;
         self.capture.retain(src);
         self.capture.retain(dst);
         Ok(())

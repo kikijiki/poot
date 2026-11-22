@@ -177,7 +177,7 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), Injected> {
+    fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), Injected> {
         Ok(())
     }
 

@@ -459,8 +459,8 @@ struct StageRun<D: Device> {
     recordings: u64,
     replays: u64,
     steps: Vec<LoadedStep>,
-    /// Explicit two-phase commit copies (src, dst), run after every step's dispatches.
-    commits: Vec<(Loc, Loc)>,
+    /// Explicit two-phase commit copies, run after every step's dispatches.
+    commits: Vec<Commit>,
     /// This stage's primary output and, when it aliases a destination the commit copies overwrite,
     /// the snapshot taken before `commits`.
     output: Loc,
@@ -545,6 +545,15 @@ impl Bound {
             elems,
         }
     }
+}
+
+/// One state commit copy: the state's next value, which starts `src_offset` bytes into its buffer when the planner
+/// made it a view of a larger value, onto the state's own buffer.
+#[derive(Clone, Copy, Debug)]
+struct Commit {
+    src: Loc,
+    src_offset: u64,
+    dst: Loc,
 }
 
 struct LoadedStep {
@@ -2148,7 +2157,11 @@ impl<D: Device> Engine<D> {
             if src == dst {
                 continue;
             }
-            commits.push((src, dst));
+            commits.push(Commit {
+                src,
+                src_offset: offsets[state_output].bytes,
+                dst,
+            });
         }
 
         // Exports: the buffer each boundary value lives in, handed to the stages that read it. The
@@ -2638,11 +2651,13 @@ impl<D: Device> Engine<D> {
         // aliases; the commits themselves run as a simultaneous assignment immediately after.
         if let Some(preserve) = stage.preserve_output {
             device
-                .copy(at(stage.output), at(preserve))
+                .copy(at(stage.output), 0, at(preserve))
                 .map_err(&on_device)?;
         }
-        for &(src, dst) in &stage.commits {
-            device.copy(at(src), at(dst)).map_err(&on_device)?;
+        for commit in &stage.commits {
+            device
+                .copy(at(commit.src), commit.src_offset, at(commit.dst))
+                .map_err(&on_device)?;
         }
         Ok(())
     }
@@ -2956,7 +2971,7 @@ impl<D: Device> Engine<D> {
             let held = Held::of(loaded);
             let src = resolve::<D>(picked.loc, &source.locals, &source.arena, &held);
             device
-                .copy(src, slot.buffer.of(&target.locals))
+                .copy(src, 0, slot.buffer.of(&target.locals))
                 .and_then(|()| device.finish())
         };
         match recorded {
@@ -4376,7 +4391,12 @@ mod kernel_identity_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
-        fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), std::convert::Infallible> {
+        fn copy(
+            &mut self,
+            _src: &(),
+            _src_offset: u64,
+            _dst: &(),
+        ) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), std::convert::Infallible> {
@@ -4474,7 +4494,12 @@ mod kernel_identity_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
-        fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), std::convert::Infallible> {
+        fn copy(
+            &mut self,
+            _src: &(),
+            _src_offset: u64,
+            _dst: &(),
+        ) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), std::convert::Infallible> {
@@ -4751,7 +4776,12 @@ mod arena_slot_alloc_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
-        fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), std::convert::Infallible> {
+        fn copy(
+            &mut self,
+            _src: &(),
+            _src_offset: u64,
+            _dst: &(),
+        ) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), std::convert::Infallible> {
@@ -4909,7 +4939,12 @@ mod f16_packed_weight_upload_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
-        fn copy(&mut self, _src: &usize, _dst: &usize) -> Result<(), std::convert::Infallible> {
+        fn copy(
+            &mut self,
+            _src: &usize,
+            _src_offset: u64,
+            _dst: &usize,
+        ) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), std::convert::Infallible> {
@@ -5970,7 +6005,12 @@ mod weight_source_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
-        fn copy(&mut self, _src: &usize, _dst: &usize) -> Result<(), std::convert::Infallible> {
+        fn copy(
+            &mut self,
+            _src: &usize,
+            _src_offset: u64,
+            _dst: &usize,
+        ) -> Result<(), std::convert::Infallible> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), std::convert::Infallible> {
@@ -8862,7 +8902,7 @@ mod weight_source_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), WriteFault> {
             Ok(())
         }
-        fn copy(&mut self, _src: &usize, _dst: &usize) -> Result<(), WriteFault> {
+        fn copy(&mut self, _src: &usize, _src_offset: u64, _dst: &usize) -> Result<(), WriteFault> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), WriteFault> {
@@ -9120,7 +9160,7 @@ mod weight_source_tests {
         fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), Fault> {
             Ok(())
         }
-        fn copy(&mut self, _src: &Held, _dst: &Held) -> Result<(), Fault> {
+        fn copy(&mut self, _src: &Held, _src_offset: u64, _dst: &Held) -> Result<(), Fault> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), Fault> {

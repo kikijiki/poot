@@ -444,13 +444,13 @@ fn a_cap_below_one_projection_row_is_a_typed_refusal_naming_the_constant() {
     }
 }
 
-/// POOT-1564 SC-i: the planned decode graph dispatches few slices and no transpose of a constant, on every
-/// backend with strided views. The slices left are the ones that must exist: each GDN layer's new conv window
-/// (a pinned state commit) and its q/k/v operands of the recurrence (the scan, which decode shares with
-/// prefill since POOT-1240, reads dense operands), and each attention layer's query/gate split (a merge of
-/// axes across a stride gap). The conv taps and the conv-kernel transposes are views. Mutation: make `Reshape` non-composable
-/// again (drop it from `is_movement_view_candidate`): the slice dispatches return to 27 on this fixture and
-/// the conv-kernel transposes dispatch.
+/// POOT-1564 SC-i, tightened by POOT-1572 and POOT-1573: the planned decode graph dispatches few slices and no
+/// transpose of a constant, on every backend with strided views. The slices left are the ones that must exist: each
+/// GDN layer's new recurrent-state window (rows of a pitched state, which no offset binding reads) and each attention
+/// layer's query/gate split (a merge of axes across a stride gap). The position prefix, the conv taps, the q/k/v
+/// operands of the recurrence and each layer's new conv window (a state output the commit copies from its offset) are
+/// views, as are the conv-kernel transposes. Mutation: make a state output a pinned value again (drop `committed`
+/// from the promotion of `compute_views`): the conv window dispatches once per GDN layer and the bound fails.
 #[test]
 fn qwen35_decode_plans_few_slices() {
     let (model, _) = qwen35();
@@ -479,7 +479,7 @@ fn qwen35_decode_plans_few_slices() {
         };
         let slices = dispatched(|op| matches!(op, OpKind::Slice { .. }));
         assert!(
-            slices <= 4 * gdn_layers + 2 * attention_layers,
+            slices <= gdn_layers + attention_layers,
             "{backend:?}: {slices} slice dispatches for {gdn_layers} GDN and {attention_layers} attention layers"
         );
         let constant_transposes = planned

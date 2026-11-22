@@ -52,8 +52,9 @@ fn update_base(eqn: &poot_graph_ir::Eqn) -> Option<ValueId> {
 /// decision (an update always materializes, so its aliasing is known before it is planned); no equation
 /// is planned twice (spike-546 F7).
 ///
-/// State outputs are pinned by `compute_views`, so strided views materialize before this boundary (the
-/// plans this reads were planned against those views). Planner aliases such as `Reshape` and
+/// A state output that is a view (an offset-only window of a larger value, [`crate::compute_views`]) is followed to
+/// its root like an alias, and its commit copy reads the root from the view's offset ([`crate::Plan::View`]'s
+/// `bound`); a state output that is any other strided view materializes. Planner aliases such as `Reshape` and
 /// same-dtype `Cast` are followed to their storage root. Donation is narrow: only DynamicUpdateSlice
 /// and ScatterUpdate have an overlapping base/output kernel contract, and for ScatterUpdate it is a
 /// precondition: a graph whose scatter cannot be donated is refused with [`PlanError::ScatterNotInPlace`].

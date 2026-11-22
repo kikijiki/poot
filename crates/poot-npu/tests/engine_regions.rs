@@ -125,7 +125,12 @@ mod aie_engine {
             self.seen.dispatches.push((d.launch, elems, d.work as u32));
             Ok(())
         }
-        fn copy(&mut self, _src: &usize, _dst: &usize) -> Result<(), Self::Error> {
+        fn copy(
+            &mut self,
+            _src: &usize,
+            _src_offset: u64,
+            _dst: &usize,
+        ) -> Result<(), Self::Error> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), Self::Error> {
@@ -521,7 +526,12 @@ mod vpu_engine {
             self.seen.dispatches.push((d.launch, elems));
             Ok(())
         }
-        fn copy(&mut self, _src: &usize, _dst: &usize) -> Result<(), Self::Error> {
+        fn copy(
+            &mut self,
+            _src: &usize,
+            _src_offset: u64,
+            _dst: &usize,
+        ) -> Result<(), Self::Error> {
             Ok(())
         }
         fn finish(&mut self) -> Result<(), Self::Error> {

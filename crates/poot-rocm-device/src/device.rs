@@ -337,27 +337,37 @@ impl Device for RocmDevice {
         Ok(())
     }
 
-    fn copy(&mut self, src: &RocmBuffer, dst: &RocmBuffer) -> Result<(), RocmGpuError> {
+    fn copy(
+        &mut self,
+        src: &RocmBuffer,
+        src_offset: u64,
+        dst: &RocmBuffer,
+    ) -> Result<(), RocmGpuError> {
         self.recording("copy")?;
         let (src_bytes, dst_bytes) = (src.byte_capacity(), dst.byte_capacity());
-        if src_bytes != dst_bytes {
-            return Err(RocmGpuError::CopyLength {
+        if src_offset.saturating_add(dst_bytes as u64) > src_bytes as u64 {
+            return Err(RocmGpuError::CopyWindow {
                 src: src_bytes,
+                src_offset,
                 dst: dst_bytes,
             });
         }
         // The copy kernel moves whole words and the runtime allocates them, so the last word of an odd-width
         // buffer is owned; a buffer that is not word-sized would be written past its end.
-        if !src_bytes.is_multiple_of(4) {
-            return Err(RocmGpuError::CopyNotWordAligned { bytes: src_bytes });
+        if !dst_bytes.is_multiple_of(4) {
+            return Err(RocmGpuError::CopyNotWordAligned { bytes: dst_bytes });
         }
         let copy = self.copy.as_ref().ok_or(RocmGpuError::CopyKernelMissing)?;
-        let words = src_bytes / 4;
+        let words = dst_bytes / 4;
         let threads = u32::try_from(words).map_err(|_| RocmGpuError::CopyTooLarge { words })?;
         let words = words as u64;
         let kernarg = self.bind_kernarg(
             &copy.kernel.kernel,
-            &[KernargSlot::at_base(src, words)],
+            &[KernargSlot {
+                buffer: src,
+                offset: src_offset,
+                len: words,
+            }],
             KernargSlot::at_base(dst, words),
         )?;
         let (grid, block) = padded_launch([threads, 1, 1], copy.workgroup);

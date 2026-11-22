@@ -963,6 +963,91 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps() {
     assert_eq!(recordings, 1, "one entry, one recording after 4 steps");
 }
 
+/// SC-h (device half, POOT-1573): a carried state whose next value is a window of a larger value (the conv window of
+/// every GDN layer) plans as a view, and the commit copies it from the window's byte offset: the state evolves as the
+/// oracle says over four steps. `ext = concat(s, s + bias)` is `[8, 16]`, the next state is its rows 3 to 7 (192 bytes
+/// in, straddling both parts so no pass folds it), and the result reads `ext` whole. Mutation: commit from byte 0
+/// (`Commit::src_offset` is `0` in `Engine::load_entry`): the state never moves off its first value, and the third
+/// row of the result stays equal to the first.
+#[test]
+fn a_state_window_commits_from_its_offset_on_wgpu() {
+    let Some(device) = require_wgpu() else {
+        return;
+    };
+    let target = wgpu_target(&device);
+    let mut engine = poot_executor::Engine::new(device);
+
+    let b = poot_graph_ir::Builder::for_tests();
+    let s = b
+        .state_input("s", TensorType::f32(vec![4, 16]), StateRole::Recurrent)
+        .unwrap();
+    let bias = b.constant("bias", TensorType::f32(vec![4, 16])).unwrap();
+    let x = b.binary(poot_graph_ir::BinOp::Add, s, bias).unwrap();
+    let ext = b.concat(0, &[s, x]).unwrap();
+    let next = b.slice(ext, 0, 3, 7).unwrap();
+    let output = b.unary(poot_graph_ir::UnOp::Neg, ext).unwrap();
+    let g = b
+        .finish(poot_graph_ir::Outputs::new(output).with_state(&[(s, next)]))
+        .unwrap();
+
+    let bias_value: Vec<f32> = (0..64).map(|i| 1.0 + i as f32).collect();
+    let mut builder = WeightStore::builder();
+    builder
+        .insert(
+            "bias",
+            WeightEntry::Dense(
+                DenseWeight::try_new(
+                    DType::F32,
+                    vec![4, 16],
+                    StoredBytes::from(
+                        bias_value
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<u8>>(),
+                    ),
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let store = Arc::new(builder.build());
+    let planned = poot_graph_plan::compile(
+        &g,
+        &target,
+        &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
+    )
+    .unwrap();
+    let window = planned
+        .planned()
+        .find(|(eqn, _)| eqn.out == next.id())
+        .map(|(_, plan)| plan.kind());
+    assert_eq!(
+        window,
+        Some(poot_graph_plan::PlanKind::View),
+        "the window is a view of `ext`, so the commit reads it at an offset"
+    );
+    let (named, map) = bind_graphs(&store, &[&g]);
+    let exe = engine.load_weights(store, map).unwrap();
+    let entry = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
+
+    let mut oracle = vec![0.0f32; 64];
+    for _ in 0..4 {
+        let shifted: Vec<f32> = oracle.iter().zip(&bias_value).map(|(v, b)| v + b).collect();
+        let ext: Vec<f32> = oracle.iter().chain(&shifted).copied().collect();
+        let expected: Vec<f32> = ext.iter().map(|v| -v).collect();
+        let got = bytemuck_f32(
+            &engine
+                .step(exe, entry, &StepInputs::new(), &mut NoSync)
+                .unwrap()
+                .read()
+                .unwrap(),
+        );
+        assert_close_rel(&got, &expected, 1e-6);
+        // Rows 3 to 7 of `ext`, 48 elements in.
+        oracle = ext[48..112].to_vec();
+    }
+}
+
 /// SC-008: a prefill fixture whose dispatch count exceeds one submit's budget (the dispatch bound of
 /// `poot_executor::FlushPolicy`; a 64-layer model crosses it on dispatch count alone, cheaper to build than
 /// crossing the work bound by growing the prompt - the CPU oracle below evaluates the raw, unfused

@@ -544,8 +544,13 @@ impl Device for FailingFinish {
         })
     }
 
-    fn copy(&mut self, src: &Self::Buffer, dst: &Self::Buffer) -> Result<(), PtxGpuError> {
-        self.inner.copy(src, dst)
+    fn copy(
+        &mut self,
+        src: &Self::Buffer,
+        src_offset: u64,
+        dst: &Self::Buffer,
+    ) -> Result<(), PtxGpuError> {
+        self.inner.copy(src, src_offset, dst)
     }
 
     fn finish(&mut self) -> Result<Self::Recording, PtxGpuError> {

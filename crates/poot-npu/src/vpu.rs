@@ -278,6 +278,12 @@ pub enum VpuError {
         /// The destination buffer's length, in bytes.
         dst: usize,
     },
+    /// A copy from a byte offset into its source, which this device does not read.
+    #[error("copy from byte offset {offset}: this device copies whole buffers only")]
+    CopyOffset {
+        /// The offending byte offset.
+        offset: u64,
+    },
     /// The blob cache failed on disk.
     #[error("blob cache: {0}")]
     Cache(#[from] std::io::Error),
@@ -801,8 +807,11 @@ impl Device for VpuDevice {
         Ok(())
     }
 
-    fn copy(&mut self, src: &VpuBuffer, dst: &VpuBuffer) -> Result<(), VpuError> {
+    fn copy(&mut self, src: &VpuBuffer, src_offset: u64, dst: &VpuBuffer) -> Result<(), VpuError> {
         self.healthy()?;
+        if src_offset != 0 {
+            return Err(VpuError::CopyOffset { offset: src_offset });
+        }
         if src.bytes() != dst.bytes() {
             return Err(VpuError::CopyLength {
                 src: src.bytes(),

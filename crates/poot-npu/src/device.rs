@@ -212,6 +212,12 @@ pub enum XdnaError {
         /// The destination buffer's length, in bytes.
         dst: usize,
     },
+    /// A copy from a byte offset into its source, which this device does not read.
+    #[error("copy from byte offset {offset}: this device copies whole buffers only")]
+    CopyOffset {
+        /// The offending byte offset.
+        offset: u64,
+    },
     /// `dispatch`, `copy` or `finish` outside a `begin`..`finish` transaction.
     #[error("no recording is open")]
     NotRecording,
@@ -655,8 +661,16 @@ impl Device for XdnaDevice {
         Ok(())
     }
 
-    fn copy(&mut self, src: &XdnaBuffer, dst: &XdnaBuffer) -> Result<(), XdnaError> {
+    fn copy(
+        &mut self,
+        src: &XdnaBuffer,
+        src_offset: u64,
+        dst: &XdnaBuffer,
+    ) -> Result<(), XdnaError> {
         self.healthy()?;
+        if src_offset != 0 {
+            return Err(XdnaError::CopyOffset { offset: src_offset });
+        }
         if src.bytes() != dst.bytes() {
             return Err(XdnaError::CopyLength {
                 src: src.bytes(),

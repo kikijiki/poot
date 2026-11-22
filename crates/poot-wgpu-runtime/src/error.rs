@@ -118,13 +118,15 @@ pub enum RuntimeError {
         /// Index of the segment whose offset arithmetic overflowed.
         segment: usize,
     },
-    /// A device-side copy between buffers of different byte lengths.
-    #[error("cannot copy a {src}-byte buffer into a {dst}-byte buffer")]
-    CopyLength {
-        /// Allocated bytes of the destination buffer.
+    /// A device-side copy whose source window does not fit: it starts off a word, or ends past the source.
+    #[error("cannot copy {dst} bytes from byte {src_offset} of a {src}-byte buffer")]
+    CopyWindow {
+        /// Allocated bytes of the destination buffer, which the copy fills.
         dst: u64,
         /// Allocated bytes of the source buffer.
         src: u64,
+        /// The byte offset in the source the copy starts at.
+        src_offset: u64,
     },
     /// A kernel's `Assert` failed or it reached `Unreachable` on the device (card 531c, R468-007): the
     /// SpirvVulkan error word the kernel atomically wrote was nonzero. `code` is the body-local trap id

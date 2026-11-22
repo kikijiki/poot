@@ -355,10 +355,13 @@ pub(crate) fn view_source_shape(g: GraphTables<'_>, views: &Views, value: ValueI
 /// reshape reads it dense. A promoted value a reader does not admit is barred too. Barring only shrinks the
 /// promoted set, so the loop ends.
 ///
-/// A value with no consumer is not promoted. A pinned value keeps the chain's materialization at its own copy.
+/// A value with no consumer is not promoted, unless it is a carried state's next value: the state commit reads it.
+/// A pinned value keeps the chain's materialization at its own copy.
 ///
-/// Every pinned value ([`Graph::pinned_values`]: the output, each validation value, and both sides of each
-/// state pair) keeps its own materialized buffer, so a validation packet can copy it row-major from offset 0.
+/// Every pinned value ([`Graph::pinned_values`]: the output, each validation value, each export and each state input)
+/// keeps its own materialized buffer, so a validation packet can copy it row-major from offset 0. A state's next
+/// value that no caller observes is not pinned: the commit copies it onto the state buffer, and it may read it at an
+/// offset ([`commit_reads`]), so a window of a larger value is a view and plans no slice dispatch.
 pub fn compute_views(g: &Graph, target: &Target) -> Views {
     // A target that compiles no kernel bodies (a VPU) has no strided-view bodies to read a view through.
     let strided = poot_codegen::Target::try_from(target.id())
@@ -368,11 +371,20 @@ pub fn compute_views(g: &Graph, target: &Target) -> Views {
     };
     let tables = GraphTables::from(g);
     let readers = readers(tables);
-    let pinned: std::collections::HashSet<ValueId> = g.pinned_values().collect();
+    let mut pinned: std::collections::HashSet<ValueId> = g.pinned_values().collect();
+    // A carried state's next value is read by the commit copy at an offset, so it may be a view; one that a caller
+    // also observes stays pinned.
+    let committed: std::collections::HashSet<ValueId> = g
+        .state()
+        .map(|(_, next)| next)
+        .filter(|next| !g.observable_values().any(|observed| observed == *next))
+        .collect();
+    pinned.retain(|value| !committed.contains(value));
+    pinned.extend(g.state().map(|(input, _)| input));
     let mut barred: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
     loop {
-        let promoted = promoted_movement(tables, &readers, &pinned, &barred);
-        let (views, unreadable) = compose_layouts(tables, &promoted, &readers, align);
+        let promoted = promoted_movement(tables, &readers, &pinned, &committed, &barred);
+        let (views, unreadable) = compose_layouts(tables, &promoted, &readers, &committed, align);
         if unreadable.is_empty() {
             return views;
         }
@@ -405,6 +417,7 @@ fn promoted_movement(
     g: GraphTables<'_>,
     readers: &HashMap<ValueId, Vec<(usize, usize)>>,
     pinned: &std::collections::HashSet<ValueId>,
+    committed: &std::collections::HashSet<ValueId>,
     barred: &std::collections::HashSet<ValueId>,
 ) -> std::collections::HashSet<ValueId> {
     let mut promoted = std::collections::HashSet::new();
@@ -413,15 +426,16 @@ fn promoted_movement(
         if !is_movement_view_candidate(&eqn.op) || pinned.contains(&out) || barred.contains(&out) {
             continue;
         }
-        let readable = readers.get(&out).is_some_and(|reads| {
-            reads.iter().all(|&(i, _)| {
-                let reader = &g.eqns[i];
-                let dense_reshape =
-                    matches!(reader.op, OpKind::Reshape { .. }) && !promoted.contains(&reader.out);
-                !dense_reshape
-            })
+        let reads = readers.get(&out).map_or(&[][..], Vec::as_slice);
+        // The state commit reads a state output with no equation of the graph reading it, so it is a reader too.
+        let read = !reads.is_empty() || committed.contains(&out);
+        let readable = reads.iter().all(|&(i, _)| {
+            let reader = &g.eqns[i];
+            let dense_reshape =
+                matches!(reader.op, OpKind::Reshape { .. }) && !promoted.contains(&reader.out);
+            !dense_reshape
         });
-        if readable {
+        if read && readable {
             promoted.insert(out);
         }
     }
@@ -437,6 +451,7 @@ fn compose_layouts(
     g: GraphTables<'_>,
     promoted: &std::collections::HashSet<ValueId>,
     readers: &HashMap<ValueId, Vec<(usize, usize)>>,
+    committed: &std::collections::HashSet<ValueId>,
     align: u64,
 ) -> (Views, Vec<ValueId>) {
     // Each promoted value's root and its layout over the root's contiguous buffer, before the split.
@@ -465,17 +480,16 @@ fn compose_layouts(
         }
         let shape = &g.aval(out).shape;
         let view = split_offset(g, root, layout.clone(), align);
-        let admitted = readers.get(&out).is_some_and(|reads| {
-            reads.iter().all(|&(i, position)| {
-                reader_admits(
-                    g,
-                    operand_demand(g, &g.eqns[i], position),
-                    &view,
-                    shape,
-                    root,
-                )
-            })
-        });
+        let reads = readers.get(&out).map_or(&[][..], Vec::as_slice);
+        let admitted = reads.iter().all(|&(i, position)| {
+            reader_admits(
+                g,
+                operand_demand(g, &g.eqns[i], position),
+                &view,
+                shape,
+                root,
+            )
+        }) && (!committed.contains(&out) || commit_reads(g, &view, shape, root));
         if admitted {
             whole.insert(out, (root, layout));
             views.insert(out, view);
@@ -498,20 +512,51 @@ fn reader_admits(
     (demand != LayoutDemand::Dense || root_binds_at_offset(g, root)) && demand.admits(view, shape)
 }
 
+/// Whether the state commit reads the view `view` of `root`, whose value has `shape`: a copy of the value's own
+/// bytes from `view.bound` on, so the view is dense with no residual offset ([`LayoutDemand::Dense`]) over a root
+/// that takes an offset binding, and the root holds its own buffer when the commit runs. A root that may alias another
+/// value's buffer (a movement or a same-width cast, which can plan no dispatch) or an update's output (donated into the
+/// state it updates) is not read by the commit in place, since an earlier commit copy may already have overwritten it.
+fn commit_reads(g: GraphTables<'_>, view: &ViewBinding, shape: &[usize], root: ValueId) -> bool {
+    let owns_buffer = g
+        .eqns
+        .iter()
+        .find(|eqn| eqn.out == root)
+        .is_some_and(|eqn| {
+            !is_movement_view_candidate(&eqn.op)
+                && !matches!(
+                    eqn.op,
+                    OpKind::Cast { .. } | OpKind::DynamicUpdateSlice { .. } | OpKind::ScatterUpdate
+                )
+        });
+    owns_buffer && reader_admits(g, LayoutDemand::Dense, view, shape, root)
+}
+
 /// The compile invariant of the layout rule: every value operand that is a promoted view meets its reader's
-/// [`operand_demand`], and every view binds its root at a multiple of the target's binding alignment.
+/// [`operand_demand`], every state output that is a promoted view is read in place by its commit
+/// ([`commit_reads`]), and every view binds its root at a multiple of the target's binding alignment.
 /// [`compute_views`] already promotes by that demand and splits at that alignment, so this holds by construction; it
 /// is checked again here, on every compile, because a view a reader cannot read would be read as if it were dense
 /// (wrong elements, no error), and a device refuses (or, unchecked, mis-reads) a binding off its alignment. A
 /// violation is the typed [`Capability::OperandLayout`] or [`Capability::ViewBindingAlignment`] naming the
 /// equation.
 pub(crate) fn check_operand_layouts(
-    g: GraphTables<'_>,
+    graph: &Graph,
     views: &Views,
     target: &Target,
     limits: poot_kernelgen::BodyLimits,
 ) -> Result<(), PlanError> {
+    let g = GraphTables::from(graph);
     let align = binding_alignment(target);
+    let misaligned = |value: ValueId, view: &ViewBinding| {
+        align
+            .filter(|align| !view.bound.is_multiple_of(*align))
+            .map(|align| Capability::ViewBindingAlignment {
+                value,
+                bound: view.bound,
+                align,
+            })
+    };
     for eqn in g.eqns {
         for (position, operand) in eqn.inputs.iter().enumerate() {
             let Operand::Value(value) = operand else {
@@ -526,13 +571,23 @@ pub(crate) fn check_operand_layouts(
             if !reader_admits(g, demand, view, &g.aval(*value).shape, root) {
                 return Err(site().refuse(Capability::OperandLayout { value: *value }));
             }
-            if let Some(align) = align.filter(|align| !view.bound.is_multiple_of(*align)) {
-                return Err(site().refuse(Capability::ViewBindingAlignment {
-                    value: *value,
-                    bound: view.bound,
-                    align,
-                }));
+            if let Some(missing) = misaligned(*value, view) {
+                return Err(site().refuse(missing));
             }
+        }
+    }
+    for (_, next) in graph.state() {
+        let (Some(view), Some(eqn)) = (views.get(&next), g.eqns.iter().find(|eqn| eqn.out == next))
+        else {
+            continue;
+        };
+        let site = || Site::new(g, eqn, target.id(), limits);
+        let root = view_source(g, views, next);
+        if !commit_reads(g, view, &g.aval(next).shape, root) {
+            return Err(site().refuse(Capability::OperandLayout { value: next }));
+        }
+        if let Some(missing) = misaligned(next, view) {
+            return Err(site().refuse(missing));
         }
     }
     Ok(())

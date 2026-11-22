@@ -277,7 +277,7 @@ fn a_copy_is_ordered_between_the_dispatches_around_it() {
     let out = f32_buffer(&mut device, BufferRole::Output, &vec![0.0; n]);
     device.begin().unwrap();
     record_add(&mut device, &kernel, &x, &b, &sum, n);
-    device.copy(&sum, &copy).unwrap();
+    device.copy(&sum, 0, &copy).unwrap();
     record_add(&mut device, &kernel, &copy, &b, &out, n);
     let recording = device.finish().unwrap();
     device.replay(&recording).unwrap();
@@ -310,7 +310,7 @@ fn copy_round_trips_every_element_width_with_no_sentinel_left() {
         poot_executor::write_slice(&mut device, &src, 0, &payload).unwrap();
         poot_executor::write_slice(&mut device, &dst, 0, &vec![0xAA; dst.byte_len()]).unwrap();
         device.begin().unwrap();
-        device.copy(&src, &dst).unwrap();
+        device.copy(&src, 0, &dst).unwrap();
         let recording = device.finish().unwrap();
         device.replay(&recording).unwrap();
         device.synchronize().unwrap();

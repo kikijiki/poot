@@ -108,7 +108,7 @@ impl Device for Recorder {
     fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), Never> {
         Ok(())
     }
-    fn copy(&mut self, _src: &usize, _dst: &usize) -> Result<(), Never> {
+    fn copy(&mut self, _src: &usize, _src_offset: u64, _dst: &usize) -> Result<(), Never> {
         Ok(())
     }
     fn finish(&mut self) -> Result<(), Never> {

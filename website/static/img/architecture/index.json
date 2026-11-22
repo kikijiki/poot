@@ -5,9 +5,9 @@
       "file": "capture-replay.png",
       "width": 2400,
       "height": 1270,
-      "sha256": "17391a2e4b65fa35bde1c4c1b8952e4611146f508e76fe34432a6d2789013280",
+      "sha256": "1b66d87b1e07bb6944671592fd06acd5e7df73005aef878fd7292f560fa30ec5",
       "source": "website/diagrams/capture-replay.svg",
-      "sourceSha256": "074a698498d4c14db434816b57e0b7084448f401eed48b43f22f409156ca0ae4",
+      "sourceSha256": "5158a67a00b6b99da877f26d34269b2aa56612765f429a430ac7095202fc6593",
       "alt": "Capture the decode step once and replay it every token, one host call per token"
     },
     {
@@ -15,9 +15,9 @@
       "file": "compilation-pipeline.png",
       "width": 2400,
       "height": 2350,
-      "sha256": "1fc2f44180d686f0a7f249c3f4d8c2f48eb99ea82bc9542e1e02e8a94dad7b3c",
+      "sha256": "bf94b2922d1af6095590771a09b3155ab20026f4978378638ef75ab9aac814d5",
       "source": "website/diagrams/compilation-pipeline.svg",
-      "sourceSha256": "85586bb33368c8146f7292d5b951ad4ae5e546fc969cec60865374d23ae6509a",
+      "sourceSha256": "205d82c1063ab7bfcd1f5766aaa3daacee69c4c68ae2084ff1129a333b9d6668",
       "alt": "From model code to GPU: graph IR, graph passes, kernel planning, one shared LLVM emitter, four backends"
     },
     {
@@ -25,9 +25,9 @@
       "file": "model-tracing.png",
       "width": 2400,
       "height": 1470,
-      "sha256": "8a8cb5c9d5ba3779ef117a03a3af58774edfade59e7f2fe7da333971bb98735b",
+      "sha256": "45f4e7681e869052105e754d4406824e577b6bc7641968e607eb1bbc123ae187",
       "source": "website/diagrams/model-tracing.svg",
-      "sourceSha256": "6dc348125212dbf8f6d8fefc9bbc2637853402319abbd4d3c2ecee793c8f0fcb",
+      "sourceSha256": "0c7fcde1cb6d7ca9b76a12d2d42f1304d3c60b838dff4585f949b219f12da870",
       "alt": "A model is a Rust function: the builder records every call into a flat graph IR"
     },
     {
@@ -35,9 +35,9 @@
       "file": "rust-kernels.png",
       "width": 2400,
       "height": 1374,
-      "sha256": "640ed6c767ba2a72bdb406ae738747845facd9199bb9552bc8126297c5b62c71",
+      "sha256": "806bf3727f1376cdedd45465d259f021323a66f581238c1196cc184e848e2a50",
       "source": "website/diagrams/rust-kernels.svg",
-      "sourceSha256": "e6d38c43c067de25146ed42d394302ce56efd890879cdeb554c2dc981d209eff",
+      "sourceSha256": "e7679170123404f6ac4e7fb5f08a08ec9e051567ca0879beb9a0c735cc3ede7e",
       "alt": "One Rust kernel compiled to SPIR-V, PTX and AMDGCN"
     }
   ]

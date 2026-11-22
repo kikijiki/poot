@@ -296,7 +296,7 @@ impl Device for FixtureDevice {
     fn dispatch(&mut self, _dispatch: Dispatch<'_, Self>) -> Result<(), FixtureError> {
         Ok(())
     }
-    fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), FixtureError> {
+    fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FixtureError> {
         Ok(())
     }
     fn finish(&mut self) -> Result<(), FixtureError> {

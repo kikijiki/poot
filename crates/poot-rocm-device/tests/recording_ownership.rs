@@ -35,7 +35,7 @@ fn dropping_a_bound_buffer_keeps_its_allocation_until_the_recording_drops() {
 
     poot_executor_parity::copy_probe::load_copy_kernel(&mut device);
     device.begin().expect("begin");
-    device.copy(&src, &dst).expect("record the copy");
+    device.copy(&src, 0, &dst).expect("record the copy");
     let recording = device.finish().expect("finish");
     drop(src);
     drop(dst);

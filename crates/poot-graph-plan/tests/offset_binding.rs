@@ -4,8 +4,9 @@
 
 use std::num::NonZeroU64;
 
+use poot_graph_ir::graph::StateRole;
 use poot_graph_ir::op::UnOp;
-use poot_graph_ir::{Builder, Graph, Slot, TensorType, ValueId};
+use poot_graph_ir::{Builder, Graph, Outputs, Slot, TensorType, ValueId};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Plan, Target, compile, compute_views, plan_eqn_views,
 };
@@ -162,5 +163,117 @@ fn aligned_views_share_one_kernel() {
     assert!(
         keys.windows(2).all(|pair| pair[0] == pair[1]),
         "views at 0, 32 and 64 bytes share one kernel, got {keys:?}"
+    );
+}
+
+/// A conv-window recurrence over a `[4, 16]` f32 state: `ext = concat(state, x)` is `[8, 16]`, the state's next value is
+/// its last four rows (a window 256 bytes into `ext`, offset-only), and the result is read from `ext`. Returns the
+/// graph, the window's id and the extended value's.
+fn conv_window(window: bool) -> (Graph, ValueId, ValueId) {
+    let b = Builder::for_tests();
+    let state = b
+        .state_input("conv", TensorType::f32(vec![4, 16]), StateRole::Recurrent)
+        .unwrap();
+    let x = b
+        .slot_named(Slot::Activation, "x", TensorType::f32(vec![4, 16]))
+        .unwrap();
+    let ext = b.concat(0, &[state, x]).unwrap();
+    let next = b.slice(ext, 0, 4, 8).unwrap();
+    let out = b.unary(UnOp::Neg, ext).unwrap();
+    let outputs = if window {
+        Outputs::new(out).with_state(&[(state, next)])
+    } else {
+        Outputs::new(next).with_state(&[(state, next)])
+    };
+    (b.finish(outputs).unwrap(), next.id(), ext.id())
+}
+
+/// SC-h (model-free half): the next value of a carried state that is a window of a larger value plans as a view bound
+/// at the window's offset, so its stage launches no slice, and the commit stays one explicit copy of that state.
+/// Mutation: pin the next value of every state pair again (`compute_views` leaves `committed` out of its promotion):
+/// the window dispatches a slice and this row goes red.
+#[test]
+fn a_state_window_plans_as_a_view_the_commit_copies_from() {
+    let (g, next, ext) = conv_window(true);
+    for backend in [
+        Backend::SpirvVulkan,
+        Backend::AmdGcn(poot_target::AmdArch::gfx1151()),
+        Backend::Nvptx,
+    ] {
+        let target = target(backend, None);
+        let program = compile(&g, &target, &CompileOptions::new(CompileLimits::STANDARD)).unwrap();
+        let planned = program.graph();
+        let plan = program
+            .planned()
+            .find(|(eqn, _)| eqn.out == next)
+            .map(|(_, plan)| plan)
+            .expect("the window is an equation of the program");
+        match plan {
+            Plan::View {
+                src, bound: 256, ..
+            } => assert_eq!(*src, ext, "{backend:?}"),
+            other => panic!("{backend:?}: expected a view bound at byte 256, got {other:?}"),
+        }
+        assert_eq!(
+            program.state_commit().copies.len(),
+            1,
+            "{backend:?}: the window commits by one copy"
+        );
+        assert!(
+            planned.state().all(|(_, out)| out == next),
+            "{backend:?}: the state pair survives planning"
+        );
+    }
+}
+
+/// A next value the caller also observes keeps its own buffer: the result is read whole from offset 0.
+/// Mutation: drop the `observable_values` filter of `committed` in `compute_views`: the result is a view.
+#[test]
+fn an_observed_state_window_keeps_its_own_buffer() {
+    let (g, next, _) = conv_window(false);
+    let target = target(Backend::SpirvVulkan, None);
+    let program = compile(&g, &target, &CompileOptions::new(CompileLimits::STANDARD)).unwrap();
+    let plan = program
+        .planned()
+        .find(|(eqn, _)| eqn.out == next)
+        .map(|(_, plan)| plan)
+        .unwrap();
+    assert!(
+        matches!(plan, Plan::Dispatches(_)),
+        "the observed result materializes, got {plan:?}"
+    );
+}
+
+/// A window the commit cannot read in place keeps the copy: at binding alignment 512 the 256-byte offset cannot be
+/// bound, and a window of a reshape (which may alias the state itself) is not read in place either, since an earlier
+/// commit may already have overwritten the buffer. Mutation: drop the `owns_buffer` test of `commit_reads`: the
+/// reshape row becomes a view of a state buffer.
+#[test]
+fn a_state_window_the_commit_cannot_read_in_place_keeps_its_copy() {
+    let (g, next, _) = conv_window(true);
+    let coarse = target(Backend::SpirvVulkan, Some(512));
+    assert!(
+        !compute_views(&g, &coarse).contains_key(&next),
+        "alignment 512 cannot bind a window at byte 256"
+    );
+
+    let b = Builder::for_tests();
+    let window = b
+        .state_input("window", TensorType::f32(vec![2, 32]), StateRole::Recurrent)
+        .unwrap();
+    let other = b
+        .state_input("other", TensorType::f32(vec![8, 16]), StateRole::Recurrent)
+        .unwrap();
+    let flat = b.reshape(other, vec![4, 32]).unwrap();
+    let from_other = b.slice(flat, 0, 2, 4).unwrap();
+    let cleared = b.unary(UnOp::Neg, other).unwrap();
+    let out = b.unary(UnOp::Neg, window).unwrap();
+    let g = b
+        .finish(Outputs::new(out).with_state(&[(window, from_other), (other, cleared)]))
+        .unwrap();
+    let views = compute_views(&g, &target(Backend::SpirvVulkan, None));
+    assert!(
+        !views.contains_key(&from_other.id()),
+        "a window of a reshape of another state's buffer is no view: the commit of `other` may overwrite it first"
     );
 }

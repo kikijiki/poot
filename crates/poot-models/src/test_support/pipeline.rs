@@ -598,8 +598,13 @@ impl<D: Device> Device for Counting<D> {
             work: d.work,
         })
     }
-    fn copy(&mut self, src: &Self::Buffer, dst: &Self::Buffer) -> Result<(), Self::Error> {
-        self.inner.copy(src, dst)
+    fn copy(
+        &mut self,
+        src: &Self::Buffer,
+        src_offset: u64,
+        dst: &Self::Buffer,
+    ) -> Result<(), Self::Error> {
+        self.inner.copy(src, src_offset, dst)
     }
     fn finish(&mut self) -> Result<Self::Recording, Self::Error> {
         self.inner.finish()

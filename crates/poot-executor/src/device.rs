@@ -414,11 +414,17 @@ pub trait Device {
     fn begin(&mut self) -> Result<(), Self::Error>;
     /// Record one kernel launch into the open recording, ordered after every earlier call of this step.
     fn dispatch(&mut self, dispatch: Dispatch<'_, Self>) -> Result<(), Self::Error>;
-    /// Copy all of `src` into `dst`, ordered after every earlier call of this step: every byte of `src`, of
-    /// any length, whatever the element kind of either buffer. The two hold the same number of bytes;
-    /// anything else is a device error. This is the one state-commit primitive: a native buffer copy, or
-    /// the engine's kernel where [`Self::copy_mechanism`] says the runtime has none.
-    fn copy(&mut self, src: &Self::Buffer, dst: &Self::Buffer) -> Result<(), Self::Error>;
+    /// Copy every byte of `dst` from `src`, starting `src_offset` bytes into it, ordered after every earlier call
+    /// of this step: bytes of any length, whatever the element kind of either buffer. `src` holds at least
+    /// `src_offset` plus `dst`'s byte length, and `src_offset` is a multiple of four; anything else is a device
+    /// error. This is the one state-commit primitive: a native buffer copy, or the engine's kernel where
+    /// [`Self::copy_mechanism`] says the runtime has none.
+    fn copy(
+        &mut self,
+        src: &Self::Buffer,
+        src_offset: u64,
+        dst: &Self::Buffer,
+    ) -> Result<(), Self::Error>;
     /// End a step, returning the recording `replay` later submits. Nothing has run on the device yet.
     fn finish(&mut self) -> Result<Self::Recording, Self::Error>;
     /// Start a step's replays: called once per step, before the first of its (one per stage)

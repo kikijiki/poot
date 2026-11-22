@@ -39,6 +39,7 @@ enum Recorded {
     Dispatches(Vec<(CachedDispatch, u64)>),
     Copy {
         src: DeviceBuffer,
+        src_offset: u64,
         dst: DeviceBuffer,
     },
 }
@@ -116,7 +117,11 @@ impl WgpuDevice {
     fn submit(&self, item: &Recorded) -> Result<(), RuntimeError> {
         match item {
             Recorded::Dispatches(dispatches) => self.submit_chunked(dispatches),
-            Recorded::Copy { src, dst } => self.ctx.copy_words_into(dst, src),
+            Recorded::Copy {
+                src,
+                src_offset,
+                dst,
+            } => self.ctx.copy_words_into(dst, src, *src_offset),
         }
     }
 
@@ -284,11 +289,17 @@ impl Device for WgpuDevice {
         self.push(Recorded::Dispatches(vec![(cached, d.work)]))
     }
 
-    fn copy(&mut self, src: &DeviceBuffer, dst: &DeviceBuffer) -> Result<(), RuntimeError> {
-        // Refused at record time, like every device: a mismatched copy never reaches a replay.
-        self.ctx.copy_bytes(dst, src)?;
+    fn copy(
+        &mut self,
+        src: &DeviceBuffer,
+        src_offset: u64,
+        dst: &DeviceBuffer,
+    ) -> Result<(), RuntimeError> {
+        // Refused at record time, like every device: a copy that does not fit never reaches a replay.
+        self.ctx.copy_bytes(dst, src, src_offset)?;
         self.push(Recorded::Copy {
             src: src.clone(),
+            src_offset,
             dst: dst.clone(),
         })
     }

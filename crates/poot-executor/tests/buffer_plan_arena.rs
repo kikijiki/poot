@@ -228,7 +228,12 @@ impl Device for RecordingDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &Buf, _dst: &Buf) -> Result<(), std::convert::Infallible> {
+    fn copy(
+        &mut self,
+        _src: &Buf,
+        _src_offset: u64,
+        _dst: &Buf,
+    ) -> Result<(), std::convert::Infallible> {
         Ok(())
     }
 

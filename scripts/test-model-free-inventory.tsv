@@ -1429,7 +1429,10 @@ poot-graph-plan	poot-graph-plan::numerical_legality	model-free	reciprocal_roundi
 poot-graph-plan	poot-graph-plan::numerical_legality	model-free	rhs_underflow_is_not_factored_out_of_contraction
 poot-graph-plan	poot-graph-plan::numerical_legality	model-free	scalar_contraction_corner_corpus_is_bitwise
 poot-graph-plan	poot-graph-plan::numerical_legality	model-free	softcap_requires_the_exact_reciprocal_literal
+poot-graph-plan	poot-graph-plan::offset_binding	model-free	a_state_window_plans_as_a_view_the_commit_copies_from
+poot-graph-plan	poot-graph-plan::offset_binding	model-free	a_state_window_the_commit_cannot_read_in_place_keeps_its_copy
 poot-graph-plan	poot-graph-plan::offset_binding	model-free	aligned_views_share_one_kernel
+poot-graph-plan	poot-graph-plan::offset_binding	model-free	an_observed_state_window_keeps_its_own_buffer
 poot-graph-plan	poot-graph-plan::offset_binding	model-free	misaligned_offset_keeps_the_copy
 poot-graph-plan	poot-graph-plan::offset_binding	model-free	offset_view_feeds_a_matmul_without_a_copy
 poot-graph-plan	poot-graph-plan::offset_binding	model-free	prefix_slice_is_a_view_on_every_gpu_target
@@ -2974,6 +2977,7 @@ poot-llm	poot-llm::recurrent_snapshot_cost	device	snapshot_restore_and_reorder_c
 poot-llm	poot-llm::recurrent_snapshot_cost	model-free	restoring_a_snapshot_undoes_folded_drafts_on_both_recurrent_families
 poot-llm	poot-llm::recurrent_snapshot_cost	model-free	the_measured_state_bytes_equal_the_planned_state_bytes
 poot-llm	poot-llm::rocm_batched_decode_plan_classify	device	rocm_batched_decode_plan_classify_qwen2_n_slots_2
+poot-llm	poot-llm::rocm_executor_contract	device	a_state_window_commits_from_its_offset_on_rocm
 poot-llm	poot-llm::rocm_executor_contract	device	a_timed_out_dispatch_through_the_device_trait_retains_its_allocations_and_poisons
 poot-llm	poot-llm::rocm_executor_contract	device	an_ordinary_unload_with_completion_proven_releases_its_allocations
 poot-llm	poot-llm::rocm_executor_contract	device	copy_round_trips_every_narrow_element_width_with_no_sentinel_corruption
@@ -3102,6 +3106,7 @@ poot-llm	poot-llm::vulkan_parity_models	device	decode_over_multi_head_and_multi_
 poot-llm	poot-llm::vulkan_parity_models	device	parity_table_matches_the_oracle_on_vulkan
 poot-llm	poot-llm::vulkan_parity_models	device	sixteen_replayed_steps_record_once
 poot-llm	poot-llm::vulkan_parity_models	device	softcapped_qwen2_matches_the_oracle_on_vulkan
+poot-llm	poot-llm::wgpu_executor_contract	device	a_state_window_commits_from_its_offset_on_wgpu
 poot-llm	poot-llm::wgpu_executor_contract	device	bf16_embed_weight_feeds_gather_and_decode_gemv_with_no_host_f32_copy
 poot-llm	poot-llm::wgpu_executor_contract	device	binder_and_target_refusals_are_typed
 poot-llm	poot-llm::wgpu_executor_contract	device	lp3_wgpu_write_with_is_exact_across_staging_chunks
@@ -4441,8 +4446,9 @@ poot-ptx-device	poot-ptx-device::buffer_plan	device	an_arena_slot_is_bound_only_
 poot-ptx-device	poot-ptx-device::buffer_plan	device	an_over_length_dispatch_is_refused_by_the_engine_on_ptx
 poot-ptx-device	poot-ptx-device::buffer_plan	device	len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity_on_ptx
 poot-ptx-device	poot-ptx-device::buffer_plan	device	lp3_ptx_write_with_is_exact_across_ring_chunks
-poot-ptx-device	poot-ptx-device::copy	device	copy_between_unequal_lengths_is_refused_on_ptx
+poot-ptx-device	poot-ptx-device::copy	device	copy_from_an_offset_reads_the_source_window_on_ptx
 poot-ptx-device	poot-ptx-device::copy	device	copy_of_an_odd_byte_length_is_exact_on_ptx
+poot-ptx-device	poot-ptx-device::copy	device	copy_window_past_the_source_is_refused_on_ptx
 poot-ptx-device	poot-ptx-device::cross_backend	device	a_dense_tiled_epilogue_matches_the_oracle_on_ptx
 poot-ptx-device	poot-ptx-device::cross_backend	device	a_tiled_matmul_epilogue_matches_the_oracle_on_ptx
 poot-ptx-device	poot-ptx-device::cross_backend	device	broadcast_binary_ptx_matches_cpu
@@ -4709,8 +4715,9 @@ poot-rocm-device	poot-rocm-device::buffer_plan	device	an_aie_launch_is_a_typed_r
 poot-rocm-device	poot-rocm-device::buffer_plan	device	an_arena_slot_is_bound_only_through_a_view_it_admits_on_rocm
 poot-rocm-device	poot-rocm-device::buffer_plan	device	an_over_length_dispatch_is_refused_by_the_engine_on_rocm
 poot-rocm-device	poot-rocm-device::buffer_plan	device	len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity_on_rocm
-poot-rocm-device	poot-rocm-device::copy	device	copy_between_unequal_lengths_is_refused_on_rocm
+poot-rocm-device	poot-rocm-device::copy	device	copy_from_an_offset_reads_the_source_window_on_rocm
 poot-rocm-device	poot-rocm-device::copy	device	copy_of_an_odd_byte_length_is_exact_on_rocm
+poot-rocm-device	poot-rocm-device::copy	device	copy_window_past_the_source_is_refused_on_rocm
 poot-rocm-device	poot-rocm-device::copy	device	transaction_misuse_is_a_typed_error_on_rocm
 poot-rocm-device	poot-rocm-device::cross_backend	device	a_dense_gemv_epilogue_matches_the_oracle_on_rocm
 poot-rocm-device	poot-rocm-device::cross_backend	device	a_dense_tiled_epilogue_matches_the_oracle_on_rocm

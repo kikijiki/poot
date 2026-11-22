@@ -119,7 +119,7 @@ impl Device for EchoDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &(), _dst: &()) -> Result<(), EchoError> {
+    fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), EchoError> {
         Ok(())
     }
 

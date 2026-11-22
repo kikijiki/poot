@@ -186,12 +186,15 @@ pub enum PtxError {
         /// CUDA ordinal of the device whose memory the copy would write.
         to: i32,
     },
-    /// A whole-buffer copy between buffers of different byte capacity.
-    #[error("copy_buffer between buffers of {src} and {dst} bytes")]
-    CopyLength {
+    /// A copy whose source window ends past the source, or is a window of the destination's own allocation (an
+    /// overlapping copy, which `cuMemcpyDtoDAsync` does not define).
+    #[error("copy_buffer of {dst} bytes from byte {src_offset} of a {src}-byte buffer")]
+    CopyWindow {
         /// Byte capacity of the source.
         src: usize,
-        /// Byte capacity of the destination.
+        /// The byte offset in the source the copy starts at.
+        src_offset: u64,
+        /// Byte capacity of the destination, which the copy fills.
         dst: usize,
     },
     /// The destination's device was never enabled with `PtxContext::enable_peer_access`.

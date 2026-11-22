@@ -687,7 +687,12 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn copy(&mut self, _src: &FakeBuffer, _dst: &FakeBuffer) -> Result<(), FakeError> {
+    fn copy(
+        &mut self,
+        _src: &FakeBuffer,
+        _src_offset: u64,
+        _dst: &FakeBuffer,
+    ) -> Result<(), FakeError> {
         Ok(())
     }
 

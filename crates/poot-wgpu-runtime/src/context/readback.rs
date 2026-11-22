@@ -182,44 +182,52 @@ impl Context {
         self.check_staged_faults(&staged_faults)
     }
 
-    /// The number of bytes a whole-buffer copy of `src` into `dst` moves: the allocation of either, which
-    /// is its elements rounded up to whole 4-byte words (`alloc_storage`), so a buffer of an odd number of
-    /// bytes (3 bf16 values) copies whole. Refused with [`RuntimeError::CopyLength`] when the two hold
-    /// different byte lengths.
-    pub fn copy_bytes(&self, dst: &DeviceBuffer, src: &DeviceBuffer) -> Result<u64, RuntimeError> {
+    /// The number of bytes a copy of `src` from byte `src_offset` into all of `dst` moves: the allocation of
+    /// `dst`, which is its elements rounded up to whole 4-byte words (`alloc_storage`), so a buffer of an odd
+    /// number of bytes (3 bf16 values) copies whole. Refused with [`RuntimeError::CopyWindow`] when
+    /// `src_offset` is not a whole word (`copy_buffer_to_buffer` takes word offsets) or the window ends past the
+    /// allocation of `src`.
+    pub fn copy_bytes(
+        &self,
+        dst: &DeviceBuffer,
+        src: &DeviceBuffer,
+        src_offset: u64,
+    ) -> Result<u64, RuntimeError> {
         let bytes = |buffer: &DeviceBuffer| {
             (buffer.elem_count as u64 * buffer.storage.element().byte_width() as u64)
                 .next_multiple_of(4)
         };
         let (dst_bytes, src_bytes) = (bytes(dst), bytes(src));
-        if dst_bytes != src_bytes {
-            return Err(RuntimeError::CopyLength {
+        if !src_offset.is_multiple_of(4) || src_offset.saturating_add(dst_bytes) > src_bytes {
+            return Err(RuntimeError::CopyWindow {
                 dst: dst_bytes,
                 src: src_bytes,
+                src_offset,
             });
         }
-        Ok(src_bytes)
+        Ok(dst_bytes)
     }
 
-    /// Copy all of `src` into `dst` on the device (Card 375f), whatever the buffers' element kind or length
-    /// ([`Self::copy_bytes`]).
+    /// Fill all of `dst` on the device from `src`, starting `src_offset` bytes into it (Card 375f), whatever
+    /// the buffers' element kind or length ([`Self::copy_bytes`]).
     ///
     /// A validated state session seeds its own storage from a caller's state buffer this way instead of
     /// adopting the buffer, so the caller keeps no handle into session storage. One submit, no readback,
-    /// no allocation. Both buffers must hold the same number of bytes.
+    /// no allocation.
     pub fn copy_words_into(
         &self,
         dst: &DeviceBuffer,
         src: &DeviceBuffer,
+        src_offset: u64,
     ) -> Result<(), RuntimeError> {
-        let bytes = self.copy_bytes(dst, src)?;
+        let bytes = self.copy_bytes(dst, src, src_offset)?;
         if bytes == 0 {
             return Ok(());
         }
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&src.buf, 0, &dst.buf, 0, bytes);
+        enc.copy_buffer_to_buffer(&src.buf, src_offset, &dst.buf, 0, bytes);
         // Not a compute submit, so it stays out of `submits` (the launch-tax signal), like the readback and
         // upload submits around it.
         self.native_submits.set(self.native_submits.get() + 1);

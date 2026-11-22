@@ -268,13 +268,14 @@ impl Context {
         Ok(())
     }
 
-    /// Record a whole-buffer copy `src -> dst` (`vkCmdCopyBuffer`), ordered after every earlier command
-    /// of the graph and before every later one. Both buffers must belong to this device and hold the
-    /// same number of bytes.
+    /// Record a copy that fills all of `dst` from `src` starting `src_offset` bytes in (`vkCmdCopyBuffer`),
+    /// ordered after every earlier command of the graph and before every later one. Both buffers must belong
+    /// to this device and the window must end inside `src` ([`RuntimeError::CopyWindow`]).
     pub fn record_copy(
         &self,
         graph: &mut RecordingGraph,
         src: &DeviceBuffer,
+        src_offset: u64,
         dst: &DeviceBuffer,
     ) -> Result<(), RuntimeError> {
         self.owner.check_live("record_copy")?;
@@ -284,9 +285,10 @@ impl Context {
         if !src.belongs_to(&self.owner) || !dst.belongs_to(&self.owner) {
             return Err(RuntimeError::ForeignObject("buffer"));
         }
-        if src.byte_len() != dst.byte_len() {
-            return Err(RuntimeError::CopySizeMismatch {
+        if src_offset.saturating_add(dst.byte_len() as u64) > src.byte_len() as u64 {
+            return Err(RuntimeError::CopyWindow {
                 src: src.byte_len(),
+                src_offset,
                 dst: dst.byte_len(),
             });
         }
@@ -298,12 +300,12 @@ impl Context {
         let command_buffer = *core.segments.last().expect("a graph has a segment");
         core.barrier_before_command(self, command_buffer);
         let region = vk::BufferCopy::default()
-            .src_offset(0)
+            .src_offset(src_offset)
             .dst_offset(0)
-            .size(src.byte_len() as vk::DeviceSize);
+            .size(dst.byte_len() as vk::DeviceSize);
         // SAFETY: `command_buffer` is recording (see `record_dispatch`); both buffers are distinct
         // children of this device created with TRANSFER_SRC | TRANSFER_DST usage, and the region covers
-        // exactly both of them (equal byte lengths were checked above).
+        // all of `dst` and the window of `src` from `src_offset` (checked above).
         unsafe {
             self.device.cmd_copy_buffer(
                 command_buffer,

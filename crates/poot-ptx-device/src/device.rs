@@ -190,8 +190,13 @@ impl Device for PtxDevice {
         )?)
     }
 
-    fn copy(&mut self, src: &PtxBuffer, dst: &PtxBuffer) -> Result<(), PtxGpuError> {
-        Ok(self.ctx.copy_buffer(src, dst)?)
+    fn copy(
+        &mut self,
+        src: &PtxBuffer,
+        src_offset: u64,
+        dst: &PtxBuffer,
+    ) -> Result<(), PtxGpuError> {
+        Ok(self.ctx.copy_buffer(src, src_offset, dst)?)
     }
 
     fn finish(&mut self) -> Result<PtxRecording, PtxGpuError> {
