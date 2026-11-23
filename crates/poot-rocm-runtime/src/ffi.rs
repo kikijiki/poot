@@ -374,23 +374,6 @@ declared_as! {
     HsaExecutableIterateSymbols = hsa_executable_iterate_symbols;
 }
 
-/// Resolve `name` in `lib` as a function pointer of type `T`.
-///
-/// # Safety
-///
-/// `T` must be the `unsafe extern "C" fn` type of the symbol's C declaration in `lib`.
-unsafe fn resolve_fn<T: Copy>(lib: &Library, name: &CStr) -> Option<T> {
-    assert_eq!(
-        std::mem::size_of::<T>(),
-        std::mem::size_of::<*mut c_void>(),
-        "a resolved symbol must be a function pointer"
-    );
-    let address = lib.symbol(name)?;
-    // SAFETY: `address` is the non-null address of the function `name`, and `T` is a function-pointer
-    // type (same size as a data pointer, checked above) matching its declaration (caller contract).
-    Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
-}
-
 /// All HSA entry points used, resolved once at [`Hsa::load`]. Each dispatch is one load plus an
 /// indirect call, with no `dlsym` per call.
 pub(crate) struct Funcs {
@@ -491,7 +474,7 @@ impl Funcs {
                 let name = CStr::from_bytes_with_nul(concat!(stringify!($p), "\0").as_bytes()).unwrap();
                 // SAFETY: the field's type equals the header declaration of `$p` (`declared_as!`), and
                 // `lib` is the HSA runtime (caller contract).
-                unsafe { resolve_fn(lib, name) }.ok_or(stringify!($p))?
+                unsafe { lib.symbol_fn(name) }.ok_or(stringify!($p))?
             }};
         }
         Ok(Funcs {

@@ -3,16 +3,15 @@
 
 use super::matmul::{TiledDispatch, planned_dispatches, register_tiled_launch};
 use super::{
-    BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, KernelRequest, OpKind,
-    PlanError, Planned, TopKSpec, ValueId, kg, matmul, value_ids,
+    Capability, ContractionHead, ContractionSpec, DType, Eqn, KernelRequest, OpKind, PlanError,
+    Planned, TopKSpec, ValueId, kg, matmul, value_ids,
 };
 use crate::Views;
-use crate::dtype_widen::ConstLanes;
-use crate::planner::{GraphTables, StorageDtypes, finalize};
+use crate::planner::{GraphTables, PlanCtx, StorageDtypes, finalize};
 use crate::predicates::{
     IndexedRows, LayoutDemand, gemv_wins, indexed_gemv_in, indexed_matmul_lowers, view_source,
 };
-use crate::refusal::{Pins, Site};
+use crate::refusal::Site;
 use poot_graph_ir::ExpertRows;
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 
@@ -40,24 +39,19 @@ pub(super) fn layout_demand(eqn: &Eqn, position: usize, value: ValueId) -> Layou
 }
 
 /// Plan one MoE-family equation (IndexedMatMul, its `ContractionEpilogue`, or ArgTopK).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    views: &Views,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    pins: Pins,
-    const_lanes: &ConstLanes,
 ) -> Result<Planned, PlanError> {
-    let site = Site::new(g, eqn, backend, limits).pinned(pins);
+    let PlanCtx {
+        g,
+        eqn,
+        out_numel,
+        views,
+        ..
+    } = *ctx;
+    let site = ctx.site(backend);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);
     let mut planned = match &eqn.op {
@@ -70,13 +64,9 @@ pub(super) fn plan(
         } => {
             let epilogue = matmul::epilogue_of(
                 site,
-                g,
-                eqn,
+                ctx,
                 head.operands(),
                 region,
-                out_shape,
-                odt,
-                const_lanes,
                 // Only the dense tiled body stores a narrowed output (POOT-1448).
                 false,
             )?;
@@ -129,16 +119,7 @@ pub(super) fn plan(
         | movement_ops!()
         | sampling_ops!() => unreachable!("plan_eqn routes only MoE ops here"),
     };
-    finalize(
-        &mut planned,
-        g,
-        eqn,
-        out_shape,
-        out_numel,
-        backend,
-        odt,
-        caps,
-    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
 }
 

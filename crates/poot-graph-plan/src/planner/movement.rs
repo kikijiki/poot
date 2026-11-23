@@ -10,8 +10,7 @@ use super::{
     BodyLimits, Capability, ContractionHead, DType, Eqn, KernelRequest, OpKind, Operand, PlanError,
     Planned, Scalar, ValueId, fty_ty, numel, value_ids,
 };
-use crate::Views;
-use crate::planner::{GraphTables, Layout, Lowering, OutputBuffer, StorageDtypes};
+use crate::planner::{GraphTables, Layout, Lowering, OutputBuffer, PlanCtx, StorageDtypes};
 use crate::predicates::{
     ELEMENTWISE_2D_WIDTH, LayoutDemand, compose_movement, is_elementwise_2d_in,
     scatter_update_plan, view_source_shape,
@@ -120,22 +119,22 @@ pub(super) fn layout_demand(g: GraphTables<'_>, eqn: &Eqn, value: ValueId) -> La
 /// Plan one data-movement equation (including the e4m3fn packed forms) and refuse the collectives.
 /// `output` says whether the output buffer already holds an update's base (a donated state), in which
 /// case the update writes only its window.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    views: &Views,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    output: OutputBuffer,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        odt,
+        views,
+        limits,
+        output,
+        ..
+    } = *ctx;
     let site = Site::new(g, eqn, backend, limits);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);

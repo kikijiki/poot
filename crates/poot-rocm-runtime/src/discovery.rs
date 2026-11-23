@@ -159,6 +159,9 @@ impl PoolState<'_> {
     }
 }
 
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn agent_name(funcs: &Funcs, agent: hsa_agent_t) -> Result<String, RocmError> {
     // SAFETY: `HSA_AGENT_INFO_NAME` writes a NUL-terminated `char[64]` into the 64-byte `name`.
     unsafe {
@@ -173,6 +176,10 @@ pub(crate) unsafe fn agent_name(funcs: &Funcs, agent: hsa_agent_t) -> Result<Str
 }
 
 /// The loaded HSA runtime's `(major, minor)` version.
+///
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime.
 pub(crate) unsafe fn runtime_version(funcs: &Funcs) -> Result<(u16, u16), RocmError> {
     let (mut major, mut minor) = (0u16, 0u16);
     // SAFETY: `HSA_SYSTEM_INFO_VERSION_MAJOR` and `_MINOR` each write one `uint16_t`.
@@ -189,6 +196,9 @@ pub(crate) unsafe fn runtime_version(funcs: &Funcs) -> Result<(u16, u16), RocmEr
     Ok((major, minor))
 }
 
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn agent_vendor(funcs: &Funcs, agent: hsa_agent_t) -> Result<String, RocmError> {
     // SAFETY: `HSA_AGENT_INFO_VENDOR_NAME` writes a NUL-terminated `char[64]` into the 64-byte `name`.
     unsafe {
@@ -202,6 +212,9 @@ pub(crate) unsafe fn agent_vendor(funcs: &Funcs, agent: hsa_agent_t) -> Result<S
     }
 }
 
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn amd_agent_product_name(funcs: &Funcs, agent: hsa_agent_t) -> Option<String> {
     // SAFETY: `HSA_AMD_AGENT_INFO_PRODUCT_NAME` writes a 64-char string into the 64-byte `name`.
     unsafe {
@@ -221,6 +234,10 @@ pub(crate) unsafe fn amd_agent_product_name(funcs: &Funcs, agent: hsa_agent_t) -
 /// `HSA_AMD_AGENT_INFO_MEMORY_PROPERTIES` returns `uint8_t[8]`. APU is bit index
 /// [`HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU`] via the `hsa_flag_isset64` convention of rocminfo (the
 /// enum value is an index, not a byte mask).
+///
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn amd_agent_is_apu(
     funcs: &Funcs,
     agent: hsa_agent_t,
@@ -375,6 +392,9 @@ pub(crate) unsafe fn agent_limits(
     })
 }
 
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime.
 pub(crate) unsafe fn first_cpu_agent(funcs: &Funcs) -> Result<Option<hsa_agent_t>, RocmError> {
     struct CpuPicker<'a> {
         funcs: &'a Funcs,
@@ -418,6 +438,10 @@ pub(crate) unsafe fn first_cpu_agent(funcs: &Funcs) -> Result<Option<hsa_agent_t
 }
 
 /// CPU-agent path to a GPU memory pool: hop count plus each hop's `link_type`.
+///
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `cpu_agent` and `pool` must be of the same runtime.
 pub(crate) unsafe fn cpu_to_pool_link_types(
     funcs: &Funcs,
     cpu_agent: hsa_agent_t,
@@ -465,6 +489,10 @@ pub(crate) unsafe fn cpu_to_pool_link_types(
 /// `HSA_AMD_AGENT_INFO_MEMORY_AVAIL` (0xA015): "the amount of memory available in bytes across all
 /// global pools owned by the agent" (`hsa_ext_amd.h`), a live driver query. The "free" half of the
 /// card 030 VRAM metric; see [`RocmContext::vram_free_bytes`].
+///
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn amd_agent_memory_avail(
     funcs: &Funcs,
     agent: hsa_agent_t,
@@ -484,6 +512,10 @@ pub(crate) unsafe fn amd_agent_memory_avail(
 /// `HSA_AMD_MEMORY_POOL_INFO_SIZE` (2): "Size of this pool, in bytes" (`hsa_ext_amd.h`; `size_t`,
 /// read as `u64`). The "total" half of the card 030 VRAM metric, read once at construction from
 /// `gpu_coarse_pool`; see [`RocmContext::new`] for why it is a single pool's size, not a sum.
+///
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `pool` must be a pool of the same runtime.
 pub(crate) unsafe fn amd_pool_size(
     funcs: &Funcs,
     pool: hsa_amd_memory_pool_t,
@@ -501,6 +533,9 @@ pub(crate) unsafe fn amd_pool_size(
     }
 }
 
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn agent_wavefront_size(
     funcs: &Funcs,
     agent: hsa_agent_t,
@@ -517,6 +552,9 @@ pub(crate) unsafe fn agent_wavefront_size(
     }
 }
 
+/// # Safety
+///
+/// The module contract: `funcs` belongs to an initialized runtime. `agent` must be an agent of the same runtime.
 pub(crate) unsafe fn agent_isa_name(
     funcs: &Funcs,
     agent: hsa_agent_t,

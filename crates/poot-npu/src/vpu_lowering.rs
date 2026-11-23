@@ -1321,7 +1321,7 @@ mod tests {
 
     /// The production entry: `compile` for an Intel NPU target plans every supported equation as a node of the one
     /// graph artifact and refuses the first equation the lowering has no op for, by name.
-    /// Mutation: make the VPU arm of the planner's `plan_eqn_views_impl` skip `NpuLowering::supports_eqn`; the F32 row then
+    /// Mutation: make the VPU arm of the planner's `plan_eqn_policy` skip `NpuLowering::supports_eqn`; the F32 row then
     /// compiles instead of reporting `Arithmetic`.
     #[test]
     fn compile_for_an_intel_npu_plans_one_graph_region_and_refuses_what_it_cannot_lower() {

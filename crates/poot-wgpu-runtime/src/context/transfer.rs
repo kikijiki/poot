@@ -1,6 +1,7 @@
-use crate::buffer::{checked_storage, checked_write_range};
+use crate::buffer::checked_storage;
 use crate::pipeline::next_buffer_id;
 use crate::{Context, DeviceBuffer, RuntimeError};
+use poot_runtime_common::checked_byte_range;
 use poot_target::BufferStorage;
 #[cfg(any(test, feature = "test-support"))]
 use poot_target::{ElementKind, LogicalDType};
@@ -349,7 +350,7 @@ impl Context {
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
     ) -> Result<(), RuntimeError> {
-        checked_write_range("write_with", buf, offset, len, 1)?;
+        checked_byte_range("write_with", buf, offset, len)?;
         let capacity = buf.elem_count * buf.storage().element().byte_width();
         let reaches_end = offset + len == capacity;
         if !offset.is_multiple_of(4) || (!len.is_multiple_of(4) && !reaches_end) {

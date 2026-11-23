@@ -11,13 +11,19 @@
 use std::ffi::{CString, c_char, c_void};
 use std::ptr::NonNull;
 
-/// The error buffer length the shim writes into, NUL included (`kErrLen` in `xrt_shim.cpp`).
+/// The length of the error buffer every shim call is given (NUL included); the shim truncates its message to the
+/// `err_len` it is passed.
 const ERR_LEN: usize = 512;
 
 unsafe extern "C" {
-    fn poot_xrt_device_open(index: u32, err: *mut c_char) -> *mut c_void;
+    fn poot_xrt_device_open(index: u32, err: *mut c_char, err_len: usize) -> *mut c_void;
     fn poot_xrt_device_free(handle: *mut c_void);
-    fn poot_xrt_bo_alloc(device: *mut c_void, bytes: usize, err: *mut c_char) -> *mut c_void;
+    fn poot_xrt_bo_alloc(
+        device: *mut c_void,
+        bytes: usize,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> *mut c_void;
     fn poot_xrt_bo_free(handle: *mut c_void);
     fn poot_xrt_bo_map(handle: *mut c_void) -> *mut c_void;
     fn poot_xrt_bo_sync(
@@ -26,6 +32,7 @@ unsafe extern "C" {
         size: usize,
         offset: usize,
         err: *mut c_char,
+        err_len: usize,
     ) -> i32;
     fn poot_xrt_kernel_load(
         device: *mut c_void,
@@ -36,6 +43,7 @@ unsafe extern "C" {
         instruction_bytes: usize,
         arg_count: *mut u32,
         err: *mut c_char,
+        err_len: usize,
     ) -> *mut c_void;
     fn poot_xrt_kernel_free(handle: *mut c_void);
     fn poot_xrt_kernel_run(
@@ -44,6 +52,7 @@ unsafe extern "C" {
         n: usize,
         timeout_us: u64,
         err: *mut c_char,
+        err_len: usize,
     ) -> i32;
 }
 
@@ -77,8 +86,8 @@ impl XrtDevice {
     /// Open the NPU at `index` (0 is `/dev/accel/accel0`).
     pub(crate) fn open(index: u32) -> Result<Self, XrtError> {
         let mut err = [0u8; ERR_LEN];
-        // SAFETY: `err` is a writable `ERR_LEN`-byte buffer, as the shim requires.
-        let handle = unsafe { poot_xrt_device_open(index, err.as_mut_ptr().cast()) };
+        // SAFETY: `err` is a writable buffer of the length it is passed with, as the shim requires.
+        let handle = unsafe { poot_xrt_device_open(index, err.as_mut_ptr().cast(), err.len()) };
         NonNull::new(handle)
             .map(Self)
             .ok_or_else(|| XrtError::from_buffer(&err))
@@ -88,7 +97,9 @@ impl XrtDevice {
     pub(crate) fn alloc(&self, bytes: usize) -> Result<XrtBo, XrtError> {
         let mut err = [0u8; ERR_LEN];
         // SAFETY: `self.0` is a live device handle; `err` is an `ERR_LEN`-byte buffer.
-        let handle = unsafe { poot_xrt_bo_alloc(self.0.as_ptr(), bytes, err.as_mut_ptr().cast()) };
+        let handle = unsafe {
+            poot_xrt_bo_alloc(self.0.as_ptr(), bytes, err.as_mut_ptr().cast(), err.len())
+        };
         let handle = NonNull::new(handle).ok_or_else(|| XrtError::from_buffer(&err))?;
         // SAFETY: `handle` is a live buffer object; its mapping stays valid until it is freed.
         let map = unsafe { poot_xrt_bo_map(handle.as_ptr()) }.cast::<u8>();
@@ -131,6 +142,7 @@ impl XrtDevice {
                 instructions.len(),
                 &mut arg_count,
                 err.as_mut_ptr().cast(),
+                err.len(),
             )
         };
         NonNull::new(handle)
@@ -252,6 +264,7 @@ impl XrtBo {
                 size,
                 offset,
                 err.as_mut_ptr().cast(),
+                err.len(),
             )
         };
         if status == 0 {
@@ -295,6 +308,7 @@ impl XrtKernel {
                 handles.len(),
                 timeout_us,
                 err.as_mut_ptr().cast(),
+                err.len(),
             )
         };
         if status == 0 {
@@ -309,5 +323,25 @@ impl Drop for XrtKernel {
     fn drop(&mut self) {
         // SAFETY: the handle came from `poot_xrt_kernel_load` and is freed exactly once, here.
         unsafe { poot_xrt_kernel_free(self.handle.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failing XRT call hands its message back through the buffer the call was given, bounded by the length it was
+    /// passed: opening a device index no NPU has reports the shim's `device open:` text.
+    ///
+    /// Mutation: pass `0` instead of `err.len()` in [`XrtDevice::open`]; the shim writes no message and this row sees
+    /// an empty one.
+    #[test]
+    fn a_missing_device_reports_the_shims_message_through_the_buffer() {
+        let error = XrtDevice::open(u32::MAX)
+            .err()
+            .expect("no NPU has index u32::MAX");
+        let message = error.to_string();
+        assert!(message.starts_with("device open: "), "got {message:?}");
+        assert!(message.len() < ERR_LEN, "got {} bytes", message.len());
     }
 }

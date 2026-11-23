@@ -1,6 +1,6 @@
 //! Per-equation planning and exhaustive graph-op lowering.
 //!
-//! `plan_eqn_views_impl` is one thin dispatch table: it runs the shared dtype/storage guards, routes
+//! `plan_eqn_policy` is one thin dispatch table: it runs the shared dtype/storage guards, routes
 //! each op family to its owned function in the sibling `planner/` child modules (each arm body moved
 //! verbatim), then applies the shared launch-shaping postamble (`finalize`). Backend coverage and
 //! fallback behavior stay auditable because every family keeps one exhaustive match over its ops.
@@ -295,7 +295,12 @@ pub(crate) fn plan_graph(
     // body per kernel key and the rest are dropped as each equation finishes, not all held until the graph is done.
     let bodies = std::cell::RefCell::new(SharedBodies::default());
     let plan = |eqn: &Eqn, output| {
-        let mut planned = plan_eqn_policy(g, eqn, target, &views, limits, pins, npu, output, true)?;
+        let policy = PlanPolicy {
+            limits: *limits,
+            pins,
+            output,
+        };
+        let mut planned = plan_eqn_policy(g, eqn, target, &views, policy, npu, true)?;
         planned
             .plan
             .share_bodies(&mut bodies.borrow_mut(), eqn.out)?;
@@ -468,17 +473,12 @@ pub fn plan_eqn_choice(
     limits: &BodyLimits,
     npu: Option<&dyn NpuLowering>,
 ) -> Result<Planned, PlanError> {
-    plan_eqn_policy(
-        g,
-        eqn,
-        target,
-        views,
-        limits,
-        Pins::default(),
-        npu,
-        OutputBuffer::Fresh,
-        false,
-    )
+    let policy = PlanPolicy {
+        limits: *limits,
+        pins: Pins::default(),
+        output: OutputBuffer::Fresh,
+    };
+    plan_eqn_policy(g, eqn, target, views, policy, npu, false)
 }
 
 /// The single-device per-equation plan [`crate::compile`] makes, in [`plan_graph`] and in its rewrite
@@ -493,17 +493,12 @@ pub(crate) fn plan_eqn_compiled(
     npu: Option<&dyn NpuLowering>,
     output: OutputBuffer,
 ) -> Result<Planned, PlanError> {
-    plan_eqn_policy(
-        g,
-        eqn,
-        target,
-        views,
-        limits,
-        Pins::default(),
-        npu,
+    let policy = PlanPolicy {
+        limits: *limits,
+        pins: Pins::default(),
         output,
-        true,
-    )
+    };
+    plan_eqn_policy(g, eqn, target, views, policy, npu, true)
 }
 
 /// Whether `select_operand_precision` narrows `eqn`, an op that reads its operands narrowed or split (POOT-1476): the
@@ -580,52 +575,71 @@ fn reads_narrow_operands(op: &OpKind) -> bool {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planner entry threads the graph, equation, output facts and target plus the per-compile policy (views, limits, pins, output) that the lowering dispatch hands each arm unchanged"
-)]
-fn plan_eqn_policy(
-    g: &Graph,
-    eqn: &Eqn,
-    target: &Target,
-    views: &Views,
-    limits: &BodyLimits,
-    pins: Pins,
-    npu: Option<&dyn NpuLowering>,
-    output: OutputBuffer,
-    compiled: bool,
-) -> Result<Planned, PlanError> {
-    observe_plan(compiled);
-    let out_shape = g.aval(eqn.out).shape.clone();
-    let out_numel = out_numel_saturating(&out_shape);
-    // Card 1011 and POOT-1458: the lane of each BF16 const operand a reader binds: packed `u32` lanes a narrow
-    // reader (a `Cast`, or a fused region that widens its input) widens, or the f16 lane a dense contraction that
-    // multiplies in f16 reads its weight in. The lane is the storage plan's (`bf16_const_lane`), which needs the
-    // whole graph, so it is decided here.
-    let const_lanes = if reads_narrow_operands(&eqn.op) || eqn.op.dense_weight().is_some() {
-        ConstLanes::of(g, views, eqn, target)
-    } else {
-        ConstLanes::default()
-    };
-    plan_eqn_views_impl(
-        g,
-        eqn,
-        &out_shape,
-        out_numel,
-        target,
-        views,
-        &const_lanes,
-        *limits,
-        pins,
-        npu,
-        output,
-    )
+/// The per-compile policy one equation's plan reads besides the graph and the target: the body limits, the pins a
+/// caller forces and what the output buffer holds.
+#[derive(Clone, Copy)]
+pub(crate) struct PlanPolicy<'a> {
+    pub(crate) limits: BodyLimits,
+    pub(crate) pins: Pins<'a>,
+    pub(crate) output: OutputBuffer,
+}
+
+/// Everything a per-op planner arm (`plan` of each family module) reads of the equation it plans, built once per
+/// equation by [`plan_eqn_policy`] and handed to every arm unchanged: the graph tables, the equation and its
+/// output facts, the strided `views`, the body `limits`, the `pins`, the constant `const_lanes` and what the
+/// output buffer holds. The device (`backend` and `caps`, or an AIE target) is the dispatch's and stays a
+/// separate argument, because the two target kinds differ in it and nothing else.
+#[derive(Clone, Copy)]
+pub(crate) struct PlanCtx<'a> {
+    pub(crate) g: GraphTables<'a>,
+    pub(crate) eqn: &'a Eqn,
+    pub(crate) out_shape: &'a [usize],
+    pub(crate) out_numel: usize,
+    pub(crate) odt: DType,
+    pub(crate) views: &'a Views,
+    pub(crate) limits: BodyLimits,
+    pub(crate) pins: Pins<'a>,
+    pub(crate) const_lanes: &'a ConstLanes,
+    pub(crate) output: OutputBuffer,
+}
+
+impl<'a> PlanCtx<'a> {
+    /// The context of `eqn` in `graph`: its output facts are the graph's own inferred ones (card 525 R469-019: no
+    /// entry point takes a caller-supplied shape that could disagree with them). `out_numel` saturates
+    /// ([`out_numel_saturating`]), so the real overflow diagnostic is the planner's own `BadShape`.
+    pub(crate) fn new(
+        graph: &'a Graph,
+        eqn: &'a Eqn,
+        views: &'a Views,
+        const_lanes: &'a ConstLanes,
+        policy: PlanPolicy<'a>,
+    ) -> Self {
+        let g = GraphTables::from(graph);
+        let aval = g.aval(eqn.out);
+        Self {
+            g,
+            eqn,
+            out_shape: &aval.shape,
+            out_numel: out_numel_saturating(&aval.shape),
+            odt: aval.dtype,
+            views,
+            limits: policy.limits,
+            pins: policy.pins,
+            const_lanes,
+            output: policy.output,
+        }
+    }
+
+    /// The refusal site of this equation on `device`, under this context's limits and pins.
+    pub(crate) fn site(&self, device: impl Into<poot_target::TargetId>) -> Site<'a> {
+        Site::new(self.g, self.eqn, device, self.limits).pinned(self.pins)
+    }
 }
 
 /// `numel(shape)` without the panic: a caller-supplied shape (R469-019: now always graph-derived, but
 /// `exact_i32_planner_rejects_static_numel_overflow` proves a value's `aval` can itself hold an
 /// out-of-range shape) can overflow `usize` on plain multiplication. Saturates instead, so the real
-/// overflow diagnostic is `plan_eqn_views_impl`'s own `checked_mul` scan over `out_shape` (a typed
+/// overflow diagnostic is `plan_gpu_eqn`'s own `checked_mul` scan over `out_shape` (a typed
 /// `PlanError::BadShape`), not a panic in the entry point that derives `out_numel` before that scan runs.
 fn out_numel_saturating(shape: &[usize]) -> usize {
     shape
@@ -635,54 +649,32 @@ fn out_numel_saturating(shape: &[usize]) -> usize {
         .max(1)
 }
 
-/// The per-equation planner entry over a [`Target`]: a GPU target runs the family dispatcher
-/// ([`plan_gpu_eqn`]), an AIE target the sequential-schedule one ([`plan_aie_eqn`]). `out_shape`/`out_numel`
-/// are the caller's already-derived
-/// [`Graph::aval`] of `eqn.out` (card 525 R469-019: no entry point takes a caller-supplied shape that
-/// could disagree with the graph's own inferred one). It reads only the value table, so it is not generic
-/// over the validation channel and is compiled once in this crate.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planner entry threads the graph, equation, output facts and target plus the per-compile policy (views, limits, pins, output) that the lowering dispatch hands each arm unchanged"
-)]
-pub(crate) fn plan_eqn_views_impl(
-    graph: &Graph,
+fn plan_eqn_policy(
+    g: &Graph,
     eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
     target: &Target,
     views: &Views,
-    const_lanes: &ConstLanes,
-    limits: BodyLimits,
-    pins: Pins,
+    policy: PlanPolicy<'_>,
     npu: Option<&dyn NpuLowering>,
-    output: OutputBuffer,
+    compiled: bool,
 ) -> Result<Planned, PlanError> {
-    let g = GraphTables::from(graph);
+    observe_plan(compiled);
+    // Card 1011 and POOT-1458: the lane of each BF16 const operand a reader binds: packed `u32` lanes a narrow
+    // reader (a `Cast`, or a fused region that widens its input) widens, or the f16 lane a dense contraction that
+    // multiplies in f16 reads its weight in. The lane is the storage plan's (`bf16_const_lane`), which needs the
+    // whole graph, so it is decided here.
+    let const_lanes = if reads_narrow_operands(&eqn.op) || eqn.op.dense_weight().is_some() {
+        ConstLanes::of(g, views, eqn, target)
+    } else {
+        ConstLanes::default()
+    };
+    let ctx = PlanCtx::new(g, eqn, views, &const_lanes, policy);
     let mut planned = match target {
-        Target::Gpu { backend, caps } => plan_gpu_eqn(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            *backend,
-            views,
-            caps,
-            const_lanes,
-            limits,
-            pins,
-            output,
-        ),
+        Target::Gpu { backend, caps } => plan_gpu_eqn(&ctx, *backend, caps),
         Target::Npu(NpuTarget::Aie { target, caps }) => plan_aie_eqn(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
+            &ctx,
             *target,
             caps,
-            views,
-            const_lanes,
-            limits,
             npu.ok_or(PlanError::NpuLoweringMissing {
                 target: (*target).into(),
             })?,
@@ -693,10 +685,11 @@ pub(crate) fn plan_eqn_views_impl(
             .ok_or(PlanError::NpuLoweringMissing {
                 target: (*target).into(),
             })?
-            .supports_eqn(graph, eqn, caps)
+            .supports_eqn(g, eqn, caps)
             .map(|()| Planned::graph())
-            .map_err(|missing| refusal_at(g, eqn, *target, missing)),
+            .map_err(|missing| refusal_at(ctx.g, eqn, *target, missing)),
     }?;
+    let out_numel = ctx.out_numel;
     if let Plan::Dispatches(dispatches) = &mut planned.plan {
         // The default weight is the output element count. A split attention weighs what its rows walk instead:
         // the runs share the flush unit by their key-value work, so a submit holds one budget's worth.
@@ -726,22 +719,20 @@ pub(crate) fn plan_eqn_views_impl(
 /// against the target's own limits. Every other family's lowering reads GPU capabilities ([`DeviceCaps`])
 /// and is refused with [`Capability::GpuOnly`]; a collective is a cut between stage programs on every
 /// target.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planner entry threads the graph, equation, output facts and target plus the per-compile policy (views, limits, pins, output) that the lowering dispatch hands each arm unchanged"
-)]
 fn plan_aie_eqn(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     target: AieTargetId,
     caps: &AieCaps,
-    views: &Views,
-    const_lanes: &ConstLanes,
-    limits: BodyLimits,
     npu: &dyn NpuLowering,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        odt,
+        limits,
+        ..
+    } = *ctx;
     let site = Site::new(g, eqn, target, limits);
     // An AIE core has no E4M3FN storage lane: refused before scalar type selection can reinterpret it.
     let touches_e4m3fn = g.aval(eqn.out).dtype == DType::E4M3FN
@@ -751,19 +742,8 @@ fn plan_aie_eqn(
     if touches_e4m3fn {
         return Err(site.refuse(Capability::E4m3Storage));
     }
-    let odt = g.aval(eqn.out).dtype;
     let planned = match &eqn.op {
-        elementwise_ops!() => elementwise::plan(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            Lowering::Aie(target),
-            views,
-            odt,
-            limits,
-            const_lanes,
-        )?,
+        elementwise_ops!() => elementwise::plan(ctx, Lowering::Aie(target))?,
         OpKind::Iota { .. } => return Err(site.refuse(Capability::UnfoldedIota)),
         side_output_ops!() => return Ok(plan_side_output(eqn)),
         movement_ops!() => movement::plan_serialized(g, eqn, out_shape, target, odt, limits)?,
@@ -882,43 +862,26 @@ pub(crate) fn operand_demand(g: GraphTables<'_>, eqn: &Eqn, position: usize) -> 
 /// A GPU target's per-equation planner body: one thin dispatch table. It runs the shared dtype/storage
 /// guards, routes each op family to its owned function and applies the shared launch-shaping postamble
 /// (`finalize`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planner entry threads the graph, equation, output facts and target plus the per-compile policy (views, limits, pins, output) that the lowering dispatch hands each arm unchanged"
-)]
 fn plan_gpu_eqn(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    views: &Views,
     caps: &DeviceCaps,
-    const_lanes: &ConstLanes,
-    limits: BodyLimits,
-    pins: Pins,
-    output: OutputBuffer,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        odt,
+        limits,
+        ..
+    } = *ctx;
     let site = Site::new(g, eqn, backend, limits);
     if matches!(eqn.op, imported_ops!()) {
         // Card 542a: a block-32 descriptor (the seven GGUF schemes `packed_block_float::
         // PACKED_LOWERING` admits) reaches here through the descriptor-driven lowering table.
-        let odt = g.aval(eqn.out).dtype;
-        return packed_dequant::plan(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            backend,
-            odt,
-            caps,
-            limits,
-            pins,
-            const_lanes,
-        );
+        return packed_dequant::plan(ctx, backend, caps);
     }
     let ids = value_ids(eqn);
-    let odt = g.aval(eqn.out).dtype;
     let dtypes = StorageDtypes {
         out: odt,
         reads_e4m3fn: ids.iter().any(|&id| g.aval(id).dtype == DType::E4M3FN),
@@ -948,90 +911,22 @@ fn plan_gpu_eqn(
         side_output_ops!() => return Ok(plan_side_output(eqn)),
         // The packed and MoE families run `finalize` at their own tail and return here directly; every
         // other family falls through to the `finalize` below. No arm returns a plan without it.
-        packed_ops!() => {
-            return packed::plan(
-                g,
-                eqn,
-                out_shape,
-                out_numel,
-                backend,
-                odt,
-                caps,
-                limits,
-                pins,
-                const_lanes,
-            );
-        }
-        moe_ops!() => {
-            return moe::plan(
-                g,
-                eqn,
-                out_shape,
-                out_numel,
-                backend,
-                views,
-                odt,
-                caps,
-                limits,
-                pins,
-                const_lanes,
-            );
-        }
-        elementwise_ops!() => elementwise::plan(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            Lowering::Gpu { backend, caps },
-            views,
-            odt,
-            limits,
-            const_lanes,
-        )?,
-        matmul_ops!() => matmul::plan(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            backend,
-            odt,
-            caps,
-            limits,
-            pins,
-            const_lanes,
-        )?,
+        packed_ops!() => return packed::plan(ctx, backend, caps),
+        moe_ops!() => return moe::plan(ctx, backend, caps),
+        elementwise_ops!() => elementwise::plan(ctx, Lowering::Gpu { backend, caps })?,
+        matmul_ops!() => matmul::plan(ctx, backend, caps)?,
         attention_ops!() => attention::plan(g, eqn, backend, caps, limits)?,
         scan_ops!() => scan::plan(g, eqn, backend, caps, limits)?,
         block_top_k_ops!() => block_top_k::plan(g, eqn, backend, caps, limits)?,
         stable_rank_ops!() => stable_rank::plan(g, eqn, backend, caps, limits)?,
-        cast_ops!() => cast::plan(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            backend,
-            caps,
-            limits,
-            const_lanes.packed(0),
-        )?,
-        movement_ops!() => movement::plan(
-            g, eqn, out_shape, out_numel, backend, views, odt, caps, limits, output,
-        )?,
-        sampling_ops!() => sampling::plan(g, eqn, out_shape, out_numel, backend, odt, caps)?,
+        cast_ops!() => cast::plan(ctx, backend, caps)?,
+        movement_ops!() => movement::plan(ctx, backend, caps)?,
+        sampling_ops!() => sampling::plan(ctx, backend, caps)?,
         imported_ops!() => {
             unreachable!("refused above: imported ops never enter the generic planner")
         }
     };
-    finalize(
-        &mut planned,
-        g,
-        eqn,
-        out_shape,
-        out_numel,
-        backend,
-        odt,
-        caps,
-    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
 }
 

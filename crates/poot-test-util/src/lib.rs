@@ -708,16 +708,20 @@ mod tests {
 
     #[test]
     fn a_missing_prerequisite_is_a_skip_unless_models_are_required() {
-        missing_prerequisite_with(env(&[]), &"llama-perplexity is not on PATH");
+        missing_prerequisite_with(
+            env(&[]),
+            &"llama-perplexity d812350 is not available (POOT_LLAMA_CPP_DIR is unset)",
+        );
         let message = panic_message(|| {
             missing_prerequisite_with(
                 env(&[("POOT_REQUIRE_MODELS", "1")]),
-                &"llama-perplexity is not on PATH",
+                &"llama-perplexity d812350 is not available (POOT_LLAMA_CPP_DIR is unset)",
             );
         });
         assert!(
-            message.contains("llama-perplexity is not on PATH")
-                && message.contains("POOT_REQUIRE_MODELS=1"),
+            message.contains(
+                "llama-perplexity d812350 is not available (POOT_LLAMA_CPP_DIR is unset)"
+            ) && message.contains("POOT_REQUIRE_MODELS=1"),
             "the panic names the prerequisite and the requirement, got: {message}"
         );
     }

@@ -51,9 +51,7 @@ pub use handle::{
     ArtifactMismatch, CompiledArtifact, NoBodyTarget, NotAByteTarget, compile_kernel,
     kernel_handle, try_arg_schema,
 };
-pub use kernel::{
-    ArgSchema, CompiledKernel, KernelArgError, KernelCode, check_element_schema, check_kernel_args,
-};
+pub use kernel::{ArgSchema, CompiledKernel, KernelArgError, KernelCode, check_element_schema};
 use poot_target::AmdArch;
 pub use spirv_postprocess::NoContractionError;
 

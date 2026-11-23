@@ -284,7 +284,7 @@ pub(crate) fn check_device_args(
         .map(|b| b.element())
         .chain(std::iter::once(out.element()))
         .collect();
-    poot_codegen::check_kernel_args(kernel, &elements)?;
+    poot_codegen::check_element_schema(kernel.args(), &elements)?;
     Ok(())
 }
 
@@ -295,54 +295,72 @@ pub(crate) fn check_kernel_buffer_args(
     buffers: &[KernelBuffer],
 ) -> Result<(), RuntimeError> {
     let elements: Vec<ElementKind> = buffers.iter().map(KernelBuffer::element).collect();
-    poot_codegen::check_kernel_args(kernel, &elements)?;
+    poot_codegen::check_element_schema(kernel.args(), &elements)?;
     Ok(())
 }
 
-/// Validate a partial write's range against `buf`'s allocated byte capacity (card 527 review G2): the
-/// same shared range check ROCm/PTX already run before every `write_*_at` (`poot_runtime_common::checked_copy_range`),
-/// never requesting a whole-buffer match (`write_*_at` writes a sub-range by design). `element_bytes` is
-/// the caller's own unit - 4 for the typed f32/i32 writers, 1 for [`Context::write_le_bytes_at`]'s raw
-/// byte offset - and the byte capacity is always computed from `buf`'s own recorded element width, not a
-/// hardcoded lane size: `write_le_bytes_at` runs against both `f32()`- and `i32()`-tagged buffers (both
-/// 4-byte elements today), and this stays correct even for a narrower element width.
-pub(crate) fn checked_write_range(
-    op: &'static str,
-    buf: &DeviceBuffer,
-    element_offset: usize,
-    elements: usize,
-    element_bytes: usize,
-) -> Result<(), RuntimeError> {
-    let byte_capacity = buf.elem_count * buf.storage().element().byte_width();
-    poot_runtime_common::checked_copy_range(
-        element_offset,
-        elements,
-        element_bytes,
-        false,
-        buf.elem_count,
-        byte_capacity,
-    )
-    .map(|_| ())
-    .map_err(|error| match error {
-        poot_runtime_common::CopyRangeError::SizeMismatch { .. } => {
-            unreachable!("checked_write_range never requests a whole-buffer match")
+impl poot_runtime_common::CopyErrors for RuntimeError {
+    fn byte_size_overflow(op: &'static str, elements: usize, element_bytes: usize) -> Self {
+        Self::ByteSizeOverflow {
+            op,
+            elements,
+            element_bytes,
         }
-        poot_runtime_common::CopyRangeError::RangeOverflow => RuntimeError::RangeOverflow {
+    }
+
+    fn representation_mismatch(
+        op: &'static str,
+        expected: BufferStorage,
+        actual: BufferStorage,
+    ) -> Self {
+        Self::RepresentationMismatch {
+            op,
+            expected,
+            actual,
+        }
+    }
+
+    fn size_mismatch(op: &'static str, have: usize, got: usize) -> Self {
+        Self::SizeMismatch { op, have, got }
+    }
+
+    fn range_overflow(op: &'static str, element_offset: usize, elements: usize) -> Self {
+        Self::RangeOverflow {
             op,
             element_offset,
             elements,
-        },
-        poot_runtime_common::CopyRangeError::RangeOutOfBounds {
-            byte_offset,
-            byte_end,
-            byte_capacity,
-        } => RuntimeError::RangeOutOfBounds {
+        }
+    }
+
+    fn range_out_of_bounds(
+        op: &'static str,
+        byte_offset: usize,
+        byte_end: usize,
+        byte_capacity: usize,
+    ) -> Self {
+        Self::RangeOutOfBounds {
             op,
             byte_offset,
             byte_end,
             byte_capacity,
-        },
-    })
+        }
+    }
+}
+
+impl poot_runtime_common::CopyTarget for DeviceBuffer {
+    type Error = RuntimeError;
+
+    fn storage(&self) -> BufferStorage {
+        self.storage
+    }
+
+    fn elem_count(&self) -> usize {
+        self.elem_count
+    }
+
+    fn byte_capacity(&self) -> usize {
+        self.elem_count * self.storage.element().byte_width()
+    }
 }
 
 #[cfg(test)]

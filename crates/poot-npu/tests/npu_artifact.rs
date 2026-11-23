@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use poot_codegen::{KernelCache, Target, Toolchain};
-use poot_codegen::{KernelCode, check_kernel_args};
+use poot_codegen::{KernelCode, check_element_schema};
 use poot_npu::AieLinkRecipe;
 use poot_npu::aie_kernel_handle;
 use poot_npu::test_support::single_tile_recipe;
@@ -197,7 +197,7 @@ impl FakeLoader {
             return Err(LoadRefusal::NotAie);
         };
         let elements: Vec<ElementKind> = bound.iter().map(|b| b.storage.element()).collect();
-        check_kernel_args(kernel, &elements).map_err(LoadRefusal::Schema)?;
+        check_element_schema(kernel.args(), &elements).map_err(LoadRefusal::Schema)?;
         check_aie_bindings(artifact, bound).map_err(LoadRefusal::Bind)?;
         self.xrt_loads += 1;
         Ok(())

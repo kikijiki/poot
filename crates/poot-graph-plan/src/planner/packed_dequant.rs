@@ -20,8 +20,7 @@ use super::{
     BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedRegion,
     KernelRequest, OpKind, PackedRequest, PlanError, Planned, matmul, value_ids,
 };
-use crate::dtype_widen::ConstLanes;
-use crate::planner::{GraphTables, finalize};
+use crate::planner::{GraphTables, PlanCtx, finalize};
 use crate::predicates::{IndexedRows, gemv_wins, packed_contraction_m_per_block};
 use crate::refusal::{Pins, Site};
 use poot_graph_ir::{ContractionRows, ExpertRows, OperandPrecision};
@@ -34,48 +33,22 @@ use poot_target::{Backend, DeviceCaps};
 /// Plan one imported packed equation. A descriptor card 542a's table does not admit for this op is
 /// refused with `Capability::PackedLowering`; a standalone `PackedDequant`, which no kernel lowers, with
 /// `Capability::ImportedKernelPlanning`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    pins: Pins,
-    const_lanes: &ConstLanes,
 ) -> Result<Planned, PlanError> {
-    match &eqn.op {
+    match &ctx.eqn.op {
         // No standalone dequantize kernel exists: a `PackedDequant` that no contraction or row gather claims is
         // refused by `compile`'s escape gate, and one that reaches planning is the same by-name refusal.
         OpKind::PackedDequant { .. } => {
-            Err(Site::new(g, eqn, backend, limits).refuse(Capability::ImportedKernelPlanning))
+            Err(ctx.site(backend).refuse(Capability::ImportedKernelPlanning))
         }
         OpKind::PackedContraction {
             descriptor,
             rows,
             precision,
-        } => try_plan_contraction(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            backend,
-            odt,
-            caps,
-            limits,
-            pins,
-            *descriptor,
-            *rows,
-            *precision,
-            None,
-            const_lanes,
-        ),
+        } => try_plan_contraction(ctx, backend, caps, *descriptor, *rows, *precision, None),
         // A packed contraction followed by its pointwise epilogue (`fuse_contraction_epilogues`): the same
         // Gemv as above with the epilogue applied to each column's sum before its store.
         OpKind::ContractionEpilogue {
@@ -87,32 +60,17 @@ pub(super) fn plan(
                 },
             region,
         } => try_plan_contraction(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
+            ctx,
             backend,
-            odt,
             caps,
-            limits,
-            pins,
             *descriptor,
             *rows,
             *precision,
             Some(region),
-            const_lanes,
         ),
-        OpKind::PackedRowGather { descriptor } => try_plan_row_gather(
-            g,
-            eqn,
-            out_shape,
-            out_numel,
-            backend,
-            odt,
-            caps,
-            limits,
-            *descriptor,
-        ),
+        OpKind::PackedRowGather { descriptor } => {
+            try_plan_row_gather(ctx, backend, caps, *descriptor)
+        }
         _ => unreachable!("plan is called only for imported_ops!()"),
     }
 }
@@ -120,21 +78,19 @@ pub(super) fn plan(
 /// `out[.., :] = decode(ids[..], :)`: the `PackedRowGather` equation (quantized token
 /// embeddings). Params `(words, ids, metadata, out)` - `eqn.inputs` is the one `Blocks` carrier then
 /// the row ids, bound to kernel params 1..=n in that order; one thread per output element.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 fn try_plan_row_gather(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
     descriptor: poot_quant::PackedWeight,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_numel,
+        limits,
+        ..
+    } = *ctx;
     let site = Site::new(g, eqn, backend, limits);
     let format = crate::packed_block_float::admit_packed(
         crate::packed_block_float::PACKED_LOWERING,
@@ -168,16 +124,7 @@ fn try_plan_row_gather(
         backend,
         caps,
     )?;
-    finalize(
-        &mut planned,
-        g,
-        eqn,
-        out_shape,
-        out_numel,
-        backend,
-        odt,
-        caps,
-    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
 }
 
@@ -211,27 +158,19 @@ fn try_plan_row_gather(
 /// `DispatchSizeOverflow` naming the equation, before any dispatch - no widening ever touches this arm
 /// (a packed contraction request owns its launch, `LaunchOwnership::OwnsLaunch`), since widening the baked
 /// 64-lane workgroup would corrupt the fixed-size LDS tile regardless of the grid.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 fn try_plan_contraction(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    pins: Pins,
     descriptor: poot_quant::PackedWeight,
     rows: ContractionRows,
     precision: OperandPrecision,
     epilogue: Option<&FusedRegion>,
-    const_lanes: &ConstLanes,
 ) -> Result<Planned, PlanError> {
-    let site = Site::new(g, eqn, backend, limits).pinned(pins);
+    let PlanCtx {
+        g, eqn, out_numel, ..
+    } = *ctx;
+    let site = ctx.site(backend);
     let format = crate::packed_block_float::admit_packed(
         crate::packed_block_float::PACKED_LOWERING,
         descriptor,
@@ -302,8 +241,7 @@ fn try_plan_contraction(
         // epilogue), so the fuse rule forms one over every packed head (`epilogue_head_lowers`).
         Some(region) => Some(matmul::epilogue_of(
             site,
-            g,
-            eqn,
+            ctx,
             ContractionHead::Packed {
                 descriptor,
                 rows,
@@ -311,9 +249,6 @@ fn try_plan_contraction(
             }
             .operands(),
             region,
-            out_shape,
-            odt,
-            const_lanes,
             // Only the dense tiled body stores a narrowed output (POOT-1448).
             false,
         )?),
@@ -375,16 +310,7 @@ fn try_plan_contraction(
                 .collect::<Result<Vec<_>, _>>()?,
         )?,
     };
-    finalize(
-        &mut planned,
-        g,
-        eqn,
-        out_shape,
-        out_numel,
-        backend,
-        odt,
-        caps,
-    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
 }
 

@@ -248,10 +248,9 @@ fn element_kinds_compatible(expected: ElementKind, actual: ElementKind) -> bool 
 /// `schema`: the one release-build check every dispatch, launch, load and replay entry point named in card
 /// 608 runs before any submission. Shared so no runtime re-derives its own count/element comparison.
 ///
-/// This is the schema-only half of [`check_kernel_args`], for a caller that only has a `&[ArgSchema]` (card
-/// 608): ROCm's `KernelHandle`/`HsacoModule` carry the schema copied out of the
-/// `CompiledKernel` `load_hsaco` received, since a ROCm dispatch's kernarg segment is one opaque byte blob
-/// by the time it reaches `RocmContext::dispatch`, with no `CompiledKernel` to ask.
+/// A caller holding a `CompiledKernel` passes `kernel.args()`; ROCm's `KernelHandle`/`HsacoModule` carry the
+/// schema copied out of the `CompiledKernel` `load_hsaco` received, since a ROCm dispatch's kernarg segment is one
+/// opaque byte blob by the time it reaches `RocmContext::dispatch`, with no `CompiledKernel` to ask.
 pub fn check_element_schema(
     schema: &[ArgSchema],
     elements: &[ElementKind],
@@ -274,15 +273,6 @@ pub fn check_element_schema(
     Ok(())
 }
 
-/// Check `elements` (one native [`ElementKind`] per bound buffer, in binding order) against `kernel`'s
-/// argument schema. See [`check_element_schema`] for the comparison itself.
-pub fn check_kernel_args(
-    kernel: &CompiledKernel,
-    elements: &[ElementKind],
-) -> Result<(), KernelArgError> {
-    check_element_schema(kernel.args(), elements)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,46 +284,20 @@ mod tests {
             .collect()
     }
 
-    fn kernel(args: Box<[ArgSchema]>) -> CompiledKernel {
-        // SAFETY: test-only kernel; never dispatched, only used to check the schema comparison.
-        unsafe {
-            CompiledKernel::new(
-                TargetId::Gpu(poot_target::Backend::SpirvVulkan),
-                "main",
-                KernelCode::SpirvWords(Box::new([])),
-                args,
-                false,
-            )
-        }
-    }
-
-    /// `check_kernel_args` is a thin wrapper over `check_element_schema(kernel.args(), ..)` (card 608): a caller with only a bare schema, not a whole `CompiledKernel` (ROCm's
-    /// `KernelHandle`), gets the identical count/width comparison.
-    #[test]
-    fn check_element_schema_matches_check_kernel_args_on_the_same_schema() {
-        let schema = schema(&[ElementKind::F32, ElementKind::Bf16]);
-        let k = kernel(schema.clone());
-        let elements = [ElementKind::F32, ElementKind::F16];
-        assert_eq!(
-            check_element_schema(&schema, &elements),
-            check_kernel_args(&k, &elements)
-        );
-    }
-
     #[test]
     fn matching_elements_pass() {
-        let k = kernel(schema(&[ElementKind::F32, ElementKind::I32]));
+        let schema = schema(&[ElementKind::F32, ElementKind::I32]);
         assert_eq!(
-            check_kernel_args(&k, &[ElementKind::F32, ElementKind::I32]),
+            check_element_schema(&schema, &[ElementKind::F32, ElementKind::I32]),
             Ok(())
         );
     }
 
     #[test]
     fn fewer_buffers_than_schema_is_a_count_error() {
-        let k = kernel(schema(&[ElementKind::F32, ElementKind::F32]));
+        let schema = schema(&[ElementKind::F32, ElementKind::F32]);
         assert_eq!(
-            check_kernel_args(&k, &[ElementKind::F32]),
+            check_element_schema(&schema, &[ElementKind::F32]),
             Err(KernelArgError::Count {
                 expected: 2,
                 actual: 1
@@ -346,18 +310,18 @@ mod tests {
     /// different WIDTH is a schema violation (see `wrong_element_kind_is_reported_at_its_index`).
     #[test]
     fn same_width_f32_and_i32_are_interchangeable() {
-        let k = kernel(schema(&[ElementKind::F32, ElementKind::I32]));
+        let schema = schema(&[ElementKind::F32, ElementKind::I32]);
         assert_eq!(
-            check_kernel_args(&k, &[ElementKind::I32, ElementKind::F32]),
+            check_element_schema(&schema, &[ElementKind::I32, ElementKind::F32]),
             Ok(())
         );
     }
 
     #[test]
     fn wrong_element_kind_is_reported_at_its_index() {
-        let k = kernel(schema(&[ElementKind::F32, ElementKind::I32]));
+        let schema = schema(&[ElementKind::F32, ElementKind::I32]);
         assert_eq!(
-            check_kernel_args(&k, &[ElementKind::F32, ElementKind::Bf16]),
+            check_element_schema(&schema, &[ElementKind::F32, ElementKind::Bf16]),
             Err(KernelArgError::ElementKind {
                 index: 1,
                 expected: ElementKind::I32,

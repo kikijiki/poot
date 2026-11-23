@@ -24,6 +24,7 @@ poot-rocm-runtime	publication::tests::pcie_device_ring_fences_each_chunk_between
 poot-rocm-runtime	publication::tests::single_packet_dispatch_orders_body_then_fence_then_header_then_doorbell	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	publication::tests::unknown_ring_or_device_link_rejects_before_reservation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	publication::tests::unsupported_pcie_host_rejects_before_reservation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
+poot-rocm-runtime	queue::tests::a_failed_first_registration_is_reported_and_retried	pure registration bookkeeping over a fake registrar: needs no device, and runs under `just test` (model-free)
 poot-rocm-runtime	tests::a_transfer_into_a_pool_is_a_host_write_exactly_when_the_pool_is_host_memory	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::allocation_arithmetic_is_checked_before_native_allocation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::allocation_layout_accepts_an_element_count_past_u32	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`

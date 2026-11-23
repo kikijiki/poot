@@ -294,7 +294,7 @@ fn in_place_write_launches(program: &Program) -> Vec<(u128, u64)> {
 /// Mutation: plan a donated `DynamicUpdateSlice` with the copy form (in `plan_graph`'s update phase, add
 /// `&& eqn.out != eqn.out` to the `state_commit.inplace` test); each write launches one thread per cache element
 /// and the row goes red with "SpirvVulkan: a KV append's launch depends on the cache capacity" (263168 threads
-/// per append at capacity 256, 8520704 at 8320). Dropping `in_place_work` in `plan_eqn_views_impl` (the weight
+/// per append at capacity 256, 8520704 at 8320). Dropping `in_place_work` in `plan_eqn_policy` (the weight
 /// falls back to the output element count) fails the weight row the same way.
 #[test]
 fn a_decode_steps_kv_appends_launch_independently_of_the_cache_capacity() {

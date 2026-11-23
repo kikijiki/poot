@@ -89,7 +89,6 @@ poot-codegen	poot-codegen	model-free	handle::tests::ptx_and_rocm_entry_points_ar
 poot-codegen	poot-codegen	model-free	handle::tests::schema_mismatch_from_a_wrong_element_kind_is_reported_by_index
 poot-codegen	poot-codegen	model-free	handle::tests::spirv_artifact_bytes_must_be_word_aligned
 poot-codegen	poot-codegen	model-free	handle::tests::the_aie_core_target_is_not_a_byte_artifact_target
-poot-codegen	poot-codegen	model-free	kernel::tests::check_element_schema_matches_check_kernel_args_on_the_same_schema
 poot-codegen	poot-codegen	model-free	kernel::tests::fewer_buffers_than_schema_is_a_count_error
 poot-codegen	poot-codegen	model-free	kernel::tests::matching_elements_pass
 poot-codegen	poot-codegen	model-free	kernel::tests::same_width_f32_and_i32_are_interchangeable
@@ -2610,6 +2609,10 @@ poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::gate_tests::a_clamped_ta
 poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::gate_tests::a_nan_logit_fails_the_gate
 poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::gate_tests::a_perturbed_distribution_fails_each_threshold
 poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::gate_tests::poot_reproducing_the_reference_passes_the_gate
+poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::reference_build_tests::a_binary_that_does_not_say_how_it_was_built_is_refused
+poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::reference_build_tests::another_compiler_is_named
+poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::reference_build_tests::another_isa_is_named
+poot-llm	poot-llm	model-free	driver::llamacpp_kl_tests::reference_build_tests::the_recorded_compiler_and_isa_pass
 poot-llm	poot-llm	model-free	driver::lora::tests::a_bf16_adapter_is_stacked_and_planned_as_bf16
 poot-llm	poot-llm	model-free	driver::lora::tests::a_generations_weights_share_the_base_entries_and_add_the_stack
 poot-llm	poot-llm	model-free	driver::lora::tests::a_module_the_model_lacks_or_a_factor_that_does_not_fit_is_a_typed_refusal
@@ -4871,6 +4874,7 @@ poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::pcie_device_r
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::single_packet_dispatch_orders_body_then_fence_then_header_then_doorbell
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::unknown_ring_or_device_link_rejects_before_reservation
 poot-rocm-runtime	poot-rocm-runtime	model-free	publication::tests::unsupported_pcie_host_rejects_before_reservation
+poot-rocm-runtime	poot-rocm-runtime	model-free	queue::tests::a_failed_first_registration_is_reported_and_retried
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::a_transfer_into_a_pool_is_a_host_write_exactly_when_the_pool_is_host_memory
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::allocation_arithmetic_is_checked_before_native_allocation
 poot-rocm-runtime	poot-rocm-runtime	model-free	tests::allocation_layout_accepts_an_element_count_past_u32
@@ -4921,6 +4925,8 @@ poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::fail_if_r
 poot-runtime-common	poot-runtime-common	model-free	dl::tests::a_missing_library_reports_the_loader_message
 poot-runtime-common	poot-runtime-common	model-free	dl::tests::open_first_reports_the_last_loader_message_when_none_loads
 poot-runtime-common	poot-runtime-common	model-free	dl::tests::open_first_skips_a_missing_name_and_resolves_a_symbol
+poot-runtime-common	poot-runtime-common	model-free	dl::tests::symbol_fn_refuses_a_type_that_is_not_pointer_sized
+poot-runtime-common	poot-runtime-common	model-free	dl::tests::symbol_fn_resolves_a_callable_function_pointer
 poot-runtime-common	poot-runtime-common	model-free	memory::tests::a_forgotten_guard_leaves_the_allocation_charged
 poot-runtime-common	poot-runtime-common	model-free	memory::tests::clones_share_the_same_counters
 poot-runtime-common	poot-runtime-common	model-free	memory::tests::record_alloc_bumps_live_peak_and_count

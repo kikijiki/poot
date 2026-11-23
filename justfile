@@ -48,6 +48,15 @@ nextest := "cargo nextest run --no-tests=fail --no-fail-fast --lib --bins --test
 # printed; the checkpoint lanes also set POOT_REQUIRE_MODELS=1, which makes a missing model a failure.
 models_dir := env("POOT_MODELS_DIR", home_directory() / "models")
 
+# The directory of pinned llama.cpp builds the llamacpp_* rows score against: one `<commit>/bin/llama-perplexity`
+# per commit a row pins (cd959ba, d812350), built by scripts/build-llamacpp.sh. Rows find the binary only through
+# POOT_LLAMA_CPP_DIR (never PATH: one binary cannot be both commits), so the checkpoint lanes set it here.
+llama_cpp_dir := env("POOT_LLAMA_CPP_DIR", home_directory() / ".local/share/poot-tools/llama.cpp")
+
+# The llamacpp-dump tool the layer-bisect rows run (scripts/llamacpp-dump/build.sh, which builds it from the
+# llama.cpp source flake.lock pins); the checkpoint lanes pass it as LLAMACPP_DUMP.
+llamacpp_dump := env("LLAMACPP_DUMP", home_directory() / ".cache/poot/llamacpp-dump/llamacpp-dump")
+
 # The default lane covers every workspace package except those that need a device (`gate_policy` in
 # scripts/test-model-free.sh names each package and, for an excluded one, why), then runs doctests. Devices
 # are hidden and required in it, so a test that reaches for one fails. Tests that need a checkpoint or a
@@ -317,7 +326,7 @@ test-checkpoint:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin checkpoint {{results}}/lane-checkpoint/results.xml
     status=0; \
-    POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+    POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile lane-checkpoint --run-ignored all -p poot-llm -p poot-load -p poot-models -p poot-serve \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint)" || status=$?; \
     scripts/check-required-cases.py check checkpoint {{results}}/lane-checkpoint/results.xml || status=$?; \
@@ -329,7 +338,7 @@ test-checkpoint-large:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin checkpoint-large {{results}}/lane-checkpoint-large/results.xml
     status=0; \
-    POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+    POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile lane-checkpoint-large --run-ignored all -p poot-llm -p poot-load -p poot-models \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-large)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-large {{results}}/lane-checkpoint-large/results.xml || status=$?; \
@@ -341,7 +350,7 @@ test-checkpoint-wgpu:
     scripts/check-required-cases.py begin checkpoint-wgpu {{results}}/device-checkpoint-wgpu/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_WGPU \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-wgpu --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-wgpu)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-wgpu {{results}}/device-checkpoint-wgpu/results.xml || status=$?; \
@@ -353,7 +362,7 @@ test-checkpoint-rocm:
     scripts/check-required-cases.py begin checkpoint-rocm {{results}}/device-checkpoint-rocm/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_ROCM \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-rocm --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-rocm)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-rocm {{results}}/device-checkpoint-rocm/results.xml || status=$?; \
@@ -365,7 +374,7 @@ test-checkpoint-ptx:
     scripts/check-required-cases.py begin checkpoint-ptx {{results}}/device-checkpoint-ptx/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_PTX \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-ptx --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-ptx)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-ptx {{results}}/device-checkpoint-ptx/results.xml || status=$?; \
@@ -377,7 +386,7 @@ test-checkpoint-vulkan:
     scripts/check-required-cases.py begin checkpoint-vulkan {{results}}/device-checkpoint-vulkan/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_VULKAN \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-vulkan --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-vulkan)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-vulkan {{results}}/device-checkpoint-vulkan/results.xml || status=$?; \
@@ -389,7 +398,7 @@ test-checkpoint-large-wgpu:
     scripts/check-required-cases.py begin checkpoint-large-wgpu {{results}}/device-checkpoint-large-wgpu/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_WGPU \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-large-wgpu --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-large-wgpu)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-large-wgpu {{results}}/device-checkpoint-large-wgpu/results.xml || status=$?; \
@@ -401,7 +410,7 @@ test-checkpoint-large-rocm:
     scripts/check-required-cases.py begin checkpoint-large-rocm {{results}}/device-checkpoint-large-rocm/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_ROCM \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-large-rocm --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-large-rocm)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-large-rocm {{results}}/device-checkpoint-large-rocm/results.xml || status=$?; \
@@ -413,7 +422,7 @@ test-checkpoint-large-ptx:
     scripts/check-required-cases.py begin checkpoint-large-ptx {{results}}/device-checkpoint-large-ptx/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_PTX \
-        env POOT_MODELS_DIR={{models_dir}} POOT_REQUIRE_MODELS=1 \
+        env POOT_MODELS_DIR={{models_dir}} POOT_LLAMA_CPP_DIR={{llama_cpp_dir}} LLAMACPP_DUMP={{llamacpp_dump}} POOT_REQUIRE_MODELS=1 \
         {{nextest}} --profile device-checkpoint-large-ptx --run-ignored all -p poot-llm \
         -E "$(scripts/check-lane-coverage.py --lane-filter checkpoint-large-ptx)" || status=$?; \
     scripts/check-required-cases.py check checkpoint-large-ptx {{results}}/device-checkpoint-large-ptx/results.xml || status=$?; \

@@ -153,6 +153,28 @@ pub enum RuntimeError {
         /// The storage contract the buffer actually carries.
         actual: BufferStorage,
     },
+    /// An element count times its element width overflowed `usize` before an allocation
+    /// ([`poot_runtime_common::CopyErrors::byte_size_overflow`]).
+    #[error("{op} byte size overflow: {elements} elements of {element_bytes} bytes")]
+    ByteSizeOverflow {
+        /// The entry point that refused, for the message.
+        op: &'static str,
+        /// The element count asked for.
+        elements: usize,
+        /// The element width in bytes.
+        element_bytes: usize,
+    },
+    /// A whole-buffer transfer had the wrong logical element count
+    /// ([`poot_runtime_common::CopyErrors::size_mismatch`]).
+    #[error("{op} expected {have} elements, got {got}")]
+    SizeMismatch {
+        /// The transfer entry point that refused, for the message.
+        op: &'static str,
+        /// The buffer's logical element count.
+        have: usize,
+        /// The element count the caller asked to copy.
+        got: usize,
+    },
     /// A checked byte range exceeded the buffer's byte capacity (card 527 review G2: a release check on
     /// every partial write, mirroring ROCm/PTX's `RangeOutOfBounds`).
     #[error(

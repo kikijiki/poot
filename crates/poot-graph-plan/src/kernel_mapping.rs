@@ -5,7 +5,7 @@
 //! generated and imported kernels alike are checked against the measured [`DeviceCaps`] by
 //! [`validate_kernel_resources`], so no plan that cannot run reaches a loader.
 
-use crate::planner::Planned;
+use crate::planner::{PlanCtx, Planned};
 use crate::predicates::GraphTables;
 use crate::refusal::{FusedStepGap, Site, refusal_at};
 use crate::types::DispatchPlanError;
@@ -238,24 +238,16 @@ pub(crate) fn map_unary(site: Site<'_>, op: GUnOp) -> Result<kg::FusedScalarOp, 
 /// The one GPU finalizer: check the launch of `planned` is the one its choice declared, then check every kernel it dispatches against
 /// `caps`. Takes the plan by `&mut` so the launch-owning families run it at their own tail while the
 /// dispatcher runs it after its match. An AIE target finalizes through [`finalize_aie`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planned dispatch plus the equation's output facts and the device context, each borrowed from a different owner at the call site"
-)]
 pub(crate) fn finalize(
     planned: &mut Planned,
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
 ) -> Result<(), PlanError> {
-    check_operand_bindings(planned, eqn)?;
+    check_operand_bindings(planned, ctx.eqn)?;
     check_launch_ownership(planned, backend)?;
-    check_e4m3_dispatch_ceiling(planned, g, eqn, out_shape, out_numel, backend, odt, caps)?;
-    validate_planned_resources(planned, g, eqn, backend, caps)
+    check_e4m3_dispatch_ceiling(planned, ctx, backend, caps)?;
+    validate_planned_resources(planned, ctx.g, ctx.eqn, backend, caps)
 }
 
 /// The AIE finalizer. An AIE core runs one sequential loop. Its schedule was chosen at generation (the
@@ -399,20 +391,20 @@ fn check_launch_ownership(planned: &Planned, backend: Backend) -> Result<(), Pla
 }
 
 /// The typed E4M3FN packed-dispatch ceiling check.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the planned dispatch plus the equation's output facts and the device context, each borrowed from a different owner at the call site"
-)]
 fn check_e4m3_dispatch_ceiling(
     planned: &Planned,
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
 ) -> Result<(), PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        odt,
+        ..
+    } = *ctx;
     let plan = &planned.plan;
     let ids = value_ids(eqn);
     let has_e4m3fn_input = ids.iter().any(|&id| g.aval(id).dtype == DType::E4M3FN);

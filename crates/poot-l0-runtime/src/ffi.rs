@@ -338,20 +338,14 @@ macro_rules! level_zero_functions {
             unsafe fn resolve(lib: &Library) -> Result<Self, L0Error> {
                 Ok(Funcs {
                     $( $(#[$meta])* $field: {
-                        let symbol = lib
-                            .symbol(
-                                CStr::from_bytes_with_nul(concat!($symbol, "\0").as_bytes())
-                                    .expect("a symbol literal has no interior NUL"),
-                            )
-                            .ok_or(L0Error::MissingSymbol($symbol))?;
+                        let name = CStr::from_bytes_with_nul(concat!($symbol, "\0").as_bytes())
+                            .expect("a symbol literal has no interior NUL");
                         // SAFETY: the caller vouches that the loader exports `$symbol` with this C
-                        // signature; a function pointer and a data pointer have the same size here.
+                        // signature.
                         unsafe {
-                            std::mem::transmute::<
-                                *mut c_void,
-                                unsafe extern "C" fn($( $arg ),*) -> ZeResult,
-                            >(symbol)
+                            lib.symbol_fn::<unsafe extern "C" fn($( $arg ),*) -> ZeResult>(name)
                         }
+                        .ok_or(L0Error::MissingSymbol($symbol))?
                     }, )*
                 })
             }

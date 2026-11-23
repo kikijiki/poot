@@ -205,6 +205,9 @@ pub(crate) unsafe extern "C" fn queue_error_callback(
 /// The contexts a system event can concern: each live context's GPU agent and its poison state.
 static LIVE_CONTEXTS: Mutex<Vec<(u64, Weak<PoisonState>)>> = Mutex::new(Vec::new());
 
+/// Whether this process's one HSA system event handler is installed.
+static HANDLER_INSTALLED: Mutex<bool> = Mutex::new(false);
+
 /// Make `poison` receive the faults of the GPU `agent` and ensure the process's one HSA system event
 /// handler is installed. Without a handler ROCr aborts the process on a GPU memory fault.
 pub(crate) fn watch_agent_faults(
@@ -219,14 +222,37 @@ pub(crate) fn watch_agent_faults(
         live.retain(|(_, state)| state.strong_count() > 0);
         live.push((agent.handle, poison.downgrade()));
     }
-    // SAFETY: `system_event_handler` matches the callback type and stays valid as long as the library
-    // is loaded; the data pointer is unused.
-    let status = unsafe {
-        (funcs.hsa_amd_register_system_event_handler)(system_event_handler, std::ptr::null_mut())
-    };
-    // HSA reports a second registration as the generic `HSA_STATUS_ERROR`. This crate is the only
-    // registrant and its handler serves every context, so the handler is already installed.
-    if status == HSA_STATUS_SUCCESS || status == bindings::HSA_STATUS_ERROR {
+    install_once(&HANDLER_INSTALLED, || {
+        // SAFETY: `system_event_handler` matches the callback type and stays valid as long as the library
+        // is loaded; the data pointer is unused.
+        unsafe {
+            (funcs.hsa_amd_register_system_event_handler)(
+                system_event_handler,
+                std::ptr::null_mut(),
+            )
+        }
+    })
+}
+
+/// Run `register` unless `installed` says an earlier call succeeded, and record its success.
+///
+/// HSA reports a second registration as the generic `HSA_STATUS_ERROR`, which a real first-registration failure
+/// shares, so the status cannot say which it is. This crate is the only registrant and its one handler serves every
+/// context: the lock makes the first call the only one that registers, and a failure is reported (and retried by
+/// the next context) rather than read as "already installed".
+fn install_once(
+    installed: &Mutex<bool>,
+    register: impl FnOnce() -> hsa_status_t,
+) -> Result<(), RocmError> {
+    let mut installed = installed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *installed {
+        return Ok(());
+    }
+    let status = register();
+    if status == HSA_STATUS_SUCCESS {
+        *installed = true;
         Ok(())
     } else {
         Err(RocmError::Driver(HsaStatus { code: status }))
@@ -286,4 +312,31 @@ unsafe extern "C" fn system_event_handler(
         }
     }
     HSA_STATUS_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed first registration is an error, not "already installed": the handler stays absent, so the next
+    /// context registers again; once one succeeds no further call registers.
+    ///
+    /// Mutation: accept `0x1000` (`HSA_STATUS_ERROR`) as success in [`install_once`]; the first call returns `Ok`
+    /// with no handler installed and this row sees it.
+    #[test]
+    fn a_failed_first_registration_is_reported_and_retried() {
+        let installed = Mutex::new(false);
+        let mut calls = 0;
+        let mut register = |status| {
+            calls += 1;
+            status
+        };
+        assert!(
+            install_once(&installed, || register(0x1000)).is_err(),
+            "a generic HSA error on the first registration is a failure"
+        );
+        assert!(install_once(&installed, || register(HSA_STATUS_SUCCESS)).is_ok());
+        assert!(install_once(&installed, || register(0x1000)).is_ok());
+        assert_eq!(calls, 2, "no registration after the first success");
+    }
 }

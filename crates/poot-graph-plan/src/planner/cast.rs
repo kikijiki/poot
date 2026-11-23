@@ -1,10 +1,10 @@
 //! Dtype Cast equation planning.
 
 use super::{
-    BodyLimits, Capability, CastSpec, ContractionHead, DType, Eqn, ImportedKernel, KernelRequest,
-    OpKind, PlanError, Planned, ValueId, value_ids,
+    Capability, CastSpec, ContractionHead, DType, ImportedKernel, KernelRequest, OpKind, PlanError,
+    Planned, ValueId, value_ids,
 };
-use crate::planner::{GraphTables, StorageDtypes};
+use crate::planner::{PlanCtx, StorageDtypes};
 use crate::refusal::Site;
 use poot_kernelgen::Workgroup;
 use poot_target::{Backend, DeviceCaps};
@@ -20,20 +20,21 @@ pub(super) fn admits_dtypes(dtypes: StorageDtypes, caps: &DeviceCaps) -> Result<
 }
 
 /// Plan one Cast equation, matching the (input, output) dtype pair exhaustively.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    packed_source: bool,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        limits,
+        const_lanes,
+        ..
+    } = *ctx;
+    let packed_source = const_lanes.packed(0);
     let site = Site::new(g, eqn, backend, limits);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);

@@ -22,8 +22,6 @@ pub(crate) type hsa_status_t = u32;
 
 /// `HSA_STATUS_SUCCESS = 0`, the only success code.
 pub(crate) const HSA_STATUS_SUCCESS: hsa_status_t = 0;
-/// `HSA_STATUS_ERROR = 0x1000`, the generic failure (also an already-registered system event handler).
-pub(crate) const HSA_STATUS_ERROR: hsa_status_t = 0x1000;
 
 // Opaque agent / queue / pool / signal handles (all 64-bit)
 

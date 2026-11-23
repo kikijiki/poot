@@ -1,14 +1,14 @@
 //! Packed block-float / dense reader equation planning: the dense contraction (BF16 and F32 weights), the
 //! packed BF16 and E4M3FN row gathers, and the i8 pack/unpack pair.
 
+use super::matmul::DenseTiledBody;
 use super::{
-    BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, ImportedKernel,
-    KernelRequest, OpKind, PlanError, Planned, ValueId, WeightLayout, kg, matmul, value_ids,
+    Capability, ContractionHead, ContractionSpec, DType, Eqn, ImportedKernel, KernelRequest,
+    OpKind, PlanError, Planned, ValueId, WeightLayout, kg, matmul, value_ids,
 };
-use crate::dtype_widen::ConstLanes;
-use crate::planner::{GraphTables, StorageDtypes, finalize};
+use crate::planner::{GraphTables, PlanCtx, StorageDtypes, finalize};
 use crate::predicates::dense_decode_gemv_in;
-use crate::refusal::{Pins, Site};
+use crate::refusal::Site;
 use crate::storage_analysis::dense_contraction_weight_storage;
 use crate::types::{StorageKind, ValueStorage};
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
@@ -109,23 +109,19 @@ pub(super) fn dense_cost_shapes(
 }
 
 /// Plan one packed-reader equation (DenseContraction/DenseRowGather).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    pins: Pins,
-    const_lanes: &ConstLanes,
 ) -> Result<Planned, PlanError> {
-    let site = Site::new(g, eqn, backend, limits).pinned(pins);
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        ..
+    } = *ctx;
+    let site = ctx.site(backend);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);
     // How the equation reads its operands, and the tiles a split one stages for a weight in `weight`'s storage.
@@ -193,17 +189,30 @@ pub(super) fn plan(
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
                 let schedule = launch.schedule(backend, k);
-                dense_gemv(site, backend, weight, schedule, k, n, None, caps)?
+                dense_gemv(
+                    site,
+                    backend,
+                    caps,
+                    DenseGemv {
+                        weight,
+                        schedule,
+                        k,
+                        n,
+                        epilogue: None,
+                    },
+                )?
             } else {
                 matmul::dense_tiled_plan(
                     site,
                     backend,
-                    tiled,
-                    kg::DenseTiledWeight::Nk(weight),
-                    None,
-                    precision,
-                    activation_stored,
                     caps,
+                    tiled,
+                    DenseTiledBody {
+                        weight: kg::DenseTiledWeight::Nk(weight),
+                        epilogue: None,
+                        precision,
+                        activation_stored,
+                    },
                 )?
             }
         }
@@ -233,13 +242,9 @@ pub(super) fn plan(
                 .filter(|_| precision.is_exact());
             let epilogue = matmul::epilogue_of(
                 site,
-                g,
-                eqn,
+                ctx,
                 head.operands(),
                 region,
-                out_shape,
-                odt,
-                const_lanes,
                 // The tiled body stores a narrowed output into a buffer of native two-byte elements.
                 gemv.is_none() && caps.native_two_byte_floats,
             )?;
@@ -248,17 +253,31 @@ pub(super) fn plan(
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
                 let schedule = launch.schedule(backend, k);
-                dense_gemv(site, backend, weight, schedule, k, n, Some(epilogue), caps)?
+                let epilogue = Some(epilogue);
+                dense_gemv(
+                    site,
+                    backend,
+                    caps,
+                    DenseGemv {
+                        weight,
+                        schedule,
+                        k,
+                        n,
+                        epilogue,
+                    },
+                )?
             } else {
                 matmul::dense_tiled_plan(
                     site,
                     backend,
-                    tiled,
-                    kg::DenseTiledWeight::Nk(weight),
-                    Some(epilogue),
-                    precision,
-                    activation_stored,
                     caps,
+                    tiled,
+                    DenseTiledBody {
+                        weight: kg::DenseTiledWeight::Nk(weight),
+                        epilogue: Some(epilogue),
+                        precision,
+                        activation_stored,
+                    },
                 )?
             }
         }
@@ -280,6 +299,7 @@ pub(super) fn plan(
             matmul::dense_tiled_plan(
                 site,
                 backend,
+                caps,
                 kg::TiledShape {
                     blocks: *groups,
                     ..dense_tiled_shape(
@@ -289,11 +309,12 @@ pub(super) fn plan(
                         (out_shape[1], k, out_shape[2]),
                     )
                 },
-                kg::DenseTiledWeight::Nk(weight),
-                None,
-                precision,
-                activation_stored,
-                caps,
+                DenseTiledBody {
+                    weight: kg::DenseTiledWeight::Nk(weight),
+                    epilogue: None,
+                    precision,
+                    activation_stored,
+                },
             )?
         }
         // PTX has actual two-byte BF16 storage, but its typed packed walk reads the checkpoint bytes as
@@ -368,36 +389,36 @@ pub(super) fn plan(
         | movement_ops!()
         | sampling_ops!() => unreachable!("plan_eqn routes only packed-reader ops here"),
     };
-    finalize(
-        &mut planned,
-        g,
-        eqn,
-        out_shape,
-        out_numel,
-        backend,
-        odt,
-        caps,
-    )?;
+    finalize(&mut planned, ctx, backend, caps)?;
     Ok(planned)
 }
 
-/// The dense decode GEMV over an `[N, K]` weight held in `weight` storage, with `epilogue` applied to each column's
-/// sum: one generated body per storage, launch and epilogue, shape-generic (`K` and `N` ride in its metadata), so
-/// every weight dtype and backend takes the same loop nest (Card 727).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
-fn dense_gemv(
-    site: Site<'_>,
-    backend: Backend,
+/// The shape and body of one dense decode GEMV: the `[N, K]` weight's storage, the launch schedule, `K` and `N`, and
+/// the epilogue applied to each column's sum.
+struct DenseGemv {
     weight: poot_target::BufferStorage,
     schedule: kg::Schedule,
     k: usize,
     n: usize,
     epilogue: Option<kg::Epilogue>,
+}
+
+/// The dense decode GEMV over an `[N, K]` weight held in `weight` storage, with `epilogue` applied to each column's
+/// sum: one generated body per storage, launch and epilogue, shape-generic (`K` and `N` ride in its metadata), so
+/// every weight dtype and backend takes the same loop nest (Card 727).
+fn dense_gemv(
+    site: Site<'_>,
+    backend: Backend,
     caps: &DeviceCaps,
+    gemv: DenseGemv,
 ) -> Result<Planned, PlanError> {
+    let DenseGemv {
+        weight,
+        schedule,
+        k,
+        n,
+        epilogue,
+    } = gemv;
     // The longest binding: the `[N, K]` weight counted in elements (at least its words), above the `K` activation,
     // the `N` output, an epilogue leaf of at most `N` and the two metadata words.
     let longest = (n as u64)

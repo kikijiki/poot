@@ -9,7 +9,7 @@
 //! This module scores the whole model: the teacher-forced gate of `llamacpp_kl_tests` (the same corpus, window and
 //! metrics) on the CPU oracle and on the ROCm and wgpu executors, against `llama-perplexity` on the same GGUF.
 //!
-//! The reference binary is the box's `llama-perplexity` at commit `cd959ba`, as the `IQ1` rows use.
+//! The reference binary is `$POOT_LLAMA_CPP_DIR/cd959ba/bin/llama-perplexity`, as the `IQ1` rows use.
 //!
 //! llama.cpp multiplies the `TQ1_0` weights with activations it quantizes to 8 bits (`Q8_K`); poot multiplies the
 //! decoded f32 weights with f32 activations. So scoring against llama.cpp's own `TQ1_0` run measures the engines'
@@ -28,6 +28,12 @@
 //! | llama.cpp f16 copy               | ROCm (5)         | 2.2e-7  | 1.8e-6  | +0.00008  | 1.000 | 1.000 |
 //! | llama.cpp f16 copy               | wgpu (5)         | 3.8e-7  | 2.0e-6  | +0.00011  | 1.000 | 1.000 |
 //! | control: Q4_0 f16 copy           | oracle (1)       | 0.02796 | 0.12349 | -0.03118  | 0.873 | 0.895 |
+//!
+//! The reference is the pinned build ([`REFERENCE_BUILD`](super::llamacpp_kl_tests::REFERENCE_BUILD): gcc, AVX-512). Built
+//! with gcc and AVX2 only, or with clang 22.1.5, the same rows read (POOT-1646, receipt `1646-reference-noise`): oracle
+//! NLL delta -0.0153 and -0.0112, ROCm -0.0054 and -0.0089, wgpu -0.0054 and -0.0088, mean KL 0.0031 to 0.0033, top-1
+//! 0.968 to 0.975: all inside [`GATE`], whose NLL delta already spans the oracle's one-window spread, and the f16 rows
+//! are unchanged. The pin still applies, as for `IQ1`.
 //!
 //! The 0.003 mean KL against llama.cpp's own `TQ1_0` run is its activation quantization, not the decode: the weights
 //! are bit-equal to llama.cpp's, and against the f16 copy of those same weights poot is within 4e-7 mean KL on

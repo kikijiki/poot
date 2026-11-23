@@ -704,8 +704,8 @@ def checkpoint_lane_self_test() -> bool:
     rejections = [
         (
             "checkpoint lane row skipped",
-            "required case skipped: poot-wgpu-device::fixture alpha_case: POOT-SKIP: llama-perplexity is not on PATH",
-            fixture_with_alpha("      <system-err>POOT-SKIP: llama-perplexity is not on PATH\n</system-err>"),
+            "required case skipped: poot-wgpu-device::fixture alpha_case: POOT-SKIP: llama-perplexity d812350 is not available (POOT_LLAMA_CPP_DIR is unset)",
+            fixture_with_alpha("      <system-err>POOT-SKIP: llama-perplexity d812350 is not available (POOT_LLAMA_CPP_DIR is unset)\n</system-err>"),
             both_lanes,
             None,
         ),

@@ -1,6 +1,6 @@
-use crate::buffer::checked_write_range;
 use crate::{Context, DeviceBuffer, RuntimeError};
 use poot_runtime_common::BufferRole;
+use poot_runtime_common::checked_byte_range;
 use std::sync::{Arc, Mutex};
 
 /// The outcomes of the `map_async` calls one readback registered. wgpu reports a failed map to the
@@ -110,12 +110,12 @@ impl Context {
     ///
     /// Card 547a: `out` longer than `b`'s byte capacity is refused with the typed
     /// [`RuntimeError::RangeOutOfBounds`]/[`RuntimeError::RangeOverflow`] (mirroring
-    /// [`Self::write_with`]'s own `checked_write_range` call), and the device-side copy is capped at
+    /// [`Self::write_with`]'s own `checked_byte_range` call), and the device-side copy is capped at
     /// `b`'s own padded byte capacity - never past it, even though both are already multiples of 4 by
     /// construction (`alloc_storage` pads the same way), so a future allocator that pads differently
     /// cannot reopen the overrun this closes.
     pub fn read_bytes(&self, b: &DeviceBuffer, out: &mut [u8]) -> Result<(), RuntimeError> {
-        checked_write_range("read_bytes", b, 0, out.len(), 1)?;
+        checked_byte_range("read_bytes", b, 0, out.len())?;
         self.readbacks.set(self.readbacks.get() + 1);
         self.readback_staging_allocs
             .set(self.readback_staging_allocs.get() + 1);

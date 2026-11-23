@@ -7,7 +7,7 @@
 //! module scores the whole model: the teacher-forced gate of `llamacpp_kl_tests` (the same corpus, window and
 //! metrics) on the CPU oracle and on the ROCm and wgpu executors, against `llama-perplexity` on the same GGUF.
 //!
-//! The reference binary is the box's `llama-perplexity` at commit `cd959ba`, not the commit the Q8_0 rows pin:
+//! The reference binary is `$POOT_LLAMA_CPP_DIR/cd959ba/bin/llama-perplexity` (scripts/build-llamacpp.sh, gcc), not the commit the Q8_0 rows pin:
 //! those gates were measured against `d812350` and say so. These were measured against `cd959ba`.
 //!
 //! llama.cpp multiplies the IQ1 weights with activations it quantizes to 8 bits (`Q8_K`); poot multiplies the
@@ -38,6 +38,23 @@
 //! is what the `Q8_0` and `Q4_K_M` rows of `llamacpp_kl_tests` measure (0.0015 to 0.0023). Each gate holds the
 //! worst measurement with room: 30% on the mean KL of [`GATE`], a factor of three on [`F16_GATE`], which the
 //! control exceeds by four orders of magnitude.
+//!
+//! The reference's own noise (POOT-1646, receipt `1646-reference-noise`; the same rows run against `cd959ba` built with gcc and
+//! AVX-512 (the pin, [`REFERENCE_BUILD`](super::llamacpp_kl_tests::REFERENCE_BUILD)), gcc and AVX2 only, and clang 22.1.5; NLL
+//! delta, oracle on one window, ROCm and wgpu on five):
+//!
+//! | row                  | gcc AVX-512        | gcc AVX2           | clang 22.1.5       |
+//! |----------------------|--------------------|--------------------|--------------------|
+//! | IQ1_S oracle         | +0.0026            | +0.0186 (red)      | +0.0158 (red)      |
+//! | IQ1_S ROCm / wgpu    | -0.0017 / -0.0019  | +0.0020 / +0.0018 (red, max KL) | +0.0015 / +0.0013  |
+//! | IQ1_M oracle         | -0.0009            | -0.0008            | -0.0156 (red)      |
+//! | IQ1_M ROCm / wgpu    | +0.0032 / +0.0029  | +0.0025 / +0.0023  | -0.0050 / -0.0052 (red) |
+//!
+//! The gate on that delta is `0.0045` (the two AVX2 device rows marked "max KL" are red on max KL, 0.0625 and 0.0610 against `0.055`, not on the delta); the f16-copy rows, whose reference multiplies f16 weights with f32 activations,
+//! stay within a factor of two of each other on every build (mean KL `3e-6` to `1e-5`) and never leave [`F16_GATE`]. A
+//! gate wide enough for the native rows' spread (`0.02` on one window) would stop seeing small decode faults, which
+//! the f16 rows see on every build. So the reference is pinned instead, and a binary built another way fails the
+//! row by name.
 //!
 //! Mutation: change the shift's exponent in `blocks/lattice.rs` from -3 to -2; the f16 rows go red.
 

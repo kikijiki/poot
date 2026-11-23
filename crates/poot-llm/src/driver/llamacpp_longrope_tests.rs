@@ -50,9 +50,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::{Graph, ValueId};
-use poot_graph_plan::{WeightFormats, bind_packed_weights};
-use poot_models::model::{LogitRows, StepShape, StepSpec};
+use poot_graph_ir::{Graph, MatmulPrecision, ValueId};
+use poot_graph_plan::{CompileLimits, CompileOptions, WeightFormats, bind_packed_weights};
+use poot_models::model::{KvDtype, LogitRows, StepShape, StepSpec};
 use poot_models::registry::Registry;
 use poot_test_util::Checkpoint;
 
@@ -102,7 +102,7 @@ const MAX_ABS_LOGPROB: f64 = 0.5;
 /// How many times the gate's mean KL the swapped tables must score.
 const SWAP_FACTOR: f64 = 10.0;
 
-/// The executor noise floor: ROCm against the CPU oracle on the first short window measured 2.2e-4 in the
+/// The executor noise floor: ROCm against the CPU oracle on the first short window measured 2.2e-4 to 2.5e-4 in the
 /// largest logit difference, top-1 1.0 and top-5 1.0; four times the difference and a tie-break's worth of
 /// agreement.
 const DEVICE_MAX_ABS_LOGIT: f64 = 1e-3;
@@ -255,7 +255,7 @@ fn load(dir: &Path) -> ModelHandle {
 }
 
 /// llama.cpp's reference over `text` on `gguf`, parsed from `bytes` the caller keeps alive; `None` after saying
-/// why when `llama-perplexity` is not on `PATH` (a failure under `POOT_REQUIRE_MODELS`).
+/// why when `$POOT_LLAMA_CPP_DIR/<commit>/bin/llama-perplexity` is missing (a failure under `POOT_REQUIRE_MODELS`).
 fn llama_reference(gguf: &Path, text: &str, n_ctx: usize) -> Option<Vec<u8>> {
     let scratch = poot_test_util::unique_temp_path("reference.bin");
     let corpus = scratch.with_file_name("corpus.txt");
@@ -424,8 +424,12 @@ fn phi_3_5_mini_short_window_follows_llamacpp_rocm() {
 }
 
 /// The executor's noise floor: the ROCm logits of the first short window against the CPU oracle's on the
-/// same tokens. Both run f32 activations; the device differs in accumulation order and in how it reads the
-/// bf16 weights.
+/// same tokens. The oracle runs the graph as traced, f32 activations and an f32 cache, so the device program
+/// matches it on both counts: `MatmulPrecision::Exact` and `KvDtype::F32`. The engine defaults round more
+/// (POOT-1645): the f16 KV cache puts the device 0.0104 in a logit from the oracle, and the `Narrow` policy
+/// (f16 contraction operands, the default since 2022c8ad7) 0.018 to 0.029 on top, both by design. What the
+/// narrow program may move is gated against the exact one in `narrow_gate_tests`. What remains here is the
+/// accumulation order and how the device reads the bf16 weights: 2.5e-4.
 #[test]
 #[ignore = "needs the ROCm device and /tmp/poot-gpu.lock; one CPU-oracle window (~5 min) plus the device; the checkpoint-rocm lane runs it by name"]
 fn phi_4_mini_short_window_rocm_matches_the_cpu_oracle() {
@@ -438,17 +442,35 @@ fn phi_4_mini_short_window_rocm_matches_the_cpu_oracle() {
     let Some(device) = open(Engine::Rocm) else {
         return;
     };
+    let Opened::Rocm(exec) = device else {
+        unreachable!("open(Engine::Rocm) opens the ROCm executor")
+    };
     let Some(bytes) = llama_reference(&gguf, CORPUS, SHORT_CTX) else {
         return;
     };
     let reference = Reference::parse(&bytes).expect("parse the reference");
     let window = reference.window_tokens(0);
     let handle = load(&hf);
-    let mut on_device = forward(device, &handle, window);
-    let on_device = on_device(window);
+    let mut forced = TeacherForced::with_kv_dtype(&handle, exec, SHORT_CTX, KvDtype::F32);
+    let targets = forced.target_set();
+    let exact =
+        CompileOptions::new(CompileLimits::STANDARD).with_matmul_precision(MatmulPrecision::Exact);
+    let traced = forced.graph().clone();
+    let (entry, program) = forced.add_variant(&traced, &targets, &exact);
+    let narrowed = program
+        .stages()
+        .flat_map(|(_, _, stage)| stage.graph().eqns().iter())
+        .filter_map(|eqn| eqn.op.operand_precision())
+        .filter(|precision| !precision.is_exact())
+        .count();
+    assert_eq!(
+        narrowed, 0,
+        "the noise-floor program must be exact, or the row measures the f16 operands"
+    );
+    let on_device = forced.logits_of(entry, window);
     let on_cpu = forward(Opened::Oracle, &handle, window)(window);
     let diff = logit_diff(&on_device, &on_cpu, SHORT_CTX, reference.n_vocab);
-    eprintln!("Phi-4-mini, short window, ROCm against the CPU oracle: {diff:?}");
+    eprintln!("Phi-4-mini, short window, ROCm (exact) against the CPU oracle: {diff:?}");
     assert!(
         diff.max_abs <= DEVICE_MAX_ABS_LOGIT
             && diff.top1 >= DEVICE_MIN_TOP1

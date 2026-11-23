@@ -1,18 +1,16 @@
 //! Elementwise, reduction, fused-region and fused-RoPE equation planning.
 
 use super::{
-    BinOp, BodyLimits, Capability, ContractionHead, DType, Eqn, GBinOp, GUnOp, KernelRequest,
-    Lowering, OpKind, Operand, PlanError, Planned, PointwiseForm, PointwiseSpec, RedOp, RopeSpec,
-    RowSpec, RowStep, Scalar, ValueId, ViewOperand, fty_ty, kg, value_ids,
+    BinOp, Capability, ContractionHead, DType, Eqn, GBinOp, GUnOp, KernelRequest, Lowering, OpKind,
+    Operand, PlanError, Planned, PointwiseForm, PointwiseSpec, RedOp, RopeSpec, RowSpec, RowStep,
+    Scalar, ValueId, ViewOperand, fty_ty, kg, value_ids,
 };
-use crate::Views;
-use crate::dtype_widen::ConstLanes;
 use crate::kernel_mapping::{
     check_widening_step, float_region_leaf_storage, map_fused_input, map_fused_input_i32,
     map_fused_local, map_fused_op, map_fused_op_i32, map_mixed_input_i32, map_pointwise_step,
     map_row_value, map_unary, narrowing_store_op,
 };
-use crate::planner::{GraphTables, Layout, StorageDtypes};
+use crate::planner::{GraphTables, Layout, PlanCtx, StorageDtypes};
 use crate::predicates::{LayoutDemand, elementwise_fold, row_parallel_width};
 use crate::refusal::Site;
 use poot_graph_ir::LocalId;
@@ -64,21 +62,18 @@ fn leaf_ty_of(site: Site<'_>, dtype: DType) -> Result<kg::LeafTy, PlanError> {
 }
 
 /// Plan one elementwise-family equation (Binary/Select/Unary/Rope/Reduce/Fused/FusedRow).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
-pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
-    lowering: Lowering<'_>,
-    views: &Views,
-    odt: DType,
-    limits: BodyLimits,
-    const_lanes: &ConstLanes,
-) -> Result<Planned, PlanError> {
+pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        odt,
+        views,
+        limits,
+        const_lanes,
+        ..
+    } = *ctx;
     let site = Site::new(g, eqn, lowering.id(), limits);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let layout_of = |vid: ValueId| -> Layout {

@@ -27,12 +27,10 @@
 
 namespace {
 
-// The error buffer the Rust side passes is this long, NUL included.
-constexpr std::size_t kErrLen = 512;
-
-void set_err(char* out, const std::string& message) {
-    if (out == nullptr) return;
-    const std::size_t n = message.size() < kErrLen - 1 ? message.size() : kErrLen - 1;
+// Copy `message` into the caller's error buffer of `capacity` bytes (NUL included), truncated to fit.
+void set_err(char* out, std::size_t capacity, const std::string& message) {
+    if (out == nullptr || capacity == 0) return;
+    const std::size_t n = message.size() < capacity - 1 ? message.size() : capacity - 1;
     std::memcpy(out, message.data(), n);
     out[n] = '\0';
 }
@@ -64,14 +62,14 @@ struct Kernel {
 
 extern "C" {
 
-void* poot_xrt_device_open(unsigned index, char* err) {
-    if (err) err[0] = '\0';
+void* poot_xrt_device_open(unsigned index, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
     try {
         return new Device{xrt::device(index)};
     } catch (const std::exception& e) {
-        set_err(err, std::string("device open: ") + e.what());
+        set_err(err, err_len, std::string("device open: ") + e.what());
     } catch (...) {
-        set_err(err, "device open: unknown C++ exception");
+        set_err(err, err_len, "device open: unknown C++ exception");
     }
     return nullptr;
 }
@@ -79,8 +77,8 @@ void* poot_xrt_device_open(unsigned index, char* err) {
 void poot_xrt_device_free(void* handle) { delete static_cast<Device*>(handle); }
 
 // A zero-filled, host-mapped buffer object of `bytes` bytes (at least one byte is allocated).
-void* poot_xrt_bo_alloc(void* device, std::size_t bytes, char* err) {
-    if (err) err[0] = '\0';
+void* poot_xrt_bo_alloc(void* device, std::size_t bytes, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
     try {
         auto* dev = static_cast<Device*>(device);
         const std::size_t size = bytes == 0 ? 1 : bytes;
@@ -90,9 +88,9 @@ void* poot_xrt_bo_alloc(void* device, std::size_t bytes, char* err) {
         bo.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         return new Bo{std::move(bo), map, size};
     } catch (const std::exception& e) {
-        set_err(err, std::string("bo alloc: ") + e.what());
+        set_err(err, err_len, std::string("bo alloc: ") + e.what());
     } catch (...) {
-        set_err(err, "bo alloc: unknown C++ exception");
+        set_err(err, err_len, "bo alloc: unknown C++ exception");
     }
     return nullptr;
 }
@@ -103,16 +101,17 @@ void poot_xrt_bo_free(void* handle) { delete static_cast<Bo*>(handle); }
 void* poot_xrt_bo_map(void* handle) { return static_cast<Bo*>(handle)->map; }
 
 // `to_device` != 0: make host writes visible to the device; else make device writes visible to the host.
-int poot_xrt_bo_sync(void* handle, int to_device, std::size_t size, std::size_t offset, char* err) {
-    if (err) err[0] = '\0';
+int poot_xrt_bo_sync(void* handle, int to_device, std::size_t size, std::size_t offset, char* err,
+                     std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
     try {
         auto* bo = static_cast<Bo*>(handle);
         bo->bo.sync(to_device ? XCL_BO_SYNC_BO_TO_DEVICE : XCL_BO_SYNC_BO_FROM_DEVICE, size, offset);
         return 0;
     } catch (const std::exception& e) {
-        set_err(err, std::string("bo sync: ") + e.what());
+        set_err(err, err_len, std::string("bo sync: ") + e.what());
     } catch (...) {
-        set_err(err, "bo sync: unknown C++ exception");
+        set_err(err, err_len, "bo sync: unknown C++ exception");
     }
     return -1;
 }
@@ -121,8 +120,9 @@ int poot_xrt_bo_sync(void* handle, int to_device, std::size_t size, std::size_t 
 // device-visible instruction buffer. `arg_count` receives the kernel's declared argument count.
 void* poot_xrt_kernel_load(void* device, const std::uint8_t* xclbin, std::size_t xclbin_bytes,
                            const char* name, const std::uint8_t* instructions,
-                           std::size_t instruction_bytes, std::uint32_t* arg_count, char* err) {
-    if (err) err[0] = '\0';
+                           std::size_t instruction_bytes, std::uint32_t* arg_count, char* err,
+                           std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
     try {
         auto* dev = static_cast<Device*>(device);
         std::vector<char> image(reinterpret_cast<const char*>(xclbin),
@@ -144,9 +144,9 @@ void* poot_xrt_kernel_load(void* device, const std::uint8_t* xclbin, std::size_t
                           static_cast<std::uint32_t>(instruction_bytes),
                           *arg_count};
     } catch (const std::exception& e) {
-        set_err(err, std::string("kernel load: ") + e.what());
+        set_err(err, err_len, std::string("kernel load: ") + e.what());
     } catch (...) {
-        set_err(err, "kernel load: unknown C++ exception");
+        set_err(err, err_len, "kernel load: unknown C++ exception");
     }
     return nullptr;
 }
@@ -163,8 +163,8 @@ void poot_xrt_kernel_free(void* handle) {
 // polls the run's state: XRT's own wait has millisecond resolution, and a finite AIE stream finishes in
 // well under one.
 int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint64_t timeout_us,
-                        char* err) {
-    if (err) err[0] = '\0';
+                        char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
     try {
         auto* k = static_cast<Kernel*>(handle);
         xrt::run run(k->kernel);
@@ -182,7 +182,7 @@ int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint
         auto abandon = [&](const std::string& why) {
             new xrt::run(run);
             k->wedged = true;
-            set_err(err, why);
+            set_err(err, err_len, why);
             return -1;
         };
         try {
@@ -193,7 +193,7 @@ int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint
                 if (state == ERT_CMD_STATE_COMPLETED) return 0;
                 if (state != ERT_CMD_STATE_NEW && state != ERT_CMD_STATE_QUEUED &&
                     state != ERT_CMD_STATE_RUNNING && state != ERT_CMD_STATE_SUBMITTED) {
-                    set_err(err, "kernel run: the command ended in state " + std::to_string(state));
+                    set_err(err, err_len, "kernel run: the command ended in state " + std::to_string(state));
                     return -1;
                 }
                 if (std::chrono::steady_clock::now() >= deadline) {
@@ -208,9 +208,9 @@ int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint
             return abandon("kernel run: unknown C++ exception while the run was in flight");
         }
     } catch (const std::exception& e) {
-        set_err(err, std::string("kernel run: ") + e.what());
+        set_err(err, err_len, std::string("kernel run: ") + e.what());
     } catch (...) {
-        set_err(err, "kernel run: unknown C++ exception");
+        set_err(err, err_len, "kernel run: unknown C++ exception");
     }
     return -1;
 }

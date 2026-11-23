@@ -16,7 +16,7 @@
 use super::{
     Capability, ContractionHead, DType, Eqn, ImportedKernel, OpKind, PlanError, Planned, value_ids,
 };
-use crate::planner::{GraphTables, StorageDtypes};
+use crate::planner::{GraphTables, PlanCtx, StorageDtypes};
 use crate::refusal::refusal_at;
 use crate::types::{Binding, ScratchDecl, ScratchId, Sink, Source};
 use poot_graph_ir::op::SampleRule;
@@ -103,14 +103,17 @@ pub(super) fn admits_dtypes(dtypes: StorageDtypes) -> Result<(), Capability> {
 
 /// Plan one sampling-family equation (`RandomUniform`/`SampleToken`).
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    _out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
 ) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_numel,
+        odt,
+        ..
+    } = *ctx;
     let ids = value_ids(eqn);
     let planned = match &eqn.op {
         OpKind::RandomUniform { cols } => Planned::imported(

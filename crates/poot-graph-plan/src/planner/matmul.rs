@@ -7,16 +7,15 @@ use super::{
 };
 use crate::Target;
 use crate::Views;
-use crate::dtype_widen::ConstLanes;
 use crate::kernel_mapping::{
     check_widening_step, float_region_leaf_storage, map_fused_op, narrowing_store_op,
 };
-use crate::planner::{GraphTables, OutputBuffer, StorageDtypes};
+use crate::planner::{GraphTables, OutputBuffer, PlanCtx, StorageDtypes};
 use crate::predicates::{
     is_batched_tileable_matmul_in, is_decode_attn_gemv_in, is_tileable_matmul_in, lds_gemv_width,
     serial_matmul_fold,
 };
-use crate::refusal::{FusedStepGap, Pins, Site};
+use crate::refusal::{FusedStepGap, Site};
 use poot_graph_ir::{FragmentDtype, LocalId, OperandPrecision};
 use poot_target::{Backend, DeviceCaps};
 
@@ -124,21 +123,21 @@ pub(crate) fn epilogue_head_lowers(
 /// (`const_lanes.packed(position)`, the storage plan's choice); anything else is a typed refusal. A region whose last
 /// step narrows its f32 result (POOT-1448) is an f32 epilogue with a narrow store, which `stores_narrow` says the
 /// body that runs it has; without it the step is refused.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn epilogue_of(
     site: Site<'_>,
-    g: GraphTables<'_>,
-    eqn: &Eqn,
+    ctx: &PlanCtx<'_>,
     head_operands: usize,
     region: &FusedRegion,
-    out_shape: &[usize],
-    odt: DType,
-    const_lanes: &ConstLanes,
     stores_narrow: bool,
 ) -> Result<kg::Epilogue, PlanError> {
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        odt,
+        const_lanes,
+        ..
+    } = *ctx;
     // A region whose last step narrows its f32 result (POOT-1448) computes in f32 and stores the narrow dtype.
     let narrowed = region.narrowed_output();
     let odt = if narrowed.is_some() { DType::F32 } else { odt };
@@ -274,23 +273,20 @@ pub(super) fn matmul_cost_shape(g: &Graph, eqn: &Eqn, caps: &DeviceCaps) -> Opti
 }
 
 /// Plan one matmul-family equation (`MatMul`, or a `ContractionEpilogue` over a `MatMul` head).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a per-op planner arm: the graph, equation and output facts plus the lowering context (backend, device caps, limits, pins, constant lanes) every arm receives alike from the dispatch in `planner.rs`"
-)]
 pub(super) fn plan(
-    g: GraphTables<'_>,
-    eqn: &Eqn,
-    out_shape: &[usize],
-    out_numel: usize,
+    ctx: &PlanCtx<'_>,
     backend: Backend,
-    odt: DType,
     caps: &DeviceCaps,
-    limits: BodyLimits,
-    pins: Pins,
-    const_lanes: &ConstLanes,
 ) -> Result<Planned, PlanError> {
-    let site = Site::new(g, eqn, backend, limits).pinned(pins);
+    let PlanCtx {
+        g,
+        eqn,
+        out_shape,
+        out_numel,
+        odt,
+        ..
+    } = *ctx;
+    let site = ctx.site(backend);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);
     let fty = fty_ty;
@@ -334,12 +330,9 @@ pub(super) fn plan(
                     dense_tiled_plan(
                         site,
                         backend,
-                        kn_f32_shape(precision, 1, out_numel / nn.max(1), nn, kk),
-                        kg::DenseTiledWeight::KnF32,
-                        None,
-                        precision,
-                        None,
                         caps,
+                        kn_f32_shape(precision, 1, out_numel / nn.max(1), nn, kk),
+                        DenseTiledBody::f32_kn(None, precision),
                     )?
                 }
                 MatMulRoute::BatchedTileable => {
@@ -350,6 +343,7 @@ pub(super) fn plan(
                     dense_tiled_plan(
                         site,
                         backend,
+                        caps,
                         kn_f32_shape(
                             precision,
                             out_shape[..r - 2].iter().product(),
@@ -357,11 +351,7 @@ pub(super) fn plan(
                             nn,
                             kk,
                         ),
-                        kg::DenseTiledWeight::KnF32,
-                        None,
-                        precision,
-                        None,
-                        caps,
+                        DenseTiledBody::f32_kn(None, precision),
                     )?
                 }
                 MatMulRoute::AttnGemv => {
@@ -399,13 +389,9 @@ pub(super) fn plan(
             }
             let epilogue = epilogue_of(
                 site,
-                g,
-                eqn,
+                ctx,
                 head.operands(),
                 region,
-                out_shape,
-                odt,
-                const_lanes,
                 // Only the dense tiled body stores a narrowed output (POOT-1448).
                 false,
             )?;
@@ -434,12 +420,9 @@ pub(super) fn plan(
                 return dense_tiled_plan(
                     site,
                     backend,
-                    tiled,
-                    kg::DenseTiledWeight::KnF32,
-                    Some(epilogue),
-                    precision,
-                    None,
                     caps,
+                    tiled,
+                    DenseTiledBody::f32_kn(Some(epilogue), precision),
                 );
             }
             refuse_unless_exact(site, precision)?;
@@ -618,23 +601,44 @@ fn wave_aligned_chunk(tiles: usize, max_per_dispatch: usize, units: usize, row: 
     }
 }
 
+/// What a dense register-tiled contraction computes besides its launch: the weight's storage, the f32 `epilogue`
+/// applied to each output before its store, how the operands are read and the fragment dtype the activation is
+/// stored in when the planner stored it narrow.
+pub(super) struct DenseTiledBody {
+    pub(super) weight: kg::DenseTiledWeight,
+    pub(super) epilogue: Option<kg::Epilogue>,
+    pub(super) precision: OperandPrecision,
+    pub(super) activation_stored: Option<FragmentDtype>,
+}
+
+impl DenseTiledBody {
+    /// The body over the f32 `[K, N]` weight, which reads its activation as stored.
+    pub(super) fn f32_kn(epilogue: Option<kg::Epilogue>, precision: OperandPrecision) -> Self {
+        Self {
+            weight: kg::DenseTiledWeight::KnF32,
+            epilogue,
+            precision,
+            activation_stored: None,
+        }
+    }
+}
+
 /// Plan an `M > 1` dense contraction over `weight` as the register-tiled GEMM ([`register_tiled_launch`]), with
 /// `epilogue` (f32) applied to each output before its store: one generated request per dispatch, a split plan when
 /// the launch is several.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the shape, both operands' storage, the epilogue and the device"
-)]
 pub(super) fn dense_tiled_plan(
     site: Site<'_>,
     backend: Backend,
-    shape: kg::TiledShape,
-    weight: kg::DenseTiledWeight,
-    epilogue: Option<kg::Epilogue>,
-    precision: OperandPrecision,
-    activation_stored: Option<FragmentDtype>,
     caps: &DeviceCaps,
+    shape: kg::TiledShape,
+    body: DenseTiledBody,
 ) -> Result<Planned, PlanError> {
+    let DenseTiledBody {
+        weight,
+        epilogue,
+        precision,
+        activation_stored,
+    } = body;
     let (tiling, dispatches) = register_tiled_launch(site, shape, caps)?;
     planned_dispatches(
         site,

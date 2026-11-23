@@ -5,8 +5,8 @@ use crate::dtype_widen::bf16_const_feeds_only_packed_readers;
 use crate::graph_validation::ValidationPacketSource;
 use crate::planner::{Planned, fty_ty};
 use crate::predicates::{
-    ELEMENTWISE_2D_WIDTH, GemvLaunch, GraphTables, dense_decode_gemv_in, gemv_launch,
-    is_elementwise_2d_in, lds_gemv_width,
+    ELEMENTWISE_2D_WIDTH, GemvLaunch, dense_decode_gemv_in, gemv_launch, is_elementwise_2d_in,
+    lds_gemv_width,
 };
 use crate::refusal::RefusalDtypes;
 use crate::types::{DispatchPlanError, Launch, ScratchDecl};
@@ -1002,8 +1002,8 @@ fn exact_i32_planner_rejects_static_numel_overflow() {
 /// itself; it no longer takes a caller-supplied shape that could disagree with the graph's own
 /// inferred one. This proves the planned kernel's launch dims track the graph's real output shape.
 ///
-/// MUTATION (recorded here, never left in the tree): in `planner.rs`'s `plan_eqn_views`, `let
-/// out_shape = g.aval(eqn.out).shape.clone();` was changed to `let out_shape = vec![1, 1];`,
+/// MUTATION (recorded here, never left in the tree): in `planner.rs`'s `PlanCtx::new`, `out_shape:
+/// &aval.shape` was changed to `out_shape: &[1, 1]`,
 /// reproducing the pre-card-525 shape of bug this closes (a caller-suppliable shape read unchecked).
 /// Rerunning this test then panicked: `assertion `left == right` failed left: [1, 1, 1] right: [32,
 /// 1, 1]` - the mutated code baked the wrong `[1,1]` shape into the plan instead of the graph's real
@@ -6698,6 +6698,25 @@ fn rebound(plan: Plan, rebind: impl Fn(&Binding) -> Binding) -> Plan {
     Plan::Dispatches(DispatchPlan::new(rebuilt, Vec::new()).expect("the rebound plan validates"))
 }
 
+/// The production `finalize` of `eqn`'s plan in `g`, over the context the planner builds for it: no views, no pins, no
+/// const lanes and a fresh output buffer.
+fn finalize_eqn(
+    planned: &mut Planned,
+    g: &Graph,
+    eqn: &Eqn,
+    backend: Backend,
+    caps: &DeviceCaps,
+) -> Result<(), PlanError> {
+    let policy = crate::planner::PlanPolicy {
+        limits: crate::test_support::roomy_body_limits(),
+        pins: crate::refusal::Pins::default(),
+        output: crate::planner::OutputBuffer::Fresh,
+    };
+    let (views, const_lanes) = (Views::default(), crate::dtype_widen::ConstLanes::default());
+    let ctx = crate::planner::PlanCtx::new(g, eqn, &views, &const_lanes, policy);
+    crate::kernel_mapping::finalize(planned, &ctx, backend, caps)
+}
+
 /// POOT-1115: a dispatch binding an operand the equation lacks is refused by `finalize`, the one place the
 /// bindings and the equation are in hand together. [`DispatchPlan::new`] cannot catch it: it knows kernel
 /// params, not equations.
@@ -6706,8 +6725,6 @@ fn rebound(plan: Plan, rebind: impl Fn(&Binding) -> Binding) -> Plan {
 /// row goes red.
 #[test]
 fn a_binding_naming_an_operand_the_equation_lacks_is_refused_by_finalize() {
-    use crate::kernel_mapping::finalize;
-
     let b = Builder::for_tests();
     let table = b
         .constant("table", TensorType::new(vec![8, 3], GDt::F32))
@@ -6732,18 +6749,8 @@ fn a_binding_naming_an_operand_the_equation_lacks_is_refused_by_finalize() {
         Binding::new(reads, binding.write())
     });
     let mut planned = Planned { plan, choice };
-    let shape = g.aval(eqn.out).shape.clone();
-    let error = finalize(
-        &mut planned,
-        GraphTables::from(&g),
-        eqn,
-        &shape,
-        numel(&shape),
-        backend,
-        g.aval(eqn.out).dtype,
-        &caps,
-    )
-    .expect_err("an operand the equation lacks");
+    let error = finalize_eqn(&mut planned, &g, eqn, backend, &caps)
+        .expect_err("an operand the equation lacks");
     assert!(
         matches!(
             error,
@@ -6767,7 +6774,6 @@ fn a_binding_naming_an_operand_the_equation_lacks_is_refused_by_finalize() {
 /// this row goes red.
 #[test]
 fn a_scratch_past_the_buffer_limit_is_refused_by_finalize() {
-    use crate::kernel_mapping::finalize;
     use poot_target::BufferStorage;
 
     let backend = Backend::SpirvVulkan;
@@ -6793,17 +6799,7 @@ fn a_scratch_past_the_buffer_limit_is_refused_by_finalize() {
             plan: rebuilt,
             choice: choice.clone(),
         };
-        let shape = g.aval(eqn.out).shape.clone();
-        finalize(
-            &mut planned,
-            GraphTables::from(&g),
-            eqn,
-            &shape,
-            numel(&shape),
-            backend,
-            g.aval(eqn.out).dtype,
-            &caps,
-        )
+        finalize_eqn(&mut planned, &g, eqn, backend, &caps)
     };
     run(declared).expect("the planner's own scratch fits");
     let huge_elems = (caps.max_buffer_bytes / 4 + 1) as usize;

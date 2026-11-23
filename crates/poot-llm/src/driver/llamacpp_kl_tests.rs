@@ -6,8 +6,8 @@
 //! compared: KL(llama.cpp || poot), the difference of the two negative log-likelihoods of the token that
 //! actually follows, and whether the two arg-maxes agree. A [`Gate`] holds the thresholds.
 //!
-//! The reference is a pinned binary, never a build of a downloaded tree: `llama-perplexity` from the Nix
-//! package, at [`LLAMA_CPP_COMMIT`], run on the CPU with the flags in [`reference_flags`]. A different
+//! The reference is a pinned binary, never a build of a downloaded tree: `llama-perplexity` built by
+//! scripts/build-llamacpp.sh into `$POOT_LLAMA_CPP_DIR/<commit>`, at [`LLAMA_CPP_COMMIT`], run on the CPU with the flags in [`reference_flags`]. A different
 //! commit fails the row (the thresholds were measured against this one) rather than skipping it.
 //!
 //! Small models only (a 0.5B Q8_0 and Q4_K_M GGUF); a 20B+ checkpoint never runs locally.
@@ -416,13 +416,30 @@ fn compile_window(graph: &Graph, targets: &TargetSet, options: &CompileOptions) 
 }
 
 impl TeacherForced {
-    pub(super) fn new(handle: &ModelHandle, mut exec: Box<dyn Executor>, n_ctx: usize) -> Self {
+    /// The production program: the cache dtype the driver would run (its default, f16). The dtype decides which
+    /// operand dtype the attention narrows to, so a gate must trace the production program, not `StepShape`'s f32
+    /// default.
+    pub(super) fn new(handle: &ModelHandle, exec: Box<dyn Executor>, n_ctx: usize) -> Self {
+        Self::with_kv_dtype(
+            handle,
+            exec,
+            n_ctx,
+            KvDtype::resolve(None, handle.config().kv_dtype),
+        )
+    }
+
+    /// [`Self::new`] with the cache dtype named: a row that compares against the CPU oracle, whose trace keeps
+    /// the cache in f32, names `KvDtype::F32` so both sides hold the same values.
+    pub(super) fn with_kv_dtype(
+        handle: &ModelHandle,
+        mut exec: Box<dyn Executor>,
+        n_ctx: usize,
+        kv_dtype: KvDtype,
+    ) -> Self {
         let model = handle.model();
-        // The cache dtype the driver would run (its default, f16): the dtype decides which operand dtype the
-        // attention narrows to, so the gate must trace the production program, not `StepShape`'s f32 default.
         let shape = StepShape::new(nz(1), nz(n_ctx), nz(n_ctx))
             .with_logits(LogitRows::All)
-            .with_kv_dtype(KvDtype::resolve(None, handle.config().kv_dtype));
+            .with_kv_dtype(kv_dtype);
         let graph = model
             .trace(&StepSpec::step(shape), serving_trace_limits(nz(n_ctx)))
             .expect("trace the teacher-forced prefill");
@@ -509,8 +526,13 @@ pub(super) fn run_reference(model: &Path, corpus: &Path, n_ctx: usize, out: &Pat
     run_reference_at(LLAMA_CPP_COMMIT, model, corpus, n_ctx, out)
 }
 
-/// [`run_reference`] against the `llama-perplexity` of `commit`, for a row whose gate was measured against a
-/// different llama.cpp than the one the other rows pin.
+/// The directory that holds one `<commit>/bin/llama-perplexity` build per pinned llama.cpp commit, named by the
+/// lane recipes (`llama_cpp_dir` in the justfile). There is no default in test code and no `PATH` lookup: the
+/// rows pin different llama.cpp commits, so one binary on `PATH` can satisfy only some of them.
+const LLAMA_CPP_DIR_VARIABLE: &str = "POOT_LLAMA_CPP_DIR";
+
+/// [`run_reference`] against the `llama-perplexity` built at `commit`, for a row whose gate was measured against
+/// a different llama.cpp than the one the other rows pin.
 pub(super) fn run_reference_at(
     commit: &str,
     model: &Path,
@@ -518,11 +540,19 @@ pub(super) fn run_reference_at(
     n_ctx: usize,
     out: &Path,
 ) -> Option<()> {
-    let version = match Command::new("llama-perplexity").arg("--version").output() {
+    let Some(dir) = std::env::var_os(LLAMA_CPP_DIR_VARIABLE) else {
+        poot_test_util::missing_prerequisite(&format_args!(
+            "llama-perplexity {commit} is not available ({LLAMA_CPP_DIR_VARIABLE} is unset)"
+        ));
+        return None;
+    };
+    let binary = Path::new(&dir).join(commit).join("bin/llama-perplexity");
+    let version = match Command::new(&binary).arg("--version").output() {
         Ok(output) => output,
         Err(error) => {
             poot_test_util::missing_prerequisite(&format_args!(
-                "llama-perplexity is not on PATH ({error})"
+                "llama-perplexity {commit} is not at {} ({error})",
+                binary.display()
             ));
             return None;
         }
@@ -531,9 +561,13 @@ pub(super) fn run_reference_at(
         + &String::from_utf8_lossy(&version.stdout);
     assert!(
         version.contains(&format!("commit {commit}")),
-        "llama-perplexity is not the pinned llama.cpp commit {commit}: {version}; re-measure the gates"
+        "{} is not the pinned llama.cpp commit {commit}: {version}; re-measure the gates",
+        binary.display()
     );
-    let run = Command::new("llama-perplexity")
+    if let Err(error) = REFERENCE_BUILD.check_compiler(&version) {
+        panic!("{}: {error}", binary.display());
+    }
+    let run = Command::new(&binary)
         .arg("-m")
         .arg(model)
         .arg("-f")
@@ -548,12 +582,156 @@ pub(super) fn run_reference_at(
         "llama-perplexity failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
+    // The ISA is reported by the run itself (`system_info`), not by `--version`.
+    if let Err(error) = REFERENCE_BUILD.check_cpu_features(&String::from_utf8_lossy(&run.stderr)) {
+        panic!("{}: {error}", binary.display());
+    }
     Some(())
+}
+
+/// The toolchain and ISA every pinned `llama-perplexity` is built with. The gates of the `llamacpp_*` rows were
+/// measured against these builds, and llama.cpp's own output moves with both (POOT-1646, receipt `1646-reference-noise`,
+/// scripts/build-llamacpp.sh `LLAMA_VARIANT`): `IQ1_S` on the CPU oracle, 63 positions, `cd959ba`, NLL delta against llama.cpp
+/// `+0.0026` built with gcc and AVX-512, `+0.0186` with gcc and AVX2 only, `+0.0158` with clang 22.1.5; `IQ1_M`
+/// `-0.0009`, `-0.0008`, `-0.0156`. The gate on that delta is `0.0045`, so a reference built another way fails rows
+/// the pinned one passes, and no gate wide enough for the reference's own spread would still see a decode fault.
+/// So the reference is pinned, and a binary built another way fails the row, naming what differs, instead of
+/// producing a number nobody can compare with the gate.
+pub(super) struct ReferenceBuild {
+    /// What `llama-perplexity --version` reports after `built with `, up to ` for `.
+    compiler: &'static str,
+    /// The `CPU :` section of the `system_info` line a run logs: the compile-time ISA and matmul features
+    /// (`GGML_NATIVE` on an AVX-512 host).
+    cpu_features: &'static str,
+}
+
+pub(super) const REFERENCE_BUILD: ReferenceBuild = ReferenceBuild {
+    compiler: "GNU 16.2.0",
+    cpu_features: "SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 |",
+};
+
+/// A `llama-perplexity` built with another compiler or ISA than [`REFERENCE_BUILD`], or one that does not say.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(super) enum ReferenceBuildError {
+    #[error(
+        "the reference was built with {found}, not the recorded {recorded}: llama.cpp's own IQ1 and TQ1 output moves with the compiler, so the gates do not apply; rebuild with scripts/build-llamacpp.sh (gcc)"
+    )]
+    Compiler {
+        recorded: &'static str,
+        found: String,
+    },
+    #[error(
+        "the reference reports the ISA `{found}`, not the recorded `{recorded}`: llama.cpp's own output moves with the ISA, so the gates do not apply; rebuild with scripts/build-llamacpp.sh on a host with these features"
+    )]
+    Isa {
+        recorded: &'static str,
+        found: String,
+    },
+    #[error("the reference does not report its {0}")]
+    Unreported(&'static str),
+}
+
+impl ReferenceBuild {
+    /// `version` is the text of `llama-perplexity --version`.
+    fn check_compiler(&self, version: &str) -> Result<(), ReferenceBuildError> {
+        let found = version
+            .lines()
+            .find_map(|line| line.strip_prefix("built with "))
+            .and_then(|rest| rest.split_once(" for "))
+            .map(|(compiler, _target)| compiler)
+            .ok_or(ReferenceBuildError::Unreported("compiler"))?;
+        if found == self.compiler {
+            Ok(())
+        } else {
+            Err(ReferenceBuildError::Compiler {
+                recorded: self.compiler,
+                found: found.to_owned(),
+            })
+        }
+    }
+
+    /// `log` is the stderr of a `llama-perplexity` run.
+    fn check_cpu_features(&self, log: &str) -> Result<(), ReferenceBuildError> {
+        let found = log
+            .lines()
+            .filter(|line| line.contains("system_info:"))
+            .find_map(|line| line.split_once("CPU :"))
+            .map(|(_, features)| features.trim())
+            .ok_or(ReferenceBuildError::Unreported("ISA"))?;
+        if found == self.cpu_features {
+            Ok(())
+        } else {
+            Err(ReferenceBuildError::Isa {
+                recorded: self.cpu_features,
+                found: found.to_owned(),
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Model-free: the file format, the metrics and the gate, on distributions built in the test.
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod reference_build_tests {
+    use super::*;
+
+    const GCC_VERSION: &str = "version: 0.9.0-dev (build 12110, commit cd959bae9)\nbuilt with GNU 16.2.0 for Linux x86_64\n";
+
+    fn log(features: &str) -> String {
+        format!(
+            "0.07.109.987 I system_info: n_threads = 16 (n_threads_batch = 16) / 32 | CPU : {features} \n"
+        )
+    }
+
+    #[test]
+    fn the_recorded_compiler_and_isa_pass() {
+        REFERENCE_BUILD.check_compiler(GCC_VERSION).unwrap();
+        REFERENCE_BUILD
+            .check_cpu_features(&log(REFERENCE_BUILD.cpu_features))
+            .unwrap();
+    }
+
+    #[test]
+    fn another_compiler_is_named() {
+        let clang = "version: 0.9.0-dev (build 12110, commit cd959bae9)\nbuilt with Clang 22.1.5 for Linux x86_64\n";
+        let error = REFERENCE_BUILD.check_compiler(clang).unwrap_err();
+        assert_eq!(
+            error,
+            ReferenceBuildError::Compiler {
+                recorded: "GNU 16.2.0",
+                found: "Clang 22.1.5".to_owned()
+            }
+        );
+        assert!(error.to_string().contains("built with Clang 22.1.5"));
+    }
+
+    #[test]
+    fn another_isa_is_named() {
+        let avx2 = "SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 |";
+        let error = REFERENCE_BUILD.check_cpu_features(&log(avx2)).unwrap_err();
+        assert_eq!(
+            error,
+            ReferenceBuildError::Isa {
+                recorded: REFERENCE_BUILD.cpu_features,
+                found: avx2.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_binary_that_does_not_say_how_it_was_built_is_refused() {
+        assert_eq!(
+            REFERENCE_BUILD.check_compiler("version: 0.9.0-dev\n"),
+            Err(ReferenceBuildError::Unreported("compiler"))
+        );
+        assert_eq!(
+            REFERENCE_BUILD.check_cpu_features("no system info here\n"),
+            Err(ReferenceBuildError::Unreported("ISA"))
+        );
+    }
+}
 
 #[cfg(test)]
 mod format_tests {

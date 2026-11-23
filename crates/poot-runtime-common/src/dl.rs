@@ -89,6 +89,28 @@ impl Library {
         Err(last)
     }
 
+    /// `name` as a function pointer of type `T`, or `None` when the library does not export it. The pointer is
+    /// valid only while this `Library` is.
+    ///
+    /// # Panics
+    ///
+    /// When `T` is not pointer-sized, so not a function pointer.
+    ///
+    /// # Safety
+    ///
+    /// `T` must be the `unsafe extern "C" fn` type of the symbol's C declaration in this library.
+    pub unsafe fn symbol_fn<T: Copy>(&self, name: &CStr) -> Option<T> {
+        assert_eq!(
+            std::mem::size_of::<T>(),
+            std::mem::size_of::<*mut c_void>(),
+            "a resolved symbol must be a function pointer"
+        );
+        let address = self.symbol(name)?;
+        // SAFETY: `address` is the non-null address of the function `name`, and `T` is a function-pointer
+        // type (same size as a data pointer, checked above) matching its declaration (caller contract).
+        Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&address) })
+    }
+
     /// The address of `name`, or `None` when the library does not export it. Using the address is the
     /// caller's concern, and it is valid only while this `Library` is.
     pub fn symbol(&self, name: &CStr) -> Option<*mut c_void> {
@@ -155,5 +177,40 @@ mod tests {
             error.to_string().contains("libpoot-last-missing"),
             "{error}"
         );
+    }
+
+    /// `symbol_fn` hands back a callable function pointer of the declared type.
+    ///
+    /// Mutation: resolve `c"getppid"` instead of `name` in `symbol_fn`; the pointer answers the parent's pid and
+    /// this row sees it differ from the process's own.
+    #[test]
+    fn symbol_fn_resolves_a_callable_function_pointer() {
+        // SAFETY: libc is already loaded in every process, and its initializers are sound to run again.
+        let library =
+            unsafe { Library::open(c"libc.so.6", LoadScope::Local) }.expect("libc.so.6 loads");
+        // SAFETY: `getpid` is declared `pid_t getpid(void)`.
+        let getpid =
+            unsafe { library.symbol_fn::<unsafe extern "C" fn() -> libc::pid_t>(c"getpid") }
+                .expect("libc exports getpid");
+        // SAFETY: `getpid` has no preconditions.
+        assert_eq!(unsafe { getpid() } as u32, std::process::id());
+        // SAFETY: the type is only named, never called.
+        let missing =
+            unsafe { library.symbol_fn::<unsafe extern "C" fn()>(c"poot_no_such_symbol") };
+        assert!(missing.is_none());
+    }
+
+    /// A type that is not pointer-sized is no function pointer: `symbol_fn` refuses it before reading anything.
+    ///
+    /// Mutation: delete the size assertion in `symbol_fn`; the call reads a byte of the address and returns, and
+    /// this row sees no panic.
+    #[test]
+    #[should_panic(expected = "must be a function pointer")]
+    fn symbol_fn_refuses_a_type_that_is_not_pointer_sized() {
+        // SAFETY: libc is already loaded in every process, and its initializers are sound to run again.
+        let library =
+            unsafe { Library::open(c"libc.so.6", LoadScope::Local) }.expect("libc.so.6 loads");
+        // SAFETY: the call panics on the size check before the type is used.
+        let _ = unsafe { library.symbol_fn::<u8>(c"getpid") };
     }
 }

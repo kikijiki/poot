@@ -1074,7 +1074,7 @@ fn check_ptx_args(
         .map(|b| b.buffer.element())
         .chain(std::iter::once(out.element()))
         .collect();
-    poot_codegen::check_kernel_args(kernel, &elements)?;
+    poot_codegen::check_element_schema(kernel.args(), &elements)?;
     Ok(())
 }
 

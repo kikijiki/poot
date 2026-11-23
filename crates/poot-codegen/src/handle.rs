@@ -352,7 +352,7 @@ mod tests {
         // width mismatch against this kernel's F32 schema.
         let wrong = [ElementKind::F32, ElementKind::Bf16, ElementKind::F32];
         assert_eq!(
-            crate::check_kernel_args(&handle, &wrong),
+            crate::check_element_schema(handle.args(), &wrong),
             Err(KernelArgError::ElementKind {
                 index: 1,
                 expected: ElementKind::F32,

@@ -914,13 +914,13 @@ fn bf16_round_trips_through_the_storage_typed_primitives_with_exactly_elems_time
 
 /// Card 547a: `read_bytes` with an `out` longer than the source buffer's byte capacity must
 /// return the typed [`RuntimeError::RangeOutOfBounds`] (mirroring [`Context::write_with`]'s own
-/// `checked_write_range` check), never panic inside wgpu's own validation layer. A BF16 buffer (odd
+/// `checked_byte_range` check), never panic inside wgpu's own validation layer. A BF16 buffer (odd
 /// element count, so its allocated capacity is itself padded to a 4-byte multiple below the
 /// requested-but-refused size) is the same shape an earlier bug had: `out.len()` not a multiple of
 /// 4 used to make the device-side padded copy overrun a source whose own capacity was never checked.
 ///
 /// Mutation (recorded here, applied by hand against real hardware, never left in the tree; card 547a): in `Context::read_bytes` (`crates/poot-wgpu-runtime/src/context/readback.rs`), removed the
-/// `checked_write_range("read_bytes", b, 0, out.len(), 1)?;` call at the top of the function (the
+/// `checked_byte_range("read_bytes", b, 0, out.len())?;` call at the top of the function (the
 /// `size`/`padded_capacity` cap stays, so the device-side copy itself does not overrun - it is the
 /// final `out.copy_from_slice(&data[..out.len()])` that reads past the now-shorter mapped range).
 /// Result: RED - a raw Rust slice-index panic instead of this test's `.expect_err(...)` observing a
