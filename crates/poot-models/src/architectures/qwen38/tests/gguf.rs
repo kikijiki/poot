@@ -26,12 +26,10 @@
 use crate::registry::Fixture;
 use std::collections::{BTreeMap, BTreeSet};
 
-use poot_load::gguf::{
-    GgufIndex, GgufTensorInfo, GgufValue, IdentityNames, TensorNameMap, gguf_plan, read_gguf,
-    write_gguf,
-};
+use poot_load::gguf::{GgufIndex, GgufTensorInfo, GgufValue, gguf_plan, write_gguf};
+use poot_load::plan::build_store;
 use poot_quant::StoredBytes;
-use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
+use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::DType;
 
 use super::super::config::{Layout, expert_layout, weights_of};
@@ -382,15 +380,6 @@ fn every_real_tensor_is_mapped_by_the_name_table() {
 // The loader over the real shard set: sparse files of the real sizes, no tensor byte read.
 // ---------------------------------------------------------------------------------------------
 
-/// A name map that keeps the named tensors and no others.
-struct Keep<'a>(&'a [&'a str]);
-
-impl TensorNameMap for Keep<'_> {
-    fn weight_key(&self, name: &str) -> Option<WeightKey> {
-        self.0.contains(&name).then(|| WeightKey::from(name))
-    }
-}
-
 /// SC-004: the loader plans the whole real set with zero refusals: every one of the 1224 tensors,
 /// the IQ2_XS and IQ3_XXS expert stacks included (`blk.0.ffn_gate_exps.weight` is IQ2_XS,
 /// `blk.2.ffn_gate_exps.weight` IQ3_XXS), becomes owners, a stacked tensor one owner per expert.
@@ -406,7 +395,7 @@ fn the_loader_plans_the_whole_real_set_with_no_refusal() {
         types.contains(&17) && types.contains(&18),
         "the set holds IQ2_XS and IQ3_XXS: {types:?}"
     );
-    let plan = gguf_plan(&index, &IdentityNames).unwrap_or_else(|e| panic!("{e}"));
+    let plan = gguf_plan(&index).unwrap_or_else(|e| panic!("{e}"));
     let expected: usize = listed()
         .iter()
         .map(|t| if t.ne.len() == 3 { t.ne[2] as usize } else { 1 })
@@ -452,8 +441,13 @@ fn the_real_expert_stack_is_cut_at_the_real_stride() {
         .unwrap();
     }
     let index = set.index();
-    let store = read_gguf(&index, &Keep(&["blk.47.ffn_down_exps.weight"]))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let store = build_store({
+        let mut plan = gguf_plan(&index).unwrap_or_else(|e| panic!("{e}"));
+        // The stack's owners are `{name}.{expert}`.
+        plan.retain(|key| key.starts_with("blk.47.ffn_down_exps.weight."));
+        plan
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(store.keys().count(), 512);
     for expert in [0usize, 1, 255, 511] {
         let key = format!("blk.47.ffn_down_exps.weight.{expert}");

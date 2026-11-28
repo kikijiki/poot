@@ -16,10 +16,16 @@ Run the full local gate. It formats, lints with warnings denied, then runs the t
 just gate
 ```
 
-Run only the tests. This hides every device and runs with no models directory, so a test that reaches for either fails instead of skipping.
+Run only the tests. This hides the wgpu, Vulkan, ROCm and CUDA devices and runs with no models directory, so a test that reaches for either fails instead of skipping. These tests use no device, so they run in parallel. A test that reports a skip for any other reason, such as a missing compiler tool, fails the run. The only exceptions are the tests of the skip report itself.
 
 ```bash
 just test
+```
+
+`just test` needs `podman` and the CUDA toolkit image `docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04`, about 8.2 GB on disk. Some tests run NVIDIA's `ptxas` from the image, with no GPU. Without it they report a skip, so the run fails. Pull the image once:
+
+```bash
+podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
 ```
 
 Run one crate's tests while developing.
@@ -38,7 +44,7 @@ Each lane needs its device. A lane fails before any test runs when the device is
 | `just test-device-vulkan` | Raw Vulkan, under the validation layer |
 | `just test-device-rocm` | ROCm (AMD GPU) |
 | `just test-device-ptx` | PTX (NVIDIA GPU) |
-| `just test-device-kernels` | The kernel suites, on wgpu |
+| `just test-device-kernels` | The kernel suites that `just test` does not run, on wgpu |
 | `just test-device-npu` | The AMD XDNA2 NPU |
 | `just test-device-vpu` | The Intel NPU, through the driver's own interface |
 | `just test-device-l0` | The Intel NPU, through Level Zero graph compilation |
@@ -66,7 +72,9 @@ The lanes:
 
 ## The required-case gate
 
-Every device lane ends by checking a list of required test names. Each listed test must have run and passed in that lane, and a skipped test never counts.
+Every device lane ends by checking a list of required test names. Each listed test must have run and passed in that lane, and a skipped test never counts. Every other test the lane runs must be in the lane's second list, with the reason it is not required.
+
+`just test` checks these lists too, with no device. It asks the test runner which tests each device lane selects. It fails when a selected test is in neither list, or when a list names a test the lane does not select.
 
 ## Launch census
 

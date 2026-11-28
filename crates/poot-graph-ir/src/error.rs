@@ -7,21 +7,6 @@ use crate::op::{LaneId, LocalId};
 use crate::types::{DType, TensorType};
 use poot_quant::SourceRole;
 
-/// A named graph storage class used in transactional append diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuilderValueNamespace {
-    /// Input binders (`Const`, `State` and `Slot` values) by name.
-    Input,
-    /// Constants staged by name.
-    Constant,
-    /// Slot inputs by name.
-    Slot,
-    /// The result value of an equation.
-    EquationResult,
-    /// Any value carrying a name, regardless of how it was introduced.
-    NamedValue,
-}
-
 /// A graph collection whose checked growth or reservation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuilderCollection {
@@ -36,6 +21,7 @@ pub enum BuilderCollection {
     /// The equation list.
     Equations,
     /// The bytes of staged and stored names.
+    #[cfg(any(test, feature = "test-support"))]
     NameBytes,
     /// The outputs table (result, witnesses, exports, carried-state pairs).
     Outputs,
@@ -55,6 +41,7 @@ pub enum BuilderError {
         value: ValueId,
     },
     /// A `usize` (an axis, extent or index) does not fit the `i32` an inline literal carries.
+    #[cfg(any(test, feature = "test-support"))]
     #[error("literal {value} does not fit an I32 literal")]
     LiteralOutOfRange {
         /// The value that did not fit.
@@ -95,42 +82,13 @@ pub enum BuilderError {
         /// The precondition that does not hold.
         requirement: Requirement,
     },
+    /// A staged append was refused.
+    #[cfg(any(test, feature = "test-support"))]
+    #[error(transparent)]
+    Append(#[from] crate::builder::append::AppendError),
     /// The finished graph is not well formed, or does not carry what a resumed graph carried.
     #[error("the finished graph is invalid: {0}")]
     Invalid(Box<crate::graph::EditError>),
-    /// An append plan was committed to a builder other than the one that created it.
-    #[error("append plan belongs to a different Builder")]
-    ForeignBuilder,
-    /// A name must not be empty.
-    #[error("{namespace:?} name must not be empty")]
-    EmptyName {
-        /// The kind of name that was empty.
-        namespace: BuilderValueNamespace,
-    },
-    /// A name is already taken in a namespace that shares it.
-    #[error("name {name:?} requested for {requested:?} collides with existing {existing:?}")]
-    NameCollision {
-        /// The colliding name.
-        name: String,
-        /// The namespace the name was requested for.
-        requested: BuilderValueNamespace,
-        /// The namespace that already holds the name.
-        existing: BuilderValueNamespace,
-    },
-    /// A staged input was declared with `Device` storage, which an input binder cannot have.
-    #[error("staged input {name:?} has Device storage")]
-    DeviceInput {
-        /// The staged input's name.
-        name: String,
-    },
-    /// A staged equation result has a storage other than `Device`.
-    #[error("staged equation result {value} has non-Device storage {storage:?}")]
-    EquationResultStorage {
-        /// The staged result value.
-        value: ValueId,
-        /// The storage it was declared with.
-        storage: Storage,
-    },
     /// A staged equation operand is not a value of the base graph or the plan.
     #[error("staged equation {equation} ({operation}) references invalid operand {value}")]
     InvalidOperand {
@@ -139,26 +97,6 @@ pub enum BuilderError {
         /// The name of the equation's operation.
         operation: String,
         /// The invalid operand.
-        value: ValueId,
-    },
-    /// A staged equation reads a value before the equation that defines it.
-    #[error("staged equation {equation} ({operation}) uses {value} before its definition")]
-    OperandNotDefined {
-        /// The index of the staged equation within the plan.
-        equation: usize,
-        /// The name of the equation's operation.
-        operation: String,
-        /// The operand used too early.
-        value: ValueId,
-    },
-    /// A staged equation defines a value that already has a definition.
-    #[error("staged equation {equation} ({operation}) redefines {value}")]
-    ValueRedefined {
-        /// The index of the staged equation within the plan.
-        equation: usize,
-        /// The name of the equation's operation.
-        operation: String,
-        /// The value defined twice.
         value: ValueId,
     },
     /// Shape inference refused a staged equation.
@@ -171,39 +109,6 @@ pub enum BuilderError {
         /// The inference failure.
         #[source]
         source: ShapeError,
-    },
-    /// A staged equation's stored result type differs from the type inferred from its operands.
-    #[error("staged equation {equation} ({operation}) stores {stored}, inferred {inferred}")]
-    OutputTypeMismatch {
-        /// The index of the staged equation within the plan.
-        equation: usize,
-        /// The name of the equation's operation.
-        operation: String,
-        /// The type the result was staged with.
-        stored: TensorType,
-        /// The type inference computed.
-        inferred: TensorType,
-    },
-    /// A staged `Device` value has no equation that defines it.
-    #[error("staged Device value {value} has no equation definition")]
-    MissingDefinition {
-        /// The undefined value.
-        value: ValueId,
-    },
-    /// The declared append result is not a value this plan produced.
-    #[error("append result {value} is not one produced staged value")]
-    InvalidResult {
-        /// The declared value.
-        value: ValueId,
-    },
-    /// The plan finished without declaring a result.
-    #[error("append plan does not declare a result")]
-    MissingResult,
-    /// A second result was declared on a plan that already has one.
-    #[error("append plan already declares result {value}")]
-    ResultAlreadyDeclared {
-        /// The result declared first.
-        value: ValueId,
     },
     /// Growing a collection by `additional` entries overflows `usize`.
     #[error("checked {collection:?} growth overflow: current={current}, additional={additional}")]
@@ -223,43 +128,14 @@ pub enum BuilderError {
         /// The number of entries requested.
         additional: usize,
     },
-    /// The builder changed after the plan was created, so the plan's snapshot no longer matches it.
-    #[error("append plan is stale: expected generation {expected}, actual {actual}")]
-    StalePlan {
-        /// The builder generation the plan was created at.
-        expected: u64,
-        /// The builder's current generation.
-        actual: u64,
-    },
-    /// The plan was already committed and cannot be committed again.
-    #[error("append plan has already been committed")]
-    ConsumedPlan,
     /// The builder's generation counter cannot advance.
     #[error("builder generation overflow")]
     GenerationOverflow,
-    /// An exact I32 input's shape has an element count that overflows `usize`.
-    #[error("exact I32 input {name:?} shape {shape:?} overflows its element count")]
-    ElementCountOverflow {
-        /// The input's name.
-        name: String,
-        /// The declared shape.
-        shape: Vec<usize>,
-    },
     /// An exact I32 slot was declared with an empty tag.
     #[error("exact I32 slot {slot:?} tag must not be empty")]
     EmptySlotTag {
         /// The slot kind.
         slot: Slot,
-    },
-    /// An operand has a type other than the one the composition requires.
-    #[error("operand {value} has type {actual}, expected {expected}")]
-    OperandType {
-        /// The operand.
-        value: ValueId,
-        /// The required type.
-        expected: TensorType,
-        /// The operand's type.
-        actual: TensorType,
     },
 }
 
@@ -332,18 +208,21 @@ pub enum Requirement {
         tokens: usize,
     },
     /// The last two axes must be equal and are not.
+    #[cfg(any(test, feature = "test-support"))]
     #[error("last two axes must be square, found shape {found:?}")]
     SquareTrailingAxes {
         /// The operand's shape.
         found: Vec<usize>,
     },
     /// A block size must be a power of two.
+    #[cfg(any(test, feature = "test-support"))]
     #[error("block size {size} must be a power of two")]
     PowerOfTwo {
         /// The refused size.
         size: usize,
     },
     /// One extent must be a multiple of another.
+    #[cfg(any(test, feature = "test-support"))]
     #[error("{value} must be a multiple of {of}")]
     Multiple {
         /// The extent that was checked.

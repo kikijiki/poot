@@ -5,6 +5,7 @@
 //! its launch from shapes and the device ([`poot_target::DeviceCaps::compute_units`]); the generator only
 //! implements it.
 
+mod aie;
 mod cost;
 mod dense;
 mod epilogue;
@@ -18,6 +19,9 @@ mod invariant;
 mod probe;
 mod tiled;
 
+pub use aie::{
+    AieContractionSchedule, ContractionTiling, aie_contraction_schedule, contraction_contract,
+};
 use cost::ContractionCost;
 pub use cost::CostTerms;
 pub use cost::GemvShape;

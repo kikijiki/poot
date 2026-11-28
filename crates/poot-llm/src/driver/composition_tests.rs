@@ -20,7 +20,7 @@ fn fields_of(source: &str, header: &str) -> Vec<String> {
 }
 
 /// SC-003: `Driver` has at most eight fields. Mutation: inline the prepared-set ledger's fields back into
-/// `Driver` (`entries`, `reorders`, `owners`, `retained_bytes`, `residency`, `caps`, `encode_shapes`); this
+/// `Driver` (`entries`, `owners`, `retained_bytes`, `residency`, `caps`, `encode_shapes`); this
 /// fails naming the count and the fields.
 #[test]
 fn the_driver_has_at_most_eight_fields() {

@@ -24,7 +24,6 @@ Other examples under `crates/poot-llm/examples/`:
 
 | Example                                          | Covers                           |
 | ------------------------------------------------ | -------------------------------- |
-| `trace_and_fuse`, `flash_attention_fusion`       | Graph tracing and fusion         |
 | `build_and_eval`                                 | CPU-executor building blocks     |
 | `sampling`                                       | Sampling                         |
 | `speculation_bench`                              | Speculative policies             |

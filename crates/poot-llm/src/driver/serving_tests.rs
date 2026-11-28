@@ -275,15 +275,15 @@ fn a_shape_prepare_never_admitted_is_refused_without_compiling() {
 }
 
 fn set(source: u64) -> AdapterSet {
-    AdapterSet {
-        adapters: ["a", "b"]
+    AdapterSet::new(
+        ["a", "b"]
             .map(|name| AdapterSpec {
                 name: name.to_string(),
                 shape: vec![4, 2],
             })
             .to_vec(),
-        source: AdapterSource(std::num::NonZeroU64::new(source).unwrap()),
-    }
+        AdapterSource(std::num::NonZeroU64::new(source).unwrap()),
+    )
 }
 
 /// Two adapters ("a", "b") of rank 2 over the fake family's one projection (`in = 4`, `out = VOCAB`),
@@ -1988,49 +1988,6 @@ fn a_failed_row_reset_in_resume_leaves_the_sequence_untouched() {
     let error = rig.driver.resume(seq, &[4, 5], 2).unwrap_err();
     assert!(matches!(error, DriverError::Device(_)), "{error:?}");
     assert_eq!(held(&rig), before);
-}
-
-/// `beam` takes the same admission check as `open`: an overflowing `max_new` and an id at the
-/// vocabulary size are typed refusals. Mutation: the old inline `+` (overflow panic) / no vocabulary
-/// check in `beam`.
-#[test]
-fn beam_refuses_an_overflowing_max_new_and_an_out_of_vocab_id() {
-    let mut rig = rig_default(picks_one());
-    let request = |prompt: Vec<u32>, max_new| crate::driver::BeamRequest {
-        prompt,
-        max_new,
-        width: nz(2),
-        length_penalty: 1.0,
-        ignore_eos: false,
-    };
-    let error = rig
-        .driver
-        .beam(request(vec![1, 2, 3], usize::MAX))
-        .unwrap_err();
-    assert_eq!(
-        format!("{error:?}"),
-        format!(
-            "{:?}",
-            crate::driver::BeamError::from(InvalidRequest::Capacity {
-                prompt: 3,
-                max_new: usize::MAX,
-                max: 64
-            })
-        )
-    );
-    let error = rig
-        .driver
-        .beam(request(vec![1, VOCAB as u32], 2))
-        .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            crate::driver::BeamError::Driver(DriverError::InvalidRequest(
-                InvalidRequest::TokenOutOfVocab { at: 1, .. }
-            ))
-        ),
-        "{error:?}"
-    );
 }
 
 /// A draw the caller drops is in the device history but not in the sampler: the next adjusted step

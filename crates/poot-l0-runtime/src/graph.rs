@@ -32,12 +32,8 @@ pub struct GraphIr<'a> {
 /// What the driver's graph compiler reports for the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphDeviceProperties {
-    /// The graph extension version (`ZE_MAKE_VERSION`: major in the high half, minor in the low).
-    pub extension_version: u32,
     /// The driver compiler's version, `(major, minor)`. Part of every blob's identity.
     pub compiler_version: (u16, u16),
-    /// The highest OpenVINO opset the compiler supports.
-    pub max_opset: u32,
 }
 
 /// The precision of a graph argument, as the compiled executable stores it.
@@ -151,9 +147,7 @@ impl L0Context {
             get(self.device(), &mut properties)
         })?;
         Ok(GraphDeviceProperties {
-            extension_version: properties.graph_extension_version,
             compiler_version: (properties.compiler_major, properties.compiler_minor),
-            max_opset: properties.max_ov_opset_version_supported,
         })
     }
 

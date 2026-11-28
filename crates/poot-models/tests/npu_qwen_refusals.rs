@@ -41,10 +41,7 @@ fn caps() -> VpuCaps {
 /// planner reads only that a contract exists; the recorded bound the device is held to is `poot-npu`'s.
 fn narrowing_caps() -> VpuCaps {
     VpuCaps {
-        narrowing: Some(NarrowingContract {
-            max_relative_error_ppm: 10_000,
-            max_magnitude: 65_504,
-        }),
+        narrowing: Some(NarrowingContract::new(10_000, 65_504)),
         ..caps()
     }
 }

@@ -1,4 +1,3 @@
-use crate::aql::DeviceRingReceiptProvenance;
 use crate::bindings::{
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED, HSA_AMD_MEMORY_POOL_LOCATION_CPU,
     hsa_agent_t, hsa_amd_memory_pool_t, hsa_queue_t,
@@ -7,8 +6,8 @@ use crate::buffer::Pool;
 use crate::error::check;
 use crate::hsaco::{BoundKernarg, KernelHandle};
 use crate::owner::HsaRuntimeOwner;
-use crate::queue::{QueueLayout, QueueRingProvenance, QueueRole, take_queue_reference};
-use crate::{DeviceFault, RocmError, bindings, ffi, publication};
+use crate::queue::{QueueLayout, take_queue_reference};
+use crate::{DeviceFault, RocmError, bindings, ffi};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot};
 use poot_target::MemoryDomain;
 use std::ffi::c_void;
@@ -142,17 +141,9 @@ pub struct RocmContext {
     /// gates every host<->device transfer (`allocate_f32`'s zero-init, `upload_f32`/`upload_i32`/
     /// `upload_bytes_batch`, `download_f32`) between a raw pointer write and `hsa_amd_memory_async_copy` DMA.
     pub(crate) memory_domain: MemoryDomain,
-    /// The single queue acquired for this context's immutable role. Destroyed (or leaked when
-    /// poisoned) by `Drop`.
+    /// The context's one HSA queue, an ordinary MULTI queue. Destroyed (or leaked when poisoned) by
+    /// `Drop`.
     pub(crate) queue: *mut hsa_queue_t,
-    pub(crate) queue_role: QueueRole,
-    pub(crate) queue_ring_provenance: QueueRingProvenance,
-    /// Immutable body/header publication ordering established from the queue-ring allocation
-    /// provenance before the queue becomes available to replay.
-    pub(crate) queue_publication: publication::QueuePublication,
-    /// Present only when constructed via
-    /// [`RocmContext::new_for_pcie_device_ring_publication_receipt`].
-    pub(crate) device_ring_receipt: Option<DeviceRingReceiptProvenance>,
     /// `HSA_AMD_MEMORY_POOL_INFO_SIZE` of the GPU's coarse-grained pool, cached at construction
     /// (capacity is fixed for the process lifetime). A single pool's size, not a sum over every
     /// global pool the agent owns (see [`RocmContext::new`] on the double-counting pitfall). The
@@ -206,8 +197,8 @@ pub struct RocmContextOptions {
     /// What the launcher put in `HSA_ALLOCATE_QUEUE_DEV_MEM`: `None` when it is unset, `Some(true)` when it
     /// is `1` (ROCr then puts the packet ring in device memory), `Some(false)` for any other value. ROCr
     /// reads the variable itself, once, when it loads; the library never reads the environment, so the
-    /// process edge that exports (or inherits) it reports it here. The production queue is a system-memory
-    /// ring and refuses any set value; the receipt-only PCIe queue requires `Some(true)`.
+    /// process edge that exports (or inherits) it reports it here. The queue is a system-memory ring, so any
+    /// set value is refused ([`RocmError::DeviceMemoryRing`]).
     pub device_ring_override: Option<bool>,
 }
 

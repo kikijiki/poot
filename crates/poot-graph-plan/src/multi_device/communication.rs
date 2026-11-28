@@ -37,6 +37,7 @@ pub struct CommunicationRow {
     pub producers: Vec<PlanNodeId>,
     /// Downstream nodes that must wait for this row to complete.
     pub consumers: Vec<PlanNodeId>,
+    #[cfg(any(test, feature = "test-support"))]
     /// Populated only for a row built by `plan_routed_exchange`: `route_counts[i][j]` is the caller's
     /// declared item count from `participants[i]` to `participants[j]`, carried byte-for-byte with no
     /// reordering, aggregation, or inference. Empty for every other row.

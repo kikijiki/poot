@@ -3,10 +3,9 @@
 //! SPIR-V module that runs on the GPU. The proc-macro artifact is wired in via `--extern`.
 
 use poot_runtime_common::DeviceBackend;
-use poot_runtime_common::device_skip::{open_or_skip, skip_unsupported};
+use poot_runtime_common::device_skip::open_or_skip;
 use poot_test_util::contained_child::ContainChild;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
 use std::env::consts::DLL_EXTENSION;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -34,28 +33,17 @@ fn pootc_exe() -> &'static str {
 
 /// Build `poot-kernel-attr` from this checkout and return the proc-macro library cargo reports for it.
 ///
-/// `device_pass` selects which of the crate's two macro expansions this build links (card 537, ADR-0104
-/// decision 5, SC-002): `true` builds `--features device-pass` (the macro renames into the reserved
-/// namespace, for `pootc`'s own kernel-extraction pass below); `false` builds the crate's default feature
-/// set (the macro emits the host dispatch wrapper). The two builds are separate proc-macro artifacts - the
-/// macro itself reads no environment variable to pick between them any more.
-///
-/// The target directory is keyed by the checkout AND `device_pass`, so no other worktree's build lands in
-/// it and the two feature variants never share a fingerprinted build directory: slot target directories are
-/// shared, and picking `libpoot_kernel_attr-*` out of a shared `deps/` by mtime can link another worktree's
-/// (or the wrong feature set's) stale proc-macro. The path is the `filenames` entry of the package's
+/// The target directory is keyed by the checkout, so no other worktree's build lands in it: slot target
+/// directories are shared, and picking `libpoot_kernel_attr-*` out of a shared `deps/` by mtime can link
+/// another worktree's stale proc-macro. The path is the `filenames` entry of the package's
 /// `compiler-artifact` message; a build that fails, or reports no or several proc-macro libraries, fails the
 /// test with cargo's output.
-fn build_proc_macro(device_pass: bool) -> PathBuf {
+fn build_proc_macro() -> PathBuf {
     let manifest_dir = poot_test_util::manifest_dir();
     let mut checkout = DefaultHasher::new();
     manifest_dir.hash(&mut checkout);
-    device_pass.hash(&mut checkout);
-    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "kernel-attr-{}-{:016x}",
-        if device_pass { "device" } else { "host" },
-        checkout.finish()
-    ));
+    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("kernel-attr-{:016x}", checkout.finish()));
     let mut cmd = Command::new(env!("CARGO"));
     cmd.args([
         "build",
@@ -68,9 +56,6 @@ fn build_proc_macro(device_pass: bool) -> PathBuf {
     .arg(&target_dir)
     // A lint wrapper has no business in a support build.
     .env_remove("RUSTC_WORKSPACE_WRAPPER");
-    if device_pass {
-        cmd.args(["--features", "device-pass"]);
-    }
     let output = cmd.output().expect("run cargo to build poot-kernel-attr");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -151,7 +136,7 @@ fn build_kernel_intrinsics_rmeta() -> PathBuf {
 #[test]
 fn kernel_attribute_is_discovered_by_pootc() {
     let exe = PathBuf::from(pootc_exe());
-    let pm = build_proc_macro(true); // device pass: the macro emits the renamed device fn
+    let pm = build_proc_macro();
     let intrinsics = build_kernel_intrinsics_rmeta();
 
     let kernel = manifest_path("tests/kernels/add_macro.rs");
@@ -176,11 +161,12 @@ fn kernel_attribute_is_discovered_by_pootc() {
         "the #[kernel] macro should rename add -> __poot_kernel_add for pootc to import; stderr:\n{stderr}"
     );
 
-    // pootc emitted poot_cache.rs + add.spv; read the SPIR-V directly and dispatch it.
-    let cache = std::fs::read_to_string(out_dir.join("poot_cache.rs")).expect("cache emitted");
+    // pootc published its manifest and add.spv; read the SPIR-V directly and dispatch it.
+    let manifest = std::fs::read_to_string(out_dir.join("pootc-artifacts.txt"))
+        .expect("the manifest is published");
     assert!(
-        cache.contains("(\"add\", include_bytes!"),
-        "cache should list the add kernel:\n{cache}"
+        manifest.lines().any(|line| line == "add.spv"),
+        "the manifest should list the add kernel:\n{manifest}"
     );
     let spv = std::fs::read(out_dir.join("add.spv")).expect("add.spv emitted");
     // `a[i]`/`b[i]`'s MIR-inserted bounds Asserts check against `a`/`b`'s own lengths, not `c`'s (the
@@ -223,249 +209,6 @@ fn kernel_attribute_is_discovered_by_pootc() {
     .expect("dispatch #[kernel]-authored add");
     assert_eq!(bufs[2].as_f32(), &[11.0, 22.0, 33.0, 44.0, 55.0]);
     eprintln!("#[kernel] fn add authored in Rust -> pootc -> SPIR-V -> GPU = a+b");
-}
-
-/// Build `poot-wgpu-runtime`, `poot-codegen` and `poot-kernel-ir` (with its `serde` feature) into an isolated
-/// scratch target directory, keyed like `build_proc_macro`'s (see its doc: a shared `deps/` can hand back
-/// another worktree's rlib for the same crate name), and return every rlib, rmeta and proc-macro library cargo reports, keyed
-/// by crate name (cargo builds rlibs without embedded metadata, so a dependent needs both: the `.rmeta`
-/// carries the metadata, the `.rlib` the code to link). `--tests` also builds their dev-dependencies, since `serde_json` (needed by the generated
-/// `poot_kernel_body`) is only a dev-dependency of `poot-wgpu-runtime`/`poot-kernel-ir`, not a regular one. Card
-/// 608 host-pass probe below `--extern`-links its generated wrapper's
-/// `poot_wgpu_runtime`/`poot_codegen`/`poot_kernel_ir`/`serde_json` (transitive) references against these.
-fn build_host_pass_rlibs() -> HashMap<String, Vec<PathBuf>> {
-    let manifest_dir = poot_test_util::manifest_dir();
-    let mut checkout = DefaultHasher::new();
-    manifest_dir.hash(&mut checkout);
-    let target_dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("kernel-attr-hostpass-{:016x}", checkout.finish()));
-    let output = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--locked",
-            "--tests",
-            "--message-format=json-render-diagnostics",
-            "-p",
-            "poot-wgpu-runtime",
-            "-p",
-            "poot-codegen",
-            "-p",
-            "poot-kernel-ir",
-            "--features",
-            "poot-kernel-ir/serde",
-        ])
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .output()
-        .expect("build poot-wgpu-runtime/poot-codegen/poot-kernel-ir for the host-pass probe");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success(),
-        "building host-pass probe rlibs failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status
-    );
-    let mut rlibs = HashMap::new();
-    for message in stdout
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|message| message["reason"] == "compiler-artifact")
-    {
-        let Some(name) = message["target"]["name"].as_str() else {
-            continue;
-        };
-        let Some(files) = message["filenames"].as_array() else {
-            continue;
-        };
-        for file in files {
-            if let Some(path) = file.as_str()
-                && ["rlib", "rmeta", DLL_EXTENSION]
-                    .iter()
-                    .any(|ext| Path::new(path).extension().is_some_and(|e| e == *ext))
-            {
-                rlibs
-                    .entry(name.to_string())
-                    .or_insert_with(Vec::new)
-                    .push(PathBuf::from(path));
-            }
-        }
-    }
-    rlibs
-}
-
-/// Card 608: `kernel_attribute_is_discovered_by_pootc` only ever runs the
-/// **device** pass and then dispatches manually via `poot_codegen::kernel_handle` - it never compiles or
-/// calls the generated **host**-pass wrapper. This test does: it runs the device pass on the same
-/// `add_macro.rs` (whose `a[i]`/`b[i]` MIR bounds Asserts are live traps, not provably redundant - see the
-/// comment above), then compiles a SEPARATE source that `#[kernel]`-authors the same `add` signature and
-/// `include!`s the cache pootc just staged, this time built against `poot-kernel-attr`'s default feature
-/// set (card 537: no `device-pass` feature) so it emits the dispatch wrapper, and runs the compiled binary
-/// against a real GPU. If the wrapper's `CompiledKernel` has the wrong `has_trap` (the bug this finding
-/// reported: hardcoded `false` from Rust syntax alone) or the wrong schema, the compiled SPIR-V module's
-/// actual bind-group layout does not match what the wrapper binds, and the dispatch fails - it does not
-/// silently pass.
-#[test]
-fn host_pass_wrapper_dispatches_using_the_bodys_real_trap_and_schema() {
-    let exe = PathBuf::from(pootc_exe());
-    let pm_device = build_proc_macro(true);
-    let pm_host = build_proc_macro(false);
-
-    let kernel_src = manifest_path("tests/kernels/add_macro.rs");
-    let out_dir = std::env::temp_dir().join("pootc-macro-add-hostpass");
-    let _ = std::fs::remove_dir_all(&out_dir);
-    std::fs::create_dir_all(&out_dir).unwrap();
-
-    // Device pass: stages add.spv, add.kir.json and poot_cache.rs, exactly like
-    // `kernel_attribute_is_discovered_by_pootc`. This test needs `poot_kernel_intrinsics` extern-linked only
-    // for that pass (the device-renamed body still calls `thread_index`); the host-pass source below never
-    // does.
-    let intrinsics = build_kernel_intrinsics_rmeta();
-    let device_pass = Command::new(&exe)
-        .contained()
-        .args(["--edition", "2021", "--crate-type", "lib", kernel_src, "-o"])
-        .arg(out_dir.join("add.out"))
-        .arg("--extern")
-        .arg(format!("poot_kernel_attr={}", pm_device.display()))
-        .arg("--extern")
-        .arg(format!("poot_kernel_intrinsics={}", intrinsics.display()))
-        .env("POOT_KERNEL_OUT", &out_dir)
-        .output()
-        .expect("run pootc (device pass)");
-    assert!(
-        device_pass.status.success(),
-        "device pass failed: {}",
-        String::from_utf8_lossy(&device_pass.stderr)
-    );
-
-    let kir_json =
-        std::fs::read_to_string(out_dir.join("add.kir.json")).expect("add.kir.json emitted");
-    let body: Body = serde_json::from_str(&kir_json).expect("add.kir.json parses");
-    assert!(
-        body.has_trap(),
-        "this test's premise is a trap-needing kernel (card 608); if `add`'s \
-         bounds check became provably redundant, swap in a kernel body that still needs one"
-    );
-
-    // Host pass: `include!`s the cache the device pass just staged, so `poot_kernel_spv`/`poot_kernel_body`
-    // resolve; the fn body is never re-emitted in host-pass mode (see `poot-kernel-attr`'s module doc), so
-    // it need not be host-compatible.
-    let host_src = out_dir.join("add_host.rs");
-    std::fs::write(
-        &host_src,
-        r#"
-use poot_kernel_attr::kernel;
-
-include!("poot_cache.rs");
-
-#[kernel]
-pub fn add(a: &[f32], b: &[f32], c: &mut [f32]) {}
-
-fn main() {
-    // The probe is its own program with no test helpers: it reports a missing device on stdout and the test that
-    // built it decides (skip, or fail when the device is required).
-    let ctx = match poot_wgpu_runtime::Context::new() {
-        Ok(c) => c,
-        Err(e) => {
-            println!("POOT-SKIP host-pass probe: no GPU ({e})");
-            return;
-        }
-    };
-    // Happy path: in-bounds a+b, proving the wrapper's binding order/schema are right.
-    let a = [1.0f32, 2.0, 3.0, 4.0, 5.0];
-    let b = [10.0f32, 20.0, 30.0, 40.0, 50.0];
-    let mut c = [0.0f32; 5];
-    add(&ctx, &a, &b, &mut c).expect("dispatch through the #[kernel] host-pass wrapper");
-    assert_eq!(c, [11.0, 22.0, 33.0, 44.0, 55.0], "host-pass #[kernel] add must compute a+b on the GPU");
-
-    // Trap path: a/b shorter than c, so for i in [a.len(), c.len()) the explicit `i < c.len()` guard
-    // holds but `i >= a.len()`, firing the MIR-inserted bounds Assert on `a[i]`/`b[i]` - safely, by
-    // design (card 531c): the kernel stages a fault instead of touching memory out of bounds. The host
-    // only surfaces it when `CompiledKernel::has_trap()` is true, so this is the reliable, safe signal
-    // for card 608 exact bug (a hardcoded `has_trap: false`): a wrapper whose
-    // handle disagreed with the compiled Body's real trap flag would return `Ok(())` here instead (the
-    // fault silently unreported), not a crash.
-    let short_a = [1.0f32, 2.0, 3.0];
-    let short_b = [10.0f32, 20.0, 30.0];
-    let mut wide_c = [0.0f32; 6];
-    match add(&ctx, &short_a, &short_b, &mut wide_c) {
-        Err(poot_wgpu_runtime::RuntimeError::KernelAssertFailed { .. }) => {}
-        other => panic!(
-            "expected the host-pass wrapper to report the compiled Body's real bounds trap, got {other:?}"
-        ),
-    }
-    println!("host-pass #[kernel] add OK");
-}
-"#,
-    )
-    .expect("write the host-pass probe source");
-
-    let rlibs = build_host_pass_rlibs();
-    // Cargo gives every unit its own output directory, so the transitive dependencies the `--extern`ed
-    // crates were built against (`serde`, `serde_core`, ...) are found only through a `-L` per directory.
-    let dependency_dirs: BTreeSet<&Path> = rlibs
-        .values()
-        .flatten()
-        .filter_map(|file| file.parent())
-        .collect();
-    let bin_out = out_dir.join(format!("add_host{}", std::env::consts::EXE_SUFFIX));
-    let mut host_pass = Command::new(&exe);
-    host_pass.contained();
-    host_pass
-        .args(["--edition", "2021", "--crate-type", "bin", "-o"])
-        .arg(&bin_out)
-        .arg(&host_src)
-        .arg("--extern")
-        .arg(format!("poot_kernel_attr={}", pm_host.display()));
-    for dir in dependency_dirs {
-        host_pass
-            .arg("-L")
-            .arg(format!("dependency={}", dir.display()));
-    }
-    for name in [
-        "poot_wgpu_runtime",
-        "poot_codegen",
-        "poot_kernel_ir",
-        "serde_json",
-    ] {
-        let files = rlibs
-            .get(name)
-            .unwrap_or_else(|| panic!("{name} rlib reported by the host-pass probe build"));
-        for file in files {
-            host_pass
-                .arg("--extern")
-                .arg(format!("{name}={}", file.display()));
-        }
-    }
-    let host_pass = host_pass.output().expect("run pootc (host pass)");
-    assert!(
-        host_pass.status.success(),
-        "host pass failed to compile the generated wrapper: {}",
-        String::from_utf8_lossy(&host_pass.stderr)
-    );
-
-    let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let run = Command::new(&bin_out)
-        .contained()
-        .output()
-        .expect("run the compiled host-pass probe binary");
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    let stderr = String::from_utf8_lossy(&run.stderr);
-    assert!(
-        run.status.success(),
-        "host-pass probe binary failed: stdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    if stdout.contains("POOT-SKIP") || stderr.contains("POOT-SKIP") {
-        skip_unsupported(
-            DeviceBackend::Wgpu,
-            "a device for the host-pass probe binary",
-        );
-        return;
-    }
-    assert!(
-        stdout.contains("host-pass #[kernel] add OK"),
-        "expected the probe binary to report success; stdout:\n{stdout}"
-    );
 }
 
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

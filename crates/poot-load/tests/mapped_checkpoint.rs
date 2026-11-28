@@ -13,9 +13,9 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 use poot_load::LoadError;
-use poot_load::gguf::{GgufIndex, IdentityNames, TensorNameMap, read_gguf, write_gguf};
+use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_quant::format::{Storage, WeightFormat};
-use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
+use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{
     MapError, PackedWeightError, PayloadReadError, ReadError, SourceRole, StoredBytes,
 };
@@ -132,7 +132,7 @@ fn mb1_mapped_gguf_equals_a_positional_read() {
     std::fs::write(&*path, &bytes).unwrap();
     let file = map_path(&path);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     let reader = File::open(&*path).unwrap();
     for (key, offset, len) in gguf_extents(&index, &bytes, &store) {
         let mut expected = vec![0u8; len];
@@ -183,7 +183,7 @@ fn mb2_entries_are_views_of_one_region() {
     std::fs::write(&*path, &bytes).unwrap();
     let file = map_path(&path);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     let extents = gguf_extents(&index, &bytes, &store);
     let (first_key, first_offset, _) = extents[0];
     let first_ptr = entry_bytes(&store, first_key).as_ptr() as isize;
@@ -214,7 +214,7 @@ fn mb3_the_last_owner_unmaps() {
     let file = map_path(&path);
     assert!(is_mapped(&path));
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     let Some(WeightEntry::Dense(norm)) = store.get("norm.weight") else {
         panic!("norm.weight is dense")
     };
@@ -275,19 +275,9 @@ fn mb4_unmappable_sources_are_typed() {
     let from_memory = StoredBytes::from(bytes);
     let load = |source: &StoredBytes| {
         let index = GgufIndex::parse(source).unwrap();
-        read_gguf(&index, &IdentityNames).unwrap()
+        read_gguf(&index).unwrap()
     };
     assert_eq!(load(&from_file), load(&from_memory));
-}
-
-/// A name map that keeps no tensor: `read_gguf` then touches no tensor page, so a truncated file is
-/// reported by the end-of-load check without a `SIGBUS`.
-struct KeepNothing;
-
-impl TensorNameMap for KeepNothing {
-    fn weight_key(&self, _gguf_name: &str) -> Option<WeightKey> {
-        None
-    }
 }
 
 /// MB-5: a file truncated after mapping is refused as `SourceChanged` at every boundary, and the test
@@ -298,7 +288,7 @@ fn mb5_a_truncated_file_is_refused_typed() {
     std::fs::write(&*path, fixture_gguf()).unwrap();
     let file = map_path(&path);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     assert!(store.check_sources().is_ok());
 
     File::options()
@@ -310,7 +300,7 @@ fn mb5_a_truncated_file_is_refused_typed() {
 
     // Boundary 1, end of load: the reader's own check, reached with no tensor read.
     assert!(matches!(
-        read_gguf(&index, &KeepNothing),
+        read_gguf(&index),
         Err(LoadError::SourceChanged(_))
     ));
     // Boundary 2's check, on the store loaded before the truncation.
@@ -328,7 +318,7 @@ fn mb6_rename_replacement_is_safe() {
     std::fs::write(&*path, &original).unwrap();
     let file = map_path(&path);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     let before: Vec<Vec<u8>> = GGUF_KEYS
         .iter()
         .map(|k| entry_bytes(&store, k).to_vec())
@@ -366,7 +356,7 @@ fn mb7_validation_runs_over_the_bytes_the_read_stages() {
     std::fs::write(&*path, bytes).unwrap();
     let file = map_path(&path);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).expect("the load reads no content");
+    let store = read_gguf(&index).expect("the load reads no content");
     let Some(WeightEntry::Packed(payload)) = store.get("blk.0.attn_k.weight") else {
         panic!("a Q4_K tensor is packed");
     };
@@ -398,7 +388,7 @@ fn mb9_a_file_truncated_after_the_load_is_a_typed_read_error() {
     std::fs::write(&*path, fixture_gguf()).unwrap();
     let file = map_path(&path);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     File::options()
         .write(true)
         .open(&*path)
@@ -544,7 +534,7 @@ fn mb8_a_loaded_checkpoint_is_not_resident() {
     let file = map_path(&path);
     let before = rss_file_bytes();
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     let resident = rss_file_bytes().saturating_sub(before);
     assert!(
         resident < payload as u64 / 8,

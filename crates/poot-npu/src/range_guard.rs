@@ -233,10 +233,7 @@ mod tests {
     use super::*;
 
     /// FP16's range, as the NPU4 records it.
-    const FP16: NarrowingContract = NarrowingContract {
-        max_relative_error_ppm: 5_000,
-        max_magnitude: 65_504,
-    };
+    const FP16: NarrowingContract = NarrowingContract::new(5_000, 65_504);
 
     fn f32_bytes(values: &[f32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()

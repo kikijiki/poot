@@ -12,25 +12,11 @@ description = "The #[kernel] attribute: renames a kernel fn into poot's reserved
 [lib]
 proc-macro = true
 
-[features]
-# Card 537 (ADR-0104 decision 5, SC-002): selects the macro's device pass at BUILD time (a separate
-# proc-macro artifact `pootc` extern-links for kernel extraction), replacing the `POOT_KERNEL_BUILD`
-# env-var read the macro used to do at EXPANSION time. Default (this feature off) is the host pass: a
-# normal `cargo build` of a crate that uses `#[kernel]` always gets the typed dispatch wrapper.
-# Nothing in this workspace enables it in a manifest: the device pass is the artifact a kernel crate's own build
-# extern-links into pootc (website `develop/authoring-kernels.md`), and `pootc`'s tests build exactly that artifact
-# (`tests/macro_kernel.rs`, `tests/import_run.rs`).
-device-pass = ["dep:poot-kernel-ir"]
-
 [dependencies]
 syn.workspace = true
 quote.workspace = true
 proc-macro2.workspace = true
-# Used at macro-expansion time by the device pass for the single source of truth on the mangling convention.
-poot-kernel-ir = { workspace = true, optional = true }
-
-[dev-dependencies]
-# The unit tests call the device pass directly without the `device-pass` feature (see `device_fn`).
+# The single source of truth on the mangling convention, used at macro-expansion time.
 poot-kernel-ir.workspace = true
 
 [lints]

@@ -23,8 +23,8 @@ use std::num::NonZeroUsize;
 use crate::core::sampler::{Sampler, SamplerFault, TokenLogprob};
 
 /// Which suffix (if any) a compiled entry carries after its raw logits. `Logits` is the raw graph: the
-/// full logits for a caller that asked for them - a sampled speculative window's verification, a beam
-/// search, the VLM caption path - never a sampling suffix. `Sample(spec)` is [`with_head`]'s appended
+/// full logits for a caller that asked for them - a sampled speculative window's verification
+/// or the VLM caption path - never a sampling suffix. `Sample(spec)` is [`with_head`]'s appended
 /// suffix, read back through [`read_pick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Head {

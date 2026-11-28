@@ -46,7 +46,7 @@ pub use cache::{
     ArtifactTooLarge, CODEGEN_SRC_HASH, CacheEnv, CachedArtifact, KernelCache, KernelId, KernelKey,
     WorkDir, epoch as kernel_cache_epoch,
 };
-pub use emit::emit_llvm_ir;
+pub use emit::{AIE_CORE_PROLOGUE, emit_llvm_ir};
 pub use handle::{
     ArtifactMismatch, CompiledArtifact, NoBodyTarget, NotAByteTarget, compile_kernel,
     kernel_handle, try_arg_schema,

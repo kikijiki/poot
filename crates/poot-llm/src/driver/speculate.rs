@@ -30,7 +30,7 @@
 //! always begins at the query position, overwrites it. A result committed in part leaves a draft that
 //! followed a dropped token, so the sequence proposes nothing the next round. Prefix reuse is
 //! refused (a block's last position depends on the token after it), a resumed sequence reuses one
-//! position less, and a recurrent MTP program, adapters, beam search, embedding prompts and a
+//! position less, and a recurrent MTP program, adapters, embedding prompts and a
 //! non-single placement are refused typed.
 //!
 //! A target with `StateRole::Recurrent` state rolls back by copy (POOT-631, POOT-647): before the
@@ -811,11 +811,11 @@ impl Driver<Serving> {
         let rows = entry
             .slots
             .iter()
-            .find(|spec| matches!(spec.binder, Binder::Pass(PassInput::BeamRows)))
+            .find(|spec| matches!(spec.binder, Binder::Pass(PassInput::StateRows)))
             .expect("a rollback entry declares its row index")
             .shape[0];
         let columns = StepColumns {
-            beam_rows: copy_rows(rows, slots),
+            state_rows: copy_rows(rows, slots),
             ..StepColumns::default()
         };
         let started = self

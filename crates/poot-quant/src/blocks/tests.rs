@@ -604,7 +604,7 @@ fn a_stored_nan_is_a_decode_error() {
         .unwrap_err();
     assert_eq!(
         error,
-        crate::decode::DecodeError::NotANumber {
+        crate::decode::scalar::ScalarError::NotANumber {
             format: WeightFormat::Mxfp4,
             role: OperandRole::Scale,
         }

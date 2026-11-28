@@ -133,11 +133,6 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
             "lshr i32",
         ),
         (
-            one_step_i32("exact_i32_clz", poot_kernelgen::FusedScalarOp::Clz, None),
-            "clz",
-            "llvm.ctlz.i32",
-        ),
-        (
             one_step_i32(
                 "exact_i32_not",
                 poot_kernelgen::FusedScalarOp::Unary(poot_kernel_ir::UnOp::Not),
@@ -148,7 +143,7 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
         ),
         (
             poot_kernelgen::fused_i32_views_grid(
-                "exact_i32_fused_clz",
+                "exact_i32_fused_not",
                 &[2],
                 &[&[2], &[2]],
                 &[
@@ -168,7 +163,7 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
                             ],
                         },
                         poot_kernelgen::FusedStep {
-                            op: poot_kernelgen::FusedScalarOp::Clz,
+                            op: poot_kernelgen::FusedScalarOp::Unary(poot_kernel_ir::UnOp::Not),
                             inputs: vec![poot_kernelgen::FusedInput::Step(
                                 poot_kernelgen::StepId::new(0),
                             )],
@@ -179,8 +174,8 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
                 None,
             )
             .expect("fused_i32_views precondition"),
-            "fused-clz",
-            "llvm.ctlz.i32",
+            "fused-not",
+            "xor i32",
         ),
     ];
     let mut targets = vec![Target::SpirvVulkan, Target::Nvptx];
@@ -192,18 +187,13 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
             let out = poot_codegen::artifact_path(&dir, name, target);
             let ir = compile(&body, target, &out)
                 .unwrap_or_else(|error| panic!("{name} {target:?}: {error}"));
-            let expected = if opcode == "llvm.ctlz.i32" && target == Target::SpirvVulkan {
-                "lshr i32"
-            } else if opcode == "urem i32" && target == Target::Nvptx {
+            let expected = if opcode == "urem i32" && target == Target::Nvptx {
                 // NVPTX integer remainder lowers as `a - (a/b)*b` (see emit_binop's Rem workaround).
                 "udiv i32"
             } else {
                 opcode
             };
             assert!(ir.contains(expected), "{name} {target:?}: {ir}");
-            if opcode == "llvm.ctlz.i32" && target == Target::SpirvVulkan {
-                assert!(!ir.contains("llvm.ctlz"), "{name} {target:?}: {ir}");
-            }
             if name == "shr" {
                 assert!(!ir.contains("ashr"), "{name} {target:?}: {ir}");
             }

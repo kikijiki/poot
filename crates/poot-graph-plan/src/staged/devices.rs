@@ -395,11 +395,10 @@ pub(super) fn place_weights(
     }
     let rows: Vec<PlacementRow> = groups
         .into_iter()
-        .map(|(owner, aval, residents)| PlacementRow::Replicated {
+        .map(|(owner, aval, residents)| PlacementRow {
             owner: HostOwner {
                 owner,
                 total_bytes: aval.numel().saturating_mul(aval.dtype.byte_size()),
-                encoding_unit_bytes: 1,
             },
             residents,
         })

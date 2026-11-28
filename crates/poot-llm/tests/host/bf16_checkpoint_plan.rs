@@ -16,14 +16,24 @@
 use poot_tensor::DType;
 use std::collections::BTreeSet;
 
-use poot_graph_plan::passes_without_target;
-
 use poot_graph_ir::{Eqn, Graph, OpKind, Operand, Storage, ValueId};
 use poot_graph_plan::test_support::plan_eqn;
 use poot_graph_plan::{PlanError, test_support::compiled_graph};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_target::Backend;
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 /// olmo2-1b proportions with vocab/layers shrunk; hidden, heads, head_dim and inter are real. The
 /// checkpoint is natively BF16 (zeros: only the traced graph is read).
@@ -150,17 +160,11 @@ fn bf16_prefill_and_decode_graphs_plan_on_wgpu_and_rocm() {
     let (n, cap) = (32usize, 64usize);
     let olmo2 = olmo2_like(Family::Olmo2);
     let graphs = [
-        (
-            "olmo2 prefill",
-            passes_without_target(&traced(&olmo2, n, cap)).unwrap(),
-        ),
-        (
-            "olmo2 decode",
-            passes_without_target(&traced(&olmo2, 1, cap)).unwrap(),
-        ),
+        ("olmo2 prefill", compiled(&traced(&olmo2, n, cap)).unwrap()),
+        ("olmo2 decode", compiled(&traced(&olmo2, 1, cap)).unwrap()),
         (
             "qwen2 prefill",
-            passes_without_target(&traced(&olmo2_like(Family::Qwen2), n, cap)).unwrap(),
+            compiled(&traced(&olmo2_like(Family::Qwen2), n, cap)).unwrap(),
         ),
     ];
 

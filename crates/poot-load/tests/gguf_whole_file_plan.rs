@@ -3,7 +3,7 @@
 //! The file set is found by scanning `POOT_MODELS_DIR`: every `.gguf` (a split set once, by its first
 //! shard) in a directory whose name contains `qwen3.8`, models and `mmproj` projectors alike, so a file
 //! added to the directory is planned without a test edit. Each file is mapped, its header parsed, and
-//! **every** tensor planned through `gguf_plan` with `IdentityNames` (what `poot-llm`'s driver loads a
+//! **every** tensor planned through `gguf_plan` (what `poot-llm`'s driver loads a
 //! GGUF with). No tensor is decoded and no name map narrows the file, so a ggml type with no
 //! `WeightFormat` refuses the plan naming its tensor. A first-blocks or single-tensor name map cannot see
 //! such a tensor: the 27B UD-Q4_K_XL file's one `IQ3_S` tensor (`blk.14.ffn_down.weight`, ggml type 21)
@@ -21,10 +21,11 @@
 use std::path::{Path, PathBuf};
 
 use poot_load::LoadError;
-use poot_load::gguf::{GgufIndex, IdentityNames, TensorNameMap, gguf_plan, read_gguf, shard_paths};
+use poot_load::gguf::{GgufIndex, gguf_plan, shard_paths};
+use poot_load::plan::build_store;
 use poot_quant::StoredBytes;
 use poot_quant::format::WeightFormat;
-use poot_quant::weights::{WeightEntry, WeightKey};
+use poot_quant::weights::WeightEntry;
 use poot_test_util::{MODELS_DIR_VARIABLE, REQUIRE_MODELS_VARIABLE, checkpoint, model_path};
 
 /// The first shard of every Qwen3.8 GGUF set under the models directory, or `None` after reporting a
@@ -89,7 +90,7 @@ fn every_tensor_of_every_local_qwen38_gguf_maps_to_a_format() {
     };
     for file in &files {
         let index = open(file);
-        let plan = gguf_plan(&index, &IdentityNames).unwrap_or_else(|e| match e {
+        let plan = gguf_plan(&index).unwrap_or_else(|e| match e {
             LoadError::UnsupportedGgufType { tensor, ggml_type } => panic!(
                 "{}: tensor {tensor} has ggml type {ggml_type}, which has no format",
                 file.display()
@@ -98,15 +99,6 @@ fn every_tensor_of_every_local_qwen38_gguf_maps_to_a_format() {
         });
         // Every tensor of the file is one owner of the plan (a quantized rank-2 tensor is one owner).
         assert_eq!(plan.len(), index.tensors.len(), "{}", file.display());
-    }
-}
-
-/// A name map that keeps one tensor.
-struct Only(&'static str);
-
-impl TensorNameMap for Only {
-    fn weight_key(&self, gguf_name: &str) -> Option<WeightKey> {
-        (gguf_name == self.0).then(|| WeightKey::from(gguf_name))
     }
 }
 
@@ -119,8 +111,9 @@ fn the_27b_iq3_s_tensor_plans_as_one_packed_iq3_s_owner() {
     };
     let index = open(&path);
     assert_eq!(index.tensors["blk.14.ffn_down.weight"].ggml_type, 21);
-    let store =
-        read_gguf(&index, &Only("blk.14.ffn_down.weight")).unwrap_or_else(|e| panic!("{e}"));
+    let mut plan = gguf_plan(&index).unwrap_or_else(|e| panic!("{e}"));
+    plan.retain(|key| key == "blk.14.ffn_down.weight");
+    let store = build_store(plan).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(store.len(), 1);
     let WeightEntry::Packed(payload) = store.get("blk.14.ffn_down.weight").expect("one owner")
     else {

@@ -10,14 +10,9 @@ poot's kernels are ordinary Rust functions, type- and borrow-checked, that the t
 
 ## What `#[kernel]` is
 
-The `#[kernel]` attribute (from `poot-kernel-attr`) marks a function for import by **pootc**, poot's rustc driver. Which of the attribute's two expansions a build gets is `poot-kernel-attr`'s own `device-pass` Cargo feature:
+The `#[kernel]` attribute (from `poot-kernel-attr`) marks a function for import by **pootc**, poot's rustc driver. It renames each marked function into poot's reserved namespace. pootc reads the functions from Stable MIR, lowers each kernel to SPIR-V and PTX, and writes `pootc-artifacts.txt`, the list of the files it published, next to them.
 
-- **Device pass:** extern-link a `poot-kernel-attr` built with `--features device-pass`. The attribute renames each marked function into poot's reserved namespace. pootc reads the functions from Stable MIR, lowers each kernel to SPIR-V and PTX, and writes a module cache (`poot_cache.rs`) next to them.
-- **Host pass:** extern-link the crate's default build. The macro emits a typed host launcher that looks the compiled module up by name.
-
-There is no cargo integration: you invoke `pootc` on the kernel source yourself, `--extern`-linking the `poot-kernel-attr` build the pass needs.
-
-Under `#[cfg(test)]` the same function is ordinary Rust. Call it on CPU arrays before any GPU is involved.
+There is no cargo integration: you invoke `pootc` on the kernel source yourself, `--extern`-linking `poot-kernel-attr`. The attribute emits no host-side launcher and keeps no copy of the function under its own name, so a kernel source is not called as host Rust. No public host API runs a hand-written kernel on its own: the kernels poot ships are committed assets that the backends dispatch as parts of compiled programs.
 
 ## Minimal example
 
@@ -34,8 +29,6 @@ pub fn add(a: &[f32], b: &[f32], c: &mut [f32]) {
 }
 ```
 
-In a host build the macro emits `add(&ctx, &a, &b, &mut c)`, which dispatches the pootc-compiled SPIR-V.
-
 The ABI is slices: inputs as `&[T]`, outputs as `&mut [T]`. Thread index intrinsics (`thread_index_x`,
 `local_index_x`, `group_index_x`, each with `_y` and `_z` variants) lower to the correct registers on each
 target. A kernel that uses lane indices, the barrier or workgroup-local arrays declares its launch in the
@@ -47,7 +40,7 @@ attribute: `#[kernel(workgroup(64), lds(f32, 64))]` (see [Kernels from Rust](../
 cargo nextest run -p pootc --test macro_kernel
 ```
 
-The test compiles a `#[kernel]` add function with `pootc` (device pass), reads back the emitted SPIR-V and dispatches it on a GPU. It skips the dispatch if no GPU is present.
+The test compiles a `#[kernel]` add function with `pootc`, reads back the emitted SPIR-V and dispatches it on a GPU. It skips the dispatch if no GPU is present.
 
 ## Standalone imported kernel
 

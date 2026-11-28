@@ -1,18 +1,4 @@
-use crate::RuntimeError;
-use poot_codegen::CompiledKernel;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// The SPIR-V words of a compiler-produced `kernel`, or a typed error if it was compiled for another
-/// backend (card 608): the one check every wgpu entry point that reads a `CompiledKernel`'s code runs
-/// before touching it.
-pub(crate) fn spirv_words(kernel: &CompiledKernel) -> Result<&[u32], RuntimeError> {
-    match kernel.code() {
-        poot_codegen::KernelCode::SpirvWords(words) => Ok(words.as_ref()),
-        _ => Err(RuntimeError::WrongKernelTarget {
-            actual: kernel.target(),
-        }),
-    }
-}
 
 /// Process-global monotonic buffer id (card 156 phase 3): a cheap identity tag for a
 /// [`DeviceBuffer`], distinct on every allocation, independent of wgpu's private resource ids. The
@@ -46,7 +32,7 @@ impl CachedPipeline {
     }
 }
 
-/// An asserting dispatch's error-word storage buffer, staged but not yet read back (card 531c): `dispatch_dev`/`submit_cached` have no per-dispatch sync, so instead
+/// An asserting dispatch's error-word storage buffer, staged but not yet read back (card 531c): `submit_cached` has no per-dispatch sync, so instead
 /// of reading this immediately they push one of these onto `Context::pending_faults`. `label` names the
 /// kernel for the eventual `KernelAssertFailed`; `storage` is the live device buffer the kernel
 /// atomically OR's its trap code into. Cleared by `Context::stage_pending_faults`, which copies every
@@ -55,13 +41,6 @@ impl CachedPipeline {
 pub(crate) struct PendingFault {
     pub(crate) label: String,
     pub(crate) storage: wgpu::Buffer,
-    /// Live-bytes guard for `storage` (Card 547a), held only when `storage` was freshly
-    /// allocated right where this fault was recorded (`dispatch_dev`'s one-shot error word) rather than
-    /// a cached buffer already charged elsewhere (`submit_cached`'s reused `CachedDispatch.error_storage`,
-    /// whose guard lives on the `CachedDispatch` itself for its whole lifetime) - charging it twice here
-    /// would double-count the same physical allocation. Dropped together with `storage` when this
-    /// `PendingFault` drops, inside `Context::stage_pending_faults`'s per-entry closure.
-    pub(crate) _guard: Option<std::sync::Arc<poot_runtime_common::AllocGuard>>,
 }
 
 /// One [`Context::submit_encoded`] call's registered-but-not-yet-drained timestamp readback under

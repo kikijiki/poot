@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use poot_graph_ir::{EditError, Eqn, Graph, ValueId};
+use poot_kernelgen::ContractionTiling;
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError};
 use poot_target::{AieCaps, AieTargetId, TargetId, VpuCaps, VpuTargetId};
 use poot_tensor::DType;
@@ -59,6 +60,20 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
     ///
     /// The [`Capability`] the target lacks.
     fn finalize_serialized(&self, choice: &KernelChoice, caps: &AieCaps) -> Result<(), Capability>;
+
+    /// AMD: how to cut the dense F32 contraction `[m, k] x [k, n]` (`extents`) over the part's tiles and runs
+    /// of `k`, so that its link recipe fits `caps`: the fewest tiles, then the fewest runs. The same fit
+    /// [`NpuLowering::region_fits`] asks of a region.
+    ///
+    /// # Errors
+    ///
+    /// [`Capability::AieSchedule`] when no tiling fits, or the limit that is not measured.
+    fn tile_contraction(
+        &self,
+        extents: [usize; 3],
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<ContractionTiling, Capability>;
 
     /// AMD: whether `region` of `plans` is one artifact `caps` can link: the one definition of "a region
     /// fits", which packaging grows a region against and the loader enforces again on the linked artifact.
@@ -182,6 +197,13 @@ pub enum AieAbiRefusal {
     #[error("equation {eqn:?} does not plan as one scratch-free dispatch over its operands")]
     NotOneDispatch {
         /// The value the equation produces.
+        eqn: ValueId,
+    },
+    /// A contraction cut over several tiles or runs of `K` shares a region with other equations: its FIFOs
+    /// move parts of its tensors, so no other equation reads or feeds them on the array.
+    #[error("equation {eqn:?}: a tiled contraction is a region of its own")]
+    TiledNotAlone {
+        /// The value the contraction produces.
         eqn: ValueId,
     },
     /// An equation's sequential bindings are not its operands in order followed by its one output.

@@ -10,17 +10,16 @@ use crate::bindings::{
     HSA_AGENT_INFO_VENDOR_NAME, HSA_AGENT_INFO_WAVEFRONT_SIZE, HSA_AGENT_INFO_WORKGROUP_MAX_DIM,
     HSA_AGENT_INFO_WORKGROUP_MAX_SIZE, HSA_AMD_AGENT_INFO_MEMORY_AVAIL,
     HSA_AMD_AGENT_INFO_MEMORY_PROPERTIES, HSA_AMD_AGENT_INFO_PRODUCT_NAME,
-    HSA_AMD_AGENT_MEMORY_POOL_INFO_LINK_INFO, HSA_AMD_AGENT_MEMORY_POOL_INFO_NUM_LINK_HOPS,
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED,
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED, HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_KERNARG_INIT,
     HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, HSA_AMD_MEMORY_POOL_INFO_LOCATION,
     HSA_AMD_MEMORY_POOL_INFO_RUNTIME_ALLOC_ALLOWED, HSA_AMD_MEMORY_POOL_INFO_SEGMENT,
     HSA_AMD_MEMORY_POOL_INFO_SIZE, HSA_AMD_MEMORY_POOL_LOCATION_GPU,
-    HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU, HSA_AMD_SEGMENT_GLOBAL, HSA_DEVICE_TYPE_CPU,
-    HSA_DEVICE_TYPE_GPU, HSA_ISA_INFO_NAME, HSA_ISA_INFO_NAME_LENGTH, HSA_REGION_INFO_SEGMENT,
-    HSA_REGION_INFO_SIZE, HSA_REGION_SEGMENT_GROUP, hsa_agent_t, hsa_amd_memory_pool_link_info_t,
-    hsa_amd_memory_pool_t, hsa_isa_t, hsa_queue_t, hsa_region_t, hsa_status_t,
+    HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU, HSA_AMD_SEGMENT_GLOBAL, HSA_DEVICE_TYPE_GPU,
+    HSA_ISA_INFO_NAME, HSA_ISA_INFO_NAME_LENGTH, HSA_REGION_INFO_SEGMENT, HSA_REGION_INFO_SIZE,
+    HSA_REGION_SEGMENT_GROUP, hsa_agent_t, hsa_amd_memory_pool_t, hsa_isa_t, hsa_queue_t,
+    hsa_region_t, hsa_status_t,
 };
 use crate::context::DeviceTiming;
 use crate::error::check;
@@ -390,100 +389,6 @@ pub(crate) unsafe fn agent_limits(
         grid_max_dim: grid,
         group_segment_bytes,
     })
-}
-
-/// # Safety
-///
-/// The module contract: `funcs` belongs to an initialized runtime.
-pub(crate) unsafe fn first_cpu_agent(funcs: &Funcs) -> Result<Option<hsa_agent_t>, RocmError> {
-    struct CpuPicker<'a> {
-        funcs: &'a Funcs,
-        picked: Option<hsa_agent_t>,
-    }
-    unsafe extern "C" fn visit(agent: hsa_agent_t, data: *mut c_void) -> hsa_status_t {
-        // SAFETY: `data` is the `&mut picker` passed to `hsa_iterate_agents` below, which calls back
-        // synchronously on this thread while `picker` is otherwise unused; `HSA_AGENT_INFO_DEVICE`
-        // writes a 4-byte enum into `dev_type`.
-        unsafe {
-            let picker = &mut *(data as *mut CpuPicker<'_>);
-            let mut dev_type: u32 = 0;
-            if check((picker.funcs.hsa_agent_get_info)(
-                agent,
-                HSA_AGENT_INFO_DEVICE,
-                &mut dev_type as *mut _ as *mut c_void,
-            ))
-            .is_err()
-            {
-                return 0;
-            }
-            if dev_type == HSA_DEVICE_TYPE_CPU && picker.picked.is_none() {
-                picker.picked = Some(agent);
-            }
-            0
-        }
-    }
-    let mut picker = CpuPicker {
-        funcs,
-        picked: None,
-    };
-    // SAFETY: `visit` matches the callback type and reads `data` only as the `CpuPicker` passed here,
-    // which outlives the synchronous iteration.
-    unsafe {
-        check((funcs.hsa_iterate_agents)(
-            Some(visit),
-            &mut picker as *mut _ as *mut c_void,
-        ))?;
-    }
-    Ok(picker.picked)
-}
-
-/// CPU-agent path to a GPU memory pool: hop count plus each hop's `link_type`.
-///
-/// # Safety
-///
-/// The module contract: `funcs` belongs to an initialized runtime. `cpu_agent` and `pool` must be of the same runtime.
-pub(crate) unsafe fn cpu_to_pool_link_types(
-    funcs: &Funcs,
-    cpu_agent: hsa_agent_t,
-    pool: hsa_amd_memory_pool_t,
-) -> Result<(u32, Vec<u32>), RocmError> {
-    // SAFETY: NUM_LINK_HOPS writes a `uint32_t` into `num_hops`; LINK_INFO writes `num_hops`
-    // `hsa_amd_memory_pool_link_info_t` records (layout mirrored in `bindings`) into `hops`, which
-    // holds exactly that many.
-    unsafe {
-        let mut num_hops: u32 = 0;
-        check((funcs.hsa_amd_agent_memory_pool_get_info)(
-            cpu_agent,
-            pool,
-            HSA_AMD_AGENT_MEMORY_POOL_INFO_NUM_LINK_HOPS,
-            &mut num_hops as *mut _ as *mut c_void,
-        ))?;
-        if num_hops == 0 {
-            return Ok((0, Vec::new()));
-        }
-        let mut hops = vec![
-            hsa_amd_memory_pool_link_info_t {
-                min_latency: 0,
-                max_latency: 0,
-                min_bandwidth: 0,
-                max_bandwidth: 0,
-                atomic_support_32bit: false,
-                atomic_support_64bit: false,
-                coherent_support: false,
-                link_type: 0,
-                numa_distance: 0,
-            };
-            num_hops as usize
-        ];
-        check((funcs.hsa_amd_agent_memory_pool_get_info)(
-            cpu_agent,
-            pool,
-            HSA_AMD_AGENT_MEMORY_POOL_INFO_LINK_INFO,
-            hops.as_mut_ptr() as *mut c_void,
-        ))?;
-        let link_types = hops.iter().map(|hop| hop.link_type).collect();
-        Ok((num_hops, link_types))
-    }
 }
 
 /// `HSA_AMD_AGENT_INFO_MEMORY_AVAIL` (0xA015): "the amount of memory available in bytes across all

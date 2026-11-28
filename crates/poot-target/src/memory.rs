@@ -23,8 +23,10 @@ pub enum MemoryDomain {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShareMechanism {
     /// A dma-buf file descriptor.
+    // dead-pub: awaits POOT-1280: XDNA2 exports a buffer object as dma-buf and ROCm imports it
     DmaBuf,
     /// An allocation made in host memory both devices map.
+    // dead-pub: awaits POOT-1279: the Intel NPU exports its host allocation and wgpu imports it
     HostAllocation,
 }
 
@@ -50,8 +52,10 @@ impl ShareMechanisms {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinkCost {
     /// Time to start one transfer, in nanoseconds.
+    // dead-pub: awaits POOT-1274: RouteCost::seconds adds it per hop of a staged handoff
     pub latency_ns: u64,
     /// Sustained transfer rate, in bytes per second.
+    // dead-pub: awaits POOT-1274: RouteCost::seconds divides a hop's bytes by it
     pub bytes_per_second: u64,
 }
 
@@ -62,6 +66,7 @@ pub struct MemoryTopology {
     /// Where the device's memory lives.
     pub domain: MemoryDomain,
     /// How the device shares its memory without a copy.
+    // dead-pub: awaits POOT-1274: state_exchange intersects the two devices' export and import mechanisms
     pub share: ShareMechanisms,
     /// What staging a copy through host memory costs; [`Queried::Unknown`] until measured (POOT-1280).
     pub staging: Queried<LinkCost>,

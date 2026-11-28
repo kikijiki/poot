@@ -34,7 +34,8 @@ UPPER_BOUND_S = 120.0
 def process_state(pid):
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # Either the entry is already gone at open, or the process was reaped between open and read (ESRCH).
         return None
     return stat.rsplit(")", 1)[1].strip().split()[0]
 

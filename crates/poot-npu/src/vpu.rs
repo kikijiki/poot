@@ -60,10 +60,7 @@ const INTEL_VENDOR_ID: u32 = 0x8086;
 /// oracle, held to 4e-2 by `poot-npu-rows`'s `vpu_qwen_prompt`. The reference is the F32 evaluation and the
 /// interior precision is the vendor compiler's at the version pinned in `npu-stack.pin`. The range precondition
 /// is FP16's: the largest finite value, 65504.
-const NPU4_F32_NARROWING: NarrowingContract = NarrowingContract {
-    max_relative_error_ppm: 5_000,
-    max_magnitude: 65_504,
-};
+const NPU4_F32_NARROWING: NarrowingContract = NarrowingContract::new(5_000, 65_504);
 
 /// The graph compiler reads inputs and results in rank at most this many dimensions (the driver reports every
 /// argument padded to five).

@@ -411,10 +411,6 @@ fn equation_range(
             let (lo, hi) = at(0).closed();
             IndexRange::from_closed(-hi - 1, -lo - 1)
         }
-        OpKind::Unary(UnOp::Clz) => IndexRange {
-            lo: 0,
-            hi_exclusive: 33,
-        },
         OpKind::Cast { to: DType::I32 } => match source_dtype(0) {
             Some(DType::I32) => at(0),
             Some(DType::I8) => IndexRange {

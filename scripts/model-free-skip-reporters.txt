@@ -1,0 +1,9 @@
+# Rows of the model-free lane whose subject is the skip report, one per line: binary_id<TAB>test_name<TAB>reason.
+# Each prints a `POOT-SKIP` line on purpose. Any other row of the lane that prints one fails
+# scripts/check-required-cases.py no-skips; a row listed here that did not run or printed none fails it too, so the
+# list cannot rot. Sorted in canonical (LC_ALL=C) order.
+poot-runtime-common	device_skip::tests::a_missing_capability_is_a_skip_when_the_backend_is_not_required	drives the capability skip of device_skip with its backend not required
+poot-runtime-common	device_skip::tests::a_missing_device_is_a_skip_when_the_backend_is_not_required	drives the missing-device skip of device_skip with its backend not required
+poot-test-util	tests::a_missing_prerequisite_is_a_skip_unless_models_are_required	drives the missing-tool skip with models not required
+poot-test-util	tests::model_path_skips_a_missing_model_when_models_are_not_required	drives model_path's skip for a model absent from the directory
+poot-test-util	tests::model_path_skips_when_the_models_directory_is_unset	drives model_path's skip with the models directory unset

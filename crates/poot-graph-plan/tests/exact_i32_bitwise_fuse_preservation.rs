@@ -1,6 +1,6 @@
 //! `fuse` preserves the exact-I32 bitwise chain's result bit for bit.
 //!
-//! The chain (And/Or/Xor/Shl/Shr/Not/Clz/Select over wrapping I32 words) is the one
+//! The chain (And/Or/Xor/Shl/Shr/Not/Select over wrapping I32 words) is the one
 //! `poot-eval/src/tests/exact_i32.rs` pins against hand-computed words; that crate must never depend on
 //! `poot-graph-plan`, so the fusion half of the check lives here, driving the real `fuse` pass.
 
@@ -16,7 +16,7 @@ fn ints(value: Value) -> Option<Vec<i32>> {
 }
 
 #[test]
-fn fuse_preserves_the_exact_i32_bit_select_and_clz_chain() {
+fn fuse_preserves_the_exact_i32_bit_select_chain() {
     let b = Builder::for_tests();
     let x = b
         .constant("x", TensorType::new(vec![4], DType::I32))
@@ -30,11 +30,10 @@ fn fuse_preserves_the_exact_i32_bit_select_and_clz_chain() {
     let shl = b.binary_scalar(BinOp::Shl, x, Scalar::I32(33)).unwrap();
     let shr = b.binary(BinOp::Shr, x, y).unwrap();
     let not = b.unary(UnOp::Not, x).unwrap();
-    let clz = b.unary(UnOp::Clz, x).unwrap();
     let selected = b.select(and, or, xor).unwrap();
     // Every intermediate feeds the output, so each op is live in the region `fuse` rewrites.
     let mut out = selected;
-    for term in [shl, shr, not, clz] {
+    for term in [shl, shr, not] {
         out = b.binary(BinOp::Or, out, term).unwrap();
     }
     let g = b.finish(out).unwrap();
@@ -52,7 +51,7 @@ fn fuse_preserves_the_exact_i32_bit_select_and_clz_chain() {
     let options = || EvalOptions::default();
 
     let unfused = ints(eval(&g, &inputs, options()).unwrap().output);
-    // Lane 0 by hand: select(and=0, or=7, xor=7) = 7; or-ed with shl 0, shr 0, not -1, clz 32 = -1.
+    // Lane 0 by hand: select(and=0, or=7, xor=7) = 7; or-ed with shl 0, shr 0, not -1 = -1.
     assert_eq!(unfused.as_deref().map(|words| words[0]), Some(-1));
 
     let fused = poot_graph_plan::fuse(&g, poot_graph_plan::RowOutputs::Multiple).unwrap();

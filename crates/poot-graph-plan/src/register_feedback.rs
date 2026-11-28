@@ -77,9 +77,9 @@ pub enum FeedbackError {
     },
 }
 
-/// A device's compiler, asked how many registers a probe allocates. Implemented by a runtime (PTX: the driver JIT
-/// and `cuFuncGetAttribute`; ROCm: amd-clang and the code object's notes). The planner treats a probe with no
-/// verdict (an error) as a tiling the device does not run.
+/// A device's compiler, asked how many registers a probe allocates. Implemented by the PTX runtime (the driver JIT
+/// and `cuFuncGetAttribute`). The planner treats a probe with no verdict (an error) as a tiling the device does not
+/// run.
 pub trait CompiledRegisters: Send + Sync + std::fmt::Debug {
     /// The compiler that compiles this device's kernels: part of what names a plan made with this feedback.
     fn compiler(&self) -> KernelCompiler;
@@ -267,7 +267,7 @@ mod tests {
         }
     }
 
-    const CUDA: KernelCompiler = KernelCompiler::CudaDriver {
+    const CUDA: KernelCompiler = KernelCompiler {
         release: 13_020,
         compute_capability: (12, 0),
     };

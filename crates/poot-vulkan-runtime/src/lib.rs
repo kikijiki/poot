@@ -29,8 +29,7 @@
 //! `key` the executor loads kernels under) and returns a shared [`Pipeline`]. A later call with the same
 //! key returns the same pipeline, and is refused ([`RuntimeError::PipelineKeyConflict`]) if the kernel's
 //! code, argument schema or trap shape differs, so a key can never dispatch another body's pipeline.
-//! [`Context::dispatch`] (P1, no cache: builds and destroys every pipeline object per call) is unchanged
-//! for `run_add` and `poot-vulkan-check`.
+//! [`Context::dispatch`] records one dispatch over a pipeline of its own and replays it once.
 //!
 //! Record and replay (spec 133 P2 slice 2a, card 139; Card 553, ADR-0043): [`VulkanGraph`] is the
 //! record-once/replay-many primitive, the Vulkan analogue of CUDA graphs / ROCm AQL replay (see

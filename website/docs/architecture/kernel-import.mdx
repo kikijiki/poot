@@ -22,7 +22,7 @@ pub fn elementwise_add(a: &[f32], b: &[f32], out: &mut [f32]) {
 }
 ```
 
-The ABI is slices: inputs as `&[T]`, outputs as `&mut [T]`. The attribute renames the function into the reserved `__poot_kernel_<name>` namespace for pootc. A normal host build gets a typed launch wrapper instead of the body, so kernel bodies need not be host-compatible.
+The ABI is slices: inputs as `&[T]`, outputs as `&mut [T]`. The attribute renames the function into the reserved `__poot_kernel_<name>` namespace for pootc. The renamed function is all the attribute emits: it adds no host launcher. A kernel source is compiled by `pootc` only, and no cargo target builds one.
 
 ## The import pipeline
 

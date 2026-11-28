@@ -10,7 +10,7 @@
 //!   generic routine ([`bind_request`]) that slices the sequence's [`InputValue`] by each row's fed
 //!   window and pads the rest;
 //! - a **pass kind** ([`PassInput`]): an input a driver-side graph addition declared (the LoRA index,
-//!   the sampling suffix's tables, a beam reorder's row index).
+//!   the sampling suffix's tables, a rollback copy's row index).
 //!
 //! No arm here names a family, a family tag or a model-specific input: a model that declares a new
 //! request input binds through the same routine without an edit to this file. A slot nothing binds is
@@ -47,8 +47,8 @@ pub(super) enum PassInput {
     HistoryRead,
     /// The history pool row each step row writes (`-1`: none), a checked forward write map.
     HistoryWrite,
-    /// A beam reorder's row index: the row each state row takes, `[rows]` I32.
-    BeamRows,
+    /// A rollback copy's row index: the row each state row takes, `[rows]` I32.
+    StateRows,
 }
 
 impl PassInput {
@@ -63,7 +63,7 @@ impl PassInput {
             PassInput::SamplerMask => SamplerInput::Mask.key(),
             PassInput::HistoryRead => SamplerInput::HistoryRead.key(),
             PassInput::HistoryWrite => SlotKey::new(Slot::WriteMap, Some(HISTORY_WRITE_TAG)),
-            PassInput::BeamRows => super::reorder::beam_rows_slot(),
+            PassInput::StateRows => super::snapshot::row_index_slot(),
         }
     }
 
@@ -77,7 +77,7 @@ impl PassInput {
             PassInput::SamplerMask,
             PassInput::HistoryRead,
             PassInput::HistoryWrite,
-            PassInput::BeamRows,
+            PassInput::StateRows,
         ]
         .into_iter()
         .find(|pass| pass.slot_key() == *key)
@@ -169,7 +169,7 @@ pub(super) fn resolve(
     })
 }
 
-/// Resolve the slots of a graph the driver built itself (a rollback copy or a beam reorder): every one
+/// Resolve the slots of a graph the driver built itself (a rollback copy): every one
 /// is a [`PassInput`].
 pub(super) fn resolve_passes(
     graph: &Graph,
@@ -235,7 +235,7 @@ pub(super) struct StepColumns {
     pub(super) history_read: Vec<i32>,
     /// Only a checked map reaches the bind.
     pub(super) history_write: ForwardSlotMap,
-    pub(super) beam_rows: Vec<i32>,
+    pub(super) state_rows: Vec<i32>,
 }
 
 /// Where a row's fed tokens sit among the step's `tokens` columns.
@@ -269,7 +269,7 @@ pub(super) struct RequestFrame<'a> {
 }
 
 impl RequestFrame<'static> {
-    /// The frame of an entry that binds no request input: a rollback copy or a row reorder.
+    /// The frame of an entry that binds no request input: a rollback copy.
     pub(super) const fn empty() -> Self {
         Self {
             rows: 0,

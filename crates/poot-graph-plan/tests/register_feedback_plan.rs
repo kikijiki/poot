@@ -12,32 +12,27 @@ use poot_graph_plan::{
     RegisterProbe, RegisterVerdict, Target, compile,
 };
 use poot_kernelgen::{ContractionSpec, KernelRequest, Schedule};
-use poot_target::{
-    AmdArch, Backend, DeviceCaps, KernelCompiler, MatrixUnits, Queried, SubgroupSupport,
-};
+use poot_target::{Backend, DeviceCaps, KernelCompiler, MatrixUnits, Queried, RegisterFile};
 use poot_tensor::DType;
 
 const M: usize = 2048;
 const K: usize = 1024;
 const N: usize = 3072;
 
-const CLANG: KernelCompiler = KernelCompiler::AmdClang {
-    version: (23, 0, 0),
-    commit: 0x4321_5c73_116c_407a,
-    gfx: 0x1151,
+const CUDA: KernelCompiler = KernelCompiler {
+    release: 13_020,
+    compute_capability: (12, 0),
 };
 
-fn rocm_wmma() -> Target {
-    let mut caps = DeviceCaps::rocm_default();
-    caps.matrix_units = Queried::Known(MatrixUnits::amd("gfx1151", 32));
-    caps.register_file = AmdArch::gfx1151().register_file();
-    caps.subgroup = Queried::Known(SubgroupSupport::Present {
-        min_size: 32,
-        max_size: 32,
-    });
+/// An sm_120 PTX device with its tensor cores.
+fn ptx_tensor_cores() -> Target {
     Target::Gpu {
-        backend: Backend::AmdGcn(AmdArch::gfx1151()),
-        caps,
+        backend: Backend::Nvptx,
+        caps: DeviceCaps {
+            matrix_units: Queried::Known(MatrixUnits::nvidia((12, 0))),
+            register_file: RegisterFile::nvidia(12).map_or(Queried::Unknown, Queried::Known),
+            ..DeviceCaps::ptx_default()
+        },
     }
 }
 
@@ -69,7 +64,7 @@ fn compiler(
     }
     let asked = Arc::new(AtomicUsize::new(0));
     let fake = FakeCompiledRegisters {
-        compiler: CLANG,
+        compiler: CUDA,
         verdict: Box::new(move |probe| {
             Ok(RegisterVerdict {
                 registers: 128,
@@ -114,13 +109,13 @@ fn dense_schedule(program: &Program) -> Schedule {
 /// `register_feedback` from `compile`'s `Program`; the feedback row reads `None`.
 #[test]
 fn a_program_planned_with_feedback_names_the_compiler() {
-    let target = rocm_wmma();
+    let target = ptx_tensor_cores();
     let model = compile(&dense_bf16(), &target, &options(None)).expect("the model plans it");
     assert_eq!(model.register_feedback(), None);
     let (feedback, asked) = compiler(|_| false);
     let program =
         compile(&dense_bf16(), &target, &options(Some(feedback))).expect("the compiler holds it");
-    assert_eq!(program.register_feedback(), Some(CLANG));
+    assert_eq!(program.register_feedback(), Some(CUDA));
     assert!(asked.load(Ordering::Relaxed) > 0, "the compiler was asked");
     assert!(matches!(
         dense_schedule(&program),
@@ -134,8 +129,8 @@ fn a_program_planned_with_feedback_names_the_compiler() {
 #[test]
 fn a_contraction_no_tiling_of_which_holds_is_refused() {
     let (feedback, _) = compiler(|_| true);
-    let error =
-        compile(&dense_bf16(), &rocm_wmma(), &options(Some(feedback))).expect_err("nothing holds");
+    let error = compile(&dense_bf16(), &ptx_tensor_cores(), &options(Some(feedback)))
+        .expect_err("nothing holds");
     let CompileError::Plan(plan) = error else {
         panic!("a plan refusal, got {error:?}");
     };
@@ -154,7 +149,7 @@ fn a_contraction_no_tiling_of_which_holds_is_refused() {
 /// whatever the compiler says; the program runs the spilling tiling.
 #[test]
 fn a_tiling_the_compiler_spills_gives_way_to_the_next() {
-    let target = rocm_wmma();
+    let target = ptx_tensor_cores();
     let (holds_all, _) = compiler(|_| false);
     let first =
         dense_schedule(&compile(&dense_bf16(), &target, &options(Some(holds_all))).unwrap());

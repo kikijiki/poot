@@ -6,18 +6,12 @@
 //! ([`crate::budget`]) before it allocates or appends. A refused request changes nothing.
 
 use std::cell::{Cell, RefCell};
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::{AllocationSite, Charge, HeldCharge, Meter, TraceLimits};
-#[cfg(any(test, feature = "test-support"))]
-use crate::error::BuilderValueNamespace;
 use crate::error::{BuilderCollection, BuilderError, Requirement};
-#[cfg(any(test, feature = "test-support"))]
-use crate::graph::ValueTable;
 use crate::graph::{
     BoundaryId, ComputedConst, EditError, Eqn, Export, Graph, GraphEdit, GraphOutput, Identity,
     LayerIndex, Operand, Slot, SlotKey, StateRole, Storage, ValidationId, ValueId, ValueMeta,
@@ -28,6 +22,9 @@ use crate::range::IndexRange;
 use crate::types::{DType, Operands, Scalar, TensorType};
 use crate::weight_ref::WeightRef;
 use poot_quant::PackedWeight;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod append;
 
 /// The identity of one [`Builder`] (or [`BuilderAppendPlan`] staged against it): a process-unique
 /// token every handle it mints carries, so a handle used with another builder is recognized.
@@ -51,7 +48,7 @@ impl BuilderBrand {
 /// A handle is only meaningful to its own builder: every [`Builder`] method that takes one panics when
 /// it comes from another builder (a tracer bug, not a recoverable condition). The transactional append
 /// path ([`BuilderAppendPlan`]) names values by [`ValueId`] and reports a foreign plan as
-/// [`BuilderError::ForeignBuilder`].
+/// [`append::AppendError::ForeignBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Traced {
     id: ValueId,
@@ -62,67 +59,6 @@ impl Traced {
     /// The value this handle names in its builder's graph.
     pub fn id(self) -> ValueId {
         self.id
-    }
-}
-
-/// Checked accounting for a prepared transactional append.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BuilderAppendAccounting {
-    /// Values (input binders and equation results) the plan staged.
-    pub staged_values: usize,
-    /// Equations the plan staged.
-    pub staged_equations: usize,
-    /// Packed weight rows the plan's constants carry; checked against the packed-row limit before the append commits.
-    pub packed_rows: usize,
-    /// Bytes of staged names whose length was checked and charged.
-    pub checked_name_bytes: usize,
-}
-
-/// A complete graph fragment staged against one builder generation.
-///
-/// Values and equations are private so callers cannot bypass checked id allocation or inference. Construct a
-/// fragment with [`BuilderAppendPlan::input`], [`BuilderAppendPlan::input_result`],
-/// [`BuilderAppendPlan::equation`], and [`BuilderAppendPlan::declare_result`].
-///
-/// A plan charges the builder's budget for the type snapshot it took and for everything it stages, and
-/// gives the charge back when it is dropped without committing.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-pub struct BuilderAppendPlan {
-    brand: BuilderBrand,
-    generation: u64,
-    base_value_count: usize,
-    base_types: ValueTable<TensorType>,
-    values: Vec<ValueMeta>,
-    equations: Vec<Eqn>,
-    result: Option<DeclaredAppendResult>,
-    packed_rows: usize,
-    checked_name_bytes: usize,
-    /// The builder's layer tag when the plan was created. A plan stages its equations after the
-    /// caller may have left the scope, so the tag is snapshotted here (see [`Builder::append_plan`]).
-    layer: Option<LayerIndex>,
-    /// Everything this plan charged the builder's budget for.
-    held: HeldCharge,
-    /// The part of `held` that is the type snapshot: it dies with the plan even when the staged
-    /// storage becomes the graph's.
-    snapshot: Charge,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug)]
-enum DeclaredAppendResult {
-    StagedInput(ValueId),
-    EquationOutput(ValueId),
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl DeclaredAppendResult {
-    fn value(self) -> ValueId {
-        match self {
-            Self::StagedInput(value) => value,
-            Self::EquationOutput(value) => value,
-        }
     }
 }
 
@@ -305,320 +241,6 @@ fn infer_equation(
             operation: op.name(),
             source,
         })
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl BuilderAppendPlan {
-    fn next_value_id(&self) -> Result<ValueId, BuilderError> {
-        self.staged_id(self.values.len())
-    }
-
-    /// The id the staged value at `offset` takes when this plan commits.
-    fn staged_id(&self, offset: usize) -> Result<ValueId, BuilderError> {
-        self.base_value_count
-            .checked_add(offset)
-            .and_then(ValueId::from_index)
-            .ok_or(BuilderError::SizeOverflow {
-                collection: BuilderCollection::Values,
-                current: self.base_value_count,
-                additional: offset,
-            })
-    }
-
-    /// The handle of a value this plan staged.
-    fn handle(&self, id: ValueId) -> Traced {
-        Traced {
-            id,
-            brand: self.brand,
-        }
-    }
-
-    fn add_name_bytes(&mut self, name: &str) -> Result<(), BuilderError> {
-        self.checked_name_bytes =
-            self.checked_name_bytes
-                .checked_add(name.len())
-                .ok_or(BuilderError::SizeOverflow {
-                    collection: BuilderCollection::NameBytes,
-                    current: self.checked_name_bytes,
-                    additional: name.len(),
-                })?;
-        Ok(())
-    }
-
-    /// Reserve `want` for this plan, or refuse it and keep every earlier holding.
-    fn charge(&mut self, want: Charge, site: AllocationSite) -> Result<(), BuilderError> {
-        self.held.reserve(want, site)?;
-        Ok(())
-    }
-
-    /// Stage a named input binder for use by later equations. Use [`Self::input_result`] when the plan-owned input
-    /// is the append result. Device values must be created by [`Self::equation`].
-    pub fn input(
-        &mut self,
-        name: impl Into<String>,
-        aval: TensorType,
-        storage: Storage,
-    ) -> Result<Traced, BuilderError> {
-        let name = name.into();
-        if storage == Storage::Device {
-            return Err(BuilderError::DeviceInput { name });
-        }
-        debug_assert!(
-            storage != Storage::State,
-            "BuilderAppendPlan::input: no append-plan caller stages a State input; \
-             Builder::state_input builds one directly"
-        );
-        let id = self.next_value_id()?;
-        let record = value_record_bytes(
-            self.held.meter(),
-            AllocationSite::StagedValue,
-            aval.shape.len(),
-            0,
-        )?;
-        let name_bytes = name.len() as u64;
-        // A refusal at any step gives the earlier steps back: a refused input leaves the plan's
-        // holdings as they were.
-        let mut taken = Charge::default();
-        let staged = (|| {
-            let want = Charge {
-                values: 1,
-                owned: record,
-                ..Charge::default()
-            };
-            self.charge(want, AllocationSite::StagedValue)?;
-            taken = taken.checked_add(want).unwrap_or(taken);
-            let want = Charge::owned(name_bytes);
-            self.charge(want, AllocationSite::StagedName)?;
-            taken = taken.checked_add(want).unwrap_or(taken);
-            reserve(1, BuilderCollection::Values, |n| self.values.try_reserve(n))?;
-            self.add_name_bytes(&name)
-        })();
-        if let Err(error) = staged {
-            self.held.release(taken);
-            return Err(error);
-        }
-        // This generic staging method knows only the already-formatted name; a `Slot` staged here (rather
-        // than through `Builder::slot`/`slot_named`, which build the typed `SlotKey` up front) is a name alone.
-        self.values.push(ValueMeta::with_identity(
-            aval,
-            storage,
-            Identity::Named(name),
-        ));
-        Ok(self.handle(id))
-    }
-
-    /// Stage the constant `weight` names, carrying its [`WeightRef`] ([`Builder::weight`] for an append
-    /// plan): a packed carrier a fixture stages as already bound.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn weight_input(
-        &mut self,
-        weight: WeightRef,
-        aval: TensorType,
-    ) -> Result<Traced, BuilderError> {
-        let handle = self.input(weight.name(), aval, Storage::Const)?;
-        self.values
-            .last_mut()
-            .expect("input staged the value just now")
-            .bind_weight(weight);
-        Ok(handle)
-    }
-
-    /// Atomically stage a named non-Device input binder and declare that plan-owned input as the result.
-    pub fn input_result(
-        &mut self,
-        name: impl Into<String>,
-        aval: TensorType,
-        storage: Storage,
-    ) -> Result<Traced, BuilderError> {
-        if let Some(result) = self.result {
-            return Err(BuilderError::ResultAlreadyDeclared {
-                value: result.value(),
-            });
-        }
-        let result = self.input(name, aval, storage)?;
-        self.result = Some(DeclaredAppendResult::StagedInput(result.id));
-        Ok(result)
-    }
-
-    /// Stage one inferred Device equation result.
-    ///
-    /// This accepts any [`OpKind`], composites included ([`OpKind::class`]), so an oracle or planner test
-    /// can stage a composite directly. A tracer must not use it for a composite: tracers state primitives
-    /// and `ops::` compositions, and `compile`'s passes form the composites. The guard is the corpus check
-    /// `every_corpus_trace_is_primitive_before_compile` (`poot-graph-plan`'s plan-summary test).
-    pub fn equation(&mut self, op: OpKind, operands: Vec<Operand>) -> Result<Traced, BuilderError> {
-        self.equation_named(op, operands, None)
-    }
-
-    /// Stage one inferred Device equation result with an optional diagnostic name. Like
-    /// [`Self::equation`], it accepts composites for tests; a tracer must not stage one.
-    pub fn equation_named(
-        &mut self,
-        op: OpKind,
-        operands: Vec<Operand>,
-        name: Option<String>,
-    ) -> Result<Traced, BuilderError> {
-        let equation = self.equations.len();
-        let price = price_equation(
-            self.held.meter(),
-            AllocationSite::StagedEquation,
-            &op,
-            &operands,
-            |value| self.type_of(value),
-        )
-        .map_err(|refusal| refusal.into_error(equation, op.name()))?;
-        let id = self.next_value_id()?;
-        let site = AllocationSite::StagedEquation;
-        let record = eqn_record_bytes(self.held.meter(), site, &op, operands.len())?;
-        let out_bound = times(
-            self.held.meter(),
-            AllocationSite::StagedInference,
-            price.rank_bound,
-            std::mem::size_of::<usize>(),
-        )?;
-        let value_record = value_record_bytes(self.held.meter(), site, 0, 0)?;
-        let name_bytes = name.as_ref().map_or(0, |name| name.len()) as u64;
-
-        // Everything this call charges, in the order it is reserved; a refusal at any step gives the
-        // earlier steps back, so a refused equation leaves the plan's holdings as they were.
-        let mut taken = Charge::default();
-        let result = (|| {
-            let want = Charge {
-                values: 1,
-                eqns: 1,
-                literal: price.literal,
-                owned: plus(self.held.meter(), site, record, value_record)?,
-            };
-            self.charge(want, site)?;
-            taken = taken.checked_add(want).unwrap_or(taken);
-            if name_bytes > 0 {
-                let want = Charge::owned(name_bytes);
-                self.charge(want, AllocationSite::StagedName)?;
-                taken = taken.checked_add(want).unwrap_or(taken);
-            }
-            let scratch = Charge::owned(plus(
-                self.held.meter(),
-                AllocationSite::StagedInference,
-                price.scratch,
-                out_bound,
-            )?);
-            self.charge(scratch, AllocationSite::StagedInference)?;
-            taken = taken.checked_add(scratch).unwrap_or(taken);
-            let in_types =
-                clone_operand_types(&op, &operands, equation, |value| self.type_of(value))?;
-            let aval = infer_equation(&op, &operands, &in_types, equation)?;
-            drop(in_types);
-            // Settle the inference scratch: the operand clones are gone and the output keeps its
-            // actual shape list, not the bound.
-            let actual = times(
-                self.held.meter(),
-                AllocationSite::InferenceResult,
-                aval.shape.len(),
-                std::mem::size_of::<usize>(),
-            )?;
-            let settled = price
-                .scratch
-                .saturating_add(out_bound.saturating_sub(actual));
-            self.held.release(Charge::owned(settled));
-            taken.owned = taken.owned.saturating_sub(settled);
-            if actual > out_bound {
-                let extra = Charge::owned(actual - out_bound);
-                self.charge(extra, AllocationSite::InferenceResult)?;
-                taken = taken.checked_add(extra).unwrap_or(taken);
-            }
-            self.add_name_bytes(name.as_deref().unwrap_or(""))?;
-            reserve(1, BuilderCollection::Values, |n| self.values.try_reserve(n))?;
-            reserve(1, BuilderCollection::Equations, |n| {
-                self.equations.try_reserve(n)
-            })?;
-            Ok(aval)
-        })();
-        let aval = match result {
-            Ok(aval) => aval,
-            Err(error) => {
-                self.held.release(taken);
-                return Err(error);
-            }
-        };
-        self.values.push(ValueMeta::with_identity(
-            aval,
-            Storage::Device,
-            name.map_or(Identity::Anonymous, Identity::Named),
-        ));
-        self.equations.push(Eqn {
-            op,
-            inputs: operands,
-            out: id,
-            layer: self.layer,
-        });
-        Ok(self.handle(id))
-    }
-
-    /// Declare a staged equation output as the result. Input results must be staged and declared together with
-    /// [`Self::input_result`]; preflight enforces this because a handle names a value, not how it was staged.
-    ///
-    /// A handle another builder minted is [`BuilderError::ForeignBuilder`]: this is the transactional
-    /// path, where the typed error replaces the tracer's panic.
-    pub fn declare_result(&mut self, result: Traced) -> Result<(), BuilderError> {
-        if result.brand != self.brand {
-            return Err(BuilderError::ForeignBuilder);
-        }
-        if let Some(value) = self.result {
-            return Err(BuilderError::ResultAlreadyDeclared {
-                value: value.value(),
-            });
-        }
-        self.result = Some(DeclaredAppendResult::EquationOutput(result.id));
-        Ok(())
-    }
-
-    /// The type of `value`: a value the base graph already held, or one this plan staged. `None` when the id is in neither.
-    pub fn type_of(&self, value: ValueId) -> Option<&TensorType> {
-        match value.index().checked_sub(self.base_value_count) {
-            None => self.base_types.get(value),
-            Some(offset) => self.values.get(offset).map(|meta| &meta.aval),
-        }
-    }
-}
-
-/// A fully checked append. Neither `Clone` nor reusable.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-pub struct PreparedBuilderAppend {
-    brand: BuilderBrand,
-    generation: u64,
-    base_value_count: usize,
-    accounting: BuilderAppendAccounting,
-    staged_inputs: usize,
-    staged_constants: usize,
-    staged_slots: usize,
-    result: PreparedAppendResult,
-    plan: Option<BuilderAppendPlan>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PreparedBuilderAppend {
-    /// The checked counts this append staged, as validated by `prepare`.
-    pub fn accounting(&self) -> BuilderAppendAccounting {
-        self.accounting
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-enum PreparedAppendResult {
-    StagedInput(ValueId),
-    EquationOutput(ValueId),
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PreparedAppendResult {
-    fn value(&self) -> ValueId {
-        match *self {
-            Self::StagedInput(value) => value,
-            Self::EquationOutput(value) => value,
-        }
-    }
 }
 
 /// The `MatMulDequant` family is deleted (card 545b): `Builder` has no `matmul_dequant` or
@@ -906,70 +528,6 @@ fn checked_op_sizes(op: &OpKind, inputs: &[TensorType]) -> Result<(), BuilderErr
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
-fn staged_namespace(
-    plan: &BuilderAppendPlan,
-    value: ValueId,
-    meta: &ValueMeta,
-) -> BuilderValueNamespace {
-    match meta.storage {
-        Storage::Const | Storage::Computed(_) | Storage::State => BuilderValueNamespace::Constant,
-        Storage::Slot(_) => BuilderValueNamespace::Slot,
-        Storage::Device if plan.equations.iter().any(|eqn| eqn.out == value) => {
-            BuilderValueNamespace::EquationResult
-        }
-        Storage::Device => BuilderValueNamespace::NamedValue,
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn live_name_namespace(g: &Graph, name: &str) -> Option<BuilderValueNamespace> {
-    let (value, _) = g
-        .values()
-        .iter_enumerated()
-        .find(|(_, meta)| meta.name().as_deref() == Some(name))?;
-    if g.consts().contains(&value) {
-        Some(BuilderValueNamespace::Constant)
-    } else if g.slots().iter().any(|&(id, _)| id == value) {
-        Some(BuilderValueNamespace::Slot)
-    } else if g.eqns().iter().any(|eqn| eqn.out == value) {
-        Some(BuilderValueNamespace::EquationResult)
-    } else if g.inputs().contains(&value) {
-        Some(BuilderValueNamespace::Input)
-    } else {
-        Some(BuilderValueNamespace::NamedValue)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn validate_append_result(
-    plan: &BuilderAppendPlan,
-    live_value_count: usize,
-    defined: &[bool],
-) -> Result<PreparedAppendResult, BuilderError> {
-    let declared = plan.result.ok_or(BuilderError::MissingResult)?;
-    let value = declared.value();
-    let Some(offset) = value.index().checked_sub(live_value_count) else {
-        return Err(BuilderError::InvalidResult { value });
-    };
-    let Some(meta) = plan.values.get(offset) else {
-        return Err(BuilderError::InvalidResult { value });
-    };
-    if !defined.get(offset).copied().unwrap_or(false) {
-        return Err(BuilderError::InvalidResult { value });
-    }
-    match (declared, meta.storage) {
-        (DeclaredAppendResult::EquationOutput(_), Storage::Device) => {
-            Ok(PreparedAppendResult::EquationOutput(value))
-        }
-        (
-            DeclaredAppendResult::StagedInput(_),
-            Storage::Const | Storage::Computed(_) | Storage::Slot(_) | Storage::State,
-        ) => Ok(PreparedAppendResult::StagedInput(value)),
-        _ => Err(BuilderError::InvalidResult { value }),
-    }
-}
-
 /// Which binder tables an input value joins besides the input list.
 #[derive(Clone, Copy)]
 enum InputTable {
@@ -1212,400 +770,6 @@ impl Builder {
     /// The mutation generation used to invalidate prepared transactional appends.
     pub fn generation(&self) -> u64 {
         self.generation.get()
-    }
-
-    /// Start a staged append against the builder's current immutable generation.
-    ///
-    /// The plan snapshots every value type of the builder; the snapshot is charged against the budget
-    /// before it is cloned and given back when the plan is dropped or committed.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn append_plan(&self, packed_rows: usize) -> Result<BuilderAppendPlan, BuilderError> {
-        let g = self.g.borrow();
-        let site = AllocationSite::PlanSnapshot;
-        let mut snapshot = times(
-            &self.meter,
-            site,
-            g.values().len(),
-            std::mem::size_of::<TensorType>(),
-        )?;
-        for meta in g.values().iter() {
-            snapshot = plus(
-                &self.meter,
-                site,
-                snapshot,
-                times(
-                    &self.meter,
-                    site,
-                    meta.aval.shape.len(),
-                    std::mem::size_of::<usize>(),
-                )?,
-            )?;
-        }
-        let mut held = HeldCharge::new(Rc::clone(&self.meter));
-        let snapshot_charge = Charge::owned(snapshot);
-        held.reserve(snapshot_charge, site)?;
-        let mut base_types = Vec::new();
-        reserve(g.values().len(), BuilderCollection::Values, |n| {
-            base_types.try_reserve_exact(n)
-        })?;
-        for meta in g.values().iter() {
-            let mut shape = Vec::new();
-            reserve(meta.aval.shape.len(), BuilderCollection::Values, |n| {
-                shape.try_reserve_exact(n)
-            })?;
-            shape.extend_from_slice(&meta.aval.shape);
-            base_types.push(TensorType {
-                shape,
-                dtype: meta.aval.dtype,
-            });
-        }
-        Ok(BuilderAppendPlan {
-            brand: self.brand,
-            generation: self.generation.get(),
-            base_value_count: g.values().len(),
-            base_types: base_types.into_iter().collect(),
-            values: Vec::new(),
-            equations: Vec::new(),
-            result: None,
-            packed_rows,
-            checked_name_bytes: 0,
-            layer: self.layer.get(),
-            held,
-            snapshot: snapshot_charge,
-        })
-    }
-
-    /// Validate an entire staged fragment without changing the live graph.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn preflight_append(
-        &self,
-        plan: BuilderAppendPlan,
-    ) -> Result<PreparedBuilderAppend, BuilderError> {
-        if plan.brand != self.brand {
-            return Err(BuilderError::ForeignBuilder);
-        }
-        let g = self.g.borrow();
-        let actual_generation = self.generation.get();
-        if plan.generation != actual_generation || plan.base_value_count != g.values().len() {
-            return Err(BuilderError::StalePlan {
-                expected: plan.generation,
-                actual: actual_generation,
-            });
-        }
-
-        checked_growth(
-            BuilderCollection::Values,
-            g.values().len(),
-            plan.values.len(),
-        )?;
-        checked_growth(
-            BuilderCollection::Equations,
-            g.eqns().len(),
-            plan.equations.len(),
-        )?;
-
-        // The tables this validation keeps: a defined flag per staged value and a name map entry per
-        // staged name. Transient: given back when the validation ends.
-        let mut tables = HeldCharge::new(Rc::clone(&self.meter));
-        let table_bytes = plus(
-            &self.meter,
-            AllocationSite::PreflightTables,
-            times(
-                &self.meter,
-                AllocationSite::PreflightTables,
-                plan.values.len(),
-                std::mem::size_of::<bool>(),
-            )?,
-            times(
-                &self.meter,
-                AllocationSite::PreflightTables,
-                plan.values.len(),
-                std::mem::size_of::<(&str, BuilderValueNamespace)>() + std::mem::size_of::<u64>(),
-            )?,
-        )?;
-        tables.reserve(Charge::owned(table_bytes), AllocationSite::PreflightTables)?;
-
-        let mut staged_inputs = 0usize;
-        let mut staged_constants = 0usize;
-        let mut staged_slots = 0usize;
-        let mut staged_names: HashMap<std::borrow::Cow<str>, BuilderValueNamespace> =
-            HashMap::new();
-        reserve(plan.values.len(), BuilderCollection::NameBytes, |n| {
-            staged_names.try_reserve(n)
-        })?;
-        for (offset, meta) in plan.values.iter().enumerate() {
-            let value = plan.staged_id(offset)?;
-            let namespace = staged_namespace(&plan, value, meta);
-            if meta.storage != Storage::Device {
-                staged_inputs = staged_inputs
-                    .checked_add(1)
-                    .ok_or(BuilderError::SizeOverflow {
-                        collection: BuilderCollection::Inputs,
-                        current: staged_inputs,
-                        additional: 1,
-                    })?;
-                match meta.storage {
-                    Storage::Const | Storage::Computed(_) | Storage::State => {
-                        staged_constants =
-                            checked_growth(BuilderCollection::Constants, staged_constants, 1)?;
-                    }
-                    Storage::Slot(_) => {
-                        staged_slots = checked_growth(BuilderCollection::Slots, staged_slots, 1)?;
-                    }
-                    Storage::Device => {}
-                }
-            }
-            if let Some(name) = meta.name() {
-                if name.is_empty() {
-                    return Err(BuilderError::EmptyName { namespace });
-                }
-                if let Some(existing) = staged_names.insert(name.clone(), namespace) {
-                    return Err(BuilderError::NameCollision {
-                        name: name.to_string(),
-                        requested: namespace,
-                        existing,
-                    });
-                }
-                if let Some(existing) = live_name_namespace(&g, &name) {
-                    return Err(BuilderError::NameCollision {
-                        name: name.to_string(),
-                        requested: namespace,
-                        existing,
-                    });
-                }
-            }
-        }
-        checked_growth(BuilderCollection::Inputs, g.inputs().len(), staged_inputs)?;
-        checked_growth(
-            BuilderCollection::Constants,
-            g.consts().len(),
-            staged_constants,
-        )?;
-        checked_growth(BuilderCollection::Slots, g.slots().len(), staged_slots)?;
-
-        let total_values = g.values().len() + plan.values.len();
-        let live_values = g.values().len();
-        let mut defined: Vec<bool> = Vec::new();
-        reserve(plan.values.len(), BuilderCollection::Values, |n| {
-            defined.try_reserve_exact(n)
-        })?;
-        defined.extend(
-            plan.values
-                .iter()
-                .map(|meta| meta.storage != Storage::Device),
-        );
-        for (equation, eqn) in plan.equations.iter().enumerate() {
-            let operation = eqn.op.name();
-            for operand in &eqn.inputs {
-                let Operand::Value(value) = operand else {
-                    continue;
-                };
-                if g.values().contains(*value) {
-                    continue;
-                }
-                if value.index() >= total_values {
-                    return Err(BuilderError::InvalidOperand {
-                        equation,
-                        operation,
-                        value: *value,
-                    });
-                }
-                if !defined[value.index() - live_values] {
-                    return Err(BuilderError::OperandNotDefined {
-                        equation,
-                        operation,
-                        value: *value,
-                    });
-                }
-            }
-            let mut scratch = HeldCharge::new(Rc::clone(&self.meter));
-            let staged_type = |value: ValueId| {
-                if g.values().contains(value) {
-                    g.values().get(value).map(|meta| &meta.aval)
-                } else {
-                    value
-                        .index()
-                        .checked_sub(live_values)
-                        .and_then(|offset| plan.values.get(offset))
-                        .map(|meta| &meta.aval)
-                }
-            };
-            let price = price_equation(
-                &self.meter,
-                AllocationSite::StagedInference,
-                &eqn.op,
-                &eqn.inputs,
-                staged_type,
-            )
-            .map_err(|refusal| refusal.into_error(equation, operation.clone()))?;
-            if eqn.out.index() < live_values || eqn.out.index() >= total_values {
-                return Err(BuilderError::InvalidOperand {
-                    equation,
-                    operation,
-                    value: eqn.out,
-                });
-            }
-            let output_offset = eqn.out.index() - live_values;
-            if defined[output_offset] {
-                return Err(BuilderError::ValueRedefined {
-                    equation,
-                    operation,
-                    value: eqn.out,
-                });
-            }
-            let output = &plan.values[output_offset];
-            if output.storage != Storage::Device {
-                return Err(BuilderError::EquationResultStorage {
-                    value: eqn.out,
-                    storage: output.storage,
-                });
-            }
-            scratch.reserve(
-                Charge::owned(price.scratch),
-                AllocationSite::StagedInference,
-            )?;
-            let in_types = clone_operand_types(&eqn.op, &eqn.inputs, equation, staged_type)?;
-            let inferred = infer_equation(&eqn.op, &eqn.inputs, &in_types, equation)?;
-            if inferred != output.aval {
-                return Err(BuilderError::OutputTypeMismatch {
-                    equation,
-                    operation,
-                    stored: output.aval.clone(),
-                    inferred,
-                });
-            }
-            defined[output_offset] = true;
-        }
-        for (offset, meta) in plan.values.iter().enumerate() {
-            if meta.storage == Storage::Device && !defined[offset] {
-                return Err(BuilderError::MissingDefinition {
-                    value: plan.staged_id(offset)?,
-                });
-            }
-        }
-        let result = validate_append_result(&plan, g.values().len(), &defined)?;
-
-        let accounting = BuilderAppendAccounting {
-            staged_values: plan.values.len(),
-            staged_equations: plan.equations.len(),
-            packed_rows: plan.packed_rows,
-            checked_name_bytes: plan.checked_name_bytes,
-        };
-        Ok(PreparedBuilderAppend {
-            brand: plan.brand,
-            generation: actual_generation,
-            base_value_count: g.values().len(),
-            accounting,
-            staged_inputs,
-            staged_constants,
-            staged_slots,
-            result,
-            plan: Some(plan),
-        })
-    }
-
-    /// Reserve all live collections and publish a preflighted fragment as one generation. The result is
-    /// the handle of the value the plan declared as its result.
-    ///
-    /// The plan's staged storage was charged when it was staged; it becomes the graph's, and only the
-    /// type snapshot is given back. A refused commit changes neither the graph nor the generation, and
-    /// the plan keeps every charge it holds.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn commit_append(
-        &self,
-        prepared: &mut PreparedBuilderAppend,
-    ) -> Result<Traced, BuilderError> {
-        if prepared.brand != self.brand {
-            return Err(BuilderError::ForeignBuilder);
-        }
-        if prepared.plan.is_none() {
-            return Err(BuilderError::ConsumedPlan);
-        }
-        let actual_generation = self.generation.get();
-        if prepared.generation != actual_generation {
-            return Err(BuilderError::StalePlan {
-                expected: prepared.generation,
-                actual: actual_generation,
-            });
-        }
-        let next_generation = actual_generation
-            .checked_add(1)
-            .ok_or(BuilderError::GenerationOverflow)?;
-        let mut g = self.g.borrow_mut();
-        // The value ids of the whole fragment fit before any of it is appended.
-        if let Some(last) = prepared.accounting.staged_values.checked_sub(1)
-            && g.values()
-                .len()
-                .checked_add(last)
-                .and_then(ValueId::from_index)
-                .is_none()
-        {
-            return Err(BuilderError::SizeOverflow {
-                collection: BuilderCollection::Values,
-                current: g.values().len(),
-                additional: prepared.accounting.staged_values,
-            });
-        }
-        if prepared.base_value_count != g.values().len() {
-            return Err(BuilderError::StalePlan {
-                expected: prepared.generation,
-                actual: actual_generation,
-            });
-        }
-        self.reserve_collection(
-            prepared.accounting.staged_values,
-            BuilderCollection::Values,
-            |n| g.values_mut().try_reserve(n),
-        )?;
-        self.reserve_collection(prepared.staged_inputs, BuilderCollection::Inputs, |n| {
-            g.inputs_mut().try_reserve(n)
-        })?;
-        self.reserve_collection(
-            prepared.staged_constants,
-            BuilderCollection::Constants,
-            |n| g.consts_mut().try_reserve(n),
-        )?;
-        self.reserve_collection(prepared.staged_slots, BuilderCollection::Slots, |n| {
-            g.slots_mut().try_reserve(n)
-        })?;
-        self.reserve_collection(
-            prepared.accounting.staged_equations,
-            BuilderCollection::Equations,
-            |n| g.eqns_mut().try_reserve(n),
-        )?;
-
-        // Presence was checked before reservation; keep the invariant typed if this code is rearranged, and leave the
-        // plan reusable when an earlier reservation fails.
-        let plan = prepared.plan.take().ok_or(BuilderError::ConsumedPlan)?;
-        let result = prepared.result.value();
-        let BuilderAppendPlan {
-            values,
-            equations,
-            mut held,
-            snapshot,
-            ..
-        } = plan;
-        for meta in values {
-            let storage = meta.storage;
-            let id = g.values_mut().push(meta);
-            match storage {
-                Storage::Const | Storage::Computed(_) | Storage::State => {
-                    g.inputs_mut().push(id);
-                    g.consts_mut().push(id);
-                }
-                Storage::Slot(slot) => {
-                    g.inputs_mut().push(id);
-                    g.slots_mut().push((id, slot));
-                }
-                Storage::Device => {}
-            }
-        }
-        g.eqns_mut().extend(equations);
-        // The snapshot dies with the plan; the staged values and equations are the graph's now.
-        held.release(snapshot);
-        held.keep();
-        self.generation.set(next_generation);
-        Ok(self.handle(result))
     }
 
     fn reserve_collection(
@@ -2204,7 +1368,12 @@ impl Builder {
         drop(scratch);
         let packed = self.emit(op, operands)?;
         let (y, s_out) = project_scan(self, packed, &layout)?;
-        Ok(ScanResult { packed, y, s_out })
+        Ok(ScanResult {
+            #[cfg(any(test, feature = "test-support"))]
+            packed,
+            y,
+            s_out,
+        })
     }
 
     /// Reinterpret `x` with `shape`, which must hold the same number of elements.
@@ -2437,17 +1606,6 @@ impl Builder {
         )
     }
 
-    /// [`Builder::matmul`] over two operands of one narrow float dtype (F16 or BF16), accumulating and storing F32:
-    /// the shape a tensor-core or cooperative-matrix unit computes. No tracer or pass emits it; the fixtures that
-    /// exercise the tensor-core arms of the planner and the devices do.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn matmul_f32_accumulate(&self, a: Traced, b: Traced) -> Result<Traced, BuilderError> {
-        self.emit(
-            OpKind::matmul_f32_accumulate(),
-            vec![self.operand(a)?, self.operand(b)?],
-        )
-    }
-
     /// The compiler-only [`OpKind::ExpertGroup`] over `ids`: the oracle rows and device rows of the grouping
     /// build it directly; no tracer does (the `group_expert_rows` pass forms it).
     #[cfg(any(test, feature = "test-support"))]
@@ -2638,6 +1796,7 @@ impl Builder {
 /// projections of it.
 #[derive(Clone, Copy, Debug)]
 pub struct ScanResult {
+    #[cfg(any(test, feature = "test-support"))]
     /// The packed `[1, H, L + S, W]` result.
     pub packed: Traced,
     /// The sequence output `[1, H, L, W]`.
@@ -2661,6 +1820,10 @@ pub(crate) fn project_scan(
 
 #[cfg(test)]
 mod tests {
+    use super::append::{
+        AppendError, BuilderAppendAccounting, BuilderAppendPlan, BuilderValueNamespace,
+        DeclaredAppendResult,
+    };
     use super::*;
     use crate::error::ShapeError;
     use crate::op::BinOp;
@@ -2838,7 +2001,7 @@ mod tests {
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::InvalidResult { value }) if value == existing.id
+                Err(BuilderError::Append(AppendError::InvalidResult { value })) if value == existing.id
             ));
             assert_eq!(state(&builder), before);
         }
@@ -2851,7 +2014,7 @@ mod tests {
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::InvalidResult { value }) if value == ValueId::new(u32::MAX)
+                Err(BuilderError::Append(AppendError::InvalidResult { value })) if value == ValueId::new(u32::MAX)
             ));
             assert_eq!(state(&builder), before);
         }
@@ -2869,7 +2032,7 @@ mod tests {
             let checked_name_bytes = plan.checked_name_bytes;
             assert!(matches!(
                 plan.input_result("late", TensorType::f32(vec![1]), Storage::Const),
-                Err(BuilderError::ResultAlreadyDeclared { value }) if value == output.id
+                Err(BuilderError::Append(AppendError::ResultAlreadyDeclared { value })) if value == output.id
             ));
             assert_eq!(plan.values.len(), staged_values);
             assert_eq!(plan.checked_name_bytes, checked_name_bytes);
@@ -2892,13 +2055,13 @@ mod tests {
             assert_eq!(foreign_input.id(), local_input.id());
             assert_eq!(
                 plan.declare_result(foreign_input),
-                Err(BuilderError::ForeignBuilder)
+                Err(BuilderError::Append(AppendError::ForeignBuilder))
             );
             assert!(plan.result.is_none());
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::MissingResult)
+                Err(BuilderError::Append(AppendError::MissingResult))
             ));
             assert_eq!(state(&builder), before);
         }
@@ -2911,7 +2074,7 @@ mod tests {
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::InvalidResult { value }) if value == local_input.id
+                Err(BuilderError::Append(AppendError::InvalidResult { value })) if value == local_input.id
             ));
             assert_eq!(state(&builder), before);
         }
@@ -2929,7 +2092,7 @@ mod tests {
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::MissingDefinition { value: actual }) if actual == value
+                Err(BuilderError::Append(AppendError::MissingDefinition { value: actual })) if actual == value
             ));
             assert_eq!(state(&builder), before);
         }
@@ -2943,7 +2106,7 @@ mod tests {
             let foreign_before = state(&foreign);
             assert!(matches!(
                 foreign.preflight_append(plan),
-                Err(BuilderError::ForeignBuilder)
+                Err(BuilderError::Append(AppendError::ForeignBuilder))
             ));
             assert_eq!(state(&origin), origin_before);
             assert_eq!(state(&foreign), foreign_before);
@@ -2953,7 +2116,7 @@ mod tests {
             let mut prepared = origin.preflight_append(plan)?;
             assert_eq!(
                 foreign.commit_append(&mut prepared),
-                Err(BuilderError::ForeignBuilder)
+                Err(BuilderError::Append(AppendError::ForeignBuilder))
             );
             assert!(prepared.plan.is_some());
             assert_eq!(state(&origin), origin_before);
@@ -2972,7 +2135,7 @@ mod tests {
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::StalePlan { .. })
+                Err(BuilderError::Append(AppendError::StalePlan { .. }))
             ));
             assert_eq!(state(&builder), before);
 
@@ -2998,11 +2161,11 @@ mod tests {
             let before = state(&builder);
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::NameCollision {
+                Err(BuilderError::Append(AppendError::NameCollision {
                     name,
                     requested: BuilderValueNamespace::Slot,
                     existing: BuilderValueNamespace::Slot,
-                }) if name == "activation"
+                })) if name == "activation"
             ));
             assert_eq!(state(&builder), before);
 
@@ -3125,11 +2288,11 @@ mod tests {
             plan.input("taken", TensorType::f32(vec![1]), Storage::Const)?;
             assert!(matches!(
                 builder.preflight_append(plan),
-                Err(BuilderError::NameCollision {
+                Err(BuilderError::Append(AppendError::NameCollision {
                     name,
                     requested: BuilderValueNamespace::Constant,
                     existing: actual,
-                }) if name == "taken" && actual == existing
+                })) if name == "taken" && actual == existing
             ));
         }
 
@@ -3139,11 +2302,11 @@ mod tests {
         plan.input("duplicate", TensorType::f32(vec![1]), Storage::Const)?;
         assert!(matches!(
             builder.preflight_append(plan),
-            Err(BuilderError::NameCollision {
+            Err(BuilderError::Append(AppendError::NameCollision {
                 name,
                 requested: BuilderValueNamespace::Constant,
                 existing: BuilderValueNamespace::Constant,
-            }) if name == "duplicate"
+            })) if name == "duplicate"
         ));
         Ok(())
     }
@@ -3195,7 +2358,7 @@ mod tests {
         let foreign_before = state(&foreign);
         assert!(matches!(
             foreign.preflight_append(plan),
-            Err(BuilderError::ForeignBuilder)
+            Err(BuilderError::Append(AppendError::ForeignBuilder))
         ));
         assert_eq!(state(&origin), origin_before);
         assert_eq!(state(&foreign), foreign_before);
@@ -3204,7 +2367,7 @@ mod tests {
         let mut prepared = origin.preflight_append(plan)?;
         assert!(matches!(
             foreign.commit_append(&mut prepared),
-            Err(BuilderError::ForeignBuilder)
+            Err(BuilderError::Append(AppendError::ForeignBuilder))
         ));
         assert!(prepared.plan.is_some());
         assert_eq!(state(&origin), origin_before);
@@ -3247,7 +2410,7 @@ mod tests {
         let before = state(&builder);
         assert!(matches!(
             builder.commit_append(&mut prepared),
-            Err(BuilderError::StalePlan { .. })
+            Err(BuilderError::Append(AppendError::StalePlan { .. }))
         ));
         assert_eq!(state(&builder), before);
 
@@ -3258,7 +2421,7 @@ mod tests {
         assert!(output.id().index() < after_success.values);
         assert_eq!(
             builder.commit_append(&mut prepared),
-            Err(BuilderError::ConsumedPlan)
+            Err(BuilderError::Append(AppendError::ConsumedPlan))
         );
         assert_eq!(state(&builder), after_success);
         Ok(())
@@ -3361,12 +2524,12 @@ mod tests {
         let before = state(&builder);
         assert!(matches!(
             crate::test_support::graph_fixtures::i32_constant(&builder, "overflow", vec![usize::MAX, 2]),
-            Err(BuilderError::ElementCountOverflow { name, .. }) if name == "overflow"
+            Err(BuilderError::Append(AppendError::ElementCountOverflow { name, .. })) if name == "overflow"
         ));
         assert_eq!(state(&builder), before);
         assert!(matches!(
             crate::test_support::graph_fixtures::i32_constant(&builder, "taken", vec![1]),
-            Err(BuilderError::NameCollision { .. })
+            Err(BuilderError::Append(AppendError::NameCollision { .. }))
         ));
         assert_eq!(state(&builder), before);
 

@@ -537,21 +537,6 @@ fn a_family_without_an_mtp_program_is_refused_typed() {
     );
 }
 
-/// `Mtp` with beam search, refused by `beam`.
-pub(in crate::driver) fn witness_mtp_beam() -> crate::driver::beam::BeamError {
-    use crate::driver::beam::BeamRequest;
-    let mut driver = toy_driver(Kind::Plain, mtp(2)).unwrap();
-    driver
-        .beam(BeamRequest {
-            prompt: vec![1, 2, 3],
-            max_new: 2,
-            width: nz(2),
-            length_penalty: 0.0,
-            ignore_eos: true,
-        })
-        .expect_err("beam search is refused under an MTP policy")
-}
-
 /// `Mtp` with an adapter, refused by `open` of a request that names one: the layer drafts for the base
 /// weights, so the refusal comes before the registry is asked whether the generation exists.
 pub(in crate::driver) fn witness_mtp_adapters() -> DriverError {
@@ -566,28 +551,6 @@ pub(in crate::driver) fn witness_mtp_adapters() -> DriverError {
     driver
         .open(SeqRequest::new(&[1, 2, 3], 4, adapter))
         .expect_err("an adapter request is refused under an MTP policy")
-}
-
-/// Beam search runs the target's programs without the carry: refused typed under an MTP policy.
-/// Mutation: drop the `Beam` compose in `Driver::prepared`; the search goes on into the beam's own
-/// preparation, which this family has no state for, and the row is red.
-#[test]
-fn beam_search_is_refused_typed_under_an_mtp_policy() {
-    use crate::driver::beam::BeamError;
-    let error = witness_mtp_beam();
-    assert!(
-        matches!(
-            error,
-            BeamError::Driver(DriverError::Unsupported(Unsupported::Incompatible(
-                Incompatible {
-                    first: Feature::Mtp,
-                    second: Feature::Beam,
-                    ..
-                }
-            )))
-        ),
-        "{error:?}"
-    );
 }
 
 /// A prompt with embedding rows runs under an MTP policy but is never speculated: the layer would

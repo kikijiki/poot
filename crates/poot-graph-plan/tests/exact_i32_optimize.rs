@@ -13,7 +13,17 @@ use poot_graph_ir::{BinOp, Builder, StateRole, TensorType, UnOp, ValidationId, V
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 
-use poot_graph_plan::passes_without_target;
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 fn exact_i32(shape: Vec<usize>, words: Vec<i32>) -> Value {
     Value::Host(HostTensor::i32(shape, words))
@@ -62,7 +72,7 @@ fn optimized_exact_i32_region_matches_the_unoptimized_graph() {
         .finish(poot_graph_ir::Outputs::new(selected).with_state(&[(history, selected)]))
         .unwrap();
 
-    let optimized = passes_without_target(&graph).unwrap();
+    let optimized = compiled(&graph).unwrap();
     assert!(
         optimized.eqns().iter().any(|eqn| {
             matches!(eqn.op, poot_graph_ir::OpKind::Fused(_))
@@ -133,7 +143,7 @@ fn exact_i32_pack_region_replays_its_concat() {
     let not1 = b.unary(UnOp::Not, lane1).unwrap();
     let concatenated = b.concat(1, &[not0, not1]).unwrap();
     let graph = b.finish(concatenated).unwrap();
-    let optimized = passes_without_target(&graph).unwrap();
+    let optimized = compiled(&graph).unwrap();
 
     assert_eq!(
         optimized
@@ -179,9 +189,9 @@ fn optimize_accepts_a_validation_bearing_stateful_graph_bit_for_bit() {
         .unwrap();
     let update = b.constant("update", TensorType::f32([1])).unwrap();
     let written = b.dynamic_update_slice(cache, update, 1, 0).unwrap();
-    // A validation witness is an error flag: every lane must observe a clean zero, so the recipe
-    // checks the written value against itself.
-    let witness = b.binary(BinOp::Sub, written, written).unwrap();
+    // A validation witness is an error flag, and `compile` admits one shape of it: the index-bounds guard.
+    let selector = helpers::i32_constant(&b, "selector", vec![4]).unwrap();
+    let witness = b.guard_index_bounds(selector, 4).unwrap().witness;
     let graph = helpers::finish_with_state_and_validations(
         b,
         written,
@@ -190,7 +200,7 @@ fn optimize_accepts_a_validation_bearing_stateful_graph_bit_for_bit() {
     )
     .unwrap();
 
-    let optimized = passes_without_target(&graph).unwrap();
+    let optimized = compiled(&graph).unwrap();
     assert!(
         optimized.witnesses().eq(graph.witnesses()),
         "optimize must keep the witness declaration"
@@ -207,6 +217,7 @@ fn optimize_accepts_a_validation_bearing_stateful_graph_bit_for_bit() {
                     update.id(),
                     HostTensor::f32(vec![1], vec![update_value]).into(),
                 ),
+                (selector.id(), exact_i32(vec![4], vec![0, 1, 2, 3])),
             ])
         };
         let result_a = eval(&graph, &inputs(&graph_state), EvalOptions::default()).unwrap();
@@ -302,14 +313,21 @@ fn pipeline_witness_output_survives_every_pass() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32([4])).unwrap();
     let y = b.constant("y", TensorType::f32([4])).unwrap();
-    // A validation witness is an error flag: every lane must observe a clean zero.
-    let witness = b.binary(BinOp::Sub, x, x).unwrap();
+    // A validation witness is an error flag, and `compile` admits one shape of it: the index-bounds guard.
+    let selector = helpers::i32_constant(&b, "selector", vec![4]).unwrap();
+    let witness = b.guard_index_bounds(selector, 4).unwrap().witness;
     let neighbouring = b.binary(BinOp::Mul, y, y).unwrap();
-    let primary = b.binary(BinOp::Add, witness, neighbouring).unwrap();
+    let primary = b
+        .binary(
+            BinOp::Add,
+            b.broadcast(witness, vec![4]).unwrap(),
+            b.binary(BinOp::Add, x, neighbouring).unwrap(),
+        )
+        .unwrap();
     let graph =
         helpers::finish_with_validations(b, primary, &[(ValidationId(533), "neighbour", witness)])
             .unwrap();
-    let optimized = passes_without_target(&graph).unwrap();
+    let optimized = compiled(&graph).unwrap();
     assert!(
         optimized
             .eqns()
@@ -327,6 +345,7 @@ fn pipeline_witness_output_survives_every_pass() {
             y.id(),
             HostTensor::f32(vec![4], vec![0.5, 4.0, -1.0, 2.0]).into(),
         ),
+        (selector.id(), exact_i32(vec![4], vec![3, 2, 1, 0])),
     ]);
     let before = eval(&graph, &inputs, EvalOptions::default().keep_environment())
         .unwrap()

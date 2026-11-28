@@ -88,16 +88,11 @@ pub fn wgpu_rdna3_igpu() -> DeviceCaps {
 /// gfx1151) through `VkPhysicalDeviceLimits` and `VK_KHR_cooperative_matrix`: the reference caps of the raw
 /// Vulkan planner column. It is the same silicon [`wgpu_rdna3_igpu`] describes and differs only
 /// in the dispatch grid (wgpu reports one workgroup-count limit for every axis, Vulkan reports each axis, so
-/// x is a 32-bit grid) and in the shader features it requests. `memory_budget_bytes` is `None`, as in every fixture. The live receipt
+/// x is a 32-bit grid), its fragment form and its binding alignment. `memory_budget_bytes` is `None`, as in every fixture. The live receipt
 /// `poot-vulkan-runtime/tests/device_caps.rs` fails when the device stops agreeing with this fixture.
 pub fn vulkan_rdna3_igpu() -> DeviceCaps {
     DeviceCaps {
         max_grid: [u32::MAX, 65_535, 65_535],
-        // The raw Vulkan device does not request the float32-atomics feature wgpu does.
-        shader_features: ShaderFeatures {
-            atomic_float32: false,
-            ..ShaderFeatures::ALL
-        },
         // Raw Vulkan requires 32-lane subgroups of its cooperative-matrix pipelines, so a workgroup runs
         // several fragment collectives.
         matrix_units: Queried::Known(MatrixUnits::cooperative_matrix(

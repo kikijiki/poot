@@ -24,10 +24,6 @@
 /// Card 375b device witness admission: the structural classifier behind `plan_device_validation`.
 pub mod device_validation;
 
-/// Card 235: the widen-mismatched-matmul-operand-dtype graph transform + the tensor-core eligibility
-/// predicate it shares with `plan_eqn`'s `OpKind::MatMul` arm (single source of truth).
-pub mod dtype_widen;
-
 /// Card 360: packed multi-device topology and communication planner (planner half only - see
 /// `specs/360-packed-multi-device-topology-capture/spec.md`). Model-neutral device topology, placement,
 /// communication and accounting, proved against a model-free virtual topology. The captured coordinator in
@@ -105,10 +101,9 @@ pub use graph_validation::{ValidationPacketPlan, ValidationPacketSource};
 pub use passes::{
     RoutedExpertSite, RowOutputs, canonicalize, collapse_reshape_chains, cse, dce,
     declare_operand_precision, elide_noop_transposes, flash_attention, fold_iota, fuse, legalize,
-    passes_without_target, rope_fusion, routed_expert_sites, slice_of_concat,
-    with_operand_precision,
+    rope_fusion, routed_expert_sites, slice_of_concat, with_operand_precision,
 };
-pub use planner::{KernelChoice, NoDispatch, Planned, region_member_work};
+pub use planner::{AieContraction, KernelChoice, NoDispatch, Planned, region_member_work};
 #[cfg(any(test, feature = "test-support"))]
 pub use planner::{plan_eqn, plan_eqn_choice, plan_eqn_views};
 pub use predicates::{

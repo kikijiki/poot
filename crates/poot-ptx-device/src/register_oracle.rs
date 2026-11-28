@@ -21,7 +21,7 @@ impl PtxKernelRegisters {
     /// The compiler of the device `ctx` drives.
     pub fn new(ctx: &PtxContext) -> Result<Self, PtxError> {
         let compiler = ctx.compiler_probe()?;
-        let identity = KernelCompiler::CudaDriver {
+        let identity = KernelCompiler {
             release: compiler.driver_release(),
             compute_capability: compiler.compute_capability(),
         };

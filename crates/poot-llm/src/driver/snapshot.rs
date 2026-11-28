@@ -10,14 +10,52 @@
 //! - snapshot: `s@snap' = Gather(Concat0(s@snap, s), idx)`
 //! - restore: `s' = Gather(Concat0(s, s@snap), idx)`
 //!
-//! `idx` is the row-index activation slot of [`super::reorder`] (I32, `[rows]`): `r` keeps row `r` of the
+//! `idx` is the row-index activation slot [`ROW_INDEX_TAG`] (I32, `[rows]`): `r` keeps row `r` of the
 //! destination, `rows + r` takes row `r` of the source. Only `StateRole::Recurrent` pairs are covered:
 //! positional KV needs no restore, since a write beyond the committed position is overwritten or masked.
 //! The side a graph does not write is an alias pair `(x, x)`, which validates and copies nothing.
 
-use poot_graph_ir::{Builder, Graph, StateRole, TensorType, TraceLimits};
+use poot_graph_ir::{
+    Builder, BuilderError, Graph, Slot, SlotKey, StateRole, TensorType, TraceLimits, Traced,
+    ValueId,
+};
+use poot_tensor::DType;
 
-use super::reorder::{RowGraphError, row_index, state_row_gather};
+/// The tag of the row-index activation slot.
+const ROW_INDEX_TAG: &str = "state_rows";
+
+/// The key the row index binds by.
+pub(super) fn row_index_slot() -> SlotKey {
+    SlotKey::new(Slot::Activation, Some(ROW_INDEX_TAG))
+}
+
+/// Why a snapshot graph over a decode program's carried state cannot be built. The driver checks every
+/// state pair's row axis before it copies rows; these are the typed causes when that check was not enough.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RowGraphError {
+    /// The decode program carries no state value with a leading row axis.
+    #[error("the decode program carries no state with a row axis")]
+    NoState,
+    /// A carried state input has no name to key a snapshot by.
+    #[error("a carried state input at value {value} carries no name")]
+    UnnamedState {
+        /// The unnamed state input's value id.
+        value: ValueId,
+    },
+    /// A state value's row axis is not the program's row count.
+    #[error("state {name:?} has row axis {found:?} where the program's is {rows}")]
+    RowAxis {
+        /// The state's name.
+        name: String,
+        /// The row count the program has.
+        rows: usize,
+        /// The row axis found, `None` when the state has no row axis.
+        found: Option<usize>,
+    },
+    /// The graph builder refused an equation.
+    #[error(transparent)]
+    Build(#[from] BuilderError),
+}
 
 /// The shadow of the carried state value `name`.
 fn shadow_name(name: &str) -> String {
@@ -95,7 +133,11 @@ fn copy_graph(
     limits: TraceLimits,
 ) -> Result<Graph, RowGraphError> {
     let b = Builder::new(limits);
-    let index = row_index(&b, rows)?;
+    let index: Traced = b.slot_named(
+        Slot::Activation,
+        ROW_INDEX_TAG,
+        TensorType::new(vec![rows], DType::I32),
+    )?;
     let mut pairs = Vec::with_capacity(2 * carried.len());
     let mut last = None;
     for value in carried {
@@ -107,13 +149,13 @@ fn copy_graph(
         )?;
         let copied = match direction {
             Copy::LiveToShadow => {
-                let copied = state_row_gather(&b, b.concat(0, &[shadow, live])?, index)?;
+                let copied = b.gather(b.concat(0, &[shadow, live])?, 0, index)?;
                 pairs.push((live, live));
                 pairs.push((shadow, copied));
                 copied
             }
             Copy::ShadowToLive => {
-                let copied = state_row_gather(&b, b.concat(0, &[live, shadow])?, index)?;
+                let copied = b.gather(b.concat(0, &[live, shadow])?, 0, index)?;
                 pairs.push((live, copied));
                 pairs.push((shadow, shadow));
                 copied

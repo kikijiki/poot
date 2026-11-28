@@ -42,7 +42,9 @@ use crate::fused::{
 };
 use crate::gemv::attn_scores_v_gemv_lds;
 use crate::helpers::{BodyBudget, BodyLimits, BodySize, Layout, WeightLayout};
-use crate::matmul::{matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid};
+use crate::matmul::{
+    matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,
+};
 use crate::packed::{PackedKernelSpec, packed_contraction, packed_kernel};
 use crate::reduce::reduce_last_dt;
 use crate::scan::{ScanSpec, scan_body};
@@ -821,6 +823,14 @@ pub enum ContractionSpec {
     /// A contraction over a stacked `[E, K, N]` weight whose output row `m` reads expert slab `ids[m]`
     /// ([`IndexedContraction`]).
     Indexed(IndexedContraction),
+    /// `C += A @ B` over F32, one thread per output element: one run of `K` of a contraction cut along `K`, adding
+    /// to the partial sums `C` holds (an AIE core's streamed tile program, [`crate::aie_contraction_schedule`]).
+    Accumulate {
+        /// The matmul's shapes: this run's operands and the whole output tile.
+        shapes: MatmulShapes,
+        /// How the launch folds past the device's x-grid cap.
+        fold: Fold,
+    },
 }
 
 impl ContractionSpec {
@@ -835,7 +845,7 @@ impl ContractionSpec {
             | Self::DenseTiled(_)
             | Self::Packed(_)
             | Self::Indexed(_) => true,
-            Self::AttnScoresVGemv { .. } => false,
+            Self::AttnScoresVGemv { .. } | Self::Accumulate { .. } => false,
         }
     }
 
@@ -848,6 +858,7 @@ impl ContractionSpec {
             Self::DenseTiled(_) => "dense_tiled",
             Self::Packed(_) => "packed",
             Self::Indexed(_) => "indexed",
+            Self::Accumulate { .. } => "accumulate",
         }
     }
 }
@@ -1303,6 +1314,16 @@ fn contraction(spec: &ContractionSpec, caps: &DeviceCaps) -> Result<Generated, K
             };
             fold.contraction(body, caps)
         }
+        ContractionSpec::Accumulate { shapes, fold } => fold.contraction(
+            matmul_batched_accumulate_grid(
+                ENTRY,
+                &shapes.out_shape,
+                &shapes.a_shape,
+                &shapes.b_shape,
+                fold.x_groups(caps),
+            ),
+            caps,
+        ),
         ContractionSpec::DenseGemv {
             weight,
             schedule,
@@ -1668,8 +1689,9 @@ const AIE_ENTRY: &str = "poot_aie_kernel";
 /// one-lane form of the same generator instead) and its ops have a [`NumericalContract`]. The iteration
 /// count and the proved access ranges come back in [`SerializedGenerated`].
 ///
-/// Three families have an AIE schedule: a dense equal-shape F32 one-step pointwise unary or binary op, a last-axis
-/// row reduction or fused row kernel (a norm) over dense F32, and a gather of F32 or I32 elements. Any other
+/// Four families have an AIE schedule: a dense equal-shape F32 one-step pointwise unary or binary op, a last-axis
+/// row reduction or fused row kernel (a norm) over dense F32, a gather of F32 or I32 elements, and a dense rank-2
+/// F32 matmul (one tile of a contraction, [`crate::aie_contraction_schedule`]). Any other
 /// request is a typed [`KernelGenError::Unsupported`] (no emulated grid, no host fallback).
 pub fn serialized_schedule(
     req: &KernelRequest,
@@ -1680,6 +1702,7 @@ pub fn serialized_schedule(
         KernelRequest::Pointwise(spec) => serialized_pointwise(spec)?,
         KernelRequest::Row(spec) => serialized_row(spec)?,
         KernelRequest::Movement(spec) => serialized_movement(spec)?,
+        KernelRequest::Contraction(spec) => serialized_contraction(spec)?,
         _ => {
             return Err(unsupported(
                 req.family(),
@@ -1693,7 +1716,6 @@ pub fn serialized_schedule(
         accesses,
     } = scheduled;
     let threads = generated.launch.grid;
-    let iterations = threads.iter().map(|&n| u64::from(n)).product::<u64>();
     let mut body = generated.body;
     // Serialization turns every thread into a loop iteration, so the workgroup has one thread. The body is
     // the AIE core object's C symbol.
@@ -1707,7 +1729,6 @@ pub fn serialized_schedule(
     BodyBudget::new(*limits).reserve(GENERATOR, BodyStage::Finished, BodySize::of(&body))?;
     Ok(SerializedGenerated {
         body,
-        iterations,
         contract,
         accesses: accesses.into(),
     })
@@ -1962,6 +1983,90 @@ fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError> {
     }
 }
 
+/// One tile of a dense rank-2 F32 contraction: `C = A @ B`, or `C += A @ B` for a later run along `K`
+/// ([`ContractionSpec::Accumulate`]). One thread per output element, serial along `K`.
+fn serialized_contraction(spec: &ContractionSpec) -> Result<Scheduled, KernelGenError> {
+    const GENERATOR: &str = "serialized_schedule";
+    let (shapes, fold, carried) = match spec {
+        ContractionSpec::Serial {
+            dt: Ty::F32,
+            epilogue: None,
+            shapes,
+            fold,
+        } => (shapes, fold, false),
+        ContractionSpec::Accumulate { shapes, fold } => (shapes, fold, true),
+        _ => {
+            return Err(unsupported(
+                GENERATOR,
+                "only a plain F32 serial matmul has an AIE schedule among the contractions",
+            ));
+        }
+    };
+    let (&[m, n], &[am, k], &[bk, bn]) = (
+        shapes.out_shape.as_slice(),
+        shapes.a_shape.as_slice(),
+        shapes.b_shape.as_slice(),
+    ) else {
+        return Err(unsupported(
+            GENERATOR,
+            "an AIE contraction is [M, K] x [K, N]: batch dimensions have no tile schedule",
+        ));
+    };
+    if am != m || bk != k || bn != n {
+        return Err(unsupported(
+            GENERATOR,
+            "the contraction's shapes are not [M, K] x [K, N] -> [M, N]",
+        ));
+    }
+    if fold.two_d || m.checked_mul(n) != Some(fold.numel) {
+        return Err(unsupported(
+            GENERATOR,
+            "an AIE contraction loops its M x N output as one flat launch",
+        ));
+    }
+    let name = ENTRY;
+    let body = if carried {
+        matmul_batched_accumulate_grid(
+            name,
+            &shapes.out_shape,
+            &shapes.a_shape,
+            &shapes.b_shape,
+            None,
+        )
+    } else {
+        matmul_batched_dt_grid(
+            name,
+            Ty::F32,
+            &shapes.out_shape,
+            &shapes.a_shape,
+            &shapes.b_shape,
+            None,
+            RoundingConversions::NONE,
+        )
+    };
+    let threads = u32::try_from(fold.numel).map_err(|_| KernelGenError::ExceedsBound {
+        generator: GENERATOR,
+        what: "output element count against the launch's u32 thread extent".into(),
+        value: fold.numel,
+        bound: u32::MAX as usize,
+    })?;
+    Ok(Scheduled {
+        generated: Generated {
+            body,
+            launch: Launch::grid([threads, 1, 1]),
+        },
+        contract: crate::contraction_contract(k),
+        accesses: vec![
+            read_f32(m as u64 * k as u64),
+            read_f32(k as u64 * n as u64),
+            SerializedAccess {
+                writes: true,
+                ..read_f32(fold.numel as u64)
+            },
+        ],
+    })
+}
+
 /// A gather of F32 or I32 elements: a bit copy through an I32 index buffer.
 fn serialized_movement(spec: &MovementSpec) -> Result<Scheduled, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
@@ -2018,8 +2123,7 @@ fn serialized_movement(spec: &MovementSpec) -> Result<Scheduled, KernelGenError>
     })
 }
 
-/// A serialized kernel: its body, how many loop iterations one invocation runs, the numerical contract its
-/// op runs under, and what the body reads or writes of each parameter (binding order). The access counts are
+/// A serialized kernel: its body, the numerical contract its op runs under, and what the body reads or writes of each parameter (binding order). The access counts are
 /// what the artifact's shape ABI is checked against, so a body cannot be linked against a shape it would
 /// read past. The dimensions are the graph's own, so the planner pairs them with the accesses
 /// ([`SerializedAccess::over`]).
@@ -2027,8 +2131,6 @@ fn serialized_movement(spec: &MovementSpec) -> Result<Scheduled, KernelGenError>
 pub struct SerializedGenerated {
     /// The kernel body.
     pub body: Body,
-    /// Loop iterations one invocation runs.
-    pub iterations: u64,
     /// The numerical contract the op runs under.
     pub contract: NumericalContract,
     /// One entry per body parameter, in binding order.
@@ -3212,7 +3314,6 @@ mod tests {
         )
         .unwrap();
         let scheduled = serialized_schedule(&request, &aie_limits()).unwrap();
-        assert_eq!(scheduled.iterations, (len * width) as u64);
         assert_eq!(
             scheduled.accesses.as_ref(),
             [
@@ -3357,7 +3458,6 @@ mod tests {
     fn the_aie_schedule_states_its_iteration_space_bindings_and_contract() {
         let binary =
             serialized_schedule(&dense_binary(BinOp::Add, &[2, 3]), &aie_limits()).unwrap();
-        assert_eq!(binary.iterations, 6);
         assert_eq!(binary.body.name, AIE_ENTRY);
         assert_eq!(
             binary.contract,
@@ -3375,7 +3475,6 @@ mod tests {
 
         let unary =
             serialized_schedule(&dense_unary(FusedScalarOp::Tanh, 5), &aie_limits()).unwrap();
-        assert_eq!(unary.iterations, 5);
         assert_eq!(
             unary.accesses.iter().map(|a| a.writes).collect::<Vec<_>>(),
             [false, true]

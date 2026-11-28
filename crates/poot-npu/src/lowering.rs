@@ -5,11 +5,12 @@ use poot_graph_ir::{EditError, Eqn, Graph};
 use poot_graph_plan::{
     Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal, Plan, Region,
 };
+use poot_kernelgen::ContractionTiling;
 use poot_target::{AieCaps, AieTargetId, VpuCaps};
 
 use crate::vpu_lowering::{lower_eqn, narrow_to_device_precision, plan_vpu_region};
 use crate::xdna_lowering::{
-    aie_region_recipe, aie_shape_abi, check_shape_abi_limits, validate_region_recipe,
+    aie_region_recipe, aie_shape_abi, check_shape_abi_limits, choose_tiling, validate_region_recipe,
 };
 
 /// The lowering of every NPU poot targets: the AMD XDNA region ABI and limit checks, and the Intel NPU's
@@ -26,6 +27,15 @@ impl NpuLowering for Lowering {
     fn finalize_serialized(&self, choice: &KernelChoice, caps: &AieCaps) -> Result<(), Capability> {
         let abi = aie_shape_abi(choice).map_err(Capability::AieAbi)?;
         check_shape_abi_limits(&abi, caps).map_err(Capability::AieLimit)
+    }
+
+    fn tile_contraction(
+        &self,
+        extents: [usize; 3],
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<ContractionTiling, Capability> {
+        choose_tiling(extents, target, caps)
     }
 
     fn region_fits(

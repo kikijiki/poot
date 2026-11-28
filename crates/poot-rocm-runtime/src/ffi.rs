@@ -195,14 +195,6 @@ fnptr!(
     *mut c_void
 );
 fnptr!(
-    HsaAmdAgentMemoryPoolGetInfo,
-    bindings::hsa_status_t,
-    bindings::hsa_agent_t,
-    bindings::hsa_amd_memory_pool_t,
-    u32,
-    *mut c_void
-);
-fnptr!(
     HsaAmdMemoryPoolAllocate,
     bindings::hsa_status_t,
     bindings::hsa_amd_memory_pool_t,
@@ -355,7 +347,6 @@ declared_as! {
     HsaQueueAddWriteIndexAcqRel = hsa_queue_add_write_index_acq_rel;
     HsaAmdAgentIterateMemoryPools = hsa_amd_agent_iterate_memory_pools;
     HsaAmdMemoryPoolGetInfo = hsa_amd_memory_pool_get_info;
-    HsaAmdAgentMemoryPoolGetInfo = hsa_amd_agent_memory_pool_get_info;
     HsaAmdMemoryPoolAllocate = hsa_amd_memory_pool_allocate;
     HsaAmdMemoryPoolFree = hsa_amd_memory_pool_free;
     HsaAmdMemoryAsyncCopy = hsa_amd_memory_async_copy;
@@ -423,8 +414,6 @@ pub(crate) struct Funcs {
     pub(crate) hsa_amd_agent_iterate_memory_pools: HsaAmdAgentIterateMemoryPools,
     /// `hsa_amd_memory_pool_get_info`: reads an `HSA_AMD_MEMORY_POOL_INFO_*` attribute of a pool.
     pub(crate) hsa_amd_memory_pool_get_info: HsaAmdMemoryPoolGetInfo,
-    /// `hsa_amd_agent_memory_pool_get_info`: reads an agent-to-pool attribute (link hops, link info).
-    pub(crate) hsa_amd_agent_memory_pool_get_info: HsaAmdAgentMemoryPoolGetInfo,
     /// `hsa_amd_memory_pool_allocate`: allocates memory from a pool.
     pub(crate) hsa_amd_memory_pool_allocate: HsaAmdMemoryPoolAllocate,
     /// `hsa_amd_memory_pool_free`: frees pool memory.
@@ -501,7 +490,6 @@ impl Funcs {
             hsa_queue_add_write_index_acq_rel: sym!(hsa_queue_add_write_index_acq_rel),
             hsa_amd_agent_iterate_memory_pools: sym!(hsa_amd_agent_iterate_memory_pools),
             hsa_amd_memory_pool_get_info: sym!(hsa_amd_memory_pool_get_info),
-            hsa_amd_agent_memory_pool_get_info: sym!(hsa_amd_agent_memory_pool_get_info),
             hsa_amd_memory_pool_allocate: sym!(hsa_amd_memory_pool_allocate),
             hsa_amd_memory_pool_free: sym!(hsa_amd_memory_pool_free),
             hsa_amd_memory_async_copy: sym!(hsa_amd_memory_async_copy),

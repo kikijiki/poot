@@ -25,7 +25,7 @@
 //! swapped; DQ-5 two entries of the IQ3_XXS grid are swapped.
 //! POOT-1540: DQ-6 `iq2xxs_grid[0]` and DQ-7 `iq2s_grid[0]` are changed (red on the type 16 and 22 rows).
 
-use poot_load::gguf::{GgufIndex, IdentityNames, read_gguf, write_gguf};
+use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_quant::StoredBytes;
 use poot_quant::format::Storage;
 use poot_quant::weights::WeightEntry;
@@ -93,7 +93,7 @@ fn decode(sample: &Sample) -> Vec<f32> {
     );
     let file = StoredBytes::from(bytes);
     let index = GgufIndex::parse(&file).unwrap();
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     match store.get("w").expect("the tensor is stored") {
         WeightEntry::Packed(payload) => {
             let mut out = vec![0.0; values];

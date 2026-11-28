@@ -39,9 +39,9 @@ pub enum Unsupported {
     /// produced a malformed graph.
     #[error(transparent)]
     Graph(Box<poot_graph_ir::BuilderError>),
-    /// A rollback or reorder graph over the program's carried state could not be built.
+    /// A rollback graph over the program's carried state could not be built.
     #[error(transparent)]
-    RowGraph(Box<crate::driver::reorder::RowGraphError>),
+    RowGraph(Box<crate::driver::RowGraphError>),
     /// No registered family names the checkpoint's config.
     #[error(transparent)]
     Registry(RegistryError),

@@ -1,4 +1,3 @@
-use crate::buffer::checked_storage;
 use crate::pipeline::next_buffer_id;
 use crate::{Context, DeviceBuffer, RuntimeError};
 use poot_runtime_common::checked_byte_range;
@@ -220,28 +219,6 @@ impl Context {
         }
     }
 
-    /// Overwrite an existing device buffer's contents in place: no new `wgpu::Buffer`, just a queued
-    /// `write_buffer` (ordered before any command buffer submitted afterward on this queue). `buf` must
-    /// have been created with `COPY_DST` (see `upload_u32_writable`); writing into a plain
-    /// [`Context::upload_f32`] buffer panics in wgpu validation. `data.len()` must equal `buf.elem_count`
-    /// (the caller size-guards this; see `bind_resident`'s per-slot-kind numel check).
-    ///
-    /// A release check on `buf`'s storage (card 527, R471-009): a caller that legitimately changes what
-    /// a reused buffer holds (a slot cache hit whose lane flips) retags it first with
-    /// [`DeviceBuffer::with_storage`], so this only ever refuses a genuine mismatch.
-    pub fn write_f32(&self, buf: &DeviceBuffer, data: &[f32]) -> Result<(), RuntimeError> {
-        checked_storage("write_f32", buf, BufferStorage::f32())?;
-        debug_assert_eq!(
-            buf.elem_count,
-            data.len(),
-            "write_f32: buffer/data length mismatch"
-        );
-        self.queue
-            .write_buffer(&buf.buf, 0, bytemuck::cast_slice(data));
-        self.record_upload_transfer(std::mem::size_of_val(data));
-        Ok(())
-    }
-
     /// Block until `submission`, and every submission before it, has completed. A caller that keeps a
     /// bounded window of submissions in flight (a long prefill cut into several, ~1e5 dispatches) waits
     /// for the oldest one here, so the device keeps the newer ones to run while the host encodes the next:
@@ -414,7 +391,7 @@ pub(crate) mod test_only {
     use crate::Context;
     use crate::DeviceBuffer;
     use crate::RuntimeError;
-    use crate::buffer::checked_storage;
+    use crate::context::one_shot::checked_storage;
     use crate::pipeline::next_buffer_id;
     use poot_target::{BufferStorage, ElementKind, LogicalDType};
 

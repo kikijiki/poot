@@ -80,7 +80,7 @@ fn coopmat_tile_dispatches_and_matches_cpu_on_radv() {
     let out_buf = ctx
         .alloc_storage(BufferRole::Output, BufferStorage::f32(), 256)
         .expect("alloc");
-    ctx.dispatch_dev(
+    ctx.submit_once(
         "k",
         &kernel,
         body.workgroup_size,

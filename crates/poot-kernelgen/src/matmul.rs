@@ -44,6 +44,7 @@ pub fn matmul_batched_dt_grid(
         &[],
         x_groups,
         conversions,
+        AccumulatorStart::Zero,
     )
 }
 
@@ -77,7 +78,42 @@ pub fn matmul_batched_epilogue_dt_grid(
         &lanes,
         x_groups,
         conversions,
+        AccumulatorStart::Zero,
     ))
+}
+
+/// What a [`matmul_batched_dt_grid`] output element's accumulator starts from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccumulatorStart {
+    /// Zero: the body computes `C = A @ B`.
+    Zero,
+    /// The value `C` already holds: the body computes `C += A @ B`, one run of `K` of a contraction cut along
+    /// `K`. The sum runs in the same order as the uncut body's (the stored partial sum is the accumulator), so
+    /// cutting `K` changes no bit of the result. F32 only: a narrower `C` would round between the runs.
+    Carried,
+}
+
+/// [`matmul_batched_dt_grid`] over F32 adding to what `C` holds: `C += A @ B` (see [`AccumulatorStart`]).
+pub(crate) fn matmul_batched_accumulate_grid(
+    name: &str,
+    out_shape: &[usize],
+    a_shape: &[usize],
+    b_shape: &[usize],
+    x_groups: Option<usize>,
+) -> Body {
+    matmul_batched_impl(
+        name,
+        Ty::F32,
+        out_shape,
+        a_shape,
+        b_shape,
+        None,
+        &[],
+        x_groups,
+        // An F32 accumulator over F32 operands rounds through no narrower dtype.
+        RoundingConversions::NONE,
+        AccumulatorStart::Carried,
+    )
 }
 
 #[expect(
@@ -94,6 +130,7 @@ fn matmul_batched_impl(
     lanes: &[Option<WeightLane>],
     x_groups: Option<usize>,
     conversions: RoundingConversions,
+    start: AccumulatorStart,
 ) -> Body {
     let r = out_shape.len();
     let k = a_shape[a_shape.len() - 1];
@@ -243,7 +280,10 @@ fn matmul_batched_impl(
     ));
     pre.push(Statement::Assign(
         Place::local(acc),
-        Rvalue::Use(Operand::Const(Constant::F32(0.0))),
+        Rvalue::Use(match start {
+            AccumulatorStart::Zero => Operand::Const(Constant::F32(0.0)),
+            AccumulatorStart::Carried => copy(elem(c, i)),
+        }),
     ));
     pre.push(Statement::Assign(Place::local(kk), Rvalue::Use(cu(0))));
 

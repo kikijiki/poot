@@ -7,7 +7,7 @@
 use poot_executor::{Device, Engine};
 use poot_graph_plan::Target;
 use poot_model_rows::pipeline::{
-    Agreement, Counting, assert_export_fixture_matches_single_stage, assert_pipeline_waits_once,
+    Counting, assert_export_fixture_matches_single_stage, assert_pipeline_waits_once,
     assert_qwen2_pipeline_matches_single_stage,
 };
 use poot_wgpu_device::device::WgpuDevice;
@@ -34,7 +34,7 @@ fn qwen2_pipeline_cut_after_layers_zero_and_one_matches_the_single_stage_on_wgpu
     let Some((mut exec, target)) = open_engine_or_skip() else {
         return;
     };
-    assert_qwen2_pipeline_matches_single_stage(&mut exec, target, Agreement::BitIdentical);
+    assert_qwen2_pipeline_matches_single_stage(&mut exec, target);
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn exported_boundaries_reach_every_consumer_on_wgpu() {
     let Some((mut exec, target)) = open_engine_or_skip() else {
         return;
     };
-    assert_export_fixture_matches_single_stage(&mut exec, target, Agreement::BitIdentical);
+    assert_export_fixture_matches_single_stage(&mut exec, target);
 }
 
 #[test]
@@ -58,11 +58,5 @@ fn a_pipeline_step_waits_once_on_wgpu() {
     let target = device.target();
     let (device, counts) = Counting::new(device);
     let mut engine = Engine::new(device);
-    assert_pipeline_waits_once(
-        &mut engine,
-        &counts,
-        &|| counts.waits.get(),
-        target,
-        Agreement::BitIdentical,
-    );
+    assert_pipeline_waits_once(&mut engine, &counts, &|| counts.waits.get(), target);
 }

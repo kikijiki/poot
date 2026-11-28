@@ -1,5 +1,4 @@
 use ash::vk;
-use poot_target::BufferStorage;
 
 /// Every failure the raw-Vulkan runtime reports: loader and device setup, dispatch argument validation,
 /// pipeline caching, submission loss and host transfers. Typed so a caller matches on the variant, never on
@@ -183,6 +182,7 @@ pub enum RuntimeError {
     /// A buffer refused a typed view (POOT-1450, [`poot_target::BufferStorage::view_elems`]).
     #[error("view refused: {0}")]
     View(#[from] poot_target::ViewError),
+    #[cfg(any(test, feature = "test-support"))]
     /// A typed transfer was requested against a differently represented allocation (card 527: checked
     /// against the buffer's full storage contract - element kind, logical dtype and layout - not just
     /// element kind).
@@ -191,8 +191,8 @@ pub enum RuntimeError {
         /// The transfer entry point that refused, for the message.
         op: &'static str,
         /// The storage contract the transfer needs.
-        expected: BufferStorage,
+        expected: poot_target::BufferStorage,
         /// The storage contract the buffer actually carries.
-        actual: BufferStorage,
+        actual: poot_target::BufferStorage,
     },
 }

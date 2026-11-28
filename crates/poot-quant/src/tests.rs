@@ -1,6 +1,7 @@
 //! Packed-linear payloads decode through the one scalar decoder.
 
 use super::*;
+use crate::decode::scalar::ScalarError;
 use crate::format::{FloatFormat, ScaleEncoding};
 use crate::test_support::formats::GGUF_FORMATS;
 
@@ -440,7 +441,7 @@ fn decode_row_refuses_a_row_or_output_outside_the_shape() {
         let mut row = vec![0.0f32; shape[1]];
         assert_eq!(
             payload.decode_row(shape[0], &mut row),
-            Err(DecodeError::Coordinate {
+            Err(ScalarError::Coordinate {
                 format,
                 coordinate: [shape[0], 0],
                 shape,
@@ -452,7 +453,7 @@ fn decode_row_refuses_a_row_or_output_outside_the_shape() {
             let mut out = vec![0.0f32; len];
             assert_eq!(
                 payload.decode_row(0, &mut out),
-                Err(DecodeError::RowOutput {
+                Err(ScalarError::RowOutput {
                     format,
                     k: shape[1],
                     len,
@@ -524,7 +525,7 @@ fn a_deferred_payload_refuses_a_bad_row_when_it_is_decoded() {
     payload.decode_row(0, &mut row).expect("row 0 is finite");
     assert!(matches!(
         payload.decode_row(1, &mut row),
-        Err(DecodeError::NonFiniteStored { element, .. }) if element == 96
+        Err(ScalarError::NonFiniteStored { element, .. }) if element == 96
     ));
     let weight = PackedWeight::try_new(WeightFormat::Q8_0, [1, 32]).unwrap();
     let mut eager = vec![0u8; 34];

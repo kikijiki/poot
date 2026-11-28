@@ -4,13 +4,13 @@
 
 use poot_load::LoadError;
 use poot_load::config::QuantConfig;
-use poot_load::gguf::{GgufIndex, TensorNameMap, read_gguf, write_gguf};
+use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_load::lora::LoraAdapter;
 use poot_load::safetensors::map_weight_files;
 use poot_quant::StoredBytes;
-use poot_quant::weights::WeightKey;
 
 const GGML_F32: u32 = 0;
+const GGML_Q8_0: u32 = 8;
 
 /// A safetensors file: the 8-byte little-endian header length, `header`, then `data`.
 fn safetensors(header: &str, data: &[u8]) -> Vec<u8> {
@@ -105,28 +105,24 @@ fn a_gptq_checkpoint_format_other_than_gptq_is_an_unsupported_quant_config() {
     );
 }
 
-/// A name map that sends every tensor to one weight-store key: two GGUF tensors resolve to the same
-/// key, and the store refuses to hold both rather than keeping the last.
+/// A rank-3 expert stack is stored as one owner per expert, `{name}.{expert}`: a second tensor of that
+/// name resolves to the same weight-store key, and the store refuses to hold both rather than keeping the
+/// last.
 ///
 /// Mutation: let `WeightStoreBuilder::insert` accept an occupied key; red:
 /// `two tensors under one key: expected a refusal, the load succeeded`.
 #[test]
-fn two_gguf_tensors_mapped_to_one_weight_key_are_a_duplicate_weight_key() {
-    struct OneKey;
-    impl TensorNameMap for OneKey {
-        fn weight_key(&self, _gguf_name: &str) -> Option<WeightKey> {
-            Some(WeightKey::from("shared"))
-        }
-    }
+fn two_gguf_tensors_with_one_weight_key_are_a_duplicate_weight_key() {
+    // One expert of one Q8_0 row (32 values, 34 bytes): its owner is `a.weight.0`.
     let bytes = write_gguf(
         &[],
         &[
-            ("a.weight", vec![1], GGML_F32, vec![0u8; 4]),
-            ("b.weight", vec![1], GGML_F32, vec![0u8; 4]),
+            ("a.weight", vec![32, 1, 1], GGML_Q8_0, vec![0u8; 34]),
+            ("a.weight.0", vec![1], GGML_F32, vec![0u8; 4]),
         ],
     );
     let index = GgufIndex::parse(&StoredBytes::from(bytes)).unwrap();
-    let error = refusal(read_gguf(&index, &OneKey), "two tensors under one key");
+    let error = refusal(read_gguf(&index), "two tensors under one key");
     assert!(
         matches!(error, LoadError::GgufDuplicateWeightKey(_)),
         "expected GgufDuplicateWeightKey, got: {error}"

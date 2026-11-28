@@ -378,7 +378,6 @@ fn rewrite_rvalue(rv: &mut Rvalue, aliases: &HashMap<u32, Place>) {
         Rvalue::Use(op)
         | Rvalue::UnaryOp(_, op)
         | Rvalue::MathUnary(_, op)
-        | Rvalue::IntScalarUnary(_, op)
         | Rvalue::Cast { operand: op, .. }
         | Rvalue::Bitcast { operand: op, .. }
         | Rvalue::Fp8Encode { operand: op, .. }

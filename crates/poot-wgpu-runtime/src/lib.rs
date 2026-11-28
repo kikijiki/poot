@@ -10,9 +10,9 @@
 //!
 //! # Kernel contract
 //!
-//! [`Context::dispatch`], [`Context::dispatch_dev`], [`Context::launch`] and
-//! [`Context::build_cached_dispatch`] all take a [`CompiledKernel`] (card 608), not raw SPIR-V bytes: a
-//! valid SPIR-V module following the binding ABI above, whose every access to data binding `i` stays
+//! An executor records with [`Context::build_cached_dispatch`] and replays with
+//! [`Context::submit_cached`]; this is the one dispatch path. It takes a [`CompiledKernel`] (card 608),
+//! not raw SPIR-V bytes: a valid SPIR-V module following the binding ABI above, whose every access to data binding `i` stays
 //! below the element count this crate writes at `lengths[i]`, is exactly what the type's `unsafe`
 //! constructor requires. wgpu's SPIR-V passthrough validates neither on its own, so an arbitrary byte
 //! string could make the device read or write outside its buffers - but `CompiledKernel`'s only
@@ -57,7 +57,9 @@ mod timestamps;
 
 use crate::context::counters::Counter;
 use crate::pipeline::{CachedPipeline, DeviceTimingAccumulator, PendingDeviceTiming, PendingFault};
-pub use buffer::{Binding, DeviceBuffer, KernelBuffer};
+pub use buffer::{Binding, DeviceBuffer};
+#[cfg(any(test, feature = "test-support"))]
+pub use context::KernelBuffer;
 pub use error::RuntimeError;
 pub use pipeline::{CachedDispatch, DeviceTimingResult};
 use std::cell::{Cell, RefCell};
@@ -184,12 +186,11 @@ pub struct Context {
     /// Independent of `pipeline_builds`/`submits`/etc above, which stay as this backend's own
     /// diagnostic gauges; this is the shape 548/549 match for their own backends.
     pub(crate) exec_counters: RefCell<poot_runtime_common::ExecutionCounters>,
-    /// Card 531c: `dispatch_dev`/`submit_cached` have no
+    /// Card 531c: `submit_cached` makes no
     /// per-dispatch sync, so an asserting dispatch's error word is staged here instead of read back
     /// immediately. `Context::stage_pending_faults` drains this and copies every entry into a small
     /// staging buffer as part of the next call that already syncs with the device (any `download_f32`/
-    /// `download_segments_u32`/`read_bytes`/`flush_faults_and_wait` call, or `Context::dispatch`'s own
-    /// sync). Real pending state, not a perf counter.
+    /// `download_segments_u32`/`read_bytes`/`flush_faults_and_wait` call). Real pending state, not a perf counter.
     pending_faults: RefCell<Vec<PendingFault>>,
 }
 

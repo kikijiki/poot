@@ -102,6 +102,7 @@ pub enum RuntimeError {
         "dispatch grid {0:?} exceeds the device max workgroups per dimension ({1}); put the unbounded dim on x"
     )]
     GridCap([u32; 3], u32),
+    #[cfg(any(test, feature = "test-support"))]
     /// A readback segment asked for more words than the buffer it reads from holds.
     #[error("readback segment {segment} requests {requested} words from a {available}-word buffer")]
     SegmentLength {
@@ -112,6 +113,7 @@ pub enum RuntimeError {
         /// Words the source buffer holds.
         available: usize,
     },
+    #[cfg(any(test, feature = "test-support"))]
     /// The running byte offset of the packed readback layout overflowed `usize` at this segment.
     #[error("readback segment byte layout overflowed at segment {segment}")]
     SegmentOverflow {

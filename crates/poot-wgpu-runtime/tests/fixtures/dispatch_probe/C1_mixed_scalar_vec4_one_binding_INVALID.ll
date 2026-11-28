@@ -19,7 +19,7 @@ target triple = "spirv-unknown-vulkan1.3-compute"
 ; CONCLUSION: one binding index cannot carry two differently-typed resource views through poot's llc
 ; pipeline. See `C2_mixed_scalar_vec4_two_bindings_WORKS.ll` for the viable fallback - the SAME underlying
 ; GPU buffer aliased at TWO DISTINCT binding indices (one scalar-typed, one vec4-typed), which compiles,
-; validates, AND dispatches correctly (poot_wgpu_runtime's `dispatch_dev` already supports this: pass the same
+; validates, AND dispatches correctly (poot_wgpu_runtime's `submit_once` already supports this: pass the same
 ; `DeviceBuffer` as both an `ins` entry and `out`). The P1 vec4 dequant adoption needs a per-param
 ; dtype-view mechanism in poot-codegen (bind the same logical buffer twice, at two binding indices), not
 ; a single-binding dual-type declaration.

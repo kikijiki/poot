@@ -113,8 +113,8 @@ fn kernel_intrinsics_extern() -> String {
     )
 }
 
-/// Build `poot-kernel-attr` from this checkout with its device pass and return the proc-macro library cargo
-/// reports for it, memoized for the process. A kernel declaring its launch in `#[kernel(workgroup(..), lds(..))]`
+/// Build `poot-kernel-attr` from this checkout and return the proc-macro library cargo reports for it,
+/// memoized for the process. A kernel declaring its launch in `#[kernel(workgroup(..), lds(..))]`
 /// needs the macro to expand to the `declare_*` calls the importer reads. The target directory is keyed by the
 /// checkout (mirrors `macro_kernel.rs`'s `build_proc_macro`).
 fn kernel_attr_dll() -> &'static std::path::Path {
@@ -127,14 +127,12 @@ fn kernel_attr_dll() -> &'static std::path::Path {
         let mut checkout = DefaultHasher::new();
         manifest_dir.hash(&mut checkout);
         let target_dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("kernel-attr-device-{:016x}", checkout.finish()));
+            .join(format!("kernel-attr-{:016x}", checkout.finish()));
         let output = Command::new(env!("CARGO"))
             .args([
                 "build",
                 "--locked",
                 "--message-format=json-render-diagnostics",
-                "--features",
-                "device-pass",
             ])
             .arg("--manifest-path")
             .arg(manifest_dir.join("../poot-kernel-attr/Cargo.toml"))
@@ -611,13 +609,9 @@ fn add_kernel_imported_from_mir_runs_on_gpu() {
     let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
         return;
     };
-    // FORK NOTE (card 531c): `add`'s bounds-check Asserts against `a`/`b` are not provably redundant
-    // with the `if i < c.len()` guard (different slices), so the compiled module now needs the reserved
-    // SpirvVulkan error-word binding (`needs_error_word` is true). `Context::launch` cannot support that
-    // (see its doc: no `Body` to check), so this now calls `dispatch` directly with buffers built the
-    // same way `launch` builds them, rather than testing the `launch` entry point itself. Flagging for
-    // review: this narrows what invariant 8 verifies (no longer exercises `launch`/the `#[kernel]` host
-    // wrapper's call shape) - not a decision a mechanical fork should make unilaterally.
+    // `add`'s bounds-check Asserts against `a`/`b` are not provably redundant with the `if i < c.len()`
+    // guard (different slices), so the compiled module needs the reserved SpirvVulkan error-word binding
+    // (`needs_error_word`), which `dispatch` supplies.
     let a = [1.0f32, 2.0, 3.0, 4.0, 5.0];
     let b = [10.0f32, 20.0, 30.0, 40.0, 50.0];
     let mut c = [0.0f32; 5];
@@ -640,9 +634,7 @@ fn add_kernel_imported_from_mir_runs_on_gpu() {
         [11.0, 22.0, 33.0, 44.0, 55.0],
         "imported add kernel must compute c = a + b"
     );
-    eprintln!(
-        "invariant 8 proven: real Rust add kernel -> pootc -> SPIR-V -> GPU = a+b (via launch)"
-    );
+    eprintln!("invariant 8 proven: real Rust add kernel -> pootc -> SPIR-V -> GPU = a+b");
 }
 
 /// SC-003 (card 531c, R468-007): on SpirvVulkan a failed `Assert` reports through the reserved
@@ -2475,8 +2467,8 @@ fn matmul_kernel_imported_from_mir_runs_on_gpu() {
     let a: Vec<f32> = (0..m * k).map(|i| i as f32).collect();
     let b: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.5).collect();
     let mut c = vec![0.0f32; m * n];
-    // card 531c: matmul's bounds-check Asserts are not provably redundant with any guard, so the
-    // compiled module needs the reserved error-word binding `Context::launch` cannot supply.
+    // matmul's bounds-check Asserts are not provably redundant with any guard, so the compiled module
+    // needs the reserved error-word binding, which `dispatch` supplies.
     let mut bufs = [
         KernelBuffer::read_only_f32(&a),
         KernelBuffer::read_only_f32(&b),

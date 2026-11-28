@@ -467,42 +467,24 @@ pub struct Planned {
     pub compiles: u64,
 }
 
-/// A candidate the plan step could not produce a footprint for.
+/// A candidate the search passed over: its footprint was refused by the budget.
 #[derive(Debug)]
-pub enum PlanFailure<E> {
-    /// This candidate's shape is not served (the model refuses it); the next candidate may be.
-    Shape(E),
-    /// The planner failed for a reason no other candidate escapes.
-    Fatal(E),
-}
-
-/// Why a candidate was not chosen.
-#[derive(Debug)]
-pub enum Rejection<E> {
-    /// The candidate's footprint was refused by the budget.
-    Capacity(CapacityRefusal),
-    /// The model refused the candidate's shape.
-    Shape(E),
-}
-
-/// A candidate the search passed over, with the reason.
-#[derive(Debug)]
-pub struct Rejected<C, E> {
+pub struct Rejected<C> {
     /// The candidate the search passed over.
     pub candidate: C,
     /// Why it was passed over.
-    pub why: Rejection<E>,
+    pub why: CapacityRefusal,
 }
 
 /// The candidate [`fit`] chose, with every candidate it passed over to reach it.
 #[derive(Debug)]
-pub struct Fit<C, E> {
+pub struct Fit<C> {
     /// The first candidate whose footprint fit.
     pub chosen: C,
     /// The footprint that fit.
     pub footprint: Footprint,
     /// Candidates passed over before it, in domain order.
-    pub rejected: Vec<Rejected<C, E>>,
+    pub rejected: Vec<Rejected<C>>,
     /// The residue every attempt, fitting or not, left charged.
     pub ledger: Ledger,
 }
@@ -514,7 +496,7 @@ pub enum FitError<C: std::fmt::Debug, E: std::fmt::Debug + std::error::Error + '
     #[error("no candidate of the declared domain fits: {} refused", rejected.len())]
     NoCandidateFits {
         /// Every candidate of the domain with its reason.
-        rejected: Vec<Rejected<C, E>>,
+        rejected: Vec<Rejected<C>>,
     },
     /// The planner failed for a reason no other candidate escapes.
     #[error("planning failed: {0}")]
@@ -532,9 +514,9 @@ pub enum FitError<C: std::fmt::Debug, E: std::fmt::Debug + std::error::Error + '
 /// candidate's [`Planned::residue`] is charged to the ledger whether or not the candidate fit.
 pub fn fit<C, E>(
     domain: &[C],
-    mut plan: impl FnMut(&C) -> Result<Planned, PlanFailure<E>>,
+    mut plan: impl FnMut(&C) -> Result<Planned, E>,
     mut observe: impl FnMut() -> Budget,
-) -> Result<Fit<C, E>, FitError<C, E>>
+) -> Result<Fit<C>, FitError<C, E>>
 where
     C: Copy + std::fmt::Debug,
     E: std::fmt::Debug + std::error::Error + 'static,
@@ -542,17 +524,8 @@ where
     let mut ledger = Ledger::default();
     let mut rejected = Vec::new();
     for &candidate in domain {
-        let planned = match plan(&candidate) {
-            Ok(planned) => planned,
-            Err(PlanFailure::Shape(error)) => {
-                rejected.push(Rejected {
-                    candidate,
-                    why: Rejection::Shape(error),
-                });
-                continue;
-            }
-            Err(PlanFailure::Fatal(error)) => return Err(FitError::Plan(error)),
-        };
+        // A plan failure is one no other candidate escapes: it ends the search.
+        let planned = plan(&candidate).map_err(FitError::Plan)?;
         for (&device, &bytes) in &planned.residue {
             ledger.charge(device, bytes)?;
         }
@@ -567,7 +540,7 @@ where
             }
             Err(refusal) => rejected.push(Rejected {
                 candidate,
-                why: Rejection::Capacity(refusal),
+                why: refusal,
             }),
         }
     }
@@ -806,9 +779,7 @@ pub fn fit_prefill_chunk(
                 prefill_chunk: chunk,
                 ..options.clone()
             };
-            planner
-                .plan(options, shapes, &[])
-                .map_err(PlanFailure::Fatal)
+            planner.plan(options, shapes, &[])
         },
         observe,
     );
@@ -824,15 +795,14 @@ pub fn fit_prefill_chunk(
                 unreachable!("a candidate list is not empty");
             };
             match why {
-                Rejection::Capacity(CapacityRefusal::UnknownBudget { .. }) => Ok(FittedChunk {
+                CapacityRefusal::UnknownBudget { .. } => Ok(FittedChunk {
                     chunk: candidates[0],
                     footprint: None,
                 }),
-                Rejection::Capacity(refusal) => Err(AdmitError::NoChunkFits {
+                refusal => Err(AdmitError::NoChunkFits {
                     chunk: candidate,
                     refusal,
                 }),
-                Rejection::Shape(error) => Err(error.into()),
             }
         }
     }
@@ -1390,7 +1360,7 @@ mod tests {
         let fitted = fit(
             &domain,
             |&max_seq| {
-                Ok::<_, PlanFailure<PlanError>>(Planned {
+                Ok::<_, PlanError>(Planned {
                     footprint: candidate_footprint(max_seq),
                     residue: BTreeMap::new(),
                     weight_bytes_read: 0,
@@ -1405,12 +1375,12 @@ mod tests {
         assert_eq!(fitted.chosen, 700);
         assert_eq!(fitted.rejected.len(), 1, "only the next-larger was refused");
         assert_eq!(fitted.rejected[0].candidate, 800);
-        let Rejection::Capacity(CapacityRefusal::OverBudget {
+        let CapacityRefusal::OverBudget {
             device,
             required,
             available,
             ..
-        }) = &fitted.rejected[0].why
+        } = &fitted.rejected[0].why
         else {
             panic!(
                 "the refusal is typed over-budget: {:?}",
@@ -1524,7 +1494,7 @@ mod tests {
             &[900u64, 700, 500, 300],
             |&bytes| {
                 planned.push(bytes);
-                Ok::<_, PlanFailure<PlanError>>(sized(bytes, 0))
+                Ok::<_, PlanError>(sized(bytes, 0))
             },
             || {
                 observations += 1;
@@ -1543,9 +1513,7 @@ mod tests {
             .rejected
             .iter()
             .map(|r| match &r.why {
-                Rejection::Capacity(CapacityRefusal::OverBudget { available, .. }) => {
-                    (r.candidate, *available)
-                }
+                CapacityRefusal::OverBudget { available, .. } => (r.candidate, *available),
                 other => panic!("typed over-budget expected: {other:?}"),
             })
             .collect();
@@ -1558,9 +1526,7 @@ mod tests {
     fn residue_of_a_refused_candidate_stays_charged() {
         let result = fit(
             &[900u64, 550],
-            |&bytes| {
-                Ok::<_, PlanFailure<PlanError>>(sized(bytes, if bytes == 900 { 100 } else { 0 }))
-            },
+            |&bytes| Ok::<_, PlanError>(sized(bytes, if bytes == 900 { 100 } else { 0 })),
             || Budget::new().with(D0, known(600)),
         );
         let Err(FitError::NoCandidateFits { rejected }) = result else {
@@ -1570,9 +1536,9 @@ mod tests {
             rejected.iter().map(|r| r.candidate).collect::<Vec<_>>(),
             [900, 550]
         );
-        let Rejection::Capacity(CapacityRefusal::OverBudget {
+        let CapacityRefusal::OverBudget {
             required, charged, ..
-        }) = &rejected[1].why
+        } = &rejected[1].why
         else {
             panic!("over-budget expected: {:?}", rejected[1].why);
         };
@@ -1585,42 +1551,27 @@ mod tests {
     fn a_refused_candidate_with_no_residue_charges_nothing() {
         let fitted = fit(
             &[900u64, 500],
-            |&bytes| Ok::<_, PlanFailure<PlanError>>(sized(bytes, 0)),
+            |&bytes| Ok::<_, PlanError>(sized(bytes, 0)),
             || Budget::new().with(D0, known(600)),
         )
         .unwrap();
         assert_eq!(fitted.ledger.charged(D0), 0);
     }
 
-    /// A shape refusal skips its candidate; a fatal plan failure ends the search.
+    /// A plan failure ends the search: no later candidate is planned.
     #[test]
-    fn shape_refusals_skip_and_fatal_failures_end_the_search() {
-        let fitted = fit(
+    fn a_plan_failure_ends_the_search() {
+        let mut planned = Vec::new();
+        let failed = fit(
             &[4u64, 1],
             |&rows| {
-                if rows > 1 {
-                    Err(PlanFailure::Shape(PlanError::Footprint(
-                        CapacityError::Overflow { device: D0 },
-                    )))
-                } else {
-                    Ok(sized(10, 0))
-                }
-            },
-            || Budget::new().with(D0, known(100)),
-        )
-        .unwrap();
-        assert_eq!(fitted.chosen, 1);
-        assert!(matches!(fitted.rejected[0].why, Rejection::Shape(_)));
-        let fatal = fit(
-            &[4u64, 1],
-            |_| {
-                Err::<Planned, _>(PlanFailure::Fatal(PlanError::Footprint(
-                    CapacityError::Overflow { device: D0 },
-                )))
+                planned.push(rows);
+                Err::<Planned, _>(PlanError::Footprint(CapacityError::Overflow { device: D0 }))
             },
             || Budget::new().with(D0, known(100)),
         );
-        assert!(matches!(fatal, Err(FitError::Plan(_))));
+        assert!(matches!(failed, Err(FitError::Plan(_))));
+        assert_eq!(planned, [4]);
     }
 
     /// The live budget is what the runtime says is free plus what this process holds, under the open-time

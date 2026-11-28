@@ -38,7 +38,7 @@ export const CATEGORIES: Category[] = [
           "shape": "[...]",
           "meaning": "same shape and dtype as x"
         },
-        "notes": "Neg, Exp, Log, Sqrt, Recip, Tanh, Erf; Not, Clz on I32"
+        "notes": "Neg, Exp, Log, Sqrt, Recip, Tanh, Erf; Not on I32"
       },
       {
         "name": "Binary(op)",

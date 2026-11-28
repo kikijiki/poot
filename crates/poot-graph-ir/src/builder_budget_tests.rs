@@ -7,6 +7,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use crate::budget::{
     AllocationSite, Attempted, BudgetResource, Ledger, LedgerEvent, TraceBudgetExceeded,
 };
+use crate::builder::append::StagedSite;
 use crate::error::{BuilderCollection, BuilderError};
 use crate::graph::{Operand, Slot, StateRole, Storage, ValidationId};
 use crate::op::{BinOp, OpKind, UnOp};
@@ -277,7 +278,7 @@ fn the_plan_snapshot_is_charged_before_it_is_cloned() {
     Scenario {
         setup: with_three_values,
         act: |b| through_a_plan(b, |b| b.append_plan(0).map(drop)),
-        covers: &[AllocationSite::PlanSnapshot],
+        covers: &[AllocationSite::Staged(StagedSite::PlanSnapshot)],
     }
     .assert_exact_boundaries();
 }
@@ -298,9 +299,9 @@ fn a_staged_name_and_value_are_charged_before_they_are_taken() {
             })
         },
         covers: &[
-            AllocationSite::PlanSnapshot,
-            AllocationSite::StagedValue,
-            AllocationSite::StagedName,
+            AllocationSite::Staged(StagedSite::PlanSnapshot),
+            AllocationSite::Staged(StagedSite::StagedValue),
+            AllocationSite::Staged(StagedSite::StagedName),
         ],
     }
     .assert_exact_boundaries();
@@ -323,9 +324,9 @@ fn a_staged_equation_and_its_inference_metadata_are_charged_before_they_are_buil
             })
         },
         covers: &[
-            AllocationSite::StagedEquation,
-            AllocationSite::StagedName,
-            AllocationSite::StagedInference,
+            AllocationSite::Staged(StagedSite::StagedEquation),
+            AllocationSite::Staged(StagedSite::StagedName),
+            AllocationSite::Staged(StagedSite::StagedInference),
         ],
     }
     .assert_exact_boundaries();
@@ -345,8 +346,8 @@ fn a_preflight_charges_its_tables_before_it_builds_them() {
             })
         },
         covers: &[
-            AllocationSite::PreflightTables,
-            AllocationSite::StagedInference,
+            AllocationSite::Staged(StagedSite::PreflightTables),
+            AllocationSite::Staged(StagedSite::StagedInference),
         ],
     }
     .assert_exact_boundaries();
@@ -428,7 +429,7 @@ fn a_resumed_graph_is_charged_before_it_is_taken_over() {
 }
 
 /// A plan that stages a constant, a slot and one equation, prepared and ready to commit.
-fn prepared_plan(b: &Builder) -> (crate::builder::PreparedBuilderAppend, Traced) {
+fn prepared_plan(b: &Builder) -> (crate::builder::append::PreparedBuilderAppend, Traced) {
     let mut plan = b.append_plan(0).unwrap();
     let constant = plan
         .input("constant", TensorType::f32(vec![1]), Storage::Const)

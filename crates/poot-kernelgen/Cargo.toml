@@ -28,6 +28,8 @@ poot-graph-ir.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# The recorded narrowing bound the fragment rows hold a body to.
+poot-target = { workspace = true, features = ["test-support"] }
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 # `round_to_fragment`: the oracle's definition of the operand narrowing, which the operand-precision rows hold the
 # generated bodies' staged values against bit for bit.

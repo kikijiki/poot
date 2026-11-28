@@ -3,8 +3,8 @@
 //! `poot-ptx-runtime`. The library is loaded with `dlopen` and each entry point resolved with `dlsym`,
 //! so the crate builds without ROCm installed (spec 063 FR-001, FR-004).
 //!
-//! - [`RocmContext::new`]: `hsa_init`, iterate agents, pick the first GPU, walk pools, create one queue
-//!   for an immutable caller-selected role.
+//! - [`RocmContext::new`]: `hsa_init`, iterate agents, pick the first GPU, walk pools, create one ordinary
+//!   queue.
 //! - [`RocmContext::allocate_f32`] / [`RocmContext::upload_f32`] / [`RocmContext::download_f32`]: f32
 //!   device buffers. On Strix Halo the system pool is HMM/SVM, so upload/download are a
 //!   `ptr::copy_nonoverlapping` into/out of a GPU-visible allocation.
@@ -60,20 +60,14 @@ mod host_memory;
 mod hsaco;
 mod owner;
 mod queue;
-mod replay;
 mod transfer;
 mod upload;
 
-pub use aql::{DeviceRingReceiptProvenance, DispatchAxis, DispatchGeometryViolation};
+pub use aql::{DispatchAxis, DispatchGeometryViolation};
 pub use buffer::RocmBuffer;
 pub use context::{DispatchSpan, RocmContext, RocmContextOptions, UploadStrategy};
 pub use error::{DeviceFault, HsaStatus, RocmError};
 pub use hsaco::{BatchedDispatch, BoundKernarg, HsacoModule, KernargSlot, KernelHandle};
-pub use publication::{
-    DeviceStoreFence, QueueHostLink, QueueHostTarget, QueuePublicationContract,
-    QueuePublicationError, QueueRingMemory, take_issued_device_store_fence_count,
-};
-pub use queue::{QueueRingProvenance, QueueRole};
 
 #[cfg(test)]
 mod tests;

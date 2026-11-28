@@ -7303,12 +7303,14 @@ fn adapter_generation_replacement_is_isolated_and_freed(
     };
 
     let source = |n: u64| crate::driver::AdapterSource(std::num::NonZeroU64::new(n).unwrap());
-    let set = |n: u64| crate::driver::AdapterSet {
-        adapters: vec![crate::driver::AdapterSpec {
-            name: "style".to_string(),
-            shape: vec![LORA_RANK],
-        }],
-        source: source(n),
+    let set = |n: u64| {
+        crate::driver::AdapterSet::new(
+            vec![crate::driver::AdapterSpec {
+                name: "style".to_string(),
+                shape: vec![LORA_RANK],
+            }],
+            source(n),
+        )
     };
     let generation_a = served
         .capture_adapter_set(set(1), std::slice::from_ref(&adapter_a))

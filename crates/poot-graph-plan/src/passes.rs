@@ -27,6 +27,7 @@ mod attention_match;
 mod budget;
 mod cse_dce;
 mod dtype;
+pub(crate) mod dtype_widen;
 pub(crate) mod fuse;
 mod group_expert_rows;
 mod guard_witness;
@@ -130,19 +131,6 @@ pub use stage_split::BoundaryDescriptor;
 pub use stage_split::StageSplitError;
 pub(crate) use stage_split::{CutSite, StageAssignment, split_stages};
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
-
-/// The graph-to-graph passes alone, in the order [`crate::compile`]'s pipeline runs them, without
-/// `compile`'s legalize/dtype-preparation/planning stages (which need a `Target`). The one shared
-/// entry for pass-soundness and plan-shape tests that want the fused graph but no program; never a
-/// production path (`compile` is the pipeline, Card 626).
-#[cfg(any(test, feature = "test-support"))]
-pub fn passes_without_target(g: &Graph) -> Result<Graph, EditError> {
-    let g = cse(&canonicalize(g)?)?;
-    let g = flash_attention(&rope_fusion(&fold_iota(&g)?)?.0)?.0;
-    let g = form_selection(&g)?;
-    let g = fuse_contraction_epilogues(&dce(&g)?, |_, _| true)?;
-    fuse_index_casts(&fuse_widening_casts(&fuse(&g, RowOutputs::Multiple)?)?)
-}
 
 #[cfg(test)]
 mod packed_dequant_eval_soundness;

@@ -427,7 +427,7 @@ fn the_ptx_oracle_matches_the_ptxas_sweep_verdicts() {
     let (_engine, feedback) = engine_feedback(device);
     assert_eq!(
         feedback.compiler(),
-        KernelCompiler::CudaDriver {
+        KernelCompiler {
             release: SWEEP_DRIVER_RELEASE,
             compute_capability: part.compute_capability,
         },

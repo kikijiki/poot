@@ -968,7 +968,7 @@ fn the_movement_bank_matches_the_reference_on_wgpu() {
         }
         let refs: Vec<_> = owned.iter().collect();
         let out = ctx.upload_u32(&launch.out);
-        ctx.dispatch_dev(
+        ctx.submit_once(
             &name,
             &kernel,
             body.workgroup_size,

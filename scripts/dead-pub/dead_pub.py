@@ -6,8 +6,8 @@ rustc's `dead_code` lint skips every item reachable from a library crate root, s
 benchmark runner included.
 
 Cargo builds a library, each bin, each integration test, each example and each bench as its own crate. An item
-declared with a bare `pub` (fn, struct, enum, union, trait, type, const, static, or an fn or const in an inherent
-impl) is dead when its name is referenced nowhere except:
+declared with a bare `pub` (fn, struct, enum, union, trait, type, const, static, an fn or const in an inherent
+impl, a variant of a `pub enum` or a `pub` field of a `pub struct`) is dead when its name is referenced nowhere except:
 
 - its own definition and the impl blocks that define it,
 - `pub use` re-exports (a re-export is not a use),
@@ -22,7 +22,21 @@ that uses one of its items keeps that item alive. A product crate that no other 
 from its edges, so it says what it is in its manifest (`[package.metadata.dead-pub] product = true`): its
 references then count as production, and its own items are held to the same rule as any product's.
 
-Every other reference counts: a crate's non-test code, its `src/bin`, a build script, or another production
+A variant is used only where production code constructs it: a name in pattern position (a match arm or its guard, an
+or-pattern, the left side of a `let`, the second argument of `matches!`) constructs nothing, so a variant that is only
+ever matched is dead. A `#[default]` variant, a `#[from]` payload, the variants of a clap derive and those of an input
+format (a type that derives `Deserialize` and not `Serialize`) are constructed by the derive. `Serialize` alone only
+reads variants, and a type the workspace both writes and reads back holds only the variants some code constructed.
+A field is used only where production code reads it: a `.name` access that is not the left side of a plain assignment,
+a binding in a destructuring pattern, or a `{name}` in the type's own format string; a struct literal writes it. The
+fields of a serde or clap derive and of a `repr` struct are read by reflection or FFI. Items written inside a braced
+macro invocation are not examined.
+
+A binary is a user of what it names only if something runs it: a recipe, script or the benchmark harness (`--bin
+name`, or its built path), or its manifest declares it a product users run
+(`[package.metadata.dead-pub] product-bins`). Any other binary's code is test code.
+
+Every other reference counts: a crate's non-test code, a binary that has a user, a build script, or another production
 crate. The scan is name based: a name shared with another item reads as used, so it can miss a dead item but
 never invents one. Only whole identifier tokens count; comments and string contents are not references. Items
 marked `#[kernel]`, `#[test]`, `#[no_mangle]` and the like are reachable by other means and are skipped.
@@ -42,11 +56,19 @@ Two more checks fail the scan:
   would put test-only API into a release build (POOT-ADR-0113).
 
 Limits, all toward missing a dead item: an item whose name is common (`new`, `run`, `len`, ...) reads as used
-because some other item shares the name; enum variants, struct fields, trait methods, `pub(crate)` items and
-`pub use` glob targets are not examined; a name that appears only in a macro-generated identifier is not seen.
+because some other item shares the name (for a field, any `.name` access of that name); trait methods, the fields of
+enum variants and tuple structs, `pub(crate)` items and `pub use` glob targets are not examined; a name that appears only in a macro-generated identifier is not seen.
 `#[cfg(any(test, feature = "x"))]` and `#[cfg(not(test))]` code counts as production code.
 
-There is no allow-list and no exemption: every dead `pub` item the scan finds fails the check.
+There is no allow-list: every dead `pub` item the scan finds fails the check, with one exemption, for a recorded
+capability that is built and waits for its production caller. The line directly above that one item's name reads
+
+    // dead-pub: awaits POOT-<n>: <why it stays>
+
+and names the card that wires it. Gating such an item instead would split production code that handles it. The
+check fails on a marker in any other form, on one whose next line declares no dead item, so wiring the item
+forces the marker out, and on one above a type (struct, enum, union, trait or alias), whose members and impls would
+go unreported with it. Each exempt item is printed.
 
 Usage: dead_pub.py [--root DIR]   check the workspace; exit 1 on a finding
        dead_pub.py --self-test    run the built-in fixtures
@@ -201,9 +223,14 @@ class Item:
     start: int  # token span in its file
     end: int
     exported_type: bool  # struct/enum/union/trait/type: impl blocks that define it are part of the item
+    owner: str = ""  # the enum of a variant, the struct of a field
+    payload: str = ""  # the delimiter a variant is declared with: "(", "{" or none
 
     def key(self) -> str:
-        return f"{self.path} {self.kind} {self.name}"
+        return f"{self.path} {self.kind} {self.label()}"
+
+    def label(self) -> str:
+        return f"{self.owner}::{self.name}" if self.owner else self.name
 
 
 @dataclass
@@ -323,6 +350,111 @@ def impl_names(toks: list[Tok], start: int, brace: int) -> tuple[str, str]:
     return last(segments[0]), ""
 
 
+# Derives that construct a variant or read a field without a token naming it: serde reflects over both, clap builds
+# its arguments and subcommands from the command line.
+SERDE_DERIVES = {"Serialize", "Deserialize"}
+CLAP_DERIVES = {"Parser", "Args", "ValueEnum", "Subcommand"}
+
+
+def derives(attrs: list[list[str]]) -> set[str]:
+    return {w for a in attrs if "derive" in a for w in a}
+
+
+def constructed_or_read_by_reflection(derived: set[str], keyword: str) -> bool:
+    """Whether the derives use a type's members without naming them. Clap does. For a struct either serde derive
+    reads or fills the fields. For an enum only an input format does, one that derives `Deserialize` and not
+    `Serialize`: `Serialize` only reads variants, and a type the workspace both writes and reads back holds only the
+    variants some code constructed."""
+    if derived & CLAP_DERIVES:
+        return True
+    if keyword == "enum":
+        return "Deserialize" in derived and "Serialize" not in derived
+    return bool(derived & SERDE_DERIVES)
+
+
+def member_spans(toks: list[Tok], match: dict[int, int], open_i: int) -> list[tuple[int, int]]:
+    """The token spans of the comma-separated members inside the braces at `open_i`."""
+    out: list[tuple[int, int]] = []
+    start = i = open_i + 1
+    close = match[open_i]
+    angle = 0
+    while i < close:
+        t = toks[i].text
+        if t in ("{", "(", "[") and i in match:
+            i = match[i] + 1
+            continue
+        if t == "<":
+            angle += 1
+        elif t == ">":
+            angle -= 1
+        elif t == "," and angle <= 0:
+            out.append((start, i))
+            start, angle = i + 1, 0
+        i += 1
+    if start < close:
+        out.append((start, close - 1))
+    return out
+
+
+def formatted_by_the_type(strings: list[str], name: str) -> bool:
+    """Whether a format string of the type's own attributes (`#[error("..{name}..")]`) reads the field."""
+    return any(re.search(r"(?<!\{)\{" + re.escape(name) + r"[:}]", text) for text in strings)
+
+
+def parse_members(
+    f: SourceFile,
+    match: dict[int, int],
+    keyword: str,
+    owner: str,
+    brace: int,
+    attrs: list[list[str]],
+    strings: list[str],
+) -> None:
+    """The variants of a `pub enum` and the `pub` fields of a `pub struct` declared with braces."""
+    toks = f.toks
+    words = {w for a in attrs for w in a}
+    if constructed_or_read_by_reflection(derives(attrs), keyword) or ("repr" in words and keyword == "struct"):
+        return  # reflected over, or a foreign layout read through the FFI
+    for start, end in member_spans(toks, match, brace):
+        i = start
+        member_attrs: list[list[str]] = []
+        test = False
+        while i <= end and toks[i].text == "#":
+            member_attrs.append(attr_text(toks, i + 1, match[i + 1]))
+            test = test or cfg_test_only(toks, i + 1, match[i + 1])
+            i = match[i + 1] + 1
+        if i > end:
+            continue
+        if test:
+            f.test_ranges.append((start, end))
+            continue
+        if keyword == "struct":
+            if toks[i].text != "pub" or toks[i + 1].text == "(":
+                continue
+            i += 1
+        if toks[i].kind != "id" or (keyword == "struct" and toks[i + 1].text != ":"):
+            continue
+        if keyword == "struct" and formatted_by_the_type(strings, toks[i].text):
+            continue
+        member = Item(
+            f.crate,
+            f.rel,
+            toks[i].line,
+            "variant" if keyword == "enum" else "field",
+            toks[i].text,
+            start,
+            end,
+            False,
+            owner,
+            toks[i + 1].text if keyword == "enum" and i < end and toks[i + 1].text in ("(", "{") else "",
+        )
+        # a `#[default]` variant is constructed by the derived `Default`; a `#[from]` payload by `?`
+        inside = {toks[k].text for k in range(start, end + 1) if toks[k - 1].text == "[" and toks[k - 2].text == "#"}
+        if keyword == "enum" and ({"default", "from"} & inside):
+            continue
+        f.items.append(member)
+
+
 def parse_zone(
     f: SourceFile, match: dict[int, int], i: int, end: int, zone: str, in_test: bool, mdir: Path
 ) -> None:
@@ -411,6 +543,9 @@ def parse_zone(
                 if not trait_name:
                     parse_zone(f, match, brace + 1, item_end, "impl", test, mdir)
         elif keyword in ITEM_KEYWORDS and name and name not in ("_", "main") and bare_pub and not test:
+            if keyword in ("enum", "struct") and terminator < end and toks[terminator].text == "{" and f.exports:
+                strings = [t.text for t in toks[first:head] if t.kind == "s"]
+                parse_members(f, match, keyword, name, terminator, attrs, strings)
             if zone in ("file", "mod", "impl") and not any(is_export_attr(a) for a in attrs):
                 kind = keyword
                 f.items.append(
@@ -519,7 +654,28 @@ def kernel_source_files(crate_dir: Path) -> list[Path]:
     )
 
 
-def target_roots(crate_dir: Path, manifest: dict) -> list[tuple[Path, bool]]:
+def recipe_text(root: Path) -> str:
+    """The text of everything that runs a workspace binary: the justfile, the scripts and the benchmark harness."""
+    files = [root / "justfile"]
+    for directory in ("scripts", "benchmarks/harness"):
+        files += sorted((root / directory).rglob("*"))
+    out = []
+    for path in files:
+        if path.is_file() and path.suffix not in (".tsv", ".txt") and "dead-pub" not in path.parts:
+            out.append(path.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(out)
+
+
+def bin_is_run(name: str, manifest: dict, recipes: str) -> bool:
+    """Whether a binary has a user: a recipe or script runs it (`--bin name`, or its built path), or its manifest
+    declares it a product binary (`[package.metadata.dead-pub] product-bins`), one a user runs."""
+    metadata = manifest["package"].get("metadata", {}).get("dead-pub", {})
+    if name in metadata.get("product-bins", []):
+        return True
+    return bool(re.search(rf"(--bin[ =]|target/(release|debug)/){re.escape(name)}(?![A-Za-z0-9_-])", recipes))
+
+
+def target_roots(crate_dir: Path, manifest: dict, recipes: str) -> list[tuple[Path, bool]]:
     """Crate roots cargo compiles, each with whether its `pub` items are an API: autodiscovered targets plus
     explicit `path` overrides. Tests, examples and benches consume an API and export none."""
     roots: dict[Path, bool] = {}
@@ -539,15 +695,26 @@ def target_roots(crate_dir: Path, manifest: dict) -> list[tuple[Path, bool]]:
             elif (child / "main.rs").is_file():
                 roots.setdefault(child / "main.rs", api)
 
+    # A binary nothing runs is no user of anything: its references count as test code.
+    declared = {t["path"]: t["name"] for t in manifest.get("bin", []) if "path" in t}
+    bins: dict[str, str] = dict(declared)
+    if (crate_dir / "src/main.rs").is_file():
+        bins.setdefault("src/main.rs", manifest["package"]["name"])
+    if (crate_dir / "src/bin").is_dir():
+        for child in sorted((crate_dir / "src/bin").iterdir()):
+            if child.suffix == ".rs" and child.is_file():
+                bins.setdefault(f"src/bin/{child.name}", child.stem)
+            elif (child / "main.rs").is_file():
+                bins.setdefault(f"src/bin/{child.name}/main.rs", child.name)
     add("src/lib.rs", True)
-    add("src/main.rs", True)
+    for rel, name in bins.items():
+        add(rel, bin_is_run(name, manifest, recipes))
     add("build.rs", False)
-    add_dir("src/bin", True)
     for rel in ("tests", "examples", "benches"):
         add_dir(rel, False)
     if "path" in manifest.get("lib", {}):
         add(manifest["lib"]["path"], True)
-    for table, api in (("bin", True), ("test", False), ("example", False), ("bench", False)):
+    for table, api in (("test", False), ("example", False), ("bench", False)):
         for target in manifest.get(table, []):
             if "path" in target:
                 add(target["path"], api)
@@ -645,12 +812,13 @@ def load_workspace(root: Path) -> tuple[list[SourceFile], Graph]:
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     files: dict[Path, SourceFile] = {}
     graph = cargo_metadata_graph(root)
+    recipes = recipe_text(root)
     for member in workspace["workspace"]["members"]:
         crate_dir = root / member
         manifest = tomllib.loads((crate_dir / "Cargo.toml").read_text())
         crate = manifest["package"]["name"]
         # a crate root's modules sit beside it
-        pending = [(r.resolve(), r.parent, r.resolve(), api) for r, api in target_roots(crate_dir, manifest)]
+        pending = [(r.resolve(), r.parent, r.resolve(), api) for r, api in target_roots(crate_dir, manifest, recipes)]
         while pending:
             path, mdir, target, api = pending.pop()
             if path in files:
@@ -723,6 +891,194 @@ def in_ranges(ranges: list[tuple[int, int]], idx: int) -> bool:
     return any(a <= idx <= b for a, b in ranges)
 
 
+PATTERN_MACROS = {"matches", "assert_matches", "debug_assert_matches"}
+
+
+@dataclass
+class Syntax:
+    """The bracket structure of one file, built when a member reference in it is first classified."""
+
+    match: dict[int, int]
+    parent: dict[int, int]
+    opener_of: dict[int, int]
+
+
+def syntax_of(cache: dict[int, Syntax], fi: int, f: SourceFile) -> Syntax:
+    if fi not in cache:
+        match = match_brackets(f.toks)
+        cache[fi] = Syntax(match, enclosing_openers(f.toks, match), {close: open_ for open_, close in match.items()})
+    return cache[fi]
+
+
+def in_matches_pattern(toks: list[Tok], syn: Syntax, i: int) -> bool:
+    """Whether token `i` is in the pattern argument of a `matches!`-like macro: past its first top-level comma."""
+    opener = syn.parent.get(i)
+    child = i
+    while opener is not None:
+        if opener >= 2 and toks[opener - 1].text == "!" and toks[opener - 2].text in PATTERN_MACROS:
+            return any(
+                toks[k].text == "," and syn.parent.get(k) == opener for k in range(opener + 1, child)
+            )
+        child, opener = opener, syn.parent.get(opener)
+    return False
+
+
+def opens_match_block(toks: list[Tok], opener: int) -> bool:
+    return "match" in header_words(toks, opener)
+
+
+def in_pattern(toks: list[Tok], syn: Syntax, start: int, end: int) -> bool:
+    """Whether the path (and payload) spanning toks[start..end] is written in pattern position: an arm, a
+    guard, an or-pattern, the left side of a `let`, or the second argument of `matches!`. Everything else
+    constructs the value it names."""
+    if in_matches_pattern(toks, syn, start):
+        return True
+    n = len(toks)
+    at = end + 1
+    while at < n:
+        t = toks[at].text
+        after = toks[at + 1].text if at + 1 < n else ""
+        if t == "=>" or t == "if" or t == "in":
+            return True
+        if t == "|":
+            return after != "|"  # `a || b` is an expression
+        if t == "=":
+            return after != "="  # `a == b` is an expression
+        if t in (")", "]", "}", ","):
+            # the pattern may continue outside the enclosing tuple, slice or struct pattern
+            opener = syn.parent.get(at) if t == "," else syn.opener_of.get(at)
+            if opener is None:
+                return False
+            if toks[opener].text == "{":
+                path = toks[opener - 1]
+                struct_like = path.kind == "id" and (path.text[:1].isupper()) and not opens_match_block(toks, opener)
+                if not struct_like:
+                    return False
+            closer = syn.match.get(opener)
+            if closer is None:
+                return False
+            at = closer + 1
+            if at < n and toks[at].text == ":" and toks[opener].text == "{":
+                return True  # a destructuring parameter
+            continue
+        return False
+    return False
+
+
+def preceding_path(toks: list[Tok], i: int) -> tuple[str, int]:
+    """(the segment before toks[i] in its path, the index the path starts at): `a::E::V` gives ("E", index of a)."""
+    if i >= 3 and toks[i - 1].text == ":" and toks[i - 2].text == ":" and toks[i - 3].kind == "id":
+        qualifier = toks[i - 3].text
+        start = i - 3
+        while start >= 3 and toks[start - 1].text == ":" and toks[start - 2].text == ":" and toks[start - 3].kind == "id":
+            start -= 3
+        return qualifier, start
+    return "", i
+
+
+def use_facts(f: SourceFile) -> tuple[dict[str, set[str]], set[str], dict[str, set[str]]]:
+    """From the file's `use` declarations: renames (`E as F`: F -> {E}), the types it glob-imports from, and
+    the names it imports from under a type (`use x::E::{A, B}`: A -> {E})."""
+    aliases: dict[str, set[str]] = {}
+    globs: set[str] = set()
+    bare: dict[str, set[str]] = {}
+    toks = f.toks
+    i = 0
+    while i < len(toks):
+        if toks[i].text != "use" or toks[i].kind != "id":
+            i += 1
+            continue
+        stack: list[str] = []
+        last = ""
+        j = i + 1
+        while j < len(toks) and toks[j].text != ";":
+            t = toks[j].text
+            if t == "{":
+                stack.append(last)
+            elif t == "}" and stack:
+                stack.pop()
+                last = ""
+            elif t == "*":
+                before = toks[j - 3].text if toks[j - 1].text == ":" else ""
+                globs.add(before if before and before != "{" else (stack[-1] if stack else ""))
+            elif t == "as" and j + 1 < len(toks):
+                aliases.setdefault(toks[j + 1].text, set()).add(last)
+                j += 2
+                continue
+            elif toks[j].kind == "id":
+                qualifier = preceding_path(toks, j)[0] or (stack[-1] if stack else "")
+                if qualifier[:1].isupper():
+                    bare.setdefault(t, set()).add(qualifier)
+                last = t
+            j += 1
+        i = j + 1
+    return aliases, globs, bare
+
+
+def constructs_variant(
+    f: SourceFile, syn: Syntax, uses: tuple, it: Item, ti: int, use_ranges: list[tuple[int, int]]
+) -> bool:
+    """Whether the occurrence of the variant's name at `ti` constructs that variant."""
+    toks = f.toks
+    if in_ranges(use_ranges, ti):
+        return False
+    aliases, globs, bare = uses
+    qualifier, start = preceding_path(toks, ti)
+    names = {it.owner} | {alias for alias, of in aliases.items() if it.owner in of}
+    if qualifier == "Self":
+        if not any(b.self_name == it.owner and b.start <= ti <= b.end for b in f.impls):
+            return False
+    elif qualifier:
+        if qualifier not in names:
+            return False
+    else:
+        imported = it.owner in globs or it.owner in bare.get(it.name, ())
+        if not imported or (ti > 0 and toks[ti - 1].text == "."):
+            return False
+    end = ti
+    # only the variant's own delimiter is its payload: the brace after a unit variant opens a block
+    if end + 1 < len(toks) and toks[end + 1].text == it.payload and end + 1 in syn.match:
+        end = syn.match[end + 1]
+    return not in_pattern(toks, syn, start, end)
+
+
+def reads_field(f: SourceFile, syn: Syntax, it: Item, ti: int) -> bool:
+    """Whether the occurrence of the field's name at `ti` reads a field of that name: a `.name` access that is
+    not the left side of a plain assignment, or a binding in a destructuring pattern."""
+    toks = f.toks
+    n = len(toks)
+    after = toks[ti + 1].text if ti + 1 < n else ""
+    if ti > 0 and toks[ti - 1].text == ".":
+        if after == "(":
+            return False  # a method
+        if after == "=" and ti + 2 < n and toks[ti + 2].text != "=":
+            return False  # a write
+        return True
+    opener = syn.parent.get(ti)
+    if opener is None or toks[opener].text != "{" or toks[ti - 1].text not in ("{", ",", "ref", "mut"):
+        return False
+    if after not in (",", "}", ":") or (after == ":" and ti + 2 < n and toks[ti + 2].text == ":"):
+        return False
+    path = toks[opener - 1]
+    if path.kind != "id" or not path.text[:1].isupper() or opens_match_block(toks, opener):
+        return False
+    return in_pattern(toks, syn, opener - 1, syn.match[opener])
+
+
+def use_declaration_ranges(f: SourceFile) -> list[tuple[int, int]]:
+    out = []
+    i = 0
+    while i < len(f.toks):
+        if f.toks[i].text == "use" and f.toks[i].kind == "id":
+            j = i
+            while j < len(f.toks) - 1 and f.toks[j].text != ";":
+                j += 1
+            out.append((i, j))
+            i = j
+        i += 1
+    return out
+
+
 def find_dead(files: list[SourceFile], graph: Graph) -> list[Item]:
     depends = transitive_closure(graph.direct)
     dev_only = graph.dev_only()
@@ -744,14 +1100,30 @@ def find_dead(files: list[SourceFile], graph: Graph) -> list[Item]:
             ]
         return spans
 
+    syntax: dict[int, Syntax] = {}
+    facts: dict[int, tuple] = {}
+
+    def is_member_use(ofi: int, ti: int, it: Item) -> bool:
+        f = files[ofi]
+        syn = syntax_of(syntax, ofi, f)
+        if it.kind == "field":
+            return reads_field(f, syn, it, ti)
+        if ofi not in facts:
+            facts[ofi] = (use_facts(f), use_declaration_ranges(f))
+        uses, use_ranges = facts[ofi]
+        return constructs_variant(f, syn, uses, it, ti, use_ranges)
+
     def referenced(fi: int, it: Item) -> bool:
         own = own_spans(fi, it)
-        for ofi, ti in occurrences[it.name]:
+        member = it.kind in ("variant", "field")
+        for ofi, ti in occurrences.get(it.name, ()):
             f = files[ofi]
             if ofi == fi and in_ranges(own, ti):
                 continue
             if ti > 0 and f.toks[ti - 1].kind == "id" and f.toks[ti - 1].text in DECL_KEYWORDS:
                 continue  # the declaration of another item with the same name
+            if member and not is_member_use(ofi, ti, it):
+                continue
             if in_ranges(f.reexport_ranges, ti) or in_ranges(dead_spans.get(ofi, ()), ti):
                 continue
             in_test_code = (
@@ -782,7 +1154,12 @@ def find_dead(files: list[SourceFile], graph: Graph) -> list[Item]:
             dead[key] = it
             dead_spans.setdefault(fi, []).extend(own_spans(fi, it))
             changed = True
-    return sorted(dead.values(), key=lambda it: (it.path, it.line))
+    # a member of a dead type goes with its type
+    gone = {(it.path, it.name) for it in dead.values() if it.exported_type}
+    return sorted(
+        (it for it in dead.values() if not (it.owner and (it.path, it.owner) in gone)),
+        key=lambda it: (it.path, it.line),
+    )
 
 
 TEST_SUPPORT_NODE = re.compile(r'([A-Za-z0-9_-]+) feature "test-support"')
@@ -832,17 +1209,56 @@ def member_cfg_test_violations(files: list[SourceFile]) -> list[str]:
     ]
 
 
+MARKER = re.compile(r"^\s*//+\s*dead-pub:")
+AWAITS = re.compile(r"^\s*// dead-pub: awaits (POOT-\d+): \S.*$")
+
+
+def apply_wiring_markers(
+    root: Path, files: list[SourceFile], dead: list[Item]
+) -> tuple[list[Item], list[tuple[Item, str]], list[str]]:
+    """The one exemption (see the module docstring): the dead items that still fail, the exempt ones with the card
+    each awaits, and the marker errors."""
+    at = {(it.path, it.line): it for it in dead}
+    exempt: dict[tuple[str, int], tuple[Item, str]] = {}
+    errors: list[str] = []
+    for f in files:
+        for number, text in enumerate((root / f.rel).read_text().splitlines(), 1):
+            if not MARKER.match(text):
+                continue
+            awaits = AWAITS.match(text)
+            item = at.get((f.rel, number + 1))
+            if awaits is None:
+                errors.append(f"{f.rel}:{number}: malformed dead-pub marker; write `// dead-pub: awaits POOT-<n>: <why>`")
+            elif item is None:
+                errors.append(
+                    f"{f.rel}:{number}: stale dead-pub marker: the next line declares no dead item (a wired item "
+                    "drops its marker; the marker sits directly above the item's name)"
+                )
+            elif item.exported_type:
+                errors.append(
+                    f"{f.rel}:{number}: a dead-pub marker cannot exempt the type `{item.name}`: its members and impls "
+                    "go unreported with it. Wire the type, or delete it"
+                )
+            else:
+                exempt[(item.path, item.line)] = (item, awaits.group(1))
+    failing = [it for it in dead if (it.path, it.line) not in exempt]
+    return failing, list(exempt.values()), errors
+
+
 def check(root: Path) -> int:
     files, graph = load_workspace(root)
-    dead = find_dead(files, graph)
+    dead, exempt, marker_errors = apply_wiring_markers(root, files, find_dead(files, graph))
+    for it, card in exempt:
+        print(f"dead-pub: exempt {it.kind} `{it.label()}` ({it.path}:{it.line}) awaits {card}")
     bare = bare_cfg_test_violations(files) + member_cfg_test_violations(files)
     leaks = test_support_leaks(root, graph)
     for it in dead:
         print(
-            f"{it.path}:{it.line}: dead pub {it.kind} `{it.name}` ({it.crate}): used by no production code "
-            "of any crate; a test reference is not a use"
+            f"{it.path}:{it.line}: dead pub {it.kind} `{it.label()}` ({it.crate}): "
+            + {"variant": "constructed", "field": "read"}.get(it.kind, "used")
+            + " by no production code of any crate; a test reference is not a use"
         )
-    for line in bare + leaks:
+    for line in bare + leaks + marker_errors:
         print(line)
     if dead:
         print(
@@ -856,7 +1272,7 @@ def check(root: Path) -> int:
         print(f"dead-pub: {len(bare)} bare #[cfg(test)] item(s) or member(s) outside a test-module tree.")
     if leaks:
         print(f"dead-pub: {len(leaks)} `test-support` feature leak(s) into a normal or build edge.")
-    if dead or bare or leaks:
+    if dead or bare or leaks or marker_errors:
         return 1
     print("dead-pub: no dead pub items, no bare cfg(test) outside a test tree, no test-support leak")
     return 0
@@ -888,6 +1304,55 @@ pub fn unused_probe() {}
 pub fn held_but_dead() {} // a hold attribute exempts nothing: there is no allow-list
 pub fn used_only_by_kernel_source() {}
 pub fn used_only_by_build_script() {}
+pub fn used_by_a_run_bin() {}
+pub fn used_only_by_an_unrun_bin() {}
+pub enum Choice {
+    Built,
+    Compared,
+    UnitBeforeABlock,
+    ArmValue,
+    InArm(u32),
+    ViaSelf,
+    Aliased,
+    GlobBuilt,
+    #[default]
+    Defaulted,
+    NeverNamed,
+    OnlyMatched,
+    OnlyGuarded(u32),
+    OnlyInOrPattern,
+    OnlyInMatches,
+    OnlyInIfLet { at: u32 },
+    OnlyNestedInPattern,
+    OnlyTested,
+}
+impl Choice {
+    pub fn via_self() -> Self { Self::ViaSelf }
+}
+pub enum Wire { Written }
+#[derive(Deserialize)]
+pub enum Parsed { FromText }
+#[derive(Serialize, Deserialize)]
+pub enum RoundTrip { Kept, NeverBuilt } // the workspace writes it: reading it back builds nothing new
+#[derive(Serialize)]
+pub enum Reported { NeverReported }
+#[derive(Debug, thiserror::Error)]
+#[error("failed at {shown:?}")]
+pub struct Failure {
+    pub shown: u32,
+    pub hidden: u32,
+}
+pub struct Fields {
+    pub read: u32,
+    pub destructured: u32,
+    pub never_read: u32,
+    pub only_assigned: u32,
+    pub only_read_by_a_test: u32,
+}
+#[derive(Serialize)]
+pub struct Reflected {
+    pub serialized: u32,
+}
 pub fn used_only_by_test_infrastructure() {} // `t` is a dev-only crate: its source is test code
 pub fn used_only_by_unlinked_product() {} // `p` declares itself a product: its source is production
 pub fn cross_crate_shadow() {} // F7: dead, but `c` (which does not depend on `a`) has a same-named fn
@@ -991,6 +1456,53 @@ mod member_tests {
 """
 
 
+B_MAIN = """
+use a::Choice as Renamed;
+use a::Choice;
+mod globbing {
+    use a::Wire::*;
+    pub fn w() -> a::Wire { Written }
+}
+fn main() {
+    a::used_by_b();
+    a::live_method();
+    let _ = a::USED_CONST;
+    a::LiveType.live_method();
+    let built = Choice::Built;
+    let _ = Renamed::Aliased;
+    let _ = a::Choice::via_self();
+    let compared = built == Choice::Compared || false;
+    if built == Choice::UnitBeforeABlock {
+    } else if true {
+    }
+    let _: Option<a::Failure> = None;
+    let _ = globbing::w();
+    let _ = a::Parsed::default();
+    let _ = a::RoundTrip::Kept;
+    let _: Option<a::Reported> = None;
+    let _: Option<a::Choice> = Some(Choice::GlobBuilt);
+    let arm = match built {
+        Choice::OnlyMatched => None,
+        Choice::OnlyGuarded(x) if x > 0 => None,
+        Choice::NeverMentionedElsewhere | Choice::OnlyInOrPattern => None,
+        Choice::InArm(_) => Some(Choice::ArmValue),
+        _ => Some(Choice::InArm(1)),
+    };
+    let _ = matches!(built, Choice::OnlyInMatches);
+    if let Choice::OnlyInIfLet { at } = built {}
+    match arm {
+        Some(Choice::OnlyNestedInPattern) => {}
+        _ => {}
+    }
+    let mut fields = a::Fields { read: 1, destructured: 2, never_read: 3, only_assigned: 4, only_read_by_a_test: 5 };
+    fields.only_assigned = 6;
+    let _ = fields.read;
+    let a::Fields { destructured, .. } = fields;
+    let _ = a::Reflected { serialized: 1 };
+}
+"""
+
+
 def self_test() -> int:
     manifest = '[package]\nname = "{}"\nversion = "0.0.0"\n'
     features = '[features]\ntest-support = []\n'
@@ -1003,8 +1515,12 @@ def self_test() -> int:
                 "crates/a/Cargo.toml": manifest.format("a") + features,
                 # `b` takes `a` as a normal dependency, and `a`'s test-support feature from a dev edge only.
                 "crates/b/Cargo.toml": manifest.format("b")
+                + '[package.metadata.dead-pub]\nproduct-bins = ["b"]\n'
                 + '[dependencies]\na = { path = "../a" }\n'
                 + '[dev-dependencies]\na = { path = "../a", features = ["test-support"] }\nt = { path = "../t" }\np = { path = "../p" }\n',
+                "justfile": "check:\n    cargo run -p b --bin ran\n",
+                "crates/b/src/bin/ran.rs": "fn main() { a::used_by_a_run_bin(); }\n",
+                "crates/b/src/bin/unrun.rs": "fn main() { a::used_only_by_an_unrun_bin(); }\n",
                 # `p` has the same edges as `t` (only `b` takes it, as a dev-dependency) and is a product.
                 "crates/p/Cargo.toml": manifest.format("p")
                 + '[package.metadata.dead-pub]\nproduct = true\n[dependencies]\na = { path = "../a" }\n',
@@ -1020,8 +1536,8 @@ def self_test() -> int:
                 "crates/a/src/tests.rs": "fn t() { super::only_unit_test_mod(); }\n#[cfg(test)]\nfn helper() {}\n",
                 "crates/a/tests/it.rs": "fn t() { a::only_own_test(); a::DEAD_CONST; }\n",
                 "crates/a/tests/kernels/probe.rs": "fn t() { a::used_only_by_kernel_source(); }\n",
-                "crates/b/src/main.rs": "fn main() { a::used_by_b(); a::live_method(); let _ = a::USED_CONST; a::LiveType.live_method(); }\n",
-                "crates/b/tests/it.rs": "fn t() { a::used_by_b_integration_test(); t::fixture_used_by_b_test(); p::product_entry_used_only_by_a_test(); }\n",
+                "crates/b/src/main.rs": B_MAIN,
+                "crates/b/tests/it.rs": "fn t(f: a::Fields) { a::used_by_b_integration_test(); t::fixture_used_by_b_test(); p::product_entry_used_only_by_a_test(); let _ = a::Choice::OnlyTested; let _ = f.only_read_by_a_test; }\n",
                 # `c` depends on neither `a` nor `b`: its own same-named fn must not keep `a::cross_crate_shadow` alive.
                 "crates/c/src/lib.rs": "fn cross_crate_shadow() {}\nfn caller() { cross_crate_shadow(); }\n",
                 "crates/t/src/lib.rs": "pub fn fixture_used_by_b_test() { a::used_only_by_test_infrastructure(); }\npub fn fixture_nobody_uses() {}\n",
@@ -1051,6 +1567,21 @@ def self_test() -> int:
             "crates/a/src/lib.rs struct Holder",
             "crates/t/src/lib.rs fn fixture_nobody_uses",
             "crates/p/src/lib.rs fn product_entry_used_only_by_a_test",
+            "crates/a/src/lib.rs fn used_only_by_an_unrun_bin",
+            "crates/a/src/lib.rs variant RoundTrip::NeverBuilt",
+            "crates/a/src/lib.rs variant Reported::NeverReported",
+            "crates/a/src/lib.rs variant Choice::NeverNamed",
+            "crates/a/src/lib.rs variant Choice::OnlyMatched",
+            "crates/a/src/lib.rs variant Choice::OnlyGuarded",
+            "crates/a/src/lib.rs variant Choice::OnlyInOrPattern",
+            "crates/a/src/lib.rs variant Choice::OnlyInMatches",
+            "crates/a/src/lib.rs variant Choice::OnlyInIfLet",
+            "crates/a/src/lib.rs variant Choice::OnlyNestedInPattern",
+            "crates/a/src/lib.rs variant Choice::OnlyTested",
+            "crates/a/src/lib.rs field Fields::never_read",
+            "crates/a/src/lib.rs field Failure::hidden",
+            "crates/a/src/lib.rs field Fields::only_assigned",
+            "crates/a/src/lib.rs field Fields::only_read_by_a_test",
         }
         # `new` on a type nothing uses is dead even though `new` is a common name
         if dead != expected:
@@ -1144,6 +1675,40 @@ def self_test() -> int:
             or "test-only cfg (enum variant) in production code" not in text
         ):
             print(f"self-test FAILED: a present allow.txt must be ignored, rc={rc}")
+            return 1
+        # The wiring marker: it exempts the dead item directly below it, and nothing else.
+        marked = A_LIB.replace(
+            "pub fn used_inside() {}", "// dead-pub: awaits POOT-9: nothing to wire\npub fn used_inside() {}"
+        )
+        marked += (
+            "// dead-pub: awaits POOT-9: its caller is not written yet\npub fn awaited_probe() {}\n"
+            "// dead-pub: awaits a later card\npub fn cardless_probe() {}\n"
+            "// dead-pub: awaits POOT-9:\npub fn reasonless_probe() {}\n"
+            "// dead-pub: awaits POOT-9: the marker must touch the name\n\npub fn detached_probe() {}\n"
+            "// dead-pub: awaits POOT-9: a marker here would excuse every member\npub enum ProbeDeadType { A, B }\n"
+        )
+        write_fixture(root, {"crates/a/src/lib.rs": marked})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = check(root)
+        text = out.getvalue()
+        wanted = [
+            "dead-pub: exempt fn `awaited_probe`",
+            "dead pub fn `cardless_probe`",
+            "dead pub fn `reasonless_probe`",
+            "dead pub fn `detached_probe`",
+            "dead pub enum `ProbeDeadType`",
+            "a dead-pub marker cannot exempt the type `ProbeDeadType`",
+        ]
+        missing = [w for w in wanted if w not in text]
+        if (
+            rc != 1
+            or missing
+            or "dead pub fn `awaited_probe`" in text
+            or text.count("malformed dead-pub marker") != 2
+            or text.count("stale dead-pub marker") != 2
+        ):
+            print(f"self-test FAILED: the wiring marker rules, rc={rc} missing={missing}\n{text}")
             return 1
     print("self-test ok")
     return 0

@@ -80,22 +80,18 @@ fn exact_i32_unsigned_compare_body_uses_u32_bitcasts() {
 }
 
 #[test]
-fn exact_i32_unary_not_and_clz_keep_i32_storage() {
-    for body in [
-        one_step(FusedScalarOp::Unary(UnOp::Not), None),
-        one_step(FusedScalarOp::Clz, None),
-    ] {
-        for local in &body.locals[1..=2] {
-            let Ty::Ref { pointee, .. } = &local.ty else {
-                panic!("unary parameter is not a slice ref: {:?}", local.ty);
-            };
-            assert_eq!(**pointee, Ty::Slice(Box::new(Ty::I32)));
-        }
-        assert!(!any_rvalue(&body, |rvalue| matches!(
-            rvalue,
-            Rvalue::Cast { to: Ty::F32, .. }
-        )));
+fn exact_i32_unary_not_keeps_i32_storage() {
+    let body = one_step(FusedScalarOp::Unary(UnOp::Not), None);
+    for local in &body.locals[1..=2] {
+        let Ty::Ref { pointee, .. } = &local.ty else {
+            panic!("unary parameter is not a slice ref: {:?}", local.ty);
+        };
+        assert_eq!(**pointee, Ty::Slice(Box::new(Ty::I32)));
     }
+    assert!(!any_rvalue(&body, |rvalue| matches!(
+        rvalue,
+        Rvalue::Cast { to: Ty::F32, .. }
+    )));
 }
 
 #[test]
@@ -150,7 +146,7 @@ fn exact_i32_fused_body_keeps_i32_locals_and_literals() {
                     ],
                 },
                 poot_kernelgen::FusedStep {
-                    op: poot_kernelgen::FusedScalarOp::Clz,
+                    op: poot_kernelgen::FusedScalarOp::Unary(UnOp::Not),
                     inputs: vec![poot_kernelgen::FusedInput::Step(
                         poot_kernelgen::StepId::new(0),
                     )],
@@ -175,10 +171,7 @@ fn exact_i32_fused_body_keeps_i32_locals_and_literals() {
     assert!(statements.iter().any(|statement| {
         matches!(
             statement,
-            Statement::Assign(
-                _,
-                Rvalue::IntScalarUnary(poot_kernel_ir::IntScalarOp::LeadingZeros, _)
-            )
+            Statement::Assign(_, Rvalue::UnaryOp(UnOp::Not, _))
         )
     }));
     assert!(statements.iter().any(|statement| {

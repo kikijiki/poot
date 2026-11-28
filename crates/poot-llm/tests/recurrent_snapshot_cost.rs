@@ -1,7 +1,7 @@
 //! POOT-631: measurement and design evidence for rolling recurrent state back, so a GDN or Mamba2
 //! model can verify speculative drafts (the rollback itself is POOT-647's, covered end to end by
 //! `speculate_recurrent.rs`); this binary measures what a per-row state snapshot and restore cost, over
-//! the same row-gather machinery the beam reorder uses, and proves on the CPU oracle that
+//! the same row-gather machinery the rollback copies use, and proves on the CPU oracle that
 //! snapshot-then-restore undoes folded draft tokens.
 //!
 //! Families: Qwen3-Next (Gated DeltaNet layers plus gated attention) and Nemotron-H (Mamba2 layers
@@ -286,7 +286,7 @@ fn concat_copy_graph(state: &[Carried], rows: usize, restore: bool) -> Graph {
     .unwrap()
 }
 
-/// The beam reorder's shape: every state value of the decode program gathered by row.
+/// A whole-state row reorder: every state value of the decode program gathered by row.
 fn reorder_graph(state: &[Carried], rows: usize) -> Graph {
     let b = Builder::for_tests();
     let index = b

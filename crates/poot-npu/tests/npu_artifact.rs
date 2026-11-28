@@ -18,8 +18,8 @@ use poot_npu::AieLinkRecipe;
 use poot_npu::aie_kernel_handle;
 use poot_npu::test_support::single_tile_recipe;
 use poot_npu::{
-    AieCompileError, AieIdentity, AieStage, AieToolIdentity, AieTools, compile_aie, decode_bundle,
-    encode_bundle,
+    AieCompileError, AieIdentity, AieStage, AieTileProgram, AieToolIdentity, AieTools, compile_aie,
+    decode_bundle, encode_bundle,
 };
 use poot_npu_artifacts::AieAbiMismatch;
 use poot_npu_artifacts::{
@@ -27,7 +27,7 @@ use poot_npu_artifacts::{
     check_aie_bindings,
 };
 use poot_target::ArgAccess;
-use poot_target::{AieTargetId, BufferStorage, ElementKind, LogicalDType, TargetId};
+use poot_target::{AieElement, AieTargetId, BufferStorage, ElementKind, LogicalDType, TargetId};
 
 const LIMIT: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
 
@@ -220,7 +220,7 @@ fn linked(dir: &Path, n: u64, dims: &[u64]) -> (poot_kernel_ir::Body, AieLinkedA
     );
     let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
     let compiled = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -436,7 +436,7 @@ fn a_body_and_recipe_that_disagree_are_refused_before_any_tool_runs() {
     let refusal = |bindings| {
         let abi = AieShapeAbi::new(bindings).unwrap();
         match compile_aie(
-            &[&body],
+            &[(&body).into()],
             &single_tile_recipe(AieTargetId::Xdna2, &abi),
             &tc,
             &cache,
@@ -513,7 +513,7 @@ fn identity(
     let n = dims.iter().product();
     let (_, abi) = generated(n, dims);
     let recipe = single_tile_recipe(target, &abi);
-    AieIdentity::new(&[body], &recipe, t)
+    AieIdentity::new(&[body.into()], &recipe, t)
 }
 
 /// Same Body and the same element count under different dimensions, a different Peano or IRON build (version
@@ -631,7 +631,7 @@ impl Chain2 {
 
     /// The bodies in tile order, and the recipe.
     fn build(&self, dims: &[u64]) -> (Vec<poot_kernel_ir::Body>, AieLinkRecipe) {
-        use poot_npu::{AieFifo, AieTile, FifoEnd};
+        use poot_npu::{AieFifo, AieTile, DmaWindow, FifoEnd};
         let elements: u64 = dims.iter().product();
         let binding = |i: usize, access| {
             AieBinding::new(i, BufferStorage::f32(), access, dims, elements).unwrap()
@@ -650,20 +650,19 @@ impl Chain2 {
             consumers,
             depth: AieLinkRecipe::FIFO_DEPTH,
             elements,
-            element: ElementKind::F32,
+            per_run: 1,
+            element: AieElement::F32,
+        };
+        let host = |binding| FifoEnd::Host {
+            binding,
+            window: DmaWindow::whole(elements),
         };
         let (second_link, second_c) = if self.swap_second { (1, 0) } else { (0, 1) };
         let fifos = vec![
+            fifo(host(a), vec![FifoEnd::Tile { tile: t0, port: 0 }]),
+            fifo(host(b), vec![FifoEnd::Tile { tile: t0, port: 1 }]),
             fifo(
-                FifoEnd::Host { binding: a },
-                vec![FifoEnd::Tile { tile: t0, port: 0 }],
-            ),
-            fifo(
-                FifoEnd::Host { binding: b },
-                vec![FifoEnd::Tile { tile: t0, port: 1 }],
-            ),
-            fifo(
-                FifoEnd::Host { binding: c },
+                host(c),
                 vec![FifoEnd::Tile {
                     tile: t1,
                     port: second_c,
@@ -676,13 +675,11 @@ impl Chain2 {
                     port: second_link,
                 }],
             ),
-            fifo(
-                FifoEnd::Tile { tile: t1, port: 2 },
-                vec![FifoEnd::Host { binding: 3 }],
-            ),
+            fifo(FifoEnd::Tile { tile: t1, port: 2 }, vec![host(3)]),
         ];
         let first = AieTile {
             ports: vec![0, 1, 3],
+            steps: 1,
         };
         let second = AieTile {
             ports: if self.swap_second {
@@ -690,6 +687,7 @@ impl Chain2 {
             } else {
                 vec![3, 2, 4]
             },
+            steps: 1,
         };
         let tiles = if self.swap_tiles {
             vec![second, first]
@@ -713,8 +711,8 @@ impl Chain2 {
 
     fn identity(&self, dims: &[u64], t: &AieTools) -> AieIdentity {
         let (bodies, recipe) = self.build(dims);
-        let bodies: Vec<&poot_kernel_ir::Body> = bodies.iter().collect();
-        AieIdentity::new(&bodies, &recipe, t)
+        let programs: Vec<AieTileProgram<'_>> = bodies.iter().map(AieTileProgram::from).collect();
+        AieIdentity::new(&programs, &recipe, t)
     }
 }
 
@@ -785,12 +783,13 @@ fn the_region_identity_sees_every_body_the_placement_the_wiring_and_the_offsets(
 }
 
 /// A wiring that is not a region is a typed [`RecipeFault`] at construction, before any tool runs: a FIFO no
-/// one reads, a host end that contradicts its binding, a binding streamed twice or never, a tile port wired
-/// to something other than the FIFO its tile lists. Mutation: delete one check in `AieLinkRecipe::new`;
+/// one reads, a host end that contradicts its binding or reaches outside it, a binding with no host end, a
+/// result its windows do not drain exactly, a tile port wired to something other than the FIFO its tile
+/// lists, and a stream rate a tile's program cannot take. Mutation: delete one check in `AieLinkRecipe::new`;
 /// its row below builds a recipe.
 #[test]
 fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
-    use poot_npu::{AieFifo, AieTile, FifoEnd};
+    use poot_npu::{AieFifo, AieTile, DmaWindow, FifoEnd};
     use poot_npu_artifacts::RecipeFault;
     let dims = [2u64, 3];
     let binding = |i, access| AieBinding::new(i, BufferStorage::f32(), access, &dims, 6).unwrap();
@@ -806,12 +805,17 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
         consumers,
         depth: 2,
         elements: 6,
-        element: ElementKind::F32,
+        per_run: 1,
+        element: AieElement::F32,
     };
-    let host = |binding| FifoEnd::Host { binding };
+    let host = |binding| FifoEnd::Host {
+        binding,
+        window: DmaWindow::whole(6),
+    };
     let tile = |port| FifoEnd::Tile { tile: 0, port };
     let good_fifos = || vec![fifo(host(0), vec![tile(0)]), fifo(tile(1), vec![host(1)])];
-    let one_tile = || vec![AieTile { ports: vec![0, 1] }];
+    let placed = |ports: Vec<usize>, steps| AieTile { ports, steps };
+    let one_tile = || vec![placed(vec![0, 1], 1)];
     let build = |tiles: Vec<AieTile>, fifos: Vec<AieFifo>| {
         AieLinkRecipe::new(AieTargetId::Xdna2, abi(), tiles, fifos).map(|_| ())
     };
@@ -863,26 +867,134 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
             fifo: 0,
             binding: 0,
             elements: 5,
-            element: ElementKind::F32
+            element: AieElement::F32
+        }
+    );
+    let mut outside = good_fifos();
+    outside[0].producer = FifoEnd::Host {
+        binding: 0,
+        window: DmaWindow {
+            offset: 1,
+            ..DmaWindow::whole(6)
+        },
+    };
+    assert_eq!(
+        fault(build(one_tile(), outside)),
+        RecipeFault::HostWindow {
+            fifo: 0,
+            binding: 0,
+            elements: 6
         }
     );
     let mut twice = good_fifos();
-    twice.push(fifo(host(0), vec![tile(1)]));
+    twice.push(fifo(tile(1), vec![host(1)]));
     assert_eq!(
         fault(build(one_tile(), twice)),
-        RecipeFault::BindingStreams {
-            binding: 0,
-            fifos: 2
+        RecipeFault::WrittenCoverage {
+            binding: 1,
+            moved: 12,
+            elements: 6
+        }
+    );
+    // The result drained in two halves, with one half's window dropped.
+    let mut half = good_fifos();
+    half[1].elements = 3;
+    half[1].consumers = vec![FifoEnd::Host {
+        binding: 1,
+        window: DmaWindow::whole(3),
+    }];
+    assert_eq!(
+        fault(build(one_tile(), half)),
+        RecipeFault::WrittenCoverage {
+            binding: 1,
+            moved: 3,
+            elements: 6
+        }
+    );
+    // The result drained in two halves that are the same half: as many elements as it holds, and the other
+    // half never written.
+    let mut same_half = good_fifos();
+    same_half[1].elements = 3;
+    let first_half = FifoEnd::Host {
+        binding: 1,
+        window: DmaWindow::whole(3),
+    };
+    same_half[1].consumers = vec![first_half, first_half];
+    assert_eq!(
+        fault(build(one_tile(), same_half)),
+        RecipeFault::WrittenOverlap {
+            binding: 1,
+            element: 0
+        }
+    );
+    // One drain whose own loops come back to an element: rows `[0, 1, 2]` and `[2, 3, 4]` of six elements.
+    let mut folded = good_fifos();
+    folded[1].consumers = vec![FifoEnd::Host {
+        binding: 1,
+        window: DmaWindow {
+            offset: 0,
+            sizes: [1, 1, 2, 3],
+            strides: [0, 0, 2, 1],
+        },
+    }];
+    assert_eq!(
+        fault(build(one_tile(), folded)),
+        RecipeFault::WrittenOverlap {
+            binding: 1,
+            element: 2
         }
     );
     let mut never = good_fifos();
     never[1].consumers = vec![FifoEnd::Tile { tile: 0, port: 0 }];
     assert_eq!(
         fault(build(one_tile(), never)),
-        RecipeFault::BindingStreams {
-            binding: 1,
-            fifos: 0
+        RecipeFault::UnboundBinding { binding: 1 }
+    );
+    // A second FIFO of the read binding into the port the tile wires to the first FIFO's other end.
+    let mut stray = good_fifos();
+    stray.push(fifo(host(0), vec![tile(1)]));
+    assert_eq!(
+        fault(build(one_tile(), stray)),
+        RecipeFault::StrayEnd {
+            fifo: 2,
+            tile: 0,
+            port: 1
         }
+    );
+    // A port that moves two buffers in a program of three steps, and a streamed written port.
+    let streamed = |port_fifo: usize, per_run: u32| {
+        let mut fifos = good_fifos();
+        let fifo = &mut fifos[port_fifo];
+        fifo.elements = 6 / u64::from(per_run);
+        fifo.per_run = per_run;
+        fifos
+    };
+    assert_eq!(
+        build(vec![placed(vec![0, 1], 2)], streamed(0, 2)),
+        Ok(()),
+        "control: a streamed input under a held output"
+    );
+    assert_eq!(
+        fault(build(vec![placed(vec![0, 1], 3)], streamed(0, 2))),
+        RecipeFault::PortRate {
+            tile: 0,
+            port: 0,
+            per_run: 2,
+            steps: 3
+        }
+    );
+    assert_eq!(
+        fault(build(vec![placed(vec![0, 1], 2)], streamed(1, 2))),
+        RecipeFault::PortRate {
+            tile: 0,
+            port: 1,
+            per_run: 2,
+            steps: 2
+        }
+    );
+    assert_eq!(
+        fault(build(vec![placed(vec![0, 1], 2)], good_fifos())),
+        RecipeFault::NothingStreamed { tile: 0, steps: 2 }
     );
     let mut missing_port = good_fifos();
     missing_port[0].consumers = vec![FifoEnd::Tile { tile: 0, port: 9 }];
@@ -896,7 +1008,7 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
     );
     // The tile lists FIFO 1 for port 0 but FIFO 0 names that port: port 0 is claimed by nobody.
     assert_eq!(
-        fault(build(vec![AieTile { ports: vec![1, 0] }], good_fifos())),
+        fault(build(vec![placed(vec![1, 0], 1)], good_fifos())),
         RecipeFault::PortWiring {
             tile: 0,
             port: 0,
@@ -904,7 +1016,7 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
         }
     );
     assert_eq!(
-        fault(build(vec![AieTile { ports: vec![0, 5] }], good_fifos())),
+        fault(build(vec![placed(vec![0, 5], 1)], good_fifos())),
         RecipeFault::UnknownFifo {
             tile: 0,
             port: 1,
@@ -916,6 +1028,84 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
     assert_eq!(
         fault(build(one_tile(), loopback)),
         RecipeFault::HostToHost { fifo: 0 }
+    );
+}
+
+/// POOT-1283: whether two drains meet is decided from their loops, whatever the row count. A `[2^40, 2]`
+/// result is drained one column at a time, each column a window of 2^40 one-element runs.
+///
+/// Mutation: decide the overlap by listing the runs of every drain and sorting them; the test does not
+/// finish (run it under a memory cap).
+#[test]
+fn drains_of_any_number_of_rows_are_compared_without_listing_them() {
+    use poot_npu::{AieFifo, AieTile, DmaWindow, FifoEnd};
+    use poot_npu_artifacts::RecipeFault;
+    const ROWS: u64 = 1 << 40;
+    let abi = || {
+        AieShapeAbi::new(vec![
+            AieBinding::new(0, BufferStorage::f32(), ArgAccess::Read, &[1], 1).unwrap(),
+            AieBinding::new(
+                1,
+                BufferStorage::f32(),
+                ArgAccess::Write,
+                &[ROWS, 2],
+                2 * ROWS,
+            )
+            .unwrap(),
+        ])
+        .unwrap()
+    };
+    let build = |columns: [(u64, u64); 2]| {
+        let fifo = |producer, consumer, elements| AieFifo {
+            producer,
+            consumers: vec![consumer],
+            depth: 2,
+            elements,
+            per_run: 1,
+            element: AieElement::F32,
+        };
+        let tile = |port| FifoEnd::Tile { tile: 0, port };
+        let read = FifoEnd::Host {
+            binding: 0,
+            window: DmaWindow::whole(1),
+        };
+        let drain = |port, (offset, stride)| {
+            let window = DmaWindow {
+                offset,
+                sizes: [1, 1, ROWS, 1],
+                strides: [0, 0, stride, 1],
+            };
+            fifo(tile(port), FifoEnd::Host { binding: 1, window }, ROWS)
+        };
+        let fifos = vec![
+            fifo(read, tile(0), 1),
+            drain(1, columns[0]),
+            drain(2, columns[1]),
+        ];
+        let tiles = vec![AieTile {
+            ports: vec![0, 1, 2],
+            steps: 1,
+        }];
+        AieLinkRecipe::new(AieTargetId::Xdna2, abi(), tiles, fifos).map(|_| ())
+    };
+    assert_eq!(build([(0, 2), (1, 2)]), Ok(()), "the two columns");
+    assert_eq!(
+        build([(0, 2), (0, 2)]),
+        Err(RecipeFault::WrittenOverlap {
+            binding: 1,
+            element: 0
+        }
+        .into())
+    );
+    // The second drain steps 1 element a row where the first steps 2: it starts in the second column and
+    // is in the first one a row later.
+    assert_eq!(
+        build([(0, 2), (1, 1)]),
+        Err(RecipeFault::WrittenOverlap {
+            binding: 1,
+            element: 2
+        }
+        .into())
     );
 }
 
@@ -945,7 +1135,7 @@ fn an_unavailable_toolchain_is_a_typed_stage_cause_and_publishes_nothing() {
     let run = |tc: Toolchain, name: &str| {
         let cache = KernelCache::at(dir.join(format!("cache-{name}")), Target::AieCore);
         let result = compile_aie(
-            &[&body],
+            &[(&body).into()],
             &single_tile_recipe(AieTargetId::Xdna2, &abi),
             &tc,
             &cache,
@@ -1024,7 +1214,7 @@ fn a_failed_link_leaves_no_half_published_bundle() {
         let tc = toolchain(Some(peano.clone()), Some(iron(&dir, "npu2", mode)));
         let cache = KernelCache::at(dir.join(format!("cache-{name}")), Target::AieCore);
         let error = compile_aie(
-            &[&body],
+            &[(&body).into()],
             &single_tile_recipe(AieTargetId::Xdna2, &abi),
             &tc,
             &cache,
@@ -1071,7 +1261,7 @@ fn a_linked_artifact_is_published_once_and_served_by_identity() {
     let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let first = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1081,7 +1271,7 @@ fn a_linked_artifact_is_published_once_and_served_by_identity() {
     assert!(first.built);
     assert_eq!(entries(cache.dir().unwrap()).len(), 1);
     let second = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1093,7 +1283,7 @@ fn a_linked_artifact_is_published_once_and_served_by_identity() {
 
     let (body_t, abi_t) = generated(6, &[3, 2]);
     let other = compile_aie(
-        &[&body_t],
+        &[(&body_t).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi_t),
         &tc,
         &cache,
@@ -1123,7 +1313,7 @@ fn a_real_peano_and_iron_toolchain_links_a_loadable_artifact() {
     let cache = KernelCache::at(dir, Target::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let compiled = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1134,8 +1324,8 @@ fn a_real_peano_and_iron_toolchain_links_a_loadable_artifact() {
     assert_eq!(handle.args().len(), 3);
 }
 
-/// A binding whose storage is not the canonical F32/I32 word buffer cannot enter an ABI: the serialized form
-/// records only the element kind, so a non-canonical logical dtype (here I8 carried in I32 words) would
+/// A binding whose storage is not its element's own dense buffer cannot enter an ABI: the serialized form
+/// records only the element, so a non-canonical logical dtype (here I8 carried in I32 words) would
 /// round-trip as a different ABI. Mutation: relax the exact-storage comparison in `AieBinding::new`; the
 /// I8-in-I32 binding is admitted and `Storage` is not returned.
 #[test]
@@ -1184,7 +1374,7 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
     let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let first = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1195,7 +1385,7 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
     // The artifact of a different shape, planted under the [2,3] request's key.
     let (_, other_abi) = generated(6, &[3, 2]);
     let other = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &other_abi),
         &tc,
         &KernelCache::at(dir.join("other"), Target::AieCore),
@@ -1210,7 +1400,7 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
     .unwrap();
 
     let error = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1239,7 +1429,7 @@ fn a_body_with_no_symbol_is_a_typed_core_object_error() {
     let (mut body, abi) = generated(6, &[2, 3]);
     body.name.clear();
     let error = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1273,7 +1463,7 @@ fn a_body_that_can_trap_is_refused_before_any_tool_runs_a_link() {
     last.terminator = poot_kernel_ir::Terminator::Trap { code: 1 };
     assert!(body.has_trap());
     let error = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -1289,4 +1479,184 @@ fn a_body_that_can_trap_is_refused_before_any_tool_runs_a_link() {
         "got {error:?}"
     );
     assert_nothing_published(&cache);
+}
+
+/// POOT-1663 SC-002: the data movers transfer whole 4-byte units, two BF16 elements each, so a BF16 binding
+/// with an odd innermost extent is a typed refusal when the ABI is built, before any tool runs: an even total
+/// does not save it, and a scalar's one element is odd.
+///
+/// Mutation: drop the innermost-extent check in `AieBinding::new`; the `[4, 3]` and scalar rows return `Ok`.
+#[test]
+fn a_bf16_binding_with_an_odd_innermost_extent_is_refused_before_linking() {
+    let new = |dims: &[u64]| AieBinding::new(1, BufferStorage::bf16(), ArgAccess::Read, dims, 1);
+    for (dims, extent) in [(&[4u64, 3][..], 3), (&[3][..], 3), (&[][..], 1)] {
+        assert_eq!(
+            new(dims),
+            Err(AieArtifactError::Granularity {
+                index: 1,
+                element: AieElement::Bf16,
+                extent,
+            }),
+            "{dims:?}"
+        );
+    }
+    for dims in [&[3u64, 4][..], &[2][..]] {
+        assert_eq!(new(dims).unwrap().element(), AieElement::Bf16, "{dims:?}");
+    }
+    // A four-byte element is a whole transfer unit: any extent of it moves.
+    for storage in [BufferStorage::f32(), BufferStorage::i32()] {
+        assert!(AieBinding::new(0, storage, ArgAccess::Read, &[4, 3], 12).is_ok());
+    }
+}
+
+/// POOT-1663 SC-002: a recipe moves BF16 in whole transfer units too. A shim window whose rows, row stride,
+/// offset or innermost stride split a unit is refused although the binding it moves is admitted, and so is a
+/// FIFO between two tiles, which has no window, whose buffers hold an odd number of elements.
+///
+/// Mutation: drop the `moves_whole_units` check in `AieLinkRecipe::new`; the window rows are admitted or
+/// refused for another reason. Mutation: drop its check of the FIFO's own element count; the tile-to-tile row
+/// is admitted.
+#[test]
+fn a_bf16_recipe_that_splits_a_transfer_unit_is_refused() {
+    use poot_npu::{AieFifo, AieTile, DmaWindow, FifoEnd};
+    use poot_npu_artifacts::RecipeFault;
+
+    let binding = |i, access, dims: &[u64]| {
+        AieBinding::new(i, BufferStorage::bf16(), access, dims, 12).unwrap()
+    };
+    let abi = AieShapeAbi::new(vec![
+        binding(0, ArgAccess::Read, &[2, 6]),
+        binding(1, ArgAccess::Write, &[12]),
+    ])
+    .unwrap();
+    let fifo = |producer, consumers, elements, per_run| AieFifo {
+        producer,
+        consumers,
+        depth: AieLinkRecipe::FIFO_DEPTH,
+        elements,
+        per_run,
+        element: AieElement::Bf16,
+    };
+    let tile = |tile, port| FifoEnd::Tile { tile, port };
+    let drain = FifoEnd::Host {
+        binding: 1,
+        window: DmaWindow::whole(12),
+    };
+    // One tile that copies binding 0, filled through `window`, into binding 1.
+    let filled = |offset, sizes, strides| {
+        let fill = FifoEnd::Host {
+            binding: 0,
+            window: DmaWindow {
+                offset,
+                sizes,
+                strides,
+            },
+        };
+        let elements = sizes.iter().product();
+        AieLinkRecipe::new(
+            AieTargetId::Xdna2,
+            abi.clone(),
+            vec![AieTile {
+                ports: vec![0, 1],
+                steps: 1,
+            }],
+            vec![
+                fifo(fill, vec![tile(0, 0)], elements, 1),
+                fifo(tile(0, 1), vec![drain], 12, 1),
+            ],
+        )
+    };
+    let refused = |fifo| {
+        Err(AieAbiMismatch::Recipe(RecipeFault::Granularity {
+            fifo,
+            element: AieElement::Bf16,
+        }))
+    };
+    assert!(filled(0, [1, 1, 2, 6], [0, 0, 6, 1]).is_ok(), "control");
+    for (what, offset, sizes, strides) in [
+        ("rows of three", 0, [1, 1, 4, 3], [0, 0, 3, 1]),
+        ("an odd row stride", 0, [1, 1, 2, 4], [0, 0, 5, 1]),
+        ("an odd offset", 1, [1, 1, 1, 10], [0, 0, 0, 1]),
+        ("a strided innermost loop", 0, [1, 1, 1, 6], [0, 0, 0, 2]),
+    ] {
+        assert_eq!(filled(offset, sizes, strides), refused(0), "{what}");
+    }
+    // Tile 0 hands tile 1 three elements a buffer: no window, so only the buffer's own count shows it.
+    let linked = AieLinkRecipe::new(
+        AieTargetId::Xdna2,
+        abi.clone(),
+        vec![
+            AieTile {
+                ports: vec![0, 1],
+                steps: 1,
+            },
+            AieTile {
+                ports: vec![1, 2],
+                steps: 1,
+            },
+        ],
+        vec![
+            fifo(
+                FifoEnd::Host {
+                    binding: 0,
+                    window: DmaWindow::whole(12),
+                },
+                vec![tile(0, 0)],
+                12,
+                1,
+            ),
+            fifo(tile(0, 1), vec![tile(1, 0)], 3, 1),
+            fifo(tile(1, 1), vec![drain], 12, 1),
+        ],
+    );
+    assert_eq!(linked, refused(1));
+}
+
+/// POOT-1663 SC-002: a BF16 binding is stored as BF16 end to end on the host side: it lays out in a BF16
+/// arena of its own, at an offset counted in BF16 elements, and the cached bundle reads back as the same ABI.
+///
+/// Mutation: encode `AieElement::Bf16` with the I32 tag in `encode_bundle`; the bundle reads back with I32
+/// bindings. Mutation: key the arenas by access alone in `AieShapeAbi::new`; the layout assertion fails.
+#[test]
+fn bf16_bindings_lay_out_in_their_own_arenas_and_survive_the_bundle() {
+    let binding = |i, storage, access| AieBinding::new(i, storage, access, &[3, 4], 12).unwrap();
+    let abi = AieShapeAbi::new(vec![
+        binding(0, BufferStorage::bf16(), ArgAccess::Read),
+        binding(1, BufferStorage::f32(), ArgAccess::Read),
+        binding(2, BufferStorage::bf16(), ArgAccess::Read),
+        binding(3, BufferStorage::bf16(), ArgAccess::Write),
+    ])
+    .unwrap();
+    let arenas: Vec<_> = abi
+        .arenas()
+        .iter()
+        .map(|a| (a.access(), a.element(), a.elements()))
+        .collect();
+    assert_eq!(
+        arenas,
+        [
+            (ArgAccess::Read, AieElement::F32, 12),
+            (ArgAccess::Read, AieElement::Bf16, 24),
+            (ArgAccess::Write, AieElement::Bf16, 12),
+        ]
+    );
+    let places: Vec<_> = abi
+        .bindings()
+        .iter()
+        .map(|b| (b.arena(), b.offset()))
+        .collect();
+    assert_eq!(places, [(1, 0), (0, 0), (1, 12), (2, 0)]);
+    let artifact = AieLinkedArtifact::new(
+        b"xclbin2\0payload".to_vec(),
+        b"IIII".to_vec(),
+        "MLIR_AIE",
+        abi,
+        AieTargetId::Xdna2,
+        "tc",
+        0,
+    )
+    .unwrap();
+    let round = decode_bundle(&encode_bundle(&artifact), AieTargetId::Xdna2).unwrap();
+    assert_eq!(round, artifact);
+    assert_eq!(round.abi().bindings()[2].storage(), BufferStorage::bf16());
 }

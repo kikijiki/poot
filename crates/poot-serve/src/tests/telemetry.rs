@@ -40,19 +40,18 @@ fn empty_snapshot(ring: usize, records: usize) -> TimingSnapshot {
 fn snapshot(ring: usize, steps: u64, device: DeviceCoverage) -> TimingSnapshot {
     use poot_profile::DispatchTiming;
     let mut snapshot = empty_snapshot(ring, ring * 4);
-    for replay in 0..steps {
+    for _ in 0..steps {
         let dispatches = if ring == 0 {
             Vec::new()
         } else {
             vec![DispatchTiming {
-                dispatch_index: 0,
                 kind_name: "matmul",
                 plan_label: None,
                 device: matches!(device, DeviceCoverage::Measured(_))
                     .then(|| Duration::from_millis(3)),
             }]
         };
-        snapshot.record(1, replay, host(10), device, dispatches);
+        snapshot.record(1, host(10), device, dispatches);
     }
     snapshot
 }
@@ -154,7 +153,7 @@ fn sampled_detail_is_reported_as_sampled() {
         } else {
             DeviceCoverage::Unknown
         };
-        snapshot.record(1, replay, host(10), device, Vec::new());
+        snapshot.record(1, host(10), device, Vec::new());
     }
     assert_eq!(
         TimingExport::of(&snapshot).detail,
@@ -186,16 +185,15 @@ fn publishing_the_largest_accepted_detail_stays_cheap() {
     const STEPS: u64 = 1 << 14;
     const RECORDS_PER_STEP: usize = 16; // 16384 steps x 16 = 262144 records, the dispatch maximum
     let mut snapshot = empty_snapshot(STEPS as usize, STEPS as usize * RECORDS_PER_STEP);
-    for replay in 0..STEPS {
+    for _ in 0..STEPS {
         let dispatches = (0..RECORDS_PER_STEP)
-            .map(|dispatch_index| DispatchTiming {
-                dispatch_index,
+            .map(|_| DispatchTiming {
                 kind_name: "matmul",
                 plan_label: None,
                 device: Some(Duration::from_micros(3)),
             })
             .collect();
-        snapshot.record(1, replay, host(1), measured(1), dispatches);
+        snapshot.record(1, host(1), measured(1), dispatches);
     }
     let started = Instant::now();
     let copy = snapshot.clone();

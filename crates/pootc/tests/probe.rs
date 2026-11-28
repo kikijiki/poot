@@ -173,10 +173,10 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn assert_no_success_cache(out: &Path) {
+fn assert_no_success_manifest(out: &Path) {
     assert!(
-        !out.join("poot_cache.rs").is_file(),
-        "failed pootc invocation must not publish a success cache in {}",
+        !out.join("pootc-artifacts.txt").is_file(),
+        "failed pootc invocation must not publish a success manifest in {}",
         out.display()
     );
 }
@@ -192,7 +192,7 @@ fn assert_no_kernel_artifacts(out: &Path, source_names: &[&str]) {
             );
         }
     }
-    assert_no_success_cache(out);
+    assert_no_success_manifest(out);
     assert_no_internal_directories(out);
 }
 
@@ -227,8 +227,8 @@ fn artifact_bytes(out: &Path, source_names: &[&str]) -> Vec<(String, Vec<u8>)> {
         }
     }
     files.push((
-        "poot_cache.rs".to_string(),
-        std::fs::read(out.join("poot_cache.rs")).expect("read poot cache"),
+        "pootc-artifacts.txt".to_string(),
+        std::fs::read(out.join("pootc-artifacts.txt")).expect("read pootc manifest"),
     ));
     files
 }
@@ -262,7 +262,7 @@ fn valid_kernel_import_only_succeeds_without_artifacts() {
 }
 
 #[test]
-fn rejection_fixtures_exit_nonzero_with_named_diagnostics_and_no_cache() {
+fn rejection_fixtures_exit_nonzero_with_named_diagnostics_and_no_manifest() {
     let cases = [
         ("reject", "__poot_kernel_bad", "helper"),
         ("reject_rev", "__poot_kernel_rev", "`.rev()`/`.step_by()`"),
@@ -321,7 +321,7 @@ fn rejection_fixtures_exit_nonzero_with_named_diagnostics_and_no_cache() {
                 && stderr.contains(reason),
             "{fixture} should have a named import diagnostic; stderr:\n{stderr}"
         );
-        assert_no_success_cache(work.path());
+        assert_no_success_manifest(work.path());
     }
 }
 
@@ -373,7 +373,7 @@ fn mixed_valid_invalid_module_publishes_nothing() {
 }
 
 #[test]
-fn invalid_output_directory_exits_nonzero_without_cache() {
+fn invalid_output_directory_exits_nonzero_without_manifest() {
     let work = TestDir::new("invalid-output");
     let not_directory = work.path().join("not-a-directory");
     std::fs::write(&not_directory, "occupied").unwrap();
@@ -382,7 +382,7 @@ fn invalid_output_directory_exits_nonzero_without_cache() {
 
     assert!(!output.status.success(), "stderr:\n{stderr}");
     assert!(
-        stderr.contains("error[pootc::cache-publication]")
+        stderr.contains("error[pootc::artifact-publication]")
             && stderr.contains("POOT_KERNEL_OUT")
             && stderr.contains("not a directory"),
         "invalid output path should have a named publication diagnostic; stderr:\n{stderr}"
@@ -409,21 +409,21 @@ fn backend_lowering_failure_exits_nonzero_and_publishes_nothing() {
 }
 
 #[test]
-fn unusable_cache_destination_keeps_prior_state_and_publishes_no_artifacts() {
-    let work = TestDir::new("cache-destination");
-    let cache_destination = work.path().join("poot_cache.rs");
-    std::fs::create_dir(&cache_destination).unwrap();
-    let sentinel = cache_destination.join("sentinel");
+fn unusable_manifest_destination_keeps_prior_state_and_publishes_no_artifacts() {
+    let work = TestDir::new("manifest-destination");
+    let manifest_destination = work.path().join("pootc-artifacts.txt");
+    std::fs::create_dir(&manifest_destination).unwrap();
+    let sentinel = manifest_destination.join("sentinel");
     std::fs::write(&sentinel, "prior state").unwrap();
     let output = run_pootc(&kernel("add"), &work, Some(work.path()), None);
     let stderr = stderr(&output);
 
     assert!(!output.status.success(), "stderr:\n{stderr}");
     assert!(
-        stderr.contains("error[pootc::cache-publication]")
-            && stderr.contains("poot_cache.rs")
+        stderr.contains("error[pootc::artifact-publication]")
+            && stderr.contains("pootc-artifacts.txt")
             && stderr.contains("not a replaceable file"),
-        "cache publication failure should be named; stderr:\n{stderr}"
+        "manifest publication failure should be named; stderr:\n{stderr}"
     );
     assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "prior state");
     assert_no_kernel_artifacts(work.path(), &["add"]);
@@ -442,15 +442,15 @@ fn requested_artifact_set_succeeds_and_is_complete() {
             "successful requested set is missing add.{extension}"
         );
     }
-    let cache = std::fs::read_to_string(work.path().join("poot_cache.rs"))
-        .expect("successful requested set has a cache");
-    assert!(cache.contains("(\"add\", include_bytes!(\"add.spv\"))"));
-    assert!(stderr.contains("published 1 kernel(s) and poot_cache.rs"));
-    assert!(cache.contains("// pootc-owned-artifact: add.kir.json"));
+    let manifest = std::fs::read_to_string(work.path().join("pootc-artifacts.txt"))
+        .expect("successful requested set has a manifest");
+    assert!(manifest.lines().any(|line| line == "add.spv"));
+    assert!(stderr.contains("published 1 kernel(s) and pootc-artifacts.txt"));
+    assert!(manifest.lines().any(|line| line == "add.kir.json"));
 }
 
 #[test]
-fn host_only_crate_succeeds_without_kernel_cache() {
+fn host_only_crate_succeeds_without_kernel_manifest() {
     let work = TestDir::new("host-only");
     let output = run_pootc(&kernel("host_only"), &work, Some(work.path()), None);
     let stderr = stderr(&output);
@@ -461,7 +461,7 @@ fn host_only_crate_succeeds_without_kernel_cache() {
         "host-only mode should be explicit; stderr:\n{stderr}"
     );
     assert!(work.path().join("host.rlib").is_file());
-    assert_no_success_cache(work.path());
+    assert_no_success_manifest(work.path());
 }
 
 #[test]
@@ -521,8 +521,9 @@ fn successful_reduced_set_reuse_removes_stale_entries_and_files() {
             );
         }
     }
-    let initial_cache = std::fs::read_to_string(work.path().join("poot_cache.rs")).unwrap();
-    assert!(initial_cache.contains("add") && initial_cache.contains("scale"));
+    let initial_manifest =
+        std::fs::read_to_string(work.path().join("pootc-artifacts.txt")).unwrap();
+    assert!(initial_manifest.contains("add") && initial_manifest.contains("scale"));
 
     let reduced = run_pootc(&kernel("add"), &work, Some(work.path()), None);
     let reduced_stderr = stderr(&reduced);
@@ -531,11 +532,11 @@ fn successful_reduced_set_reuse_removes_stale_entries_and_files() {
         assert!(work.path().join(format!("add.{extension}")).is_file());
         assert!(!work.path().join(format!("scale.{extension}")).exists());
     }
-    let cache = std::fs::read_to_string(work.path().join("poot_cache.rs")).unwrap();
-    assert!(cache.contains("(\"add\", include_bytes!(\"add.spv\"))"));
+    let manifest = std::fs::read_to_string(work.path().join("pootc-artifacts.txt")).unwrap();
+    assert!(manifest.lines().any(|line| line == "add.spv"));
     assert!(
-        !cache.contains("scale"),
-        "stale cache entry remained:\n{cache}"
+        !manifest.contains("scale"),
+        "stale manifest entry remained:\n{manifest}"
     );
     assert_no_internal_directories(work.path());
 }
@@ -566,9 +567,9 @@ fn normal_binary_ignores_removed_publication_fault_environment_variables() {
         assert!(!work.path().join(format!("add.{extension}")).exists());
         assert!(work.path().join(format!("scale.{extension}")).is_file());
     }
-    let cache = std::fs::read_to_string(work.path().join("poot_cache.rs")).unwrap();
-    assert!(cache.contains("(\"scale\", include_bytes!(\"scale.spv\"))"));
-    assert!(!cache.contains("add"));
+    let manifest = std::fs::read_to_string(work.path().join("pootc-artifacts.txt")).unwrap();
+    assert!(manifest.lines().any(|line| line == "scale.spv"));
+    assert!(!manifest.contains("add"));
     assert_no_internal_directories(work.path());
 }
 
@@ -624,23 +625,23 @@ fn concurrent_publishers_never_leave_mixed_artifact_sets() {
             stderr(&scale)
         );
 
-        let cache = std::fs::read_to_string(out.join("poot_cache.rs")).unwrap();
-        let owns_add = cache.contains("(\"add\", include_bytes!(\"add.spv\"))");
-        let owns_scale = cache.contains("(\"scale\", include_bytes!(\"scale.spv\"))");
+        let manifest = std::fs::read_to_string(out.join("pootc-artifacts.txt")).unwrap();
+        let owns_add = manifest.lines().any(|line| line == "add.spv");
+        let owns_scale = manifest.lines().any(|line| line == "scale.spv");
         assert_ne!(
             owns_add, owns_scale,
-            "round {round} cache must describe exactly one winning set:\n{cache}"
+            "round {round} manifest must describe exactly one winning set:\n{manifest}"
         );
         for extension in ["kir.json", "spv", "ptx"] {
             assert_eq!(
                 out.join(format!("add.{extension}")).is_file(),
                 owns_add,
-                "round {round} add files disagree with cache"
+                "round {round} add files disagree with manifest"
             );
             assert_eq!(
                 out.join(format!("scale.{extension}")).is_file(),
                 owns_scale,
-                "round {round} scale files disagree with cache"
+                "round {round} scale files disagree with manifest"
             );
         }
         assert_no_internal_directories(&out);
@@ -650,7 +651,9 @@ fn concurrent_publishers_never_leave_mixed_artifact_sets() {
             .filter(|entry| {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                name != "poot_cache.rs" && !name.starts_with("add.") && !name.starts_with("scale.")
+                name != "pootc-artifacts.txt"
+                    && !name.starts_with("add.")
+                    && !name.starts_with("scale.")
             })
             .collect();
         assert!(

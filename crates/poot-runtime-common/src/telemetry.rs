@@ -65,18 +65,11 @@ pub struct TransferCounts {
 }
 
 /// Cumulative execution counters for one backend/context (Card 552 scope: "cumulative execution
-/// counts do not depend on timestamp coverage"). Logical counts are graph-level (one per equation
-/// dispatch, one per captured-step replay); they are never derived from, or compared for equality
-/// against, the physical native-call counts below, which are a backend's own driver-level truth. A
+/// counts do not depend on timestamp coverage"). These are a backend's own driver-level truth. A
 /// native graph launch is one launch, never its node count; a backend that cannot see internal driver
 /// batching leaves that physical count absent rather than inventing a number.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExecutionCounters {
-    /// Logical dispatch count: one per planned equation's dispatch, at the point the engine walks it
-    /// into the device, independent of how many times its step later replays.
-    pub logical_dispatches: u64,
-    /// Logical replay count: one per captured step replayed (Card 546a's capture/replay contract).
-    pub logical_replays: u64,
     /// Total native calls by purpose. Every call site records into exactly one purpose, so
     /// [`Self::total_submits`]/[`Self::total_waits`] never double-count a mixed-purpose call.
     pub calls: BTreeMap<CallPurpose, CallCounts>,
@@ -207,19 +200,6 @@ mod tests {
                 .bytes,
             0
         );
-    }
-
-    #[test]
-    fn logical_counts_are_independent_of_physical_calls() {
-        let mut c = ExecutionCounters {
-            logical_dispatches: 500,
-            logical_replays: 1,
-            ..Default::default()
-        };
-        // A batched replay issues far fewer physical submits than logical dispatches.
-        c.record_submit(CallPurpose::Compute);
-        assert_eq!(c.logical_dispatches, 500);
-        assert_eq!(c.total_submits(), 1);
     }
 
     #[test]

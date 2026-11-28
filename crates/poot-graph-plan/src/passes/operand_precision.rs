@@ -27,7 +27,7 @@ use crate::Target;
 #[cfg(any(test, feature = "test-support"))]
 use crate::compile::CompileLimits;
 #[cfg(any(test, feature = "test-support"))]
-use crate::dtype_widen::{fold_dense_bf16_row_gathers, fold_dense_contractions};
+use crate::passes::dtype_widen::{fold_dense_bf16_row_gathers, fold_dense_contractions};
 #[cfg(any(test, feature = "test-support"))]
 use crate::predicates::compute_views;
 use poot_tensor::DType;

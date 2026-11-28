@@ -34,10 +34,10 @@ fn qwen2_binds_through_the_map_and_matches_the_oracle() {
     }
 }
 
-/// SC-004: Q/K/V viewed by `RowRange` over a fused entry and the gate by a two-part `RowStack` give
-/// the separately stored logits, for a BF16 and a Q8_0 store.
+/// SC-004: Q/K/V viewed by `RowRange` over a fused entry give the separately stored logits, for a BF16
+/// and a Q8_0 store.
 #[test]
-fn fused_and_stacked_views_equal_separate_storage() {
+fn fused_row_views_equal_separate_storage() {
     let Some((mut exec, target)) = engine() else {
         return;
     };

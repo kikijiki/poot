@@ -4,7 +4,9 @@
 
 use std::num::NonZeroU32;
 
-use poot_target::{AieTargetId, ArgAccess, BufferStorage, ElementKind};
+use poot_target::{
+    AIE_TRANSFER_BYTES, AieElement, AieTargetId, ArgAccess, BufferStorage, ElementKind,
+};
 
 /// Why an AIE artifact or binding record is not a loadable, self-consistent kernel (POOT-664). Raised by
 /// the artifact validator, before a loader or XRT sees any byte.
@@ -23,12 +25,30 @@ pub enum AieArtifactError {
     NoToolchain,
     /// The shape ABI has no binding, or no written binding.
     NoBindings,
-    /// A binding's storage is not a dense F32/I32 word buffer.
+    /// A binding's storage is not the dense buffer of an element the core ABI moves
+    /// ([`AieElement::from_storage`]).
     Storage {
         /// The binding position.
         index: usize,
         /// The storage the binding declared.
         storage: BufferStorage,
+    },
+    /// A binding's element kind is not one the core ABI moves.
+    Element {
+        /// The binding position.
+        index: usize,
+        /// The element kind the binding declared.
+        element: ElementKind,
+    },
+    /// A binding's innermost extent is not a whole number of the data movers' transfer unit
+    /// ([`poot_target::AIE_TRANSFER_BYTES`]): a row of it would end inside a unit.
+    Granularity {
+        /// The binding position.
+        index: usize,
+        /// The binding's element.
+        element: AieElement,
+        /// The innermost extent (1 for a scalar).
+        extent: u64,
     },
     /// A binding has a zero dimension.
     ZeroDimension {
@@ -73,7 +93,21 @@ impl std::fmt::Display for AieArtifactError {
             ),
             AieArtifactError::Storage { index, storage } => write!(
                 f,
-                "binding {index}: storage {storage:?} is not a dense F32/I32 word buffer"
+                "binding {index}: storage {storage:?} is not a dense F32, I32 or BF16 buffer"
+            ),
+            AieArtifactError::Element { index, element } => write!(
+                f,
+                "binding {index}: the AIE core ABI does not move {element} elements"
+            ),
+            AieArtifactError::Granularity {
+                index,
+                element,
+                extent,
+            } => write!(
+                f,
+                "binding {index}: an innermost extent of {extent} {element:?} elements is not a whole \
+                 number of {AIE_TRANSFER_BYTES}-byte transfers ({} elements each)",
+                element.transfer_elements()
             ),
             AieArtifactError::ZeroDimension { index } => {
                 write!(f, "binding {index}: a dimension is zero")
@@ -109,20 +143,22 @@ impl std::error::Error for AieArtifactError {}
 /// in the artifact's host arenas is derived from the binding list by [`AieShapeAbi::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AieBinding {
-    storage: BufferStorage,
+    element: AieElement,
     access: ArgAccess,
     dims: Box<[u64]>,
     elements: u64,
     accessed_elements: u64,
     /// Index into [`AieShapeAbi::arenas`] of the arena this binding lives in.
     arena: usize,
-    /// Offset of the binding's first element, in 32-bit words from the start of its arena.
+    /// Offset of the binding's first element, in elements from the start of its arena.
     offset: u64,
 }
 
 impl AieBinding {
-    /// A dense F32 or I32 binding of `dims` (rank 0 is one scalar element). `accessed_elements` is the
-    /// generator's proved access bound; it may not exceed the shape.
+    /// A dense F32, I32 or BF16 binding of `dims` (rank 0 is one scalar element), moved as stored. Its
+    /// innermost extent is a whole number of transfer units ([`AieElement::transfer_elements`]), so a BF16
+    /// binding's is even. `accessed_elements` is the generator's proved access bound; it may not exceed the
+    /// shape.
     pub fn new(
         index: usize,
         storage: BufferStorage,
@@ -130,21 +166,25 @@ impl AieBinding {
         dims: &[u64],
         accessed_elements: u64,
     ) -> Result<Self, AieArtifactError> {
-        // Exactly the canonical F32 or I32 word buffer: the serialized form records the element kind
-        // alone, so a binding with any other logical dtype could not round-trip as the ABI it was built as.
-        if storage != BufferStorage::f32() && storage != BufferStorage::i32() {
-            return Err(AieArtifactError::Storage { index, storage });
-        }
+        // Exactly the element's own dense buffer: the serialized form records the element alone, so a
+        // binding with any other logical dtype or layout could not round-trip as the ABI it was built as.
+        let element = AieElement::from_storage(storage)
+            .ok_or(AieArtifactError::Storage { index, storage })?;
         if dims.contains(&0) {
             return Err(AieArtifactError::ZeroDimension { index });
+        }
+        let innermost = dims.last().copied().unwrap_or(1);
+        if !innermost.is_multiple_of(element.transfer_elements()) {
+            return Err(AieArtifactError::Granularity {
+                index,
+                element,
+                extent: innermost,
+            });
         }
         let elements = dims
             .iter()
             .try_fold(1u64, |n, &d| n.checked_mul(d))
-            .filter(|n| {
-                n.checked_mul(storage.element().byte_width() as u64)
-                    .is_some()
-            })
+            .filter(|n| n.checked_mul(element.byte_width() as u64).is_some())
             .ok_or(AieArtifactError::ExtentOverflow { index })?;
         if accessed_elements > elements {
             return Err(AieArtifactError::AccessOutOfRange {
@@ -154,7 +194,7 @@ impl AieBinding {
             });
         }
         Ok(Self {
-            storage,
+            element,
             access,
             dims: dims.into(),
             elements,
@@ -164,9 +204,14 @@ impl AieBinding {
         })
     }
 
+    /// The element the binding holds.
+    pub const fn element(&self) -> AieElement {
+        self.element
+    }
+
     /// The exact physical and logical storage the bound buffer must have.
     pub const fn storage(&self) -> BufferStorage {
-        self.storage
+        self.element.storage()
     }
 
     /// Whether the kernel writes the binding.
@@ -194,20 +239,20 @@ impl AieBinding {
         self.arena
     }
 
-    /// Offset of the binding's first element, in 32-bit words from the start of its arena.
+    /// Offset of the binding's first element, in elements from the start of its arena.
     pub const fn offset(&self) -> u64 {
         self.offset
     }
 }
 
-/// One host buffer the firmware binds to a region: every binding of one access and element kind lives in
+/// One host buffer the firmware binds to a region: every binding of one access and element lives in
 /// it, one after the other. The firmware's dispatch ABI binds a fixed handful of host buffers whatever the
 /// region's tensor count, so a region addresses its tensors by offset inside these, never by buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AieArena {
     access: ArgAccess,
-    element: ElementKind,
-    words: u64,
+    element: AieElement,
+    elements: u64,
 }
 
 impl AieArena {
@@ -216,14 +261,15 @@ impl AieArena {
         self.access
     }
 
-    /// The element kind of every binding in the arena.
-    pub const fn element(&self) -> ElementKind {
+    /// The element of every binding in the arena.
+    pub const fn element(&self) -> AieElement {
         self.element
     }
 
-    /// The arena's length in 32-bit words: the sum of its bindings' elements.
-    pub const fn words(&self) -> u64 {
-        self.words
+    /// The arena's length in elements: the sum of its bindings'. Each binding ends on a transfer unit, so
+    /// each starts on one, and the arena is a whole number of them.
+    pub const fn elements(&self) -> u64 {
+        self.elements
     }
 }
 
@@ -238,7 +284,7 @@ pub struct AieShapeAbi {
 
 impl AieShapeAbi {
     /// The ABI of `bindings`; refuses an empty list or one with no written binding. The arenas are the
-    /// distinct (access, element kind) pairs in the order reads then writes, F32 then I32; a binding is
+    /// distinct (access, element) pairs in the order reads then writes, F32, I32 then BF16; a binding is
     /// placed in its arena after the bindings before it.
     pub fn new(mut bindings: Vec<AieBinding>) -> Result<Self, AieArtifactError> {
         let writes = bindings
@@ -249,7 +295,7 @@ impl AieShapeAbi {
         }
         let mut arenas: Vec<AieArena> = Vec::new();
         for binding in &bindings {
-            let (access, element) = (binding.access, binding.storage.element());
+            let (access, element) = (binding.access, binding.element);
             if !arenas
                 .iter()
                 .any(|arena| arena.access == access && arena.element == element)
@@ -257,28 +303,23 @@ impl AieShapeAbi {
                 arenas.push(AieArena {
                     access,
                     element,
-                    words: 0,
+                    elements: 0,
                 });
             }
         }
-        arenas.sort_by_key(|arena| {
-            (
-                arena.access == ArgAccess::Write,
-                arena.element != ElementKind::F32,
-            )
-        });
+        arenas.sort_by_key(|arena| (arena.access == ArgAccess::Write, arena.element));
         for (index, binding) in bindings.iter_mut().enumerate() {
             let arena_index = arenas
                 .iter()
                 .position(|arena| {
-                    arena.access == binding.access && arena.element == binding.storage.element()
+                    arena.access == binding.access && arena.element == binding.element
                 })
                 .expect("every binding's arena was created above");
             let arena = &mut arenas[arena_index];
             binding.arena = arena_index;
-            binding.offset = arena.words;
-            arena.words = arena
-                .words
+            binding.offset = arena.elements;
+            arena.elements = arena
+                .elements
                 .checked_add(binding.elements)
                 .ok_or(AieArtifactError::ExtentOverflow { index })?;
         }

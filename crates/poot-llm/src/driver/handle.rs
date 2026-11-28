@@ -9,7 +9,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use poot_load::gguf::{GgufIndex, IdentityNames, read_gguf, shard_paths};
+use poot_load::gguf::{GgufIndex, read_gguf, shard_paths};
 use poot_load::packed_safetensors::{FilePin, Sha256Digest, check_pin_reader};
 use poot_models::model::{Model, ModelConfig};
 use poot_models::multimodal::front_end::{FrontEnd, TowerId};
@@ -333,7 +333,7 @@ impl ModelHandle {
         let index = GgufIndex::parse_shards(&files).map_err(LoadError::from)?;
         let raw = RawConfig::Gguf(&index);
         let family = resolve(&raw, registry)?;
-        let store = read_gguf(&index, &IdentityNames).map_err(LoadError::from)?;
+        let store = read_gguf(&index).map_err(LoadError::from)?;
         Self::build(family, &raw, Arc::new(store), |config| {
             let vocab = gguf_vocab(&index).map_err(|e| LoadError::Text(Box::new(e)))?;
             let text = TextCodec::from_gguf(&vocab, constraint_eos(config), config.chat)

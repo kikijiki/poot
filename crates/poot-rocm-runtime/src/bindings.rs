@@ -113,8 +113,6 @@ pub(crate) const HSA_REGION_SEGMENT_GROUP: u32 = 3;
 
 // hsa.h device types
 
-/// `hsa_device_type_t` value of a CPU agent.
-pub(crate) const HSA_DEVICE_TYPE_CPU: u32 = 0;
 /// `hsa_device_type_t` value of a GPU agent.
 pub(crate) const HSA_DEVICE_TYPE_GPU: u32 = 1;
 
@@ -141,12 +139,8 @@ pub(crate) const HSA_ISA_INFO_NAME: u32 = 1;
 
 /// The agent's compute-unit count (`uint32_t`).
 pub(crate) const HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT: u32 = 0xA002;
-/// AMD agent attribute: the PCI bus/device/function id (`uint32_t`).
-pub(crate) const HSA_AMD_AGENT_INFO_BDFID: u32 = 0xA006;
 /// AMD agent attribute: the marketing product name, a NUL-terminated string.
 pub(crate) const HSA_AMD_AGENT_INFO_PRODUCT_NAME: u32 = 0xA009;
-/// AMD agent attribute: the PCI domain (`uint32_t`).
-pub(crate) const HSA_AMD_AGENT_INFO_DOMAIN: u32 = 0xA00F;
 /// Bit-mask (`uint8_t[8]`) of agent memory properties. Test bits with `hsa_flag_isset64` using
 /// [`HSA_AMD_MEMORY_PROPERTY_AGENT_IS_APU`] as the bit index (the enum value is `1 << 0`, not a
 /// mask against the first byte).
@@ -194,40 +188,6 @@ pub(crate) const HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_FINE_GRAINED: u32 = 2;
 pub(crate) const HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED: u32 = 4;
 /// Pool global flag: fine-grained across the extended (system) scope.
 pub(crate) const HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED: u32 = 8;
-
-// hsa_ext_amd.h agent<->pool relationship attrs + link types
-
-/// Agent-to-pool attribute: the number of link hops on the path (`uint32_t`).
-pub(crate) const HSA_AMD_AGENT_MEMORY_POOL_INFO_NUM_LINK_HOPS: u32 = 1;
-/// Agent-to-pool attribute: an array of [`hsa_amd_memory_pool_link_info_t`], one per hop.
-pub(crate) const HSA_AMD_AGENT_MEMORY_POOL_INFO_LINK_INFO: u32 = 2;
-
-/// `link_type` value of a PCIe hop.
-pub(crate) const HSA_AMD_LINK_INFO_TYPE_PCIE: u32 = 2;
-
-/// One hop on the path from an agent to a foreign memory pool (`hsa_amd_memory_pool_link_info_t`).
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-pub(crate) struct hsa_amd_memory_pool_link_info_t {
-    /// Minimum latency across the hop, in nanoseconds.
-    pub(crate) min_latency: u32,
-    /// Maximum latency across the hop, in nanoseconds.
-    pub(crate) max_latency: u32,
-    /// Minimum bandwidth across the hop, in MB/s.
-    pub(crate) min_bandwidth: u32,
-    /// Maximum bandwidth across the hop, in MB/s.
-    pub(crate) max_bandwidth: u32,
-    /// Whether 32-bit atomics are supported across the hop.
-    pub(crate) atomic_support_32bit: bool,
-    /// Whether 64-bit atomics are supported across the hop.
-    pub(crate) atomic_support_64bit: bool,
-    /// Whether the hop keeps both ends coherent.
-    pub(crate) coherent_support: bool,
-    /// The hop's `HSA_AMD_LINK_INFO_TYPE_*` value.
-    pub(crate) link_type: u32,
-    /// NUMA distance across the hop.
-    pub(crate) numa_distance: u32,
-}
 
 // AQL kernel dispatch packet (hsa.h `hsa_kernel_dispatch_packet_t`)
 // 64-byte aligned, little-endian, layout fixed by the HSA spec. `kernel_object` is the EXEC symbol
@@ -514,7 +474,6 @@ pub(crate) type hsa_wait_state_t = u32;
 /// C enum parameter type of a memory-pool attribute id.
 pub(crate) type hsa_amd_memory_pool_info_t = u32;
 /// C enum parameter type of an agent-to-pool attribute id.
-pub(crate) type hsa_amd_agent_memory_pool_info_t = u32;
 /// C enum parameter type of an executable-symbol attribute id.
 pub(crate) type hsa_executable_symbol_info_t = u32;
 
@@ -601,12 +560,6 @@ unsafe extern "C" {
     pub(crate) fn hsa_amd_memory_pool_get_info(
         memory_pool: hsa_amd_memory_pool_t,
         attribute: hsa_amd_memory_pool_info_t,
-        value: *mut c_void,
-    ) -> hsa_status_t;
-    pub(crate) fn hsa_amd_agent_memory_pool_get_info(
-        agent: hsa_agent_t,
-        memory_pool: hsa_amd_memory_pool_t,
-        attribute: hsa_amd_agent_memory_pool_info_t,
         value: *mut c_void,
     ) -> hsa_status_t;
     pub(crate) fn hsa_amd_memory_pool_allocate(

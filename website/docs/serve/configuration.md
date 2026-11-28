@@ -34,7 +34,7 @@ Refusals at startup:
 - More than one of the three draft flags.
 - A draft flag for a model whose recurrent state advances in granules of more than one token, or for a draft model with recurrent state.
 - `--draft-lookup` or `--draft-model` values that are not positive integers, a draft model that does not load, or a draft the target cannot verify (larger vocabulary, different token ids, fewer positions).
-- `--draft-mtp` for a model with no MTP layer or one with recurrent state, with adapters, with beam search, or over a device group. See [Speculative decoding](./speculative-decoding.md#what-is-refused).
+- `--draft-mtp` for a model with no MTP layer or one with recurrent state, with adapters, or over a device group. See [Speculative decoding](./speculative-decoding.md#what-is-refused).
 - `--placement` groups on a backend other than `ptx`, and a GPU that cannot hold its share (the error names it). `--device-timing` is refused over a group.
 - `--chat-template` with a value that has no jinja syntax (poot has no built-in templates), a template that does not compile, or a vision-language checkpoint. A template that fails to render a conversation answers that request with an error, never another format.
 - `--expert-pool` on a dense model, or `ROWS` below the experts one token selects or not below the model's expert count.

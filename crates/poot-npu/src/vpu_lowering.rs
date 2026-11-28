@@ -702,10 +702,7 @@ mod tests {
     /// a placeholder, the planner reads only that a contract exists.
     fn narrowing_caps() -> VpuCaps {
         VpuCaps {
-            narrowing: Some(NarrowingContract {
-                max_relative_error_ppm: 10_000,
-                max_magnitude: 65_504,
-            }),
+            narrowing: Some(NarrowingContract::new(10_000, 65_504)),
             ..caps()
         }
     }

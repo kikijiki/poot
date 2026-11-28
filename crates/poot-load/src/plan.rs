@@ -77,6 +77,13 @@ impl LoadPlan {
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
     }
+
+    /// Test support (ADR-0113): keep only the owners whose key `keep` accepts, so a row can read a few
+    /// tensors of a checkpoint too large to build whole.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.jobs.retain(|job| keep(job.key.as_str()));
+    }
 }
 
 impl TensorJob {

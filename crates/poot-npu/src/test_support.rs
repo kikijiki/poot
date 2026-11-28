@@ -8,7 +8,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use crate::aie_recipe::{AieFifo, AieLinkRecipe, AieTile, FifoEnd};
+use crate::aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd};
 use poot_codegen::Toolchain;
 use poot_npu_artifacts::AieShapeAbi;
 use poot_target::{AieTargetId, ArgAccess};
@@ -56,7 +56,10 @@ pub fn single_tile_recipe(target: AieTargetId, abi: &AieShapeAbi) -> AieLinkReci
         .enumerate()
         .map(|(binding, b)| {
             let (host, tile) = (
-                FifoEnd::Host { binding },
+                FifoEnd::Host {
+                    binding,
+                    window: DmaWindow::whole(b.elements()),
+                },
                 FifoEnd::Tile {
                     tile: 0,
                     port: binding,
@@ -71,12 +74,14 @@ pub fn single_tile_recipe(target: AieTargetId, abi: &AieShapeAbi) -> AieLinkReci
                 consumers: vec![consumer],
                 depth: AieLinkRecipe::FIFO_DEPTH,
                 elements: b.elements(),
-                element: b.storage().element(),
+                per_run: 1,
+                element: b.element(),
             }
         })
         .collect();
     let tile = AieTile {
         ports: (0..abi.bindings().len()).collect(),
+        steps: 1,
     };
     AieLinkRecipe::new(target, abi.clone(), vec![tile], fifos)
         .expect("one tile over a shape ABI is a region")

@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use poot_quant::decode::DecodeError;
+use poot_quant::decode::scalar::ScalarError;
 use poot_quant::format::{GroupMap, OperandRole, PlanarRole, ScaleEncoding, Storage, WeightFormat};
 use poot_quant::test_support::formats::{GGUF_FORMATS, packed_block_formats, packed_formats};
 use poot_quant::{
@@ -439,7 +439,7 @@ fn packed_payload_try_new_rejects_wrong_length_or_invalid_content() {
     let mut row = vec![0.0f32; 35];
     assert_eq!(
         valid_adjacent.decode_row(2, &mut row),
-        Err(DecodeError::Coordinate {
+        Err(ScalarError::Coordinate {
             format: WeightFormat::E2m1Row32,
             coordinate: [2, 0],
             shape: [2, 35],
@@ -448,7 +448,7 @@ fn packed_payload_try_new_rejects_wrong_length_or_invalid_content() {
     let mut long_row = vec![0.0f32; 36];
     assert_eq!(
         valid_adjacent.decode_row(0, &mut long_row),
-        Err(DecodeError::RowOutput {
+        Err(ScalarError::RowOutput {
             format: WeightFormat::E2m1Row32,
             k: 35,
             len: 36,
@@ -703,11 +703,11 @@ fn decode_row_matches_the_scalar_decoder_bit_for_bit() {
         }
         assert!(matches!(
             payload.decode_row(shape[0], &mut row),
-            Err(DecodeError::Coordinate { .. })
+            Err(ScalarError::Coordinate { .. })
         ));
         assert!(matches!(
             payload.decode_row(0, &mut row[1..]),
-            Err(DecodeError::RowOutput {
+            Err(ScalarError::RowOutput {
                 k: 512,
                 len: 511,
                 ..

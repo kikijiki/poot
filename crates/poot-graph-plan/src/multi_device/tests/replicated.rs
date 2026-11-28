@@ -12,26 +12,18 @@ fn multi_device_replicated_owner_accounts_each_resident_separately() {
     let owner = HostOwner {
         owner: OwnerId(1),
         total_bytes: 4096,
-        encoding_unit_bytes: 1,
     };
     let dev0 = DeviceId(0);
     let dev1 = DeviceId(1);
-    let row = PlacementRow::Replicated {
+    let row = PlacementRow {
         owner,
         residents: vec![dev0, dev1],
     };
 
     // One authoritative owner: both residents name the same OwnerId; Card 360 never constructs a
     // second owner value for a replicated placement.
-    let PlacementRow::Replicated {
-        owner: row_owner,
-        residents,
-    } = &row
-    else {
-        panic!("expected a replicated row");
-    };
-    assert_eq!(row_owner.owner, OwnerId(1));
-    assert_eq!(residents, &vec![dev0, dev1]);
+    assert_eq!(row.owner.owner, OwnerId(1));
+    assert_eq!(row.residents, vec![dev0, dev1]);
 
     // Each resident is accounted separately at the owner's full logical size, not halved between the
     // two devices, not merged into a single device's tally.

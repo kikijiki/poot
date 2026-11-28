@@ -9,8 +9,22 @@ use poot_graph_ir::op::{BinOp, FusedOp, LocalId, OpKind, RowStep, UnOp};
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, Graph, ValueId};
-use poot_graph_plan::passes_without_target;
 use poot_tensor::{DType, HostTensor};
+
+/// `g` as `compile` prepares it for the AMD target, which stores the narrow dtypes these rows cast from: the graph
+/// the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::AmdGcn(poot_target::AmdArch::gfx1151()),
+        &poot_test_util::device_caps::default_caps_for(poot_target::Backend::AmdGcn(
+            poot_target::AmdArch::gfx1151(),
+        )),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 /// BF16 bit patterns of `n` small values, and the f32 values they widen to.
 fn bf16_weight(n: usize, seed: f32) -> (Vec<u16>, Vec<f32>) {
@@ -70,7 +84,7 @@ fn a_norm_scale_cast_folds_into_the_row_region_and_evaluates_identically() {
     let (xi, wi) = (x.id(), w.id());
     let g = b.finish(out).unwrap();
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&g), 1);
     assert_eq!(casts(&og), 0, "the widening cast is a step, not an eqn");
     let row = only(&og, |op| matches!(op, OpKind::FusedRow(_)));
@@ -131,7 +145,7 @@ fn a_bias_cast_folds_into_the_contraction_epilogue_and_evaluates_identically() {
         .map(|(id, _)| id)
         .expect("the bias const");
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 0, "the widening cast is a step, not an eqn");
     let epilogue = only(&og, |op| matches!(op, OpKind::ContractionEpilogue { .. }));
     let OpKind::ContractionEpilogue { region, .. } = &epilogue.op else {
@@ -177,7 +191,7 @@ fn a_cast_nothing_else_may_see_stays_a_cast() {
         .unwrap();
     let out = b.binary(BinOp::Add, normed, other).unwrap();
     let g = b.finish(out).unwrap();
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 2, "a const with a second reader folds nothing");
 
     // The cast result has a second reader: the widened f32 value is still needed outside the region.
@@ -192,7 +206,7 @@ fn a_cast_nothing_else_may_see_stays_a_cast() {
         .binary(BinOp::Add, normed, b.reshape(scale, vec![1, 1, n]).unwrap())
         .unwrap();
     let g = b.finish(out).unwrap();
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 1, "a cast with a second reader stays a cast");
 
     // A pointwise region's kernels read every leaf as f32: its cast is not folded.
@@ -208,6 +222,6 @@ fn a_cast_nothing_else_may_see_stays_a_cast() {
         .binary(BinOp::Add, b.unary(UnOp::Neg, x).unwrap(), widened)
         .unwrap();
     let g = b.finish(out).unwrap();
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 1, "a pointwise region keeps its widening cast");
 }

@@ -237,32 +237,6 @@ fn aie_rejects_thread_index_by_name() {
 }
 
 #[test]
-fn aie_rejects_bf16_by_name() {
-    // bf16 is out of the f32-only PoC subset; the diagnostic must name it (FR-004).
-    use poot_kernel_ir::*;
-    let body = Body::new(
-        "bf16_local",
-        0,
-        vec![
-            LocalDecl {
-                ty: Ty::Unit,
-                mutable: false,
-            },
-            LocalDecl {
-                ty: Ty::BF16,
-                mutable: false,
-            },
-        ],
-        vec![BasicBlock {
-            statements: vec![],
-            terminator: Terminator::Return,
-        }],
-    );
-    let err = emit_llvm_ir(&body, Target::AieCore).unwrap_err();
-    assert!(err.to_string().contains("bf16"), "{err}");
-}
-
-#[test]
 fn exp_amdgcn_emits_llvm_exp() {
     // MathOp::Exp on AmdGcn emits `llvm.exp.f32` (resolved to __ocml_exp_f32 by clang + device-libs at compile
     // time), the OCML follow-on for card 106. Kernel shape: `y[i] = exp(x[i])`, as poot_test_util's square_kernel.

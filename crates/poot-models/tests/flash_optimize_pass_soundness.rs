@@ -15,6 +15,18 @@ use poot_models::test_support::weight_map::MappedModel;
 use poot_tensor::{DType, HostTensor};
 use std::collections::HashMap as Map;
 
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
+
 /// ADR-0101 tier 1 (Card 556): the oracle evaluates a composite from its decomposition, so a pass's
 /// output graph evaluates to exactly the input graph's bits, on every element. A non-finite element
 /// fails even where both sides agree.
@@ -53,8 +65,6 @@ fn fill(n: usize, seed: u64) -> Vec<f32> {
         })
         .collect()
 }
-
-use poot_graph_plan::passes_without_target;
 
 /// A weight bound by name: a name-seeded fill scaled by 0.1.
 fn weight(name: &str, shape: &[usize]) -> HostTensor {
@@ -195,7 +205,7 @@ fn optimize_preserves_results_over_random_configs() {
 
         // --- decode: a single step, random weights + caches, raw vs optimize on identical inputs ---
         let gd = trace(&m, 1, 1, cap);
-        let ogd = passes_without_target(&gd).unwrap();
+        let ogd = compiled(&gd).unwrap();
         assert!(count(&ogd, |op| matches!(op, OpKind::Attention(_))) > 0);
         assert!(count(&ogd, |op| matches!(op, OpKind::Rope { .. })) > 0);
         assert!(
@@ -220,7 +230,7 @@ fn optimize_preserves_results_over_random_configs() {
 
         // --- prefill: a whole forward from empty caches, raw vs optimize on identical inputs ---
         let gp = trace(&m, 1, l, l);
-        let ogp = passes_without_target(&gp).unwrap();
+        let ogp = compiled(&gp).unwrap();
         assert!(count(&ogp, |op| matches!(op, OpKind::Attention(_))) > 0);
         let (raw_p, _) = run(&gp, &bind(&gp, &tokens, 0, &zeros));
         let (opt_p, _) = run(&ogp, &bind(&ogp, &tokens, 0, &zeros));
@@ -247,7 +257,7 @@ fn optimize_is_bit_exact_on_traced_gemma2_softcap_prefill() {
         .f32_model();
     let n = 6usize;
     let g = trace(&m, 1, n, n);
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     let softcapped = count(
         &og,
         |op| matches!(op, OpKind::Attention(attrs) if attrs.softcap.is_some()),
@@ -303,7 +313,7 @@ fn optimize_matches_oracle_on_real_qwen2_decode_configs_real_dims() {
         let m = dense.zeroed_model(DType::F32);
         let cap = 16usize;
         let g = trace(&m, 1, 1, cap);
-        let og = passes_without_target(&g).unwrap();
+        let og = compiled(&g).unwrap();
         assert!(
             og.eqns().len() < g.eqns().len(),
             "{label}: optimize should shrink the real-config decode graph ({} -> {} eqns)",
@@ -311,11 +321,19 @@ fn optimize_matches_oracle_on_real_qwen2_decode_configs_real_dims() {
             og.eqns().len()
         );
 
+        // A KV state is `[rows, heads, stride, head_dim]`. `compile` pads the stride past the capacity, so the
+        // fill is by logical coordinate, zero in the pad: both graphs read the same cache.
         let caches = |k: usize, sh: &[usize]| {
-            HostTensor::f32(
-                sh.to_vec(),
-                fill(sh.iter().product::<usize>().max(1), 9000 + k as u64),
-            )
+            let &[rows, heads, stride, head_dim] = sh else {
+                panic!("a dense decode carries only rank-4 KV, got {sh:?}");
+            };
+            let values = fill(rows * heads * cap * head_dim, 9000 + k as u64);
+            let mut padded = vec![0.0; rows * heads * stride * head_dim];
+            for (lane, logical) in values.chunks_exact(cap * head_dim).enumerate() {
+                let at = lane * stride * head_dim;
+                padded[at..at + logical.len()].copy_from_slice(logical);
+            }
+            HostTensor::f32(sh.to_vec(), padded)
         };
         let (raw, _) = run(&g, &bind(&g, &[3], 4, &caches));
         let (opt, _) = run(&og, &bind(&og, &[3], 4, &caches));
@@ -334,7 +352,7 @@ fn dispatch_count_regression_on_real_qwen2_decode_configs() {
     // poot-llm/tests/wgpu_qwen2.rs) runs only `cse+fuse` and asserts a direction (after < before), so a
     // regression that stays below the un-fused baseline would pass. This pins `dispatch_count`
     // (static IR metric: every eqn except a pure-aliasing Reshape is one dispatch) through the full
-    // `passes_without_target()` pipeline on the real Qwen2.5-0.5B and Qwen3-0.6B decode graphs at KV capacity 64
+    // `compile` pipeline on the real Qwen2.5-0.5B and Qwen3-0.6B decode graphs at KV capacity 64
     // (matching that poot-wgpu-device test). The pins are exact, not upper bounds: a bound above the real
     // count still passes with rope fusion deleted, so a change in either direction fails here and the
     // pin moves with the change.
@@ -345,24 +363,17 @@ fn dispatch_count_regression_on_real_qwen2_decode_configs() {
     for (label, dense, pin) in [(label2, qwen2, PIN_QWEN2), (label3, qwen3, PIN_QWEN3)] {
         let g = trace(&dense.zeroed_model(DType::F32), 1, 1, cap);
         assert_eq!(
-            dispatch_count(&passes_without_target(&g).unwrap()),
+            dispatch_count(&compiled(&g).unwrap()),
             pin,
-            "{label} real-config passes_without_target().unwrap() dispatch_count moved off its pin"
+            "{label} real-config compiled dispatch_count moved off its pin"
         );
     }
 }
 
-/// `passes_without_target()` dispatch counts of the real-config decode graphs at capacity 64, F32 weights, before the
-/// target-specific passes `compile` adds (the dense contraction fold, which is where the weight transposes go).
-/// The contraction epilogue moved them from 775 and 791: each bias and residual add folds into its projection;
-/// merging the computed constants of one payload (the per-layer RoPE tables) moved them to 537 and 681; folding
-/// the position's I32-to-F32 cast into the mask region that reads it (POOT-1108) removed that equation, 536 and
-/// 680. The production dispatch counts are pinned through `compile` in `src/tests.rs`.
-// POOT-1150 added 3 each, the hidden pad column (iota range and concat) of the padded KV stride at capacity 64;
-// POOT-1229 moved that pad to the legalizer, which runs with a target, so the target-free pipeline is back to 537 and 681.
-// POOT-1238 states the causal mask by the position, so the mask region's launch is gone: 536 and 680.
-const PIN_QWEN2: usize = 536;
-const PIN_QWEN3: usize = 680;
+/// Dispatch counts of the real-config decode graphs at capacity 64, F32 weights, as `compile` prepares them for the
+/// representative GPU target (its dense contraction fold and KV-stride legalization included).
+const PIN_QWEN2: usize = 367;
+const PIN_QWEN3: usize = 483;
 
 #[test]
 fn flash_default_cuts_prefill_dispatch_count() {
@@ -384,7 +395,7 @@ fn flash_default_cuts_prefill_dispatch_count() {
     assert_eq!(n_flash, layers, "one Attention per layer");
     let no_flash =
         dispatch_count(&fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap());
-    let with_flash = dispatch_count(&passes_without_target(&g).unwrap());
+    let with_flash = dispatch_count(&compiled(&g).unwrap());
     assert!(
         with_flash < no_flash,
         "flash reduces prefill dispatches: {no_flash} -> {with_flash}"
@@ -404,7 +415,7 @@ fn flash_default_cuts_decode_dispatch_count() {
     let g = trace(&tiny_qwen2(layers, 16), 1, 1, cap);
     let no_flash =
         dispatch_count(&fuse(&cse(&g).unwrap(), poot_graph_plan::RowOutputs::Multiple).unwrap());
-    let with_flash = dispatch_count(&passes_without_target(&g).unwrap());
+    let with_flash = dispatch_count(&compiled(&g).unwrap());
     let saved = no_flash - with_flash;
     eprintln!(
         "decode dispatch count: no-flash={no_flash}, flash={with_flash} (saved {saved} over {layers} layers, {} per layer)",
@@ -453,7 +464,7 @@ fn flash_attention_shrinks_prefill_peak_memory_quadratically() {
     // transient-bytes ledger) to a graph computation (`causal_mask_from_pos`), whose own `[1,1,L,L]`
     // visibility/bias chain is inherently O(L^2) - the same bound the mask always had, now visible to
     // this measurement instead of hidden in an external buffer. This narrow `cse -> flash_attention ->
-    // dce` pipeline (unlike the full `passes_without_target()` tested elsewhere) has no elementwise-fusion pass to
+    // dce` pipeline (unlike the full `compile` pipeline tested elsewhere) has no elementwise-fusion pass to
     // collapse that chain's several L*L intermediates into one.
     assert!(
         f64 <= 6 * f16,

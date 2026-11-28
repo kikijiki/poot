@@ -140,7 +140,7 @@ fn packed_bf16_reader(op: &OpKind, position: usize) -> bool {
 /// Holding here is necessary but not sufficient for a narrow const to be safe: it is only safe on a
 /// lane that stores packed BF16, which is the typed value walk on each backend that has one - wgpu's,
 /// and ROCm's since card 450 ROCm.
-pub fn bf16_const_feeds_only_packed_readers(g: &Graph, views: &Views, id: ValueId) -> bool {
+pub(crate) fn bf16_const_feeds_only_packed_readers(g: &Graph, views: &Views, id: ValueId) -> bool {
     if g.liveness_roots().any(|root| root == id) {
         return false;
     }
@@ -703,11 +703,7 @@ mod tests {
             .constant("w", TensorType::new(vec![32, 32], w_dtype))
             .unwrap();
         let wt = b.transpose(w, vec![1, 0]).unwrap();
-        let mm = if a_dtype == w_dtype {
-            b.matmul_f32_accumulate(a, wt).unwrap()
-        } else {
-            b.matmul(a, wt).unwrap()
-        };
+        let mm = b.matmul(a, wt).unwrap();
         b.finish(mm).unwrap()
     }
 

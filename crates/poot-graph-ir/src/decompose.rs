@@ -8,7 +8,8 @@
 //! types (the consistency row in this file's tests).
 
 use crate::budget::TraceLimits;
-use crate::builder::{Builder, BuilderAppendPlan, Traced};
+use crate::builder::append::BuilderAppendPlan;
+use crate::builder::{Builder, Traced};
 use crate::error::BuilderError;
 use crate::graph::{Graph, Operand, ValueId};
 use crate::op::{

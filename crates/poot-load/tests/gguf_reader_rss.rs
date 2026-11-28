@@ -19,14 +19,6 @@ fn proc_status_kib(field: &str) -> u64 {
         .unwrap_or_else(|| panic!("missing {field} in /proc/self/status"))
 }
 
-struct IdentityNames;
-
-impl poot_load::gguf::TensorNameMap for IdentityNames {
-    fn weight_key(&self, gguf_name: &str) -> Option<poot_quant::weights::WeightKey> {
-        Some(poot_quant::weights::WeightKey::from(gguf_name))
-    }
-}
-
 fn assert_read_gguf_maps_without_anonymous_copies(path: &std::path::Path) {
     let file_bytes = std::fs::metadata(path).expect("stat gguf file").len();
 
@@ -35,7 +27,7 @@ fn assert_read_gguf_maps_without_anonymous_copies(path: &std::path::Path) {
     let file = poot_quant::StoredBytes::map(std::fs::File::open(path).expect("open gguf file"))
         .expect("map gguf file");
     let index = poot_load::gguf::GgufIndex::parse(&file).expect("parse gguf index");
-    let store = poot_load::gguf::read_gguf(&index, &IdentityNames).expect("read_gguf");
+    let store = poot_load::gguf::read_gguf(&index).expect("read_gguf");
     std::hint::black_box(&store);
     let anon_growth = (proc_status_kib("RssAnon") * 1024).saturating_sub(baseline_anon);
     const ANON_LIMIT: u64 = 64 * 1024 * 1024;

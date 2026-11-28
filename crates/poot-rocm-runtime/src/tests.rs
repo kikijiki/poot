@@ -19,8 +19,8 @@ use crate::hsaco::KernargSlot;
 use crate::hsaco::{ModuleConstruction, kernel_symbol_matches};
 use crate::owner::ResourceOwner;
 use crate::queue::{
-    QueueCreationPlan, QueueProperties, QueueRequest, QueueRingProvenance, QueueRole,
-    destroy_queue_reference, queue_request, validate_created_queue, validate_queue_plan_provenance,
+    QueueProperties, destroy_queue_reference, queue_request, refuse_device_memory_ring,
+    validate_created_queue,
 };
 use poot_runtime_common::{BufferRole, MemoryCounters, UPLOAD_CHUNK_BYTES, fnv1a};
 use poot_runtime_common::{checked_copy, checked_layout};
@@ -41,56 +41,26 @@ fn hsa_queue_constants_match_the_public_abi() {
     assert_eq!(bindings::HSA_QUEUE_FEATURE_KERNEL_DISPATCH, 1);
 }
 
+/// The production queue's ring must be in system memory: a launch that set the device-memory ring
+/// variable to anything is refused before HSA loads. Mutation: `refuse_device_memory_ring` returns
+/// `Ok(())` for `Some(_)`.
 #[test]
-fn queue_role_and_ring_provenance_are_independent_contracts() {
-    let production = QueueCreationPlan::SystemMemoryRing;
-    assert_eq!(production.role(), QueueRole::SystemMemoryRing);
-    assert_eq!(
-        production.provenance(),
-        QueueRingProvenance::OrdinarySystemMemory
-    );
-
-    let receipt = QueueCreationPlan::PcieDeviceMemoryRingReceipt;
-    assert_eq!(
-        queue_request(16_384),
-        QueueRequest {
-            queue_type: 0,
-            size: 16_384,
-        },
-        "both plans create an ordinary MULTI queue"
-    );
-    assert_eq!(receipt.role(), QueueRole::PcieDeviceRingReceipt);
-    assert_eq!(
-        receipt.provenance(),
-        QueueRingProvenance::PcieDeviceMemoryReceipt
-    );
-}
-
-#[test]
-fn device_ring_provenance_fails_closed_unless_the_override_held_throughout() {
-    let receipt = QueueCreationPlan::PcieDeviceMemoryRingReceipt;
-    validate_queue_plan_provenance(receipt, true, true).unwrap();
-    for (override_at_load, override_now) in [(false, false), (true, false), (false, true)] {
+fn a_launch_with_the_device_memory_ring_variable_is_refused() {
+    refuse_device_memory_ring(None).unwrap();
+    for launched_with in [true, false] {
         assert!(matches!(
-            validate_queue_plan_provenance(receipt, override_at_load, override_now),
-            Err(RocmError::QueueRingProvenanceConflict {
-                role: QueueRole::PcieDeviceRingReceipt,
-                ..
-            })
+            refuse_device_memory_ring(Some(launched_with)),
+            Err(RocmError::DeviceMemoryRing)
         ));
-    }
-
-    // The production ring is in system memory only while the device-memory switch is off.
-    let production = QueueCreationPlan::SystemMemoryRing;
-    validate_queue_plan_provenance(production, false, false).unwrap();
-    for (override_at_load, override_now) in [(true, true), (true, false), (false, true)] {
-        assert!(matches!(
-            validate_queue_plan_provenance(production, override_at_load, override_now),
-            Err(RocmError::QueueRingProvenanceConflict {
-                role: QueueRole::SystemMemoryRing,
-                ..
-            })
-        ));
+        let options = RocmContextOptions {
+            device_ring_override: Some(launched_with),
+            ..RocmContextOptions::default()
+        };
+        // The constructor itself refuses, before it loads HSA, so this row needs no device.
+        let refused = RocmContext::new_with_options(options)
+            .map_err(|error| matches!(error, RocmError::DeviceMemoryRing))
+            .err();
+        assert_eq!(refused, Some(true));
     }
 }
 
@@ -2007,87 +1977,6 @@ fn ring_writer_completion_signal_rides_only_the_final_packet() {
     assert_eq!(
         ring[1].completion_signal.handle, 7,
         "the final packet must carry the completion signal"
-    );
-}
-
-/// Card 617 SC-002 (behavior; replaces the `device_store_fence` half of the source-reading
-/// `structural_replay_publishes_through_the_retained_contract_and_issues_the_fence`): the ring
-/// writer's `device_store_fence` issues the real architecture fence through the injected effect with
-/// no live queue, and the cumulative counter rises by exactly one. Nextest runs each test in its own
-/// process, so the counter is not raced here. Mutation observed red: the method drops its
-/// `fence.issue()` call.
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn ring_writer_device_store_fence_issues_the_architecture_fence() {
-    let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
-    let mut ring = synthetic_ring(1);
-    let dispatches = [(
-        kernel,
-        SyntheticKernarg(0x55u8 as *mut c_void),
-        DispatchGeometry::new((1, 1, 1), (1, 1, 1)).unwrap(),
-    )];
-    let mut writer = AqlRingWriter {
-        dispatches: &dispatches,
-        completion: bindings::hsa_signal_t { handle: 0 },
-        dispatch_signals: &[],
-        ring: ring.as_mut_ptr(),
-        header: 0,
-    };
-    let fences_before = publication::tests::issued_device_store_fence_count();
-
-    writer.device_store_fence(DeviceStoreFence::X86StoreFence);
-
-    assert_eq!(
-        publication::tests::issued_device_store_fence_count() - fences_before,
-        1,
-        "one device_store_fence call must issue exactly one architecture fence"
-    );
-}
-
-/// The publication contract each queue-creation plan hands the queue it creates, through the same
-/// `publication_facts` and `QueuePublication::validate` that queue construction runs. The production
-/// plan's ring is system memory (host-coherent, no fence); the receipt-only plan's is device memory
-/// over PCIe, which on x86 is the store-fence contract. Mutation: `publication_facts` answers the device
-/// ring for `SystemMemoryRing`, or system memory for the receipt plan; both rows go red.
-#[test]
-fn each_creation_plan_publishes_through_its_own_ring_contract() {
-    let gws = QueueCreationPlan::SystemMemoryRing.publication_facts();
-    assert_eq!(
-        gws,
-        (Some(QueueRingMemory::HostCoherent), None),
-        "the production creator has system-memory ring provenance"
-    );
-    let validated =
-        publication::QueuePublication::validate(gws.0, gws.1, QueueHostTarget::Other("test-host"))
-            .expect("host-coherent facts validate on any host");
-    assert_eq!(validated.contract(), QueuePublicationContract::HostCoherent);
-
-    let receipt = QueueCreationPlan::PcieDeviceMemoryRingReceipt.publication_facts();
-    assert_eq!(
-        receipt,
-        (
-            Some(QueueRingMemory::DeviceMemory),
-            Some(QueueHostLink::Pcie)
-        ),
-        "the receipt-only plan is the PCIe device ring"
-    );
-    let on_unproven_host = publication::QueuePublication::validate(
-        receipt.0,
-        receipt.1,
-        QueueHostTarget::Other("test-host"),
-    );
-    assert!(
-        on_unproven_host.is_err(),
-        "a PCIe device ring on a host with no proven fence is refused, not published through"
-    );
-    #[cfg(target_arch = "x86_64")]
-    assert_eq!(
-        publication::QueuePublication::validate(receipt.0, receipt.1, QueueHostTarget::X86)
-            .expect("x86 has the store fence")
-            .contract(),
-        QueuePublicationContract::PcieDeviceMemory {
-            fence: DeviceStoreFence::X86StoreFence
-        }
     );
 }
 

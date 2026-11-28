@@ -34,6 +34,10 @@ fn caps() -> AieCaps {
             tile_output_channels: Queried::Known(2),
             host_input_streams: Queried::Known(16),
             host_output_streams: Queried::Known(16),
+            shim_transfer_loops: Queried::Known(3),
+            shim_loop_elements: Queried::Known(1023),
+            shim_stride_elements: Queried::Known(1 << 20),
+            core_work_per_run: Queried::Known(12_000_000),
         },
         step_widths: poot_target::StepWidths::NONE,
     }
@@ -178,6 +182,10 @@ fn a_region_closes_where_the_next_equation_would_break_a_host_stream_bound() {
     let writes = AieCaps {
         region: RegionLimits {
             host_output_streams: Queried::Known(1),
+            shim_transfer_loops: Queried::Known(3),
+            shim_loop_elements: Queried::Known(1023),
+            shim_stride_elements: Queried::Known(1 << 20),
+            core_work_per_run: Queried::Known(12_000_000),
             ..caps().region
         },
         ..caps()

@@ -298,18 +298,18 @@ impl DriverEngine {
             None
         } else {
             self.adapters.issued += 1;
-            let set = AdapterSet {
-                adapters: loaded
+            let set = AdapterSet::new(
+                loaded
                     .iter()
                     .map(|(name, adapter)| AdapterSpec {
                         name: name.clone(),
                         shape: vec![adapter.config.r],
                     })
                     .collect(),
-                source: AdapterSource(
+                AdapterSource(
                     NonZeroU64::new(self.adapters.issued).expect("the counter starts at one"),
                 ),
-            };
+            );
             let stacks: Vec<LoraAdapter> = loaded.iter().map(|(_, a)| a.clone()).collect();
             let generation = self
                 .driver

@@ -719,14 +719,6 @@ pub enum MropePositionError {
         /// The refused position.
         position: usize,
     },
-    /// The layout covers another number of tokens than the graph expects.
-    #[error("mRoPE position length mismatch: graph expects {expected} tokens, layout has {actual}")]
-    LengthMismatch {
-        /// The token count the graph expects.
-        expected: usize,
-        /// The token count the layout has.
-        actual: usize,
-    },
     /// A decode position index past the prompt's positions.
     #[error("mRoPE decode position index {index} is out of bounds for {len} prompt positions")]
     IndexOutOfBounds {

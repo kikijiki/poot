@@ -6,13 +6,24 @@
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::{Graph, Operand, Storage, ValueId};
-use poot_graph_plan::passes_without_target;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Plan, Program, Target, compile, compute_views, plan_eqn_views,
 };
 use poot_target::{AmdArch, Backend};
 use poot_tensor::DType as GDt;
 use poot_test_util::device_caps::default_caps_for;
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn optimized_graph(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 /// `g` compiled for `backend` through the full pipeline.
 /// The GPU target of `backend` with the reference caps the planner fixtures use.
@@ -389,9 +400,9 @@ fn planning_a_graph_does_not_depend_on_its_value_names() {
             .max_positions(16);
         let decode = dense_graph(dense.clone(), 1, 16, LogitRows::Last);
         let prefill = dense_graph(dense, 8, 16, LogitRows::Last);
-        graphs.push(passes_without_target(&decode).unwrap());
+        graphs.push(optimized_graph(&decode).unwrap());
         graphs.push(decode);
-        graphs.push(passes_without_target(&prefill).unwrap());
+        graphs.push(optimized_graph(&prefill).unwrap());
         graphs.push(prefill);
     }
 

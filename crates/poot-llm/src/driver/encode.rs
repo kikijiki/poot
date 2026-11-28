@@ -157,20 +157,13 @@ impl<S: State> Driver<S> {
     }
 
     /// The entry key of an encode step of `rows` rows of `tokens` positions each, carrying the
-    /// carriable inputs `carried` and, when the rows hold padded per-row inputs, their leading extent.
-    fn encode_key(
-        rows: NonZeroUsize,
-        tokens: NonZeroUsize,
-        row_extent: Option<NonZeroUsize>,
-        carried: InputSet,
-    ) -> EntryKey {
+    /// carriable inputs `carried`.
+    fn encode_key(rows: NonZeroUsize, tokens: NonZeroUsize, carried: InputSet) -> EntryKey {
         EntryKey {
             chain: 0,
             role: ModelRole::Target,
             program: Program::Encode,
-            shape: StepShape::new(rows, tokens, tokens)
-                .with_logits(LogitRows::All)
-                .with_row_extent(row_extent),
+            shape: StepShape::new(rows, tokens, tokens).with_logits(LogitRows::All),
             head: Head::Logits,
             adapters: None,
             carried,
@@ -178,7 +171,7 @@ impl<S: State> Driver<S> {
     }
 
     fn token_key(rows: NonZeroUsize, tokens: NonZeroUsize) -> EntryKey {
-        Self::encode_key(rows, tokens, None, InputSet::EMPTY)
+        Self::encode_key(rows, tokens, InputSet::EMPTY)
     }
 
     /// Run one encode step over `request`'s rows.
@@ -230,11 +223,8 @@ impl<S: State> Driver<S> {
         if rows.iter().any(|row| row.tokens.is_some() != with_tokens) {
             return Err(InvalidRequest::Encode(EncodeError::Mixed).into());
         }
-        let row_extent = extents[0].1.and_then(NonZeroUsize::new);
-        if extents
-            .iter()
-            .any(|&(_, padded)| padded.and_then(NonZeroUsize::new) != row_extent)
-        {
+        // Every row pads its per-row inputs to one leading extent.
+        if extents.iter().any(|&(_, padded)| padded != extents[0].1) {
             return Err(InvalidRequest::Encode(EncodeError::Mixed).into());
         }
         let fed: Vec<usize> = extents.iter().map(|&(positions, _)| positions).collect();
@@ -279,7 +269,7 @@ impl<S: State> Driver<S> {
                 .into_iter()
                 .find(|len| len.get() >= longest)
                 .expect("the longest length is max_len, which holds every checked row");
-            let key = Self::encode_key(shapes.rows, len, row_extent, carried);
+            let key = Self::encode_key(shapes.rows, len, carried);
             let entry = self
                 .ledger
                 .entries
@@ -293,7 +283,7 @@ impl<S: State> Driver<S> {
                 return Err(InvalidRequest::Encode(EncodeError::Mixed).into());
             }
             let rows = NonZeroUsize::new(n).expect("checked non-empty");
-            let key = Self::encode_key(rows, positions, row_extent, carried);
+            let key = Self::encode_key(rows, positions, carried);
             let entry = self.prepared(key)?;
             (key, entry)
         };

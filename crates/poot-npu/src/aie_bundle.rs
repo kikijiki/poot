@@ -3,7 +3,7 @@
 //! when it is read back (POOT-664).
 
 use poot_npu_artifacts::{AieArtifactError, AieBinding, AieLinkedArtifact, AieShapeAbi};
-use poot_target::{AieTargetId, ArgAccess, BufferStorage, ElementKind};
+use poot_target::{AieElement, AieTargetId, ArgAccess};
 
 const AIE_BUNDLE_MAGIC: &[u8; 8] = b"POOTAIE2";
 
@@ -23,9 +23,10 @@ pub fn encode_bundle(artifact: &AieLinkedArtifact) -> Vec<u8> {
     put_u64(&mut out, artifact.tile_local_bytes());
     put_u64(&mut out, abi.bindings().len() as u64);
     for binding in abi.bindings() {
-        out.push(match binding.storage().element() {
-            ElementKind::F32 => 0,
-            _ => 1,
+        out.push(match binding.element() {
+            AieElement::F32 => 0,
+            AieElement::I32 => 1,
+            AieElement::Bf16 => 2,
         });
         out.push(u8::from(binding.access() == ArgAccess::Write));
         put_u64(&mut out, binding.accessed_elements());
@@ -73,9 +74,10 @@ pub fn decode_bundle(
         let &[element, write] = r.take(2)? else {
             return Err(AieArtifactError::Malformed("binding header"));
         };
-        let storage = match element {
-            0 => BufferStorage::f32(),
-            1 => BufferStorage::i32(),
+        let element = match element {
+            0 => AieElement::F32,
+            1 => AieElement::I32,
+            2 => AieElement::Bf16,
             _ => return Err(AieArtifactError::Malformed("binding element kind")),
         };
         let accessed = r.u64()?;
@@ -86,7 +88,13 @@ pub fn decode_bundle(
             1 => ArgAccess::Write,
             _ => return Err(AieArtifactError::Malformed("binding access")),
         };
-        bindings.push(AieBinding::new(index, storage, access, &dims, accessed)?);
+        bindings.push(AieBinding::new(
+            index,
+            element.storage(),
+            access,
+            &dims,
+            accessed,
+        )?);
     }
     if !r.0.is_empty() {
         return Err(AieArtifactError::Malformed("trailing bytes"));

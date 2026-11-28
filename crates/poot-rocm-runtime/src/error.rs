@@ -1,7 +1,5 @@
-use crate::QueuePublicationError;
 use crate::aql::DispatchGeometryViolation;
 use crate::bindings::hsa_status_t;
-use crate::queue::QueueRole;
 use poot_target::BufferStorage;
 
 /// Typed HSA error. `Driver(HsaStatus)` carries the raw status; its `Display` maps common ones to
@@ -23,9 +21,6 @@ pub enum RocmError {
     /// skip (FR-005).
     #[error("no GPU agent found (only CPU agents visible)")]
     NoGpuAgent,
-    /// A handle passed to an HSA call was invalid for this runtime instance.
-    #[error("invalid agent handle")]
-    InvalidAgent,
     /// Generic driver / HSA failure.
     #[error("HSA driver error: {0}")]
     Driver(HsaStatus),
@@ -33,9 +28,6 @@ pub enum RocmError {
     /// errors, and the oracle-mismatch fallback (`Hsa("N elements ... disagreed with CPU oracle")`).
     #[error("HSA error: {0}")]
     Hsa(String),
-    /// The kernel name passed to `lookup_kernel` contained an embedded NUL byte.
-    #[error("invalid kernel name (NUL byte)")]
-    InvalidKernelName,
     /// [`RocmContext::load_hsaco`] was given a [`poot_codegen::CompiledKernel`] compiled for a
     /// different backend (card 608): this runtime only ever loads an `AmdGcn`-compiled kernel.
     #[error("ROCm load_hsaco requires an AmdGcn-compiled kernel, got one compiled for {actual:?}")]
@@ -84,22 +76,10 @@ pub enum RocmError {
     /// The queue returned by HSA does not satisfy the requested type/features/size contract.
     #[error("HSA queue contract violation: {0}")]
     QueueContract(String),
-    /// The selected ordinary-queue creator conflicts with the process-wide override snapshot
-    /// taken before this crate first loaded HSA.
-    #[error(
-        "queue role {role:?} conflicts with HSA_ALLOCATE_QUEUE_DEV_MEM provenance (at first HSA load: {override_at_load}, now: {override_now})"
-    )]
-    QueueRingProvenanceConflict {
-        /// The queue role the context was opened for.
-        role: QueueRole,
-        /// Whether `HSA_ALLOCATE_QUEUE_DEV_MEM=1` was set when this crate first loaded HSA.
-        override_at_load: bool,
-        /// Whether it is set now.
-        override_now: bool,
-    },
-    /// Restricted replay unexpectedly produced a number of physical submissions other than one.
-    #[error("restricted replay required one physical AQL submission, got {0}")]
-    RestrictedReplaySubmissions(usize),
+    /// The process was launched with `HSA_ALLOCATE_QUEUE_DEV_MEM` set, which may put the packet ring in
+    /// device memory; the runtime publishes into a system-memory ring only.
+    #[error("HSA_ALLOCATE_QUEUE_DEV_MEM is set; the ROCm queue needs a system-memory packet ring")]
+    DeviceMemoryRing,
     /// Element-to-byte conversion overflowed before allocation or transfer.
     #[error("{op} byte size overflow: {elements} elements * {element_bytes} bytes")]
     ByteSizeOverflow {
@@ -159,16 +139,6 @@ pub enum RocmError {
         /// Requested length, in elements.
         elements: usize,
     },
-    /// A native narrow payload ended in a partial element.
-    #[error("{op} got {bytes} bytes, which is not a whole number of {element_bytes}-byte elements")]
-    InvalidByteLength {
-        /// The runtime entry point that refused.
-        op: &'static str,
-        /// Length of the payload, in bytes.
-        bytes: usize,
-        /// Bytes per element of the buffer.
-        element_bytes: usize,
-    },
     /// A kernel parameter's bound address (its buffer's plus the binding offset) is not a multiple of the
     /// device's binding alignment, which the kernel bodies' aligned group reads assume (POOT-1572).
     #[error("{op} binds slot {slot} at device address {address:#x}, not {alignment}-byte aligned")]
@@ -194,29 +164,6 @@ pub enum RocmError {
         /// The kernel's kernarg segment size, in bytes.
         segment: usize,
     },
-    /// The queue's packet-ring memory and host-link facts could not be validated into a safe
-    /// publication contract.
-    #[error(transparent)]
-    QueuePublication(#[from] QueuePublicationError),
-    /// Card 333 PCIe receipt path: the selected GPU agent reports the APU memory property.
-    #[error("GPU agent is an APU; discrete PCIe device-ring receipt requires a non-APU agent")]
-    ApuNotDiscrete,
-    /// Card 333 PCIe receipt path: no CPU agent was visible for CPU-to-GPU link classification.
-    #[error("no CPU agent found for PCIe host-link classification")]
-    NoCpuAgent,
-    /// Card 333 PCIe receipt path: the CPU-to-GPU pool path is not a PCIe link.
-    #[error(
-        "CPU-to-GPU memory-pool link is not PCIe (num_hops={num_hops}, link_types={link_types:?})"
-    )]
-    HostLinkNotPcie {
-        /// Number of hops on the CPU-to-GPU pool path.
-        num_hops: u32,
-        /// HSA link-info type of each hop; none was PCIe.
-        link_types: Vec<u32>,
-    },
-    /// Card 333 PCIe receipt path: ROCr rejected device-memory queue creation (often Large BAR).
-    #[error("device-memory AQL ring queue creation failed: {0}")]
-    DeviceRingQueueCreate(HsaStatus),
 }
 
 /// What the device reported when it was lost, as ROCr delivered it to the queue error callback or the

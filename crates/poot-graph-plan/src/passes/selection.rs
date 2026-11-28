@@ -483,8 +483,17 @@ fn composite(g: &Graph, root: &Eqn, op: OpKind, inputs: Vec<Operand>) -> Option<
 
 #[cfg(test)]
 mod tests {
+    /// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+    fn compiled(g: &poot_graph_ir::Graph) -> Result<poot_graph_ir::Graph, crate::CompileError> {
+        crate::test_support::compiled_graph(
+            g,
+            poot_target::Backend::SpirvVulkan,
+            &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+            poot_graph_ir::MatmulPrecision::Exact,
+        )
+    }
+
     use super::*;
-    use crate::passes::passes_without_target;
     use poot_eval::{EvalOptions, Value, eval};
     use poot_graph_ir::test_support::block_top_k::{grid_scores, reference_row};
     use poot_graph_ir::test_support::selected_attention::{Case, cases};
@@ -546,7 +555,7 @@ mod tests {
     fn the_block_selection_composition_is_formed_into_the_op() {
         let (traced, inputs) = selection_graph();
         assert_eq!(count(&traced, |op| matches!(op, OpKind::BlockTopK(_))), 0);
-        let formed = passes_without_target(&traced).unwrap();
+        let formed = compiled(&traced).unwrap();
         let ops: Vec<_> = formed
             .eqns()
             .iter()
@@ -609,7 +618,8 @@ mod tests {
         assert_eq!(edit.eqns_mut()[at].op, OpKind::Binary(BinOp::Mul));
         edit.eqns_mut()[at].op = OpKind::Binary(BinOp::Add);
         let near_miss = edit.commit().unwrap();
-        let formed = passes_without_target(&near_miss).unwrap();
+        // The near-miss chain casts F32 to I32, which no target lowers, so this row reads the pass itself.
+        let formed = form_selection(&near_miss).unwrap();
         assert_eq!(count(&formed, |op| matches!(op, OpKind::BlockTopK(_))), 0);
         assert!(count(&formed, |op| matches!(op, OpKind::ArgTopK { .. })) > 0);
     }
@@ -695,7 +705,7 @@ mod tests {
     fn the_selected_attention_composition_is_formed_into_the_op() {
         for case in cases() {
             let (traced, inputs) = attention_graph(&case);
-            let formed = passes_without_target(&traced).unwrap();
+            let formed = compiled(&traced).unwrap();
             let attrs: Vec<_> = formed
                 .eqns()
                 .iter()
@@ -746,7 +756,7 @@ mod tests {
             .expect("the mask takes the larger of the selected and the tail blocks");
         max.op = OpKind::Binary(BinOp::Add);
         let near_miss = edit.commit().unwrap();
-        let formed = passes_without_target(&near_miss).unwrap();
+        let formed = compiled(&near_miss).unwrap();
         assert_eq!(
             count(&formed, |op| matches!(op, OpKind::SelectedAttention(_))),
             0
@@ -840,7 +850,7 @@ mod tests {
         for masked in [false, true] {
             let (traced, inputs) = rank_graph(masked);
             assert!(stable_ranks(&traced).is_empty());
-            let formed = passes_without_target(&traced).unwrap();
+            let formed = compiled(&traced).unwrap();
             assert_eq!(stable_ranks(&formed), [StableRankAttrs { masked }]);
             assert_eq!(
                 count(&formed, |op| matches!(op, OpKind::Reduce { .. })),
@@ -881,7 +891,7 @@ mod tests {
             ("canonicalization", drop_canonicalization),
         ] {
             let near_miss = edit.commit().unwrap();
-            let formed = passes_without_target(&near_miss).unwrap();
+            let formed = compiled(&near_miss).unwrap();
             assert!(stable_ranks(&formed).is_empty(), "{what}: formed");
         }
     }

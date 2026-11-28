@@ -21,9 +21,7 @@ test-support = []
 ash.workspace = true
 poot-target.workspace = true
 thiserror.workspace = true
-# `poot-codegen` and `poot-kernel-ir` are the library's own: its context, kernel and error types name them. The
-# `poot-vulkan-check` binary also uses them to compile poot's `add` kernel and check it against the CPU oracle
-# (spec 133 Verification).
+# `poot-codegen` and `poot-kernel-ir` are the library's own: its context, kernel and error types name them.
 poot-codegen.workspace = true
 poot-kernel-ir.workspace = true
 poot-runtime-common.workspace = true
@@ -33,10 +31,6 @@ poot-kernel-ir = { workspace = true, features = ["test-support"] }
 poot-test-util.workspace = true
 # `device_skip`: a device test that finds no device skips, or fails when the lane requires the backend.
 poot-runtime-common = { workspace = true, features = ["test-support"] }
-
-[[bin]]
-name = "poot-vulkan-check"
-path = "src/bin/poot_vulkan_check.rs"
 
 [lints]
 workspace = true

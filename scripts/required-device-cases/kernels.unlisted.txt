@@ -1,411 +1,85 @@
 # Deliberately unlisted rows of `just test-device-kernels`, one per line: binary_id<TAB>test_name<TAB>reason.
 # A row the lane runs and passes that is in neither kernels.txt nor here fails scripts/check-required-cases.py;
 # a row that prints a skip report fails whether listed or not. Sorted in canonical (LC_ALL=C) order; every row must run in the lane or the gate fails.
-poot-kernelgen	attention::tests::a_spec_outside_the_generators_contract_is_a_typed_error	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	attention::tests::a_walk_outside_the_clusters_contract_is_a_typed_error	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::dense::tests::a_narrow_stored_activation_and_a_narrowed_store_match_the_f32_body	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::dense::tests::the_dense_tiled_body_matches_a_host_product_at_every_planned_tiling	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::fit::tests::an_underdetermined_corpus_gives_no_fit	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::fit::tests::the_fit_recovers_the_ratios_the_times_were_made_with	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::gemv_cost::tests::a_deeper_pipeline_rotates_its_carried_runs_each_trip	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::gemv_cost::tests::a_second_row_repeats_the_weight_loads_but_not_the_activation_read	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::gemv_cost::tests::a_warps_lines_follow_how_its_lanes_share_rows	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_compiled_selection_takes_the_cheapest_candidate_that_holds	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_contraction_below_the_device_takes_the_cheapest_lane_step	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_fragment_round_stages_whole_requests_of_every_operand_row	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_fragment_tile_of_one_wave_loses_to_the_exact_tiling	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_grouped_contraction_is_selected_at_the_block_its_grouping_takes	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_grouping_with_few_rows_per_expert_takes_a_short_block	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_long_prefill_takes_the_widest_tile	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_packed_expert_round_stays_within_the_lanes_held_registers	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_shape_no_whole_round_holds_stages_one_fragment_step	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::a_tie_between_exact_and_narrowed_stays_exact	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::compile_feedback_weighs_a_tiling_the_held_share_refuses	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::every_tiled_contraction_has_a_probe	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::grouped_rows_count_whole_tiles_per_bucket	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::rows_expected_to_touch_fewer_buckets_than_they_have	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::the_candidates_are_the_tilings_the_device_runs	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::the_comparison_is_for_grouped_rows_on_a_device_that_tiles_them	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::the_gemv_beats_a_matrix_unit_at_one_row_and_loses_at_many	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::the_gemv_gives_way_to_the_grouping_where_the_rows_share_their_experts	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tests::the_matrix_units_rate_discounts_the_fragment_multiply	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tiled::tests::a_round_holds_the_reads_its_decode_uses	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	contraction::tiled::tests::a_split_moves_the_reads_ahead_and_keeps_their_uses	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::a_run_declared_more_aligned_than_its_start_is_refused	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::an_aligned_run_reads_only_its_words	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::reads_a_full_word_at_a_word_boundary	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::reads_spanning_a_word_boundary	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::reads_the_last_bit_of_a_word_without_touching_the_guard	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::reads_within_one_word	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	emit::tests::windows_equal_the_scalar_read_at_every_start_bit	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fp8::tests::pack_round_trips_every_finite_code_and_zeroes_padding	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fp8::tests::unpack_matches_the_scalar_decode_for_every_byte_and_row_width	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::a_narrowed_row_output_is_stored_rounded_once	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::fused_row_kernels_emit_valid_nvptx	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::fused_row_parallel_matches_serial_rmsnorm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::fused_row_parallel_matches_serial_softmax	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::fused_row_rmsnorm_multi_row	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::fused_row_rmsnorm_one_pass	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::fused_row_softmax_two_reductions	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::pointwise_size_bounds_a_packed_lane_region	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::pointwise_size_bounds_every_ops_generated_body	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	fused::tests::row_size_bounds_the_generated_row_bodies	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::broadcast_eff_strides_multi_axis_zeroed	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::broadcast_eff_strides_rank_promotion	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::broadcast_eff_strides_same_rank_no_broadcast_is_contiguous	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::broadcast_eff_strides_single_axis_zeroed	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::row_major_strides_contiguous	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::view_eff_strides_contiguous_matches_broadcast_eff_strides	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	helpers::stride_tests::view_eff_strides_transposed_layout_is_not_row_major	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_gemv_refuses_a_narrowed_precision	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_gemv_with_rows_and_depth_matches_reference_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_launch_whose_rows_straddle_a_block_computes_nan	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_narrowed_packed_contraction_rounds_the_decoded_weight_and_the_activation	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_tiled_packed_contraction_applies_its_epilogue_once_to_each_completed_sum	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_two_byte_aligned_run_reads_its_span_plus_one_word	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_vector_activation_read_matches_the_scalar_read_bit_for_bit	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::a_vector_activation_read_over_a_partial_group_run_is_refused	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::an_aligned_run_reads_exactly_its_span	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_bodies_compile_for_spirv_nvptx_and_amdgcn	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_gemv_epilogue_is_applied_once_to_the_completed_sum	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_gemv_matches_reference_blocks_1_and_2	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_gemv_matches_reference_blocks_1_and_2_kquant	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_wgpu_kquant	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_and_kquant_bodies_compile_for_spirv_nvptx_and_amdgcn	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_folded_grid_matches_reference_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_folded_grid_padding_workgroups_stay_in_bounds	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_matches_reference_aligned_and_ragged	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_matches_reference_aligned_and_ragged_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::every_format_gemv_is_bit_identical_after_static_alignment	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::rows_and_depth_do_not_change_a_rows_sum	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::runs_over_a_piecewise_layout_decode_like_the_reference	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::contraction_tests::runs_over_a_piecewise_layout_decode_like_the_reference_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::decode_plan::tests::a_count_that_does_not_factor_over_the_digits_has_no_constant_offsets	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::decode_plan::tests::a_piecewise_layout_shares_run_offsets_only_where_every_segment_agrees	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::decode_plan::tests::a_run_moves_the_bit_offset_by_constants_over_the_digits	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::decode_plan::tests::a_run_of_field_bits_equals_the_scalar_read_of_each_element	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::decode_plan::tests::the_shift_formats_decode_in_the_emitted_kernel_as_the_plan_decodes	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_decode_tests::bf16_matches_scalar_on_the_admitted_domain	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_decode_tests::e2m1_matches_scalar_for_all_16_codes	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_decode_tests::e4m3fn_matches_scalar_on_the_admitted_domain	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_decode_tests::e8m0_matches_scalar_on_the_admitted_domain	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_decode_tests::f16_matches_scalar_on_the_admitted_domain	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_decode_tests::f32_is_an_identity_bitcast	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_shift_tests::a_planar_gemv_is_bit_identical_after_sharing_its_scale	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_shift_tests::a_planar_run_decodes_its_scale_once	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_shift_tests::float_shift_decode_matches_scalar_on_the_admitted_domain	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::float_shift_tests::rows_and_depth_do_not_change_a_planar_rows_sum	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::a_folded_tiled_grid_equals_the_unfolded_one	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::a_tile_whose_rows_skip_an_expert_reads_each_rows_own_slab	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::an_invalid_expert_id_makes_only_its_row_nan	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::dense_rows_match_the_per_row_expert_product	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::extreme_e8m0_scales_propagate_like_the_oracle	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::one_hot_rows_equal_the_selected_experts_decoded_column	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::indexed::tests::the_gate_weighting_epilogue_scales_each_rows_completed_sum	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::kernel::tile_size_tests::a_tiled_schedule_refuses_only_a_zero_tile	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::planar_contraction_tests::contraction_gemv_matches_reference_for_every_planar_format	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::planar_contraction_tests::contraction_tiled_matches_reference_at_the_planned_geometries	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::planar_contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged_for_every_planar_format	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::planar_contraction_tests::contraction_tiled_matches_reference_for_every_planar_format	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::a_gemv_with_rows_and_depth_matches_reference_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::a_tiled_packed_contraction_applies_its_epilogue_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_rocm_kquant	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::contraction_matches_reference_for_every_planar_format_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::contraction_tiled_matches_reference_aligned_and_ragged_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::contraction_tiled_matches_reference_block_diagonal_ragged_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::row_gather_matches_decode_blocks_rows_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::row_gather_matches_decode_blocks_rows_on_rocm_kquant	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::rocm_tests::runs_over_a_piecewise_layout_decode_like_the_reference_on_rocm	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_index_width_tests::the_row_gather_offset_chain_is_64_bit_where_the_backend_is	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_addresses_a_block_past_u32_bits_at_its_true_word	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_bodies_compile_for_amdgcn	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_bodies_compile_for_kquant_amdgcn	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_bodies_compile_for_kquant_spirv_and_nvptx	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_bodies_compile_for_spirv_and_nvptx	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_matches_decode_blocks_rows_for_every_block32_format	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_matches_decode_blocks_rows_for_every_kquant_format	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_matches_decode_blocks_rows_on_wgpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	packed::row_gather_tests::row_gather_matches_decode_blocks_rows_on_wgpu_kquant	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	precision::tests::a_staged_operand_is_rounded_once_and_narrowed_exactly	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	precision::tests::the_sweep_bodies_find_no_mismatch_on_the_interpreter	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	reduce::tests::array_sum_probe_emits_valid_nvptx	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	reduce::tests::array_sum_probe_rejected_on_spirv	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	reduce::tests::reduce_last_lds_emits_valid_nvptx	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	reduce::tests::reduce_last_lds_parallel	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	register_budget::only_a_body_the_generator_unrolled_carries_the_no_unroll_metadata	kernelgen unit row on emitted LLVM IR text; no toolchain or device, runs whole with the package in just test
-poot-kernelgen	request::tests::a_body_budget_takes_exactly_its_limits_and_refuses_the_next_reservation	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::a_body_over_the_limits_is_refused_after_generation_when_its_request_cannot_be_sized	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::a_dense_contraction_over_an_unread_weight_storage_is_unsupported	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::a_fused_region_over_the_body_limits_is_refused_before_generation	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::a_grid_the_serializer_refuses_is_its_own_typed_error	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::a_request_the_aie_abi_cannot_bind_is_refused	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::a_serialized_body_over_the_limits_is_refused	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::an_op_without_a_contract_has_no_aie_schedule	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::dense_contraction_bodies_read_a_packed_f16_weight_as_its_decoded_values	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::display_labels_name_the_family_form_and_dense_gemv_shape	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::epilogue_bodies_read_a_packed_bf16_bias_as_its_widened_values	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_aie_reduction_and_gather_schedules_compute_what_the_grid_bodies_compute	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_aie_row_schedule_is_the_one_lane_body_and_agrees_with_the_cooperative_one	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_aie_schedule_computes_what_the_grid_body_computes	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_aie_schedule_states_its_iteration_space_bindings_and_contract	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_attn_gemv_grid_covers_every_output_row_of_the_batch	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	request::tests::the_dense_gemv_matches_a_host_dot_product_in_every_lane_and_launch	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	synchronization::tests::global_atomic_add_counter_sums_across_threads	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	synchronization::tests::global_atomic_add_counter_validates_as_spirv	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	synchronization::tests::workgroup_compare_exchange_compiles_to_ptx_and_rejects_spirv	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	synchronization::tests::workgroup_local_atomic_compiles_to_both_backends	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	synchronization::tests::workgroup_local_atomic_is_ordered_at_workgroup_scope	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	vec4_probe::vec4_add_splat_validates_and_matches_cpu	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen	wmma::tests::wmma_loadlds_nvptx	kernelgen unit row (emitters, plans, refusals); runs whole with the package, no named device case
-poot-kernelgen::block_top_k	a_block_count_no_count_width_holds_is_refused	kernelgen `block_top_k` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::block_top_k	a_lane_at_the_widest_count_of_its_width_does_not_carry	kernelgen `block_top_k` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::block_top_k	an_awkward_block_count_selects_what_the_definition_selects	kernelgen `block_top_k` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::block_top_k	the_kernel_lowers_to_spirv_and_ptx	kernelgen `block_top_k` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::block_top_k	the_kernel_selects_at_16384_32768_and_65536_blocks	kernelgen `block_top_k` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::block_top_k	the_kernel_selects_what_the_definition_selects	kernelgen `block_top_k` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::compile_only_fixtures	every_compile_only_fixture_has_a_staging_test	kernelgen `compile_only_fixtures` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::coopmat_dispatch_probe	coopmat_tile_dispatches_and_matches_cpu_on_radv	kernelgen `coopmat_dispatch_probe` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_bf16_cast	amdgcn_f32_to_bf16_keeps_nan	kernelgen `emit_bf16_cast` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_bf16_cast	amdgcn_f32_to_bf16_still_rounds_to_nearest_even	kernelgen `emit_bf16_cast` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	a_malformed_body_is_a_typed_error_on_every_target	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	a_two_byte_select_is_one_llvm_select_over_the_stored_type	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	add_amdgcn_shape	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	add_nvptx_shape	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	add_spirv_shape	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	aie_rejects_bf16_by_name	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	aie_rejects_thread_index_by_name	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	compile_rejects_a_malformed_body_before_running_a_tool	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	coopmat_tile_emits_real_builtin_calls	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	e4m3fn_software_encode_is_target_neutral_ir	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	exact_i32_pointwise_emits_integer_arithmetic_and_unsigned_comparison	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	exp_aie_emits_software_exp	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	exp_amdgcn_emits_llvm_exp	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	gemv_loop_aie_shape	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	vadd_loop_aie_shape	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	wmma_amdgcn_emits_wmma_intrinsic	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	wmma_dtype_target_mismatch_is_typed_error	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	wmma_dtype_tile_mismatch_is_typed_error	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	wmma_tile_is_one_body_lowered_on_every_target	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_golden_ir	wmma_unsupported_amd_family_is_typed_error	kernelgen `emit_golden_ir` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::emit_nvptx	emit_nvptx_kernel_set	kernelgen `emit_nvptx` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::expert_group_interp	a_grouped_contraction_writes_each_rows_own_product_and_an_invalid_id_stays_a_nan_row	kernelgen `expert_group_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::expert_group_interp	an_invalid_expert_id_lands_in_the_last_bucket_and_is_never_dropped	kernelgen `expert_group_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::expert_group_interp	the_grouping_pads_each_experts_rows_to_whole_tiles	kernelgen `expert_group_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::f16_matmul_probe	f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv	kernelgen `f16_matmul_probe` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_causal_mask_is_the_additive_mask_of_its_positions	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_causal_row_at_a_negative_position_sees_the_first_key	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_causal_row_never_reads_a_key_it_cannot_see	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_causal_row_under_split_kv_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_folded_grid_covers_every_row_once	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_live_bound_never_reads_the_poisoned_tail	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_narrowed_attention_rounds_its_operands	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_paged_key_equals_the_dense_kernel_over_its_gathered_views	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_paged_split_kv_with_a_live_bound_never_reads_past_the_length	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_poisoned_scratch_with_trailing_empty_splits_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_prefill_split_into_runs_of_rows_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_row_with_no_visible_key_is_nan_and_its_neighbours_are_not	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_run_of_rows_outside_the_grid_is_a_typed_error	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_sink_joins_the_softmax_and_no_value_sum	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_sink_row_with_no_visible_key_is_zero	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_sink_under_split_kv_is_counted_once	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_split_key_with_a_narrower_value_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_split_launch_past_the_grid_is_a_typed_refusal	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_split_precision_has_no_tiled_schedule	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_split_row_with_no_visible_key_is_nan_and_its_neighbour_is_not	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_split_whose_keys_are_all_masked_weighs_zero	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_streaming_or_split_attention_refuses_a_narrowed_precision	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_tiled_prefill_into_a_cache_never_reads_a_key_no_row_sees	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_tiled_prefill_matches_the_reference_and_the_streaming_kernel	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_tiled_prefill_reads_its_keys_and_values_through_a_two_byte_lane	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_tiled_sink_and_softcap_match_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_tiled_split_or_paged_key_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_tiling_that_does_not_fit_the_block_is_a_typed_error	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_true_inf_mask_and_idle_lanes_do_not_make_nan	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	a_window_is_partitioned_not_the_cache	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	an_out_of_range_live_length_is_safe_and_selects_what_the_decomposition_selects	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	batched_decode_reads_each_rows_own_operands	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	decode_over_ragged_clusters_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	every_key_is_read_once_per_workgroup_whatever_the_group_size	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	every_lane_of_a_cluster_scores_alike	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	every_tiling_of_a_prefill_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	more_splits_than_keys_is_a_typed_error	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	no_published_split_is_an_empty_share	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	per_head_mask_reads_each_heads_plane	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	prefill_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	softcapped_prefill_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	split_kv_decode_matches_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	the_clustered_body_matches_the_reference_across_the_matrix	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	the_combine_reads_only_the_splits_stage_one_published	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	the_partition_does_not_depend_on_the_cache_capacity	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	the_walk_keeps_its_state_in_registers	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::flash_interp	tiled_runs_empty_rows_and_padded_queries_match_the_reference	kernelgen `flash_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::fragment_lds_probe	fragment_probes_match_the_host_reference_on_rocm	kernelgen `fragment_lds_probe` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::fragment_lds_probe	fragment_probes_match_the_host_reference_on_vulkan	kernelgen `fragment_lds_probe` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::fused_row_interp	a_row_kernel_whose_result_is_a_per_row_scalar_reduces_the_full_row	kernelgen `fused_row_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::fused_row_interp	a_row_kernel_writes_a_per_row_scale_and_two_rows_in_one_pass	kernelgen `fused_row_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::fused_row_interp	fused_row_parallel_folded_grid_covers_every_row	kernelgen `fused_row_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::fused_row_interp	fused_row_reads_a_packed_bf16_leaf_as_its_widened_values	kernelgen `fused_row_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::gemv_index_width	a_narrowed_body_runs_32_bit_index_math_on_nvptx	kernelgen `gemv_index_width` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::gemv_index_width	amdgpu_refuses_a_narrowed_body_by_name	kernelgen `gemv_index_width` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::gemv_index_width	the_gemv_states_its_index_bound_only_where_it_forms_every_index_itself	kernelgen `gemv_index_width` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::gemv_rows_depth	dense_rows_and_depth_do_not_change_a_rows_sum	kernelgen `gemv_rows_depth` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::gemv_vector_activation	a_dense_vector_activation_read_matches_the_scalar_read_bit_for_bit	kernelgen `gemv_vector_activation` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::gemv_vector_activation	nvptx_lowers_the_vector_activation_read_to_v4_loads	kernelgen `gemv_vector_activation` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::index_cast_interp	a_cast_step_converts_an_i32_leaf_to_the_nearest_f32	kernelgen `index_cast_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::index_cast_interp	an_exact_i32_chain_then_a_cast_then_float_arithmetic_is_one_region	kernelgen `index_cast_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::indexed_interp	an_f16_packed_indexed_weight_is_refused_by_name	kernelgen `indexed_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::indexed_interp	an_invalid_expert_id_is_a_nan_row_and_never_an_out_of_range_read	kernelgen `indexed_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::indexed_interp	indexed_gemv_rows_and_depth_do_not_change_a_sum	kernelgen `indexed_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	a_layout_past_its_source_is_refused	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	a_two_byte_float_is_only_ever_a_select_branch	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	concat_family_rejects_zero_inputs	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	float_region_rejects_a_cast_of_a_float_operand_and_mixed_arithmetic	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	float_region_rejects_an_i32_leaf_outside_a_select_condition	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	fused_family_rejects_leaf_count_mismatch_and_zero_width	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	movement_family_rejects_rank_and_count_mismatches	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::kernelgen_error_families	rope_family_rejects_zero_rank_and_odd_rot	kernelgen `kernelgen_error_families` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	add_lowers_to_amdgpu	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	add_lowers_to_spirv_and_ptx	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	add_spirv_validates	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	amd_wmma_bf16_tile_lowers_to_the_bf16_intrinsic	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	concurrent_same_body_compiles_do_not_corrupt_the_shared_artifact	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	coopmat_tile_spirv_validates	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	e4m3fn_software_conversion_lowers_on_all_gpu_targets	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	exact_i32_arithmetic_lowers_without_float_conversion	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	fence_lowers_to_amdgpu_both_scopes	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	generated_pointwise_and_batched_tiled_bodies_lower_on_every_gpu_target	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	matrix_work_under_a_lane_varying_branch_is_refused_before_codegen	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	second_amd_target_follows_mach	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	swapped_matrix_operands_are_refused_before_codegen	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::llc	whole_subgroup_selection_lowers_to_valid_spirv	kernelgen `llc` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::operand_precision_interp	a_weight_stored_in_the_fragment_dtype_enters_once	kernelgen `operand_precision_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::operand_precision_interp	an_indexed_gemv_refuses_a_narrowed_precision	kernelgen `operand_precision_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::operand_precision_interp	staged_narrow_values_are_bit_identical_to_the_oracles_round_to_nearest_even	kernelgen `operand_precision_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::operand_precision_interp	the_scalar_contraction_bodies_equal_the_exact_host_product	kernelgen `operand_precision_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::operand_precision_interp	the_tiled_gemm_equals_the_host_product_over_the_declared_terms	kernelgen `operand_precision_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::packed_contraction_movement	a_windowed_scatter_composes_to_the_whole_output	kernelgen `packed_contraction_movement` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::packed_contraction_movement	every_op_matches_the_reference_on_every_storage	kernelgen `packed_contraction_movement` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::packed_contraction_movement	fp8_special_encodings_move_as_raw_bits_and_decode_like_dense_movement	kernelgen `packed_contraction_movement` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::packed_contraction_movement	malformed_requests_are_typed_refusals	kernelgen `packed_contraction_movement` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::packed_contraction_movement	the_movement_bank_matches_the_reference_on_rocm	kernelgen `packed_contraction_movement` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::pointwise_one_step	a_binary_op_broadcasts_and_reads_a_view_with_an_offset	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	a_scalar_literal_is_an_inline_operand	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	a_two_byte_float_step_computes_in_f32_and_rounds_back	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	a_unary_op_reads_a_transposed_view	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	contiguous_layouts_generate_the_plain_body	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	mixed_width_operands_are_refused	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	the_2d_grid_fold_covers_every_element	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::pointwise_one_step	unary_math_ops_match_the_host	kernelgen interpreter row (a generated body run on the reference interpreter); runs whole with the package, no named device case
-poot-kernelgen::rope_interp	rope_body_interprets_to_reference_full	kernelgen `rope_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::rope_interp	rope_body_interprets_to_reference_partial	kernelgen `rope_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	attention_decode_validates_and_matches_cpu	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	attention_prefill_validates_and_matches_cpu	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	attn_scores_v_gemv_lds_matches_naive_batched_matmul	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	batched_dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	binary_mul	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	binary_scalar_add	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	broadcast_bias_and_colvec	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	cross_block_fence_spin_wait_coop_compiles_to_ptx	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	dense_tiled_validates_and_matches_cpu_matmul	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	dyn_update_slice_writes_slot	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	epilogue_bodies_compile_to_valid_spirv_and_nvptx	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	every_hot_synthesized_kernel_validates_as_spirv	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	fence_rejects_on_aiecore	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	fence_validates_as_spirv_both_scopes	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	fused_chain_with_broadcast_and_literal	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	fused_swiglu_chain	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	gather_axis0_embedding	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	indexed_bodies_compile_to_valid_spirv_and_nvptx	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	lds_workgroup_sum_probe	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	matmul_bias_epilogue	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	matmul_epilogue_chain_matches_cpu	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	matmul_gemv_and_batched	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	reduce_sum_and_max	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	scatter_update_writes_mapped_rows_keeps_rest	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	synthesized_kernels_compile_to_valid_ptx	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	unary_neg	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	workgroup_fence_spin_wait_compiles_to_ptx	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::run	workgroup_fence_spin_wait_dispatches_on_radv	kernelgen `run` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::scan	a_split_adds_its_barriers_and_an_unsplit_launch_has_none	kernelgen `scan` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::scan	one_launch_matches_the_reference	kernelgen `scan` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::scan	the_body_does_not_grow_with_the_sequence_and_obeys_its_limit	kernelgen `scan` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::select_interp	a_folded_float_select_covers_every_element_once	kernelgen `select_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::select_interp	float_select_equals_the_hand_written_words	kernelgen `select_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::select_interp	i32_select_takes_the_true_branch_for_any_nonzero_word	kernelgen `select_interp` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	a_padded_cache_and_a_stray_id_read_no_key_past_the_stored_extent	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	a_step_of_clusters_may_cross_a_block	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	a_wide_head_equals_the_reference	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	an_id_naming_a_future_block_reads_no_key_after_the_query	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	the_kernel_attends_over_exactly_the_selected_blocks	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	the_kernel_lowers_to_spirv_and_ptx	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::selected_attention	the_walk_serves_every_group_size_and_head_width	kernelgen `selected_attention` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::stable_rank	an_extent_no_rank_can_name_is_refused	kernelgen `stable_rank` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::stable_rank	rows_are_independent	kernelgen `stable_rank` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::stable_rank	the_kernel_lowers_to_spirv_and_ptx	kernelgen `stable_rank` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::stable_rank	the_kernel_ranks_what_the_definition_ranks	kernelgen `stable_rank` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::stable_rank	the_masked_kernel_ranks_what_the_definition_ranks	kernelgen `stable_rank` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-poot-kernelgen::stable_rank	the_spec_names_its_lanes_and_workgroup_memory	kernelgen `stable_rank` test binary (emit, interpreter or dispatch rows); the lane runs the package whole
-pootc::bin/pootc	normalize::tests::eliminates_a_provably_redundant_guard	pootc command-line row; the lane runs the package whole
-pootc::bin/pootc	normalize::tests::folds_ref_reborrow_alias	pootc command-line row; the lane runs the package whole
-pootc::bin/pootc	normalize::tests::leaves_a_guard_over_a_different_slice_alone	pootc command-line row; the lane runs the package whole
-pootc::bin/pootc	normalize::tests::leaves_a_guard_with_an_unguarded_extra_predecessor_alone	pootc command-line row; the lane runs the package whole
-pootc::bin/pootc	normalize::tests::leaves_value_loads_alone	pootc command-line row; the lane runs the package whole
-pootc::bin/pootc	publication_regressions::enabled::injected_publish_failure_rolls_back_exactly_and_cleans_private_directory	pootc command-line row; the lane runs the package whole
-pootc::bin/pootc	publication_regressions::enabled::injected_restore_failure_retains_named_recovery_data	pootc command-line row; the lane runs the package whole
-pootc::import_run	add_kernel_imported_from_mir_emits_ptx	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	add_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	assert_trap_reports_the_spirv_error_word_on_wgpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	barrier_in_branchy_loop_emits_valid_spirv	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	barrier_in_branchy_loop_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	committed_assets_match_their_kernel_sources	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	for_over_slice_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	from_bits_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	gumbel_select_nvptx_add_is_marked_no_contract_and_isa_guaranteed_unfused	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_argmax_chunk_and_combine_match_host_argmax	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_argmax_matches_host_argmax	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_atomic_add_sum_smoke_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_kernel_matches_kernelgen_reduce_last	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_lds_reduction_matches_kernelgen	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_random_uniform_matches_cpu_oracle	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_sample_gumbel_argmax_batched_matches_cpu_oracle	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_sample_topp_gumbel_argmax_batched_matches_cpu_oracle	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_sample_truncated_gumbel_argmax_batched_matches_cpu_oracle	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_tiled_gemm_masked_matches_reference	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	imported_tiled_gemm_matches_reference	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	llc_spin_depth4_and_reproducer	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	math_unary_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	matmul_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	nested_selection_emits_valid_spirv	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	rmsnorm_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	rowsum_for_loop_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	rowsum_inclusive_for_loop_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	rowsum_loop_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	scale_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	shape_generic_kernel_runs_any_shape_from_one_body	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	shape_generic_rmsnorm_runs_any_hidden_dim_from_one_body	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	softmax_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	workgroup_barrier_emits_valid_vulkan_spirv	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::import_run	workgroup_index_intrinsics_imported_and_run_on_gpu	pootc import-and-run row; the lane runs the package whole, evidence is the row's own assertion
-pootc::intrinsics_table	the_importer_recognizes_exactly_the_axis_functions_the_intrinsics_crate_exports	pootc importer contract row (the intrinsics table); runs whole with the package, no named device case
-pootc::macro_kernel	host_pass_wrapper_dispatches_using_the_bodys_real_trap_and_schema	pootc macro-kernel dispatch row; the lane runs the package whole
-pootc::macro_kernel	kernel_attribute_is_discovered_by_pootc	pootc macro-kernel dispatch row; the lane runs the package whole
-pootc::probe	a_declared_launch_is_the_launch_of_the_imported_body	pootc process-level contract row; the lane runs the package whole, evidence is the row's own assertion
-pootc::probe	backend_lowering_failure_exits_nonzero_and_publishes_nothing	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	concurrent_publishers_never_leave_mixed_artifact_sets	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	host_only_crate_succeeds_without_kernel_cache	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	invalid_output_directory_exits_nonzero_without_cache	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	late_host_output_failure_publishes_nothing_and_preserves_prior_set_byte_for_byte	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	mixed_valid_invalid_module_publishes_nothing	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	normal_binary_ignores_removed_publication_fault_environment_variables	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	rejection_fixtures_exit_nonzero_with_named_diagnostics_and_no_cache	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	requested_artifact_set_succeeds_and_is_complete	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	successful_host_only_reuse_clears_prior_owned_set	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	successful_reduced_set_reuse_removes_stale_entries_and_files	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	unusable_cache_destination_keeps_prior_state_and_publishes_no_artifacts	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
-pootc::probe	valid_kernel_import_only_succeeds_without_artifacts	pootc probe row (kernel set reduction and reuse); the lane runs the package whole
+poot-kernelgen	fused::tests::fused_row_parallel_matches_serial_rmsnorm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	fused::tests::fused_row_parallel_matches_serial_softmax	kernelgen unit dispatch row; no named device case
+poot-kernelgen	fused::tests::fused_row_rmsnorm_multi_row	kernelgen unit dispatch row; no named device case
+poot-kernelgen	fused::tests::fused_row_rmsnorm_one_pass	kernelgen unit dispatch row; no named device case
+poot-kernelgen	fused::tests::fused_row_softmax_two_reductions	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::a_gemv_with_rows_and_depth_matches_reference_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_wgpu_kquant	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::contraction_tiled_folded_grid_matches_reference_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::contraction_tiled_matches_reference_aligned_and_ragged_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::contraction_tiled_matches_reference_block_diagonal_ragged_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::contraction_tests::runs_over_a_piecewise_layout_decode_like_the_reference_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::a_gemv_with_rows_and_depth_matches_reference_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::a_tiled_packed_contraction_applies_its_epilogue_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::contraction_gemv_matches_reference_blocks_1_and_2_on_rocm_kquant	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::contraction_matches_reference_for_every_planar_format_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::contraction_tiled_matches_reference_aligned_and_ragged_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::contraction_tiled_matches_reference_block_diagonal_ragged_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::row_gather_matches_decode_blocks_rows_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::row_gather_matches_decode_blocks_rows_on_rocm_kquant	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::rocm_tests::runs_over_a_piecewise_layout_decode_like_the_reference_on_rocm	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::row_gather_tests::row_gather_matches_decode_blocks_rows_on_wgpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen	packed::row_gather_tests::row_gather_matches_decode_blocks_rows_on_wgpu_kquant	kernelgen unit dispatch row; no named device case
+poot-kernelgen	reduce::tests::reduce_last_lds_parallel	kernelgen unit dispatch row; no named device case
+poot-kernelgen	synchronization::tests::global_atomic_add_counter_sums_across_threads	kernelgen unit dispatch row; no named device case
+poot-kernelgen	vec4_probe::vec4_add_splat_validates_and_matches_cpu	kernelgen unit dispatch row; no named device case
+poot-kernelgen::coopmat_dispatch_probe	coopmat_tile_dispatches_and_matches_cpu_on_radv	kernelgen `coopmat_dispatch_probe` test binary dispatch row; no named device case
+poot-kernelgen::f16_matmul_probe	f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv	kernelgen `f16_matmul_probe` test binary dispatch row; no named device case
+poot-kernelgen::fragment_lds_probe	fragment_probes_match_the_host_reference_on_rocm	kernelgen `fragment_lds_probe` test binary dispatch row; no named device case
+poot-kernelgen::fragment_lds_probe	fragment_probes_match_the_host_reference_on_vulkan	kernelgen `fragment_lds_probe` test binary dispatch row; no named device case
+poot-kernelgen::packed_contraction_movement	the_movement_bank_matches_the_reference_on_rocm	kernelgen `packed_contraction_movement` test binary dispatch row; no named device case
+poot-kernelgen::run	attention_decode_validates_and_matches_cpu	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	attention_prefill_validates_and_matches_cpu	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	attn_scores_v_gemv_lds_matches_naive_batched_matmul	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	batched_dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	binary_mul	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	binary_scalar_add	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	broadcast_bias_and_colvec	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	dense_tiled_validates_and_matches_cpu_matmul	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	dyn_update_slice_writes_slot	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	fused_chain_with_broadcast_and_literal	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	fused_swiglu_chain	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	gather_axis0_embedding	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	lds_workgroup_sum_probe	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	matmul_bias_epilogue	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	matmul_epilogue_chain_matches_cpu	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	matmul_gemv_and_batched	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	reduce_sum_and_max	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	scatter_update_writes_mapped_rows_keeps_rest	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	unary_neg	kernelgen `run` test binary dispatch row; no named device case
+poot-kernelgen::run	workgroup_fence_spin_wait_dispatches_on_radv	kernelgen `run` test binary dispatch row; no named device case
+pootc::import_run	add_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	assert_trap_reports_the_spirv_error_word_on_wgpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	barrier_in_branchy_loop_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	for_over_slice_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	from_bits_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_argmax_chunk_and_combine_match_host_argmax	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_argmax_matches_host_argmax	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_atomic_add_sum_smoke_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_kernel_matches_kernelgen_reduce_last	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_lds_reduction_matches_kernelgen	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_random_uniform_matches_cpu_oracle	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_sample_gumbel_argmax_batched_matches_cpu_oracle	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_sample_topp_gumbel_argmax_batched_matches_cpu_oracle	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_sample_truncated_gumbel_argmax_batched_matches_cpu_oracle	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_tiled_gemm_masked_matches_reference	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	imported_tiled_gemm_matches_reference	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	llc_spin_depth4_and_reproducer	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	math_unary_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	matmul_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	rmsnorm_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	rowsum_for_loop_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	rowsum_inclusive_for_loop_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	rowsum_loop_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	scale_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	shape_generic_kernel_runs_any_shape_from_one_body	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	shape_generic_rmsnorm_runs_any_hidden_dim_from_one_body	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	softmax_kernel_imported_from_mir_runs_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::import_run	workgroup_index_intrinsics_imported_and_run_on_gpu	pootc import-and-run row; evidence is the row's own assertion
+pootc::macro_kernel	kernel_attribute_is_discovered_by_pootc	pootc macro-kernel dispatch row; no named device case

@@ -1,9 +1,7 @@
-use crate::aql::DeviceRingReceiptProvenance;
 use crate::bindings::{
-    HSA_AGENT_INFO_QUEUE_MAX_SIZE, HSA_AMD_AGENT_INFO_BDFID, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT,
-    HSA_AMD_AGENT_INFO_DOMAIN, HSA_AMD_LINK_INFO_TYPE_PCIE, HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS,
-    HSA_AMD_MEMORY_POOL_INFO_LOCATION, HSA_QUEUE_TYPE_MULTI, hsa_agent_t, hsa_amd_memory_pool_t,
-    hsa_queue_t, hsa_status_t,
+    HSA_AGENT_INFO_QUEUE_MAX_SIZE, HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT,
+    HSA_AMD_MEMORY_POOL_INFO_GLOBAL_FLAGS, HSA_AMD_MEMORY_POOL_INFO_LOCATION, hsa_agent_t,
+    hsa_amd_memory_pool_t, hsa_queue_t, hsa_status_t,
 };
 use crate::buffer::{Pool, RocmAlloc};
 use crate::context::{
@@ -12,22 +10,18 @@ use crate::context::{
 use crate::discovery::{
     GpuPicker, PoolState, agent_isa_name, agent_limits, agent_name, agent_vendor,
     agent_wavefront_size, amd_agent_is_apu, amd_agent_memory_avail, amd_agent_product_name,
-    amd_agent_u32_info, amd_pool_size, cpu_to_pool_link_types, enable_device_timing,
-    first_cpu_agent, runtime_version,
+    amd_agent_u32_info, amd_pool_size, enable_device_timing, runtime_version,
 };
 use crate::error::check;
 use crate::ffi::Hsa;
 use crate::host_memory::{host_available_bytes, unified_free_bytes};
 use crate::owner::{HsaRuntimeOwner, ResourceOwner};
 use crate::queue::{
-    DEVICE_RING_OVERRIDE_AT_FIRST_HSA_LOAD, QueueCreationPlan, QueueLayout, QueueProperties,
-    destroy_queue_reference, queue_error_callback, queue_request, validate_created_queue,
-    validate_queue_plan_provenance, watch_agent_faults,
+    QueueLayout, QueueProperties, destroy_queue_reference, queue_error_callback, queue_request,
+    refuse_device_memory_ring, validate_created_queue, watch_agent_faults,
 };
-use crate::replay::replay_graph_chunk_size;
 use crate::{
-    HsaStatus, QueueHostTarget, QueuePublicationContract, RocmBuffer, RocmContext,
-    RocmContextOptions, RocmError, bindings, publication,
+    HsaStatus, RocmBuffer, RocmContext, RocmContextOptions, RocmError, bindings, publication,
 };
 use poot_runtime_common::BufferRole;
 use poot_runtime_common::{checked_byte_range, checked_copy, checked_layout};
@@ -45,33 +39,10 @@ impl RocmContext {
         Self::new_with_options(RocmContextOptions::default())
     }
 
-    /// [`Self::new`] with an explicit [`RocmContextOptions`] (Card 548): the one
-    /// construction-time seam for the bounded-wait ceiling, never an environment read.
+    /// [`Self::new`] with an explicit [`RocmContextOptions`] (Card 548): the
+    /// one construction-time seam for the bounded-wait ceiling, never an environment read.
     pub fn new_with_options(options: RocmContextOptions) -> Result<Self, RocmError> {
-        Self::new_inner(QueueCreationPlan::SystemMemoryRing, options)
-    }
-
-    /// Receipt-only constructor: use ROCr's `HSA_ALLOCATE_QUEUE_DEV_MEM=1` device-memory packet ring,
-    /// create an ordinary MULTI queue, and retain a `PcieDeviceMemory` publication contract after
-    /// proving a non-APU agent and a CPU-to-GPU PCIe pool link.
-    ///
-    /// The process must be launched with `HSA_ALLOCATE_QUEUE_DEV_MEM=1` (ROCr reads it once at load) and
-    /// say so in `options.device_ring_override`; without it construction fails with
-    /// [`RocmError::QueueRingProvenanceConflict`]. The library does not set it: mutating the environment
-    /// can race other threads. Does not change production queue construction or Card 276 admission policy.
-    pub fn new_for_pcie_device_ring_publication_receipt(
-        options: RocmContextOptions,
-    ) -> Result<Self, RocmError> {
-        Self::new_inner(QueueCreationPlan::PcieDeviceMemoryRingReceipt, options)
-    }
-
-    pub(crate) fn new_inner(
-        plan: QueueCreationPlan,
-        options: RocmContextOptions,
-    ) -> Result<Self, RocmError> {
-        let override_now = options.device_ring_override.is_some();
-        let override_at_load = *DEVICE_RING_OVERRIDE_AT_FIRST_HSA_LOAD.get_or_init(|| override_now);
-        validate_queue_plan_provenance(plan, override_at_load, override_now)?;
+        refuse_device_memory_ring(options.device_ring_override)?;
         let hsa = Hsa::load()?;
 
         // hsa_init bumps the runtime's refcount; `RocmContext`'s Drop pairs it with shut_down on success,
@@ -200,66 +171,6 @@ impl RocmContext {
             ))?;
         }
 
-        let queue_ring_provenance = plan.provenance();
-        let (ring_memory, host_link, mut device_ring_receipt) = match plan {
-            QueueCreationPlan::SystemMemoryRing => {
-                // ROCr allocates an ordinary queue's ring in system memory; the provenance check above
-                // refused HSA_ALLOCATE_QUEUE_DEV_MEM, the one switch that moves it.
-                let (ring_memory, host_link) = plan.publication_facts();
-                (ring_memory, host_link, None)
-            }
-            QueueCreationPlan::PcieDeviceMemoryRingReceipt => {
-                // SAFETY: discovery contract (above).
-                if unsafe { amd_agent_is_apu(&hsa.funcs, gpu_agent)? } {
-                    return Err(RocmError::ApuNotDiscrete);
-                }
-                // SAFETY: discovery contract (above).
-                let cpu_agent =
-                    unsafe { first_cpu_agent(&hsa.funcs)? }.ok_or(RocmError::NoCpuAgent)?;
-                // SAFETY: discovery contract (above).
-                let (num_hops, link_types) =
-                    unsafe { cpu_to_pool_link_types(&hsa.funcs, cpu_agent, gpu_coarse_pool)? };
-                if !link_types.contains(&HSA_AMD_LINK_INFO_TYPE_PCIE) {
-                    return Err(RocmError::HostLinkNotPcie {
-                        num_hops,
-                        link_types,
-                    });
-                }
-                // ROCr's HSA_ALLOCATE_QUEUE_DEV_MEM=1 (set before hsa_init) selects
-                // HSA_AMD_QUEUE_CREATE_DEVICE_MEM_RING_BUF for ordinary MULTI/SINGLE creates.
-                let (ring_memory, host_link) = plan.publication_facts();
-                // SAFETY: discovery contract; BDFID and DOMAIN are `uint32_t` attributes.
-                let bdfid =
-                    unsafe { amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_BDFID) };
-                // SAFETY: as above.
-                let pci_domain =
-                    unsafe { amd_agent_u32_info(&hsa.funcs, gpu_agent, HSA_AMD_AGENT_INFO_DOMAIN) };
-                let product_name = product.clone().unwrap_or_else(|| name.clone());
-                let receipt = DeviceRingReceiptProvenance {
-                    allocate_queue_dev_mem: options.device_ring_override == Some(true),
-                    queue_api: "hsa_queue_create(MULTI) + HSA_ALLOCATE_QUEUE_DEV_MEM=1",
-                    queue_type_requested: HSA_QUEUE_TYPE_MULTI,
-                    queue_type_returned: 0,
-                    queue_features: 0,
-                    queue_size: 0,
-                    agent_name: name.clone(),
-                    product_name,
-                    isa_name: isa.clone(),
-                    bdfid,
-                    pci_domain,
-                    num_link_hops: num_hops,
-                    link_types,
-                    contract: QueuePublicationContract::HostCoherent,
-                };
-                (ring_memory, host_link, Some(receipt))
-            }
-        };
-
-        let queue_publication = publication::QueuePublication::validate(
-            ring_memory,
-            host_link,
-            QueueHostTarget::current(),
-        )?;
         let request = queue_request(max_size);
         let mut queue: *mut hsa_queue_t = std::ptr::null_mut();
         // Faults reach the context two ways. The queue error callback sees a queue ROCr inactivated
@@ -291,11 +202,6 @@ impl RocmContext {
             let _ = destroy_queue_reference(&mut queue, |acquired| unsafe {
                 (hsa.funcs.hsa_queue_destroy)(acquired)
             });
-            if matches!(plan, QueueCreationPlan::PcieDeviceMemoryRingReceipt) {
-                return Err(RocmError::DeviceRingQueueCreate(HsaStatus {
-                    code: create_status,
-                }));
-            }
             check(create_status)?;
         }
         if queue.is_null() {
@@ -331,23 +237,13 @@ impl RocmContext {
         } else {
             None
         };
-        if let Some(receipt) = device_ring_receipt.as_mut() {
-            receipt.queue_type_returned = q_layout.r#type;
-            receipt.queue_features = q_layout.features;
-            receipt.queue_size = q_layout.size;
-            receipt.contract = queue_publication.contract();
-        }
         info!(
-            publication = ?queue_publication.contract(),
-            plan = ?plan,
-            role = ?plan.role(),
-            provenance = ?queue_ring_provenance,
             requested_type = request.queue_type,
             requested_size = request.size,
             returned_type = actual.queue_type,
             returned_features = actual.features,
             returned_size = actual.size,
-            replay_batch_capacity = replay_graph_chunk_size(actual.size as u64),
+            replay_batch_capacity = publication::chunk_capacity(u64::from(actual.size)),
             "created HSA queue"
         );
 
@@ -380,10 +276,6 @@ impl RocmContext {
             coarse_pool: gpu_coarse_pool,
             memory_domain,
             queue,
-            queue_role: plan.role(),
-            queue_ring_provenance,
-            queue_publication,
-            device_ring_receipt,
             vram_total_bytes,
             unified_memory,
             compute_units,

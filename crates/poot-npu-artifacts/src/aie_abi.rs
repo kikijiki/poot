@@ -2,7 +2,7 @@
 //! and the faults in the recipe's wiring (POOT-664, POOT-1160). `poot-graph-plan` carries them as the typed cause
 //! of a refused region; the recipe that raises them is `poot-npu`'s.
 
-use poot_target::{AieTargetId, ArgAccess, ElementKind};
+use poot_target::{AieElement, AieTargetId, ArgAccess, ElementKind};
 
 /// A tile's body and the recipe do not describe the same region, or the recipe cannot be linked.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -68,9 +68,26 @@ pub enum AieAbiMismatch {
     /// The summed tile-local FIFO bytes of a tile overflow `u64`.
     #[error("the recipe's tile-local byte total overflows")]
     TileLocalOverflow,
+    /// A program has more steps than a recipe can say: a FIFO moves at most `u32::MAX` buffers in one
+    /// invocation.
+    #[error("{steps} steps are more than the u32::MAX buffers a FIFO moves per invocation")]
+    RunCount {
+        /// Steps of the program.
+        steps: u64,
+    },
     /// The recipe's wiring is not a region: see [`RecipeFault`].
     #[error("the link recipe is malformed: {0}")]
     Recipe(#[from] RecipeFault),
+    /// A tile of several steps was given no body for the later ones, or a tile of one step was given one.
+    #[error(
+        "tile {tile}: a program of {steps} steps has a carried body exactly when it has several"
+    )]
+    CarriedBody {
+        /// The tile.
+        tile: usize,
+        /// Steps the recipe has the tile run.
+        steps: u32,
+    },
     /// The tile bodies handed to the compiler are not one per recipe tile.
     #[error("the recipe has {tiles} tiles and {bodies} bodies were given")]
     BodyCount {
@@ -94,8 +111,8 @@ pub enum RecipeFault {
         /// The FIFO.
         fifo: usize,
     },
-    /// A FIFO is moved with a zero depth or zero elements.
-    #[error("FIFO {fifo} has a zero depth or zero elements")]
+    /// A FIFO is moved with a zero depth, zero elements or zero buffers per invocation.
+    #[error("FIFO {fifo} has a zero depth, zero elements or zero buffers per invocation")]
     Empty {
         /// The FIFO.
         fifo: usize,
@@ -134,20 +151,97 @@ pub enum RecipeFault {
         binding: usize,
         /// Elements the FIFO moves.
         elements: u64,
-        /// The element kind the FIFO moves.
-        element: ElementKind,
+        /// The element the FIFO moves.
+        element: AieElement,
     },
-    /// A host binding is not the host end of exactly one FIFO.
-    #[error("host binding {binding} is the host end of {fifos} FIFOs, not one")]
-    BindingStreams {
+    /// A FIFO buffer, or a run of consecutive elements one of its host ends moves, is not a whole number
+    /// of the data movers' transfer unit ([`poot_target::AIE_TRANSFER_BYTES`]).
+    #[error(
+        "FIFO {fifo}: a buffer or a host window does not move {element:?} elements in whole transfer units"
+    )]
+    Granularity {
+        /// The FIFO.
+        fifo: usize,
+        /// The element the FIFO moves.
+        element: AieElement,
+    },
+    /// A host end's DMA window reaches outside its binding (or overflows).
+    #[error(
+        "FIFO {fifo}: the window reaches outside host binding {binding} of {elements} elements"
+    )]
+    HostWindow {
+        /// The FIFO.
+        fifo: usize,
+        /// The binding it names.
+        binding: usize,
+        /// Elements the binding holds.
+        elements: u64,
+    },
+    /// A host binding is the host end of no FIFO.
+    #[error("host binding {binding} is the host end of no FIFO")]
+    UnboundBinding {
         /// The binding.
         binding: usize,
-        /// FIFOs that name it.
-        fifos: usize,
+    },
+    /// The windows that drain a written binding do not hold as many elements as it does: a part of the
+    /// result would never be written, or written twice.
+    #[error(
+        "written host binding {binding}: its windows drain {moved} elements; it holds {elements}"
+    )]
+    WrittenCoverage {
+        /// The binding.
+        binding: usize,
+        /// Elements its windows drain.
+        moved: u64,
+        /// Elements it holds.
+        elements: u64,
+    },
+    /// Two drains of a written binding, or two loops of one, write the same element: with as many
+    /// elements drained as the binding holds, another element is never written.
+    #[error("written host binding {binding}: element {element} is drained twice")]
+    WrittenOverlap {
+        /// The binding.
+        binding: usize,
+        /// One element that two drains share.
+        element: u64,
+    },
+    /// A tile port moves a number of buffers its tile's program cannot take: neither one (held for every
+    /// step) nor one per step, or a stream into a port the tile writes.
+    #[error(
+        "tile {tile} port {port}: {per_run} buffers per invocation for a program of {steps} steps"
+    )]
+    PortRate {
+        /// The tile.
+        tile: usize,
+        /// The port.
+        port: usize,
+        /// Buffers the port's FIFO moves per invocation.
+        per_run: u32,
+        /// Steps of the tile's program.
+        steps: u32,
+    },
+    /// A tile runs no step, or several with no port that takes a new buffer each step.
+    #[error("tile {tile} runs {steps} steps and no port of it is streamed")]
+    NothingStreamed {
+        /// The tile.
+        tile: usize,
+        /// Steps of the tile's program.
+        steps: u32,
     },
     /// A FIFO end names a tile or port the recipe does not have.
     #[error("FIFO {fifo} names tile {tile} port {port}, which the recipe does not have")]
     UnknownPort {
+        /// The FIFO.
+        fifo: usize,
+        /// The tile it names.
+        tile: usize,
+        /// The port it names.
+        port: usize,
+    },
+    /// A FIFO names a tile port that its tile wires to another FIFO: the array would have a stream nothing
+    /// takes.
+    #[error("FIFO {fifo} names tile {tile} port {port}, which the tile wires to another FIFO")]
+    StrayEnd {
         /// The FIFO.
         fifo: usize,
         /// The tile it names.

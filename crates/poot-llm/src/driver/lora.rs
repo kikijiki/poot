@@ -48,8 +48,16 @@ pub struct AdapterSpec {
 pub struct AdapterSet {
     /// The adapters of the set, in index order: `LoraIdx` 1 names the first.
     pub adapters: Vec<AdapterSpec>,
-    /// The identity of what the weights were read from.
-    pub source: AdapterSource,
+    /// The identity of what the weights were read from. Only the derived equality and hash read it: two sets that
+    /// differ in it alone are two generations.
+    source: AdapterSource,
+}
+
+impl AdapterSet {
+    /// The set of `adapters`, in index order, whose weights were read from `source`.
+    pub fn new(adapters: Vec<AdapterSpec>, source: AdapterSource) -> Self {
+        Self { adapters, source }
+    }
 }
 
 /// One admitted adapter-set generation. Driver-issued and never reused.

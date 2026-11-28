@@ -10,6 +10,7 @@ use crate::Views;
 use crate::kernel_mapping::{
     check_widening_step, float_region_leaf_storage, map_fused_op, narrowing_store_op,
 };
+use crate::npu::NpuLowering;
 use crate::planner::{GraphTables, OutputBuffer, PlanCtx, StorageDtypes};
 use crate::predicates::{
     is_batched_tileable_matmul_in, is_decode_attn_gemv_in, is_tileable_matmul_in, lds_gemv_width,
@@ -17,7 +18,7 @@ use crate::predicates::{
 };
 use crate::refusal::{FusedStepGap, Site};
 use poot_graph_ir::{FragmentDtype, LocalId, OperandPrecision};
-use poot_target::{Backend, DeviceCaps};
+use poot_target::{AieCaps, AieTargetId, Backend, DeviceCaps};
 
 /// The launch of a `Tiled` contraction of `tiles` workgroups of `tile * tile` threads: the tiles laid out on the X
 /// extent, or, above `caps.max_grid[0]`, folded onto a 2-D `(x_groups, y_groups)` grid the body reconstructs as
@@ -271,6 +272,40 @@ pub(super) fn matmul_cost_shape(g: &Graph, eqn: &Eqn, caps: &DeviceCaps) -> Opti
         )),
         MatMulRoute::AttnGemv | MatMulRoute::Serial => None,
     }
+}
+
+/// An AIE target's plan of a matmul (POOT-1283): a dense `[M, K] x [K, N]` product of exact F32 operands, cut as
+/// the NPU's lowering says fits the part. Every other contraction is refused: a batched, broadcast, narrow or
+/// epilogue-carrying one has no AIE schedule.
+pub(super) fn plan_aie(
+    ctx: &PlanCtx<'_>,
+    target: AieTargetId,
+    caps: &AieCaps,
+    npu: &dyn NpuLowering,
+) -> Result<Planned, PlanError> {
+    let PlanCtx { g, eqn, odt, .. } = *ctx;
+    let site = ctx.site(target);
+    let OpKind::MatMul { precision, .. } = &eqn.op else {
+        return Err(site.refuse(Capability::GpuOnly));
+    };
+    let ids = value_ids(eqn);
+    if *precision != OperandPrecision::Exact
+        || odt != DType::F32
+        || ids.iter().any(|&id| g.aval(id).dtype != DType::F32)
+    {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let shape = |position: usize| ids.get(position).map(|&id| g.aval(id).shape.as_slice());
+    let (Some(&[m, k]), Some(&[bk, n])) = (shape(0), shape(1)) else {
+        return Err(site.refuse(Capability::AieSchedule));
+    };
+    if bk != k || *ctx.out_shape != [m, n] {
+        return Err(site.refuse(Capability::AieSchedule));
+    }
+    let tiling = npu
+        .tile_contraction([m, k, n], target, caps)
+        .map_err(|missing| site.refuse(missing))?;
+    Planned::aie_contraction(site, tiling, target)
 }
 
 /// Plan one matmul-family equation (`MatMul`, or a `ContractionEpilogue` over a `MatMul` head).

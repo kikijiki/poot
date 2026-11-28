@@ -25,24 +25,6 @@ use poot_quant::{PackedWeight, SourceRole, StoredBytes};
 use crate::plan::{Container, JobKind, LoadPlan, TensorJob, build_store};
 use crate::{GgufSplitError, LoadError};
 
-/// Which GGUF tensor names a family's tracer reads, and the [`WeightKey`] to store each one under
-/// in the [`WeightStore`] [`read_gguf`] builds. The reader itself names no family (ADR-0103
-/// decision 3): this is the one piece of family-specific data it takes.
-pub trait TensorNameMap {
-    /// The key to store `gguf_name` under, or `None` to skip a tensor this family's tracer never
-    /// reads.
-    fn weight_key(&self, gguf_name: &str) -> Option<WeightKey>;
-}
-
-/// A [`TensorNameMap`] that keeps every GGUF tensor name as its own [`WeightKey`], unchanged.
-pub struct IdentityNames;
-
-impl TensorNameMap for IdentityNames {
-    fn weight_key(&self, gguf_name: &str) -> Option<WeightKey> {
-        Some(WeightKey::from(gguf_name))
-    }
-}
-
 /// The [`DType`] of a dense (non-quantized) [`WeightFormat`]. Only called once
 /// [`poot_quant::format::FormatDescriptor::has_scale`] is known `false`, which holds only for the
 /// three plain float formats (`format.rs` module docs), so every other variant is unreachable here.
@@ -83,11 +65,11 @@ fn tensor_range(
 /// tensor (`[E, out, K]`) becomes `E` separate packed owners, one per expert, keyed
 /// `"{key}.{expert}"` (ADR-0109: experts stay separate owners, never stacked on the host). Every
 /// tensor is a view of exactly its own bytes of its shard (a mapping, or an in-memory buffer); nothing
-/// here copies a tensor, and no byte is transcoded, widened or repacked (ADR-0103 decision 1). A
-/// tensor `names` does not map is skipped entirely, including its type check; a quantized tensor of a
+/// here copies a tensor, and no byte is transcoded, widened or repacked (ADR-0103 decision 1). Every
+/// tensor of the file is planned, under its own GGUF name as its [`WeightKey`]; a quantized tensor of a
 /// type [`weight_format_of`] does not know is refused by name ([`LoadError::UnsupportedGgufType`]),
 /// never loaded dense (ADR-0103 decision 2). The plan runs through [`build_store`], the one pipeline.
-pub fn gguf_plan(index: &GgufIndex, names: &dyn TensorNameMap) -> Result<LoadPlan, LoadError> {
+pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, LoadError> {
     let files = index.files();
     if let Some(declared) = index.declared_tensors()
         && declared != index.tensors.len()
@@ -113,9 +95,7 @@ pub fn gguf_plan(index: &GgufIndex, names: &dyn TensorNameMap) -> Result<LoadPla
     let mut tensors: Vec<_> = index.tensors.iter().collect();
     tensors.sort_unstable_by(|a, b| a.0.cmp(b.0));
     for (name, info) in tensors {
-        let Some(key) = names.weight_key(name) else {
-            continue;
-        };
+        let key = WeightKey::from(name.as_str());
         // ggml `ne` is fastest-varying first; the logical row-major shape is the reverse.
         let shape: Vec<usize> = info.dims.iter().rev().map(|&d| d as usize).collect();
         let format = weight_format_of(info.ggml_type)
@@ -223,8 +203,8 @@ fn split_name(name: &str) -> Option<(&str, usize)> {
 /// [`gguf_plan`] then [`build_store`]: every entry's structure checked, the file checked unchanged
 /// (ADR-0103 amendment, boundary 1), then the store published. A packed tensor's content is checked when
 /// the upload reads it.
-pub fn read_gguf(index: &GgufIndex, names: &dyn TensorNameMap) -> Result<WeightStore, LoadError> {
-    build_store(gguf_plan(index, names)?)
+pub fn read_gguf(index: &GgufIndex) -> Result<WeightStore, LoadError> {
+    build_store(gguf_plan(index)?)
 }
 
 #[cfg(test)]
@@ -847,7 +827,7 @@ mod tests {
         }
         // The one reader keeps each dense tensor's stored bytes exactly (spec 135 Phase 2, FR-006):
         // a GPU upload reads the source, not a re-encode.
-        let store = read_gguf(&g, &IdentityNames).expect("read_gguf");
+        let store = read_gguf(&g).expect("read_gguf");
         let stored = |name: &str| match store.get(name) {
             Some(WeightEntry::Dense(dense)) => (dense.dtype(), dense.bytes().as_slice().to_vec()),
             other => panic!("{name}: {other:?}"),
@@ -1066,7 +1046,7 @@ mod tests {
         let fixture = TempGguf::write(&bytes);
         let file = fixture.map();
         let index = GgufIndex::parse(&file).expect("parse index");
-        let store = read_gguf(&index, &IdentityNames).expect("read_gguf");
+        let store = read_gguf(&index).expect("read_gguf");
 
         assert_eq!(store.len(), 1);
         let entry = store.get("blk.0.attn_v.weight").expect("missing entry");
@@ -1096,7 +1076,7 @@ mod tests {
         let fixture = TempGguf::write(&bytes);
         let file = fixture.map();
         let index = GgufIndex::parse(&file).expect("parse index");
-        let error = read_gguf(&index, &IdentityNames).expect_err("must refuse Q4_0_4_4");
+        let error = read_gguf(&index).expect_err("must refuse Q4_0_4_4");
         match error {
             LoadError::UnsupportedGgufType { tensor, ggml_type } => {
                 assert_eq!(tensor, "blk.0.attn_v.weight");
@@ -1128,8 +1108,7 @@ mod tests {
             let fixture = TempGguf::write(&bytes);
             let file = fixture.map();
             let index = GgufIndex::parse(&file).expect("parse index");
-            let error =
-                read_gguf(&index, &IdentityNames).expect_err(&format!("must refuse {name}"));
+            let error = read_gguf(&index).expect_err(&format!("must refuse {name}"));
             match &error {
                 LoadError::ActivationGgufType {
                     tensor,
@@ -1148,28 +1127,6 @@ mod tests {
                 "{error}"
             );
         }
-    }
-
-    /// A tensor `names` does not map is skipped before its type is even looked at, so an unsupported
-    /// ggml type on a tensor the caller never reads does not refuse the whole load.
-    #[test]
-    fn read_gguf_skips_a_tensor_the_name_map_does_not_map() {
-        struct SkipEverything;
-        impl TensorNameMap for SkipEverything {
-            fn weight_key(&self, _gguf_name: &str) -> Option<WeightKey> {
-                None
-            }
-        }
-        const GGML_Q8_1: u32 = 9; // refused if not skipped first
-        let bytes = write_gguf(
-            &[],
-            &[("blk.0.attn_v.weight", vec![32], GGML_Q8_1, vec![0u8; 36])],
-        );
-        let fixture = TempGguf::write(&bytes);
-        let file = fixture.map();
-        let index = GgufIndex::parse(&file).expect("parse index");
-        let store = read_gguf(&index, &SkipEverything).expect("skips, does not refuse");
-        assert!(store.is_empty());
     }
 
     /// Card 543 SC-005: a rank-3 expert fixture loads as `E` separate packed owners (ADR-0109: never
@@ -1204,7 +1161,7 @@ mod tests {
         let fixture = TempGguf::write(&bytes);
         let file = fixture.map();
         let index = GgufIndex::parse(&file).expect("parse index");
-        let store = read_gguf(&index, &IdentityNames).expect("read_gguf");
+        let store = read_gguf(&index).expect("read_gguf");
 
         assert_eq!(store.len(), experts);
         for expert in 0..experts {
@@ -1256,7 +1213,7 @@ mod tests {
         let fixture = TempGguf::write(&bytes);
         let file = fixture.map();
         let index = GgufIndex::parse(&file).expect("parse index");
-        let store = read_gguf(&index, &IdentityNames).expect("read_gguf");
+        let store = read_gguf(&index).expect("read_gguf");
 
         let WeightEntry::Dense(f32_entry) = store.get("norm.weight").expect("missing f32 entry")
         else {
@@ -1296,7 +1253,7 @@ mod tests {
         );
         let file = StoredBytes::from(bytes);
         let index = GgufIndex::parse(&file).expect("parse in-memory gguf");
-        let store = read_gguf(&index, &IdentityNames).expect("read_gguf");
+        let store = read_gguf(&index).expect("read_gguf");
         let entry = store.get("blk.0.attn_v.weight").expect("missing entry");
         let WeightEntry::Packed(payload) = entry else {
             panic!("expected a packed entry, got {entry:?}");

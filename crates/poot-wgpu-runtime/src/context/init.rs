@@ -491,15 +491,10 @@ fn cooperative_matrix_units(
     )
 }
 
-/// The optional shader features the device was granted. `SHADER_I16` and `SHADER_INT64` are required at open,
-/// so a context that exists always has them.
+/// The optional shader features the device was granted.
 fn granted_shader_features(granted: wgpu::Features) -> poot_target::ShaderFeatures {
     poot_target::ShaderFeatures {
-        float16: granted.contains(wgpu::Features::SHADER_F16),
         float64: granted.contains(wgpu::Features::SHADER_F64),
-        atomic_float32: granted.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC),
-        int16: granted.contains(wgpu::Features::SHADER_I16),
-        int64: granted.contains(wgpu::Features::SHADER_INT64),
     }
 }
 

@@ -167,7 +167,6 @@ pub(crate) fn map_fused_op_i32(
         FusedOp::Binary(GBinOp::RemU) => kg::FusedScalarOp::RemU,
         FusedOp::Binary(b) => kg::FusedScalarOp::Binary(map_binop(b)),
         FusedOp::Unary(GUnOp::Not) => kg::FusedScalarOp::Unary(UnOp::Not),
-        FusedOp::Unary(GUnOp::Clz) => kg::FusedScalarOp::Clz,
         FusedOp::Select => kg::FusedScalarOp::Select,
         FusedOp::Unary(_) | FusedOp::Cast { .. } => {
             return Err(site.refuse(Capability::FusedStep(FusedStepGap::OpInExactRegion(op))));
@@ -226,11 +225,11 @@ pub(crate) fn map_binop(op: GBinOp) -> BinOp {
     }
 }
 
-/// The kernelgen step of a float (or two-byte float) unary op. `Not` and `Clz` are I32-only primitives: they
-/// lower through the exact-integer step ([`map_fused_op_i32`]), never here.
+/// The kernelgen step of a float (or two-byte float) unary op. `Not` is an I32-only primitive: it
+/// lowers through the exact-integer step ([`map_fused_op_i32`]), never here.
 pub(crate) fn map_unary(site: Site<'_>, op: GUnOp) -> Result<kg::FusedScalarOp, PlanError> {
     match op {
-        GUnOp::Not | GUnOp::Clz => Err(site.refuse(Capability::DtypeLowering)),
+        GUnOp::Not => Err(site.refuse(Capability::DtypeLowering)),
         op => map_fused_op(site, FusedOp::Unary(op)),
     }
 }
@@ -531,6 +530,15 @@ mod tests {
             panic!("a plan that is not serialized is refused before the lowering is asked")
         }
 
+        fn tile_contraction(
+            &self,
+            _extents: [usize; 3],
+            _target: AieTargetId,
+            _caps: &AieCaps,
+        ) -> Result<poot_kernelgen::ContractionTiling, Capability> {
+            unreachable!("finalization asks no tiling question")
+        }
+
         fn region_fits(
             &self,
             _graph: &Graph,
@@ -609,6 +617,10 @@ mod tests {
                 tile_output_channels: poot_target::Queried::Unknown,
                 host_input_streams: poot_target::Queried::Unknown,
                 host_output_streams: poot_target::Queried::Unknown,
+                shim_transfer_loops: poot_target::Queried::Unknown,
+                shim_loop_elements: poot_target::Queried::Unknown,
+                shim_stride_elements: poot_target::Queried::Unknown,
+                core_work_per_run: poot_target::Queried::Unknown,
             },
             step_widths: poot_target::StepWidths::NONE,
         };

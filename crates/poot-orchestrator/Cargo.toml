@@ -26,5 +26,9 @@ libc.workspace = true
 # Blocking HTTP server for the read-only `serve` dashboard (the crate is sync, no tokio).
 tiny_http.workspace = true
 
+# A binary users run: its references are uses (scripts/dead-pub).
+[package.metadata.dead-pub]
+product-bins = ["poot-orchestrator"]
+
 [lints]
 workspace = true

@@ -84,14 +84,29 @@ impl VendorCompilerId {
 /// uploaded, the region's F32 inputs before each replay and its F32 results after it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NarrowingContract {
-    /// The bound in parts per million of the reference result's largest magnitude.
-    pub max_relative_error_ppm: u32,
+    /// The bound in parts per million of the reference result's largest magnitude. No production code reads the
+    /// number; the derived equality and hash do, so two contracts that differ in it are two device descriptions.
+    max_relative_error_ppm: u32,
     /// The largest magnitude an F32 input, literal or result may have for the bound to hold: the largest
     /// finite value of the narrower width (65504 for FP16).
     pub max_magnitude: u32,
 }
 
 impl NarrowingContract {
+    /// The contract with the measured bound `max_relative_error_ppm` over magnitudes up to `max_magnitude`.
+    pub const fn new(max_relative_error_ppm: u32, max_magnitude: u32) -> Self {
+        Self {
+            max_relative_error_ppm,
+            max_magnitude,
+        }
+    }
+
+    /// The recorded bound, for the rows that hold a device's results to it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn max_relative_error_ppm(&self) -> u32 {
+        self.max_relative_error_ppm
+    }
+
     /// Whether `value` is inside the range the bound holds for. NaN and infinity are not.
     pub fn admits(&self, value: f32) -> bool {
         value.abs() <= self.max_magnitude as f32
@@ -121,10 +136,7 @@ pub struct VpuCaps {
 mod tests {
     use super::*;
 
-    const FP16: NarrowingContract = NarrowingContract {
-        max_relative_error_ppm: 5_000,
-        max_magnitude: 65_504,
-    };
+    const FP16: NarrowingContract = NarrowingContract::new(5_000, 65_504);
 
     /// The range precondition at its edges: FP16's largest finite value is admitted, the next F32 above it, the
     /// negative twin, NaN and both infinities are not.

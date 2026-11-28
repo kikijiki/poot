@@ -60,8 +60,6 @@ impl HostTiming {
 /// fabricated empty-but-"complete" list).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DispatchTiming {
-    /// Order within its step's recording/replay (stable across replays of the same entry).
-    pub dispatch_index: usize,
     /// The op's semantic report key (`poot_graph_ir::OpKind::kind_name`): the aggregation key for
     /// [`WindowReport::buckets`]. Never the planner's kernel key (Card 552 SC-003).
     pub kind_name: &'static str,
@@ -127,7 +125,7 @@ impl std::fmt::Display for BuildIdentity {
     }
 }
 
-/// One `step()` call's full timing record: identity (which entry, which replay of it), the host-wall partition, the device-time coverage, and (detailed mode only) the
+/// One `step()` call's full timing record: identity (which entry), the host-wall partition, the device-time coverage, and (detailed mode only) the
 /// per-dispatch breakdown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepTiming {
@@ -138,8 +136,6 @@ pub struct StepTiming {
     /// The program this step belongs to (an opaque per-executable identity, e.g.
     /// `poot_executor::EntryId::raw()`); `poot-profile` assigns no semantic meaning to the value.
     pub entry: u64,
-    /// The entry's replay sequence number this step corresponds to.
-    pub replay: u64,
     /// Host wall time partitioned into encode, wait and wall.
     pub host: HostTiming,
     /// Device-time coverage of this step.
@@ -257,14 +253,13 @@ impl TimingSnapshot {
         }
     }
 
-    /// Record one step's timing. `entry`/`replay` identify it; `dispatches` is empty
+    /// Record one step's timing. `entry` identifies its program; `dispatches` is empty
     /// unless detailed collection is on for this step. Evicts the oldest retained step(s) first when
     /// either bound would otherwise be exceeded; never evicts or truncates to make room for a step
     /// that has not finished (there is no such state here: a step is recorded only once complete).
     pub fn record(
         &mut self,
         entry: u64,
-        replay: u64,
         host: HostTiming,
         device: DeviceCoverage,
         dispatches: Vec<DispatchTiming>,
@@ -275,7 +270,6 @@ impl TimingSnapshot {
         let step = StepTiming {
             seq,
             entry,
-            replay,
             host,
             device,
             dispatches,
@@ -658,7 +652,6 @@ mod tests {
         let mark = snap.mark();
         snap.record(
             1,
-            1,
             host(3, 5, 10),
             DeviceCoverage::Measured(MeasuredDevice {
                 sum_of_dispatch_durations: Some(Duration::from_millis(50)),
@@ -683,7 +676,7 @@ mod tests {
     fn other_nanos_can_be_negative() {
         let mut snap = snapshot(4, 16);
         let mark = snap.mark();
-        snap.record(1, 1, host(6, 6, 10), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(6, 6, 10), DeviceCoverage::Unknown, vec![]);
         let report = Report::window(&snap, &mark, &[1]);
         assert_eq!(report.other_nanos(), -2_000_000);
     }
@@ -694,14 +687,14 @@ mod tests {
     fn window_excludes_other_entries_and_steps_before_the_mark() {
         let mut snap = snapshot(16, 64);
         // "prefill" warmup, before the mark.
-        snap.record(1, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let mark = snap.mark();
         // timed decode steps, after the mark.
-        for i in 0..5u64 {
-            snap.record(2, i, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        for _ in 0..5 {
+            snap.record(2, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         }
         // more prefill after the mark too (must still be excluded by the entry filter).
-        snap.record(1, 2, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
 
         let report = Report::window(&snap, &mark, &[2]);
         assert_eq!(report.steps, 5);
@@ -714,7 +707,7 @@ mod tests {
     fn unknown_device_time_contributes_no_sum() {
         let mut snap = snapshot(4, 16);
         let mark = snap.mark();
-        snap.record(1, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let report = Report::window(&snap, &mark, &[1]);
         assert_eq!(report.device.sum_of_dispatch_durations, None);
     }
@@ -727,24 +720,20 @@ mod tests {
         let mark = snap.mark();
         snap.record(
             1,
-            1,
             host(1, 1, 2),
             DeviceCoverage::Unknown,
             vec![
                 DispatchTiming {
-                    dispatch_index: 0,
                     kind_name: "matmul",
                     plan_label: Some("matmul:k1536".into()),
                     device: Some(Duration::from_micros(10)),
                 },
                 DispatchTiming {
-                    dispatch_index: 1,
                     kind_name: "matmul",
                     plan_label: Some("matmul:k4096".into()),
                     device: Some(Duration::from_micros(20)),
                 },
                 DispatchTiming {
-                    dispatch_index: 2,
                     kind_name: "reduce",
                     plan_label: None,
                     device: Some(Duration::from_micros(5)),
@@ -767,22 +756,20 @@ mod tests {
     fn labelled_rows_split_a_kind_by_plan_label() {
         let mut snap = snapshot(4, 64);
         let mark = snap.mark();
-        let dispatch = |index, label: Option<&str>, micros| DispatchTiming {
-            dispatch_index: index,
+        let dispatch = |label: Option<&str>, micros| DispatchTiming {
             kind_name: "matmul",
             plan_label: label.map(str::to_string),
             device: Some(Duration::from_micros(micros)),
         };
         snap.record(
             1,
-            1,
             host(1, 1, 2),
             DeviceCoverage::Unknown,
             vec![
-                dispatch(0, Some("k1536"), 10),
-                dispatch(1, Some("k4096"), 20),
-                dispatch(2, Some("k1536"), 14),
-                dispatch(3, None, 7),
+                dispatch(Some("k1536"), 10),
+                dispatch(Some("k4096"), 20),
+                dispatch(Some("k1536"), 14),
+                dispatch(None, 7),
             ],
         );
         let report = Report::window(&snap, &mark, &[1]);
@@ -806,8 +793,8 @@ mod tests {
     fn bounded_ring_evicts_oldest_and_reports_truncated_coverage() {
         let mut snap = snapshot(2, 64);
         let mark = snap.mark();
-        for i in 0..5u64 {
-            snap.record(1, i, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        for _ in 0..5 {
+            snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         }
         let report = Report::window(&snap, &mark, &[1]);
         assert_eq!(report.steps, 5, "exact cumulative count survives eviction");
@@ -830,17 +817,15 @@ mod tests {
     fn window_is_perturbed_when_any_retained_step_collected_detail() {
         let mut snap = snapshot(4, 64);
         let mark = snap.mark();
-        snap.record(1, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         snap.record(
             1,
-            2,
             host(1, 1, 2),
             DeviceCoverage::Measured(MeasuredDevice {
                 sum_of_dispatch_durations: Some(Duration::from_micros(5)),
                 device_span: Some(Duration::from_micros(5)),
             }),
             vec![DispatchTiming {
-                dispatch_index: 0,
                 kind_name: "matmul",
                 plan_label: None,
                 device: Some(Duration::from_micros(5)),
@@ -856,7 +841,7 @@ mod tests {
 
         // A window with no detail-collecting steps is never perturbed.
         let mark2 = snap.mark();
-        snap.record(1, 3, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let unperturbed = Report::window(&snap, &mark2, &[1]);
         assert!(!unperturbed.perturbed);
         assert!(
@@ -883,18 +868,15 @@ mod tests {
         let mark = snap.mark();
         snap.record(
             1,
-            1,
             host(1, 1, 2),
             DeviceCoverage::Unknown,
             vec![
                 DispatchTiming {
-                    dispatch_index: 0,
                     kind_name: "matmul",
                     plan_label: None,
                     device: None,
                 },
                 DispatchTiming {
-                    dispatch_index: 1,
                     kind_name: "matmul",
                     plan_label: None,
                     device: None,
@@ -923,10 +905,10 @@ mod tests {
     #[test]
     fn entries_with_activity_since_finds_only_entries_touched_after_the_mark() {
         let mut snap = snapshot(8, 64);
-        snap.record(1, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let mark = snap.mark();
-        snap.record(2, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
-        snap.record(3, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(2, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(3, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let mut found = snap.entries_with_activity_since(&mark);
         found.sort();
         assert_eq!(found, vec![2, 3], "entry 1's step was before the mark");
@@ -941,7 +923,7 @@ mod tests {
     fn render_never_lets_the_callers_measured_wall_corrupt_the_step_sum_identity() {
         let mut snap = snapshot(4, 16);
         let mark = snap.mark();
-        snap.record(1, 1, host(3, 5, 10), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(3, 5, 10), DeviceCoverage::Unknown, vec![]);
         let report = Report::window(&snap, &mark, &[1]);
         // A measured wall much larger than the 10ms step-sum wall (as a real multi-step window's
         // external clock, which also covers inter-step host time, would be).
@@ -960,7 +942,7 @@ mod tests {
     fn render_prints_the_unknown_fallback_not_a_zero_line() {
         let mut snap = snapshot(4, 16);
         let mark = snap.mark();
-        snap.record(1, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let report = Report::window(&snap, &mark, &[1]);
         let text = report.render(1, Duration::from_millis(2));
         assert!(text.contains("device time unknown on this backend"));
@@ -973,7 +955,7 @@ mod tests {
     fn counters_only_reports_detail_unavailable() {
         let mut snap = snapshot(0, 0);
         let mark = snap.mark();
-        snap.record(1, 1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
+        snap.record(1, host(1, 1, 2), DeviceCoverage::Unknown, vec![]);
         let report = Report::window(&snap, &mark, &[1]);
         assert_eq!(report.steps, 1);
         assert_eq!(report.detail, Coverage::Unavailable);

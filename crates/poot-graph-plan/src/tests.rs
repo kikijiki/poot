@@ -1,8 +1,8 @@
 //! Unit tests for the planner: dispatch-predicate gating, cache-key stability, strided-view promotion,
 //! real-config dispatch-count regressions.
 
-use crate::dtype_widen::bf16_const_feeds_only_packed_readers;
 use crate::graph_validation::ValidationPacketSource;
+use crate::passes::dtype_widen::bf16_const_feeds_only_packed_readers;
 use crate::planner::{Planned, fty_ty};
 use crate::predicates::{
     ELEMENTWISE_2D_WIDTH, GemvLaunch, dense_decode_gemv_in, gemv_launch, is_elementwise_2d_in,
@@ -314,8 +314,7 @@ fn exact_i32_bit_select_and_closed_fusion_plan_as_i32() {
     let shifted = b
         .binary_scalar(GBinOp::Shl, masked, Scalar::I32(33))
         .unwrap();
-    let counted = b.unary(GUnOp::Clz, shifted).unwrap();
-    let inverted = b.unary(GUnOp::Not, counted).unwrap();
+    let inverted = b.unary(GUnOp::Not, shifted).unwrap();
     let selected = b.select(inverted, y, z).unwrap();
     let g = b.finish(selected).unwrap();
 
@@ -2685,20 +2684,6 @@ fn e4m3fn_gather_rejects_empty_output_and_non_i32_indices_by_name() {
     ));
 }
 
-/// A 16-aligned matmul `[1,16,32] @ [32,16]` over bf16/f16 operands that accumulates and stores F32.
-fn mixed_matmul_graph(op_dt: GDt) -> Graph {
-    let (m, k, n) = (16, 32, 16);
-    let bld = Builder::for_tests();
-    let a = bld
-        .constant("a", TensorType::new(vec![1, m, k], op_dt))
-        .unwrap();
-    let w = bld
-        .constant("w", TensorType::new(vec![k, n], op_dt))
-        .unwrap();
-    let mm = bld.matmul_f32_accumulate(a, w).unwrap();
-    bld.finish(mm).unwrap()
-}
-
 #[test]
 fn attention_rank4_matmul_routes_through_batched_tiled_gemm() {
     // A prefill-attention-shaped matmul [B,H,M,K] @ [B,H,K,N] -> [B,H,M,N] (M>1) routes through the register-tiled
@@ -2897,14 +2882,15 @@ fn gdn_decode_matmuls_route_as_expected_on_amdgcn() {
     );
 }
 
-/// A mixed matmul (bf16 or f16 operands, f32 output) has no lowering on any backend: every matmul body reads one
+/// A mixed matmul (an f32 activation against a bf16 or f16 weight, f32 output) has no lowering on any backend: every
+/// matmul body reads one
 /// element type, so planned at f32 it would read the two-byte operand buffers as f32 words. The planner refuses
 /// the pair by name, and the widening pass is what makes it plannable. Mutation: drop the operand-dtype guard in
 /// `planner/matmul.rs`; the pair plans the tiled-or-serial f32 body and every row goes red.
 #[test]
 fn mixed_dtype_matmul_is_refused_on_every_backend() {
     for operand in [GDt::BF16, GDt::F16] {
-        let gm = mixed_matmul_graph(operand);
+        let gm = mixed_operand_matmul_graph(1, 32, 16, operand);
         for backend in [
             Backend::SpirvVulkan,
             Backend::Nvptx,
@@ -2922,18 +2908,18 @@ fn mixed_dtype_matmul_is_refused_on_every_backend() {
 
 // --- card 235: the mixed-operand-dtype MatMul has no lowering ---
 
-/// A matmul `[1,m,k] @ [k,n]` with a realistic operand-dtype mismatch: an F32 activation against a BF16
+/// A matmul `[1,m,k] @ [k,n]` with a realistic operand-dtype mismatch: an F32 activation against a two-byte float
 /// weight (the loader types every native-bf16 checkpoint's projection weights as bf16, independent of
 /// the activation). `MatMul::infer` takes the output dtype from the first operand, so the output is F32
 /// without a white-box override. This is the shape `plan_eqn`'s mixed-operand-dtype guard sees on a real
 /// decode graph.
-fn mixed_operand_matmul_graph(m: usize, k: usize, n: usize) -> Graph {
+fn mixed_operand_matmul_graph(m: usize, k: usize, n: usize, w_dtype: GDt) -> Graph {
     let bld = Builder::for_tests();
     let a = bld
         .constant("a", TensorType::new(vec![1, m, k], GDt::F32))
         .unwrap();
     let w = bld
-        .constant("w", TensorType::new(vec![k, n], GDt::BF16))
+        .constant("w", TensorType::new(vec![k, n], w_dtype))
         .unwrap();
     let mm = bld.matmul(a, w).unwrap();
     bld.finish(mm).unwrap()
@@ -2941,20 +2927,21 @@ fn mixed_operand_matmul_graph(m: usize, k: usize, n: usize) -> Graph {
 
 /// POOT-1628, through production `compile`: a matmul whose operand dtype differs from its output dtype is a typed
 /// `DtypeLowering` refusal on every backend, NVPTX included, at decode (M == 1) and prefill (M > 1) shapes and for
-/// both a one-sided (F32 x BF16) and a two-sided (BF16 x BF16 into F32) mismatch. Nothing in `compile` inserts a
+/// an F32 x BF16 pair. Nothing in `compile` inserts a
 /// `Cast` that would materialize a widened copy of the weight. Mutation: drop the operand-dtype guard in
 /// `planner/matmul.rs`; the pair plans an f32 body over two-byte operands, `compile` succeeds and every row goes
 /// red.
 #[test]
 fn compile_refuses_a_mixed_dtype_matmul_on_every_backend_without_widening() {
     let graphs = [
-        ("decode F32xBF16", mixed_operand_matmul_graph(1, 2048, 2048)),
+        (
+            "decode F32xBF16",
+            mixed_operand_matmul_graph(1, 2048, 2048, GDt::BF16),
+        ),
         (
             "prefill F32xBF16",
-            mixed_operand_matmul_graph(128, 2048, 8192),
+            mixed_operand_matmul_graph(128, 2048, 8192, GDt::BF16),
         ),
-        ("aligned BF16xBF16", mixed_matmul_graph(GDt::BF16)),
-        ("aligned F16xF16", mixed_matmul_graph(GDt::F16)),
     ];
     let options = CompileOptions::new(CompileLimits::STANDARD)
         .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
@@ -5565,7 +5552,7 @@ fn const_id(g: &Graph, name: &str) -> ValueId {
 #[test]
 fn a_mixed_dtype_matmul_is_refused_at_prefill_and_decode_shapes() {
     for (m, k, n) in [(128, 2048, 8192), (1, 2048, 2048)] {
-        let g = mixed_operand_matmul_graph(m, k, n);
+        let g = mixed_operand_matmul_graph(m, k, n, GDt::BF16);
         assert_eq!(
             g.aval(const_id(&g, "w")).dtype,
             GDt::BF16,
@@ -5603,7 +5590,7 @@ fn dense_contraction_graph(m: usize, k: usize, n: usize) -> Graph {
     let mm = bld
         .matmul(a, bld.transpose(w, vec![1, 0]).unwrap())
         .unwrap();
-    crate::dtype_widen::fold_dense_contractions(&bld.finish(mm).unwrap()).unwrap()
+    crate::passes::dtype_widen::fold_dense_contractions(&bld.finish(mm).unwrap()).unwrap()
 }
 
 fn try_dense_contraction_plan_planned(
@@ -5757,7 +5744,7 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
 
     // An ordinary mixed matmul at M>1 (prefill, not a decode GEMV) has no packed-lane consumer: the weight is
     // never retyped, and the matmul is refused at planning.
-    let mixed = mixed_operand_matmul_graph(128, 32, 16);
+    let mixed = mixed_operand_matmul_graph(128, 32, 16, GDt::BF16);
     assert!(!bf16_const_feeds_only_packed_readers(
         &mixed,
         &Default::default(),
@@ -5767,7 +5754,7 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
 
     // The decode-shaped mixed matmul is not a packed reader either: its weight stays BF16 (never retyped) and
     // the matmul is refused at planning.
-    let decode_mixed = mixed_operand_matmul_graph(1, 32, 16);
+    let decode_mixed = mixed_operand_matmul_graph(1, 32, 16, GDt::BF16);
     assert!(!bf16_const_feeds_only_packed_readers(
         &decode_mixed,
         &Default::default(),
@@ -5865,7 +5852,7 @@ fn dense_row_gather_graph(v: usize, r: usize, rows: usize, source: GDt) -> Graph
     let widened = bld
         .cast(bld.gather(table, 0, token).unwrap(), GDt::F32)
         .unwrap();
-    crate::dtype_widen::fold_dense_bf16_row_gathers(&bld.finish(widened).unwrap()).unwrap()
+    crate::passes::dtype_widen::fold_dense_bf16_row_gathers(&bld.finish(widened).unwrap()).unwrap()
 }
 
 fn try_dense_row_gather_plan_planned(
@@ -6722,7 +6709,10 @@ fn finalize_eqn(
         pins: crate::refusal::Pins::default(),
         output: crate::planner::OutputBuffer::Fresh,
     };
-    let (views, const_lanes) = (Views::default(), crate::dtype_widen::ConstLanes::default());
+    let (views, const_lanes) = (
+        Views::default(),
+        crate::passes::dtype_widen::ConstLanes::default(),
+    );
     let ctx = crate::planner::PlanCtx::new(g, eqn, &views, &const_lanes, policy);
     crate::kernel_mapping::finalize(planned, &ctx, backend, caps)
 }

@@ -3,21 +3,18 @@
 //! [`features::tests`](crate::driver::features) pins the table's shape: a row for every feature and one
 //! verdict for every pair. This iterates every pair of features and checks the verdict where it is
 //! observable: every pair the table refuses is driven through the real entry point that meets it (a
-//! constructor, `prepare`, `open`, `resume`, `beam`, `prepare_encode`), over inputs where the two sides
+//! constructor, `prepare`, `open`, `resume`, `prepare_encode`), over inputs where the two sides
 //! differ, and must come back as the typed refusal naming that pair. A pair the table refuses that has no
 //! scenario fails, so a new refusal row cannot land without one. A pair no driver can hold at once (one
 //! draft policy, one placement) is refused by the table alone, and is listed as such.
 
-use crate::driver::beam::BeamError;
 use crate::driver::error::{DriverError, Unsupported};
 use crate::driver::features::tests::refusal;
 use crate::driver::placed_tests::{
     witness_draft_model_placement, witness_mtp_placement, witness_tensor_adapters,
     witness_tensor_encode,
 };
-use crate::driver::step::mtp_tests::{
-    witness_mtp_adapters, witness_mtp_beam, witness_mtp_recurrent_draft_state,
-};
+use crate::driver::step::mtp_tests::{witness_mtp_adapters, witness_mtp_recurrent_draft_state};
 use crate::driver::{Feature, Incompatible};
 
 use super::serving_tests::{witness_recurrent_verify_windows, witness_resume_with_inputs};
@@ -35,7 +32,7 @@ enum Observed {
 
 fn observe(first: Feature, second: Feature) -> Observed {
     use Feature::{
-        Adapters, Beam, DraftModel, Encode, Mtp, PagedKv, PipelinePlacement, PromptLookup,
+        Adapters, DraftModel, Encode, Mtp, PagedKv, PipelinePlacement, PromptLookup,
         RecurrentDraftState, RecurrentState, RequestInputs, Resume, TensorPlacement, VerifyWindows,
     };
     let driven = Observed::Driven;
@@ -49,10 +46,6 @@ fn observe(first: Feature, second: Feature) -> Observed {
         }
         (Mtp, RecurrentDraftState) => driven(witness_mtp_recurrent_draft_state()),
         (Mtp, Adapters) => driven(witness_mtp_adapters()),
-        (Mtp, Beam) => match witness_mtp_beam() {
-            BeamError::Driver(error) => driven(error),
-            other => panic!("beam under MTP failed some other way: {other:?}"),
-        },
         (Mtp, placed @ (PipelinePlacement | TensorPlacement)) => {
             driven(witness_mtp_placement(placed))
         }
@@ -105,5 +98,5 @@ fn the_driver_refuses_exactly_the_pairs_the_table_refuses() {
             }
         }
     }
-    assert!(driven >= 13, "{driven} refused pairs were driven");
+    assert!(driven >= 12, "{driven} refused pairs were driven");
 }

@@ -15,7 +15,17 @@ use poot_target::AmdArch;
 use poot_target::Backend;
 use poot_tensor::HostTensor;
 
-use poot_graph_plan::passes_without_target;
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 /// Deterministic inputs in `[-0.5, 0.5)`, one stream per input id.
 fn inputs(g: &Graph) -> HashMap<ValueId, Value> {
@@ -151,7 +161,7 @@ fn broadcast_kv_attention_stays_decomposed_and_matches_the_oracle() {
     ];
     for (name, q, kv, mask) in cases {
         let raw = decode_attention(q, kv, mask, 1);
-        let optimized = passes_without_target(&raw).unwrap();
+        let optimized = compiled(&raw).unwrap();
         assert_eq!(flash_ops(&optimized), Vec::<String>::new(), "{name}: fused");
         let kinds: Vec<&str> = optimized
             .eqns()
@@ -206,7 +216,7 @@ fn rope_chain_that_broadcasts_x_up_optimizes_to_a_plannable_graph() {
     let rs = b.binary(BinOp::Mul, rotate_half, sin).unwrap();
     let out = b.binary(BinOp::Add, xc, rs).unwrap();
     let raw = b.finish(out).unwrap();
-    let optimized = passes_without_target(&raw).unwrap();
+    let optimized = compiled(&raw).unwrap();
     assert_plans_everywhere("rope broadcasting x", &optimized);
     assert_optimize_preserves("rope broadcasting x", &raw, &optimized);
 }
@@ -244,7 +254,7 @@ fn optimize_preserves_attention_over_head_layouts() {
         ),
     ];
     for (name, raw, fuses) in cases {
-        let optimized = passes_without_target(&raw).unwrap();
+        let optimized = compiled(&raw).unwrap();
         assert_eq!(
             flash_ops(&optimized).len(),
             usize::from(fuses),

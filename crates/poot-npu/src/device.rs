@@ -37,7 +37,7 @@ use poot_npu_artifacts::{AieInvocation, AieLinkedArtifact};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::ArgAccess;
 use poot_target::aie::RegionLimits;
-use poot_target::{AieCaps, AieTargetId, BufferStorage, Queried, TargetId};
+use poot_target::{AieCaps, AieElement, AieTargetId, BufferStorage, Queried, TargetId};
 
 use crate::region_loader::AieRegionLoader;
 use crate::xrt::{XrtBo, XrtDevice, XrtError, XrtKernel};
@@ -53,8 +53,10 @@ const LEADING_ARGS: u32 = 3;
 /// How a device is opened. Typed configuration, never an environment variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct XdnaConfig {
-    /// How long one kernel run may take before it is a failure. An AIE invocation is a finite stream; a
-    /// run that does not complete in this time is a hung context, and the device is poisoned.
+    /// How long one kernel run may take, from its start, before it is a failure. An AIE invocation is a finite
+    /// stream; a run not seen complete in this time is a hung context, and the device is poisoned. The kernel
+    /// driver ends a command on its own after about 2 s, so a longer time here does not let a run go on
+    /// longer. A shorter one lowers the work the device's plans may put in one run.
     pub run_timeout: Duration,
 }
 
@@ -78,14 +80,51 @@ const INSTRUCTION_BYTES: u64 = 1 << 20;
 /// streams link and the 17th is refused ("total ShimNOCTile DMA budget"), and the same for array-to-host;
 /// a tile with two input streams links and one with three is refused ("pin this LTO to a tile with more
 /// spare DMA capacity"). The hardware rows `a_region_at_every_declared_limit_links_and_one_past_is_refused`
-/// pin these constants to that boundary.
+/// pin these constants to that boundary. The shim transfer bounds were measured the same way (2026-11-28),
+/// on the loops as the driver passes them. A transfer of three loops that is not one run of consecutive
+/// elements is refused when either inner loop is 1024 elements or more ("Buffer descriptor length does not
+/// match", or more descriptors than the shim holds), even if the two continue one another; 1023 links, and
+/// the outermost loop links at 65536 and at 2^20. Of two loops the outer links at 2^17; the inner links up to
+/// 2047 and not at 2048, because `aiecc` splits some longer ones, which `validate_shim_transfer` does not
+/// rely on. One run of consecutive elements links whatever its loops are. A stride of 2^20 links and a larger
+/// one is refused ("exceeds the [1:1048576] range"). No transfer with four loops of more than one element was
+/// measured, so none is admitted. The row
+/// `a_contraction_no_tiling_fits_is_refused_before_linking` pins both bounds on the device.
+/// `core_work_per_run` depends on the deadline the device is opened with: see [`region_limits`].
 const REGION_LIMITS: RegionLimits = RegionLimits {
     compute_tiles: Queried::Known(32),
     tile_input_channels: Queried::Known(2),
     tile_output_channels: Queried::Known(2),
     host_input_streams: Queried::Known(16),
     host_output_streams: Queried::Known(16),
+    shim_transfer_loops: Queried::Known(3),
+    shim_loop_elements: Queried::Known(1023),
+    shim_stride_elements: Queried::Known(1 << 20),
+    core_work_per_run: Queried::Unknown,
 };
+
+/// How long the `amdxdna` driver lets one command run before its timeout detection ends it (module parameter
+/// `tdr_timeout_ms`, which only root can read). Measured on this device with kernel 7.3.5 (2026-11-28): runs of
+/// 1.97 s completed, and longer ones ended in state `ERT_CMD_STATE_TIMEOUT` after 2.01 s to 2.04 s whatever
+/// longer `run_timeout` they were given. The next device opened ran normally.
+const DRIVER_RUN_LIMIT: Duration = Duration::from_secs(2);
+
+/// Work one compute tile gets through in a second, in the unit of [`RegionLimits::core_work_per_run`], at the
+/// slowest rate measured. Measured on this device (2026-11-28) over the scalar contraction core on 1 to 15
+/// tiles, with 1 to 2048 elements of `K` a run, timing the kernel run alone. Idle: 8.9 to 12.3 million, the
+/// slowest on 15 tiles. With 32 processes copying memory on the host: down to 8.08 million on 15 tiles
+/// streaming long runs of `K` in one set of runs; another such load left the same shapes at their idle times.
+const CORE_WORK_PER_SECOND: u64 = 8_000_000;
+
+/// [`REGION_LIMITS`] for a device that gives a run `run_timeout`: a tile gets three quarters of what it does
+/// at its slowest before the run is ended, by the device or by the driver, whichever is sooner.
+fn region_limits(run_timeout: Duration) -> RegionLimits {
+    let micros = run_timeout.min(DRIVER_RUN_LIMIT).as_micros() as u64;
+    RegionLimits {
+        core_work_per_run: Queried::Known(micros * (CORE_WORK_PER_SECOND / 1_000_000) * 3 / 4),
+        ..REGION_LIMITS
+    }
+}
 
 /// Why a [`XdnaDevice`] call failed. Every refusal that does not need XRT is raised before XRT is touched.
 #[derive(Debug, thiserror::Error)]
@@ -273,27 +312,29 @@ struct Binding {
     elements: u64,
     access: ArgAccess,
     arena: usize,
-    /// Offset of the tensor's first element in its arena, in 32-bit words.
+    /// Offset of the tensor's first element in its arena, in elements.
     offset: u64,
 }
 
 impl Binding {
-    /// Where the tensor starts in its arena, in bytes. A word is four bytes. The tensor lies inside an
-    /// arena the device allocated, so it fits the address space.
+    /// Where the tensor starts in its arena, in bytes. The tensor lies inside an arena the device
+    /// allocated, so it fits the address space.
     fn byte_offset(&self) -> usize {
-        self.offset as usize * 4
+        self.offset as usize * self.storage.element().byte_width()
     }
 
     /// The tensor's length in bytes.
     fn byte_len(&self) -> usize {
-        self.elements as usize * 4
+        self.elements as usize * self.storage.element().byte_width()
     }
 }
 
 /// One host arena of a region: the firmware's dispatch binds it as one host buffer.
 struct Arena {
-    /// Length in 32-bit words.
-    words: u64,
+    /// The element of every tensor in the arena.
+    element: AieElement,
+    /// Length in elements.
+    elements: u64,
     /// Whether the region reads the tensors in the arena or writes them.
     access: ArgAccess,
 }
@@ -301,7 +342,7 @@ struct Arena {
 impl Arena {
     /// The arena's length in bytes.
     fn byte_len(&self) -> usize {
-        self.words as usize * 4
+        self.elements as usize * self.element.byte_width()
     }
 }
 
@@ -359,8 +400,9 @@ impl XdnaDevice {
     ///   <https://docs.amd.com/r/en-US/am020-versal-aie-ml>).
     /// - `host_bindings` is **fixed** by the firmware's dispatch ABI ([`HOST_BINDINGS`]: opcode,
     ///   instruction buffer, its length, five data buffers) and verified against the xclbin on every
-    ///   kernel load. A region's tensors are laid out in host arenas (at most four: read or written, F32 or
-    ///   I32), so no plan reaches the limit today: this device's load check is where it is enforced.
+    ///   kernel load. A region's tensors are laid out in host arenas, one per access and element in use (read
+    ///   or written; F32, I32 or BF16). No plan the planner admits uses BF16, so none reaches the limit today;
+    ///   a region of all six is refused by the shape ABI's host-buffer limit and by this device's load check.
     /// - `region` is **measured** with `aiecc` on this device (see [`REGION_LIMITS`]).
     /// - `instruction_bytes` is **fixed, not measured**: the stream is one device-visible buffer and 1 MiB
     ///   is a conservative bound far above any stream the sequential schedule produces.
@@ -379,7 +421,7 @@ impl XdnaDevice {
             host_bindings: Queried::Known(HOST_BINDINGS),
             instruction_bytes: Queried::Known(INSTRUCTION_BYTES),
             memory_budget_bytes: locked_memory_limit().map_or(Queried::Unknown, Queried::Known),
-            region: REGION_LIMITS,
+            region: region_limits(config.run_timeout),
             step_widths: poot_target::StepWidths::NONE,
         };
         Ok(Self {
@@ -646,11 +688,11 @@ impl Device for XdnaDevice {
             .arenas
             .iter()
             .map(|arena| {
-                let words = usize::try_from(arena.words).map_err(|_| XdnaError::Size {
-                    elems: arena.words,
-                    width: 4,
+                let elements = usize::try_from(arena.elements).map_err(|_| XdnaError::Size {
+                    elems: arena.elements,
+                    width: arena.element.byte_width(),
                 })?;
-                self.allocate(BufferRole::Staging, BufferStorage::f32(), words)
+                self.allocate(BufferRole::Staging, arena.element.storage(), elements)
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.recording()?.push(Op::Dispatch {
@@ -851,7 +893,8 @@ impl XdnaDevice {
             arenas: arenas
                 .iter()
                 .map(|arena| Arena {
-                    words: arena.words(),
+                    element: arena.element(),
+                    elements: arena.elements(),
                     access: arena.access(),
                 })
                 .collect(),

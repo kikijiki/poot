@@ -159,7 +159,9 @@ void poot_xrt_kernel_free(void* handle) {
 }
 
 // Run the loaded kernel once over `n` data buffers (argument slots 3..3+n) and wait up to `timeout_us`
-// microseconds for a successful completion. A timeout or any other terminal state is a failure (-1). The wait
+// microseconds from its start for a successful completion. A completion first seen later than that is a
+// timeout like no completion at all, however long the host thread was held up; a timeout or any other
+// terminal state is a failure (-1). The wait
 // polls the run's state: XRT's own wait has millisecond resolution, and a finite AIE stream finishes in
 // well under one.
 int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint64_t timeout_us,
@@ -174,6 +176,8 @@ int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint
         for (std::size_t i = 0; i < n; ++i) {
             run.set_arg(static_cast<int>(3 + i), static_cast<Bo*>(bos[i])->bo);
         }
+        // Taken before the start, so that no part of the run's time goes uncounted.
+        const auto started = std::chrono::steady_clock::now();
         run.start();
         // From here the command is in flight: whatever ends this scope without a terminal state, a timeout or
         // an exception from the state query or the sleep, abandons the run the same way. XRT aborts the
@@ -186,21 +190,29 @@ int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint
             return -1;
         };
         try {
-            const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::microseconds(timeout_us);
+            const auto deadline = started + std::chrono::microseconds(timeout_us);
+            const std::string timed_out =
+                "kernel run: timed out after " + std::to_string(timeout_us) + " us";
             for (;;) {
                 const ert_cmd_state state = run.state();
-                if (state == ERT_CMD_STATE_COMPLETED) return 0;
-                if (state != ERT_CMD_STATE_NEW && state != ERT_CMD_STATE_QUEUED &&
-                    state != ERT_CMD_STATE_RUNNING && state != ERT_CMD_STATE_SUBMITTED) {
+                // Read after the state: a state accepted as in time was reached in time.
+                const bool late = std::chrono::steady_clock::now() >= deadline;
+                if (state == ERT_CMD_STATE_NEW || state == ERT_CMD_STATE_QUEUED ||
+                    state == ERT_CMD_STATE_RUNNING || state == ERT_CMD_STATE_SUBMITTED) {
+                    if (late) return abandon(timed_out);
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+                    continue;
+                }
+                if (state != ERT_CMD_STATE_COMPLETED) {
                     set_err(err, err_len, "kernel run: the command ended in state " + std::to_string(state));
                     return -1;
                 }
-                if (std::chrono::steady_clock::now() >= deadline) {
-                    return abandon("kernel run: timed out after " + std::to_string(timeout_us) +
-                                   " us");
+                if (late) {
+                    // The run has ended, so it is destroyed as usual; the device is poisoned all the same.
+                    set_err(err, err_len, timed_out);
+                    return -1;
                 }
-                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                return 0;
             }
         } catch (const std::exception& e) {
             return abandon(std::string("kernel run: ") + e.what());

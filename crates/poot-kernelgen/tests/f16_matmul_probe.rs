@@ -118,7 +118,7 @@ fn f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv() {
     let out_buf = ctx
         .alloc_storage(BufferRole::Output, BufferStorage::f16(), m * n)
         .expect("alloc");
-    ctx.dispatch_dev(
+    ctx.submit_once(
         "f16mm",
         &kernel,
         [64, 1, 1],

@@ -82,6 +82,7 @@ pub enum FragmentLayout {
 /// what a truncating conversion measures (0.96). It covers the region classes and data it was measured on.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct OperandNarrowing {
+    #[cfg(any(test, feature = "test-support"))]
     /// `c` in thousandths.
     pub componentwise_coefficient_milli: u32,
     /// The largest finite magnitude the dtype holds: an f32 operand beyond it narrows to infinity and the
@@ -100,10 +101,12 @@ impl OperandNarrowing {
     pub const fn of(dtype: FragmentDtype) -> Self {
         match dtype {
             FragmentDtype::Bf16 => OperandNarrowing {
+                #[cfg(any(test, feature = "test-support"))]
                 componentwise_coefficient_milli: 750,
                 max_magnitude: f32::from_bits(0x7f7f_0000),
             },
             FragmentDtype::F16 => OperandNarrowing {
+                #[cfg(any(test, feature = "test-support"))]
                 componentwise_coefficient_milli: 750,
                 max_magnitude: 65_504.0,
             },

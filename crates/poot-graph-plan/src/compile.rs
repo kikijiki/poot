@@ -19,11 +19,11 @@
 //!   than the record allows (a rewrite the record missed).
 
 use crate::buffer_plan::plan_buffers;
-use crate::dtype_widen::{
-    fold_dense_bf16_row_gathers, fold_dense_contractions, lower_nonlast_reduces,
-};
 use crate::graph_validation::ValidationPacketPlan;
 use crate::npu::{NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget};
+use crate::passes::dtype_widen::{
+    fold_dense_bf16_row_gathers, fold_dense_contractions, lower_nonlast_reduces,
+};
 use crate::planner::{OutputBuffer, plan_eqn_compiled, plan_graph};
 use crate::predicates::GraphTables;
 use crate::refusal::{Pins, refusal_at};
@@ -1458,10 +1458,12 @@ impl<'t> PassPipeline<'t> {
             self.npu,
         )?;
         self.reverts
-            .extend(refused.into_iter().map(|(root, refusal)| PassRevert {
+            .extend(refused.into_iter().map(|(root, _refusal)| PassRevert {
+                #[cfg(any(test, feature = "test-support"))]
                 pass,
                 root,
-                refusal,
+                #[cfg(any(test, feature = "test-support"))]
+                refusal: _refusal,
             }));
         self.record(pass, out);
         Ok(restored)
@@ -1522,10 +1524,12 @@ struct PassOutcome {
 /// `pass` produced, which is the traced graph's own id for every value the pass kept.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PassRevert {
+    #[cfg(any(test, feature = "test-support"))]
     /// The pass whose rewrite was reverted.
     pub pass: &'static str,
     /// The value the refused root defines.
     pub root: ValueId,
+    #[cfg(any(test, feature = "test-support"))]
     /// The planner's typed refusal of that root.
     pub refusal: Refusal,
 }
@@ -2298,6 +2302,10 @@ mod tests {
                     tile_output_channels: Queried::Unknown,
                     host_input_streams: Queried::Unknown,
                     host_output_streams: Queried::Unknown,
+                    shim_transfer_loops: Queried::Unknown,
+                    shim_loop_elements: Queried::Unknown,
+                    shim_stride_elements: Queried::Unknown,
+                    core_work_per_run: Queried::Unknown,
                 },
                 step_widths: poot_target::StepWidths::NONE,
             },

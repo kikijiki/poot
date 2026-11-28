@@ -149,7 +149,7 @@ fn mixed_scalar_vec4_one_binding_is_rejected_by_spirv_val() {
 
 /// Case 2, positive half (P1 fallback design): the same GPU buffer bound at two binding indices,
 /// binding 0 as scalar `[0 x float]` and binding 1 as vec4 `[0 x <4 x float>]`
-/// (`C2_mixed_scalar_vec4_two_bindings_WORKS.ll`), via `dispatch_dev` with the same `DeviceBuffer` as
+/// (`C2_mixed_scalar_vec4_two_bindings_WORKS.ll`), via `submit_once` with the same `DeviceBuffer` as
 /// both `ins` entries; the result goes to a separate `out` (binding 2), because an input slot is
 /// read-only and WebGPU forbids a writable view of a buffer another binding reads. poot_wgpu_runtime's
 /// binding API already supports one logical buffer with two typed views; only poot-codegen needs
@@ -176,7 +176,7 @@ fn mixed_scalar_vec4_two_bindings_alias_one_buffer_runs_on_gpu() {
             ArgSchema::new(ElementKind::F32, ArgAccess::Write),
         ],
     );
-    ctx.dispatch_dev(
+    ctx.submit_once(
         "c2_mixed_two_bindings",
         &kernel,
         [1, 1, 1],
@@ -200,7 +200,7 @@ fn mixed_scalar_vec4_two_bindings_alias_one_buffer_runs_on_gpu() {
 /// a read-only and an exclusive writable use of one buffer). Before, every data slot was declared writable
 /// and the dispatch passed, which WebGPU's writable-aliasing rule forbids.
 ///
-/// Mutation (red): declare every data slot writable again in `Context::dispatch_dev`'s layout
+/// Mutation (red): declare every data slot writable again in the cached pipeline's layout
 /// (`storage_entry(i, false)` in `Context::cached_pipeline`); the dispatch no longer panics.
 #[test]
 fn an_input_bound_as_the_output_of_one_dispatch_is_a_validation_error_on_gpu() {
@@ -220,7 +220,7 @@ fn an_input_bound_as_the_output_of_one_dispatch_is_a_validation_error_on_gpu() {
         ],
     );
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = ctx.dispatch_dev(
+        let _ = ctx.submit_once(
             "c2_input_as_output",
             &kernel,
             [1, 1, 1],

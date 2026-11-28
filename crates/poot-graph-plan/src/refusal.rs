@@ -315,8 +315,9 @@ pub enum Capability {
         /// The most bits this backend's kernels address.
         max_bits: u64,
     },
-    /// The plan is not an AIE sequential schedule: an AIE core runs one loop, so a plan built from a thread
-    /// grid or a shipped GPU template cannot run there.
+    /// No AIE schedule runs the equation: an AIE core runs one sequential loop, so a plan built from a thread
+    /// grid or a shipped GPU template cannot run there, and a contraction needs a shape that some tiling over
+    /// cores and runs of `K` fits within the part's limits (POOT-1283).
     AieSchedule,
     /// The equation's lowering reads GPU capabilities ([`poot_target::DeviceCaps`]) and the target is an
     /// AIE target, which has none.
@@ -750,7 +751,8 @@ impl fmt::Display for Capability {
                 "a {format:?} source of {source_bits} bits is past the {max_bits} bits this backend's kernels address"
             ),
             Capability::AieSchedule => f.write_str(
-                "the plan is not an AIE sequential schedule (a shipped GPU template or a thread-grid kernel)",
+                "no AIE schedule runs it (a shipped GPU template, a thread-grid kernel, or a contraction no \
+                 tiling fits within the part's limits)",
             ),
             Capability::GpuOnly => f.write_str(
                 "the lowering reads GPU capabilities and an AIE target has none",

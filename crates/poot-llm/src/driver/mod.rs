@@ -8,8 +8,7 @@
 //! [`Executor`]. Every sampling rule runs in that suffix on the device: the draw, the penalties and
 //! bias read from a per-sequence history the device keeps, a guided-decoding mask, and top-n
 //! logprobs. The host reads back tokens (and the logprob records), never the logits; the logits head
-//! ([`host_sample`]) is for a caller that asks for the full logits. [`Driver::beam`] is beam search
-//! over the rows of a batched step, with its own contiguous entries ([`beam`]).
+//! ([`host_sample`]) is for a caller that asks for the full logits.
 //!
 //! # Prepared entries
 //!
@@ -33,7 +32,6 @@
 //! [`Head`] names the suffix and the [`InputSet`] the carriable request inputs the entry binds.
 //! Every input of a program is bound by kind through [`bind`], from the model's own schema.
 
-pub mod beam;
 mod bind;
 pub mod block_table;
 pub mod capacity;
@@ -54,11 +52,10 @@ pub mod open;
 pub mod placement;
 pub mod prefix_cache;
 mod programs;
-mod reorder;
 mod sequences;
-pub use reorder::RowGraphError;
 pub use sequences::Serving;
 mod snapshot;
+pub use snapshot::RowGraphError;
 pub mod speculate;
 pub mod step;
 pub mod stops;
@@ -101,7 +98,7 @@ use poot_executor::{
 };
 use poot_graph_ir::ForwardSlotMap;
 pub use poot_graph_ir::MatmulPrecision;
-use poot_graph_ir::{BoundaryId, Graph, SlotKey, StatePolicy, StateRows};
+use poot_graph_ir::{BoundaryId, Graph, SlotKey, StatePolicy, StateRole, StateRows};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, ShardRule, WeightFormats, bind_packed_weights, shard,
     staged::ExpertPlacement, staged::ReadTraffic, staged::StagedCompileError,
@@ -119,7 +116,6 @@ use bind::{Binder, BoundSlot, PassInput, RequestFrame, StepColumns};
 
 use crate::GenerationControl;
 use crate::core::sampler::{Sampler, TokenLogprob};
-pub use beam::{Beam, BeamError, BeamRequest};
 pub use caps::{
     DriverCaps, HeadSet, InputCaps, Layout, LoraCaps, PoolShape, ServingShapes, StateResidency,
     WindowCap,
@@ -568,9 +564,7 @@ pub enum Warm<'a> {
 }
 
 /// Whose program an entry is: the served model's, the draft model's under a
-/// [`DraftPolicy::DraftModel`], the served model's beam-search entries ([`beam`]): contiguous
-/// layout at the beam width's row count, which serving never selects and the caps never count, or
-/// the copies of a speculative round's rollback ([`snapshot`]), which move state and run no model.
+/// [`DraftPolicy::DraftModel`], or the copies of a speculative round's rollback ([`snapshot`]), which move state and run no model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ModelRole {
     Target,
@@ -579,7 +573,6 @@ enum ModelRole {
     /// on the target's executable, over the hidden-state carry the target's programs write, so the
     /// scope is the target's and never a draft model's.
     Mtp,
-    Beam,
     /// Copy recurrent rows from live state into the shadow set.
     Snapshot,
     /// Copy recurrent rows from the shadow set back into live state.
@@ -669,8 +662,8 @@ struct Prepared {
     /// The boundary the program exports the picked token `[rows, 1]` under, when a chained step can
     /// carry it into the next step.
     picked: Option<BoundaryId>,
-    /// The state the program carries, at the avals the planner chose: a row graph over it shares the buffers.
-    carried: Vec<reorder::CarriedState>,
+    /// The role of each state value the program carries.
+    carried: Vec<StateRole>,
 }
 
 /// What one slot binds: a tensor view, or a write map, which binds only as its checked type.
@@ -1096,7 +1089,7 @@ impl<S: State> Driver<S> {
     }
 
     /// The hidden-state carry `role`'s programs write or read: the target's, identically for every
-    /// key (the MTP layer's programs read it), and none for a draft model, a beam or an encode step
+    /// key (the MTP layer's programs read it), and none for a draft model or an encode step
     /// (its own executable). The rollback copies trace the target's decode program as their state
     /// schema, so they see the carry too (and leave it out: a `Handoff` value is never rolled back).
     fn hidden_of(&self, role: ModelRole) -> Option<HiddenCarry> {
@@ -1287,7 +1280,6 @@ impl<S: State> Driver<S> {
         self.compose(
             FeatureSet::NONE
                 .with_if(key.adapters.is_some(), Feature::Adapters)
-                .with_if(key.role == ModelRole::Beam, Feature::Beam)
                 .with_if(key.program == Program::Encode, Feature::Encode),
         )?;
         if let Some(generation) = key.adapters
@@ -1319,9 +1311,7 @@ impl<S: State> Driver<S> {
                 // program's state schema, rows copied by index.
                 let entries = snapshot::snapshot_entries(&graph, self.settings.options.trace)
                     .map_err(|error| Unsupported::RowGraph(Box::new(error)))?
-                    .ok_or(Unsupported::RowGraph(Box::new(
-                        reorder::RowGraphError::NoState,
-                    )))?;
+                    .ok_or(Unsupported::RowGraph(Box::new(RowGraphError::NoState)))?;
                 let graph = match key.role {
                     ModelRole::Snapshot => entries.snapshot,
                     _ => entries.restore,
@@ -1509,7 +1499,7 @@ impl<S: State> Driver<S> {
             picked: io.picked,
             carried: program
                 .stages()
-                .flat_map(|(_, _, stage)| reorder::CarriedState::of_graph(stage.graph()))
+                .flat_map(|(_, _, stage)| stage.graph().state_pairs().map(|pair| pair.role))
                 .collect(),
         })
     }
@@ -1640,8 +1630,8 @@ impl<S: State> Driver<S> {
                     Binder::Pass(PassInput::HistoryWrite) => {
                         return Some((&spec.key, Bound::WriteMap(&columns.history_write)));
                     }
-                    Binder::Pass(PassInput::BeamRows) => {
-                        HostTensor::i32(shape, columns.beam_rows.clone())
+                    Binder::Pass(PassInput::StateRows) => {
+                        HostTensor::i32(shape, columns.state_rows.clone())
                     }
                     Binder::Request(request) => bind::bind_request(request, &shape, frame),
                 };
@@ -1755,11 +1745,9 @@ impl<S: State> Driver<S> {
     /// The model and executable `role`'s entries run: the served model's, or the loaded draft's.
     fn scope(&self, role: ModelRole) -> (Arc<ModelHandle>, ExecutableId) {
         match role {
-            ModelRole::Target
-            | ModelRole::Mtp
-            | ModelRole::Beam
-            | ModelRole::Snapshot
-            | ModelRole::Restore => (Arc::clone(&self.handle), self.runtime.exe),
+            ModelRole::Target | ModelRole::Mtp | ModelRole::Snapshot | ModelRole::Restore => {
+                (Arc::clone(&self.handle), self.runtime.exe)
+            }
             ModelRole::Draft => self
                 .speculation
                 .draft

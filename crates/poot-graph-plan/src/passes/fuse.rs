@@ -26,9 +26,7 @@ pub(crate) const FUSABLE_FLOAT_UNARY_OPS: &[UnOp] = &[
 fn is_fusable(g: &Graph, eqn: &Eqn) -> bool {
     match &eqn.op {
         OpKind::Binary(_) => true,
-        OpKind::Unary(u) if g.aval(eqn.out).dtype == DType::I32 => {
-            matches!(u, UnOp::Not | UnOp::Clz)
-        }
+        OpKind::Unary(u) if g.aval(eqn.out).dtype == DType::I32 => *u == UnOp::Not,
         OpKind::Unary(u) => FUSABLE_FLOAT_UNARY_OPS.contains(u),
         OpKind::Select => true,
         _ => false,
@@ -457,7 +455,7 @@ fn to_i32_region_operand(o: &Operand, operand_of: &HashMap<ValueId, FusedOperand
 /// `ValueId`, so downstream references stay valid.
 ///
 /// Exact-I32 equations fuse too (card 533): an I32 pointwise chain becomes an [`OpKind::Fused`] region
-/// whose steps stay in `Ge`/`GeU`/`Sub`/`Add`/`Mul`, `Not`/`Clz` and `Select`, and whose packed
+/// whose steps stay in `Ge`/`GeU`/`Sub`/`Add`/`Mul`, `Not` and `Select`, and whose packed
 /// last-axis concat is carried by the region's `pack`. The exact-I32 evaluator has a `Fused` arm for
 /// exactly that subset (`poot-eval/src/exact_i32.rs`), so the region is supported rather than dropped.
 ///

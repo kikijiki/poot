@@ -18,6 +18,18 @@ use poot_tensor::HostTensor;
 use poot_test_util::{max_abs_error, max_abs_error_f64};
 use std::collections::HashMap;
 
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
+
 /// Deterministic pseudo-random fill in [-1, 1), no rng dependency (poot-eval's own test helper of the
 /// same name, duplicated: this is an external integration test, so it cannot reach poot-eval's
 /// `pub(super)` test helpers).
@@ -32,8 +44,6 @@ fn fill(n: usize, seed: u64) -> Vec<f32> {
         })
         .collect()
 }
-
-use poot_graph_plan::passes_without_target;
 
 #[test]
 fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
@@ -57,7 +67,7 @@ fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
         .collect();
 
     // `materialized(softcap_opt)` traces the plain decomposition and evals it as traced (the CPU oracle).
-    // `autofused(softcap_opt)` runs the same decomposition through `passes_without_target()` above, the pass pipeline
+    // `autofused(softcap_opt)` runs the same decomposition through `compiled` above, the pass pipeline
     // every real tracer goes through (fusion is always automatic, per AGENTS.md), exercising
     // `match_attention` on the softcap chain and the fused op's eval numerics end to end.
     let trace =
@@ -102,7 +112,7 @@ fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
     };
     let autofused = |softcap_opt: Option<f32>| -> HostTensor {
         let (g, inp) = trace(softcap_opt);
-        let opt = passes_without_target(&g).unwrap();
+        let opt = compiled(&g).unwrap();
         // Structural check that fusion fired: exactly one flash-prefill op, carrying the same softcap passed in.
         let flash_ops: Vec<&poot_graph_ir::op::OpKind> = opt
             .eqns()
@@ -113,7 +123,7 @@ fn flash_prefill_softcap_matches_attention_prefill_softcap_and_f64_reference() {
         assert_eq!(
             flash_ops.len(),
             1,
-            "expected passes_without_target().unwrap() to fuse this attention_prefill_softcap chain into exactly one flash op"
+            "expected compile to fuse this attention_prefill_softcap chain into exactly one flash op"
         );
         let got_softcap = match flash_ops[0] {
             poot_graph_ir::op::OpKind::Attention(attrs) => attrs.softcap,

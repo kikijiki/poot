@@ -436,6 +436,7 @@ pub enum Slot {
     /// batched decode), axis-major in the order temporal, height, width. One packed kind keeps a binder from updating only a subset of the axes;
     /// model tracers split it with Slice/Reshape before `rope_sectioned`. Per-prompt/per-step data, never a `Const`.
     MropePosition,
+    #[cfg(any(test, feature = "test-support"))]
     /// Paged-KV read map `[rows, cap]` (i32): row `r`'s logical key position `t` -> the flat physical slot in the
     /// block pool holding its K/V. Attention reads the pool through it in place ([`crate::KeyLayout::Paged`]);
     /// a consumer that is not that attention gathers the logical view by it ([`crate::ops::paged_view`]).
@@ -461,6 +462,7 @@ impl fmt::Debug for Slot {
             Slot::Activation => f.write_str("Activation"),
             Slot::Pos => f.write_str("Pos"),
             Slot::MropePosition => f.write_str("MropePosition"),
+            #[cfg(any(test, feature = "test-support"))]
             Slot::SlotMap => f.write_str("SlotMap"),
             Slot::WriteMap => f.write_str("WriteMap"),
             Slot::Owned(role) => fmt::Debug::fmt(role, f),
@@ -544,6 +546,7 @@ impl Slot {
             Slot::Activation => "activation",
             Slot::Pos => "pos",
             Slot::MropePosition => "mropeposition",
+            #[cfg(any(test, feature = "test-support"))]
             Slot::SlotMap => "slotmap",
             Slot::WriteMap => "writemap",
             Slot::Owned(role) => role.label,
@@ -1076,7 +1079,9 @@ impl SlotKey {
     /// position tuple, its leading axis), so a graph that declares another cannot be bound.
     pub fn admits(&self, aval: &TensorType) -> Result<(), SlotTypeError> {
         let expected: Option<&'static str> = match self.role {
-            Slot::Token | Slot::Pos | Slot::SlotMap | Slot::WriteMap => {
+            #[cfg(any(test, feature = "test-support"))]
+            Slot::SlotMap => (aval.dtype != DType::I32).then_some("an I32 tensor"),
+            Slot::Token | Slot::Pos | Slot::WriteMap => {
                 (aval.dtype != DType::I32).then_some("an I32 tensor")
             }
             Slot::MropePosition => {
@@ -3803,11 +3808,10 @@ mod tests {
         crate::test_support::verdict(&g).expect("literal-first Binary remains graph-valid");
     }
 
-    /// POOT-1301 SC-001: a matmul's stored output is exactly what `infer` returns, with no widening exemption. An
-    /// operand-width matmul whose output is declared F32 is refused; the F32-accumulate op over the same operands
-    /// declares F32 and validates.
+    /// POOT-1301 SC-001: a matmul's stored output is exactly what `infer` returns, with no widening exemption: a
+    /// BF16 matmul whose output is declared F32 is refused.
     #[test]
-    fn validate_holds_a_matmul_to_the_inferred_accumulate_dtype() {
+    fn validate_holds_a_matmul_to_the_inferred_dtype() {
         let b = Builder::for_tests();
         let a = b
             .constant("a", TensorType::new(vec![2, 3], DType::BF16))
@@ -3830,18 +3834,6 @@ mod tests {
                 inferred,
             })
         );
-
-        let b = Builder::for_tests();
-        let a = b
-            .constant("a", TensorType::new(vec![2, 3], DType::BF16))
-            .unwrap();
-        let w = b
-            .constant("w", TensorType::new(vec![3, 4], DType::BF16))
-            .unwrap();
-        let out = b.matmul_f32_accumulate(a, w).unwrap();
-        let g = b.finish(out).unwrap();
-        assert_eq!(g.aval(out.id()), &widened);
-        assert_eq!(crate::test_support::verdict(&g.into_draft()), Ok(()));
     }
 
     #[test]

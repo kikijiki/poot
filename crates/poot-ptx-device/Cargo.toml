@@ -10,7 +10,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-poot-graph-ir.workspace = true
 poot-graph-plan.workspace = true
 poot-executor.workspace = true
 poot-target.workspace = true

@@ -30,8 +30,19 @@ use poot_graph_ir::ops::{attention_masked, attention_masked_softcap};
 use poot_graph_ir::{
     BinOp, Builder, Graph, OpKind, Operand, RedOp, Scalar, TensorType, UnOp, ValueId,
 };
-use poot_graph_plan::passes_without_target;
 use poot_tensor::HostTensor;
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 /// Bind every graph input to a deterministic tensor of its declared shape.
 fn bind_inputs(g: &Graph) -> HashMap<ValueId, HostTensor> {
@@ -195,7 +206,7 @@ fn card536a_attention_spellings_fuse_like_the_helper() {
     let helper_out = attention_masked(&b, q, k, v, 1, 0.25, mask).unwrap();
     let helper = b.finish(helper_out).unwrap();
 
-    let optimized_helper = passes_without_target(&helper).unwrap();
+    let optimized_helper = compiled(&helper).unwrap();
     assert_eq!(
         flash_count(&optimized_helper),
         1,
@@ -229,7 +240,7 @@ fn card536a_attention_spellings_fuse_like_the_helper() {
     ];
     for (name, spelling) in spellings {
         let graph = hand_attention_decode(spelling);
-        let optimized = passes_without_target(&graph).unwrap();
+        let optimized = compiled(&graph).unwrap();
         let expected_flash = usize::from(!spelling.recip_softmax);
         assert_eq!(
             flash_count(&optimized),
@@ -255,13 +266,13 @@ fn card536a_rope_commuted_spelling_fuses_like_the_helper() {
     let helper = hand_rope(vec![1, 4, 3, 8], vec![1, 1, 3, 8], false);
     let commuted = hand_rope(vec![1, 4, 3, 8], vec![1, 1, 3, 8], true);
     for (name, graph) in [("helper", &helper), ("Mul(cos, x)", &commuted)] {
-        let optimized = passes_without_target(graph).unwrap();
+        let optimized = compiled(graph).unwrap();
         assert_eq!(rope_count(&optimized), 1, "{name}: one fused Rope expected");
         assert_same_bits(&eval_graph(graph), &eval_graph(&optimized));
     }
     assert_eq!(
-        dispatch_count(&passes_without_target(&helper).unwrap()),
-        dispatch_count(&passes_without_target(&commuted).unwrap()),
+        dispatch_count(&compiled(&helper).unwrap()),
+        dispatch_count(&compiled(&commuted).unwrap()),
         "commuted rope must reach the helper's dispatch count"
     );
 }
@@ -367,7 +378,7 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
     cases.push(("a size-1 key head broadcast by the matmul", broadcast_key));
 
     for (name, graph) in cases {
-        let optimized = passes_without_target(&graph).unwrap();
+        let optimized = compiled(&graph).unwrap();
         assert_eq!(flash_count(&optimized), 0, "{name}: must stay unfused");
         assert_same_bits(&eval_graph(&graph), &eval_graph(&optimized));
     }
@@ -392,19 +403,19 @@ fn card536a_flash_head_dim_is_aware() {
 
     let narrow = build(1, 256);
     assert_eq!(
-        flash_count(&passes_without_target(&narrow).unwrap()),
+        flash_count(&compiled(&narrow).unwrap()),
         1,
         "D=256 decode must fuse"
     );
 
     let wide = build(1, 512);
-    let optimized = passes_without_target(&wide).unwrap();
+    let optimized = compiled(&wide).unwrap();
     assert_eq!(flash_count(&optimized), 1, "D=512 decode must fuse");
     assert_same_bits(&eval_graph(&wide), &eval_graph(&optimized));
 
     let prefill_wide = build(5, 512);
     assert_eq!(
-        flash_count(&passes_without_target(&prefill_wide).unwrap()),
+        flash_count(&compiled(&prefill_wide).unwrap()),
         1,
         "D=512 prefill must fuse"
     );
@@ -422,7 +433,7 @@ fn card536a_contraction_is_covered_by_the_in_crate_oracle() {
     let raw_out = b.matmul(x, w).unwrap();
     let raw = b.finish(raw_out).unwrap();
 
-    let optimized = passes_without_target(&raw).unwrap();
+    let optimized = compiled(&raw).unwrap();
     assert!(
         optimized
             .eqns()
@@ -492,7 +503,7 @@ fn flash_decode_batched_matches_attention_masked() {
             let materialized = b.finish(out).unwrap();
             // Card 557: tracers cannot build the flash op; the matcher forms it from the chain.
             let g = if flash {
-                let fused = passes_without_target(&materialized).unwrap();
+                let fused = compiled(&materialized).unwrap();
                 assert_eq!(flash_count(&fused), 1, "the batched decode chain must fuse");
                 fused
             } else {

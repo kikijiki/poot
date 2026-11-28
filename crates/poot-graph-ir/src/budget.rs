@@ -50,18 +50,9 @@ pub enum AllocationSite {
     InferenceOperands,
     /// The output type inference allocates (charged at its upper bound, trued up afterwards).
     InferenceResult,
-    /// The type table an append plan snapshots from its builder.
-    PlanSnapshot,
-    /// A value staged in an append plan.
-    StagedValue,
-    /// A name staged in an append plan.
-    StagedName,
-    /// An equation (operands and attributes) staged in an append plan.
-    StagedEquation,
-    /// The operand-type clone staged inference reads.
-    StagedInference,
-    /// The tables a preflight keeps (defined flags, staged names) while it validates a fragment.
-    PreflightTables,
+    /// What a staged append stores: the plan's snapshot, what it stages and its preflight tables.
+    #[cfg(any(test, feature = "test-support"))]
+    Staged(crate::builder::append::StagedSite),
     /// The carried-state pairs declared at finish.
     FinalState,
     /// The validation witnesses declared at finish.
@@ -464,6 +455,7 @@ impl Drop for HeldCharge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builder::append::StagedSite;
 
     fn limits(values: usize, eqns: usize, literal: u64, owned: u64) -> TraceLimits {
         TraceLimits {
@@ -479,10 +471,16 @@ mod tests {
     fn a_request_summing_past_u64_reports_overflow_not_a_saturated_total() {
         let meter = Meter::new(limits(8, 6, 32, u64::MAX));
         meter
-            .reserve(Charge::owned(u64::MAX - 1), AllocationSite::StagedName)
+            .reserve(
+                Charge::owned(u64::MAX - 1),
+                AllocationSite::Staged(StagedSite::StagedName),
+            )
             .expect("fits");
         let refused = meter
-            .reserve(Charge::owned(2), AllocationSite::StagedName)
+            .reserve(
+                Charge::owned(2),
+                AllocationSite::Staged(StagedSite::StagedName),
+            )
             .expect_err("u64::MAX - 1 + 2 does not fit u64");
         assert_eq!(refused.attempted, Attempted::Overflow);
         assert_eq!(refused.resource, BudgetResource::OwnedBytes);
@@ -528,15 +526,21 @@ mod tests {
         let meter = std::rc::Rc::new(Meter::new(limits(8, 6, 32, 1000)));
         {
             let mut held = HeldCharge::new(meter.clone());
-            held.reserve(Charge::owned(100), AllocationSite::PlanSnapshot)
-                .expect("fits");
+            held.reserve(
+                Charge::owned(100),
+                AllocationSite::Staged(StagedSite::PlanSnapshot),
+            )
+            .expect("fits");
             assert_eq!(meter.used(), Charge::owned(100));
         }
         assert_eq!(meter.used(), Charge::default());
         {
             let mut held = HeldCharge::new(meter.clone());
-            held.reserve(Charge::owned(100), AllocationSite::StagedValue)
-                .expect("fits");
+            held.reserve(
+                Charge::owned(100),
+                AllocationSite::Staged(StagedSite::StagedValue),
+            )
+            .expect("fits");
             held.keep();
         }
         assert_eq!(meter.used(), Charge::owned(100));

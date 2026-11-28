@@ -246,14 +246,14 @@ poot-wgpu-device::validation	wgpu_validation_plan_uses_prepared_graph_ids	wgpu i
 poot-wgpu-device::validation	wgpu_validation_prefill_refuses_noncanonical_witness_at_compile_staged	wgpu input-validation row; selected by package so none goes unrun
 poot-wgpu-device::validation	wgpu_validation_prefill_rejects_a_failing_witness	wgpu input-validation row; selected by package so none goes unrun
 poot-wgpu-device::validation	wgpu_validation_view_source_is_materialized	wgpu input-validation row; selected by package so none goes unrun
-poot-wgpu-runtime	buffer::kernel_buffer_tests::elem_count_is_always_derived_from_bytes_len_and_element_width	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
-poot-wgpu-runtime	buffer::kernel_buffer_tests::overwrite_after_readback_keeps_elem_count_in_sync	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
-poot-wgpu-runtime	buffer::kernel_buffer_tests::overwrite_after_readback_refuses_a_length_change	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::launch_caps_tests::an_adapter_without_the_subgroup_feature_reports_absent	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::launch_caps_tests::launch_caps_carry_the_granted_limits_and_the_adapter_subgroup_range	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::matrix_units_tests::a_non_vulkan_backend_is_unknown_whatever_was_granted	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::matrix_units_tests::matrix_units_are_reported_only_for_a_granted_feature	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	context::init::memory_domain_tests::an_integrated_or_cpu_adapter_is_host_and_a_discrete_one_is_local	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
+poot-wgpu-runtime	context::one_shot::kernel_buffer_tests::elem_count_is_always_derived_from_bytes_len_and_element_width	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
+poot-wgpu-runtime	context::one_shot::kernel_buffer_tests::overwrite_after_readback_keeps_elem_count_in_sync	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
+poot-wgpu-runtime	context::one_shot::kernel_buffer_tests::overwrite_after_readback_refuses_a_length_change	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	tests::segment_layout_tests::segment_layout_is_contiguous_in_request_order	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime	tests::segment_layout_tests::segment_layout_rejects_overlong_segment	wgpu runtime row (dispatch, caps, buffers); selected by package so none goes unrun
 poot-wgpu-runtime::dispatch_probe	mixed_scalar_vec4_one_binding_is_rejected_by_spirv_val	wgpu dispatch probe; selected by package so none goes unrun

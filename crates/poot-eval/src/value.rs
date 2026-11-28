@@ -155,14 +155,4 @@ pub enum PackedEvalError {
         /// The quantity that overflowed.
         field: &'static str,
     },
-    /// A packed read or materialization exceeded the oracle's own limit.
-    #[error("packed CPU oracle {resource} budget exceeded: {requested} > {limit}")]
-    OracleLimit {
-        /// What was limited.
-        resource: &'static str,
-        /// What was asked for, in the resource's unit.
-        requested: usize,
-        /// The limit, in the resource's unit.
-        limit: usize,
-    },
 }

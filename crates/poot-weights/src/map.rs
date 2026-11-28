@@ -18,9 +18,6 @@ use crate::role::WeightId;
 pub enum WeightView {
     /// One stored entry, as stored.
     Stored(WeightKey),
-    /// Several entries stacked along the leading (row) axis, in order (split `gate`/`up`, expert
-    /// stacks).
-    RowStack(Vec<WeightKey>),
     /// Entries of one format and shape stacked along a new leading axis, in order: the
     /// `[experts, out, K]` stack of per-expert tensors. Dense parts are copied into one dense entry
     /// ([`WeightMap::materialize`]); packed parts stay their own payloads and are read together as a
@@ -72,7 +69,7 @@ impl WeightView {
             | Self::RowRange { key, .. }
             | Self::RowOrder { key, .. }
             | Self::BlockColumns { key, .. } => std::slice::from_ref(key),
-            Self::RowStack(keys) | Self::ExpertStack(keys) => keys,
+            Self::ExpertStack(keys) => keys,
         }
     }
 }
@@ -132,7 +129,7 @@ pub enum WeightMapError {
         /// The weight that is not in the map.
         id: WeightId,
     },
-    /// A [`WeightView::RowStack`] with no parts.
+    /// A [`WeightView::ExpertStack`] with no parts.
     EmptyStack {
         /// The weight being mapped.
         id: WeightId,
@@ -171,15 +168,6 @@ pub enum WeightMapError {
         rows: usize,
         /// Rows per head.
         head_dim: usize,
-    },
-    /// [`WeightView::RowStack`] parts that do not share one format and one row shape.
-    MixedParts {
-        /// The weight being mapped.
-        id: WeightId,
-        /// The first part's handle, which the others must match.
-        first: Box<WeightHandle>,
-        /// The first part that differs.
-        other: Box<WeightHandle>,
     },
     /// The packed payload refuses the row view (a planar format whose rows are not byte runs).
     Packed {
@@ -228,12 +216,14 @@ pub enum WeightMapError {
         /// The handle of the differing entry.
         other: Box<WeightHandle>,
     },
+    #[cfg(any(test, feature = "test-support"))]
     /// [`WeightMap::materialize`] over a packed [`WeightView::ExpertStack`]: its experts are separate
     /// payloads, read with [`WeightMap::materialize_stack`], never one entry.
     PackedStackIsNotOneEntry {
         /// The packed expert stack that was asked for as one entry.
         id: WeightId,
     },
+    #[cfg(any(test, feature = "test-support"))]
     /// [`WeightMap::materialize_stack`] over a view that is not a packed expert stack.
     NotAPackedStack {
         /// The weight whose view is not a packed expert stack.
@@ -320,7 +310,7 @@ impl fmt::Display for WeightMapError {
             Self::Duplicate { id } => write!(f, "weight {id} is mapped twice"),
             Self::Unmapped { id } => write!(f, "weight {id} is not in the map"),
             Self::EmptyStack { id } => {
-                write!(f, "weight {id}: a row stack needs at least one part")
+                write!(f, "weight {id}: an expert stack needs at least one part")
             }
             Self::NoRowAxis { id, key } => {
                 write!(f, "weight {id}: entry {key} is a scalar and has no rows")
@@ -340,10 +330,6 @@ impl fmt::Display for WeightMapError {
             Self::HeadRows { id, rows, head_dim } => write!(
                 f,
                 "weight {id}: {rows} rows are not a whole number of heads of {head_dim} (an even count) rows"
-            ),
-            Self::MixedParts { id, first, other } => write!(
-                f,
-                "weight {id}: row-stack parts must share one format and row shape: {first:?} vs {other:?}"
             ),
             Self::Packed { id, source } => write!(f, "weight {id}: {source}"),
             Self::Derived { id, source } => write!(f, "weight {id}: derived bytes: {source}"),
@@ -369,10 +355,12 @@ impl fmt::Display for WeightMapError {
                 f,
                 "weight {id}: entry {key} cannot join an expert stack of {first:?}: it is {other:?}"
             ),
+            #[cfg(any(test, feature = "test-support"))]
             Self::PackedStackIsNotOneEntry { id } => write!(
                 f,
                 "weight {id}: a packed expert stack is one payload per expert, not one entry (read it with materialize_stack)"
             ),
+            #[cfg(any(test, feature = "test-support"))]
             Self::NotAPackedStack { id } => {
                 write!(f, "weight {id} is not a packed expert stack")
             }
@@ -908,9 +896,9 @@ fn packed_handle(weight: PackedWeight) -> WeightHandle {
 }
 
 /// The handle `view` materializes into, checked against the store without copying a byte. A packed
-/// view is checked by the payload's shape-only rule ([`PackedPayload::gathered_weight`],
-/// [`PackedPayload::concatenated_weight`]) that the operation [`materialize_view`] runs first, so the
-/// map and the bytes follow one rule and a check costs no gather.
+/// view is checked by the payload's shape-only rule ([`PackedPayload::gathered_weight`]) that the
+/// operation [`materialize_view`] runs first, so the map and the bytes follow one rule and a check costs
+/// no gather.
 fn view_handle(
     id: WeightId,
     view: &WeightView,
@@ -951,54 +939,6 @@ fn view_handle(
                 }
                 WeightEntry::Packed(payload) => {
                     PackedPayload::gathered_weight(&[payload.as_ref()], order.len())
-                        .map(packed_handle)
-                        .map_err(packed_error(id))
-                }
-            }
-        }
-        WeightView::RowStack(parts) => {
-            let (first_key, rest) = parts
-                .split_first()
-                .ok_or(WeightMapError::EmptyStack { id })?;
-            let first_entry = stored(id, first_key, store)?;
-            let first = WeightHandle::of(first_entry);
-            let mut rows = row_count(id, first_key, first_entry)?;
-            for key in rest {
-                let entry = stored(id, key, store)?;
-                let other = WeightHandle::of(entry);
-                let same_format = match (first.format, other.format) {
-                    (HandleFormat::Dense(a), HandleFormat::Dense(b)) => a == b,
-                    (HandleFormat::Packed(a), HandleFormat::Packed(b)) => a.format() == b.format(),
-                    _ => false,
-                };
-                if !same_format || other.shape.get(1..) != first.shape.get(1..) {
-                    return Err(WeightMapError::MixedParts {
-                        id,
-                        first: Box::new(first),
-                        other: Box::new(other),
-                    });
-                }
-                rows += row_count(id, key, entry)?;
-            }
-            match first.format {
-                HandleFormat::Dense(dtype) => {
-                    let mut shape = first.shape;
-                    shape[0] = rows;
-                    Ok(WeightHandle {
-                        format: HandleFormat::Dense(dtype),
-                        shape,
-                    })
-                }
-                HandleFormat::Packed(_) => {
-                    // `same_format` above admitted only packed parts.
-                    let payloads: Vec<&PackedPayload> = parts
-                        .iter()
-                        .filter_map(|key| match store.get(key.as_str()) {
-                            Some(WeightEntry::Packed(payload)) => Some(payload.as_ref()),
-                            _ => None,
-                        })
-                        .collect();
-                    PackedPayload::concatenated_weight(&payloads)
                         .map(packed_handle)
                         .map_err(packed_error(id))
                 }
@@ -1106,48 +1046,6 @@ fn materialize_view(
                 WeightEntry::Packed(payload) => {
                     PackedPayload::gather_rows(&[payload.as_ref()], order)
                         .map(|gathered| WeightEntry::Packed(Arc::new(gathered)))
-                        .map_err(packed_error(id))
-                }
-            }
-        }
-        WeightView::RowStack(parts) => {
-            let entries = parts
-                .iter()
-                .map(|key| {
-                    let entry = stored(id, key, store)?;
-                    row_count(id, key, entry)?;
-                    Ok(entry)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            match entries.first() {
-                None => Err(WeightMapError::EmptyStack { id }),
-                Some(WeightEntry::Dense(first)) => {
-                    let mut shape = first.shape().to_vec();
-                    shape[0] = 0;
-                    let mut bytes = Vec::new();
-                    for entry in &entries {
-                        let WeightEntry::Dense(dense) = entry else {
-                            return Err(mixed(id, entries[0], entry));
-                        };
-                        if dense.dtype() != first.dtype() || dense.shape()[1..] != shape[1..] {
-                            return Err(mixed(id, entries[0], entry));
-                        }
-                        shape[0] += dense.shape()[0];
-                        bytes.extend_from_slice(dense.bytes().as_slice());
-                    }
-                    derived(id, first.dtype(), shape, StoredBytes::from(bytes))
-                        .map(WeightEntry::Dense)
-                }
-                Some(WeightEntry::Packed(_)) => {
-                    let payloads = entries
-                        .iter()
-                        .map(|entry| match entry {
-                            WeightEntry::Packed(payload) => Ok(payload.as_ref()),
-                            WeightEntry::Dense(_) => Err(mixed(id, entries[0], entry)),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    PackedPayload::concat_rows(&payloads)
-                        .map(|stacked| WeightEntry::Packed(Arc::new(stacked)))
                         .map_err(packed_error(id))
                 }
             }
@@ -1277,15 +1175,6 @@ fn not_an_index_table(id: WeightId, key: &WeightKey, entry: &WeightEntry) -> Wei
         id,
         key: key.clone(),
         found: Box::new(WeightHandle::of(entry)),
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-fn mixed(id: WeightId, first: &WeightEntry, other: &WeightEntry) -> WeightMapError {
-    WeightMapError::MixedParts {
-        id,
-        first: Box::new(WeightHandle::of(first)),
-        other: Box::new(WeightHandle::of(other)),
     }
 }
 
@@ -1610,11 +1499,6 @@ mod tests {
             },
         )
         .unwrap();
-        b.map(
-            GATE_UP,
-            WeightView::RowStack(vec!["gate".into(), "up".into()]),
-        )
-        .unwrap();
         b.map(Q, WeightView::Stored("qkv".into())).unwrap();
         let map = b.build();
 
@@ -1627,18 +1511,11 @@ mod tests {
             "rows 2..4 of qkv"
         );
 
-        let gate_up = map.materialize(GATE_UP, &store).unwrap();
-        assert_eq!(map.handle(GATE_UP).unwrap().shape, vec![5, 2]);
-        assert_eq!(WeightHandle::of(&gate_up), *map.handle(GATE_UP).unwrap());
-        let mut want = entry_bytes(&ramp(2, 2, 10));
-        want.extend(entry_bytes(&ramp(3, 2, 20)));
-        assert_eq!(entry_bytes(&gate_up), want);
-
         assert_eq!(
             map.materialize(Q, &store).unwrap(),
             *store.get("qkv").unwrap()
         );
-        assert_eq!(map.len(), 3);
+        assert_eq!(map.len(), 2);
     }
 
     #[test]
@@ -1651,11 +1528,6 @@ mod tests {
                 key: "pqkv".into(),
                 rows: 2..5,
             },
-        )
-        .unwrap();
-        b.map(
-            GATE_UP,
-            WeightView::RowStack(vec!["pgate".into(), "pup".into()]),
         )
         .unwrap();
         let map = b.build();
@@ -1672,13 +1544,6 @@ mod tests {
             entry_bytes(&q4_rows(3, 0x12)),
             "rows 2..5 of pqkv"
         );
-
-        let gate_up = map.materialize(GATE_UP, &store).unwrap();
-        assert_eq!(WeightHandle::of(&gate_up), *map.handle(GATE_UP).unwrap());
-        assert_eq!(map.handle(GATE_UP).unwrap().shape, vec![3, 32]);
-        let mut want = entry_bytes(&q4_rows(2, 0x40));
-        want.extend(entry_bytes(&q4_rows(1, 0x50)));
-        assert_eq!(entry_bytes(&gate_up), want);
     }
 
     #[test]
@@ -1732,16 +1597,9 @@ mod tests {
             }
         );
         assert_eq!(
-            err(&mut b, WeightView::RowStack(Vec::new())),
+            err(&mut b, WeightView::ExpertStack(Vec::new())),
             WeightMapError::EmptyStack { id: Q }
         );
-        for parts in [["gate", "wide"], ["gate", "pgate"]] {
-            let view = WeightView::RowStack(parts.iter().map(|&p| p.into()).collect());
-            assert!(
-                matches!(err(&mut b, view), WeightMapError::MixedParts { .. }),
-                "{parts:?}"
-            );
-        }
 
         b.map(Q, WeightView::Stored("qkv".into())).unwrap();
         assert_eq!(
@@ -1806,10 +1664,6 @@ mod tests {
         }
     }
 
-    fn row_stack(keys: &[&str]) -> WeightView {
-        WeightView::RowStack(keys.iter().map(|key| WeightKey::from(*key)).collect())
-    }
-
     /// The `StoreMismatch` shapes `map.check_store(forged)` refuses with.
     fn mismatch_shapes(map: &WeightMap, forged: &WeightStore) -> (Vec<usize>, Vec<usize>) {
         match map.check_store(forged) {
@@ -1833,13 +1687,12 @@ mod tests {
             vec![
                 (Q, WeightView::Stored("qkv".into())),
                 (K, row_range("pqkv", 1..4)),
-                (GATE_UP, row_stack(&["pgate", "pup"])),
             ],
         );
         assert_eq!(map.check_store(&store), Ok(()));
     }
 
-    /// A store lacking a key a `RowRange` or `RowStack` view reads is `Missing`, naming the weight and key.
+    /// A store lacking a key a `RowRange` view reads is `Missing`, naming the weight and key.
     ///
     /// Mutation: in `check_store`, skip a view `view_handle` refuses (`let Ok(stored) = .. else {
     /// continue }`); this row goes red with `left: Ok(()) right: Err(Missing ..)`.
@@ -1850,7 +1703,7 @@ mod tests {
             &store,
             vec![
                 (K, row_range("qkv", 1..3)),
-                (GATE_UP, row_stack(&["gate", "up"])),
+                (GATE_UP, row_range("up", 0..1)),
             ],
         );
         let without = |dropped: &str| {
@@ -1879,14 +1732,13 @@ mod tests {
     }
 
     /// A smaller dense entry: a `RowRange` whose rows it no longer holds is `RowRangeOutOfBounds`; one
-    /// still inside it but narrower is `StoreMismatch` of the two shapes; a `RowStack` part with fewer
-    /// rows changes the stacked total, also `StoreMismatch`.
+    /// still inside it but narrower is `StoreMismatch` of the two shapes.
     ///
-    /// Mutation: skip the `stored != mapped` comparison in `check_store`; the narrower and the shorter
-    /// stack load (`expected StoreMismatch, got Ok(())`) and these assertions go red.
+    /// Mutation: skip the `stored != mapped` comparison in `check_store`; the narrower entry loads
+    /// (`expected StoreMismatch, got Ok(())`) and this assertion goes red.
     #[test]
     fn check_store_refuses_a_smaller_dense_entry() {
-        let built = store_of(vec![("a", ramp(6, 2, 0)), ("b", ramp(3, 2, 20))]);
+        let built = store_of(vec![("a", ramp(6, 2, 0))]);
         let ranged = map_of(&built, vec![(K, row_range("a", 2..4))]);
         assert_eq!(
             ranged.check_store(&store_of(vec![("a", ramp(3, 2, 0))])),
@@ -1900,34 +1752,21 @@ mod tests {
             mismatch_shapes(&ranged, &store_of(vec![("a", ramp(6, 1, 0))])),
             (vec![2, 2], vec![2, 1])
         );
-        let stacked = map_of(&built, vec![(K, row_stack(&["a", "b"]))]);
-        assert_eq!(
-            mismatch_shapes(
-                &stacked,
-                &store_of(vec![("a", ramp(6, 2, 0)), ("b", ramp(2, 2, 20))])
-            ),
-            (vec![9, 2], vec![8, 2])
-        );
     }
 
-    /// A packed entry of another `K` than the map recorded, under a `RowRange` or a `RowStack`: the
+    /// A packed entry of another `K` than the map recorded, under a `RowRange`: the
     /// shape-only handle differs, so `StoreMismatch` names `[rows, 32]` against `[rows, 64]`.
     ///
     /// Mutation: compare only the row counts in `check_store` (`stored.shape[0] != mapped.shape[0]`); the
     /// forged width is not seen (`expected StoreMismatch, got Ok(())`).
     #[test]
     fn check_store_refuses_a_packed_entry_of_another_width() {
-        let built = store_of(vec![("a", q4_rows(4, 0x10)), ("b", q4_rows(2, 0x40))]);
+        let built = store_of(vec![("a", q4_rows(4, 0x10))]);
         let wide = |rows| WeightEntry::Packed(packed_entry([rows, 64]));
         let ranged = map_of(&built, vec![(K, row_range("a", 1..3))]);
         assert_eq!(
             mismatch_shapes(&ranged, &store_of(vec![("a", wide(4))])),
             (vec![2, 32], vec![2, 64])
-        );
-        let stacked = map_of(&built, vec![(K, row_stack(&["a", "b"]))]);
-        assert_eq!(
-            mismatch_shapes(&stacked, &store_of(vec![("a", wide(4)), ("b", wide(2))])),
-            (vec![6, 32], vec![6, 64])
         );
     }
 

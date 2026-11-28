@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    BTreeSet, BlockId, Body, EmitError, Emitter, Local, MemoryOrdering, MemoryScope, Operand,
-    Place, Statement, Target, Terminator, Ty, align_of,
+    AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, BTreeSet, BlockId, Body, EmitError, Emitter, Local,
+    MemoryOrdering, MemoryScope, Operand, Place, Statement, Target, Terminator, Ty, align_of,
 };
 
 /// The LLVM integer type of `usize` on `target`: `i32` on SPIR-V for Vulkan and the AIE core, `i64` on NVPTX,
@@ -48,9 +48,9 @@ impl<'a> Emitter<'a> {
             Ty::I32 | Ty::U32 => "i32".into(),
             Ty::Usize => self.usize_llty().into(),
             Ty::F16 => "half".into(),
-            // bf16 is NVPTX-only: the LLVM SPIR-V backend rejects `bfloat` without SPV_KHR_bfloat16, which the
-            // Vulkan target does not implement (spec 024 probe). Reject with a diagnostic instead of an opaque
-            // llc error; the SPIR-V/wgpu path stays f32/f16.
+            // The LLVM SPIR-V backend rejects `bfloat` without SPV_KHR_bfloat16, which the Vulkan target does
+            // not implement (spec 024 probe). Reject with a diagnostic instead of an opaque llc error; the
+            // SPIR-V/wgpu path stays f32/f16.
             Ty::BF16 => match self.target {
                 Target::Nvptx => "bfloat".into(),
                 Target::SpirvVulkan => {
@@ -59,14 +59,9 @@ impl<'a> Emitter<'a> {
                             .into(),
                     ));
                 }
-                // The AIE-core PoC is f32-only (spec 057); bf16 on aie2p needs vector/MAC intrinsics. Reject by name
-                // rather than emit IR Peano cannot lower.
-                Target::AieCore => {
-                    return Err(EmitError::Unsupported(
-                        "bf16 is not in the AIE-core PoC subset (f32-only; vector/bf16 is rung c)"
-                            .into(),
-                    ));
-                }
+                // The AIE core loads, stores and converts bf16 (Peano's scalar `fptrunc` is the vector unit's
+                // conversion, which rounds as `AIE_CORE_PROLOGUE` set it).
+                Target::AieCore => "bfloat".into(),
                 // AMDGPU (gfx1151) supports bf16 via WMMA (card 110). The backend accepts `bfloat` on GFX11+; ocml bf16
                 // arithmetic is absent, but WMMA does not need it.
                 Target::AmdGcn(_) => "bfloat".into(),
@@ -433,6 +428,10 @@ impl<'a> Emitter<'a> {
 
     pub(super) fn emit_entry(&mut self, w: &mut String) -> Result<(), EmitError> {
         w.push_str("entry:\n");
+        if self.target == Target::AieCore {
+            let _ = writeln!(w, "  {AIE_CORE_PROLOGUE}");
+            self.declares.insert(AIE_CORE_PROLOGUE_DECL.to_string());
+        }
         // SPIR-V: bind a resource handle for each slice param (and the length buffer if used).
         if self.target == Target::SpirvVulkan {
             for p in self.body.params() {

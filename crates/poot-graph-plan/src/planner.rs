@@ -23,7 +23,7 @@ use crate::types::{GraphStorage, SharedBodies};
 use poot_kernelgen::BodyLimits;
 use poot_target::{AieCaps, AieTargetId, Backend, DeviceCaps};
 
-use crate::dtype_widen::ConstLanes;
+use crate::passes::dtype_widen::ConstLanes;
 use crate::predicates::{LayoutDemand, check_operand_layouts};
 use crate::{
     Binding, Capability, CompileError, ImportedKernel, Plan, PlanError, ScratchId, Sink, Source,
@@ -238,7 +238,7 @@ mod stable_rank;
 
 pub use choice::Planned;
 pub(crate) use choice::PlannedDispatch;
-pub use choice::{KernelChoice, NoDispatch};
+pub use choice::{AieContraction, KernelChoice, NoDispatch};
 pub(crate) use matmul::epilogue_head_lowers;
 pub(crate) use moe::grouping_candidate;
 pub(crate) use packed_dequant::packed_grouping_candidate;
@@ -711,11 +711,13 @@ fn plan_eqn_policy(
 }
 
 /// An AIE target's per-equation plan. The AIE core runs one sequential loop, and `poot-kernelgen` has a
-/// serialized schedule for the elementwise, row (reduction and norm) and gather families only, so those are
-/// planned (through the same request builders every target uses, under [`Lowering::Aie`]) and finalized
-/// against the target's own limits. Every other family's lowering reads GPU capabilities ([`DeviceCaps`])
-/// and is refused with [`Capability::GpuOnly`]; a collective is a cut between stage programs on every
-/// target.
+/// serialized schedule for the elementwise, row (reduction and norm), gather and dense matmul families only, so
+/// those are planned (through the same generators every target uses: the first three under [`Lowering::Aie`], a
+/// matmul cut into tiles the NPU's lowering chooses) and finalized against the target's own limits. Every other
+/// family's lowering reads GPU capabilities ([`DeviceCaps`]) and is refused with [`Capability::GpuOnly`] (a
+/// matmul-family equation with no AIE schedule is refused with [`Capability::GpuOnly`],
+/// [`Capability::DtypeLowering`], [`Capability::AieSchedule`] or the limit that stops it); a collective is a cut
+/// between stage programs on every target.
 fn plan_aie_eqn(
     ctx: &PlanCtx<'_>,
     target: AieTargetId,
@@ -744,10 +746,10 @@ fn plan_aie_eqn(
         OpKind::Iota { .. } => return Err(site.refuse(Capability::UnfoldedIota)),
         side_output_ops!() => return Ok(plan_side_output(eqn)),
         movement_ops!() => movement::plan_serialized(g, eqn, out_shape, target, odt, limits)?,
+        matmul_ops!() => matmul::plan_aie(ctx, target, caps, npu)?,
         imported_ops!()
         | packed_ops!()
         | moe_ops!()
-        | matmul_ops!()
         | attention_ops!()
         | scan_ops!()
         | block_top_k_ops!()

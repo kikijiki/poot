@@ -30,7 +30,7 @@ pub mod vpu;
 use std::num::NonZeroU64;
 
 pub use access::ArgAccess;
-pub use aie::{AieCaps, AieIsa, AiePlatform, AieTargetId};
+pub use aie::{AIE_TRANSFER_BYTES, AieCaps, AieElement, AieIsa, AiePlatform, AieTargetId};
 pub use kernel_compiler::KernelCompiler;
 pub use matrix::{
     CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape, LaneMap,
@@ -280,12 +280,8 @@ pub enum SubgroupSupport {
 /// `None` on [`DeviceCaps::watchdog_budget`] means this device has no such budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WatchdogBudget {
-    /// `out_elems * K` for an unchunked serial K-quant dequant matmul (card 163).
-    pub serial_dequant_work: u64,
     /// Output elements for an unchunked scatter-update / dynamic-update-slice dispatch (card 159).
     pub scatter_update_work: u64,
-    /// `out_elems * K` for an unchunked indexed (MoE) dequant matmul.
-    pub indexed_dequant_work: u64,
     /// Multiply-accumulates (`rows * out * K`) for an unsplit packed tiled contraction. Above it the plan is
     /// several dispatches over disjoint tile ranges (POOT-1263).
     pub packed_tiled_work: u64,
@@ -317,27 +313,13 @@ impl KnownMiscompiles {
 /// compiles without a shader-feature concept (PTX, HSA) runs every type natively and reports all of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ShaderFeatures {
-    /// 16-bit float arithmetic.
-    pub float16: bool,
     /// 64-bit float arithmetic.
     pub float64: bool,
-    /// 32-bit float atomics on storage buffers.
-    pub atomic_float32: bool,
-    /// 16-bit integer arithmetic.
-    pub int16: bool,
-    /// 64-bit integer arithmetic.
-    pub int64: bool,
 }
 
 impl ShaderFeatures {
     /// Every feature present: a runtime whose code generator has no optional shader capability to enable.
-    pub const ALL: Self = Self {
-        float16: true,
-        float64: true,
-        atomic_float32: true,
-        int16: true,
-        int64: true,
-    };
+    pub const ALL: Self = Self { float64: true };
 }
 
 /// How a device holds an E4M3FN tensor.

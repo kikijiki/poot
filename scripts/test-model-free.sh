@@ -91,6 +91,13 @@ readonly gate_policy=(
 )
 readonly real_dims_pattern='_real_dims$'
 
+# The nextest profile of the hermetic runs: no device-serializing group, passing tests' output stored (see
+# .config/nextest.toml), and the results file the no-skip gate reads.
+readonly lane_profile=model-free
+readonly lane_results=target/nextest/$lane_profile/results.xml
+# The lane's rows whose subject is the skip report: the only ones the no-skip gate lets print one.
+readonly skip_reporters=scripts/model-free-skip-reporters.txt
+
 # The TSV is generated: `regen` writes it from the test binaries, and `check` regenerates it in memory and
 # fails on any difference. Only `reviewed` packages carry hand-chosen classes, kept across a regen.
 readonly checked_inventory=scripts/test-model-free-inventory.tsv
@@ -409,7 +416,19 @@ run_lane_tests() {
   if [[ -n "$only" ]]; then
     filter=(-E "(${filter[1]:-all()}) & ($only)")
   fi
-  lane_environment cargo nextest run --no-tests=fail --no-fail-fast "${test_targets[@]}" "${package_args[@]}" "${filter[@]}"
+  lane_environment cargo nextest run --profile "$lane_profile" --no-tests=fail --no-fail-fast "${test_targets[@]}" \
+    "${package_args[@]}" "${filter[@]}"
+}
+
+# Run a hermetic nextest invocation, then fail it if a row skipped: nextest counts a test that reported a skip and
+# returned as passed, and no other lane runs these rows again. The gate reads this run's results only. `reporters` is
+# the list of rows allowed to report one, which must all run in this invocation; empty when it runs none of them.
+without_skips() {
+  local reporters=$1
+  shift
+  scripts/check-required-cases.py begin "$lane_profile" "$lane_results"
+  "$@"
+  scripts/check-required-cases.py no-skips "$lane_results" ${reporters:+"$reporters"}
 }
 
 run_model_free() {
@@ -418,7 +437,8 @@ run_model_free() {
   while IFS= read -r -d '' arg; do
     package_args+=("$arg")
   done < <(lane_package_args)
-  run_lane_tests "$inventory"
+  scripts/check-required-cases.py --self-test
+  without_skips "$skip_reporters" run_lane_tests "$inventory"
   lane_environment cargo test --doc "${package_args[@]}"
 }
 
@@ -461,7 +481,8 @@ run_isolated() {
       sep = " | "
     }
   ' "$inventory")
-  lane_environment cargo nextest run --no-tests=fail --no-fail-fast --bins --tests -p "$package" -E "${selected:-none()}"
+  without_skips "" lane_environment cargo nextest run --profile "$lane_profile" --no-tests=fail --no-fail-fast --bins --tests \
+    -p "$package" -E "${selected:-none()}"
 }
 
 expect_mutation_failure() {
@@ -645,6 +666,20 @@ assert_gpu_group_selection() {
     return 1
   fi
   echo "gpu group selects the hardware-named binary and the hardware-named test, and not the control"
+
+  # The hermetic lane's profile takes every test out of the group, so its host-only rows run in parallel.
+  groups=$(cargo nextest show-config test-groups --profile "$lane_profile" -p poot-llm 2>&1) || {
+    echo "cargo nextest show-config test-groups --profile $lane_profile failed:" >&2
+    echo "$groups" >&2
+    return 1
+  }
+  local serialized
+  serialized=$(awk '/^group: / { in_gpu = ($2 == "gpu") } in_gpu && /^      / { n++ } END { print n + 0 }' <<<"$groups")
+  if [[ "$serialized" != 0 ]] || ! grep -qF -- "$by_test" <<<"$groups"; then
+    echo "profile $lane_profile leaves $serialized listing line(s) in the gpu group: the model-free lane serializes host-only rows" >&2
+    return 1
+  fi
+  echo "profile $lane_profile puts no test in the gpu group"
 }
 
 check_gate() {

@@ -37,6 +37,24 @@ pub enum NoDispatch {
     SideOutput,
 }
 
+/// A contraction planned for AIE cores: its tiling, chosen by the NPU's lowering from the part's limits, and
+/// the program of every run after the first.
+#[derive(Clone, Debug)]
+pub struct AieContraction {
+    /// How the contraction is cut over cores and runs of `K`.
+    pub tiling: poot_kernelgen::ContractionTiling,
+    /// `C += A @ B` over one tile's run; `Some` exactly when the tiling streams more than one run.
+    pub carried: Option<Body>,
+}
+
+/// The carried body is generated from the tiling (and the shapes the request holds), so the tiling alone is
+/// the identity.
+impl Hash for AieContraction {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tiling.hash(state);
+    }
+}
+
 /// The kernel the planner chose for one equation.
 // One record per planned equation, matched by value in many places: boxing the request would put a
 // `Box` pattern wall between every caller and the request it reads.
@@ -56,6 +74,9 @@ pub enum KernelChoice {
         contract: poot_kernelgen::NumericalContract,
         /// What the generator proved of each body parameter, in binding order.
         bindings: Box<[poot_kernelgen::SerializedBinding]>,
+        /// For a contraction, how it is cut over cores and runs of `K`; `request` and the dispatch's body are
+        /// then one tile's first run. `None` for a body that runs once over the whole tensors.
+        contraction: Option<Box<AieContraction>>,
     },
     /// A shipped template body, bound with a metadata buffer of `meta_schema` words (zero for none). The
     /// count is read from the metadata the plan carries, never typed in a second place. `index` is the
@@ -368,6 +389,7 @@ fn build_serialized(
         request,
         contract: sequential.contract,
         bindings,
+        contraction: None,
     };
     let key = choice.key(target.into());
     let label = choice.display_label();
@@ -380,7 +402,77 @@ fn build_serialized(
     })
 }
 
+/// A contraction under `tiling`, for AIE cores: the dispatch's body is one tile's first run, the choice holds
+/// the tiling and the later runs' body. The bindings are the whole tensors: which part of each a core sees is
+/// the tiling's, and the link recipe's, business.
+fn build_aie_contraction(
+    site: Site<'_>,
+    tiling: poot_kernelgen::ContractionTiling,
+    target: AieTargetId,
+) -> Result<Built, PlanError> {
+    let schedule = poot_kernelgen::aie_contraction_schedule(tiling, site.limits())
+        .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
+    let dims = site.dims();
+    if dims.len() != schedule.first.accesses.len() {
+        return Err(site.refuse(Capability::AieAbi(AieAbiRefusal::Bindings {
+            eqn: site.eqn_out(),
+        })));
+    }
+    let bindings = schedule
+        .first
+        .accesses
+        .iter()
+        .zip(dims)
+        .map(|(access, dims)| {
+            // Every tiling reads all of both operands and writes all of the result.
+            let accessed = dims.iter().product();
+            poot_kernelgen::SerializedAccess {
+                accessed,
+                ..*access
+            }
+            .over(dims)
+        })
+        .collect();
+    let launch = poot_kernelgen::Launch {
+        grid: [1, 1, 1],
+        meta: None,
+    };
+    let choice = KernelChoice::Serialized {
+        request: schedule.request,
+        contract: schedule.first.contract,
+        bindings,
+        contraction: Some(Box::new(AieContraction {
+            tiling,
+            carried: schedule.carried,
+        })),
+    };
+    let key = choice.key(target.into());
+    let label = choice.display_label();
+    Ok(Built {
+        body: schedule.first.body,
+        launch,
+        choice,
+        key,
+        label,
+    })
+}
+
 impl Planned {
+    /// A contraction under `tiling` on an AIE core ([`build_aie_contraction`]).
+    pub(crate) fn aie_contraction(
+        site: Site<'_>,
+        tiling: poot_kernelgen::ContractionTiling,
+        target: AieTargetId,
+    ) -> Result<Self, PlanError> {
+        let PlannedDispatch { dispatch } =
+            build_aie_contraction(site, tiling, target)?.into_dispatch();
+        let choice = dispatch.choice().clone();
+        Ok(Self {
+            plan: single_plan(dispatch)?,
+            choice,
+        })
+    }
+
     /// Generate `request` and plan the dispatch it describes.
     pub(crate) fn generated(
         site: Site<'_>,

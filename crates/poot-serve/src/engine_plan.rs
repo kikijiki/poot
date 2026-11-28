@@ -26,8 +26,8 @@ use poot_graph_plan::{
 use poot_llm::driver::MatmulPrecision;
 use poot_llm::driver::block_table::BLOCK_SIZE;
 use poot_llm::driver::capacity::{
-    Budget, CapacityRefusal, EncodeNeed, Fit, FitError, Observation, PlanError, PlanFailure,
-    Planner, SUPPORT_RESERVE_BYTES, prepare_encode, verify_prepared,
+    Budget, CapacityRefusal, EncodeNeed, Fit, FitError, Observation, PlanError, Planner,
+    SUPPORT_RESERVE_BYTES, prepare_encode, verify_prepared,
 };
 use poot_llm::driver::error::{DriverError, Unsupported};
 use poot_llm::driver::placement::{BalanceError, LayerBytes, Placement, balance_layers};
@@ -797,7 +797,6 @@ fn fit_and_prepare(
                 compiled = Some((*candidate, programs));
                 planned
             })
-            .map_err(PlanFailure::Fatal)
         },
         // One observation per admission, never the budget read once before the search.
         || observe(&Observation::of(launch.executor())),

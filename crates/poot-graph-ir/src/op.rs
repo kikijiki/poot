@@ -57,9 +57,6 @@ pub enum UnOp {
     Erf,
     /// Bitwise complement of I32 storage bits. Float tensors reject this form; it has no legacy f32 meaning.
     Not,
-    /// Leading-zero count of the I32 value interpreted as u32, returning `0..=32`. Float tensors reject this
-    /// form.
-    Clz,
 }
 
 /// A binary elementwise primitive; operands broadcast numpy-style and share one dtype.
@@ -818,43 +815,21 @@ impl ContractionRows {
     }
 }
 
-/// The dtype an [`OpKind::MatMul`] accumulates and stores.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum MatMulAccumulate {
-    /// The dtype of operand A: the contraction rounds to the operand width, as every traced matmul does.
-    Operand,
-    /// F32, over two operands of one narrow float dtype (F16 or BF16): the accumulate dtype of a tensor-core or
-    /// cooperative-matrix unit, which sums in f32 whatever the operand width. The result stays F32, so the
-    /// consumer reads the accumulator unrounded.
-    F32,
-}
-
 impl OpKind {
-    /// Whether this is a matmul that stores A's own dtype: the form every tracer emits and every pattern pass
-    /// recognizes. A pass that rewrites a matmul declines the F32-accumulate form it does not model.
+    /// Whether this is a matmul over exact operands: the form every tracer emits and every pattern pass
+    /// recognizes.
     pub const fn is_plain_matmul(&self) -> bool {
         matches!(
             self,
             OpKind::MatMul {
-                accumulate: MatMulAccumulate::Operand,
                 precision: OperandPrecision::Exact,
             }
         )
     }
 
-    /// A matmul that stores A's own dtype, over exact operands.
+    /// A matmul over exact operands, which stores A's dtype.
     pub const fn matmul() -> Self {
         OpKind::MatMul {
-            accumulate: MatMulAccumulate::Operand,
-            precision: OperandPrecision::Exact,
-        }
-    }
-
-    /// A matmul over narrow operands that stores its F32 accumulator.
-    #[cfg(any(test, feature = "test-support"))]
-    pub const fn matmul_f32_accumulate() -> Self {
-        OpKind::MatMul {
-            accumulate: MatMulAccumulate::F32,
             precision: OperandPrecision::Exact,
         }
     }
@@ -1255,11 +1230,8 @@ pub enum OpKind {
     /// repeated slot, and the oracle refuses one too. The unnamed rows pass through: the scattered analog of
     /// [`OpKind::DynamicUpdateSlice`].
     ScatterUpdate,
-    /// Batched matmul A[..,M,K] x B[..,K,N] -> [..,M,N], batch dims broadcast (numpy semantics). `accumulate`
-    /// names the dtype of the result: A's own, or the F32 a tensor-core unit accumulates in over narrowed operands.
+    /// Batched matmul A[..,M,K] x B[..,K,N] -> [..,M,N] in A's dtype, batch dims broadcast (numpy semantics).
     MatMul {
-        /// The dtype the contraction stores.
-        accumulate: MatMulAccumulate,
         /// How the two operands are read (POOT-1430).
         precision: OperandPrecision,
     },
@@ -1684,8 +1656,7 @@ fn check_same_dtype(a: &TensorType, b: &TensorType) -> Result<(), ShapeError> {
 
 /// Card 623 (R466-011, SC-001): the closed set of `MatMul` operand-dtype pairings `infer` accepts. Not
 /// strict equality: two passes deliberately build a genuinely mismatched F32-activation x BF16/F16-weight
-/// `MatMul` on purpose, so this is a stated exception, not a gap. ([`MatMulAccumulate::F32`] narrows it further:
-/// two operands of one narrow float dtype.) `poot_graph_plan`'s `fold_dense_contractions`
+/// `MatMul` on purpose, so this is a stated exception, not a gap. `poot_graph_plan`'s `fold_dense_contractions`
 /// folds exactly that pair (behind a `Transpose`) into `DenseContraction` (its own `weight` dtype table is
 /// `DenseContraction` weight dtype); the planner
 /// refuses any mixed pair that is not folded that way by name (`Capability::DtypeLowering`): no pass
@@ -1708,7 +1679,7 @@ impl OpKind {
                 arity(ins, 1)?;
                 reject_non_arithmetic("Unary", ins[0].dtype)?;
                 if ins[0].dtype == DType::I32 {
-                    if !matches!(op, UnOp::Not | UnOp::Clz) {
+                    if *op != UnOp::Not {
                         return Err(ShapeError::DtypeOp {
                             op: "Unary",
                             dtype: DType::I32,
@@ -1716,13 +1687,9 @@ impl OpKind {
                     }
                     return Ok(ins[0].clone());
                 }
-                if matches!(op, UnOp::Not | UnOp::Clz) {
+                if *op == UnOp::Not {
                     return Err(ShapeError::DtypeOp {
-                        op: match op {
-                            UnOp::Not => "Unary(Not)",
-                            UnOp::Clz => "Unary(Clz)",
-                            _ => "Unary",
-                        },
+                        op: "Unary(Not)",
                         dtype: ins[0].dtype,
                     });
                 }
@@ -2088,7 +2055,7 @@ impl OpKind {
                 }
                 Ok(base.clone())
             }
-            OpKind::MatMul { accumulate, .. } => {
+            OpKind::MatMul { .. } => {
                 arity(ins, 2)?;
                 let (a, b) = (&ins[0], &ins[1]);
                 reject_non_arithmetic("MatMul", a.dtype)?;
@@ -2099,18 +2066,6 @@ impl OpKind {
                         b: b.dtype,
                     });
                 }
-                let out_dtype = match accumulate {
-                    MatMulAccumulate::Operand => a.dtype,
-                    MatMulAccumulate::F32 => {
-                        if a.dtype != b.dtype || !matches!(a.dtype, DType::F16 | DType::BF16) {
-                            return Err(ShapeError::MatMulOperandDtype {
-                                a: a.dtype,
-                                b: b.dtype,
-                            });
-                        }
-                        DType::F32
-                    }
-                };
                 if a.rank() < 2 || b.rank() < 2 {
                     return Err(ShapeError::MatMulRank {
                         a: a.shape.clone(),
@@ -2136,7 +2091,7 @@ impl OpKind {
                 let mut shape = batch;
                 shape.push(m);
                 shape.push(n);
-                Ok(TensorType::new(shape, out_dtype))
+                Ok(TensorType::new(shape, a.dtype))
             }
             OpKind::PackedDequant { descriptor } => {
                 let roles = descriptor.sources();
@@ -2816,10 +2771,7 @@ impl OpKind {
                 format!("expert_group experts={experts} block={block}")
             }
             OpKind::ScatterUpdate => "scatter_update".to_string(),
-            OpKind::MatMul { accumulate, .. } => match accumulate {
-                MatMulAccumulate::Operand => "matmul".to_string(),
-                MatMulAccumulate::F32 => "matmul f32_accumulate".to_string(),
-            },
+            OpKind::MatMul { .. } => "matmul".to_string(),
             OpKind::PackedDequant { descriptor } => {
                 format!("packed_dequant {:?}", descriptor.format()).to_lowercase()
             }
@@ -4794,35 +4746,9 @@ mod tests {
         }
     }
 
-    /// POOT-1301 SC-001: the F32-accumulate matmul is typed by `infer` itself: two operands of one narrow float
-    /// dtype give F32, any other operand pairing is refused, and the operand-width matmul keeps A's dtype.
+    /// A matmul over two operands of one narrow float dtype stores that dtype.
     #[test]
-    fn matmul_f32_accumulate_is_typed_by_infer() {
-        let narrow = |dt| {
-            OpKind::matmul_f32_accumulate().infer(&[
-                TensorType::new(vec![2, 3], dt),
-                TensorType::new(vec![3, 4], dt),
-            ])
-        };
-        for dt in [DType::BF16, DType::F16] {
-            assert_eq!(narrow(dt).unwrap(), f(&[2, 4]), "{dt} accumulates in f32");
-        }
-        assert_eq!(
-            narrow(DType::F32),
-            Err(ShapeError::MatMulOperandDtype {
-                a: DType::F32,
-                b: DType::F32
-            }),
-            "an f32 contraction has nothing to widen"
-        );
-        assert_eq!(
-            OpKind::matmul_f32_accumulate()
-                .infer(&[f(&[2, 3]), TensorType::new(vec![3, 4], DType::BF16)]),
-            Err(ShapeError::MatMulOperandDtype {
-                a: DType::F32,
-                b: DType::BF16
-            }),
-        );
+    fn a_matmul_stores_its_first_operands_dtype() {
         assert_eq!(
             OpKind::matmul()
                 .infer(&[
@@ -5172,10 +5098,6 @@ mod tests {
             })
         ));
         assert_eq!(OpKind::Unary(UnOp::Not).infer(&[i(&[2])]).unwrap(), i(&[2]));
-        assert_eq!(
-            OpKind::Unary(UnOp::Clz).infer(&[i(&[2, 3])]).unwrap(),
-            i(&[2, 3])
-        );
         assert_eq!(
             OpKind::Select
                 .infer(&[i(&[2, 1]), i(&[3]), i(&[])])
@@ -5772,30 +5694,6 @@ mod tests {
         assert_eq!(hash(&iota(4, DType::F32)), hash(&iota(4, DType::F32)));
         assert_ne!(hash(&iota(4, DType::F32)), hash(&iota(5, DType::F32)));
         assert_ne!(hash(&iota(4, DType::F32)), hash(&iota(4, DType::I32)));
-    }
-
-    /// `accumulate` is a parameter of `MatMul`, so the fingerprint tells the plain form from the F32-accumulate one.
-    ///
-    /// Mutation: hash nothing for `OpKind::MatMul`; the two forms hash alike.
-    #[test]
-    fn matmul_hash_distinguishes_the_accumulate_form() {
-        let hash = |op: &OpKind| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            std::hash::Hash::hash(&op, &mut hasher);
-            std::hash::Hasher::finish(&hasher)
-        };
-        let matmul = |accumulate| OpKind::MatMul {
-            accumulate,
-            precision: crate::precision::OperandPrecision::Exact,
-        };
-        assert_eq!(
-            hash(&matmul(MatMulAccumulate::F32)),
-            hash(&matmul(MatMulAccumulate::F32))
-        );
-        assert_ne!(
-            hash(&matmul(MatMulAccumulate::Operand)),
-            hash(&matmul(MatMulAccumulate::F32))
-        );
     }
 
     /// Card 528a SC-003. `Hash` is the content fingerprint that guards the wgpu CSE memo and decode

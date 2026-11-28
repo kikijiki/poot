@@ -175,7 +175,7 @@ fn measure(fixture: &Fixture) -> Option<(f32, f32)> {
         panic!("the NPU device plans for a Vpu target");
     };
     let recorded = caps.narrowing.expect("the device records its contract");
-    let bound = recorded.max_relative_error_ppm as f32 * 1.0e-6;
+    let bound = recorded.max_relative_error_ppm() as f32 * 1.0e-6;
     let exec = &mut npu.engine;
     let exe = poot_executor::Executor::load_weights(
         exec,

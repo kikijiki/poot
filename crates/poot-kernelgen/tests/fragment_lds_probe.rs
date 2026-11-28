@@ -395,7 +395,7 @@ fn fragment_probes_match_the_host_reference_on_wgpu() {
         let result = ctx
             .alloc_storage(BufferRole::Output, BufferStorage::f32(), 256)
             .expect("alloc");
-        ctx.dispatch_dev(
+        ctx.submit_once(
             &kernel_name(i),
             &kernel,
             body.workgroup_size,

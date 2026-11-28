@@ -46,5 +46,9 @@ poot-target.workspace = true
 [package.metadata.rust-analyzer]
 rustc_private = true
 
+# A binary users run: its references are uses (scripts/dead-pub).
+[package.metadata.dead-pub]
+product-bins = ["pootc"]
+
 [lints]
 workspace = true

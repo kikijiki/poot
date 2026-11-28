@@ -6,10 +6,7 @@ sidebar_position: 3
 
 # Compute engine
 
-`poot-llm` sits on top of poot's tensor compute stack. Use the crates below for matmuls, norms, custom graphs or your own `#[kernel]`s without loading an LLM. There are two entry points:
-
-1. **Graph IR**: build a primitive tensor graph, optionally fuse it, run it on the CPU oracle or on a GPU through the executor contract.
-2. **Imported kernels**: write ordinary Rust `#[kernel]` functions and dispatch them through `poot-wgpu-runtime` (see [Authoring kernels](./authoring-kernels.md)).
+`poot-llm` sits on top of poot's tensor compute stack. Use the crates below for matmuls, norms or custom graphs without loading an LLM. The entry point is the graph IR: build a primitive tensor graph, optionally fuse it, and run it on the CPU oracle or on a GPU through the executor contract. Kernels written as Rust `#[kernel]` functions are imported by `pootc` (see [Authoring kernels](./authoring-kernels.md)); no public API dispatches one on its own.
 
 ## Crates
 
@@ -23,7 +20,7 @@ sidebar_position: 3
 | `poot-ptx-device` / `poot-rocm-device` | NVIDIA / AMD: `PtxDevice` / `RocmDevice` on the same contract    |
 | `poot-vulkan-device`             | Raw Vulkan: `VulkanDevice` on the same contract, no wgpu         |
 | `poot-kernel-attr` + `pootc`     | `#[kernel]` import: `pootc` lowers marked fns to GPU code        |
-| `poot-wgpu-runtime`              | Host `Context` + typed launchers for imported kernels            |
+| `poot-wgpu-runtime`              | wgpu context, buffers and cached dispatch under `poot-wgpu-device` |
 
 `poot-graph-plan::compile` owns optimization, legalization and planning and returns a `Program` for a typed target. The executor consumes it staged: `staged::compile_staged` wraps `compile` for one device, `Executor::add_entry` loads the result, the first `step` records it and every later `step` replays it.
 
@@ -157,30 +154,6 @@ let out = exec.step(exe, entry, &StepInputs::new(), &mut NoSync)?.read()?;
 ```
 
 The first `step` on an entry records the dispatch sequence; every later `step` replays it. Drop the entry with `Executor::remove_entry` when the graph shape changes, and `Executor::unload` to free the executable. `Engine<PtxDevice>`, `Engine<RocmDevice>` and `Engine<VulkanDevice>` take the same `Graph` and calls; this is the engine the `poot-llm` driver runs on.
-
-## Direct `#[kernel]` dispatch
-
-When you do not want a graph at all, author a kernel and launch it with a `poot_wgpu_runtime::Context`:
-
-```rust
-use poot_wgpu_runtime::{Context, KernelBuffer};
-
-let ctx = Context::new()?;
-let a = [1.0f32, 2.0, 3.0];
-let b = [10.0f32, 20.0, 30.0];
-let mut bufs = [
-    KernelBuffer::read_only_f32(&a),
-    KernelBuffer::read_only_f32(&b),
-    KernelBuffer::write_f32(a.len()),
-];
-// `kernel` is a CompiledKernel for this body and target, produced by poot-codegen.
-ctx.dispatch("add", &kernel, [64, 1, 1], [a.len() as u32, 1, 1], &mut bufs)?;
-assert_eq!(bufs[2].as_f32(), &[11.0, 22.0, 33.0]);
-```
-
-Dispatch requires a `CompiledKernel` with its argument schema, not raw SPIR-V bytes. Prefer the typed launcher emitted by `#[kernel]`.
-
-See [Authoring kernels](./authoring-kernels.md) for the attribute, `pootc` and the accepted Rust subset.
 
 ## Related
 

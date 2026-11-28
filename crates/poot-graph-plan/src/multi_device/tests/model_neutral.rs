@@ -22,9 +22,6 @@ use poot_graph_ir::{RedOp, Slot};
 use poot_tensor::DType;
 
 use crate::CollectiveKind;
-use crate::multi_device::placement::{
-    ByteRange, HostOwner, OwnerId, PlacementRow, placement_device_bytes,
-};
 use crate::multi_device::topology::DeviceId;
 use crate::multi_device::{CommunicationRow, PlanNodeId, plan_stage_communication};
 
@@ -122,31 +119,6 @@ fn multi_device_plan_uses_explicit_axes_only() {
         swapped,
         vec![row(3, [9, 7], 24, 0, 1), row(4, [7, 2], 12, 1, 2)]
     );
-
-    // Byte-range ownership on a partitioned owner follows the declared device of each range, not
-    // the range's position in the row.
-    let owner = HostOwner {
-        owner: OwnerId(1),
-        total_bytes: 100,
-        encoding_unit_bytes: 1,
-    };
-    let placement = PlacementRow::Partitioned {
-        owner,
-        ranges: vec![
-            (DeviceId(5), ByteRange { start: 0, end: 60 }),
-            (
-                DeviceId(3),
-                ByteRange {
-                    start: 60,
-                    end: 100,
-                },
-            ),
-        ],
-    };
-    let bytes = placement_device_bytes(&placement);
-    assert_eq!(bytes.len(), 2);
-    assert_eq!(bytes[&DeviceId(5)], 60);
-    assert_eq!(bytes[&DeviceId(3)], 40);
 }
 
 #[test]

@@ -4,7 +4,8 @@
 //! the loader's `WeightFormats`. They live here, beside the other fixtures with no production caller, not among
 //! the ops a tracer composes.
 
-use crate::builder::{Builder, BuilderAppendPlan, Traced};
+use crate::builder::append::{AppendError, BuilderAppendPlan};
+use crate::builder::{Builder, Traced};
 use crate::error::BuilderError;
 use crate::graph::{Operand, Storage};
 use crate::op::BinOp;
@@ -169,11 +170,12 @@ pub fn packed_indexed_linear(
             value: x.id(),
         })?;
     if x_type.dtype != DType::F32 || x_type.shape.len() != 2 || x_type.shape[1] != k {
-        return Err(BuilderError::OperandType {
+        return Err(AppendError::OperandType {
             value: x.id(),
             expected: TensorType::f32(vec![x_type.shape.first().copied().unwrap_or(0), k]),
             actual: x_type,
-        });
+        }
+        .into());
     }
     require_operand_type(
         &plan,
@@ -239,11 +241,12 @@ pub(crate) fn require_operand_type(
             value: value.id(),
         })?;
     if actual != expected {
-        return Err(BuilderError::OperandType {
+        return Err(AppendError::OperandType {
             value: value.id(),
             expected,
             actual,
-        });
+        }
+        .into());
     }
     Ok(())
 }
@@ -265,6 +268,7 @@ mod tests {
     use super::*;
     use crate::Operand;
     use crate::Storage;
+    use crate::builder::append::AppendError;
     use crate::op::OpKind;
     use crate::packed_source::PackedSourceName;
     use poot_quant::PackedWeight;
@@ -396,11 +400,11 @@ mod tests {
         let before = collision_builder.generation();
         assert!(matches!(
             packed_linear(&collision_builder, x, "layer", descriptor, None, None),
-            Err(BuilderError::NameCollision {
+            Err(BuilderError::Append(AppendError::NameCollision {
                 name,
                 requested: crate::BuilderValueNamespace::Constant,
                 existing: crate::BuilderValueNamespace::Constant,
-            }) if name == taken.as_str()
+            })) if name == taken.as_str()
         ));
         assert_eq!(collision_builder.generation(), before);
         let graph = collision_builder.finish(x).unwrap();
@@ -613,7 +617,8 @@ mod tests {
             let selector = b.constant("selector", selector_type.clone()).unwrap();
             let wrong = if *x_is_wrong { x.id() } else { selector.id() };
             match packed_indexed_linear(&b, x, selector, &table) {
-                Err(BuilderError::OperandType { value, .. }) if value == wrong => {}
+                Err(BuilderError::Append(AppendError::OperandType { value, .. }))
+                    if value == wrong => {}
                 other => panic!("{label}: expected OperandType on {wrong}, got {other:?}"),
             }
         }

@@ -14,7 +14,7 @@ use poot_graph_plan::{
     AieAbiRefusal, Capability, KernelChoice, NpuTarget, PlanError, Planned, Target, plan_eqn_choice,
 };
 use poot_npu_artifacts::{
-    AieArtifactError, AieBindError, AieBound, AieLimitRefusal, check_aie_bindings,
+    AieAbiMismatch, AieArtifactError, AieBindError, AieBound, AieLimitRefusal, check_aie_bindings,
 };
 use poot_target::aie::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried, TargetId};
@@ -22,7 +22,7 @@ use poot_tensor::DType;
 
 use super::{aie_shape_abi, validate_linked_artifact};
 use crate::test_support::{scripted_toolchain, single_tile_recipe};
-use crate::{AieCompileError, compile_aie, npu_lowering};
+use crate::{AieCompileError, FifoEnd, compile_aie, npu_lowering};
 
 const AIE: TargetId = TargetId::Aie(AieTargetId::Xdna2);
 
@@ -40,6 +40,10 @@ fn aie_caps() -> AieCaps {
             tile_output_channels: Queried::Known(2),
             host_input_streams: Queried::Known(16),
             host_output_streams: Queried::Known(16),
+            shim_transfer_loops: Queried::Known(3),
+            shim_loop_elements: Queried::Known(1023),
+            shim_stride_elements: Queried::Known(1 << 20),
+            core_work_per_run: Queried::Known(12_000_000),
         },
         step_widths: poot_target::StepWidths::NONE,
     }
@@ -58,6 +62,10 @@ fn unmeasured_caps() -> AieCaps {
             tile_output_channels: Queried::Unknown,
             host_input_streams: Queried::Unknown,
             host_output_streams: Queried::Unknown,
+            shim_transfer_loops: Queried::Unknown,
+            shim_loop_elements: Queried::Unknown,
+            shim_stride_elements: Queried::Unknown,
+            core_work_per_run: Queried::Unknown,
         },
         ..aie_caps()
     }
@@ -151,7 +159,7 @@ fn plan_eqn_plans_an_f32_add_under_the_aie_serialized_schedule_and_it_links() {
     let tc = scripted_toolchain(&dir, true);
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let compiled = compile_aie(
-        &[dispatch.body()],
+        &[dispatch.body().into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &tc,
         &cache,
@@ -284,7 +292,7 @@ fn plan_eqn_plans_a_row_reduction_and_a_gather_with_the_graphs_dimensions() {
     let arenas: Vec<_> = abi
         .arenas()
         .iter()
-        .map(|a| (a.access(), a.element(), a.words()))
+        .map(|a| (a.access(), a.element().kind(), a.elements()))
         .collect();
     assert_eq!(
         arenas,
@@ -346,12 +354,11 @@ fn plan_eqn_refuses_for_aie_what_has_no_serialized_schedule() {
     ));
 }
 
-/// A lowering that reads GPU capabilities (a shipped GPU template, a contraction) is a typed
+/// A lowering that reads GPU capabilities (a shipped GPU template, the expert grouping) is a typed
 /// [`Capability::GpuOnly`] refusal for an AIE target, through the ordinary planner, on a deliberately
 /// unsupported fixture: the AIE target has no `DeviceCaps` to read, and the refusal names the target.
-/// Mutation: dispatch the family to its GPU planner for an AIE target (give `plan_aie_eqn` a `matmul`
-/// arm that plans with a fixture `DeviceCaps`); the contraction is planned as a GPU kernel and the row
-/// returns `Ok`.
+/// Mutation: dispatch the family to its GPU planner for an AIE target (give `plan_aie_eqn` a `moe` arm that
+/// plans with a fixture `DeviceCaps`); the grouping is planned as a GPU kernel and the row returns `Ok`.
 #[test]
 fn a_gpu_only_lowering_is_a_typed_refusal_for_an_aie_target() {
     let template = graph_of(|b| {
@@ -361,12 +368,6 @@ fn a_gpu_only_lowering_is_a_typed_refusal_for_an_aie_target() {
         b.random_uniform(seed, 4).unwrap()
     });
     assert_eq!(aie_refusal(&template), Capability::GpuOnly);
-    let contraction = graph_of(|b| {
-        let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
-        let w = b.constant("w", TensorType::f32(vec![3, 4])).unwrap();
-        b.matmul(x, w).unwrap()
-    });
-    assert_eq!(aie_refusal(&contraction), Capability::GpuOnly);
     // The expert grouping of the routed MoE rows is a GPU kernel too: refused by name.
     let grouping = graph_of(|b| {
         let ids = b
@@ -375,6 +376,320 @@ fn a_gpu_only_lowering_is_a_typed_refusal_for_an_aie_target() {
         b.expert_group(ids, 4, 2).unwrap()
     });
     assert_eq!(aie_refusal(&grouping), Capability::GpuOnly);
+}
+
+/// XDNA2's tile memory and region limits as the device reports them, for the tiling rows: the numbers the
+/// hardware rows pin (`XdnaDevice::open`, `REGION_LIMITS`).
+fn xdna_like_caps() -> AieCaps {
+    AieCaps {
+        tile_local_bytes: Queried::Known(64 * 1024 - 1024),
+        host_bindings: Queried::Known(5),
+        ..aie_caps()
+    }
+}
+
+fn matmul_graph(a: Vec<usize>, b_shape: Vec<usize>, dtype: DType) -> Graph {
+    graph_of(|b| {
+        let x = b.constant("a", TensorType::new(a, dtype)).unwrap();
+        let w = b.constant("b", TensorType::new(b_shape, dtype)).unwrap();
+        b.matmul(x, w).unwrap()
+    })
+}
+
+/// The tiling the planner chose for `[m, k] x [k, n]`, as (tiles, steps).
+fn planned_tiling([m, k, n]: [usize; 3]) -> (usize, usize) {
+    let g = matmul_graph(vec![m, k], vec![k, n], DType::F32);
+    let planned = plan_aie_with(&g, xdna_like_caps()).unwrap();
+    let KernelChoice::Serialized {
+        contraction: Some(contraction),
+        bindings,
+        ..
+    } = &planned.choice
+    else {
+        panic!(
+            "a matmul plans as a contraction, not {}",
+            planned.choice.label()
+        );
+    };
+    let tiling = contraction.tiling;
+    assert_eq!(contraction.carried.is_some(), tiling.steps() > 1);
+    // The bindings are the whole tensors, whatever part of them one core sees.
+    let dims: Vec<&[u64]> = bindings.iter().map(|b| b.dims.as_slice()).collect();
+    let (m, k, n) = (m as u64, k as u64, n as u64);
+    assert_eq!(dims, [[m, k], [k, n], [m, n]]);
+    (tiling.tiles(), tiling.steps())
+}
+
+/// POOT-1283: the NPU's lowering cuts a contraction as little as the tile memory allows: one tile and one run
+/// when the three FIFO pairs fit its 64512 bytes; runs of `K` when only `K` is too long for them; a split of
+/// `N` over tiles when the output of one tile is. The byte counts are the recipe's: each of a tile's three
+/// FIFOs is double buffered, `8 (M K' + K' N' + M N')` bytes. `[32, 64] x [64, 32]` is exactly 32 x 64 x 8
+/// + 64 x 32 x 8 + 32 x 32 x 8 = 40960 bytes.
+///
+/// Mutation: prefer more tiles over more runs in `choose_tiling` (swap the two loops' order); `[8, 512] x
+/// [512, 64]` reads (4, 2).
+#[test]
+fn a_contraction_is_cut_only_as_far_as_the_tile_memory_requires() {
+    assert_eq!(planned_tiling([32, 64, 32]), (1, 1));
+    // 8 (8 K' + 64 K' + 8 * 64) <= 64512 holds up to K' = 104, and 64 is the largest divisor of 1024 there.
+    assert_eq!(planned_tiling([8, 1024, 64]), (1, 16));
+    // Fewer runs would need more tiles: 4 tiles in 2 runs fit too, and are not preferred.
+    assert_eq!(planned_tiling([8, 512, 64]), (1, 8));
+    // One tile's output alone is 64 x 512 x 8 bytes: N splits, and 8 tiles are the fewest divisors of 512
+    // that leave room for a run.
+    let (tiles, steps) = planned_tiling([64, 64, 512]);
+    assert_eq!((tiles, steps), (8, 4));
+    // `A` alone over one run of one element, 16384 x 1 x 8 bytes, plus the narrowest output column, is past
+    // the tile: no tiling exists, because `M` is not cut.
+    let refused = matmul_graph(vec![8192, 4], vec![4, 4], DType::F32);
+    match plan_aie_with(&refused, xdna_like_caps()) {
+        Err(PlanError::Refused(refusal)) => assert_eq!(refusal.missing, Capability::AieSchedule),
+        other => panic!(
+            "expected the AieSchedule refusal, got {:?}",
+            other.map(|planned| planned.choice.label())
+        ),
+    }
+}
+
+/// POOT-1283: the shim DMA's bounds are on the loops the link driver passes it, not on a merged form of them.
+/// A transfer that is one run of consecutive elements has no bound; in any other, every loop inside the
+/// outermost one is at most 1023 elements, and the outermost is not bounded.
+///
+/// - `[8, 2048] x [2048, 2048]`: each tile's `B` window is 128 runs of 16 rows of 256 columns. Its two outer
+///   loops continue one another (2048 rows in all), and the shim is still handed 16 and 128. Four tiles fit the
+///   tile memory too, at more work each than a run may take.
+/// - `[64, 2048] x [2048, 512]`: the same over 8 tiles.
+/// - `[1100, 1] x [1, 8]`: each tile's output window is two loops, 1100 rows of 4 columns; the outer one is
+///   past 1023 and not bounded.
+/// - `[2000, 4] x [4, 1]`: `A`'s window has its 2000 rows inside another loop in every tiling that fits
+///   the tile, so there is none.
+///
+/// Mutation: bound the two innermost merged loops (merge a loop into the one inside it where it continues
+/// it, then bound two); `[8, 2048] x [2048, 2048]` is refused. Mutation: bound the two innermost loops of
+/// every transfer; `[1100, 1] x [1, 8]` is refused.
+#[test]
+fn the_shim_bounds_are_on_the_loops_the_driver_passes() {
+    assert_eq!(planned_tiling([8, 2048, 2048]), (8, 128));
+    assert_eq!(planned_tiling([64, 2048, 512]), (8, 128));
+    assert_eq!(planned_tiling([1100, 1, 8]), (2, 1));
+    assert_eq!(matmul_refusal([2000, 4, 1]), Capability::AieSchedule);
+}
+
+/// POOT-1283: the transfers on each side of the shim's loop bound, as `aiecc` was measured to take them
+/// (`REGION_LIMITS`). The second is the one a merged view gets wrong: its two outer loops continue one
+/// another (2048 runs of 4 elements, 8 apart), which would make it two loops with an unbounded outer one, and
+/// `aiecc` refuses it as the three loops it is given.
+///
+/// Mutation: bound the merged loops in `validate_shim_transfer`; the second transfer is admitted.
+#[test]
+fn a_shim_transfer_is_bounded_by_the_loops_it_has() {
+    let verdict = |sizes, strides| {
+        super::validate_shim_transfer(
+            crate::DmaWindow {
+                offset: 0,
+                sizes,
+                strides,
+            },
+            &xdna_like_caps(),
+        )
+    };
+    let too_long = Err(AieLimitRefusal::Exceeded {
+        resource: "shim transfer loop elements",
+        needed: 1024,
+        available: 1023,
+    });
+    assert_eq!(verdict([1, 2, 1023, 4], [0, 8184, 8, 1]), Ok(()));
+    assert_eq!(verdict([1, 2, 1024, 4], [0, 8192, 8, 1]), too_long);
+    // Two loops: the inner one is bounded, the outer one is not.
+    assert_eq!(verdict([1, 1, 65536, 4], [0, 0, 8, 1]), Ok(()));
+    assert_eq!(verdict([1, 1, 4, 1024], [0, 0, 2052, 1]), too_long);
+    // One strided loop, and one run of consecutive elements of any shape.
+    assert_eq!(verdict([1, 1, 1, 1023], [0, 0, 0, 3]), Ok(()));
+    assert_eq!(verdict([1, 1, 1, 1024], [0, 0, 0, 3]), too_long);
+    assert_eq!(verdict([1, 3, 3, 2000], [0, 6000, 2000, 1]), Ok(()));
+    // Four loops were not measured, whatever their lengths and even as one run.
+    let four = Err(AieLimitRefusal::Exceeded {
+        resource: "shim transfer loops",
+        needed: 4,
+        available: 3,
+    });
+    assert_eq!(verdict([2, 2, 2, 4], [64, 24, 8, 1]), four);
+    assert_eq!(verdict([2, 2, 2, 4], [16, 8, 4, 1]), four);
+}
+
+/// POOT-1283: a tiling with more runs than a FIFO can move buffers in one invocation has no recipe, and the
+/// reason says that, not that the tile's bytes overflowed.
+///
+/// Mutation: report the run count as `AieAbiMismatch::TileLocalOverflow` in `contraction_fifos`.
+#[test]
+fn a_run_count_past_the_recipes_range_is_refused_by_name() {
+    let steps = 1usize << 32;
+    let tiling = poot_kernelgen::ContractionTiling::new(1, steps, 1, 1, steps).unwrap();
+    let abi = super::contraction_abi(tiling).unwrap();
+    assert_eq!(
+        super::contraction_recipe(tiling, abi, [0, 1, 2], AieTargetId::Xdna2),
+        Err(AieAbiRefusal::Recipe(AieAbiMismatch::RunCount {
+            steps: 1 << 32
+        }))
+    );
+}
+
+/// POOT-1283: a run is bounded, because the driver cuts off one that goes on too long, so each tile is given
+/// at most the target's work per run: `m x n' x (k + 2 steps)`.
+///
+/// - `[64, 2048] x [2048, 960]` fits the tile memory on 8 tiles, 31.5 million of work each; the first split
+///   of `N` within 12 million is 12 tiles, 11.8 million each.
+/// - `[4, 61440] x [61440, 720]` is within it by 0.2 percent on 15 tiles in 480 runs: the hardware row near the
+///   bound.
+/// - `[32, 2^18] x [2^18, 1]` is 8.5 million on one tile. Twice the `K` is 17 million, and one column cannot
+///   be split: refused with both numbers.
+/// - A target whose work per run nobody measured admits no contraction.
+///
+/// Mutation: drop the work check in `choose_tiling`; the first shape plans on 8 tiles and the second plans.
+#[test]
+fn a_contraction_longer_than_a_run_may_be_is_split_further_or_refused() {
+    assert_eq!(planned_tiling([64, 2048, 960]), (12, 128));
+    assert_eq!(planned_tiling([4, 61440, 720]), (15, 480));
+    assert_eq!(planned_tiling([32, 1 << 18, 1]).0, 1);
+    assert_eq!(
+        matmul_refusal([32, 1 << 19, 1]),
+        Capability::AieLimit(AieLimitRefusal::Exceeded {
+            resource: "core work per run",
+            needed: 32 * ((1 << 19) + 2 * 4096),
+            available: 12_000_000
+        })
+    );
+    let mut unmeasured = xdna_like_caps();
+    unmeasured.region.core_work_per_run = Queried::Unknown;
+    let plain = matmul_graph(vec![2, 3], vec![3, 4], DType::F32);
+    match plan_aie_with(&plain, unmeasured) {
+        Err(PlanError::Refused(refusal)) => assert_eq!(
+            refusal.missing,
+            Capability::AieLimit(AieLimitRefusal::Unknown {
+                limit: "core work per run"
+            })
+        ),
+        other => panic!("expected a typed refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// POOT-1283: what planning a contraction costs does not grow with its row count. `[2^40, 64] x [64, 15]`
+/// fits no tile, and the planner says so without writing anything down per row: a planner that holds one
+/// entry for each of the 2^40 rows an output window drains cannot answer at all.
+///
+/// Mutation: in `choose_tiling` build each candidate's recipe without asking its tile-local bytes first, and
+/// have the recipe's overlap check list the runs of every drain; the test does not finish (run it under a
+/// memory cap). Either one alone leaves it answering.
+#[test]
+fn a_contraction_of_any_number_of_rows_is_refused_without_listing_them() {
+    assert_eq!(matmul_refusal([1 << 40, 64, 15]), Capability::AieSchedule);
+}
+
+/// The refusal the planner gives `[m, k] x [k, n]` on [`xdna_like_caps`].
+fn matmul_refusal([m, k, n]: [usize; 3]) -> Capability {
+    let g = matmul_graph(vec![m, k], vec![k, n], DType::F32);
+    match plan_aie_with(&g, xdna_like_caps()) {
+        Err(PlanError::Refused(refusal)) => refusal.missing,
+        other => panic!(
+            "[{m}, {k}] x [{k}, {n}]: expected a refusal, got {:?}",
+            other.map(|planned| planned.choice.label())
+        ),
+    }
+}
+
+/// POOT-1283: a stride of 2^20 elements is the largest the shim DMA takes. `A` of `[2, k]` is read as a run
+/// of `k'` columns of one row, then of the other, `k` elements away: `[2, 2^20] x [2^20, 1]` plans, and the
+/// next `k` with a run of its own, 2^20 + 512, is refused although it fits the tile.
+///
+/// Mutation: drop the stride bound in `validate_shim_transfer`; the second shape plans.
+#[test]
+fn a_transfer_stride_past_the_shim_bound_is_refused() {
+    let k = 1 << 20;
+    assert_eq!(planned_tiling([2, k, 1]), (1, 2048));
+    assert_eq!(matmul_refusal([2, k + 512, 1]), Capability::AieSchedule);
+}
+
+/// POOT-1283: what has no AIE contraction schedule is refused by name, through the ordinary planner: a batched
+/// matmul, a narrow-float one, and (a limit nobody measured) any of them on an unmeasured part.
+#[test]
+fn a_contraction_with_no_aie_schedule_is_a_typed_refusal() {
+    let batched = matmul_graph(vec![2, 3, 4], vec![2, 4, 5], DType::F32);
+    assert_eq!(aie_refusal(&batched), Capability::AieSchedule);
+    let bf16 = matmul_graph(vec![2, 3], vec![3, 4], DType::BF16);
+    assert_eq!(aie_refusal(&bf16), Capability::DtypeLowering);
+    let plain = matmul_graph(vec![2, 3], vec![3, 4], DType::F32);
+    match plan_aie_with(&plain, unmeasured_caps()) {
+        Err(PlanError::Refused(refusal)) => assert!(
+            matches!(
+                refusal.missing,
+                Capability::AieLimit(AieLimitRefusal::Unknown { .. })
+            ),
+            "{:?}",
+            refusal.missing
+        ),
+        other => panic!("expected a typed refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// POOT-1283: the recipe a tiled, streamed contraction links with: `A` is one stream every tile reads, each
+/// tile streams its own columns of `B` and drains its own columns of the result, one run at a time under a
+/// held output; and every tile runs the first body once and the carried body for the later runs.
+///
+/// Mutation: drain one tile's columns fewer in `contraction_fifos` (loop the output FIFOs over
+/// `0..tiles - 1`); the recipe refuses the wiring and `compile` reports `AieAbi(Recipe(..))`.
+/// Mutation: drain every tile's columns at offset 0 there; the recipe refuses the overlap, and `compile`
+/// reports it the same way.
+#[test]
+fn a_tiled_contraction_links_one_slice_of_n_per_tile() {
+    let g = matmul_graph(vec![64, 64], vec![64, 512], DType::F32);
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: xdna_like_caps(),
+    });
+    let program = poot_graph_plan::compile(
+        &g,
+        &target,
+        &poot_graph_plan::CompileOptions {
+            npu: Some(npu_lowering()),
+            ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        },
+    )
+    .unwrap();
+    let [region] = program.regions() else {
+        panic!("one contraction is one region: {:?}", program.regions());
+    };
+    let (recipe, programs) = super::region_link(&program, region).unwrap();
+    assert_eq!((recipe.tiles().len(), programs.len()), (8, 8));
+    assert!(recipe.tiles().iter().all(|tile| tile.steps == 4));
+    assert!(programs.iter().all(|program| program.carried.is_some()));
+    // The host side, window by window: `A` in 4 runs of 16 of its 64 columns, tile `t`'s 64 columns of `B`
+    // in 4 runs of 16 rows, and the same columns of the result.
+    let window = |end: &FifoEnd| match *end {
+        FifoEnd::Host { binding, window } => (binding, window.offset, window.sizes, window.strides),
+        FifoEnd::Tile { .. } => panic!("a tile end where the host's was expected"),
+    };
+    assert_eq!(
+        window(&recipe.fifos()[0].producer),
+        (0, 0, [1, 4, 64, 16], [0, 16, 64, 1])
+    );
+    for tile in 0..8 {
+        let columns = tile as u64 * 64;
+        assert_eq!(
+            window(&recipe.fifos()[1 + tile].producer),
+            (1, columns, [1, 4, 16, 64], [0, 16 * 512, 512, 1])
+        );
+        assert_eq!(
+            window(&recipe.fifos()[9 + tile].consumers[0]),
+            (2, columns, [1, 1, 64, 64], [0, 0, 512, 1])
+        );
+    }
+    // The shim streams: `A` once and a slice of `B` per tile in, a slice of the result per tile out.
+    assert_eq!(recipe.host_streams(), (9, 8));
+    for tile in 0..8 {
+        assert_eq!(recipe.tile_streams(tile), (2, 1));
+    }
+    // 8 (64 x 16 + 16 x 64 + 64 x 64) bytes on each tile.
+    assert_eq!(recipe.tile_local_bytes(), 8 * (1024 + 1024 + 4096));
 }
 
 /// The planner finalizes an AIE plan against the target's own limits: the shape ABI it derives from the
@@ -420,7 +735,7 @@ fn a_linked_artifact_is_refused_against_unknown_and_exceeded_target_limits() {
     let abi = aie_shape_abi(&planned.choice).unwrap();
     let dir = scratch("limits");
     let compiled = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &scripted_toolchain(&dir, true),
         &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
@@ -486,7 +801,7 @@ fn a_planned_aie_kernel_without_the_iron_driver_is_a_typed_compile_error() {
     let dir = scratch("no-iron");
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let error = compile_aie(
-        &[&body],
+        &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &scripted_toolchain(&dir, false),
         &cache,

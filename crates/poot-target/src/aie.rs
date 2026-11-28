@@ -6,7 +6,7 @@
 //! has its own descriptor instead of borrowing the GPU-shaped [`crate::DeviceCaps`] fields, and a limit
 //! nobody measured is [`Queried::Unknown`], never a plausible number.
 
-use crate::Queried;
+use crate::{BufferStorage, ElementKind, Queried};
 
 /// The AIE core instruction set a core object is compiled for (`llc --march=`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -41,6 +41,68 @@ impl AiePlatform {
     }
 }
 
+/// The unit an AIE data mover transfers: a FIFO buffer, and every run of consecutive elements a shim
+/// transfer moves, is a whole number of these.
+pub const AIE_TRANSFER_BYTES: usize = 4;
+
+/// An element kind the AIE core ABI moves, each as stored: a value is never widened to cross the ABI. A
+/// closed enum, so a binding, a host arena or a FIFO of any other kind cannot be written down.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum AieElement {
+    /// 32-bit IEEE float.
+    F32,
+    /// 32-bit signed integer.
+    I32,
+    /// bfloat16, two to a transfer unit.
+    Bf16,
+}
+
+impl AieElement {
+    /// The element kind a core's buffer parameter has.
+    pub const fn kind(self) -> ElementKind {
+        match self {
+            AieElement::F32 => ElementKind::F32,
+            AieElement::I32 => ElementKind::I32,
+            AieElement::Bf16 => ElementKind::Bf16,
+        }
+    }
+
+    /// The element of `kind`; `None` for a kind the core ABI does not move.
+    pub const fn from_kind(kind: ElementKind) -> Option<Self> {
+        match kind {
+            ElementKind::F32 => Some(AieElement::F32),
+            ElementKind::I32 => Some(AieElement::I32),
+            ElementKind::Bf16 => Some(AieElement::Bf16),
+            ElementKind::F16 | ElementKind::RawBytes => None,
+        }
+    }
+
+    /// The storage of a bound buffer of this element: dense, its logical dtype the element's own.
+    pub const fn storage(self) -> BufferStorage {
+        match self {
+            AieElement::F32 => BufferStorage::f32(),
+            AieElement::I32 => BufferStorage::i32(),
+            AieElement::Bf16 => BufferStorage::bf16(),
+        }
+    }
+
+    /// The element whose [`AieElement::storage`] is exactly `storage`: a packed, widened or reinterpreted
+    /// buffer is none, although its words are as wide.
+    pub fn from_storage(storage: BufferStorage) -> Option<Self> {
+        Self::from_kind(storage.element()).filter(|element| element.storage() == storage)
+    }
+
+    /// Bytes of one element.
+    pub const fn byte_width(self) -> usize {
+        self.kind().byte_width()
+    }
+
+    /// The fewest elements a data mover transfers: those of one [`AIE_TRANSFER_BYTES`] unit.
+    pub const fn transfer_elements(self) -> u64 {
+        (AIE_TRANSFER_BYTES / self.byte_width()) as u64
+    }
+}
+
 /// An AIE compilation target's identity. A closed enum: each variant fixes the ISA, the platform/link
 /// ABI and its revision, so every id names a target the compiler emits for (adding one forces every
 /// match on it). A product or model name never chooses a lowering; this does. A runtime device
@@ -70,7 +132,7 @@ impl AieTargetId {
     /// refuses an artifact whose revision it does not implement.
     pub const fn abi_revision(self) -> u32 {
         match self {
-            AieTargetId::Xdna2 => 1,
+            AieTargetId::Xdna2 => 2,
         }
     }
 
@@ -124,4 +186,16 @@ pub struct RegionLimits {
     pub host_input_streams: Queried<u32>,
     /// Array-to-host streams the shim tiles open for one region: every value the region returns is one.
     pub host_output_streams: Queried<u32>,
+    /// The most loops of more than one element a shim transfer may have.
+    pub shim_transfer_loops: Queried<u32>,
+    /// The longest a loop inside the outermost one of a shim transfer may be, and a single strided loop, when
+    /// the transfer is not one run of consecutive elements (one that is may be any length). The loops are the
+    /// ones the toolchain is given, whether or not two of them continue one another.
+    pub shim_loop_elements: Queried<u32>,
+    /// The largest element stride of a loop of a shim transfer.
+    pub shim_stride_elements: Queried<u32>,
+    /// The most work one compute tile is given in one invocation, so that the run ends before it is cut off
+    /// as hung: the multiply-adds of a contraction core, plus two for each output element in each of its
+    /// runs of the contracted extent.
+    pub core_work_per_run: Queried<u64>,
 }

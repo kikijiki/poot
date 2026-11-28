@@ -11,8 +11,8 @@ use crate::helpers::{
 use crate::precision::{fragment_ty, round_to_fragment, store_value, stored_ty};
 
 use poot_kernel_ir::{
-    BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, IntScalarOp, Local, MathOp, Operand,
-    Place, Rvalue, Statement, Terminator, Ty, UnOp, WorkgroupLocalDecl,
+    BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Local, MathOp, Operand, Place, Rvalue,
+    Statement, Terminator, Ty, UnOp, WorkgroupLocalDecl,
 };
 
 /// A scalar op inside a fused elementwise kernel (G5), already lowered to kernel-ir ops by the caller
@@ -45,8 +45,6 @@ pub enum FusedScalarOp {
     /// word is nonzero, else of `if_false` ([`emit_select`]). The condition is an I32 leaf; the
     /// branches are F32 or a two-byte float in a float region and I32 in an exact-I32 region.
     Select,
-    /// Leading-zero count of an I32 word interpreted as u32. I32 fused regions only.
-    Clz,
     /// Unsigned `>=` over I32 storage bits, writing I32 0 or 1. I32 fused regions only.
     GeU,
     /// Unsigned remainder of I32 storage bits (`(a as u32) % (b as u32)`), writing the I32 bit pattern
@@ -228,7 +226,7 @@ pub(crate) fn emit_scalar_op(
             stmts.extend(e.take());
             Rvalue::Use(copy(Place::local(rounded)))
         }
-        FusedScalarOp::Clz | FusedScalarOp::GeU | FusedScalarOp::RemU => {
+        FusedScalarOp::GeU | FusedScalarOp::RemU => {
             panic!("I32 fused op in the f32 synthesizer")
         }
     };
@@ -534,12 +532,7 @@ impl FusedScalarOp {
     /// statements and the fresh temporaries it allocates, not counting the step's own result register.
     fn size(self) -> BodySize {
         let (instructions, locals) = match self {
-            Self::Unary(_)
-            | Self::Math(_)
-            | Self::Recip
-            | Self::Clz
-            | Self::Widen
-            | Self::I32ToF32 => (1, 0),
+            Self::Unary(_) | Self::Math(_) | Self::Recip | Self::Widen | Self::I32ToF32 => (1, 0),
             Self::Binary(BinOp::Shl) => (2, 1),
             Self::Binary(BinOp::Shr) => (5, 4),
             Self::Binary(op) if is_cmp(op) => (2, 1),
@@ -904,7 +897,6 @@ fn check_float_region_tys(
             }
             FusedScalarOp::GeU
             | FusedScalarOp::RemU
-            | FusedScalarOp::Clz
             | FusedScalarOp::Unary(UnOp::Not)
             | FusedScalarOp::Binary(_)
                 if !operand_tys.is_empty() && operand_tys.iter().all(|ty| ty == &Ty::I32) =>
@@ -1492,9 +1484,6 @@ fn emit_scalar_op_i32(
 ) {
     let rv = match op {
         FusedScalarOp::Unary(UnOp::Not) => Rvalue::UnaryOp(UnOp::Not, operands[0].clone()),
-        FusedScalarOp::Clz => {
-            Rvalue::IntScalarUnary(IntScalarOp::LeadingZeros, operands[0].clone())
-        }
         FusedScalarOp::GeU => emit_i32_cmp(
             al,
             stmts,
@@ -2851,7 +2840,6 @@ mod tests {
         ];
         let i32_ops = [
             (FusedScalarOp::Unary(UnOp::Not), 1),
-            (FusedScalarOp::Clz, 1),
             (FusedScalarOp::GeU, 2),
             (FusedScalarOp::RemU, 2),
             (FusedScalarOp::Select, 3),

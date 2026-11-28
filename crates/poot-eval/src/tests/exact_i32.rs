@@ -362,7 +362,7 @@ fn exact_i32_scalar_empty_overflow_and_error_precedence_are_total() {
 }
 
 #[test]
-fn exact_i32_bit_select_and_clz_match_wrapping_word_semantics() {
+fn exact_i32_bit_and_select_match_wrapping_word_semantics() {
     let b = Builder::for_tests();
     let x = b
         .constant("x", TensorType::new(vec![4], DType::I32))
@@ -376,7 +376,6 @@ fn exact_i32_bit_select_and_clz_match_wrapping_word_semantics() {
     let shl = b.binary_scalar(BinOp::Shl, x, Scalar::I32(33)).unwrap();
     let shr = b.binary(BinOp::Shr, x, y).unwrap();
     let not = b.unary(UnOp::Not, x).unwrap();
-    let clz = b.unary(UnOp::Clz, x).unwrap();
     let selected = b.select(and, or, xor).unwrap();
     let g = b.finish(selected).unwrap();
     let mut inputs = HashMap::new();
@@ -407,31 +406,10 @@ fn exact_i32_bit_select_and_clz_match_wrapping_word_semantics() {
         Some(vec![0, -1, ((i32::MIN as u32) >> 1) as i32, 0])
     );
     assert_eq!(dense_ints(not.id()), Some(vec![-1, 0, i32::MAX, -2]));
-    assert_eq!(dense_ints(clz.id()), Some(vec![32, 0, 0, 31]));
     assert_eq!(
         dense_ints(selected.id()),
         Some(vec![7, -1, i32::MIN ^ 1, 33])
     );
-}
-
-#[test]
-fn clz_of_zero_and_sign_bit_are_defined() {
-    let b = Builder::for_tests();
-    let x = b
-        .constant("x", TensorType::new(vec![2], DType::I32))
-        .unwrap();
-    let out = b.unary(UnOp::Clz, x).unwrap();
-    let g = b.finish(out).unwrap();
-    let got = eval(
-        &g,
-        &HashMap::from([(x.id(), Value::from(i32_tensor(vec![2], &[0, i32::MIN])))]),
-        EvalOptions::default(),
-    )
-    .unwrap()
-    .output
-    .into_host()
-    .unwrap();
-    assert_eq!(got.as_i32(), Some(&[32, 0][..]));
 }
 
 #[test]

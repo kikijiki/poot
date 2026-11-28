@@ -267,8 +267,8 @@ fn the_declared_tile_memory_is_the_size_that_links_and_runs() {
 /// the equation and the target, before any buffer is allocated or kernel linked. There is no matcher that
 /// admits them and no panic: each is a `Refusal` value.
 ///
-/// Mutation: in `plan_aie_eqn` (poot-graph-plan) route the `matmul_ops!()` arm through the GPU planner. The
-/// matmul is admitted for the NPU and this row's `GpuOnly` expectation fails.
+/// Mutation: in `plan_aie` (poot-graph-plan's matmul planner) let a batched matmul through as its last two
+/// dimensions. It is admitted for the NPU and this row's `AieSchedule` expectation fails.
 #[test]
 fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
     use poot_graph_ir::RedOp;
@@ -290,10 +290,11 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         let out = b.reduce(RedOp::Sum, x, 0, false).unwrap();
         b.finish(out).unwrap()
     };
+    // A plain [M, K] x [K, N] matmul has a schedule (`aie_contraction.rs`); a batched one has none.
     let matmul = {
         let b = Builder::for_tests();
-        let x = b.constant("x", f32s(&[2, 3])).unwrap();
-        let y = b.constant("y", f32s(&[3, 2])).unwrap();
+        let x = b.constant("x", f32s(&[2, 2, 3])).unwrap();
+        let y = b.constant("y", f32s(&[2, 3, 2])).unwrap();
         let out = b.matmul(x, y).unwrap();
         b.finish(out).unwrap()
     };
@@ -317,7 +318,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         "{leading_reduce:?}"
     );
     let matmul = refusal_of(matmul, target);
-    assert_eq!(matmul.missing, Capability::GpuOnly, "{matmul:?}");
+    assert_eq!(matmul.missing, Capability::AieSchedule, "{matmul:?}");
     let collective = refusal_of(collective, target);
     assert_eq!(
         collective.missing,
@@ -479,7 +480,7 @@ fn linked_add(n: usize) -> LinkedAdd {
     let dir = poot_test_util::unique_temp_path("npu-linked-add");
     std::fs::create_dir_all(&*dir).unwrap();
     let compiled = compile_aie(
-        &[&generated.body],
+        &[(&generated.body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &Toolchain::from_env(),
         &KernelCache::at(dir.join("cache"), Target::AieCore),
@@ -712,11 +713,14 @@ fn an_artifact_whose_last_binding_is_read_only_is_refused_at_load() {
 /// device is poisoned (every later call is `Poisoned`, none touches XRT), and the buffers the run named stay
 /// allocated and charged: nothing the hardware may still write is freed under it.
 ///
-/// The deadline is one microsecond, which the NPU cannot meet; the run completes harmlessly after the
-/// host stopped waiting.
+/// The deadline is one microsecond from the run's start, which no completion is seen within: one the host
+/// sees later, because it was held up or because the run was still going when it stopped waiting, is a miss
+/// all the same. The run itself completes harmlessly.
 ///
 /// Mutation: in `XdnaDevice::run` drop the `self.poisoned = true` assignment (or the arenas' quarantine). The replay after the timeout
-/// is attempted again instead of returning `Poisoned`.
+/// is attempted again instead of returning `Poisoned`. Mutation: in `poot_xrt_kernel_run` return success on
+/// `ERT_CMD_STATE_COMPLETED` before looking at the clock; on a loaded host the replay sometimes succeeds
+/// (repeat the row beside more busy processes than the host has cores).
 #[test]
 fn a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers() {
     use poot_executor::{Arg, Dispatch, LaunchKind};

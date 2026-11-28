@@ -48,18 +48,8 @@ fn slice_one_error_types_stay_under_the_clippy_threshold() {
     );
 }
 
-fn plan_cause() -> poot_graph_plan::PlanError {
-    poot_graph_plan::PlanError::ScatterNotInPlace {
-        value: poot_graph_ir::ValueId::new(0),
-    }
-}
-
-const PLAN_CAUSE_TEXT: &str = "v0 is a ScatterUpdate whose output is not donated to its base's state buffer: the \
-    kernel writes only the rows its slot map names, so its base must be a carried state whose old value nothing \
-    else reads";
-
-fn stage_cause() -> poot_graph_plan::CompileError {
-    poot_graph_plan::CompileError::from(plan_cause())
+fn ptx_cause() -> poot_ptx_runtime::PtxError {
+    poot_ptx_runtime::PtxError::CudaUnavailable("t".to_string())
 }
 
 /// A4. Boxing must not change output: retitle any `#[error(..)]` touched by this card and the
@@ -67,8 +57,8 @@ fn stage_cause() -> poot_graph_plan::CompileError {
 #[test]
 fn boxing_a_cause_does_not_change_what_an_error_prints() {
     assert_eq!(
-        poot_ptx_device::PtxGpuError::from(plan_cause()).to_string(),
-        format!("plan: {PLAN_CAUSE_TEXT}")
+        poot_ptx_device::PtxGpuError::from(ptx_cause()).to_string(),
+        format!("ptx runtime: {}", ptx_cause())
     );
     assert_eq!(
         poot_rocm_device::RocmGpuError::from(poot_rocm_runtime::RocmError::LibraryNotFound(
@@ -84,15 +74,12 @@ fn boxing_a_cause_does_not_change_what_an_error_prints() {
 /// corresponding link goes `None`.
 #[test]
 fn boxing_a_cause_does_not_cut_the_source_chain() {
-    let ptx = poot_ptx_device::PtxGpuError::from(plan_cause());
-    assert_eq!(ptx.to_string(), format!("plan: {PLAN_CAUSE_TEXT}"));
-
-    let plan = ptx.source().expect("PtxGpuError::Plan keeps its cause");
-    assert_eq!(plan.to_string(), PLAN_CAUSE_TEXT);
-
+    let ptx = poot_ptx_device::PtxGpuError::from(ptx_cause());
+    let runtime = ptx.source().expect("PtxGpuError::Ptx keeps its cause");
+    assert_eq!(runtime.to_string(), ptx_cause().to_string());
     assert!(
-        plan.source().is_none(),
-        "PlanError::ScatterNotInPlace is the root of this chain"
+        runtime.source().is_none(),
+        "PtxError::CudaUnavailable is the root of this chain"
     );
 }
 
@@ -100,24 +87,21 @@ fn boxing_a_cause_does_not_cut_the_source_chain() {
 /// converting in one step. Delete any one impl and this stops compiling.
 #[test]
 fn every_boxed_cause_still_converts_through_a_single_question_mark() {
-    fn planner_fails() -> Result<(), poot_graph_plan::PlanError> {
-        Err(plan_cause())
+    fn runtime_fails() -> Result<(), poot_ptx_runtime::PtxError> {
+        Err(ptx_cause())
     }
     fn ptx() -> Result<(), poot_ptx_device::PtxGpuError> {
-        planner_fails()?;
+        runtime_fails()?;
         Ok(())
     }
 
-    assert!(matches!(ptx(), Err(poot_ptx_device::PtxGpuError::Plan(_))));
+    assert!(matches!(ptx(), Err(poot_ptx_device::PtxGpuError::Ptx(_))));
 }
 
 /// Covers every one of the boxed-cause links (`boxing_a_cause_does_not_cut_the_source_chain`
-/// covers only `PtxGpuError -> PlanError`): each row's parent has an explicit
-/// `#[source]` field (or a field named `source`, as in `PtxGpuError::EqnFault`), so `source()`
-/// returns the cause one hop away, compared by `Display` so a substituted or truncated cause is
-/// also caught. Most links go through the crate's `From` impl; `PtxGpuError::EqnFault` constructs
-/// the variant directly, since its field carries extra data (op/shape/grid/wg) alongside the
-/// cause.
+/// covers only `PtxGpuError -> PtxError`): each row's parent has an explicit `#[source]` field, so
+/// `source()` returns the cause one hop away, compared by `Display` so a substituted or truncated cause
+/// is also caught. Every link goes through the crate's `From` impl.
 fn source_row<C, P>(
     link: &'static str,
     cause: C,
@@ -133,7 +117,7 @@ where
 
 fn ptx_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
     vec![
-        // poot_ptx_device::PtxGpuError (crates/poot-ptx-device/src/lib.rs): 4 links, all explicit `#[source]`.
+        // poot_ptx_device::PtxGpuError (crates/poot-ptx-device/src/lib.rs): 2 links, both explicit `#[source]`.
         source_row(
             "poot_ptx_device::PtxGpuError::Ptx -> poot_ptx_runtime::PtxError",
             poot_ptx_runtime::PtxError::CudaUnavailable("t".to_string()),
@@ -142,16 +126,6 @@ fn ptx_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
         source_row(
             "poot_ptx_device::PtxGpuError::Codegen -> poot_codegen::CompileError",
             poot_codegen::CompileError::Io(std::io::Error::other("t")),
-            poot_ptx_device::PtxGpuError::from,
-        ),
-        source_row(
-            "poot_ptx_device::PtxGpuError::Plan -> poot_graph_plan::PlanError",
-            plan_cause(),
-            poot_ptx_device::PtxGpuError::from,
-        ),
-        source_row(
-            "poot_ptx_device::PtxGpuError::Stage -> poot_graph_plan::CompileError",
-            stage_cause(),
             poot_ptx_device::PtxGpuError::from,
         ),
     ]
@@ -189,7 +163,7 @@ fn every_boxed_cause_across_the_device_error_enums_preserves_its_source() {
 
     assert_eq!(
         links.len(),
-        6,
+        4,
         "a link was added or removed without updating this count"
     );
 

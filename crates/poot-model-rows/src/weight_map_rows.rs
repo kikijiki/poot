@@ -218,8 +218,8 @@ pub fn check_chunked_prefill(exec: &mut dyn Executor, target: Target) {
     }
 }
 
-/// SC-004: the fused store (Q/K/V by `RowRange` over one `[q + 2 kv, hidden]` entry, the gate by a
-/// two-part `RowStack`) gives bit-identical logits to the separately stored one: the same graph over
+/// SC-004: the fused store (Q/K/V by `RowRange` over one `[q + 2 kv, hidden]` entry) gives bit-identical
+/// logits to the separately stored one: the same graph over
 /// the same bytes.
 pub fn check_fused_views(exec: &mut dyn Executor, target: Target, projections: Projections) {
     let m = qwen2(DIMS, projections, DType::BF16);

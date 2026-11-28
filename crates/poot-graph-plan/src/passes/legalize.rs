@@ -1296,7 +1296,8 @@ mod tests {
         let x = b.constant("x", TensorType::f32(vec![1, 4096])).unwrap();
         let w = declare(&b, HEAD, TensorType::new(vec![200_000, 4096], DType::BF16));
         let out = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
-        let g = crate::dtype_widen::fold_dense_contractions(&b.finish(out).unwrap()).unwrap();
+        let g =
+            crate::passes::dtype_widen::fold_dense_contractions(&b.finish(out).unwrap()).unwrap();
         assert!(
             g.eqns()
                 .iter()

@@ -11,10 +11,9 @@ This section is for embedding poot as a library and contributing kernels and eng
 ## In this section
 
 - **[Build](./build.md)**: Enter the Nix dev shell, build poot, kernel cache and backends.
-- **[Compute engine](./compute-engine.md)**: Build graphs, fuse, run on CPU/GPU, or dispatch `#[kernel]`s
-  without an LLM.
-- **[Authoring kernels](./authoring-kernels.md)**: Write `#[kernel]` functions and dispatch them through
-  `pootc`. [Compute engine](./compute-engine.md) covers how that fits next to the graph IR path.
+- **[Compute engine](./compute-engine.md)**: Build graphs, fuse them and run them on CPU or GPU without an LLM.
+- **[Authoring kernels](./authoring-kernels.md)**: Write `#[kernel]` functions and compile them with
+  `pootc`.
 - **[Embedding poot (LLM)](./embedding.md)**: `ModelHandle` load and `Driver` generate API for checkpoints.
 - **[Run a model (library)](./run-a-model.md)**: Quick library generation examples.
 - **[Models](./models.md)**: Checkpoint formats, kinds of model and how to add a family.

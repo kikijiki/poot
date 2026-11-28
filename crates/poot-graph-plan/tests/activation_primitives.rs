@@ -16,8 +16,19 @@ use poot_graph_ir::{BuilderError, Graph, Traced, ValueId};
 
 /// A unary activation as the ops module exports it.
 type ActivationFn = fn(&Builder, Traced) -> Result<Traced, BuilderError>;
-use poot_graph_plan::passes_without_target;
 use poot_tensor::HostTensor;
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 /// The first-row value table: zeros, tiny, unit, mid, saturating and non-finite inputs.
 const TABLE: [f32; 24] = [
@@ -127,7 +138,7 @@ fn run_table(f: impl Fn(&Builder, Traced) -> Result<Traced, BuilderError>) -> (V
     let input = || HashMap::from([(xi, HostTensor::f32(vec![TABLE.len()], TABLE.to_vec()))]);
     (
         eval_bits(&g, input()),
-        eval_bits(&passes_without_target(&g).unwrap(), input()),
+        eval_bits(&compiled(&g).unwrap(), input()),
     )
 }
 
@@ -155,7 +166,7 @@ fn run_mlp(act: ActivationFn) -> (Vec<u32>, Vec<u32>) {
     let g = b.finish(out).unwrap();
     (
         eval_bits(&g, mlp_inputs(gi, ui)),
-        eval_bits(&passes_without_target(&g).unwrap(), mlp_inputs(gi, ui)),
+        eval_bits(&compiled(&g).unwrap(), mlp_inputs(gi, ui)),
     )
 }
 

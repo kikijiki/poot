@@ -1,13 +1,10 @@
-use crate::aql::{AqlRingWriter, DeviceRingReceiptProvenance, DispatchGeometry, LiveAqlChunkSink};
+use crate::aql::{AqlRingWriter, DispatchGeometry, LiveAqlChunkSink};
 use crate::context::{
     Abandoned, DevicePoison, DeviceTiming, Held, PendingSubmission, ticks_to_duration,
 };
 use crate::error::check;
 use crate::owner::ResourceOwner;
-use crate::queue::{QueueRingProvenance, QueueRole};
-use crate::{
-    DispatchSpan, QueuePublicationContract, RocmBuffer, RocmContext, RocmError, bindings, ffi,
-};
+use crate::{DispatchSpan, RocmBuffer, RocmContext, RocmError, bindings, ffi, publication};
 use object::read::elf::ElfFile;
 use object::{LittleEndian, Object, ObjectSection, ObjectSymbol};
 use poot_runtime_common::BufferRole;
@@ -733,23 +730,20 @@ impl RocmContext {
                 header,
             },
         };
-        let physical_submissions = match self.queue_publication.publish_chunks(
-            dispatches.len(),
-            queue_size,
-            &mut publisher,
-        ) {
-            Ok(submissions) => submissions,
-            Err(error) => {
-                self.timeouts.abandon(Abandoned {
-                    signal: completion,
-                    held: Held {
-                        dispatch_signals,
-                        ..Held::default()
-                    },
-                });
-                return Err(error);
-            }
-        };
+        let physical_submissions =
+            match publication::publish_chunks(dispatches.len(), queue_size, &mut publisher) {
+                Ok(submissions) => submissions,
+                Err(error) => {
+                    self.timeouts.abandon(Abandoned {
+                        signal: completion,
+                        held: Held {
+                            dispatch_signals,
+                            ..Held::default()
+                        },
+                    });
+                    return Err(error);
+                }
+            };
 
         self.pending
             .lock()
@@ -923,26 +917,6 @@ impl RocmContext {
     /// owns the device. DMA transfers' own waits are not batches and are not counted.
     pub fn batch_waits(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.batch_waits)
-    }
-
-    /// What the context's sole HSA queue was created for.
-    pub fn queue_role(&self) -> QueueRole {
-        self.queue_role
-    }
-
-    /// How the context's packet ring was created (its memory placement and host link).
-    pub fn queue_ring_provenance(&self) -> QueueRingProvenance {
-        self.queue_ring_provenance
-    }
-
-    /// Publication ordering retained by this context's sole HSA queue.
-    pub fn queue_publication_contract(&self) -> QueuePublicationContract {
-        self.queue_publication.contract()
-    }
-
-    /// Device-ring receipt provenance when this context was opened for Card 333 PCIe verification.
-    pub fn device_ring_receipt_provenance(&self) -> Option<&DeviceRingReceiptProvenance> {
-        self.device_ring_receipt.as_ref()
     }
 }
 

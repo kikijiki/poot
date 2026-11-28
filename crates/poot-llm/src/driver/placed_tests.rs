@@ -1376,7 +1376,7 @@ fn every_planned_owner_names_a_device_of_the_placement() {
 /// the roomy one and the refusal row goes red.
 #[test]
 fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
-    use super::capacity::{Budget, CapacityRefusal, DeviceBudget, FitError, Rejection, fit};
+    use super::capacity::{Budget, CapacityRefusal, DeviceBudget, FitError, fit};
 
     let handle = handle();
     let targets = TargetSet::new(vec![
@@ -1401,11 +1401,7 @@ fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
             poot_graph_plan::DeviceOptions::none_for(&targets),
         )
         .unwrap();
-        let plan = |_: &u8| {
-            planner
-                .plan(options(), &shapes, &[])
-                .map_err(super::capacity::PlanFailure::Fatal)
-        };
+        let plan = |_: &u8| planner.plan(options(), &shapes, &[]);
         let reference = plan(&0).unwrap();
         let need = |device| reference.footprint.device_bytes(device).unwrap();
         let known = |bytes| DeviceBudget::Known { bytes, reserve: 0 };
@@ -1421,7 +1417,7 @@ fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
             panic!("{placement:?}: the short rank was admitted");
         };
         match &rejected[0].why {
-            Rejection::Capacity(CapacityRefusal::OverBudget { device, .. }) => {
+            CapacityRefusal::OverBudget { device, .. } => {
                 assert_eq!(*device, DeviceId(1), "{placement:?}");
             }
             other => panic!("{placement:?}: got {other:?}"),
@@ -1609,7 +1605,7 @@ fn each_ranks_paged_kv_footprint_is_its_heads_of_the_pool_and_equals_the_prepare
 }
 
 /// The CUDA driver of an RTX PRO 6000 (POOT-1505): the compiler the rows below give a device.
-const CUDA: poot_target::KernelCompiler = poot_target::KernelCompiler::CudaDriver {
+const CUDA: poot_target::KernelCompiler = poot_target::KernelCompiler {
     release: 13_020,
     compute_capability: (12, 0),
 };

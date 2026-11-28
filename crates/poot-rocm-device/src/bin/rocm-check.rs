@@ -15,54 +15,28 @@
 //!
 //! The `--agent-list` mode lists every HSA agent (CPU + GPU + AIE), like `rocminfo`.
 //!
-//! The `--pcie-publication-receipt` mode (Card 333) opens the device-ring receipt constructor, asserts a
-//! `PcieDeviceMemory` contract on a discrete PCIe GPU, and replays a multi-packet add graph with changing
-//! inputs via `enqueue_graph_batched`. ROCr reads `HSA_ALLOCATE_QUEUE_DEV_MEM=1` once, when the runtime
-//! loads, and the receipt constructor refuses to run without it, so this binary sets it as the first
-//! statement of `main` in that mode, while the process is still single-threaded. On an APU host the
-//! mode prints a SKIP and exits 0 unless ROCm is required.
-//!
-//! Usage: `rocm-check [--add | --agent-list | --pcie-publication-receipt]`
-
-#![expect(
-    unsafe_code,
-    reason = "the receipt mode sets an environment variable before any thread starts"
-)]
+//! Usage: `rocm-check [--add | --agent-list]`
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use poot_codegen::{
     ArtifactMismatch, CompileError, Target, artifact_path, compile_kernel, kernel_handle,
 };
 use poot_kernel_ir::fixtures;
-use poot_rocm_runtime::{
-    DeviceStoreFence, KernargSlot, QueuePublicationContract, RocmContext, RocmContextOptions,
-    RocmError, take_issued_device_store_fence_count,
-};
-use poot_runtime_common::{BufferRole, DeviceBackend, fnv1a};
-use poot_target::{AmdArch, ElementKind};
+use poot_rocm_runtime::{KernargSlot, RocmContext, RocmError};
+use poot_runtime_common::{BufferRole, DeviceBackend};
+use poot_target::AmdArch;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = if args.iter().any(|a| a == "--agent-list") {
         Mode::AgentList
-    } else if args.iter().any(|a| a == "--pcie-publication-receipt") {
-        Mode::PciePublicationReceipt
     } else {
         Mode::Add
     };
-    if matches!(mode, Mode::PciePublicationReceipt) {
-        // SAFETY: nothing has spawned a thread yet (no HSA load, no logging, no workers), so no other
-        // thread can read or write the environment concurrently.
-        unsafe {
-            std::env::set_var(DEVICE_RING_ENV, "1");
-        }
-    }
     let res = match mode {
         Mode::Add => run_add(),
         Mode::AgentList => run_agent_list(),
-        Mode::PciePublicationReceipt => run_pcie_publication_receipt(),
     };
     if let Err(e) = res {
         let kfd_present = std::path::Path::new(KFD_DEVICE_NODE).exists();
@@ -116,25 +90,15 @@ fn no_device_is_a_non_result(
     is_no_device(error, kfd_present) && !DeviceBackend::Rocm.required(get)
 }
 
-/// ROCr's switch for a device-memory AQL packet ring, read once when the HSA runtime loads.
-const DEVICE_RING_ENV: &str = "HSA_ALLOCATE_QUEUE_DEV_MEM";
-
 enum Mode {
     Add,
     AgentList,
-    PciePublicationReceipt,
 }
 
 fn artifact_dir() -> PathBuf {
     let d = std::env::temp_dir().join("rocm-check");
     let _ = std::fs::create_dir_all(&d);
     d
-}
-
-/// Whether the PCIe publication receipt may report a SKIP for `error` instead of failing: only a
-/// host without a discrete GPU, and only when the ROCm backend is not required.
-fn pcie_receipt_may_skip(error: &RocmError, get: impl Fn(&str) -> Option<String>) -> bool {
-    matches!(error, RocmError::ApuNotDiscrete) && !DeviceBackend::Rocm.required(get)
 }
 
 /// Compile `fixtures::add_kernel` to HSACO, dispatch it on the AMD iGPU, verify == CPU oracle.
@@ -251,277 +215,6 @@ fn run_agent_list() -> Result<(), CheckError> {
     Ok(())
 }
 
-/// Card 333 fail-loud discrete PCIe device-memory-ring publication receipt.
-fn run_pcie_publication_receipt() -> Result<(), CheckError> {
-    let command = std::env::args().collect::<Vec<_>>().join(" ");
-    let commit = git_commit();
-    let host_arch = std::env::consts::ARCH;
-    let host_kernel = read_text("/proc/version").unwrap_or_else(|| "unknown".into());
-
-    let ctx = match RocmContext::new_for_pcie_device_ring_publication_receipt(RocmContextOptions {
-        device_ring_override: Some(true),
-        ..RocmContextOptions::default()
-    }) {
-        Ok(ctx) => ctx,
-        Err(error) if pcie_receipt_may_skip(&error, |name| std::env::var(name).ok()) => {
-            println!(
-                "POOT-SKIP: --pcie-publication-receipt requires a discrete PCIe GPU \
-                 (local agent reports APU / unified memory)"
-            );
-            return Ok(());
-        }
-        Err(e) => return Err(CheckError::Rocm(e)),
-    };
-
-    let contract = ctx.queue_publication_contract();
-    let provenance = ctx
-        .device_ring_receipt_provenance()
-        .cloned()
-        .ok_or_else(|| {
-            CheckError::Rocm(RocmError::Hsa(
-                "device-ring receipt constructor did not retain provenance".into(),
-            ))
-        })?;
-
-    match contract {
-        QueuePublicationContract::PcieDeviceMemory {
-            fence: DeviceStoreFence::X86StoreFence,
-        } => {}
-        other => {
-            return Err(CheckError::Rocm(RocmError::Hsa(format!(
-                "expected PcieDeviceMemory {{ X86StoreFence }}, got {other:?}"
-            ))));
-        }
-    }
-    if !provenance.allocate_queue_dev_mem {
-        return Err(CheckError::Rocm(RocmError::Hsa(
-            "HSA_ALLOCATE_QUEUE_DEV_MEM=1 was not observed at queue creation".into(),
-        )));
-    }
-    if !provenance.has_pcie_link() {
-        return Err(CheckError::Rocm(RocmError::Hsa(format!(
-            "CPU-to-GPU link types {:?} do not include PCIe",
-            provenance.link_types
-        ))));
-    }
-
-    let body = fixtures::add_kernel();
-    let dir = artifact_dir();
-    let arch = AmdArch::from_isa_name(ctx.isa_name(), ctx.wavefront())
-        .unwrap_or_else(|_| AmdArch::new("gfx942", ctx.wavefront().max(64)));
-    let target = Target::AmdGcn(arch);
-    let out = artifact_path(&dir, "add-pcie-receipt", target);
-    let artifact = compile_kernel(&body, poot_target::Backend::AmdGcn(arch), &out)?;
-    let compiled_kernel = kernel_handle(&body, &artifact)?;
-    let module = ctx.load_hsaco(&compiled_kernel)?;
-    let add_kernel = ctx.lookup_kernel(&module, compiled_kernel.entry_point())?;
-
-    // Multi-packet batched replay with changing inputs. Prefer more than one chunk when the queue is small
-    // enough that a modest packet count crosses half-queue.
-    let n: usize = 64;
-    let queue_size = provenance.queue_size.max(1) as usize;
-    let chunk_size = (queue_size / 2).max(1);
-    let packet_count = (chunk_size + 3).clamp(4, 16);
-    let rounds = 3usize;
-
-    let mut digest_bytes = Vec::new();
-    let mut total_packets = 0usize;
-    let mut total_chunks = 0usize;
-    let mut total_doorbells = 0usize;
-    let _ = take_issued_device_store_fence_count();
-
-    for round in 0..rounds {
-        let mut dispatches = Vec::with_capacity(packet_count);
-        let mut c_bufs = Vec::with_capacity(packet_count);
-        let mut wants = Vec::with_capacity(packet_count);
-        let mut owned_k = Vec::with_capacity(packet_count);
-
-        for pkt in 0..packet_count {
-            let bias = (round * 100 + pkt) as f32;
-            let a: Vec<f32> = (1..=n).map(|i| i as f32 + bias).collect();
-            let b: Vec<f32> = vec![3.0 + bias * 0.01; n];
-            let want: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
-            let a_buf = ctx.upload_f32(&a, BufferRole::Input)?;
-            let b_buf = ctx.upload_f32(&b, BufferRole::Input)?;
-            let c_buf = ctx.allocate_f32(n, BufferRole::Output)?;
-            // The bound kernarg keeps `a_buf` and `b_buf` alive for the batch lifetime.
-            let kernarg_buf = ctx.bind_kernarg(
-                &add_kernel,
-                &[
-                    KernargSlot::at_base(&a_buf, n as u64),
-                    KernargSlot::at_base(&b_buf, n as u64),
-                    KernargSlot::at_base(&c_buf, n as u64),
-                ],
-            )?;
-            owned_k.push(kernarg_buf);
-            c_bufs.push(c_buf);
-            wants.push(want);
-        }
-        for kernarg in owned_k {
-            dispatches.push((
-                add_kernel.clone(),
-                kernarg,
-                (n as u32, 1, 1),
-                (n as u32, 1, 1),
-            ));
-        }
-
-        let chunks_this = packet_count.div_ceil(chunk_size);
-        // All-F32 add kernarg (see the SC-001 dispatch above), one entry per packet.
-        let elements = [ElementKind::F32, ElementKind::F32, ElementKind::F32];
-        let elements_per_packet: Vec<&[ElementKind]> =
-            std::iter::repeat_n(elements.as_slice(), dispatches.len()).collect();
-        ctx.enqueue_graph_batched(&dispatches, &elements_per_packet)?;
-
-        for (c_buf, want) in c_bufs.iter().zip(&wants) {
-            let mut got = vec![0.0f32; n];
-            ctx.download_f32(c_buf, &mut got)?;
-            for (g, w) in got.iter().zip(want) {
-                if (g - w).abs() > 1e-5 {
-                    return Err(CheckError::Rocm(RocmError::Hsa(format!(
-                        "oracle mismatch round={round}: got={g} want={w}"
-                    ))));
-                }
-            }
-            for v in &got {
-                digest_bytes.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-
-        total_packets += packet_count;
-        total_chunks += chunks_this;
-        total_doorbells += chunks_this;
-    }
-
-    let fence_count = take_issued_device_store_fence_count();
-    if fence_count != total_chunks {
-        return Err(CheckError::Rocm(RocmError::Hsa(format!(
-            "body-fence count {fence_count} != chunk count {total_chunks}"
-        ))));
-    }
-
-    let digest = fnv1a(&format!("{:x?}", digest_bytes));
-    let rocm_versions = collect_rocm_versions();
-    let bdf = format_bdf(provenance.pci_domain, provenance.bdfid);
-
-    println!("=== Card 333 PCIe device-ring publication receipt ===");
-    println!("commit: {commit}");
-    println!("command: {command}");
-    println!("host_arch: {host_arch}");
-    println!("host_kernel: {host_kernel}");
-    println!("gpu_product: {}", provenance.product_name);
-    println!("gpu_agent_name: {}", provenance.agent_name);
-    println!("gpu_isa: {}", provenance.isa_name);
-    println!("gpu_pci: {bdf}");
-    println!("gpu_bdfid: {:?}", provenance.bdfid);
-    println!("gpu_pci_domain: {:?}", provenance.pci_domain);
-    println!("rocm_versions: {rocm_versions}");
-    println!(
-        "link_hops: {} link_types: {:?} (PCIE=2)",
-        provenance.num_link_hops, provenance.link_types
-    );
-    println!("queue_api: {}", provenance.queue_api);
-    println!(
-        "allocate_queue_dev_mem: {}",
-        provenance.allocate_queue_dev_mem
-    );
-    println!(
-        "queue_type_requested: {} queue_type_returned: {} features: {} size: {}",
-        provenance.queue_type_requested,
-        provenance.queue_type_returned,
-        provenance.queue_features,
-        provenance.queue_size
-    );
-    // Spec 333 requires base-address class. Public `hsa_queue_t` does not expose the ring
-    // allocation flag; provenance is the ROCr `HSA_ALLOCATE_QUEUE_DEV_MEM=1` creation option.
-    println!("base_address_class: DeviceMemory (ROCr ALLOCATE_QUEUE_DEV_MEM provenance)");
-    println!("publication_contract: {contract:?}");
-    println!(
-        "packets: {total_packets} chunk_size: {chunk_size} chunks: {total_chunks} \
-         body_fences: {fence_count} headers: {total_packets} (reverse-per-chunk) \
-         doorbells: {total_doorbells}"
-    );
-    println!("rounds: {rounds} packets_per_round: {packet_count}");
-    println!("output_digest_fnv1a: {digest:#x}");
-    println!("completion: ok");
-    println!("OK: pcie-publication-receipt");
-    Ok(())
-}
-
-fn git_commit() -> String {
-    // Prefer a live override, then the compile-time bake from build.rs, then a local git probe.
-    if let Ok(sha) = std::env::var("POOT_GIT_COMMIT") {
-        let trimmed = sha.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    if let Some(sha) = option_env!("POOT_GIT_COMMIT") {
-        let trimmed = sha.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| "unknown".into())
-}
-
-fn read_text(path: &str) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-fn collect_rocm_versions() -> String {
-    let mut parts = Vec::new();
-    for path in [
-        "/opt/rocm/.info/version",
-        "/opt/rocm-6.1.0/.info/version",
-        "/sys/module/amdgpu/version",
-    ] {
-        if let Some(v) = read_text(path) {
-            parts.push(format!("{path}={v}"));
-        }
-    }
-    if let Ok(out) = Command::new("rocminfo").arg("--version").output()
-        && out.status.success()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        let line = s.lines().next().unwrap_or("").trim();
-        if !line.is_empty() {
-            parts.push(format!("rocminfo={line}"));
-        }
-    }
-    if parts.is_empty() {
-        "unknown".into()
-    } else {
-        parts.join("; ")
-    }
-}
-
-fn format_bdf(domain: Option<u32>, bdfid: Option<u32>) -> String {
-    match (domain, bdfid) {
-        (Some(dom), Some(bdf)) => {
-            let bus = (bdf >> 8) & 0xff;
-            let dev = (bdf >> 3) & 0x1f;
-            let func = bdf & 0x7;
-            format!("{dom:04x}:{bus:02x}:{dev:02x}.{func}")
-        }
-        (_, Some(bdf)) => format!("bdfid={bdf:#x}"),
-        _ => "unknown".into(),
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 enum CheckError {
     #[error(transparent)]
@@ -538,29 +231,6 @@ enum CheckError {
 mod tests {
     use super::*;
     use poot_rocm_runtime::HsaStatus;
-
-    /// The discrete-GPU receipt skips on an APU host only while ROCm is not required, and no other
-    /// backend's variable makes it fail.
-    #[test]
-    fn pcie_receipt_skip_is_decided_by_the_rocm_requirement_only() {
-        let env = |variable: &'static str| move |name: &str| (name == variable).then(|| "1".into());
-        assert!(pcie_receipt_may_skip(&RocmError::ApuNotDiscrete, |_| None));
-        assert!(!pcie_receipt_may_skip(
-            &RocmError::ApuNotDiscrete,
-            env(DeviceBackend::Rocm.variable())
-        ));
-        for other in DeviceBackend::ALL
-            .into_iter()
-            .filter(|other| *other != DeviceBackend::Rocm)
-        {
-            assert!(
-                pcie_receipt_may_skip(&RocmError::ApuNotDiscrete, env(other.variable())),
-                "{other:?} must not require the ROCm receipt"
-            );
-        }
-        // A real failure is never a skip, required or not.
-        assert!(!pcie_receipt_may_skip(&RocmError::NoGpuAgent, |_| None));
-    }
 
     /// A host without a ROCm device is a non-result only while ROCm is not required.
     #[test]
@@ -597,6 +267,6 @@ mod tests {
             &RocmError::LibraryNotFound(String::new()),
             true
         ));
-        assert!(!is_no_device(&RocmError::ApuNotDiscrete, false));
+        assert!(!is_no_device(&RocmError::DeviceMemoryRing, false));
     }
 }

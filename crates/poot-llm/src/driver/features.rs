@@ -1,7 +1,7 @@
 //! Which features of a driver and of its requests compose.
 //!
 //! A [`Feature`] is one thing a driver configuration or a call can have: a draft policy, a placement,
-//! recurrent state, an adapter, a beam search. The driver does not refuse a combination in the code
+//! recurrent state, an adapter. The driver does not refuse a combination in the code
 //! that meets it. It names the active features, as a [`FeatureSet`], and asks the one [`TABLE`] whether
 //! they compose. A refusal is a typed [`Incompatible`] naming the pair and the reason the table gives.
 //!
@@ -52,8 +52,6 @@ features! {
     VerifyWindows => "explicit verify windows",
     /// A request under an adapter-set generation.
     Adapters => "adapters",
-    /// Beam search.
-    Beam => "beam search",
     /// A request that supplies values for inputs its model declares.
     RequestInputs => "request inputs",
     /// Continuing an open sequence with the next turn's prompt.
@@ -173,8 +171,6 @@ const MTP_ROLLBACK: &str = "a rejected draft cannot be rolled back out of the MT
                             recurrent state, only the target's";
 const MTP_BASE_WEIGHTS: &str = "the MTP layer drafts for the base weights, and an adapter changes \
                                 the target's effective weights";
-const MTP_BEAM_CACHE: &str = "beam search runs the target's programs without the hidden-state \
-                              carry, so the MTP layer's cache would not follow its rows";
 const TENSOR_ONE_EXECUTABLE: &str = "a tensor placement loads one executable whose weights are cut \
                                      per rank, so no second executable over whole weights is served";
 
@@ -205,7 +201,6 @@ pub(super) const TABLE: &[Row] = &[
         refuses: &[
             (Feature::RecurrentDraftState, MTP_ROLLBACK),
             (Feature::Adapters, MTP_BASE_WEIGHTS),
-            (Feature::Beam, MTP_BEAM_CACHE),
             (
                 Feature::PipelinePlacement,
                 "the MTP layer's hidden-state carry and cache sit on one device past the target's stages",
@@ -235,10 +230,6 @@ pub(super) const TABLE: &[Row] = &[
     Row {
         feature: Feature::Adapters,
         refuses: &[(Feature::TensorPlacement, TENSOR_ONE_EXECUTABLE)],
-    },
-    Row {
-        feature: Feature::Beam,
-        refuses: &[],
     },
     Row {
         feature: Feature::RequestInputs,

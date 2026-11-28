@@ -28,8 +28,8 @@ pub use communication::{
     admit_communication_capability, admit_group_capability, communication_dependency_edges,
 };
 pub use placement::{
-    ByteRange, HostOwner, OwnerId, PlacementError, PlacementRow, PlacementSet,
-    placement_device_bytes, validate_placement_set, validate_stage_placement,
+    HostOwner, OwnerId, PlacementError, PlacementRow, PlacementSet, placement_device_bytes,
+    validate_placement_set, validate_stage_placement,
 };
 pub use stage::StagePlanError;
 pub(crate) use stage::{StagePlan, plan_stage_communication};

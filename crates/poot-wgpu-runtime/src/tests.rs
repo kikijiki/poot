@@ -91,10 +91,10 @@ mod segment_layout_tests {
     }
 }
 
-/// Card 531c: `dispatch_dev` has no per-dispatch sync of its own, so a fault it raises
+/// Card 531c: `submit_cached` has no per-dispatch sync of its own, so a fault it raises
 /// must still surface at the resident path's next real sync point (`Context::download_f32`), not be
 /// silently swallowed the way it was before this fix (confirmed empirically:
-/// `dispatch_dev` on a faulting input returned `Ok(())`, `out` held robust-buffer-access garbage).
+/// `submit_once` on a faulting input returned `Ok(())`, `out` held robust-buffer-access garbage).
 mod pending_fault_tests {
     use crate::buffer::test_only::BufferSegment;
     use crate::{Context, RuntimeError};
@@ -121,14 +121,14 @@ mod pending_fault_tests {
         (kernel, body)
     }
 
-    /// GREEN: every `idx[i]` in range, no lane traps, `dispatch_dev` + the following `download_f32` both
+    /// GREEN: every `idx[i]` in range, no lane traps, `submit_once` + the following `download_f32` both
     /// succeed and `out[i] == data[idx[i]]`. RED (mutation: `idx[2] = data.len()`, one past the end):
-    /// lane 2's bounds check fails; `dispatch_dev` itself still returns `Ok` (it never syncs), but the
+    /// lane 2's bounds check fails; `submit_once` itself still returns `Ok` (it never syncs), but the
     /// following `download_f32` must return `Err(KernelAssertFailed)` instead of `Ok` with garbage.
     /// Mutation that removes the step-sync check (e.g. drop `download_f32`'s call to
     /// `stage_pending_faults`/`check_staged_faults`) makes this red: `download_f32` returns `Ok`.
     #[test]
-    fn dispatch_dev_fault_surfaces_at_the_next_download() {
+    fn submit_once_fault_surfaces_at_the_next_download() {
         let (spv, body) = compile_assert_trap_spirv();
         assert!(
             body.has_trap(),
@@ -145,7 +145,7 @@ mod pending_fault_tests {
         let idx_ok = ctx.upload_u32(&[3u32, 0, 2, 1]);
         let data = ctx.upload_f32(&[10.0f32, 20.0, 30.0, 40.0]);
         let out_ok = ctx.alloc_f32(4);
-        ctx.dispatch_dev(
+        ctx.submit_once(
             "assert_trap_ok",
             &spv,
             [64, 1, 1],
@@ -153,7 +153,7 @@ mod pending_fault_tests {
             &[&idx_ok, &data],
             &out_ok,
         )
-        .expect("dispatch_dev never syncs, so it always returns Ok on its own");
+        .expect("submit_once never syncs, so it always returns Ok on its own");
         let got = ctx
             .download_f32(&out_ok)
             .expect("in-range indices must not fault");
@@ -167,7 +167,7 @@ mod pending_fault_tests {
         // end) forces lane 2's bounds-check Assert to fail.
         let idx_bad = ctx.upload_u32(&[3u32, 0, 4, 1]);
         let out_bad = ctx.alloc_f32(4);
-        ctx.dispatch_dev(
+        ctx.submit_once(
             "assert_trap_fault",
             &spv,
             [64, 1, 1],
@@ -175,7 +175,7 @@ mod pending_fault_tests {
             &[&idx_bad, &data],
             &out_bad,
         )
-        .expect("dispatch_dev never syncs, so it always returns Ok even for a faulting input");
+        .expect("submit_once never syncs, so it always returns Ok even for a faulting input");
         let err = ctx.download_f32(&out_bad).expect_err(
             "idx[2] == 4 is out of range for a 4-element data buffer; the resident path's next sync must \
              report the fault, not silently return the faulting lane's garbage",
@@ -189,7 +189,7 @@ mod pending_fault_tests {
             "a fired trap's code is never the 0 sentinel (no-fault)"
         );
         eprintln!(
-            "card 531c proven: a dispatch_dev fault surfaces at the next download_f32 \
+            "card 531c proven: a submit_once fault surfaces at the next download_f32 \
              (code {code})"
         );
     }
@@ -212,7 +212,7 @@ mod pending_fault_tests {
         };
 
         // Rewritten in place between steps (`Context::write_u32`), so it needs `upload_u32_writable`
-        // (COPY_DST), not the plain `upload_u32` `dispatch_dev_fault_surfaces_at_the_next_download` uses.
+        // (COPY_DST), not the plain `upload_u32`.
         let idx = ctx.upload_u32_writable(&[3u32, 0, 2, 1]);
         let data = ctx.upload_f32(&[10.0f32, 20.0, 30.0, 40.0]);
         let out = ctx.alloc_f32(4);
@@ -431,7 +431,7 @@ mod storage_checked_write_tests {
     /// A write into a buffer whose recorded storage genuinely disagrees (never retagged) is refused.
     ///
     /// Mutation (recorded here, never left in the tree; card 527 review G1): removing
-    /// `checked_storage(...)?;` from `write_f32` (`crates/poot-wgpu-runtime/src/context/transfer.rs`) turns
+    /// `checked_storage(...)?;` from `write_f32` (`crates/poot-wgpu-runtime/src/context/one_shot.rs`) turns
     /// this test red in a release build: the i32-tagged buffer accepts the f32 write silently instead of
     /// being refused. `cargo nextest run --release -p poot-wgpu-runtime
     /// write_into_a_genuinely_mismatched_buffer_is_refused` -> FAILED (`expect_err` sees `Ok`); reverted
@@ -958,9 +958,9 @@ fn read_bytes_past_the_buffers_end_is_a_typed_refusal_not_a_wgpu_panic_gpu() {
 
 /// Card 552 SC-007: the typed, purpose-tagged [`poot_runtime_common::ExecutionCounters`] reconcile
 /// against real runtime-call events - an extra readback submit/wait changes `Readback` counters
-/// without moving the logical dispatch count or `alloc_f32`'s own allocation count, and a known
-/// mixed-purpose submission ([`crate::Context::dispatch`], which reads writable buffers back in the
-/// same `queue.submit` as its compute dispatch) counts once in the physical submit total.
+/// without moving `alloc_f32`'s own allocation count, and a known mixed-purpose submission (the one
+/// `queue.submit` of a `Context::read_bytes`, which also copies a staged kernel-assert error word) counts
+/// once in the physical submit total.
 mod exec_counters_tests {
     use crate::{Context, KernelBuffer};
     use poot_codegen::CompiledKernel;
@@ -1023,41 +1023,42 @@ mod exec_counters_tests {
                     .bytes,
             (a.len() * 4) as u64
         );
-        // ...without moving the logical dispatch count (no compute dispatch happened) or the
-        // allocation count `alloc_f32` controls (that one `alloc_f32` call above is accounted by
-        // `buffer_allocs`, not by this readback).
-        assert_eq!(after.logical_dispatches, before.logical_dispatches);
+        // ...without moving the allocation count `alloc_f32` controls (that one `alloc_f32` call above is
+        // accounted by `buffer_allocs`, not by this readback).
         assert_eq!(ctx.buffer_allocs(), before_allocs, "no new alloc_f32 here");
     }
 
-    /// A known mixed-purpose submission (`Context::dispatch`'s one `queue.submit` also carries the
-    /// writable-buffer readback copy) counts once in the physical submit total, never split across
-    /// `Compute` and `Readback`.
+    /// A known mixed-purpose submission (a readback's one `queue.submit` also carries the copy of a staged
+    /// kernel-assert error word) counts once in the physical submit total, never split across `Readback` and
+    /// `Validation`.
     ///
-    /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in `Context::dispatch`,
-    /// additionally call `self.record_submit(CallPurpose::Readback)` right after the existing
-    /// `record_submit(CallPurpose::Compute)` call for the same submission. Result: RED - this test's
-    /// `assert_eq!(after.total_submits() - before.total_submits(), 1)` fails with `left: 2, right:
-    /// 1` (the one physical submission double-counted). Reverted: GREEN.
+    /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in `Context::read_bytes`, also call
+    /// `self.record_submit(CallPurpose::Validation)` for the same submission; the submit total is 2.
     #[test]
     fn one_mixed_purpose_submission_counts_once_in_the_total_gpu() {
         let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
             return;
         };
-        let spv = spv_for(
-            &poot_kernel_ir::fixtures::add_kernel(),
-            "add_exec_counters_mixed",
-        );
-        let a = [1.0f32, 2.0];
-        let b = [3.0f32, 4.0];
-        let mut bufs = [
-            KernelBuffer::read_only_f32(&a),
-            KernelBuffer::read_only_f32(&b),
-            KernelBuffer::write_f32(a.len()),
-        ];
+        let body: poot_kernel_ir::Body = serde_json::from_str(include_str!(
+            "../../poot-rocm-device/assets/assert_trap.kir.json"
+        ))
+        .expect("deserialize assert_trap fixture");
+        let kernel = spv_for(&body, "assert_trap_exec_counters_mixed");
+        let idx = ctx.upload_u32(&[1u32, 0]);
+        let data = ctx.upload_f32(&[1.0, 2.0]);
+        let out = ctx.alloc_f32(2);
+        ctx.submit_once(
+            "assert_trap_mixed",
+            &kernel,
+            [64, 1, 1],
+            [2, 1, 1],
+            &[&idx, &data],
+            &out,
+        )
+        .expect("submit");
         let before = ctx.execution_counters();
-        ctx.dispatch("add", &spv, [64, 1, 1], [a.len() as u32, 1, 1], &mut bufs)
-            .expect("dispatch");
+        let mut bytes = [0u8; 8];
+        ctx.read_bytes(&out, &mut bytes).expect("readback");
         let after = ctx.execution_counters();
         assert_eq!(
             after.total_submits() - before.total_submits(),

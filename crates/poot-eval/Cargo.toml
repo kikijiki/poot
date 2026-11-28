@@ -33,7 +33,6 @@ thiserror.workspace = true
 
 [dev-dependencies]
 poot-blocks = { workspace = true, features = ["test-support"] }
-poot-target.workspace = true
 poot-test-util.workspace = true
 
 [lints]

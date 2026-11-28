@@ -7,7 +7,7 @@ target triple = "spirv-unknown-vulkan1.3-compute"
 ; resource. Each binding gets its own `OpVariable` (no dedup collision), so this is expected to validate
 ; cleanly - and does (confirmed via `llc` + `spirv-val`). The GPU-dispatch half (does RADV actually see the
 ; SAME memory through both bindings) is the poot-wgpu-runtime/tests/dispatch_probe.rs
-; `mixed_scalar_vec4_two_bindings_alias_one_buffer` test: it calls `Context::dispatch_dev` with the SAME
+; `mixed_scalar_vec4_two_bindings_alias_one_buffer` test: it calls `Context::submit_once` with the SAME
 ; `DeviceBuffer` passed as both `ins` entries (bindings 0 and 1) - proving poot_wgpu_runtime's EXISTING binding
 ; API already supports this fallback with no runtime-side change; only poot-codegen needs a per-param
 ; dtype-view mechanism to emit it for the P1 dequant kernels. Both views are read-only (an input slot is

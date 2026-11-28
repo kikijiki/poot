@@ -23,7 +23,7 @@ A new driver is `Driver<Unprepared>`. `prepare` takes it by value and returns th
 
 Every sampling rule runs on the device, as a suffix of the decode graph (`Head::Sample`): draws, penalties and bias, the guided-decoding mask and logprobs. [Serving design](./serving-design.mdx) lists them. The host reads back a token id and a non-finite flag, plus the logprob record when asked, never the logits.
 
-A step runs the narrowest prepared head that serves all its rows; a request none serves is a typed refusal. `Head::Logits` is for callers that ask for full logits. With no guided row and no hosted gather table, `RowWork::Chain` chains several decode steps on the device, and the host waits once. A model whose token embedding is hosted ([Execution](./execution.mdx)) copies rows every step, so asking for a chain on it is a typed refusal when the entries are prepared.
+A step runs the narrowest prepared head that serves all its rows; a request none serves is a typed refusal. `Head::Logits` is for callers that ask for full logits. With no guided row and no hosted gather table, `RowWork::Chain` chains several decode steps on the device, and the host waits once. A model whose token embedding is hosted ([Execution](./execution.mdx)) copies rows every step, so asking for a chain on it is a typed refusal when the entries are prepared. Chaining is a driver API that no shipped caller uses yet: `poot serve` and the `poot` command line prepare no chain.
 
 ## Serving surface
 
@@ -37,7 +37,7 @@ A sequence that carries request inputs bypasses the prefix cache, which keys on 
 
 ## What composes
 
-Features of the driver and of a request (draft policy, placement, recurrent state, adapter, beam search, request inputs, resuming a sequence, the paged pool) are checked against one compatibility table. A refused pair is one typed `Incompatible` error naming both features and the reason. No other per-pair check exists.
+Features of the driver and of a request (draft policy, placement, recurrent state, adapter, request inputs, resuming a sequence, the paged pool) are checked against one compatibility table. A refused pair is one typed `Incompatible` error naming both features and the reason. No other per-pair check exists.
 
 The CPU oracle is a test-side reference, not an executor the driver can choose.
 

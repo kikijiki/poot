@@ -7,7 +7,9 @@
 //! ```
 //!
 //! A region is a set of planned equations that run in one hardware context. Each equation's `Body` is a
-//! tile program: one compute tile runs it once. Every value the region touches is one object FIFO: a value
+//! tile program: one compute tile runs it once. An equation too large for one tile's memory is cut instead
+//! (a contraction, POOT-1283): several tiles each run a part of it, and a tile streams its operands in
+//! steps, running a first body once and a carried body for every later step. Every value the region touches is one object FIFO: a value
 //! the region reads from the host streams in, a value the region returns streams out, and a value that only
 //! other equations of the region read moves tile to tile and never reaches host memory. The recipe says
 //! which tile reads and writes which FIFO; it is data, not a script. The host side of the artifact is the
@@ -20,7 +22,8 @@
 //! # Identity and publication
 //!
 //! Two canonical, length-tagged texts name an artifact ([`AieIdentity`]): the core objects' (every tile's
-//! whole verified Body, target, numerical contract, core ABI revision, codegen source and the Peano build)
+//! whole verified Body, target, numerical contract, core ABI revision and prologue, codegen source and the
+//! Peano build)
 //! and the link's (the core digest of every tile in tile order, the recipe with its wiring, every binding's
 //! storage, dimensions, access and arena offset, the platform, the IRON build, flags, instruction format
 //! and finalization policy). A shape, layout, wiring, placement order or tool change names a different
@@ -40,7 +43,8 @@
 //! ```
 //!
 //! The recipe file is [`AieLinkRecipe::canonical`] followed by one `object` line per tile naming that
-//! tile's core object file inside `<dir>` and its entry symbol. Success is exit status 0 with both outputs
+//! tile's core object file inside `<dir>` and its entry symbol, and one `carried` line naming the object of
+//! the later steps for a tile of several. Success is exit status 0 with both outputs
 //! written.
 //!
 //! The one implementation is `scripts/poot-aie-link.py` (POOT-1118, POOT-1160): it builds the IRON program
@@ -60,12 +64,39 @@ use std::sync::{LazyLock, Mutex};
 use crate::aie_bundle::{decode_bundle, encode_bundle};
 use crate::aie_recipe::{AieLinkRecipe, canonical_field};
 use poot_codegen::{
-    ArtifactTooLarge, CODEGEN_SRC_HASH, CompileError, EmitError, KernelCache, KernelId, KernelKey,
-    Target, Toolchain, compile_with, try_arg_schema,
+    AIE_CORE_PROLOGUE, ArtifactTooLarge, CODEGEN_SRC_HASH, CompileError, EmitError, KernelCache,
+    KernelId, KernelKey, Target, Toolchain, compile_with, try_arg_schema,
 };
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError, AieLinkedArtifact};
 use poot_target::AieTargetId;
+
+/// What one tile of a region runs: its body, and for a tile of several steps the body of every later step.
+/// The two take the same parameters.
+#[derive(Clone, Copy, Debug)]
+pub struct AieTileProgram<'a> {
+    /// The body of the first step (of the only step, for a tile that runs one).
+    pub body: &'a Body,
+    /// The body of every later step: `Some` exactly when the tile's [`crate::AieTile::steps`] is above one.
+    pub carried: Option<&'a Body>,
+}
+
+impl<'a> From<&'a Body> for AieTileProgram<'a> {
+    /// A tile that runs `body` once.
+    fn from(body: &'a Body) -> Self {
+        Self {
+            body,
+            carried: None,
+        }
+    }
+}
+
+impl<'a> AieTileProgram<'a> {
+    /// The program's bodies, first then carried.
+    fn bodies(self) -> impl Iterator<Item = &'a Body> {
+        std::iter::once(self.body).chain(self.carried)
+    }
+}
 
 /// The 64-bit content fingerprint of a kernel `Body` (a hash of its `Debug` form): what names a body in an AIE
 /// identity text.
@@ -76,10 +107,27 @@ fn body_fingerprint(body: &Body) -> u64 {
 /// The kernel name inside every xclbin the IRON harness builds (`NPUKernel(..., kernel_name="MLIR_AIE")`).
 const IRON_KERNEL_NAME: &str = "MLIR_AIE";
 /// What the core computes: scalar F32 with the AIE2p unit's own rounding (not IEEE-RNE for add; see the
-/// NPU notes), no fused contraction. Part of the core identity.
-const NUMERICAL_CONTRACT: &str = "f32-scalar-aie2p-v1";
-/// The core object's ABI: interleaved `(ptr, u32 len)` pairs in binding order.
-const CORE_ABI_REVISION: u32 = 1;
+/// NPU notes), no fused contraction; every conversion to BF16 rounds to nearest, ties to even. Part of the
+/// core identity.
+const NUMERICAL_CONTRACT: &str = "f32-scalar-aie2p-v2";
+/// The core object's ABI: interleaved `(ptr, u32 len)` pairs in binding order, each length in elements of a
+/// buffer of F32, I32 or BF16 as stored ([`poot_target::AieElement`]), and [`AIE_CORE_PROLOGUE`] run on entry.
+const CORE_ABI_REVISION: u32 = 2;
+
+/// What every core object has whatever its body: the part of the core identity that no body names.
+#[derive(Clone, Copy)]
+struct CoreAbi {
+    revision: u32,
+    numerics: &'static str,
+    prologue: &'static str,
+}
+
+/// The core ABI this compiler emits.
+const CORE_ABI: CoreAbi = CoreAbi {
+    revision: CORE_ABI_REVISION,
+    numerics: NUMERICAL_CONTRACT,
+    prologue: AIE_CORE_PROLOGUE,
+};
 /// The instruction stream format the driver emits.
 const INSTRUCTION_FORMAT: &str = "npu-insts-v1";
 /// Revision of what finalization (limits, resource accounting) requires of an artifact.
@@ -317,41 +365,60 @@ pub struct AieIdentity {
 }
 
 impl AieIdentity {
-    /// The identity of linking `bodies` (one per tile, in tile order) with `recipe` using `tools`. Pure
+    /// The identity of linking `programs` (one per tile, in tile order) with `recipe` using `tools`. Pure
     /// over its inputs: it reads no environment and starts no process, so a test names exactly the
     /// dimension it varies. The core text names the distinct core objects and how they are built; the
     /// link text places them: which body runs on which tile and how the tiles are wired.
-    pub fn new(bodies: &[&Body], recipe: &AieLinkRecipe, tools: &AieTools) -> Self {
+    pub fn new(programs: &[AieTileProgram<'_>], recipe: &AieLinkRecipe, tools: &AieTools) -> Self {
+        Self::under(CORE_ABI, programs, recipe, tools)
+    }
+
+    /// [`AieIdentity::new`] for core objects of `core_abi`.
+    fn under(
+        core_abi: CoreAbi,
+        programs: &[AieTileProgram<'_>],
+        recipe: &AieLinkRecipe,
+        tools: &AieTools,
+    ) -> Self {
         let target = recipe.target();
-        let mut distinct: Vec<(u64, String)> = bodies
+        let mut distinct: Vec<(u64, String)> = programs
             .iter()
             .enumerate()
-            .map(|(tile, body)| (body_fingerprint(body), core_symbol(recipe, tile, body)))
+            .flat_map(|(tile, program)| {
+                program
+                    .bodies()
+                    .map(move |body| (body_fingerprint(body), core_symbol(recipe, tile, body)))
+            })
             .collect();
         distinct.sort_unstable();
         distinct.dedup();
-        let mut core = String::from("poot-aie-core-v2\n");
+        let mut core = String::from("poot-aie-core-v3\n");
         for (fingerprint, symbol) in distinct {
             canonical_field(&mut core, "body", &format!("{fingerprint:016x}"));
             canonical_field(&mut core, "symbol", &symbol);
         }
         canonical_field(&mut core, "isa", target.isa().march());
-        canonical_field(&mut core, "numerics", NUMERICAL_CONTRACT);
-        canonical_field(&mut core, "core-abi", &CORE_ABI_REVISION.to_string());
+        canonical_field(&mut core, "numerics", core_abi.numerics);
+        canonical_field(&mut core, "core-abi", &core_abi.revision.to_string());
+        canonical_field(&mut core, "prologue", core_abi.prologue);
         canonical_field(&mut core, "codegen", CODEGEN_SRC_HASH);
         canonical_field(&mut core, "flags", &Target::AieCore.llc_args().join(" "));
         canonical_field(&mut core, "peano", &tools.peano.canonical());
-        let mut link = String::from("poot-aie-link-v2\n");
+        let mut link = String::from("poot-aie-link-v3\n");
         canonical_field(
             &mut link,
             "core",
             &format!("{:016x}", poot_runtime_common::fnv1a_bytes(core.as_bytes())),
         );
-        for (tile, body) in bodies.iter().enumerate() {
+        for (tile, program) in programs.iter().enumerate() {
+            let bodies: Vec<String> = program
+                .bodies()
+                .map(|body| format!("{:016x}", body_fingerprint(body)))
+                .collect();
             canonical_field(
                 &mut link,
                 "placed",
-                &format!("tile={tile};body={:016x}", body_fingerprint(body)),
+                &format!("tile={tile};bodies={}", bodies.join(",")),
             );
         }
         link.push_str(&recipe.canonical());
@@ -399,9 +466,16 @@ impl AieToolIdentity {
 pub(crate) struct AieObjectPlan {
     /// The distinct core objects: the file name the driver finds each under, its entry symbol and bytes.
     pub objects: Vec<AieObject>,
-    /// For each tile of the recipe, the index of its object in `objects`.
-    pub tile_objects: Vec<usize>,
+    /// For each tile of the recipe, the indices of its objects in `objects`.
+    pub tile_objects: Vec<TileObjects>,
     pub recipe: AieLinkRecipe,
+}
+
+/// The core objects one tile runs: its first step's and, for several steps, every later step's.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileObjects {
+    pub first: usize,
+    pub carried: Option<usize>,
 }
 
 /// One compiled core object.
@@ -412,76 +486,87 @@ pub(crate) struct AieObject {
     pub bytes: Vec<u8>,
 }
 
-/// Compile every distinct body of `bodies` (one per tile of `recipe`) to an AIE core object and pair them
+/// Compile every distinct body of `programs` (one per tile of `recipe`) to an AIE core object and pair them
 /// with the recipe. `scratch` is a private directory the caller owns and removes.
 pub(crate) fn build_object_plan(
-    bodies: &[&Body],
+    programs: &[AieTileProgram<'_>],
     recipe: &AieLinkRecipe,
     toolchain: &Toolchain,
     scratch: &Path,
 ) -> Result<AieObjectPlan, AieCompileError> {
-    check_bodies(bodies, recipe)?;
+    check_programs(programs, recipe)?;
     let mut objects: Vec<AieObject> = Vec::new();
-    let mut symbols: Vec<String> = Vec::new();
-    let mut tile_objects = Vec::with_capacity(bodies.len());
-    for (tile, body) in bodies.iter().enumerate() {
-        let symbol = core_symbol(recipe, tile, body);
-        if let Some(index) = symbols.iter().position(|known| *known == symbol) {
-            tile_objects.push(index);
-            continue;
-        }
-        // A body with no name has no symbol for a core object to define.
-        if body.name.is_empty() {
-            return Err(AieCompileError::CoreObject {
-                symbol: String::new(),
-            });
-        }
-        let file = format!("{symbol}.o");
-        let out = scratch.join(&file);
-        let mut core = (*body).clone();
-        core.name = symbol.clone();
-        compile_with(&core, Target::AieCore, &out, toolchain).map_err(|error| match error {
-            CompileError::Emit(error) => AieCompileError::Emit(error),
-            CompileError::Io(error) => AieCompileError::Io(error),
-            CompileError::ToolchainMissing { variable, .. } => AieCompileError::ToolchainMissing {
-                stage: AieStage::Peano,
-                variable,
-            },
-            CompileError::Llc { status, stderr, .. } => AieCompileError::Tool {
-                stage: AieStage::Peano,
-                status,
-                stderr,
-            },
-            CompileError::NoContraction(_)
-            | CompileError::ArtifactTooLarge(_)
-            | CompileError::NotAByteTarget(_) => {
-                unreachable!("only SPIR-V post-processing and the byte-kernel cache raise this")
-            }
-        })?;
-        let bytes = std::fs::read(&out)?;
-        // A smoke check, not a symbol-table lookup: an ELF whose bytes name the core symbol.
-        if !bytes.starts_with(b"\x7fELF")
-            || !bytes
-                .windows(core.name.len())
-                .any(|window| window == core.name.as_bytes())
-        {
-            return Err(AieCompileError::CoreObject {
-                symbol: core.name.clone(),
-            });
-        }
-        tile_objects.push(objects.len());
-        symbols.push(symbol);
-        objects.push(AieObject {
-            file,
-            symbol: core.name.clone(),
-            bytes,
-        });
+    let mut tile_objects = Vec::with_capacity(programs.len());
+    for (tile, program) in programs.iter().enumerate() {
+        let mut object = |body| core_object(body, recipe, tile, toolchain, scratch, &mut objects);
+        let first = object(program.body)?;
+        let carried = program.carried.map(&mut object).transpose()?;
+        tile_objects.push(TileObjects { first, carried });
     }
     Ok(AieObjectPlan {
         objects,
         tile_objects,
         recipe: recipe.clone(),
     })
+}
+
+/// The index in `objects` of the core object tile `tile` runs for `body`, compiling it unless an earlier tile
+/// already did.
+fn core_object(
+    body: &Body,
+    recipe: &AieLinkRecipe,
+    tile: usize,
+    toolchain: &Toolchain,
+    scratch: &Path,
+    objects: &mut Vec<AieObject>,
+) -> Result<usize, AieCompileError> {
+    let symbol = core_symbol(recipe, tile, body);
+    if let Some(index) = objects.iter().position(|known| known.symbol == symbol) {
+        return Ok(index);
+    }
+    // A body with no name has no symbol for a core object to define.
+    if body.name.is_empty() {
+        return Err(AieCompileError::CoreObject {
+            symbol: String::new(),
+        });
+    }
+    let file = format!("{symbol}.o");
+    let out = scratch.join(&file);
+    let mut core = body.clone();
+    core.name = symbol.clone();
+    compile_with(&core, Target::AieCore, &out, toolchain).map_err(|error| match error {
+        CompileError::Emit(error) => AieCompileError::Emit(error),
+        CompileError::Io(error) => AieCompileError::Io(error),
+        CompileError::ToolchainMissing { variable, .. } => AieCompileError::ToolchainMissing {
+            stage: AieStage::Peano,
+            variable,
+        },
+        CompileError::Llc { status, stderr, .. } => AieCompileError::Tool {
+            stage: AieStage::Peano,
+            status,
+            stderr,
+        },
+        CompileError::NoContraction(_)
+        | CompileError::ArtifactTooLarge(_)
+        | CompileError::NotAByteTarget(_) => {
+            unreachable!("only SPIR-V post-processing and the byte-kernel cache raise this")
+        }
+    })?;
+    let bytes = std::fs::read(&out)?;
+    // A smoke check, not a symbol-table lookup: an ELF whose bytes name the core symbol.
+    if !bytes.starts_with(b"\x7fELF")
+        || !bytes
+            .windows(symbol.len())
+            .any(|window| window == symbol.as_bytes())
+    {
+        return Err(AieCompileError::CoreObject { symbol });
+    }
+    objects.push(AieObject {
+        file,
+        symbol,
+        bytes,
+    });
+    Ok(objects.len() - 1)
 }
 
 /// The entry symbol of the core object tile `tile` runs. Every core object of a region is linked into one
@@ -503,21 +588,33 @@ fn core_symbol(recipe: &AieLinkRecipe, tile: usize, body: &Body) -> String {
     )
 }
 
-/// One body per tile, each the core its tile's ports describe.
-fn check_bodies(bodies: &[&Body], recipe: &AieLinkRecipe) -> Result<(), AieAbiMismatch> {
-    if bodies.len() != recipe.tiles().len() {
+/// One program per tile, with a carried body exactly for a tile of several steps, each body the core its
+/// tile's ports describe.
+fn check_programs(
+    programs: &[AieTileProgram<'_>],
+    recipe: &AieLinkRecipe,
+) -> Result<(), AieAbiMismatch> {
+    if programs.len() != recipe.tiles().len() {
         return Err(AieAbiMismatch::BodyCount {
             tiles: recipe.tiles().len(),
-            bodies: bodies.len(),
+            bodies: programs.len(),
         });
     }
-    for (tile, body) in bodies.iter().enumerate() {
-        let args = try_arg_schema(body)
-            .map_err(|index| AieAbiMismatch::Parameter { tile, index })?
-            .iter()
-            .map(|arg| (arg.element(), arg.access()))
-            .collect::<Vec<_>>();
-        recipe.check_tile(tile, body.has_trap(), &args)?;
+    for (tile, (program, placed)) in programs.iter().zip(recipe.tiles()).enumerate() {
+        if program.carried.is_some() != (placed.steps > 1) {
+            return Err(AieAbiMismatch::CarriedBody {
+                tile,
+                steps: placed.steps,
+            });
+        }
+        for body in program.bodies() {
+            let args = try_arg_schema(body)
+                .map_err(|index| AieAbiMismatch::Parameter { tile, index })?
+                .iter()
+                .map(|arg| (arg.element(), arg.access()))
+                .collect::<Vec<_>>();
+            recipe.check_tile(tile, body.has_trap(), &args)?;
+        }
     }
     Ok(())
 }
@@ -539,13 +636,19 @@ pub(crate) fn link_object(
         std::fs::write(objects.join(&object.file), &object.bytes)?;
     }
     let mut text = plan.recipe.canonical();
-    for (tile, &object) in plan.tile_objects.iter().enumerate() {
-        let object = &plan.objects[object];
-        canonical_field(
-            &mut text,
-            "object",
-            &format!("tile={tile};file={};symbol={}", object.file, object.symbol),
-        );
+    for (tile, objects) in plan.tile_objects.iter().enumerate() {
+        for (tag, object) in [
+            ("object", Some(objects.first)),
+            ("carried", objects.carried),
+        ] {
+            let Some(object) = object else { continue };
+            let object = &plan.objects[object];
+            canonical_field(
+                &mut text,
+                tag,
+                &format!("tile={tile};file={};symbol={}", object.file, object.symbol),
+            );
+        }
     }
     std::fs::write(&recipe, text)?;
     let output = Command::new(&tools.iron.path)
@@ -597,12 +700,12 @@ pub struct AieCompiled {
     pub identity: AieIdentity,
 }
 
-/// The whole pipeline: resolve the tools, then serve the artifact for `(bodies, recipe)` from `cache`
-/// or build it (core objects, recipe, IRON link), publishing the validated bundle as one entry. `bodies` are
+/// The whole pipeline: resolve the tools, then serve the artifact for `(programs, recipe)` from `cache`
+/// or build it (core objects, recipe, IRON link), publishing the validated bundle as one entry. `programs` are
 /// one per tile of `recipe`, in tile order. Tool resolution comes first, so a missing or unsupported
 /// toolchain fails before any scratch exists or any entry is written.
 pub fn compile_aie(
-    bodies: &[&Body],
+    programs: &[AieTileProgram<'_>],
     recipe: &AieLinkRecipe,
     toolchain: &Toolchain,
     cache: &KernelCache,
@@ -610,12 +713,12 @@ pub fn compile_aie(
 ) -> Result<AieCompiled, AieCompileError> {
     let (abi, target) = (recipe.abi(), recipe.target());
     let tools = resolve_aie_tools(toolchain, target)?;
-    check_bodies(bodies, recipe)?;
-    let identity = AieIdentity::new(bodies, recipe, &tools);
+    check_programs(programs, recipe)?;
+    let identity = AieIdentity::new(programs, recipe, &tools);
     let key = identity.cache_key();
     let built = cache.load_or_build(&key, max_artifact_bytes, || {
         let scratch = cache.work_dir(&key)?;
-        let plan = build_object_plan(bodies, recipe, toolchain, scratch.path())?;
+        let plan = build_object_plan(programs, recipe, toolchain, scratch.path())?;
         Ok::<_, AieCompileError>(encode_bundle(&link_object(
             &plan,
             &tools,
@@ -638,3 +741,6 @@ pub fn compile_aie(
         identity,
     })
 }
+
+#[cfg(test)]
+mod tests;

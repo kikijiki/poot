@@ -1848,7 +1848,6 @@ dependencies = [
  "poot-blocks",
  "poot-graph-ir",
  "poot-quant",
- "poot-target",
  "poot-tensor",
  "poot-test-util",
  "poot-weights",
@@ -1863,6 +1862,7 @@ dependencies = [
  "bytemuck",
  "poot-blocks",
  "poot-codegen",
+ "poot-executor",
  "poot-graph-ir",
  "poot-graph-plan",
  "poot-kernel-ir",
@@ -2377,7 +2377,6 @@ dependencies = [
  "poot-vulkan-runtime",
  "serde_json",
  "thiserror 2.0.18",
- "tokenizers",
 ]
 
 [[package]]

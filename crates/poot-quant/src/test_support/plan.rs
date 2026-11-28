@@ -9,6 +9,7 @@
 //! for bit. Dense formats (one float per block) decode in one loop over the tensor.
 
 use crate::decode::DecodeError;
+use crate::decode::scalar::ScalarError;
 use crate::families::{float, integer};
 use crate::format::{
     BlockField, BlockLayout, Field, FieldEncoding, FloatFormat, FormatDescriptor, MinSign,
@@ -210,14 +211,14 @@ impl<const N: usize> Factor<N> {
         padded: &Padded,
         format: WeightFormat,
         values: &mut [f32; MAX_SLOTS],
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), ScalarError> {
         let mut nan = false;
         for (value, pieces) in values.iter_mut().zip(&self.slots[..self.count]) {
             *value = self.reader.number(pieces.read(padded));
             nan |= value.is_nan();
         }
         if nan {
-            return Err(DecodeError::NotANumber {
+            return Err(ScalarError::NotANumber {
                 format,
                 role: self.role,
             });
@@ -374,7 +375,7 @@ impl<const N: usize> ConstPlan<N> {
         block: &[u8],
         padded: &mut Padded,
         slots: &mut Slots,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<(), ScalarError> {
         padded[..self.bytes].copy_from_slice(block);
         for (factor, values) in self.factors.iter().zip(slots.iter_mut()) {
             if factor.present {
@@ -406,7 +407,7 @@ impl<const N: usize> ConstPlan<N> {
 
     /// Decode a run of whole blocks into `out`.
     #[inline(always)]
-    pub(crate) fn decode_blocks(&self, bytes: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
+    pub(crate) fn decode_blocks(&self, bytes: &[u8], out: &mut [f32]) -> Result<(), ScalarError> {
         let mut padded: Padded = [0; MAX_BLOCK_BYTES + 8];
         let mut slots: Slots = [[0.0; MAX_SLOTS]; 5];
         for (block, out) in bytes
@@ -418,7 +419,7 @@ impl<const N: usize> ConstPlan<N> {
             if matches!(self.value, ValueMap::Float)
                 && out.iter().any(|&value| !float::is_value(value))
             {
-                return Err(DecodeError::NotANumber {
+                return Err(ScalarError::NotANumber {
                     format: self.format,
                     role: OperandRole::Codes,
                 });
@@ -503,14 +504,14 @@ macro_rules! with_plan {
 }
 
 /// Check that `bytes` hold `values` values of `format`'s whole blocks.
-fn check_blocks(format: WeightFormat, bytes: &[u8], values: usize) -> Result<(), DecodeError> {
+fn check_blocks(format: WeightFormat, bytes: &[u8], values: usize) -> Result<(), ScalarError> {
     let Storage::Blocks(layout) = format.descriptor().storage else {
-        return Err(DecodeError::WrongStorage { format });
+        return Err(DecodeError::WrongStorage { format }.into());
     };
     if !values.is_multiple_of(layout.values)
         || (values / layout.values).checked_mul(layout.bytes) != Some(bytes.len())
     {
-        return Err(DecodeError::RowLength {
+        return Err(ScalarError::RowLength {
             format,
             bytes: bytes.len(),
             values,
@@ -524,7 +525,7 @@ pub fn decode_blocks(
     format: WeightFormat,
     bytes: &[u8],
     out: &mut [f32],
-) -> Result<(), DecodeError> {
+) -> Result<(), ScalarError> {
     check_blocks(format, bytes, out.len())?;
     with_plan!(format, |plan| plan.decode_blocks(bytes, out), otherwise decode_dense(format, bytes, out))
 }
@@ -532,16 +533,16 @@ pub fn decode_blocks(
 impl FormatDescriptor {
     /// Decode a run of whole blocks (a GGUF row or tensor) into `out`, through the format's compiled
     /// [plan](crate::test_support::plan).
-    pub fn decode_blocks(&self, bytes: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
+    pub fn decode_blocks(&self, bytes: &[u8], out: &mut [f32]) -> Result<(), ScalarError> {
         decode_blocks(self.format, bytes, out)
     }
 }
 
 /// A dense format: every one-value block is one little-endian float of the codes field's format.
-fn decode_dense(format: WeightFormat, bytes: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
+fn decode_dense(format: WeightFormat, bytes: &[u8], out: &mut [f32]) -> Result<(), ScalarError> {
     let descriptor = format.descriptor();
     let Storage::Blocks(layout) = descriptor.storage else {
-        return Err(DecodeError::WrongStorage { format });
+        return Err(DecodeError::WrongStorage { format }.into());
     };
     let codes = layout
         .field(OperandRole::Codes)
@@ -555,7 +556,7 @@ fn decode_dense(format: WeightFormat, bytes: &[u8], out: &mut [f32]) -> Result<(
     };
     decode_dense_floats(float, layout.bytes, bytes, out);
     if out.iter().any(|value| value.is_nan()) {
-        return Err(DecodeError::NotANumber {
+        return Err(ScalarError::NotANumber {
             format,
             role: OperandRole::Codes,
         });
@@ -605,7 +606,7 @@ mod tests {
             let mut refused = 0;
             for seed in 1..=512u64 {
                 let block = random_bytes(layout.bytes, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                let interpreted: Result<Vec<f32>, DecodeError> = (0..layout.values)
+                let interpreted: Result<Vec<f32>, ScalarError> = (0..layout.values)
                     .map(|index| descriptor.decode_block_value(&block, index))
                     .collect();
                 let mut planned = vec![0.0; layout.values];
@@ -676,7 +677,7 @@ mod tests {
                 format
                     .descriptor()
                     .decode_blocks(&vec![0u8; bytes], &mut out),
-                Err(DecodeError::RowLength {
+                Err(ScalarError::RowLength {
                     format,
                     bytes,
                     values,

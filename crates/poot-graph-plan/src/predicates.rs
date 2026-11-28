@@ -1429,6 +1429,7 @@ pub(crate) fn is_decode_attn_gemv_in(
 pub enum IndexedRows {
     /// Each row runs the per-row Gemv over its own expert's weight rows.
     Gemv,
+    #[cfg(any(test, feature = "test-support"))]
     /// The rows are grouped by expert (`group_expert_rows`) and run the register-tiled schedule.
     Grouped,
 }
@@ -1485,7 +1486,9 @@ pub(crate) fn gemv_wins(
     caps: &DeviceCaps,
 ) -> bool {
     match (pin, gemv) {
-        (Some(IndexedRows::Grouped), _) | (_, None) => false,
+        #[cfg(any(test, feature = "test-support"))]
+        (Some(IndexedRows::Grouped), _) => false,
+        (_, None) => false,
         (Some(IndexedRows::Gemv), Some(_)) => true,
         (None, Some(gemv)) => kg::RegisterTiling::gemv_beats_grouped(gemv, grouped, caps),
     }

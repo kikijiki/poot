@@ -48,6 +48,7 @@
 
 mod aie_bundle;
 mod aie_compile;
+mod aie_overlap;
 mod aie_recipe;
 #[cfg(feature = "xdna")]
 mod device;
@@ -62,9 +63,10 @@ mod xdna_lowering;
 
 pub use aie_bundle::{decode_bundle, encode_bundle};
 pub use aie_compile::{
-    AieCompileError, AieCompiled, AieIdentity, AieStage, AieToolIdentity, AieTools, compile_aie,
+    AieCompileError, AieCompiled, AieIdentity, AieStage, AieTileProgram, AieToolIdentity, AieTools,
+    compile_aie,
 };
-pub use aie_recipe::{AieFifo, AieLinkRecipe, AieTile, FifoEnd};
+pub use aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd};
 pub use kernel_handle::{aie_kernel_handle, vpu_kernel_handle};
 pub use lowering::npu_lowering;
 pub use region_loader::{AieLoadError, AieRegionLoader, VpuLoadError, VpuRegionLoader};

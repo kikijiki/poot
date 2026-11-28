@@ -56,6 +56,8 @@ poot-kernel-ir.workspace = true
 poot-profile.workspace = true
 
 [dev-dependencies]
+# The coordinator's native counts, which the multi-device rows read.
+poot-executor = { workspace = true, features = ["test-support"] }
 poot-blocks = { workspace = true, features = ["test-support"] }
 # A launch of another device's kind (`LaunchKind::Aie`), which the device must refuse.
 poot-npu-artifacts.workspace = true
@@ -110,6 +112,10 @@ path = "src/lib.rs"
 name = "poot"
 path = "src/bin/poot/main.rs"
 required-features = ["cli"]
+
+# A binary users run: its references are uses (scripts/dead-pub).
+[package.metadata.dead-pub]
+product-bins = ["poot"]
 
 [lints]
 workspace = true

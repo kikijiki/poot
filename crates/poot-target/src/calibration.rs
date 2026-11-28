@@ -583,9 +583,7 @@ impl Calibration {
     /// Strix Halo (gfx1151) behind RADV, the one device these figures were measured on.
     pub const STRIX_HALO_RADV: Self = Self {
         watchdog_budget: Some(WatchdogBudget {
-            serial_dequant_work: 400_000_000,
             scatter_update_work: 1_000_000,
-            indexed_dequant_work: 800_000_000,
             packed_tiled_work: PACKED_TILED_CHUNK_WORK,
             // Measured on Strix Halo behind RADV only (POOT-1313); another RADV or display-attached device has
             // no calibration, so no `watchdog_budget` and an unsplit 8192-token prefill.

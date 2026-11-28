@@ -192,6 +192,18 @@ impl StandardFamily for Gemma2 {
 
 #[cfg(test)]
 mod family_tests {
+    /// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+    fn compiled(
+        g: &poot_graph_ir::Graph,
+    ) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+        poot_graph_plan::test_support::compiled_graph(
+            g,
+            poot_target::Backend::SpirvVulkan,
+            &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+            poot_graph_ir::MatmulPrecision::Exact,
+        )
+    }
+
     use crate::names::hf_base_shapes;
     use crate::test_support::families::gemma2::*;
     use poot_load::gguf::{GgufIndex, GgufValue, write_gguf};
@@ -646,7 +658,7 @@ mod family_tests {
     fn prefill_with_the_real_softcap_flash_fuses_every_layer() {
         let n = 2048;
         let g = real_shape_prefill(Some(50.0), n);
-        let opt = poot_graph_plan::passes_without_target(&g).unwrap();
+        let opt = compiled(&g).unwrap();
         let softcaps: Vec<Option<f32>> = opt
             .eqns()
             .iter()
@@ -668,7 +680,7 @@ mod family_tests {
     #[test]
     fn prefill_without_a_softcap_flash_fuses_every_layer() {
         let n = 2048;
-        let opt = poot_graph_plan::passes_without_target(&real_shape_prefill(None, n)).unwrap();
+        let opt = compiled(&real_shape_prefill(None, n)).unwrap();
         let fused = opt
             .eqns()
             .iter()

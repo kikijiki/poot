@@ -7,7 +7,6 @@
 //! so a refusal or a failed load between a reservation and its hold leaves no trace.
 
 use std::collections::{HashMap, HashSet};
-use std::num::NonZeroUsize;
 
 use super::caps::{DriverCaps, StateResidency};
 use super::encode::EncodeShapes;
@@ -40,8 +39,6 @@ struct Owner {
 #[derive(Default)]
 pub(super) struct PreparedLedger {
     pub(super) entries: HashMap<EntryKey, Prepared>,
-    /// The row-gather entries beam search reorders its state with, by row count ([`super::beam`]).
-    pub(super) reorders: HashMap<NonZeroUsize, Prepared>,
     /// The shared owners the prepared entries reference, by key.
     owners: HashMap<String, Owner>,
     /// The bytes held: every shared owner once, plus each entry's own.
@@ -58,9 +55,9 @@ pub(super) struct PreparedLedger {
 }
 
 impl PreparedLedger {
-    /// Entries held, beam reorders included.
+    /// Entries held.
     pub(super) fn len(&self) -> usize {
-        self.entries.len() + self.reorders.len()
+        self.entries.len()
     }
 
     /// What admitting `retention` would hold and add: every shared owner not yet held, once, plus the

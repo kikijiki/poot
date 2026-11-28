@@ -14,6 +14,18 @@ use poot_tensor::HostTensor;
 use poot_test_util::assert_close_rel;
 use std::collections::HashMap;
 
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
+
 /// Deterministic pseudo-random fill in [-1, 1), no rng dependency (poot-eval's own test helper of the
 /// same name, duplicated: this is an external integration test, so it cannot reach poot-eval's
 /// `pub(super)` test helpers).
@@ -43,8 +55,6 @@ fn rng_stream(seed: u64) -> impl FnMut() -> u64 {
         s
     }
 }
-
-use poot_graph_plan::passes_without_target;
 
 #[test]
 fn fused_pointwise_chain_is_bit_identical_to_unfused() {
@@ -413,7 +423,7 @@ fn optimize_preserves_rope_numerics() {
     // the full pass pipeline must be eval-equivalent to the raw graph.
     for (d, rot) in [(8usize, 8usize), (8, 4)] {
         let (g, inputs) = rope_graph_and_inputs(d, rot);
-        let opt = passes_without_target(&g).unwrap();
+        let opt = compiled(&g).unwrap();
         let got_unfused = eval(&g, &inputs, EvalOptions::default())
             .unwrap()
             .output

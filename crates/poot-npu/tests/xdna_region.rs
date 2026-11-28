@@ -398,7 +398,16 @@ fn fifo(producer: poot_npu::FifoEnd, consumers: Vec<poot_npu::FifoEnd>) -> poot_
         consumers,
         depth: poot_npu::AieLinkRecipe::FIFO_DEPTH,
         elements: ELEMENTS,
-        element: poot_target::ElementKind::F32,
+        per_run: 1,
+        element: poot_target::AieElement::F32,
+    }
+}
+
+/// The host end of a FIFO that moves the whole of binding `binding`.
+fn whole(binding: usize) -> poot_npu::FifoEnd {
+    poot_npu::FifoEnd::Host {
+        binding,
+        window: poot_npu::DmaWindow::whole(ELEMENTS),
     }
 }
 
@@ -430,7 +439,7 @@ fn abi(reads: usize, writes: usize) -> poot_npu_artifacts::AieShapeAbi {
 fn independent_adds(n: usize, shared: bool) -> Region {
     use poot_npu::{AieLinkRecipe, AieTile, FifoEnd};
     let tile = |tile, port| FifoEnd::Tile { tile, port };
-    let host = |binding| FifoEnd::Host { binding };
+    let host = whole;
     let (mut fifos, mut tiles) = (Vec::new(), Vec::new());
     if shared {
         fifos.push(fifo(host(0), (0..n).map(|i| tile(i, 0)).collect()));
@@ -439,6 +448,7 @@ fn independent_adds(n: usize, shared: bool) -> Region {
             fifos.push(fifo(tile(i, 2), vec![host(2 + i)]));
             tiles.push(AieTile {
                 ports: vec![0, 1, 2 + i],
+                steps: 1,
             });
         }
     } else {
@@ -448,6 +458,7 @@ fn independent_adds(n: usize, shared: bool) -> Region {
             fifos.push(fifo(tile(i, 2), vec![host(2 * n + i)]));
             tiles.push(AieTile {
                 ports: vec![3 * i, 3 * i + 1, 3 * i + 2],
+                steps: 1,
             });
         }
     }
@@ -463,7 +474,7 @@ fn independent_adds(n: usize, shared: bool) -> Region {
 fn broadcast_chain(n: usize) -> Region {
     use poot_npu::{AieLinkRecipe, AieTile, FifoEnd};
     let tile = |tile, port| FifoEnd::Tile { tile, port };
-    let host = |binding| FifoEnd::Host { binding };
+    let host = whole;
     // FIFO 0 is x, 1 is c, 2 + i is tile i's output.
     let mut fifos = vec![
         fifo(host(0), vec![tile(0, 0)]),
@@ -476,6 +487,7 @@ fn broadcast_chain(n: usize) -> Region {
     let tiles = (0..n)
         .map(|i| AieTile {
             ports: vec![if i == 0 { 0 } else { 2 + i - 1 }, 1, 2 + i],
+            steps: 1,
         })
         .collect();
     Region {
@@ -491,9 +503,10 @@ fn link(
 ) -> Result<poot_npu_artifacts::AieLinkedArtifact, poot_npu::AieCompileError> {
     let dir = poot_test_util::unique_temp_path("npu-region-link");
     std::fs::create_dir_all(&*dir).unwrap();
-    let bodies: Vec<&poot_kernel_ir::Body> = region.bodies.iter().collect();
+    let programs: Vec<poot_npu::AieTileProgram<'_>> =
+        region.bodies.iter().map(Into::into).collect();
     poot_npu::compile_aie(
-        &bodies,
+        &programs,
         &region.recipe,
         &poot_codegen::Toolchain::from_env(),
         &poot_codegen::KernelCache::at(dir.join("cache"), poot_codegen::Target::AieCore),
@@ -624,7 +637,7 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
 
     // `out = (a op0 b) op1 c`: tile 0 reads host a and b, tile 1 reads tile 0's value and host c.
     let chain = |op0, op1| {
-        let host = |binding| FifoEnd::Host { binding };
+        let host = whole;
         let tile = |tile, port| FifoEnd::Tile { tile, port };
         let fifos: Vec<AieFifo> = vec![
             fifo(host(0), vec![tile(0, 0)]),
@@ -636,9 +649,11 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
         let tiles = vec![
             AieTile {
                 ports: vec![0, 1, 3],
+                steps: 1,
             },
             AieTile {
                 ports: vec![3, 2, 4],
+                steps: 1,
             },
         ];
         Region {
@@ -647,9 +662,10 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
         }
     };
     let run = |device: &mut XdnaDevice, region: &Region| -> Vec<f32> {
-        let bodies: Vec<&poot_kernel_ir::Body> = region.bodies.iter().collect();
+        let programs: Vec<poot_npu::AieTileProgram<'_>> =
+            region.bodies.iter().map(Into::into).collect();
         let compiled = poot_npu::compile_aie(
-            &bodies,
+            &programs,
             &region.recipe,
             &toolchain,
             &cache,

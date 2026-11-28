@@ -70,4 +70,4 @@ The operand policy is [`--matmul-precision`](../serve/configuration.md); the uni
 
 ## Correctness
 
-Every backend is checked against the CPU oracle (`poot-eval`): executor tests dispatch kernels with identical inputs and compare. `ptx-check` and `rocm-check` do the same on real hardware, and fail when they find no fixture. `poot-vulkan-check` is a one-kernel smoke check of the raw Vulkan runtime. See [Execution](./execution#verification).
+Every backend is checked against the CPU oracle (`poot-eval`): executor tests dispatch kernels with identical inputs and compare. `ptx-check` and `rocm-check` do the same on real hardware, and fail when they find no fixture. See [Execution](./execution#verification).

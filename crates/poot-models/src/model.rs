@@ -217,7 +217,6 @@ pub enum LogitRows {
 ///     kv: KvLayout::Contiguous,
 ///     logits: LogitRows::Last,
 ///     hidden: None,
-///     row_extent: None,
 /// };
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -237,16 +236,12 @@ pub struct StepShape {
     pub logits: LogitRows,
     /// The hidden-state carry the step also writes, when its caller asks for one.
     pub hidden: Option<HiddenCarry>,
-    /// The padded leading extent of the step's per-row request inputs
-    /// ([`Per::Row`](crate::io::Per::Row)): a vision tower's patch count, an encoder-decoder's source
-    /// length. `None` for a step none of whose inputs is a padded row tensor.
-    pub row_extent: Option<NonZeroUsize>,
 }
 
 impl StepShape {
     /// A step of `rows` sequences of `tokens` new tokens against `capacity` cache positions, over a
     /// contiguous f32 cache (the exact reference), returning the last position's logits, carrying no hidden
-    /// state and with no row extent. A driver sets the dtype it resolved with [`Self::with_kv_dtype`], and an
+    /// state. A driver sets the dtype it resolved with [`Self::with_kv_dtype`], and an
     /// oracle checking a driver traces that same dtype, so both evaluate the same narrowed state.
     pub const fn new(rows: NonZeroUsize, tokens: NonZeroUsize, capacity: NonZeroUsize) -> Self {
         Self {
@@ -257,7 +252,6 @@ impl StepShape {
             kv_dtype: KvDtype::F32,
             logits: LogitRows::Last,
             hidden: None,
-            row_extent: None,
         }
     }
 
@@ -292,13 +286,6 @@ impl StepShape {
     #[must_use]
     pub const fn with_hidden(mut self, hidden: Option<HiddenCarry>) -> Self {
         self.hidden = hidden;
-        self
-    }
-
-    /// This shape with padded row inputs of `row_extent` leading positions.
-    #[must_use]
-    pub const fn with_row_extent(mut self, row_extent: Option<NonZeroUsize>) -> Self {
-        self.row_extent = row_extent;
         self
     }
 }

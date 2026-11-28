@@ -137,6 +137,7 @@ pub enum PtxError {
         /// Requested length, in elements.
         elements: usize,
     },
+    #[cfg(any(test, feature = "test-support"))]
     /// A byte payload is not a whole number of elements.
     #[error("{op} got {bytes} bytes, which is not a whole number of {element_bytes}-byte elements")]
     InvalidByteLength {

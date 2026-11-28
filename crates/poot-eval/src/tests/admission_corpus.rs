@@ -217,7 +217,7 @@ fn unary_admits_f32_and_i32_word_forms() {
     assert_eq!(t.shape(), vec![3]);
     assert_eq!(t.as_f32().unwrap(), &[-1.0, 2.0, -0.0]);
 
-    // I32 word unary (Not): admitted only for I32, and only Not/Clz.
+    // I32 word unary (Not): admitted only for I32, and only Not.
     let b = Builder::for_tests();
     let x = graph_fixtures::i32_constant(&b, "x", vec![2]).unwrap();
     let y = b.unary(UnOp::Not, x).unwrap();

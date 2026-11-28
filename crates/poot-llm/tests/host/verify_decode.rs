@@ -6,11 +6,22 @@
 
 use crate::common::{paged_slots, step, token_pos, with_table, zero_state};
 use poot_graph_ir::Graph;
-use poot_graph_plan::passes_without_target;
 use poot_models::model::{KV_BLOCK, LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, paged_step, step as step_shape};
 use poot_models::test_support::weight_map::MappedModel;
 use poot_tensor::HostTensor;
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 const VOCAB: usize = 32;
 
@@ -340,14 +351,14 @@ fn verify_forward_is_causally_invariant_to_later_draft_tokens() {
 /// K/V is the full `[.,.,cap,.]` carried cache (`cap > L` once a prefix exists) with a `[L,cap]` mask,
 /// so the fused `Attention` op must index its keys by their own length, not by the query's `L`: a kernel
 /// that attended only the first `L` cache slots corrupted every row (including row 0) once any prefix
-/// existed. This test pins that `passes_without_target(verify graph)` computes the raw graph's logits.
+/// existed. This test pins that the compiled verify graph computes the raw graph's logits.
 #[test]
 fn optimize_preserves_verify_forward_semantics() {
     let m = tiny();
     let (p, l, cap) = (3usize, 4usize, 12usize);
     let dg = decode_graph(&m, cap);
     let vg = verify_graph(&m, l, cap);
-    let vg_opt = passes_without_target(&vg).unwrap();
+    let vg_opt = compiled(&vg).unwrap();
 
     // A non-empty prefix cache (cap=12 > l=4) exposes the bug; an empty-cache verify at pos=0 can
     // have cap==l and would not.
@@ -366,7 +377,7 @@ fn optimize_preserves_verify_forward_semantics() {
 
     assert_eq!(logits_raw.shape(), vec![1, l, VOCAB]);
     assert_eq!(logits_opt.shape(), vec![1, l, VOCAB]);
-    // A panic here means passes_without_target() changes verify semantics.
+    // A panic here means compile changes verify semantics.
     poot_test_util::assert_close(
         logits_raw.as_f32().unwrap(),
         logits_opt.as_f32().unwrap(),

@@ -134,27 +134,19 @@ mod tests {
     }
 
     /// POOT-1505: a feedback plans only for a target of its compiler's backend; the CUDA driver's verdicts on a
-    /// SPIR-V or AMDGPU stage, or clang's on a PTX one, are refused by name, never used.
-    /// Mutation: make `KernelCompiler::compiles_for` hold for every pair; the CUDA feedback on the SPIR-V target reads
-    /// `Ok`.
+    /// SPIR-V or AMDGPU stage are refused by name, never used.
+    /// Mutation: make `KernelCompiler::compiles_for` hold for every backend; the CUDA feedback on the SPIR-V target
+    /// reads `Ok`.
     #[test]
     fn a_feedback_for_another_backend_is_refused() {
-        const CUDA: KernelCompiler = KernelCompiler::CudaDriver {
+        const CUDA: KernelCompiler = KernelCompiler {
             release: 13_020,
             compute_capability: (12, 0),
         };
-        const CLANG: KernelCompiler = KernelCompiler::AmdClang {
-            version: (23, 0, 0),
-            commit: 0x4321_5c73_116c_4077,
-            gfx: 0x1151,
-        };
-        let amd = Backend::AmdGcn(AmdArch::gfx1151());
         for (compiler, backend, holds) in [
             (CUDA, Backend::Nvptx, true),
             (CUDA, Backend::SpirvVulkan, false),
-            (CUDA, amd, false),
-            (CLANG, amd, true),
-            (CLANG, Backend::Nvptx, false),
+            (CUDA, Backend::AmdGcn(AmdArch::gfx1151()), false),
         ] {
             let result =
                 crate::compile::refuse_foreign_feedback(&gpu(backend), Some(&feedback(compiler)));

@@ -25,7 +25,6 @@ impl<'a> Emitter<'a> {
             Rvalue::MulAdd(a, b, c) => self.emit_mul_add(a, b, c, w),
             Rvalue::UnaryOp(op, a) => self.emit_unary(*op, a, w),
             Rvalue::MathUnary(op, a) => self.emit_mathunary(*op, a, w),
-            Rvalue::IntScalarUnary(op, a) => self.emit_int_scalar_unary(*op, a, w),
             Rvalue::Len(place) => self.emit_len(place.local, w),
             Rvalue::Cast { to, operand } => self.emit_cast(to, operand, w),
             Rvalue::Narrow { to, operand } => self.emit_narrow(to, operand, w),
@@ -480,7 +479,7 @@ impl<'a> Emitter<'a> {
 
     /// [`Rvalue::FromLowBits`]: the two-byte float whose bits are the low half of a `u32`, as `trunc` to `i16`
     /// and a `bitcast`. Emitted only for AMDGPU and NVPTX: a SPIR-V module would need the `Int16` capability for
-    /// the `i16`, which the Vulkan devices are not opened with, and the AIE core has no two-byte float.
+    /// the `i16`, which the Vulkan devices are not opened with, and no AIE schedule reads a packed lane.
     pub(super) fn emit_from_low_bits(
         &mut self,
         to: &Ty,
@@ -617,59 +616,6 @@ impl<'a> Emitter<'a> {
             }
         }
         Ok((t, ty))
-    }
-
-    pub(super) fn emit_int_scalar_unary(
-        &mut self,
-        op: poot_kernel_ir::IntScalarOp,
-        a: &Operand,
-        w: &mut String,
-    ) -> Result<(String, String), EmitError> {
-        let (va, ty) = self.operand(a, w)?;
-        match op {
-            poot_kernel_ir::IntScalarOp::LeadingZeros => match self.target {
-                Target::SpirvVulkan | Target::AieCore => self.emit_clz_i32_software(&va, w),
-                Target::Nvptx | Target::AmdGcn(_) => {
-                    self.declares
-                        .insert("declare i32 @llvm.ctlz.i32(i32, i1)".into());
-                    let t = self.fresh();
-                    let _ = writeln!(w, "  {t} = call i32 @llvm.ctlz.i32({ty} {va}, i1 false)");
-                    Ok((t, "i32".into()))
-                }
-            },
-            other => Err(EmitError::Unsupported(format!(
-                "integer scalar unary {other:?}"
-            ))),
-        }
-    }
-
-    /// Portable leading-zero count of an i32 word as unsigned bits. SPIR-V GlobalISel cannot legalize
-    /// `llvm.ctlz.i32`, so this uses only logical shifts, `icmp`, and `select`.
-    pub(super) fn emit_clz_i32_software(
-        &mut self,
-        value: &str,
-        w: &mut String,
-    ) -> Result<(String, String), EmitError> {
-        let mut x = value.to_string();
-        let mut n = self.fresh();
-        let _ = writeln!(w, "  {n} = add i32 0, 32");
-        for shift in [16, 8, 4, 2, 1] {
-            let y = self.fresh();
-            let nz = self.fresh();
-            let n_minus = self.fresh();
-            let next_n = self.fresh();
-            let next_x = self.fresh();
-            let _ = writeln!(w, "  {y} = lshr i32 {x}, {shift}");
-            let _ = writeln!(w, "  {nz} = icmp ne i32 {y}, 0");
-            let _ = writeln!(w, "  {n_minus} = sub i32 {n}, {shift}");
-            let _ = writeln!(w, "  {next_n} = select i1 {nz}, i32 {n_minus}, i32 {n}");
-            let _ = writeln!(w, "  {next_x} = select i1 {nz}, i32 {y}, i32 {x}");
-            n = next_n;
-            x = next_x;
-        }
-        let result = self.fresh();
-        let _ = writeln!(w, "  {result} = sub i32 {n}, {x}");
-        Ok((result, "i32".into()))
     }
 
     pub(super) fn emit_mathunary(

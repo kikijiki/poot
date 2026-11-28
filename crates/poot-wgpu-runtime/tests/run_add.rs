@@ -108,7 +108,7 @@ fn add_device_resident() {
     let db = ctx.upload_f32(&b);
     let dc = ctx.alloc_f32(a.len());
     // chain: keep results on the device, download only at the end.
-    ctx.dispatch_dev(
+    ctx.submit_once(
         "test",
         &spv,
         [64, 1, 1],

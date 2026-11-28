@@ -83,6 +83,9 @@ pub use precision::{StagedTerms, activation_bits, dense_value_bits, stored_fragm
 //   equivalence tests; `test_support`; `poot-wgpu-device`, `poot-rocm-device` and `poot-graph-ir`
 //   tests; this crate's own `tests/`: they build one generator's body directly to compile, run or compare
 //   it, which is the generator under test rather than planning. None is a dispatch path.
+pub use contraction::{
+    AieContractionSchedule, ContractionTiling, aie_contraction_schedule, contraction_contract,
+};
 pub use data_movement::{
     MovementOp, MovementRead, MovementSpec, Storage, UnitWindow, UpdateIndex, arg_top_k_dt,
     movement_body, rope, rope_dt,

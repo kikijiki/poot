@@ -153,6 +153,7 @@ pub enum RowWork<'a> {
     /// fewer. Every picking row of the step chains the same number of steps, with a plain or adjusted
     /// head (no guided mask and no logprobs, whose per-step host work cannot ride a device chain), and
     /// no row of the step is a prefill or a window.
+    // dead-pub: awaits POOT-1661: serve sets no `ServingShapes::chain` yet; the driver and executor run it (POOT-1268)
     Chain {
         /// The tokens to decode, at least two.
         steps: NonZeroUsize,
@@ -1016,11 +1017,7 @@ impl Driver<Serving> {
         let KvStore::Paged { cache, .. } = &self.state.kv else {
             return Ok(());
         };
-        if !entry
-            .carried
-            .iter()
-            .any(|state| state.role() == StateRole::BlockTable)
-        {
+        if !entry.carried.contains(&StateRole::BlockTable) {
             return Ok(());
         }
         let device = self.runtime.tables.entry(entry.exe).or_default();

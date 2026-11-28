@@ -244,7 +244,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
         OpKind::Unary(uop) => {
             let op = if odt == DType::I32 {
                 match uop {
-                    GUnOp::Not | GUnOp::Clz => map_fused_op_i32(site, FusedOp::Unary(*uop))?,
+                    GUnOp::Not => map_fused_op_i32(site, FusedOp::Unary(*uop))?,
                     GUnOp::Neg
                     | GUnOp::Recip
                     | GUnOp::Sqrt

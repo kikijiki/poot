@@ -5,6 +5,18 @@ use std::num::NonZeroUsize;
 use crate::model::{KvLayout, LogitRows, Model, StepShape, StepSpec};
 use crate::registry::Registry;
 
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
+
 /// The registry's `family` model over its own fixture checkpoint, its config adjusted by `tweak`
 /// (the checkpoint's tensor shapes do not depend on the fields these tests change).
 fn model(family: &str, tweak: impl FnOnce(&mut serde_json::Value)) -> Box<dyn Model> {
@@ -337,7 +349,7 @@ fn assert_flash_fused_prefill(family: &str, kv: KvLayout) {
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-    let opt = poot_graph_plan::passes_without_target(&g).unwrap();
+    let opt = compiled(&g).unwrap();
 
     let flash_prefill = opt
         .eqns()
@@ -390,7 +402,7 @@ fn optimize_fuses_flash_prefill_vlm_embeds_no_materialized_scores() {
             poot_graph_ir::TraceLimits::for_tests(),
         )
         .unwrap();
-    let opt = poot_graph_plan::passes_without_target(&g).unwrap();
+    let opt = compiled(&g).unwrap();
 
     let flash_prefill = opt
         .eqns()

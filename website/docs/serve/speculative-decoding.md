@@ -47,7 +47,7 @@ Each case is counted in `speculative_skipped_rows`; `Driver::stats().speculation
 
 - a model whose recurrent state advances in granules of more than one token;
 - a draft model with recurrent state, a larger vocabulary than the target's, a tokenizer that gives a token another id, or fewer positions than the driver's capacity;
-- `--draft-mtp` on a model with no MTP program, or an MTP program with recurrent state, with an adapter set, with beam search, or over a device group (`--placement pipeline:` or `tensor:`).
+- `--draft-mtp` on a model with no MTP program, or an MTP program with recurrent state, with an adapter set, or over a device group (`--placement pipeline:` or `tensor:`).
 
 Under `--draft-mtp` prefix reuse is off: a resumed conversation reuses one position less than without the policy. A prompt that carries request inputs such as embedding rows is admitted but decodes one token a step.
 

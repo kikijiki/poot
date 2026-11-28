@@ -8,8 +8,19 @@ use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::op::{BinOp, FusedOp, OpKind, UnOp};
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, Eqn, Graph, Operand, Slot, ValueId};
-use poot_graph_plan::passes_without_target;
 use poot_tensor::{DType, HostTensor};
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 fn output_bits(g: &Graph, inputs: &HashMap<ValueId, Value>) -> Vec<u32> {
     eval(g, inputs, EvalOptions::default())
@@ -57,6 +68,11 @@ fn cast_steps(eqn: &Eqn) -> usize {
         .count()
 }
 
+/// The declared range of the position slots: what proves their cast to f32 exact.
+fn positions() -> poot_graph_ir::IndexRange {
+    poot_graph_ir::IndexRange::new(-1024, 1024).expect("a non-empty range")
+}
+
 /// The position of a decode step, cast to f32 and compared with an iota: the sliding-window mask shape every
 /// attention layer traces. The cast reaches the compare through a reshape and a broadcast.
 #[test]
@@ -64,7 +80,7 @@ fn a_position_cast_becomes_a_step_of_the_mask_region_that_reads_it() {
     let n = 8usize;
     let b = Builder::for_tests();
     let pos = b
-        .slot(Slot::Pos, TensorType::new(vec![1], DType::I32))
+        .slot_ranged(Slot::Pos, TensorType::new(vec![1], DType::I32), positions())
         .unwrap();
     let x = b.constant("x", TensorType::f32(vec![1, n])).unwrap();
     let pos_f = b
@@ -83,7 +99,7 @@ fn a_position_cast_becomes_a_step_of_the_mask_region_that_reads_it() {
     let (pos_id, x_id) = (pos.id(), x.id());
     let g = b.finish(out).unwrap();
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&g), 1);
     assert_eq!(
         casts(&og),
@@ -133,7 +149,7 @@ fn an_i32_producer_writes_the_f32_the_cast_would_have_made() {
     let (a_id, c_id) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&g), 1);
     assert_eq!(casts(&og), 0);
     let producer = regions(&og);
@@ -178,7 +194,7 @@ fn an_i32_chain_its_cast_and_the_float_arithmetic_after_it_are_one_region() {
     let (a_id, c_id, w_id) = (a.id(), c.id(), w.id());
     let g = b.finish(out).unwrap();
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 0);
     let all = regions(&og);
     assert_eq!(
@@ -207,7 +223,7 @@ fn a_cast_read_by_lone_pointwise_equations_folds_into_each() {
     let n = 6usize;
     let b = Builder::for_tests();
     let pos = b
-        .slot(Slot::Pos, TensorType::new(vec![n], DType::I32))
+        .slot_ranged(Slot::Pos, TensorType::new(vec![n], DType::I32), positions())
         .unwrap();
     let cols = b.iota(n).unwrap();
     let pos_f = b.cast(pos, DType::F32).unwrap();
@@ -221,7 +237,7 @@ fn a_cast_read_by_lone_pointwise_equations_folds_into_each() {
     let pos_id = pos.id();
     let g = b.finish(out).unwrap();
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 0);
     assert_eq!(
         regions(&og).iter().filter(|e| cast_steps(e) == 1).count(),
@@ -240,13 +256,17 @@ fn a_cast_no_pointwise_kernel_can_absorb_stays_a_cast() {
     // A contraction reads the cast: it has no I32 lane, so the cast stays a launch.
     let b = Builder::for_tests();
     let pos = b
-        .slot(Slot::Pos, TensorType::new(vec![1, 4], DType::I32))
+        .slot_ranged(
+            Slot::Pos,
+            TensorType::new(vec![1, 4], DType::I32),
+            positions(),
+        )
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![4, 3])).unwrap();
     let out = b.matmul(b.cast(pos, DType::F32).unwrap(), w).unwrap();
     let g = b.finish(out).unwrap();
     assert_eq!(
-        casts(&passes_without_target(&g).unwrap()),
+        casts(&compiled(&g).unwrap()),
         1,
         "a matmul operand keeps its cast"
     );
@@ -254,12 +274,12 @@ fn a_cast_no_pointwise_kernel_can_absorb_stays_a_cast() {
     // The graph output is the cast itself: its value is read from outside, with no reader to fold into.
     let b = Builder::for_tests();
     let pos = b
-        .slot(Slot::Pos, TensorType::new(vec![4], DType::I32))
+        .slot_ranged(Slot::Pos, TensorType::new(vec![4], DType::I32), positions())
         .unwrap();
     let out = b.cast(pos, DType::F32).unwrap();
     let g = b.finish(out).unwrap();
     assert_eq!(
-        casts(&passes_without_target(&g).unwrap()),
+        casts(&compiled(&g).unwrap()),
         1,
         "a cast that is the output stays"
     );
@@ -267,13 +287,13 @@ fn a_cast_no_pointwise_kernel_can_absorb_stays_a_cast() {
     // The select's condition is the I32 word, its branch the cast of the same word: one leaf, two meanings.
     let b = Builder::for_tests();
     let pos = b
-        .slot(Slot::Pos, TensorType::new(vec![4], DType::I32))
+        .slot_ranged(Slot::Pos, TensorType::new(vec![4], DType::I32), positions())
         .unwrap();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
     let (pos_id, x_id) = (pos.id(), x.id());
     let out = b.select(pos, b.cast(pos, DType::F32).unwrap(), x).unwrap();
     let g = b.finish(out).unwrap();
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 1, "a reader of the word itself keeps the cast");
     let inputs = HashMap::from([
         (pos_id, i32_value(vec![4], vec![0, 2, 0, -3])),
@@ -305,7 +325,7 @@ fn a_producer_another_equation_reads_is_not_rewritten() {
     let (a_id, c_id, w_id) = (a.id(), c.id(), w.id());
     let g = b.finish(out).unwrap();
 
-    let og = passes_without_target(&g).unwrap();
+    let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 0);
     let inputs = HashMap::from([
         (a_id, i32_value(vec![4], vec![1, 5, 2, -1])),

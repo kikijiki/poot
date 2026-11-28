@@ -106,17 +106,19 @@ impl AieRegionLoader {
         region: &Region,
         max_artifact_bytes: NonZeroU64,
     ) -> Result<CompiledRegion, AieLoadError> {
-        let (recipe, bodies) = region_link(program, region)?;
+        let (recipe, programs) = region_link(program, region)?;
         // The recipe holds the wiring and shapes, the bodies hold the arithmetic: both name the region.
         let identity = {
             let mut text = recipe.canonical();
-            for body in &bodies {
-                text.push_str(&format!("{}\n", self.cache.key(body).id()));
+            for program in &programs {
+                for body in std::iter::once(program.body).chain(program.carried) {
+                    text.push_str(&format!("{}\n", self.cache.key(body).id()));
+                }
             }
             text
         };
         let compiled = compile_aie(
-            &bodies,
+            &programs,
             &recipe,
             &self.toolchain,
             &self.cache,

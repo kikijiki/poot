@@ -85,6 +85,19 @@ mod targets;
 mod value;
 mod wmma;
 
+/// The first instruction of every [`Target::AieCore`] body: set the core's rounding mode, the control
+/// register `crRnd` (1), to round to nearest, ties to even (`rnd_conv_even`, 12). Every float-to-BF16
+/// conversion on the core, vector or scalar (`fptrunc`), rounds as that register says, and LLVM's `fptrunc`
+/// means nearest even. The register is not the body's to rely on: it is `floor` on a fresh hardware context
+/// and keeps what the previous body on the core left (measured on XDNA2, POOT-1656). So every body sets it,
+/// whether or not it converts, and none restores it: only poot's bodies run on a poot core. Scalar F32 add
+/// and multiply do not read it, and Peano's integer-float conversions are integer-only library routines.
+/// Part of an AIE core object's identity (`poot-npu`).
+pub const AIE_CORE_PROLOGUE: &str = "call void @llvm.aie2p.set.ctrl.reg(i32 1, i32 12)";
+
+/// The declaration [`AIE_CORE_PROLOGUE`] calls.
+const AIE_CORE_PROLOGUE_DECL: &str = "declare void @llvm.aie2p.set.ctrl.reg(i32, i32)";
+
 enum ResultTy {
     Same,
     Bool,

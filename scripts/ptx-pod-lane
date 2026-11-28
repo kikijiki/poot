@@ -13,8 +13,8 @@
 # --speed MODEL runs the release poot-bench-runner on the pod in decode-curve mode over models/MODEL (a directory the
 # manifest provides), ABBA of --matmul-precision exact and narrow, and brings the raw JSON lines back as speed/. It needs
 # --models. Same-pod, same-GPU, so the ratio is the policy's.
-# --two-gpu rents a two-GPU pod and runs `test-device-ptx-2gpu` (the justfile's multi-device selection without the
-# four-way row, POOT_REQUIRE_PTX_2GPU=1) in place of the single-device lane, then its required-case gate; it excludes
+# --two-gpu rents a two-GPU pod and runs `test-device-ptx-2gpu` (the justfile's `ptx_2gpu_selection`,
+# POOT_REQUIRE_PTX_2GPU=1) in place of the single-device lane, then its required-case gate; it excludes
 # the other modes. PTX_POD_MAX_PRICE then bounds the whole pod's hourly price.
 # --calibrate also ships the `calibrate_launch` example and runs `scripts/calibrate-launch ptx` (tilings, indexed, gemv) on
 # the pod before the device lane (--calibrate-modes "fragment dense" picks other modes), and brings the raw rows and fitted entries back as calibrate/ (POOT-1490).
@@ -169,7 +169,7 @@ flock -u 8
 # 5. the pod
 just --evaluate ptx_selection > "$work/selection.txt"
 if [ -n "$two_gpu" ]; then
-  echo "($(just --evaluate ptx_multi_device_selection)) & not test(/four_way/)" > "$work/selection.txt"
+  just --evaluate ptx_2gpu_selection > "$work/selection.txt"
   : > "$work/two-gpu"; uploads_two_gpu=(--upload "$work/two-gpu:/root/two-gpu")
 fi
 printf '%s\n' "${bank_cases[@]+"${bank_cases[@]}"}" | sed '/^$/d' > "$work/bank-cases.txt"

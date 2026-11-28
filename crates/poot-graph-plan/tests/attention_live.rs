@@ -4,7 +4,6 @@
 //! The device rows (`poot-wgpu-device`, `poot-rocm-device`) run the same fixture through the executor contract.
 //! This is an integration test: the crate dev-depends on `poot-eval`, which depends back on it.
 
-use poot_graph_plan::passes_without_target;
 use std::collections::HashMap;
 
 use poot_eval::test_support::live_attention::{Inputs, LiveAttentionFixture, LiveAttentionGraph};
@@ -20,6 +19,18 @@ use poot_graph_plan::{
 use poot_kernelgen::{AttentionSchedule, AttentionSpec, KernelRequest, ScoreTransform};
 use poot_target::{AmdArch, Backend};
 use poot_test_util::assert_close;
+
+/// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
+fn compiled(
+    g: &poot_graph_ir::Graph,
+) -> Result<poot_graph_ir::Graph, poot_graph_plan::CompileError> {
+    poot_graph_plan::test_support::compiled_graph(
+        g,
+        poot_target::Backend::SpirvVulkan,
+        &poot_test_util::device_caps::wgpu_rdna3_igpu(),
+        poot_graph_ir::MatmulPrecision::Exact,
+    )
+}
 
 fn evaluate(graph: &Graph, inputs: &HashMap<ValueId, Value>) -> Result<Vec<f32>, EvalError> {
     let output = eval(graph, inputs, EvalOptions::default())?
@@ -112,7 +123,7 @@ fn the_guarded_graph_and_the_matched_live_composite_evaluate_bit_identically() {
     for fixture in [single_key(), split_key()] {
         let built = fixture.build(true);
         let inputs = fixture.inputs(&built, &len, true).values();
-        let optimized = passes_without_target(&built.graph).unwrap();
+        let optimized = compiled(&built.graph).unwrap();
         let [attrs] = attentions(&optimized)[..] else {
             panic!(
                 "the guarded graph fuses to one attention op: {:?}",
@@ -186,7 +197,7 @@ fn unproved_guards_stay_generic_and_a_score_mask_stays_capacity() {
     rows.push(("conditions one key off", off_by_one));
     for (name, built) in rows {
         let inputs = fixture.inputs(&built, &len, true).values();
-        let optimized = passes_without_target(&built.graph).unwrap();
+        let optimized = compiled(&built.graph).unwrap();
         // First what the rewrite would change: the unguarded graph is NaN on the poisoned tail and a `Live`
         // composite is finite, so a wrongly emitted `Live` shows up as a different result.
         assert_same_words(
@@ -205,7 +216,7 @@ fn unproved_guards_stay_generic_and_a_score_mask_stays_capacity() {
     // nothing instead of becoming a valid-looking answer.
     let validated = fixture.build(true);
     assert_eq!(
-        attentions(&passes_without_target(&validated.graph).unwrap()).len(),
+        attentions(&compiled(&validated.graph).unwrap()).len(),
         1,
         "a clamped length whose witness is declared is matched"
     );
@@ -230,7 +241,7 @@ fn unproved_guards_stay_generic_and_a_score_mask_stays_capacity() {
     let mask = poot_graph_ir::ops::causal_mask_from_pos(&b, pos, cap, None).unwrap();
     let out = attention_masked_softcap(&b, q, k, v, 1, 0.5, mask, None).unwrap();
     let graph = b.finish(out).unwrap();
-    let optimized = passes_without_target(&graph).unwrap();
+    let optimized = compiled(&graph).unwrap();
     let [attrs] = attentions(&optimized)[..] else {
         panic!("the production mask fuses to one attention op");
     };
@@ -285,7 +296,7 @@ fn an_out_of_range_live_length_fails_validation_and_the_endpoints_run() {
         ..single_key()
     };
     let built = fixture.build(true);
-    let optimized = passes_without_target(&built.graph).unwrap();
+    let optimized = compiled(&built.graph).unwrap();
     for len in [0, -1, 10] {
         let inputs = fixture.inputs(&built, &[len], false).values();
         for (name, graph) in [
@@ -653,10 +664,6 @@ fn a_narrow_live_composite_evaluates_to_the_first_keys_oracle_with_a_poisoned_ta
 fn a_narrow_live_graph_plans_its_selects_natively_and_spirv_refuses_them() {
     for dtype in NARROW {
         let built = narrow(single_key(), dtype).build(true);
-        assert!(
-            attentions(&passes_without_target(&built.graph).unwrap()).is_empty(),
-            "{dtype:?}: the F32 attention kernel must not claim a narrow chain"
-        );
         let leaf = match dtype {
             poot_tensor::DType::BF16 => poot_kernelgen::LeafTy::BF16,
             _ => poot_kernelgen::LeafTy::F16,
@@ -690,6 +697,10 @@ fn a_narrow_live_graph_plans_its_selects_natively_and_spirv_refuses_them() {
                 continue;
             }
             let program = result.unwrap_or_else(|e| panic!("{dtype:?} {name}: must plan: {e}"));
+            assert!(
+                attentions(program.graph()).is_empty(),
+                "{dtype:?} {name}: the F32 attention kernel must not claim a narrow chain"
+            );
             let selects: Vec<_> = program
                 .planned()
                 .filter(|(eqn, _)| {
@@ -730,8 +741,17 @@ fn a_narrow_capacity_attention_chain_stays_the_decomposition() {
         let mask = input("mask", vec![1, 1, 1, cap]);
         let out = attention_masked_softcap(&b, q, k, v, 1, 0.5, mask, None).unwrap();
         let graph = b.finish(out).unwrap();
+        // SPIR-V stores no bf16, so the narrow chain compiles for the AMD target.
+        let backend = poot_target::Backend::AmdGcn(poot_target::AmdArch::gfx1151());
+        let prepared = poot_graph_plan::test_support::compiled_graph(
+            &graph,
+            backend,
+            &poot_test_util::device_caps::default_caps_for(backend),
+            poot_graph_ir::MatmulPrecision::Exact,
+        )
+        .unwrap();
         assert!(
-            attentions(&passes_without_target(&graph).unwrap()).is_empty(),
+            attentions(&prepared).is_empty(),
             "{dtype:?}: the chain must stay generic"
         );
     }

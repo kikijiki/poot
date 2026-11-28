@@ -319,19 +319,6 @@ ir_node! {
 }
 
 ir_node! {
-    /// Integer bit ops on u32 (per-backend lowering split in `poot-codegen`).
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum IntScalarOp {
-        /// Number of set bits.
-        CountOnes,
-        /// Number of leading zero bits.
-        LeadingZeros,
-        /// Number of trailing zero bits.
-        TrailingZeros,
-    }
-}
-
-ir_node! {
     /// Read-modify-write operations of an atomic.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum AtomicOp {
@@ -412,8 +399,6 @@ ir_node! {
         UnaryOp(UnOp, Operand),
         /// A float math function of one operand.
         MathUnary(MathOp, Operand),
-        /// A `u32` bit operation of one operand.
-        IntScalarUnary(IntScalarOp, Operand),
         /// Slice length (`c.len()`), mirrors MIR `Rvalue::Len`.
         Len(Place),
         /// Value-converting numeric cast.
@@ -1961,16 +1946,6 @@ mod verify {
                         })
                     }
                 }
-                Rvalue::IntScalarUnary(_, a) => {
-                    // The count is a 32-bit word of the operand's own signedness (`0..=32`).
-                    match self.operand_ty(a)? {
-                        ty @ (Ty::U32 | Ty::I32) => Ok(ty),
-                        found => Err(VerifyErrorKind::InvalidOperandType {
-                            what: "integer bit-op operand",
-                            found,
-                        }),
-                    }
-                }
                 Rvalue::Len(place) => {
                     let ty = self.declared(place.local)?;
                     let is_buffer = self.is_param(place.local)
@@ -2694,7 +2669,6 @@ mod verify {
             Rvalue::Use(op) => operand_class(op, flow),
             Rvalue::UnaryOp(_, op)
             | Rvalue::MathUnary(_, op)
-            | Rvalue::IntScalarUnary(_, op)
             | Rvalue::VectorSplat(op)
             | Rvalue::VectorExtract { vector: op, .. } => operand_class(op, flow).opaque(),
             Rvalue::BinaryOp(op, a, b) => binary_class(*op, a, b, flow),
@@ -2864,7 +2838,6 @@ mod verify {
             Rvalue::Use(a)
             | Rvalue::UnaryOp(_, a)
             | Rvalue::MathUnary(_, a)
-            | Rvalue::IntScalarUnary(_, a)
             | Rvalue::VectorSplat(a)
             | Rvalue::VectorExtract { vector: a, .. }
             | Rvalue::SubgroupShuffleXor { value: a, .. } => operand_reads(a, f),

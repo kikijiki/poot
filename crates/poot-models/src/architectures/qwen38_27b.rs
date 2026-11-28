@@ -564,9 +564,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use poot_graph_ir::{Slot, TensorType};
-    use poot_load::gguf::{
-        GgufIndex, GgufValue, IdentityNames, TensorNameMap, gguf_plan, read_gguf,
-    };
+    use poot_load::gguf::{GgufIndex, GgufValue, gguf_plan};
     use poot_quant::StoredBytes;
     use poot_weights::HandleFormat;
     use serde_json::json;
@@ -584,7 +582,6 @@ mod tests {
     };
     use crate::model::{LogitRows, StepShape};
     use crate::registry::Registry;
-    use poot_quant::weights::WeightKey;
     use poot_weights::WeightMapError;
 
     fn model_of(config: &serde_json::Value, store: &WeightStore) -> Box<dyn Model> {
@@ -1628,31 +1625,22 @@ mod tests {
     const REAL_GGUF: poot_test_util::Checkpoint =
         poot_test_util::checkpoint!("Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf");
 
-    /// Keeps the model-level tensors and the first `blocks` blocks of a GGUF (the real file is 18 GB:
-    /// the rows below read only these, mapped, and decode single rows).
-    struct FirstBlocks {
-        blocks: usize,
+    /// The tensors `keep` accepts, read from `index` (the real file is 18 GB: the rows below read only
+    /// these, mapped, and decode single rows).
+    fn read_subset(index: &GgufIndex, keep: impl Fn(&str) -> bool) -> WeightStore {
+        let mut plan = gguf_plan(index).unwrap();
+        plan.retain(keep);
+        poot_load::plan::build_store(plan).unwrap()
     }
 
-    impl TensorNameMap for FirstBlocks {
-        fn weight_key(&self, name: &str) -> Option<WeightKey> {
-            let keep = match name.strip_prefix("blk.") {
-                None => true,
-                Some(rest) => rest
-                    .split_once('.')
-                    .and_then(|(block, _)| block.parse::<usize>().ok())
-                    .is_some_and(|block| block < self.blocks),
-            };
-            keep.then(|| WeightKey::from(name))
-        }
-    }
-
-    /// Keeps exactly one tensor.
-    struct Only<'a>(&'a str);
-
-    impl TensorNameMap for Only<'_> {
-        fn weight_key(&self, name: &str) -> Option<WeightKey> {
-            (name == self.0).then(|| WeightKey::from(name))
+    /// The model-level tensors and those of the first `blocks` blocks.
+    fn first_blocks(blocks: usize) -> impl Fn(&str) -> bool {
+        move |name| match name.strip_prefix("blk.") {
+            None => true,
+            Some(rest) => rest
+                .split_once('.')
+                .and_then(|(block, _)| block.parse::<usize>().ok())
+                .is_some_and(|block| block < blocks),
         }
     }
 
@@ -1704,7 +1692,7 @@ mod tests {
         let raw = RawConfig::Gguf(&index);
         let mut p = Qwen35Params::from_raw(&raw).unwrap();
         p.kinds.truncate(4);
-        let store = read_gguf(&index, &FirstBlocks { blocks: 4 }).unwrap();
+        let store = read_subset(&index, first_blocks(4));
         let format = |key: &str| match store.get(key).unwrap_or_else(|| panic!("{key}")) {
             WeightEntry::Packed(payload) => payload.weight().format(),
             WeightEntry::Dense(_) => panic!("{key} was widened to a dense tensor"),
@@ -1774,7 +1762,7 @@ mod tests {
         let mut p = Qwen35Params::from_raw(&RawConfig::Gguf(&index)).unwrap();
         p.kinds.truncate(1);
         assert_eq!(p.kinds, [LayerKind::LinearAttention]);
-        let store = read_gguf(&index, &FirstBlocks { blocks: 1 }).unwrap();
+        let store = read_subset(&index, first_blocks(1));
         let weights = weights_of(&p, &store).unwrap();
         let w = GdnWeights::new(&weights, 0, p.width, &p.gdn).unwrap();
         let tokens = input.len() / p.width;
@@ -1812,7 +1800,7 @@ mod tests {
         );
     }
 
-    /// Every tensor of the real file's header plans through the production name map (`IdentityNames`,
+    /// Every tensor of the real file's header plans through the production plan (`gguf_plan`,
     /// what `poot-llm`'s driver loads a GGUF with): no tensor is refused for its type, including the
     /// file's one `IQ3_S` tensor (`blk.14.ffn_down.weight`, ggml type 21), and each of the 866 tensors is
     /// one owner of the plan. No first-blocks or single-tensor map narrows the file. Mutation: map ggml
@@ -1824,7 +1812,7 @@ mod tests {
         };
         assert_eq!(index.tensors.len(), 866);
         assert_eq!(index.tensors["blk.14.ffn_down.weight"].ggml_type, 21);
-        let plan = gguf_plan(&index, &IdentityNames).unwrap_or_else(|e| panic!("{e}"));
+        let plan = gguf_plan(&index).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(plan.len(), index.tensors.len());
     }
 
@@ -1868,7 +1856,7 @@ mod tests {
             assert_eq!(index.tensors[name].ggml_type, ggml_type, "{name}");
             let store = tensors
                 .entry(name.to_string())
-                .or_insert_with(|| read_gguf(&index, &Only(name)).unwrap());
+                .or_insert_with(|| read_subset(&index, |key| key == name));
             let WeightEntry::Packed(payload) = store.get(name).unwrap() else {
                 panic!("{name} was widened to a dense tensor");
             };

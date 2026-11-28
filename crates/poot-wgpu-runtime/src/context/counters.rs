@@ -39,8 +39,7 @@ impl Context {
     }
 
     /// Number of compute `queue.submit` calls so far (the launch-tax signal; readback/upload submits are
-    /// not counted). The batched re-encode does one per [`Context::submit_cached`] call (one per token);
-    /// the per-dispatch paths (`dispatch` / `dispatch_dev`) submit once per dispatch (SC-002).
+    /// not counted): one per [`Context::submit_cached`] call (one per token).
     pub fn submits(&self) -> usize {
         self.submits.get()
     }
@@ -239,19 +238,15 @@ pub(crate) mod test_only {
     use super::*;
 
     impl Context {
-        /// Typed, purpose-tagged native call/transfer counters (Card 552): logical dispatch/replay
-        /// counts plus physical submit/wait/transfer counts by [`poot_runtime_common::CallPurpose`].
+        /// Typed, purpose-tagged native call/transfer counters (Card 552): physical submit/wait/transfer
+        /// counts by [`poot_runtime_common::CallPurpose`].
         /// Independent of the diagnostic gauges above (`submits`, `pipeline_builds`, ...), and never
         /// reset by a profiler reset - this is the cumulative cross-backend contract.
         ///
         /// Read by this crate's reconciliation tests only: the bench runner's pre-driver engines were its
         /// one production reader.
         pub(crate) fn execution_counters(&self) -> poot_runtime_common::ExecutionCounters {
-            let mut ec = self.exec_counters.borrow().clone();
-            // `self.dispatches` already counts every `dispatch_workgroups` call (Card 156); read it as
-            // the logical count rather than keeping a second incremented copy.
-            ec.logical_dispatches = self.dispatches.get() as u64;
-            ec
+            self.exec_counters.borrow().clone()
         }
     }
 }

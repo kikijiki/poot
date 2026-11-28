@@ -350,6 +350,17 @@ impl LateInputs for NoLate {
     }
 }
 
+/// Pool rows refilled and the stored bytes they wrote, summed over every sync: the engine's own count, which the
+/// rows over a recording device hold a host's refill to.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolRefill {
+    /// Pool rows written.
+    pub rows_written: u64,
+    /// Stored bytes those rows wrote.
+    pub bytes: u64,
+}
+
 /// Recordings, replays and live memory by role, aggregated over every executable this executor
 /// holds (R-546-11): the bench profile report's one source, replacing the test-only `recordings()`/
 /// `read_state()` accessors the contract no longer has. `memory` is [`Device::memory`] (Card 547a): the
@@ -382,17 +393,16 @@ pub struct ExecutorStats {
     pub weight_bytes_read: u64,
     /// Host syncs run: one per sync point of each pooled step. The engine's own count, the source of
     /// truth for what a pooled step moved (an all-hit step adds to `syncs` and `sync_read_bytes` and
-    /// nothing to `pool_rows_written` or `pool_refill_bytes`); a host's counters only cross-check it.
+    /// nothing to the pool refill); a host's counters only cross-check it.
     pub syncs: u64,
     /// Bytes read back for those syncs (the ids a host decides residency from).
     pub sync_read_bytes: u64,
     /// Nanoseconds the host spent blocked draining the device at those syncs: the stage timeline's bubble
     /// the work in flight did not cover.
     pub sync_wait_ns: u64,
-    /// Pool rows refilled and the stored bytes they wrote, summed over every sync.
-    pub pool_rows_written: u64,
-    /// Stored bytes those rows wrote.
-    pub pool_refill_bytes: u64,
+    /// What the syncs refilled the pools with.
+    #[cfg(any(test, feature = "test-support"))]
+    pub pool_refill: PoolRefill,
     /// Rows the hosted gathers copied from the checkpoint mapping into their slots, bind time and sync time
     /// together.
     pub hosted_rows: u64,
@@ -430,8 +440,8 @@ impl ExecutorStats {
             syncs: 0,
             sync_read_bytes: 0,
             sync_wait_ns: 0,
-            pool_rows_written: 0,
-            pool_refill_bytes: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            pool_refill: PoolRefill::default(),
             hosted_rows: 0,
             hosted_bytes: 0,
             hosted_sync_ns: 0,

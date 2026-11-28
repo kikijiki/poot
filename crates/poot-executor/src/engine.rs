@@ -229,8 +229,8 @@ struct Loaded<D: Device> {
 struct SyncCounters {
     syncs: u64,
     read_bytes: u64,
-    rows: u64,
-    refill_bytes: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    pool: crate::PoolRefill,
     wait_ns: u64,
 }
 
@@ -2772,11 +2772,10 @@ impl<D: Device> Engine<D> {
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<u64, ExecError> {
+    ) -> Result<(), ExecError> {
         self.record_if_needed(exe, entry)?;
         self.replay_stages(exe, entry, sync, late)?;
-        self.count_replay(exe, entry)?;
-        Ok(self.loaded_entry(exe, entry)?.replays)
+        self.count_replay(exe, entry)
     }
 
     /// Record every stage of `entry` that is not recorded yet; see [`Self::enqueue`] for the contract.
@@ -3175,6 +3174,7 @@ impl<D: Device> Engine<D> {
         let Self {
             executables,
             device,
+            #[cfg(any(test, feature = "test-support"))]
             sync_counters,
             ..
         } = self;
@@ -3278,8 +3278,11 @@ impl<D: Device> Engine<D> {
                         .map_err(device_error(label))?;
                     writer.finish(name)?;
                 }
-                sync_counters.rows += 1;
-                sync_counters.refill_bytes += *row_bytes as u64;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    sync_counters.pool.rows_written += 1;
+                    sync_counters.pool.bytes += *row_bytes as u64;
+                }
             }
         }
         loaded.binder.check_sources()?;
@@ -3398,15 +3401,10 @@ impl<D: Device> Engine<D> {
     /// `device_label` only for a sampled step - counters-only mode (or a step `consume_sample_
     /// decision` skips) costs only the cumulative-counter update below, as the type's own doc
     /// already claimed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one recorded step's timing: the entry and the replay, encode, wait and wall durations are distinct measurements written to one record"
-    )]
     fn record_step_timing(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
-        replay: u64,
         encode: std::time::Duration,
         wait: std::time::Duration,
         wall: std::time::Duration,
@@ -3458,7 +3456,6 @@ impl<D: Device> Engine<D> {
                     .map(|d| {
                         let step = names.get(d.index);
                         poot_profile::DispatchTiming {
-                            dispatch_index: d.index,
                             kind_name: step.map_or("unknown", |(kind, _)| kind),
                             plan_label: step.map(|(_, label)| label.clone()),
                             device: Some(d.duration),
@@ -3470,7 +3467,6 @@ impl<D: Device> Engine<D> {
         };
         self.timing.record(
             entry.raw(),
-            replay,
             poot_profile::HostTiming { encode, wait, wall },
             device,
             dispatches,
@@ -4045,7 +4041,6 @@ impl<D: Device> Executor for Engine<D> {
         let mut first_dispatch = 0;
         for step in steps {
             let e = self.loaded_entry(exe, step.entry)?;
-            let replays = e.replays;
             let dispatches: usize = e.stages.iter().map(|stage| stage.steps.len()).sum();
             let waited = if step.entry == last {
                 wait_dur
@@ -4055,7 +4050,6 @@ impl<D: Device> Executor for Engine<D> {
             self.record_step_timing(
                 exe,
                 step.entry,
-                replays,
                 encode_dur,
                 waited,
                 wall_dur,
@@ -4099,20 +4093,12 @@ impl<D: Device> Executor for Engine<D> {
         // every stage in order, then complete once. The engine itself waits only in `complete`: the
         // stages share one in-order queue, and every backend's `replay` only enqueues.
         self.bind(exe, entry, inputs, late.keys())?;
-        let replay_count = self.enqueue(exe, entry, sync, late)?;
+        self.enqueue(exe, entry, sync, late)?;
         let encode_dur = step_t0.elapsed();
         let wait_dur = self.complete(exe, entry)?;
         let time = self.device.device_time();
         let wall_dur = step_t0.elapsed();
-        self.record_step_timing(
-            exe,
-            entry,
-            replay_count,
-            encode_dur,
-            wait_dur,
-            wall_dur,
-            &time,
-        )?;
+        self.record_step_timing(exe, entry, encode_dur, wait_dur, wall_dur, &time)?;
         Ok(StepOutputs::new(self, exe, entry, time))
     }
 
@@ -4324,8 +4310,8 @@ impl<D: Device> Executor for Engine<D> {
             syncs: self.sync_counters.syncs,
             sync_read_bytes: self.sync_counters.read_bytes,
             sync_wait_ns: self.sync_counters.wait_ns,
-            pool_rows_written: self.sync_counters.rows,
-            pool_refill_bytes: self.sync_counters.refill_bytes,
+            #[cfg(any(test, feature = "test-support"))]
+            pool_refill: self.sync_counters.pool,
             hosted_rows: self.hosted_counters.rows,
             hosted_bytes: self.hosted_counters.bytes,
             hosted_sync_ns: self.hosted_counters.sync_ns,
@@ -5925,9 +5911,7 @@ mod weight_source_tests {
     use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey};
     use poot_quant::{PackedPayload, SourceRole, StoredBytes};
     use poot_runtime_common::MemoryCounters;
-    use poot_weights::{
-        AttnRole, FfnRole, WeightId, WeightMap, WeightMapError, WeightRole, WeightView,
-    };
+    use poot_weights::{AttnRole, WeightId, WeightMap, WeightMapError, WeightRole, WeightView};
     use std::ops::Range;
 
     /// Records every allocation (role, storage, native elements) and every write by buffer index,
@@ -6092,7 +6076,6 @@ mod weight_source_tests {
     const Q: WeightRole = WeightRole::Attn(AttnRole::Q);
     const KR: WeightRole = WeightRole::Attn(AttnRole::K);
     const V: WeightRole = WeightRole::Attn(AttnRole::V);
-    const GATE: WeightRole = WeightRole::Ffn(FfnRole::Gate);
 
     fn f32_entry(shape: Vec<usize>, seed: u32) -> WeightEntry {
         let n: usize = shape.iter().product();
@@ -6404,8 +6387,8 @@ mod weight_source_tests {
     }
 
     /// Row views upload exactly the stored rows they name (SC-004's bytes; the device rows are in
-    /// the backend suites): a fused `[3N, K]` entry viewed as Q/K/V by `RowRange` and a two-part
-    /// `RowStack`, for a dense F32 store, uploaded as the stored element rows.
+    /// the backend suites): a fused `[3N, K]` entry viewed as Q/K/V by `RowRange`, for a dense F32
+    /// store, uploaded as the stored element rows.
     #[test]
     fn dense_row_views_upload_their_stored_rows() {
         let fused = f32_entry(vec![3 * N, K], 1);
@@ -6414,18 +6397,7 @@ mod weight_source_tests {
         };
         let row = |r: usize| dense.bytes().as_slice()[r * K * 4..(r + 1) * K * 4].to_vec();
         let rows = |range: Range<usize>| range.flat_map(row).collect::<Vec<u8>>();
-        let weights = store(vec![
-            ("qkv", fused.clone()),
-            ("g0", f32_entry(vec![N / 2, K], 2)),
-            ("g1", f32_entry(vec![N / 2, K], 3)),
-        ]);
-        let mut gate = Vec::new();
-        for key in ["g0", "g1"] {
-            let Some(WeightEntry::Dense(part)) = weights.get(key) else {
-                unreachable!()
-            };
-            gate.extend_from_slice(part.bytes().as_slice());
-        }
+        let weights = store(vec![("qkv", fused.clone())]);
         let row_range = |r: Range<usize>| WeightView::RowRange {
             key: "qkv".into(),
             rows: r,
@@ -6436,13 +6408,9 @@ mod weight_source_tests {
                 (id(Q), row_range(0..N)),
                 (id(KR), row_range(N..2 * N)),
                 (id(V), row_range(2 * N..3 * N)),
-                (
-                    id(GATE),
-                    WeightView::RowStack(vec![WeightKey::from("g0"), WeightKey::from("g1")]),
-                ),
             ],
         );
-        let g = projections(&[id(Q), id(KR), id(V), id(GATE)], &WeightFormats::default());
+        let g = projections(&[id(Q), id(KR), id(V)], &WeightFormats::default());
         let mut engine = Engine::new(Recorder::default());
         let program = compile(&engine, &g);
         let exe = engine
@@ -6454,14 +6422,13 @@ mod weight_source_tests {
             ("q", rows(0..N)),
             ("k", rows(N..2 * N)),
             ("v", rows(2 * N..3 * N)),
-            ("gate", gate),
         ] {
             assert!(
                 writes.contains(&want.as_slice()),
                 "{label}: no upload holds its stored rows"
             );
         }
-        assert_eq!(weight_allocations(&engine), 4);
+        assert_eq!(weight_allocations(&engine), 3);
         assert_size_only_matches_bytes(&weights, &mapped, &g);
     }
 
@@ -6674,8 +6641,8 @@ mod weight_source_tests {
     }
 
     /// The packed half of the row-view bytes: a fused Q8_0 `[3N, K]` payload viewed as Q/K/V by
-    /// `RowRange` uploads whole block rows (`K / 32` blocks of 34 bytes per row), and a two-part
-    /// `RowStack` the parts back to back, each as the packed source's `u32` words.
+    /// `RowRange` uploads whole block rows (`K / 32` blocks of 34 bytes per row), each as the packed
+    /// source's `u32` words.
     ///
     /// Mutation: in `WeightBinder::span`, compute a packed row range's byte offset from element rows
     /// (`rows.start * K`) instead of block rows (`rows.start * row_bytes`); K and V upload the wrong
@@ -6684,10 +6651,6 @@ mod weight_source_tests {
     fn packed_row_views_upload_whole_block_rows() {
         let fused =
             poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [3 * N, K], 7);
-        let parts = [
-            poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [N / 2, K], 8),
-            poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [N / 2, K], 9),
-        ];
         let blocks = fused.bytes(SourceRole::Blocks).to_vec();
         let row_bytes = blocks.len() / (3 * N);
         let words = |bytes: &[u8]| -> Vec<u8> {
@@ -6697,19 +6660,8 @@ mod weight_source_tests {
                 .collect()
         };
         let rows = |r: Range<usize>| words(&blocks[r.start * row_bytes..r.end * row_bytes]);
-        let gate = words(
-            &[
-                parts[0].bytes(SourceRole::Blocks),
-                parts[1].bytes(SourceRole::Blocks),
-            ]
-            .concat(),
-        );
         let packed = |payload: &PackedPayload| WeightEntry::Packed(Arc::new(payload.clone()));
-        let weights = store(vec![
-            ("qkv", packed(&fused)),
-            ("g0", packed(&parts[0])),
-            ("g1", packed(&parts[1])),
-        ]);
+        let weights = store(vec![("qkv", packed(&fused))]);
         let row_range = |r: Range<usize>| WeightView::RowRange {
             key: "qkv".into(),
             rows: r,
@@ -6720,14 +6672,10 @@ mod weight_source_tests {
                 (id(Q), row_range(0..N)),
                 (id(KR), row_range(N..2 * N)),
                 (id(V), row_range(2 * N..3 * N)),
-                (
-                    id(GATE),
-                    WeightView::RowStack(vec![WeightKey::from("g0"), WeightKey::from("g1")]),
-                ),
             ],
         );
         let g = projections(
-            &[id(Q), id(KR), id(V), id(GATE)],
+            &[id(Q), id(KR), id(V)],
             &WeightFormats::from_weight_map(&mapped),
         );
         let mut engine = Engine::new(Recorder::default());
@@ -6736,8 +6684,8 @@ mod weight_source_tests {
             .load_weights(Arc::clone(&weights), Arc::clone(&mapped))
             .unwrap();
         engine.add_entry(exe, &program).unwrap();
-        // Golden, recorded from the per-candidate full-load path at 79bbd35479: Q, K, V and the stacked gate
-        // are four Q8_0 sources of four 34-byte block rows, 136 bytes = 34 words + 1 pad word each.
+        // Golden, recorded from the per-candidate full-load path at 79bbd35479: Q, K and V
+        // are three Q8_0 sources of four 34-byte block rows, 136 bytes = 34 words + 1 pad word each.
         let weight_elems: Vec<usize> = engine
             .device()
             .allocations
@@ -6745,13 +6693,12 @@ mod weight_source_tests {
             .filter(|a| a.0 == BufferRole::Weight)
             .map(|a| a.2)
             .collect();
-        assert_eq!(weight_elems, [35, 35, 35, 35]);
+        assert_eq!(weight_elems, [35, 35, 35]);
         let writes = written(&engine);
         for (label, want) in [
             ("q", rows(0..N)),
             ("k", rows(N..2 * N)),
             ("v", rows(2 * N..3 * N)),
-            ("gate", gate),
         ] {
             // The device buffer is zero-filled by allocation, so an upload writes the stored rows and
             // leaves the transport's zero guard word to the allocation: the bytes written followed by
@@ -6897,8 +6844,7 @@ mod weight_source_tests {
         engine.step(exe, entry, &inputs, &mut NoSync).unwrap();
     }
 
-    /// The binder fills a hosted gather from the step's tokens and the map's embed view - here a two-part
-    /// `RowStack`, so a token past the first part reads the second - with the rows as STORED: a dense table's
+    /// The binder fills a hosted gather from the step's tokens and the map's embed view, with the rows as STORED: a dense table's
     /// rows as the checkpoint holds them, a Q8_0 table's raw block rows as `u32` words (SC-006: the host
     /// decodes nothing; the device graph does).
     ///
@@ -6908,20 +6854,16 @@ mod weight_source_tests {
     fn a_hosted_gather_is_filled_with_the_stored_rows_of_the_ids() {
         let embed = WeightId::model(WeightRole::Embed);
         let ids = [5, 0, 3, 5];
-        let dense = [f32_entry(vec![3, K], 1), f32_entry(vec![3, K], 2)];
-        let packed = [
-            poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [3, K], 3),
-            poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [3, K], 4),
-        ];
-        let packed_entries = packed
-            .iter()
-            .map(|payload| WeightEntry::Packed(Arc::new(payload.clone())))
-            .collect::<Vec<_>>();
-        for (label, parts) in [("dense", dense.to_vec()), ("q8_0", packed_entries)] {
+        let packed =
+            poot_quant::test_support::packed::random_payload(WeightFormat::Q8_0, [6, K], 3);
+        for (label, table) in [
+            ("dense", f32_entry(vec![6, K], 1)),
+            ("q8_0", WeightEntry::Packed(Arc::new(packed))),
+        ] {
             // The stored bytes of row `token`, as the entry holds them.
             let row = |token: i32| -> Vec<u8> {
-                let (part, row) = (token as usize / 3, token as usize % 3);
-                match &parts[part] {
+                let row = token as usize;
+                match &table {
                     WeightEntry::Dense(d) => {
                         d.bytes().as_slice()[row * K * 4..(row + 1) * K * 4].to_vec()
                     }
@@ -6933,13 +6875,10 @@ mod weight_source_tests {
             };
             let mut want: Vec<u8> = ids.iter().flat_map(|&t| row(t)).collect();
             want.resize(want.len().next_multiple_of(4), 0);
-            let weights = store(vec![("e0", parts[0].clone()), ("e1", parts[1].clone())]);
+            let weights = store(vec![("e", table.clone())]);
             let mapped = map(
                 &weights,
-                vec![(
-                    embed,
-                    WeightView::RowStack(vec![WeightKey::from("e0"), WeightKey::from("e1")]),
-                )],
+                vec![(embed, WeightView::Stored(WeightKey::from("e")))],
             );
             let (mut engine, program) = if label == "dense" {
                 hosted_embed(6, ids.len())
@@ -8689,8 +8628,8 @@ mod weight_source_tests {
             writes.contains(&map_bytes.as_slice()),
             "the map was written"
         );
-        assert_eq!(engine.stats().pool_rows_written, 1);
-        assert_eq!(engine.stats().pool_refill_bytes, per_expert as u64);
+        assert_eq!(engine.stats().pool_refill.rows_written, 1);
+        assert_eq!(engine.stats().pool_refill.bytes, per_expert as u64);
     }
 
     /// The routed fixture loaded over one mapped file, and its first step's host (one refill of expert 4 into

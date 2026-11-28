@@ -9,11 +9,11 @@ use crate::model::{LogitRows, Model, StepShape, StepSpec};
 use crate::registry::{RawConfig, Registry};
 use poot_graph_ir::Graph;
 use poot_graph_plan::{WeightFormats, bind_packed_weights};
-use poot_quant::format::WeightFormat;
+use poot_quant::format::{Storage, WeightFormat};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
-use poot_quant::{PackedPayload, StoredBytes};
+use poot_quant::{PackedPayload, PackedWeight, SourceRole, StoredBytes};
 use poot_tensor::DType;
-use poot_weights::{AttnRole, FfnRole, WeightMap, WeightRole, WeightView};
+use poot_weights::{AttnRole, WeightMap, WeightRole, WeightView};
 
 /// A qwen2 checkpoint's dimensions.
 #[derive(Clone, Copy, Debug)]
@@ -183,25 +183,6 @@ pub fn qwen2(dims: Qwen2Dims, projections: Projections, embed: DType) -> MappedM
     }
 }
 
-/// `entry`'s leading-axis rows `rows`, as a store entry of its own.
-fn rows_of(entry: &WeightEntry, rows: std::ops::Range<usize>) -> WeightEntry {
-    match entry {
-        WeightEntry::Dense(d) => {
-            let row_bytes = d.bytes().len() / d.shape()[0];
-            let mut shape = d.shape().to_vec();
-            shape[0] = rows.len();
-            let bytes = &d.bytes().as_slice()[rows.start * row_bytes..rows.end * row_bytes];
-            WeightEntry::Dense(
-                DenseWeight::try_new(d.dtype(), shape, StoredBytes::from(bytes.to_vec())).unwrap(),
-            )
-        }
-        WeightEntry::Packed(p) => {
-            let rows: Vec<usize> = rows.collect();
-            WeightEntry::Packed(Arc::new(PackedPayload::gather_rows(&[p], &rows).unwrap()))
-        }
-    }
-}
-
 /// `parts` stacked along the leading axis, as one store entry.
 fn stacked(parts: &[&WeightEntry]) -> WeightEntry {
     match parts[0] {
@@ -228,14 +209,34 @@ fn stacked(parts: &[&WeightEntry]) -> WeightEntry {
                     WeightEntry::Dense(_) => panic!("mixed parts"),
                 })
                 .collect();
-            WeightEntry::Packed(Arc::new(PackedPayload::concat_rows(&payloads).unwrap()))
+            WeightEntry::Packed(Arc::new(stacked_payload(&payloads)))
         }
     }
 }
 
+/// `parts` (one format and `K`, whole row blocks) stacked along `out`, byte for byte: a block format's stored rows
+/// in order, a planar format's source tensors back to back.
+fn stacked_payload(parts: &[&PackedPayload]) -> PackedPayload {
+    let first = parts[0].weight();
+    let rows: usize = parts.iter().map(|part| part.weight().shape()[0]).sum();
+    let Storage::Planar(layout) = first.format().descriptor().storage else {
+        return PackedPayload::gather_rows(parts, &(0..rows).collect::<Vec<_>>()).unwrap();
+    };
+    let weight = PackedWeight::try_new(first.format(), [rows, first.shape()[1]]).unwrap();
+    let sources: Vec<(SourceRole, StoredBytes)> = layout
+        .operands
+        .iter()
+        .map(|operand| {
+            let role = SourceRole::Planar(operand.role);
+            let bytes: Vec<&[u8]> = parts.iter().map(|part| part.bytes(role)).collect();
+            (role, StoredBytes::from(bytes.concat()))
+        })
+        .collect();
+    PackedPayload::try_new(weight, sources).unwrap()
+}
+
 /// `m`'s weights re-stored the way a fused checkpoint holds them: each layer's Q, K and V in one
-/// `[q + 2 kv, hidden]` entry viewed by `RowRange`, and its gate projection as two half-row
-/// entries viewed by a two-part `RowStack`. The separately stored entries are gone from the store,
+/// `[q + 2 kv, hidden]` entry viewed by `RowRange`. The separately stored entries are gone from the store,
 /// so the views are the only way to reach those bytes. Every handle equals `m`'s.
 pub fn fused(m: &MappedModel) -> (Arc<WeightStore>, Arc<WeightMap>) {
     let stored = |view: &WeightView| -> WeightKey {
@@ -279,20 +280,6 @@ pub fn fused(m: &MappedModel) -> (Arc<WeightStore>, Arc<WeightMap>) {
                     key: format!("model.layers.{l}.self_attn.qkv_proj").into(),
                     rows: start..start + row_count(role),
                 }
-            }
-            (Some(l), WeightRole::Ffn(FfnRole::Gate)) => {
-                let key = stored(view);
-                let entry = m.store.get(key.as_str()).unwrap();
-                let half = entry.shape()[0] / 2;
-                let parts = [0..half, half..entry.shape()[0]];
-                let keys: Vec<WeightKey> = (0..2)
-                    .map(|i| WeightKey::from(format!("model.layers.{l}.mlp.gate_proj.part{i}")))
-                    .collect();
-                for (k, rows) in keys.iter().zip(parts) {
-                    added.push((k.as_str().to_string(), rows_of(entry, rows)));
-                }
-                replaced.push(key);
-                WeightView::RowStack(keys)
             }
             _ => view.clone(),
         };

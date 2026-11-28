@@ -153,6 +153,7 @@ pub struct DeviceCounters {
     pub dispatches: u64,
     /// Peer copies this device issued as the sender.
     pub transfers: u64,
+    #[cfg(any(test, feature = "test-support"))]
     /// The device runtime's own counters of what it created and launched.
     pub native: NativeCounters,
 }
@@ -284,6 +285,7 @@ impl<D: Device + Collectives> Coordinator<D> {
                 launches: 0,
                 dispatches: 0,
                 transfers: 0,
+                #[cfg(any(test, feature = "test-support"))]
                 native: NativeCounters::default(),
             })
             .collect();
@@ -308,8 +310,9 @@ impl<D: Device + Collectives> Coordinator<D> {
                 .counters
                 .iter()
                 .zip(&self.engines)
-                .map(|(counters, engine)| DeviceCounters {
-                    native: engine.device().native_counters(),
+                .map(|(counters, _engine)| DeviceCounters {
+                    #[cfg(any(test, feature = "test-support"))]
+                    native: _engine.device().native_counters(),
                     ..*counters
                 })
                 .collect(),

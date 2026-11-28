@@ -29,7 +29,7 @@ pub(crate) fn unary_f32(op: UnOp, x: &HostTensor) -> Result<HostTensor, EvalErro
             // accuracy.
             UnOp::Tanh => libm::tanhf(v),
             UnOp::Erf => libm::erff(v),
-            UnOp::Not | UnOp::Clz => unreachable!("I32-only unary ops are evaluated through ints"),
+            UnOp::Not => unreachable!("I32-only unary ops are evaluated through ints"),
         })
         .collect();
     Ok(HostTensor::f32(x.shape().to_vec(), data))
@@ -132,12 +132,11 @@ fn i32_div_refused() -> EvalError {
     EvalError::unsupported("binary", "I32 Binary(Div) has no total exact semantics")
 }
 
-/// The I32 `Unary` word: bitwise `Not` and `Clz` (leading zeros of the u32 pattern). Float unaries
+/// The I32 `Unary` word: bitwise `Not`. Float unaries
 /// have no I32 meaning and are refused.
 pub(crate) fn unary_i32_word(op: UnOp, value: i32) -> Result<i32, EvalError> {
     match op {
         UnOp::Not => Ok(!value),
-        UnOp::Clz => Ok((value as u32).leading_zeros() as i32),
         _ => Err(EvalError::unsupported(
             "unary",
             format!("I32 Unary({op:?}) has no integer semantics"),

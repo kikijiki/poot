@@ -65,6 +65,12 @@ just test          # model-free tests: no GPU, no checkpoint
 cargo run -p poot-llm --release --features cli --bin poot -- generate -m /path/to/checkpoint -p "The capital of France is" -n 16
 ```
 
+`just test` also needs `podman` and a local CUDA toolkit image, about 8.2 GB on disk. It runs NVIDIA's `ptxas` from the image, with no GPU, and fails without it. Pull it once:
+
+```
+podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
+```
+
 `poot generate` takes the flags of llama.cpp's `llama-cli` where poot has the capability.
 
 - **Model and prompt.**

@@ -6,7 +6,7 @@
 //! `PackedPayload::try_new_deferred` run the content check at construction.
 
 use poot_load::LoadError;
-use poot_load::gguf::{GgufIndex, IdentityNames, read_gguf, write_gguf};
+use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_quant::format::{Storage, WeightFormat};
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_quant::{PackedWeightError, PayloadReadError, SourceRole, StoredBytes};
@@ -27,7 +27,7 @@ fn blocks(format: WeightFormat, out: usize, k: usize, fill: u8) -> Vec<u8> {
 fn load(bytes: Vec<u8>) -> Result<WeightStore, LoadError> {
     let file = StoredBytes::from(bytes);
     let index = GgufIndex::parse(&file).unwrap();
-    read_gguf(&index, &IdentityNames)
+    read_gguf(&index)
 }
 
 fn stored(store: &WeightStore, key: &str) -> Vec<u8> {

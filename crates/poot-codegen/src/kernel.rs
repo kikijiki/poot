@@ -75,8 +75,7 @@ pub enum KernelCode {
 
 impl KernelCode {
     /// Decode little-endian SPIR-V bytes into [`KernelCode::SpirvWords`]: the one decode every SPIR-V
-    /// caller uses (`poot-codegen`'s `kernel_handle`, the `#[kernel]` host wrapper), instead of each
-    /// repeating the `chunks_exact(4)` conversion.
+    /// caller uses, instead of each repeating the `chunks_exact(4)` conversion.
     ///
     /// # Panics
     ///

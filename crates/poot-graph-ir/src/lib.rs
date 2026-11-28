@@ -42,13 +42,16 @@ pub mod weight_ref;
 pub use budget::{AllocationSite, Attempted, BudgetResource, TraceBudgetExceeded, TraceLimits};
 #[cfg(any(test, feature = "test-support"))]
 pub use budget::{Charged, Ledger, LedgerEvent, Reservation};
-pub use builder::{Builder, LayerScope, Outputs, ScanResult, Traced, WitnessDeclaration};
 #[cfg(any(test, feature = "test-support"))]
-pub use builder::{BuilderAppendAccounting, BuilderAppendPlan, PreparedBuilderAppend};
+pub use builder::append::{
+    AppendError, BuilderAppendAccounting, BuilderAppendPlan, BuilderValueNamespace,
+    PreparedBuilderAppend, StagedSite,
+};
+pub use builder::{Builder, LayerScope, Outputs, ScanResult, Traced, WitnessDeclaration};
 pub use computed_table::{ConstTable, TableConst};
 pub use error::{
-    BuilderCollection, BuilderError, BuilderValueNamespace, FusedOperandReason,
-    GraphValidationError, Requirement, ScanReason, ShapeError, SideOutputReason,
+    BuilderCollection, BuilderError, FusedOperandReason, GraphValidationError, Requirement,
+    ScanReason, ShapeError, SideOutputReason,
 };
 pub use graph::{
     BoundaryId, ComputedConst, EditError, Eqn, ExecutionValidationFailure, Export, Graph,

@@ -4,27 +4,9 @@ use crate::bindings::{
     hsa_queue_t, hsa_status_t,
 };
 use crate::context::{DevicePoison, PoisonState};
-use crate::{DeviceFault, HsaStatus, QueueHostLink, QueueRingMemory, RocmError, bindings, ffi};
+use crate::{DeviceFault, HsaStatus, RocmError, bindings, ffi};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock, Weak};
-
-/// Immutable purpose of the context's sole HSA queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueRole {
-    /// The production queue: an ordinary MULTI queue whose packet ring lives in system memory.
-    SystemMemoryRing,
-    /// Receipt-only ordinary queue with a forced PCIe device-memory ring.
-    PcieDeviceRingReceipt,
-}
-
-/// Authoritative creation route for the packet ring, independent of the HSA queue type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QueueRingProvenance {
-    /// ROCr's ordinary queue creator with `HSA_ALLOCATE_QUEUE_DEV_MEM` unset: a system-memory ring.
-    OrdinarySystemMemory,
-    /// Card 333's receipt-only ordinary queue with the device-memory-ring override enabled.
-    PcieDeviceMemoryReceipt,
-}
+use std::sync::{Mutex, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QueueRequest {
@@ -53,74 +35,14 @@ pub(crate) struct QueueLayout {
     pub id: u64,
 }
 
-/// Authoritative packet-ring facts for the production queue creator. ROCr's ordinary queue creator
-/// allocates the ring in system memory unless `HSA_ALLOCATE_QUEUE_DEV_MEM` is set, which
-/// [`validate_queue_plan_provenance`] refuses for this plan; do not substitute device-memory or
-/// coherent-device facts without changing that creator.
-fn system_memory_ring_publication_facts() -> (Option<QueueRingMemory>, Option<QueueHostLink>) {
-    (Some(QueueRingMemory::HostCoherent), None)
-}
-
-pub(crate) static DEVICE_RING_OVERRIDE_AT_FIRST_HSA_LOAD: OnceLock<bool> = OnceLock::new();
-
-pub(crate) fn validate_queue_plan_provenance(
-    plan: QueueCreationPlan,
-    override_at_load: bool,
-    override_now: bool,
-) -> Result<(), RocmError> {
-    let valid = match plan {
-        QueueCreationPlan::SystemMemoryRing => !override_at_load && !override_now,
-        QueueCreationPlan::PcieDeviceMemoryRingReceipt => override_at_load && override_now,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(RocmError::QueueRingProvenanceConflict {
-            role: plan.role(),
-            override_at_load,
-            override_now,
-        })
-    }
-}
-
-/// Queue creation plan for [`RocmContext`] construction.
-///
-/// Production creates an ordinary MULTI queue with a system-memory ring. The PCIe device-ring variant
-/// is receipt-only: it requests ROCr's `HSA_ALLOCATE_QUEUE_DEV_MEM` path and creates the same kind of
-/// queue with the ring in device memory, without Card 276's MULTI admission or pooled-MoE policy.
-/// Both pass an error callback, so a queue fault is recorded instead of aborting the process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueueCreationPlan {
-    SystemMemoryRing,
-    PcieDeviceMemoryRingReceipt,
-}
-
-impl QueueCreationPlan {
-    pub(crate) const fn role(self) -> QueueRole {
-        match self {
-            Self::SystemMemoryRing => QueueRole::SystemMemoryRing,
-            Self::PcieDeviceMemoryRingReceipt => QueueRole::PcieDeviceRingReceipt,
-        }
-    }
-
-    /// The ring memory and host link this plan's queue is created with: the facts
-    /// `QueuePublication::validate` turns into the publication contract. One owner for both plans, so a
-    /// creation arm cannot spell its own.
-    pub(crate) fn publication_facts(self) -> (Option<QueueRingMemory>, Option<QueueHostLink>) {
-        match self {
-            Self::SystemMemoryRing => system_memory_ring_publication_facts(),
-            Self::PcieDeviceMemoryRingReceipt => (
-                Some(QueueRingMemory::DeviceMemory),
-                Some(QueueHostLink::Pcie),
-            ),
-        }
-    }
-
-    pub(crate) const fn provenance(self) -> QueueRingProvenance {
-        match self {
-            Self::SystemMemoryRing => QueueRingProvenance::OrdinarySystemMemory,
-            Self::PcieDeviceMemoryRingReceipt => QueueRingProvenance::PcieDeviceMemoryReceipt,
-        }
+/// Refuse a process launched with `HSA_ALLOCATE_QUEUE_DEV_MEM` set to anything. ROCr's ordinary queue
+/// creator allocates the packet ring in host-coherent system memory only while the variable is unset;
+/// [`crate::publication`] has no ordering for a ring in device memory. `launched_with` is what the
+/// process edge reported ([`crate::RocmContextOptions::device_ring_override`]).
+pub(crate) fn refuse_device_memory_ring(launched_with: Option<bool>) -> Result<(), RocmError> {
+    match launched_with {
+        None => Ok(()),
+        Some(_) => Err(RocmError::DeviceMemoryRing),
     }
 }
 

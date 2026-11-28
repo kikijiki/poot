@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use poot_graph_ir::Storage;
 use poot_target::TargetId;
 
-use crate::dtype_widen::{Bf16ConstLane, bf16_const_lane};
+use crate::passes::dtype_widen::{Bf16ConstLane, bf16_const_lane};
 use crate::passes::{KvExtent, kv_extents};
 use crate::{
     Capability, Plan, PlanError, ScratchId, Sink, Source, StorageGap, Target, compute_views,
@@ -488,11 +488,7 @@ mod value_storage_tests {
             .constant("w", TensorType::new(vec![32, 32], w_dtype))
             .unwrap();
         let wt = b.transpose(w, vec![1, 0]).unwrap();
-        let mm = if a_dtype == w_dtype {
-            b.matmul_f32_accumulate(a, wt).unwrap()
-        } else {
-            b.matmul(a, wt).unwrap()
-        };
+        let mm = b.matmul(a, wt).unwrap();
         b.finish(mm).unwrap()
     }
 
@@ -1001,7 +997,8 @@ mod value_storage_tests {
             gathered
         };
         (
-            crate::dtype_widen::fold_dense_bf16_row_gathers(&b.finish(out).unwrap()).unwrap(),
+            crate::passes::dtype_widen::fold_dense_bf16_row_gathers(&b.finish(out).unwrap())
+                .unwrap(),
             table.id(),
         )
     }

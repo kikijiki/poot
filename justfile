@@ -132,13 +132,19 @@ bench-record backend model='qwen3-0.6b' scenario='decode-128':
         python3 benchmarks/harness/bench.py run --framework poot --model {{model}} --scenario {{scenario}} \
         --models-dir {{models_dir}} --repeats 5 --hold-locks
 
-# Fail when a test runs in no lane. A test is covered when it is model-free or real-dims (the model-free lane), a
-# checkpoint test (a row of scripts/required-checkpoint-cases.txt, run by the `test-checkpoint*` recipes), or matched by one of the
-# selections above; a device test or a test of a package outside the inventory that matches none is the gap this
-# gate exists to close (card 1058: 155 of 239 poot-wgpu-device tests once ran nowhere).
+# Fail when a test runs in no lane, or when a device lane runs a row its case lists do not classify. A test is covered
+# when it is model-free or real-dims (the model-free lane), a checkpoint test (a row of
+# scripts/required-checkpoint-cases.txt, run by the `test-checkpoint*` recipes), or run by one of the device lanes
+# below; a device test or a test of a package outside the inventory that none runs is the gap this gate exists to close
+# (card 1058: 155 of 239 poot-wgpu-device tests once ran nowhere). Each `<lane>=<arguments>` is the lane recipe's own
+# nextest selection, so the gate lists what the lane would run and compares it with the lane's required, unlisted and
+# parked lists without the lane's hardware (card 1658). Every device lane with a list in scripts/required-device-cases
+# must be named here (the `checkpoint-*` lanes select their lists' rows by name).
 test-lane-coverage:
     scripts/check-lane-coverage.py --self-test
-    scripts/check-lane-coverage.py '{{wgpu_selection}}' '{{vulkan_selection}}' '{{rocm_selection}}' '{{ptx_selection}}' '{{ptx_multi_device_selection}}' '{{kernels_selection}}' '{{npu_selection}}'
+    scripts/check-lane-coverage.py wgpu={{quote(wgpu_lane)}} kernels={{quote(kernels_lane)}} vulkan={{quote(vulkan_lane)}} \
+        rocm={{quote(rocm_lane)}} ptx={{quote(ptx_lane)}} ptx-2gpu={{quote(ptx_2gpu_lane)}} ptx-4gpu={{quote(ptx_4gpu_lane)}} \
+        npu={{quote(npu_lane)}} vpu={{quote(vpu_lane)}} l0={{quote(l0_lane)}}
 
 # The add-a-model standing test (ADR-0104 rule 3), host half: a family defined inside the test (a config type, a
 # checkpoint-name table, a `StandardFamily` over the shared wrapper) registers with `Registry::builtin_plus`,
@@ -449,17 +455,18 @@ test-npu-toolchain:
     scripts/check-required-cases.py check npu-toolchain {{results}}/lane-npu-toolchain/results.xml || status=$?; \
     exit $status
 
-# Device-lane selection. Each lane's nextest filterset is defined once, here, and used twice: by the lane
-# recipe, and by `test-lane-coverage`, which fails when a device test (or any test of a package the
-# model-free lane excludes) matches none of them. Select a device crate by `package(...)`, never by listing its
-# test binaries: a binary added later is then selected without anyone remembering to list it. The kernels lane
-# runs its two packages whole, so it has no filter.
+# Device-lane selection. Each lane's nextest filterset is defined once, here, and so are the lane's selection
+# arguments (`<lane>_lane` below: packages, features, `--run-ignored` and the filterset), used twice: by the lane
+# recipe, and by `test-lane-coverage`, which fails when a device test (or any test of a package the model-free lane
+# excludes) runs in no lane, and when a lane runs a row its case lists do not classify. Select a device crate by
+# `package(...)`, never by listing its test binaries: a binary added later is then selected without anyone
+# remembering to list it.
 # A `package(...)` selection also runs that package's model-free tests (poot-wgpu-runtime, poot-rocm-runtime), which
 # `just test` runs too: the repeat is harmless and costs seconds.
-wgpu_selection := 'package(poot-wgpu-runtime) | (binary_id(=poot-llm) & test(/^driver::(device_tests|step::mtp_tests)::[a-z_0-9]+_wgpu$/)) | (binary_id(=poot-llm::add_a_model) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_deepseek3) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_qwen3moe) & test(/_wgpu$/)) | (binary_id(=poot-llm::beam) & test(/_wgpu$/)) | (binary_id(=poot-llm::timed_executor) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_gemma4) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_qwen3next) & test(/_wgpu$/)) | (binary_id(=poot-llm::recurrent_snapshot_cost) & test(/_wgpu$/)) | (binary_id(=poot-llm::speculate) & test(/_wgpu$/)) | (binary_id(=poot-llm::speculate_recurrent) & test(/_wgpu$/)) | (binary_id(=poot-llm::staged_timing) & test(/_wgpu$/)) | binary_id(=poot-executor) | binary_id(=poot-executor::cr30_lifecycle) | binary_id(=poot-executor::staged_pipeline) | package(poot-wgpu-device) | binary_id(=poot-llm::wgpu_qwen2) | binary_id(=poot-llm::wgpu_gemma2) | binary_id(=poot-llm::wgpu_executor_contract) | binary_id(=poot-llm::wgpu_weight_map_binding) | binary_id(=poot-llm::wgpu_parity_models) | binary_id(=poot-llm::wgpu_staged_pipeline) | binary_id(=poot-serve::bounded_drain_production) | (binary_id(=poot-serve::served_loop) & test(/_wgpu$/)) | (binary_id(=poot-serve::bin/poot-serve) & test(/^tests::lifecycle::device::[a-z_0-9]+_wgpu$/)) | (binary_id(=poot-serve::served_groups) & test(/_wgpu$/)) | test(/^prefill_kv_shared_pool_matches_contiguous$/) | test(/^qwen2_decode_gpu_matches_cpu$/)'
+wgpu_selection := 'package(poot-wgpu-runtime) | (binary_id(=poot-llm) & test(/^driver::(device_tests|step::mtp_tests)::[a-z_0-9]+_wgpu$/)) | (binary_id(=poot-llm::add_a_model) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_deepseek3) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_qwen3moe) & test(/_wgpu$/)) | (binary_id(=poot-llm::timed_executor) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_gemma4) & test(/_wgpu$/)) | (binary_id(=poot-llm::pooled_qwen3next) & test(/_wgpu$/)) | (binary_id(=poot-llm::recurrent_snapshot_cost) & test(/_wgpu$/)) | (binary_id(=poot-llm::speculate) & test(/_wgpu$/)) | (binary_id(=poot-llm::speculate_recurrent) & test(/_wgpu$/)) | (binary_id(=poot-llm::staged_timing) & test(/_wgpu$/)) | binary_id(=poot-executor) | binary_id(=poot-executor::cr30_lifecycle) | binary_id(=poot-executor::staged_pipeline) | package(poot-wgpu-device) | binary_id(=poot-llm::wgpu_qwen2) | binary_id(=poot-llm::wgpu_gemma2) | binary_id(=poot-llm::wgpu_executor_contract) | binary_id(=poot-llm::wgpu_weight_map_binding) | binary_id(=poot-llm::wgpu_parity_models) | binary_id(=poot-llm::wgpu_staged_pipeline) | binary_id(=poot-serve::bounded_drain_production) | (binary_id(=poot-serve::served_loop) & test(/_wgpu$/)) | (binary_id(=poot-serve::bin/poot-serve) & test(/^tests::lifecycle::device::[a-z_0-9]+_wgpu$/)) | (binary_id(=poot-serve::served_groups) & test(/_wgpu$/)) | test(/^prefill_kv_shared_pool_matches_contiguous$/) | test(/^qwen2_decode_gpu_matches_cpu$/)'
 vulkan_selection := 'package(poot-vulkan-runtime) | package(poot-vulkan-device) | (binary_id(=poot-llm) & test(/^driver::device_tests::(recorded_[a-z_0-9]+|chunked_prefill_matches_one_shot_[a-z_0-9]+|attached_device_limit_refuses_an_oversized_constant)_vulkan$/)) | binary_id(=poot-llm::vulkan_generate) | binary_id(=poot-llm::vulkan_cross_backend) | binary_id(=poot-llm::vulkan_parity_models) | (binary_id(=poot-serve::served_groups) & test(/_vulkan$/)) | (binary_id(=poot-serve::served_loop) & test(/_vulkan$/))'
-rocm_selection := 'package(poot-rocm-runtime) | (binary_id(=poot-llm) & test(/^driver::(device_tests|step::mtp_tests)::[a-z_0-9]+_rocm$/)) | (binary_id(=poot-llm::add_a_model) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_deepseek3) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_qwen3moe) & test(/_rocm$/)) | package(poot-rocm-device) | binary_id(=poot-llm::rocm_executor_contract) | binary_id(=poot-llm::rocm_executor_coverage) | binary_id(=poot-llm::rocm_routed_prefill_unguarded) | binary_id(=poot-llm::rocm_parity_models) | binary_id(=poot-llm::rocm_staged_pipeline) | binary_id(=poot-llm::rocm_weight_map_binding) | (binary_id(=poot-llm::beam) & test(/_rocm$/)) | (binary_id(=poot-llm::timed_executor) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_gemma4) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_qwen3next) & test(/_rocm$/)) | (binary_id(=poot-llm::recurrent_snapshot_cost) & test(/_rocm$/)) | (binary_id(=poot-llm::speculate) & test(/_rocm$/)) | (binary_id(=poot-llm::speculate_recurrent) & test(/_rocm$/)) | binary_id(=poot-llm::rocm_batched_decode_plan_classify) | (binary_id(=poot-serve::served_loop) & test(/_rocm$/)) | (binary_id(=poot-serve::bin/poot-serve) & test(/^tests::lifecycle::device::[a-z_0-9]+_rocm$/)) | (binary_id(=poot-serve::served_groups) & test(/_rocm$/))'
-ptx_single_device_rows := '(binary_id(=poot-llm) & test(/^driver::(device_tests|step::mtp_tests)::[a-z_0-9]+_ptx$/)) | (binary_id(=poot-llm::add_a_model) & test(/_ptx$/)) | (binary_id(=poot-llm::beam) & test(/_ptx$/)) | (binary_id(=poot-serve::bin/poot-serve) & test(/^tests::lifecycle::device::[a-z_0-9]+_ptx$/)) | (binary_id(=poot-llm::speculate) & test(/_ptx$/)) | (binary_id(=poot-llm::speculate_recurrent) & test(/_ptx$/)) | (binary_id(=poot-llm::staged_timing) & test(/_ptx$/)) | (binary_id(=poot-llm::timed_executor) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_deepseek3) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_qwen3moe) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_gemma4) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_qwen3next) & test(/_ptx$/)) | (binary_id(=poot-serve::served_groups) & test(/_ptx$/)) | package(poot-ptx-device) | binary_id(=poot-llm::ptx_gemma2_geglu) | binary_id(=poot-llm::ptx_sc_acceptance) | binary_id(=poot-llm::ptx_routed_prefill_unguarded) | binary_id(=poot-llm::ptx_parity_models) | binary_id(=poot-llm::ptx_staged_pipeline) | binary_id(=poot-llm::ptx_weight_map_binding) | package(poot-ptx-runtime)' + ' | (' + kernels_package_selection + ' & ' + ptx_named_rows + ')'
+rocm_selection := 'package(poot-rocm-runtime) | (binary_id(=poot-llm) & test(/^driver::(device_tests|step::mtp_tests)::[a-z_0-9]+_rocm$/)) | (binary_id(=poot-llm::add_a_model) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_deepseek3) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_qwen3moe) & test(/_rocm$/)) | package(poot-rocm-device) | binary_id(=poot-llm::rocm_executor_contract) | binary_id(=poot-llm::rocm_executor_coverage) | binary_id(=poot-llm::rocm_routed_prefill_unguarded) | binary_id(=poot-llm::rocm_parity_models) | binary_id(=poot-llm::rocm_staged_pipeline) | binary_id(=poot-llm::rocm_weight_map_binding) | (binary_id(=poot-llm::timed_executor) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_gemma4) & test(/_rocm$/)) | (binary_id(=poot-llm::pooled_qwen3next) & test(/_rocm$/)) | (binary_id(=poot-llm::recurrent_snapshot_cost) & test(/_rocm$/)) | (binary_id(=poot-llm::speculate) & test(/_rocm$/)) | (binary_id(=poot-llm::speculate_recurrent) & test(/_rocm$/)) | binary_id(=poot-llm::rocm_batched_decode_plan_classify) | (binary_id(=poot-serve::served_loop) & test(/_rocm$/)) | (binary_id(=poot-serve::bin/poot-serve) & test(/^tests::lifecycle::device::[a-z_0-9]+_rocm$/)) | (binary_id(=poot-serve::served_groups) & test(/_rocm$/))'
+ptx_single_device_rows := '(binary_id(=poot-llm) & test(/^driver::(device_tests|step::mtp_tests)::[a-z_0-9]+_ptx$/)) | (binary_id(=poot-llm::add_a_model) & test(/_ptx$/)) | (binary_id(=poot-serve::bin/poot-serve) & test(/^tests::lifecycle::device::[a-z_0-9]+_ptx$/)) | (binary_id(=poot-llm::speculate) & test(/_ptx$/)) | (binary_id(=poot-llm::speculate_recurrent) & test(/_ptx$/)) | (binary_id(=poot-llm::staged_timing) & test(/_ptx$/)) | (binary_id(=poot-llm::timed_executor) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_deepseek3) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_qwen3moe) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_gemma4) & test(/_ptx$/)) | (binary_id(=poot-llm::pooled_qwen3next) & test(/_ptx$/)) | (binary_id(=poot-serve::served_groups) & test(/_ptx$/)) | package(poot-ptx-device) | binary_id(=poot-llm::ptx_gemma2_geglu) | binary_id(=poot-llm::ptx_sc_acceptance) | binary_id(=poot-llm::ptx_routed_prefill_unguarded) | binary_id(=poot-llm::ptx_parity_models) | binary_id(=poot-llm::ptx_staged_pipeline) | binary_id(=poot-llm::ptx_weight_map_binding) | package(poot-ptx-runtime)' + ' | (' + kernels_package_selection + ' & ' + ptx_named_rows + ')'
 # The multi-device rows (two NVIDIA GPUs, and the four-way tensor-parallel row) live in three test binaries, and a
 # binary is the property that says how many devices a row needs: every row of one opens its devices through the
 # same `open_two` / `open_devices`. `test-device-ptx` excludes them (on a one-GPU machine they fail with `invalid
@@ -472,12 +479,33 @@ ptx_single_device_rows := '(binary_id(=poot-llm) & test(/^driver::(device_tests|
 # so a reviewer checks that a new `ptx.txt` row is a one-device row.
 ptx_multi_device_selection := 'binary_id(=poot-llm::ptx_multi_device_pipeline) | binary_id(=poot-llm::ptx_tensor_parallel) | binary_id(=poot-serve::served_multi_device)'
 ptx_selection := '(' + ptx_single_device_rows + ') & not (' + ptx_multi_device_selection + ')'
-# The kernels lane runs its two packages whole, less the rows that dispatch on an NVIDIA device: a row named
-# `*_on_ptx` skips on any other machine, and a skip is never a pass, so those rows belong to `test-device-ptx`.
+# The kernels lane runs what is left of its two packages: not the rows that dispatch on an NVIDIA device (a row named
+# `*_on_ptx` skips on any other machine, and a skip is never a pass, so those rows belong to `test-device-ptx`), and
+# not the rows the model-free lane runs (class `model-free` in the inventory; `kernels_lane` takes them out). A
+# model-free row touches no device, so a second run of it with one visible shows nothing the first did not
+# (card 1658); the model-free lane fails it if it skips.
 kernels_package_selection := '(package(pootc) | package(poot-kernelgen))'
 ptx_named_rows := 'test(/_on_ptx(_kquant)?$/)'
 kernels_selection := kernels_package_selection + ' & not ' + ptx_named_rows
 npu_selection := 'package(poot-npu) | package(poot-npu-rows)'
+l0_selection := 'binary_id(=poot-l0-runtime::npu_graph)'
+ptx_2gpu_selection := '(' + ptx_multi_device_selection + ') & not test(/four_way/)'
+ptx_4gpu_selection := '(' + ptx_multi_device_selection + ') & test(/four_way/)'
+
+# The lanes' nextest selection arguments, as shell words. Only what decides which rows run belongs here (`-p`,
+# `--features`, `--run-ignored`, `-E`): scripts/check-lane-coverage.py refuses any other flag.
+wgpu_lane := "-p poot-wgpu-device -p poot-executor -p poot-llm -p poot-wgpu-runtime -p poot-serve -E '" + wgpu_selection + "'"
+# The model-free rows come from the inventory when the shell expands the words; if the script fails, what is left is
+# `not ()`, which nextest refuses.
+kernels_lane := "-p pootc -p poot-kernelgen -E \"(" + kernels_selection + ") & not ($(scripts/check-lane-coverage.py --model-free-filter pootc poot-kernelgen))\""
+vulkan_lane := "-p poot-vulkan-runtime -p poot-vulkan-device -p poot-llm -p poot-serve -E '" + vulkan_selection + "'"
+rocm_lane := "-p poot-rocm-device -p poot-llm -p poot-rocm-runtime -p poot-serve -E '" + rocm_selection + "'"
+ptx_lane := "-p poot-ptx-device -p poot-ptx-runtime -p poot-kernelgen -p pootc -p poot-llm -p poot-serve -E '" + ptx_selection + "'"
+ptx_2gpu_lane := "-p poot-llm -p poot-serve -E '" + ptx_2gpu_selection + "'"
+ptx_4gpu_lane := "-p poot-llm -E '" + ptx_4gpu_selection + "'"
+npu_lane := "-p poot-npu --features poot-npu/xdna -E '" + npu_selection + "'"
+vpu_lane := "-p poot-npu -p poot-npu-rows --features poot-npu/vpu -E '" + npu_selection + "'"
+l0_lane := "-p poot-l0-runtime --run-ignored only -E '" + l0_selection + "'"
 
 # poot-bench-runner is a binary with no library target, so its host tests (inventory rows of the `isolated` policy,
 # class model-free) run in `test-bench-runner`.
@@ -499,8 +527,7 @@ test-device-wgpu:
     scripts/check-required-cases.py begin wgpu {{results}}/device-wgpu/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_WGPU \
-        {{nextest}} --profile device-wgpu -p poot-wgpu-device -p poot-executor -p poot-llm -p poot-wgpu-runtime -p poot-serve \
-        -E '{{wgpu_selection}}' || status=$?; \
+        {{nextest}} --profile device-wgpu {{wgpu_lane}} || status=$?; \
     scripts/check-required-cases.py check wgpu {{results}}/device-wgpu/results.xml || status=$?; \
     exit $status
 
@@ -508,13 +535,14 @@ test-device-wgpu:
 # poot-wgpu-device is excluded from it (gate_policy: every test dispatches on a wgpu device), so this lane is
 # where its required cases run.
 
-# kernel GPU suites (pootc dispatches, poot-kernelgen runs) on wgpu, device required, then the required-case gate
+# kernel GPU suites (pootc dispatches, poot-kernelgen runs; not the rows the model-free lane runs) on wgpu, device
+# required, then the required-case gate
 test-device-kernels:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin kernels {{results}}/device-kernels/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_WGPU \
-        {{nextest}} --profile device-kernels -p pootc -p poot-kernelgen --test-threads=1 -E '{{kernels_selection}}' || status=$?; \
+        {{nextest}} --profile device-kernels --test-threads=1 {{kernels_lane}} || status=$?; \
     scripts/check-required-cases.py check kernels {{results}}/device-kernels/results.xml || status=$?; \
     exit $status
 
@@ -526,8 +554,7 @@ test-device-vulkan:
     scripts/check-required-cases.py begin vulkan {{results}}/device-vulkan/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_VULKAN env POOT_VULKAN_VALIDATION=1 \
-        {{nextest}} --profile device-vulkan -p poot-vulkan-runtime -p poot-vulkan-device -p poot-llm -p poot-serve \
-        -E '{{vulkan_selection}}' || status=$?; \
+        {{nextest}} --profile device-vulkan {{vulkan_lane}} || status=$?; \
     scripts/check-required-cases.py check vulkan {{results}}/device-vulkan/results.xml || status=$?; \
     exit $status
 
@@ -539,8 +566,7 @@ test-device-rocm:
     scripts/check-required-cases.py begin rocm {{results}}/device-rocm/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_ROCM \
-        {{nextest}} --profile device-rocm -p poot-rocm-device -p poot-llm -p poot-rocm-runtime -p poot-serve \
-        -E '{{rocm_selection}}' || status=$?; \
+        {{nextest}} --profile device-rocm {{rocm_lane}} || status=$?; \
     scripts/with-required-backend.sh POOT_REQUIRE_ROCM cargo run -p poot-rocm-device --bin rocm-check -- --add || status=$?; \
     scripts/check-required-cases.py check rocm {{results}}/device-rocm/results.xml || status=$?; \
     exit $status
@@ -557,7 +583,7 @@ test-device-npu:
     scripts/check-required-cases.py begin npu {{results}}/device-npu/results.xml
     status=0; \
     nix develop .#npu -c scripts/with-required-backend.sh POOT_REQUIRE_NPU \
-        {{nextest}} --profile device-npu -p poot-npu --features xdna --test-threads=1 -E '{{npu_selection}}' || status=$?; \
+        {{nextest}} --profile device-npu --test-threads=1 {{npu_lane}} || status=$?; \
     scripts/check-required-cases.py check npu {{results}}/device-npu/results.xml || status=$?; \
     exit $status
 
@@ -573,7 +599,7 @@ test-device-vpu:
     status=0; \
     nix develop .#npu-intel -c scripts/with-required-backend.sh POOT_REQUIRE_INTEL_NPU \
         env POOT_REQUIRE_MODELS=1 \
-        {{nextest}} --profile device-vpu -p poot-npu -p poot-npu-rows --features poot-npu/vpu --test-threads=1 -E '{{npu_selection}}' || status=$?; \
+        {{nextest}} --profile device-vpu --test-threads=1 {{vpu_lane}} || status=$?; \
     scripts/check-required-cases.py check vpu {{results}}/device-vpu/results.xml || status=$?; \
     exit $status
 
@@ -585,8 +611,7 @@ test-device-l0:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin l0 {{results}}/device-l0/results.xml
     status=0; \
-    nix develop .#npu-intel -c cargo nextest run --profile device-l0 -p poot-l0-runtime --run-ignored only \
-        -E 'binary_id(=poot-l0-runtime::npu_graph)' || status=$?; \
+    nix develop .#npu-intel -c cargo nextest run --profile device-l0 {{l0_lane}} || status=$?; \
     scripts/check-required-cases.py check l0 {{results}}/device-l0/results.xml || status=$?; \
     exit $status
 
@@ -611,8 +636,7 @@ test-device-ptx:
     # fixture left by an earlier run can never satisfy it.
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_PTX \
-        {{nextest}} --profile device-ptx -p poot-ptx-device -p poot-ptx-runtime -p poot-kernelgen -p pootc -p poot-llm -p poot-serve \
-        -E '{{ptx_selection}}' || status=$?; \
+        {{nextest}} --profile device-ptx {{ptx_lane}} || status=$?; \
     stage=$(mktemp -d) && trap 'rm -rf -- "$stage"' EXIT && \
         POOT_PTX_STAGE_DIR="$stage" {{nextest}} -p poot-kernelgen -E 'binary_id(=poot-kernelgen) | binary_id(=poot-kernelgen::emit_nvptx)' && \
         scripts/with-required-backend.sh POOT_REQUIRE_PTX cargo run -p poot-ptx-device --bin ptx-check -- "$stage" || status=$?; \
@@ -634,7 +658,7 @@ test-device-ptx-2gpu:
     scripts/check-required-cases.py begin ptx-2gpu {{results}}/device-ptx-2gpu/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_PTX env POOT_REQUIRE_PTX_2GPU=1 \
-        {{nextest}} --profile device-ptx-2gpu -p poot-llm -p poot-serve -E '({{ptx_multi_device_selection}}) & not test(/four_way/)' || status=$?; \
+        {{nextest}} --profile device-ptx-2gpu {{ptx_2gpu_lane}} || status=$?; \
     scripts/check-required-cases.py check ptx-2gpu {{results}}/device-ptx-2gpu/results.xml || status=$?; \
     exit $status
 
@@ -645,7 +669,7 @@ test-device-ptx-4gpu:
     scripts/check-required-cases.py begin ptx-4gpu {{results}}/device-ptx-4gpu/results.xml
     status=0; \
     scripts/with-required-backend.sh POOT_REQUIRE_PTX env POOT_REQUIRE_PTX_4GPU=1 \
-        {{nextest}} --profile device-ptx-4gpu -p poot-llm -E '({{ptx_multi_device_selection}}) & test(/four_way/)' || status=$?; \
+        {{nextest}} --profile device-ptx-4gpu {{ptx_4gpu_lane}} || status=$?; \
     scripts/check-required-cases.py check ptx-4gpu {{results}}/device-ptx-4gpu/results.xml || status=$?; \
     exit $status
 

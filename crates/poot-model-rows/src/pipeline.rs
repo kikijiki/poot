@@ -44,16 +44,6 @@ use poot_weights::WeightMap;
 /// Decode positions of the qwen2 row: the cache capacity, and the number of steps it runs.
 const CAP: usize = 16;
 
-/// How two executables' float results are compared.
-#[derive(Clone, Copy, Debug)]
-pub enum Agreement {
-    /// Every byte equal: a cut must not change what a device computes.
-    BitIdentical,
-    /// Within `rel_tol` of the single-stage result per element (relative to `1 + |expected|`), for a
-    /// backend whose fusion differs across the cut. The difference is recorded by the caller.
-    Tolerance(f32),
-}
-
 fn fill(n: usize, seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     (0..n)
@@ -212,7 +202,8 @@ fn load_pair(
     }
 }
 
-fn assert_agree(label: &str, agreement: Agreement, single: &[u8], piped: &[u8]) {
+/// Every byte equal: a cut must not change what a device computes.
+fn assert_agree(label: &str, single: &[u8], piped: &[u8]) {
     assert_eq!(single.len(), piped.len(), "{label}: output length");
     let floats = |bytes: &[u8]| -> Vec<f32> {
         bytes
@@ -227,30 +218,18 @@ fn assert_agree(label: &str, agreement: Agreement, single: &[u8], piped: &[u8]) 
         want.iter().all(|v| v.is_finite()),
         "{label}: the single-stage reference holds a non-finite value, so agreement proves nothing"
     );
-    match agreement {
-        Agreement::BitIdentical => {
-            if single != piped {
-                let at = single
-                    .iter()
-                    .zip(piped)
-                    .position(|(a, b)| a != b)
-                    .expect("unequal slices differ somewhere")
-                    / 4;
-                panic!(
-                    "{label}: the pipeline differs from the single stage at element {at}: \
-                     pipeline {} against single stage {}",
-                    got[at], want[at]
-                );
-            }
-        }
-        Agreement::Tolerance(rel_tol) => {
-            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-                assert!(
-                    g.is_finite() && (g - w).abs() <= rel_tol * (1.0 + w.abs()),
-                    "{label}: element {i}: pipeline {g} against single stage {w} (rel_tol {rel_tol})"
-                );
-            }
-        }
+    if single != piped {
+        let at = single
+            .iter()
+            .zip(piped)
+            .position(|(a, b)| a != b)
+            .expect("unequal slices differ somewhere")
+            / 4;
+        panic!(
+            "{label}: the pipeline differs from the single stage at element {at}: \
+             pipeline {} against single stage {}",
+            got[at], want[at]
+        );
     }
 }
 
@@ -269,7 +248,6 @@ fn stage_recordings(exec: &dyn Executor, (exe, entry): (ExecutableId, EntryId)) 
 fn run_lockstep(
     exec: &mut dyn Executor,
     pair: &Pair,
-    agreement: Agreement,
     steps: usize,
     inputs_for: &dyn Fn(usize) -> Vec<SlotValue>,
 ) {
@@ -307,7 +285,7 @@ fn run_lockstep(
             after - middle,
             middle - before
         );
-        assert_agree(&format!("step {index} output"), agreement, &single, &piped);
+        assert_agree(&format!("step {index} output"), &single, &piped);
         for (i, (single_probe, pipe_probe)) in pair.probes.iter().enumerate() {
             let read = |exec: &mut dyn Executor, (exe, entry): (ExecutableId, EntryId)| {
                 exec.step(exe, entry, &StepInputs::new(), &mut NoSync)
@@ -319,7 +297,6 @@ fn run_lockstep(
             let piped_state = read(exec, *pipe_probe);
             assert_agree(
                 &format!("step {index} carried state {i}"),
-                agreement,
                 &single_state,
                 &piped_state,
             );
@@ -330,11 +307,7 @@ fn run_lockstep(
 /// SC-001/SC-002/SC-003: qwen2's decode step cut after layers 0 and 1 (three stages, one device)
 /// agrees with the one-stage program on every output and every carried KV buffer for a full cache of
 /// steps, writes the same host bytes per step, and records each stage once.
-pub fn assert_qwen2_pipeline_matches_single_stage(
-    exec: &mut dyn Executor,
-    target: Target,
-    agreement: Agreement,
-) {
+pub fn assert_qwen2_pipeline_matches_single_stage(exec: &mut dyn Executor, target: Target) {
     let model = Dense::new(Family::Qwen2)
         .vocab(32)
         .dims(16, 32, 3)
@@ -383,7 +356,7 @@ pub fn assert_qwen2_pipeline_matches_single_stage(
             })
             .collect()
     };
-    run_lockstep(exec, &pair, agreement, CAP, &inputs_for);
+    run_lockstep(exec, &pair, CAP, &inputs_for);
 
     assert_eq!(
         stage_recordings(exec, pair.pipeline),
@@ -402,11 +375,7 @@ pub fn assert_qwen2_pipeline_matches_single_stage(
 /// 0's carried state is fed by a boundary value and a witness hangs off another boundary. The
 /// pipeline must agree with the single stage on the output and both carried buffers, and the
 /// witness (checked per stage after the single wait) must hold.
-pub fn assert_export_fixture_matches_single_stage(
-    exec: &mut dyn Executor,
-    target: Target,
-    agreement: Agreement,
-) {
+pub fn assert_export_fixture_matches_single_stage(exec: &mut dyn Executor, target: Target) {
     let (validated, plain_graph) = export_fixture();
     let pair = load_pair(exec, target, &validated, &plain_graph, &[0, 1]);
     let x_key = SlotKey::new(Slot::Activation, None);
@@ -420,7 +389,7 @@ pub fn assert_export_fixture_matches_single_stage(
             dtype: DType::F32,
         }]
     };
-    run_lockstep(exec, &pair, agreement, 4, &inputs_for);
+    run_lockstep(exec, &pair, 4, &inputs_for);
     assert_eq!(
         stage_recordings(exec, pair.pipeline),
         vec![(1, 4); 3],
@@ -698,7 +667,6 @@ pub fn assert_pipeline_waits_once(
     counts: &Counts,
     device_waits: &dyn Fn() -> u64,
     target: Target,
-    agreement: Agreement,
 ) {
     let (pair, values) = decode_pair(exec, target);
     let stepped = |exec: &mut dyn Executor, (exe, entry): (ExecutableId, EntryId)| {
@@ -731,7 +699,7 @@ pub fn assert_pipeline_waits_once(
         "the {}-stage step waits on the device once, not once per stage",
         pair.stages
     );
-    assert_agree("the waiting pipeline's output", agreement, &single, &piped);
+    assert_agree("the waiting pipeline's output", &single, &piped);
 }
 
 /// SC-006 on a device, timing half: a three-stage step under detailed timing reports the dispatches of

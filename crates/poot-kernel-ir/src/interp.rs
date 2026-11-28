@@ -28,10 +28,12 @@
 
 use poot_tensor::float::{f16_to_f32, f32_to_e4m3fn, round_to_bf16, round_to_f16};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod buffer_access;
+
 use crate::{
-    AtomicOp, BinOp, Body, COLLECTIVE_LANES, Constant, Fp8Format, IndexAxis, IntScalarOp, Local,
-    MathOp, Operand, Place, ProjectionElem, Rvalue, Site, Statement, Terminator, Ty, UnOp,
-    VerifyError,
+    AtomicOp, BinOp, Body, COLLECTIVE_LANES, Constant, Fp8Format, IndexAxis, Local, MathOp,
+    Operand, Place, ProjectionElem, Rvalue, Site, Statement, Terminator, Ty, UnOp, VerifyError,
 };
 
 /// Basic blocks a run may execute, summed over every lane, before it is abandoned as non-terminating.
@@ -142,110 +144,10 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    #[cfg(any(test, feature = "test-support"))]
-    fn new(elem: Ty, data: Vec<Scalar>) -> Self {
-        let reads = vec![std::cell::Cell::new(0); data.len()];
-        Buffer { elem, data, reads }
-    }
-
-    // Card 671: no production caller anywhere in the workspace builds a `Buffer` from raw values or reads
-    // one back as `f32`s - every non-test reference is poot-test-util's fixtures (reached only as a
-    // dev-dependency); this crate's own unit tests use them too. Gated so a default build never has them,
-    // instead of leaving them unconditionally `pub` with poot-test-util as the only non-test "caller"
-    // keeping them off the dead-pub scanner.
-    /// A buffer of `f32` elements holding `values`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn from_f32s(values: &[f32]) -> Self {
-        Buffer::new(Ty::F32, values.iter().map(|&v| Scalar::F32(v)).collect())
-    }
-
-    /// A buffer of `u32` elements holding `values`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn from_u32s(values: &[u32]) -> Self {
-        Buffer::new(Ty::U32, values.iter().map(|&v| Scalar::U32(v)).collect())
-    }
-
-    /// A buffer of `i32` elements holding `values`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn from_i32s(values: &[i32]) -> Self {
-        Buffer::new(Ty::I32, values.iter().map(|&v| Scalar::I32(v)).collect())
-    }
-
-    /// A buffer of two-byte float elements, `elem` being `Ty::F16` or `Ty::BF16`, holding `values` rounded to
-    /// that format (a value read from such storage is already representable, so it is kept exactly).
-    ///
-    /// # Panics
-    ///
-    /// When `elem` is not a two-byte float.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn from_halves(elem: Ty, values: &[f32]) -> Self {
-        let scalar = match elem {
-            Ty::F16 => |v: f32| Scalar::F16(round_to_f16(v)),
-            Ty::BF16 => |v: f32| Scalar::BF16(round_to_bf16(v)),
-            other => panic!("{other:?} is not a two-byte float"),
-        };
-        Buffer::new(elem, values.iter().map(|&v| scalar(v)).collect())
-    }
-
     fn count_reads(&self, range: std::ops::Range<usize>) {
         for reads in &self.reads[range] {
             reads.set(reads.get().saturating_add(1));
         }
-    }
-
-    /// How many times the runs since the buffer was built read each element, in element order. A vector load
-    /// counts once per element it covers; an atomic or a store does not count.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn read_counts(&self) -> Vec<u32> {
-        self.reads.iter().map(std::cell::Cell::get).collect()
-    }
-
-    /// The values of an f16 or bf16 buffer, or [`InterpError::NotHalf`] for any other element type.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn to_halves(&self) -> Result<Vec<f32>, InterpError> {
-        self.data
-            .iter()
-            .map(|v| match v {
-                Scalar::F16(v) | Scalar::BF16(v) => Ok(*v),
-                _ => Err(InterpError::NotHalf(self.elem.clone())),
-            })
-            .collect()
-    }
-
-    /// The elements of a `u32` buffer, or [`InterpError::NotU32`] for any other element type.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn to_u32s(&self) -> Result<Vec<u32>, InterpError> {
-        self.data
-            .iter()
-            .map(|v| match v {
-                Scalar::U32(v) => Ok(*v),
-                _ => Err(InterpError::NotU32(self.elem.clone())),
-            })
-            .collect()
-    }
-
-    /// The elements of an `i32` buffer, or [`InterpError::NotI32`] for any other element type.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn to_i32s(&self) -> Result<Vec<i32>, InterpError> {
-        self.data
-            .iter()
-            .map(|v| match v {
-                Scalar::I32(v) => Ok(*v),
-                _ => Err(InterpError::NotI32(self.elem.clone())),
-            })
-            .collect()
-    }
-
-    /// The elements of an `f32` buffer, or [`InterpError::NotF32`] for any other element type.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn to_f32s(&self) -> Result<Vec<f32>, InterpError> {
-        self.data
-            .iter()
-            .map(|v| match v {
-                Scalar::F32(v) => Ok(*v),
-                _ => Err(InterpError::NotF32(self.elem.clone())),
-            })
-            .collect()
     }
 }
 
@@ -366,18 +268,6 @@ pub enum InterpError {
         /// The element type of the buffer given.
         found: Ty,
     },
-    #[error("expected an f32 buffer, found {0:?} elements")]
-    /// A buffer read back as `f32` holds another element type.
-    NotF32(Ty),
-    #[error("expected an f16 or bf16 buffer, found {0:?} elements")]
-    /// A buffer read back as two-byte floats holds another element type.
-    NotHalf(Ty),
-    #[error("expected a u32 buffer, found {0:?} elements")]
-    /// A buffer read back as `u32` holds another element type.
-    NotU32(Ty),
-    #[error("expected an i32 buffer, found {0:?} elements")]
-    /// A buffer read back as `i32` holds another element type.
-    NotI32(Ty),
     #[error("workgroup {workgroup:?} lane {lane} at {site}: {fault}")]
     /// A lane faulted.
     Fault {
@@ -889,10 +779,6 @@ impl Workgroup<'_> {
             }
             Rvalue::UnaryOp(op, a) => self.operand(lane, a)?.map(|a| unary(*op, a)),
             Rvalue::MathUnary(op, a) => self.operand(lane, a)?.map(|a| math(*op, a)),
-            Rvalue::IntScalarUnary(op, a) => {
-                let a = self.scalar_operand(lane, a)?;
-                int_scalar(*op, a).map(Value::Scalar)
-            }
             Rvalue::Len(place) => {
                 let buffer = &self.buffers[place.local.index as usize - 1];
                 Ok(Value::Scalar(Scalar::Usize(buffer.data.len() as u64)))
@@ -1341,21 +1227,6 @@ fn math(op: MathOp, a: Scalar) -> Result<Scalar, Fault> {
         Scalar::BF16(v) => Scalar::BF16(round_to_bf16(math_f32(op, v))),
         _ => return Err(Fault::IllTyped("float math on a non-float")),
     })
-}
-
-fn int_scalar(op: IntScalarOp, a: Scalar) -> Result<Scalar, Fault> {
-    let count = |bits: u32| match op {
-        IntScalarOp::CountOnes => bits.count_ones(),
-        IntScalarOp::LeadingZeros => bits.leading_zeros(),
-        IntScalarOp::TrailingZeros => bits.trailing_zeros(),
-    };
-    match a {
-        Scalar::U32(v) => Ok(Scalar::U32(count(v))),
-        Scalar::I32(v) => Ok(Scalar::I32(count(v as u32) as i32)),
-        _ => Err(Fault::IllTyped(
-            "an integer bit operation reads a 32-bit word",
-        )),
-    }
 }
 
 /// A numeric scalar widened to the value it denotes, for casting.

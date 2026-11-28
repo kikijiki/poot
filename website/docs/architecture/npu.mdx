@@ -26,7 +26,8 @@ Planned: prefill on an NPU, with another device decoding from its KV cache. That
 The NPU has a bounded number of hardware contexts (16 on this XDNA2), and one loaded artifact takes one. The compiler groups
 planned equations into **regions**, each one artifact and one run per step.
 
-- Each equation is a Peano core object on its own compute tile.
+- Each equation is a Peano core object on its own compute tile. A matmul that has to be cut (see
+  [Matmul](#verified-matmul)), into several runs on one tile or over several tiles, is a region of its own.
 - Values read only inside the region move tile to tile and never reach host memory.
 - A region closes where the next equation would break a measured bound:
 
@@ -35,6 +36,7 @@ planned equations into **regions**, each one artifact and one run per step.
 | Compute tiles | 32 |
 | Host streams | 16 in, 16 out, 2 per tile |
 | Tile-local bytes | 64512 |
+| Host transfer loops | At most 3. Unless the transfer is one contiguous run: 1023 elements in each loop but the outermost (and in a lone strided loop), strides of 2^20 |
 
 An artifact at a bound links and runs; one past it is refused by the toolchain. The compiler splits a program there, or refuses
 an equation that fits no region with a typed limit. Twenty equations with twenty distinct shapes run in three contexts.
@@ -42,6 +44,27 @@ an equation that fits no region with a typed limit. Twenty equations with twenty
 `poot-codegen` compiles each core with Peano, `poot-npu` links a region with IRON into an xclbin and instruction stream, the
 shared `Engine` loads it, and `XdnaDevice` runs it through XRT. There is no second executor and no graph matcher.
 `poot-npu-artifacts` holds the host side of a compiled artifact (XDNA2 and Intel); the planner and engine know no vendor.
+
+### Core ABI: element types and rounding
+
+A region's core and host buffers hold `F32`, `I32` or `BF16`, each as stored. Nothing widens a `BF16` buffer on the way
+to a core.
+
+- **Four-byte transfers.** The DMA engines move whole 4-byte units, which is two `BF16` elements. A `BF16` tensor with an odd
+  innermost extent is a typed refusal when its binding is built, before anything is linked. So is a link recipe whose FIFO or
+  host transfer would split a unit.
+- **Host buffers.** Tensors share one host buffer per direction and element type. The device binds at most five. A region
+  that needs more is refused by that limit.
+- **Rounding.** Every core sets its rounding mode to nearest, ties to even, as its first instruction. On a new hardware
+  context the mode is toward minus infinity, and a mode one run sets is still there at the next.
+
+Verified on hardware, in a core handed to the compiler as a kernel body:
+
+- A cast from `F32` to `BF16` equals the CPU oracle bit for bit. The 2048 inputs cover ties, both signs, overflow to
+  infinity, subnormals (kept, not flushed), infinities and a sweep of other values. `NaN` inputs were not tested.
+- A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
+
+This is the compiler's ABI, not model support: the planner still admits no `BF16` equation for XDNA2.
 
 ### Verified: pointwise F32 ops
 
@@ -81,10 +104,57 @@ A norm step is admitted only with a derived bound:
 A step with no derived bound (subtraction, `exp` in a row kernel, a signed `sum`) is a typed refusal naming the missing bound,
 so LayerNorm and softmax are refused.
 
+### Verified: matmul
+
+A dense `F32` matmul `[M, K] x [K, N]` runs as a scalar tiled schedule. The compiler cuts it no further than the tile memory
+requires: the fewest tiles first, then the fewest runs.
+
+- **One tile:** the whole contraction in one run, when both operands and the result fit the tile twice over (each stream is
+  double buffered) and the transfers and the run are within their bounds. Such a matmul can share a region with other
+  equations.
+- **Along `K`:** the operands stream through the tile's object FIFOs in equal runs. The tile holds its output and every later
+  run adds to it.
+- **Along `N`:** the output columns are split over compute tiles. Every tile reads all of `A` and streams its own columns of
+  `B`. Each tile writes its own columns of the result straight to host memory.
+
+`M` is not cut. `K` is cut only by its divisors, and `N` only by its divisors up to the number of tiles the host can feed (15,
+because `A` takes one of the 16 input streams). A shape that no cut fits is refused at planning, before anything is linked.
+That includes many prompt-step shapes: `[32, 2048] x [2048, 2048]` does not fit the tile memory.
+
+The transfer bounds apply to each loop the host's DMA is given, so a long `K` streams as long as the rows per run and the
+number of runs are each within them: `[8, 2048] x [2048, 2048]` runs on 8 tiles in 128 runs.
+
+Every cut adds the products in the same order, so all cuts compute the same bits and share one contract: each output is within
+`(3K + 1) x 2^-23` of the sum of its product magnitudes, for finite operands.
+
+**Run length is bounded.** The `amdxdna` driver's timeout detection ends a command after about 2 seconds (measured on
+this part), and an ended run poisons the device.
+
+- The work of one tile is `M x N' x (K + 2 x runs)`, for its `N'` columns. The limit is 12 million: three quarters of
+  what a tile gets through in 2 seconds at 8 million a second.
+- A device opened with a deadline under 2 seconds gets proportionally less. A longer deadline adds nothing.
+- The compiler splits `N` over more tiles to get under the limit. Otherwise it refuses the matmul at planning, with the
+  work it needs and the limit. A matmul is not divided into several invocations.
+
+The margin under the cutoff depends on how fast a tile runs. These are kernel run times alone, on one machine in its
+default power mode:
+
+| Host | Slowest rate measured | A tile at the limit | Margin under 2 s |
+| --- | --- | --- | --- |
+| Idle | 8.9 million a second | 1.35 s | 33 percent |
+| 32 processes copying memory | 8.08 million a second | 1.49 s | 26 percent |
+
+The loaded rate is the worst of two measurements: it came from 15 tiles streaming long runs of `K`, and a second load of
+the same kind did not slow those shapes. Other power modes, GPU memory traffic and a second process using the NPU were
+not measured.
+
+The core is scalar and slow. There is no vector kernel.
+
 ### Not verified
 
 Every other equation is refused with a typed capability: other unary ops, other-axis reductions, data movement other than
-gather, matmul, attention, collectives. No model runs on the NPU, and performance is not a goal.
+gather, batched, narrow-float (`BF16`, `F16`) or quantized matmuls, attention, collectives. No model runs on the NPU, and
+performance is not a goal.
 
 ## Intel NPU
 
@@ -176,4 +246,5 @@ NPU does not check it, and its result is undefined.
 
 - Dispatch refusals that need no hardware are typed errors before XRT or Level Zero is touched: a grid launch, a buffer that is
   not the kernel's shape ABI (XDNA2), an invocation of another graph, a buffer that is not the graph's argument (Intel).
-- A run that misses its deadline is a typed error and poisons the device. Its buffers stay allocated until the device drops.
+- A run that misses its deadline, or that the driver ends, is a typed error and poisons the device. Its buffers stay
+  allocated until the device drops.

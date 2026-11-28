@@ -411,7 +411,6 @@ fn rewrite_slice_reads(blocks: &mut [kir::BasicBlock], loopvar: kir::Local, slic
             kir::Rvalue::Use(op)
             | kir::Rvalue::UnaryOp(_, op)
             | kir::Rvalue::MathUnary(_, op)
-            | kir::Rvalue::IntScalarUnary(_, op)
             | kir::Rvalue::Cast { operand: op, .. }
             | kir::Rvalue::Bitcast { operand: op, .. }
             | kir::Rvalue::Fp8Encode { operand: op, .. }

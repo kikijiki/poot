@@ -31,7 +31,7 @@ use crate::config::ServeConfig;
 use crate::http::handle;
 use crate::tests::{load_handle, test_metrics, write_tiny_gguf};
 use poot_graph_plan::test_support::gpu_caps_mut;
-use poot_llm::driver::capacity::{CapacityRefusal, FitError, Observation, Rejection};
+use poot_llm::driver::capacity::{CapacityRefusal, FitError, Observation};
 
 /// The production budget reader (`device_budget`) over a group whose devices hold exactly
 /// `capacity[rank]` bytes: the synthetic per-device budget of the admission rows below.
@@ -155,9 +155,9 @@ fn a_rank_one_byte_short_of_its_own_bytes_is_refused_before_serving_naming_it() 
             assert_eq!(rejected.len(), candidates(&handle, &args).len());
             for rejection in &rejected {
                 match &rejection.why {
-                    Rejection::Capacity(CapacityRefusal::OverBudget {
+                    CapacityRefusal::OverBudget {
                         device, available, ..
-                    }) => {
+                    } => {
                         assert_eq!(*device, DeviceId(short as u32), "{label}: {rejection:?}");
                         assert_eq!(*available, needs[short] - 1, "{label}: {rejection:?}");
                     }
@@ -1120,10 +1120,11 @@ fn an_unknown_budget_refuses_every_candidate() {
         panic!("expected every candidate refused, got {:?}", result.err());
     };
     assert_eq!(rejected.len(), candidates(&handle, &args).len());
-    assert!(rejected.iter().all(|r| matches!(
-        r.why,
-        poot_llm::driver::capacity::Rejection::Capacity(CapacityRefusal::UnknownBudget { .. })
-    )));
+    assert!(
+        rejected
+            .iter()
+            .all(|r| matches!(r.why, CapacityRefusal::UnknownBudget { .. }))
+    );
     assert_eq!(
         add_entries.load(Ordering::SeqCst),
         0,
@@ -1604,10 +1605,9 @@ fn a_lower_live_budget_than_the_open_time_figure_refuses_the_plan() {
         panic!("expected every candidate refused, got {:?}", result.err());
     };
     assert!(
-        rejected.iter().all(|r| matches!(
-            r.why,
-            poot_llm::driver::capacity::Rejection::Capacity(CapacityRefusal::OverBudget { .. })
-        )),
+        rejected
+            .iter()
+            .all(|r| matches!(r.why, CapacityRefusal::OverBudget { .. })),
         "{rejected:?}"
     );
     assert_eq!(
@@ -1638,10 +1638,9 @@ fn a_runtime_that_cannot_report_free_memory_is_an_unknown_budget() {
         panic!("expected the typed refusal, got {:?}", result.err());
     };
     assert!(
-        rejected.iter().all(|r| matches!(
-            r.why,
-            poot_llm::driver::capacity::Rejection::Capacity(CapacityRefusal::UnknownBudget { .. })
-        )),
+        rejected
+            .iter()
+            .all(|r| matches!(r.why, CapacityRefusal::UnknownBudget { .. })),
         "{rejected:?}"
     );
     assert_eq!(add_entries.load(Ordering::SeqCst), 0);
@@ -2077,7 +2076,7 @@ fn an_under_budget_device_is_refused_before_serving_naming_that_device() {
     assert_eq!(rejected.len(), candidates(&handle, &args).len());
     for rejection in &rejected {
         match &rejection.why {
-            Rejection::Capacity(CapacityRefusal::OverBudget { device, .. }) => {
+            CapacityRefusal::OverBudget { device, .. } => {
                 assert_eq!(*device, DeviceId(1), "{rejection:?}");
             }
             other => panic!("expected an over-budget refusal, got {other:?}"),

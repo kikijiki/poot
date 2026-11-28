@@ -96,6 +96,7 @@ pub(crate) fn plan_stage_communication(
                 temp_bytes: 0,
                 producers: vec![stage_nodes[boundary.producing_stage]],
                 consumers: vec![stage_nodes[consumer]],
+                #[cfg(any(test, feature = "test-support"))]
                 route_counts: Vec::new(),
             });
             transfers.push(StageTransfer {

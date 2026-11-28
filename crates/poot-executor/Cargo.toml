@@ -11,6 +11,10 @@ publish = false
 
 # Implements nothing backend-specific: depends on poot-tensor, poot-graph-plan, poot-quant and
 # poot-target only, never poot-eval or a runtime/device crate (card 546a Scope).
+[features]
+# ADR-0113: the counters only rows read (a coordinator's native counts, the pool refill). No production reader.
+test-support = []
+
 [dependencies]
 poot-tensor.workspace = true
 poot-graph-ir.workspace = true
@@ -27,6 +31,8 @@ bytemuck.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# This crate's own `tests/*.rs` binaries read the gated counters through this self edge (ADR-0113).
+poot-executor = { path = ".", features = ["test-support"] }
 poot-blocks = { workspace = true, features = ["test-support"] }
 poot-kernelgen.workspace = true
 poot-graph-plan = { workspace = true, features = ["test-support"] }

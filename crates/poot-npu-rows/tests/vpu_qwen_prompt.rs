@@ -31,7 +31,7 @@ use poot_executor_parity::token_step::Step;
 use poot_graph_ir::{Builder, Graph};
 use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileLimits, WeightFormats, bind_packed_weights, staged::StagedProgram};
-use poot_load::gguf::{GgufIndex, IdentityNames, read_gguf};
+use poot_load::gguf::{GgufIndex, read_gguf};
 use poot_models::model::{KvDtype, StepShape, StepSpec};
 use poot_models::registry::{RawConfig, Registry};
 use poot_npu::{VpuConfig, VpuDevice};
@@ -158,7 +158,7 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
     let bytes = StoredBytes::map(File::open(&path).unwrap()).unwrap();
     let index = GgufIndex::parse_shards(&[bytes]).unwrap();
     let raw = RawConfig::Gguf(&index);
-    let store = read_gguf(&index, &IdentityNames).unwrap();
+    let store = read_gguf(&index).unwrap();
     let parts = Registry::builtin().unwrap().build(&raw, &store).unwrap();
     let model = parts.model;
     let store = Arc::new(parts.store.unwrap_or(store));

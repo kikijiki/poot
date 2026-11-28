@@ -224,6 +224,7 @@ pub fn paged_view(
 pub enum AttentionKeys {
     /// `[B,Hkv,Lk,D]`.
     Single(Traced),
+    #[cfg(any(test, feature = "test-support"))]
     /// `head [B,Hkv,Lk,D - s]` and `shared [B,1,Lk,s]`: the key is `concat(head, broadcast(shared))` on the
     /// last axis (MLA's `k_nope` and rotary `k_pe`).
     Split {
@@ -345,6 +346,7 @@ pub(crate) fn attention_over_keys(
     };
     let k = match keys {
         AttentionKeys::Single(k) => guard_rows(k)?,
+        #[cfg(any(test, feature = "test-support"))]
         AttentionKeys::Split { head, shared } => {
             let head = guard_rows(head)?;
             let shared = guard_rows(shared)?;

@@ -33,6 +33,13 @@ results file that is missing, older than the marker, or written by another nexte
 `device-<lane>`. There is no default results path, so a stale file from an earlier lane or an earlier run
 cannot satisfy the gate.
 
+The model-free lane (scripts/test-model-free.sh, profile `model-free`) has no case list: its inventory says what it
+runs. `no-skips <results> [<skip reporters>]` fails it when any row it ran printed a skip report (card 1658): it runs
+rows no other lane runs again, so a row that skipped there (a missing AMD toolchain or CUDA image) would otherwise
+pass everywhere. The rows whose subject is the report itself are named, with a reason, in
+scripts/model-free-skip-reporters.txt (unlisted-list schema); each of them must run and print one. It takes the same
+`begin model-free <results>` before the run.
+
 A skip is never a pass. nextest reports a runtime skip as a passing testcase - the test printed
 its skip report and returned - so the gate reads the captured output (`store-success-output = true`
 in the lane profile) and classifies a testcase whose output carries a skip report as skipped:
@@ -66,6 +73,8 @@ REQUIRED_CHECKPOINTS = ROOT / "scripts" / "required-checkpoint-cases.txt"
 # The non-device lanes whose required rows are in REQUIRED_CHECKPOINTS, and run under the profile `lane-<lane>`.
 CHECKPOINT_STYLE_LANES = ("checkpoint", "checkpoint-large", "npu-toolchain", "real-dims-long")
 
+MODEL_FREE_LANE = "model-free"
+
 SKIP_REPORT = re.compile(r"(?:^|\s)POOT-SKIP(?::|\s|$)")
 
 
@@ -82,6 +91,8 @@ def rel(path: Path) -> str:
 
 def profile_of(lane: str) -> str:
     """The nextest profile a lane runs under, and so the report name its results file carries."""
+    if lane == MODEL_FREE_LANE:
+        return MODEL_FREE_LANE
     return f"lane-{lane}" if lane in CHECKPOINT_STYLE_LANES else f"device-{lane}"
 
 
@@ -337,6 +348,33 @@ def check(
     print(
         f"required cases ({label}): {len(rows)} ran and passed, {len(unlisted)} deliberately unlisted{parked_note}"
     )
+    return 0
+
+
+def check_no_skips(results_path: Path, reporters_path: Path | None) -> int:
+    """Fail unless this run of the model-free lane wrote its results and no row of it reported a skip.
+
+    reporters_path names the rows that test the skip report itself (`parse_unlisted_list` schema): those, and only
+    those, print one, and each of them must run and do so. A run that holds none of them passes no path."""
+    reporters, problems = parse_unlisted_list(reporters_path)
+    results: dict[tuple[str, str], tuple[str, str]] = {}
+    try:
+        results = load_results(results_path, MODEL_FREE_LANE)
+    except Problem as error:
+        problems.append(str(error))
+    else:
+        for (binary, test), (status, detail) in sorted(results.items()):
+            if status == "skipped" and (binary, test) not in reporters:
+                problems.append(f"model-free row skipped: {binary} {test}: {detail}")
+        for binary, test in sorted(reporters):
+            if results.get((binary, test), ("did not run",))[0] != "skipped":
+                problems.append(f"listed skip reporter did not run and report a skip: {binary} {test}")
+    if problems:
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        print(f"no-skip gate: {len(problems)} problem(s): a skip is never a pass", file=sys.stderr)
+        return 1
+    print(f"no-skip gate: {len(results)} model-free rows, none skipped beyond the {len(reporters)} skip reporters")
     return 0
 
 
@@ -686,6 +724,8 @@ def self_test() -> int:
             return 1
     if not checkpoint_lane_self_test():
         return 1
+    if not no_skip_self_test():
+        return 1
     print("required-case gate self-test: pass")
     return 0
 
@@ -751,10 +791,70 @@ def checkpoint_lane_self_test() -> bool:
     return True
 
 
+def no_skip_self_test() -> bool:
+    """The model-free lane's gate (card 1658): a skip report outside the reporter list, a listed reporter that
+    reports none or did not run, no results, a stale file or another profile's file fails it."""
+
+    def lane(xml: str) -> str:
+        return xml.replace('name="device-fixture"', 'name="model-free"')
+
+    green = lane(FIXTURE_GREEN)
+    skipped = lane(
+        fixture_with_alpha("      <system-err>POOT-SKIP poot-kernelgen: alpha_case (no AMD toolchain)\n</system-err>")
+    )
+    alpha_reports = "poot-wgpu-device::fixture\talpha_case\tdrives the skip report\n"
+    skip_needle = "model-free row skipped: poot-wgpu-device::fixture alpha_case: POOT-SKIP poot-kernelgen"
+    silent_needle = "listed skip reporter did not run and report a skip: poot-wgpu-device::fixture alpha_case"
+    cases = [
+        ("a clean run", green, 1_000_000, None, None),
+        ("a row that reported a skip", skipped, 1_000_000, None, skip_needle),
+        ("a listed reporter that reported a skip", skipped, 1_000_000, alpha_reports, None),
+        ("a listed reporter that reported none", green, 1_000_000, alpha_reports, silent_needle),
+        (
+            "a listed reporter that did not run",
+            lane(FIXTURE_ALPHA_ONLY),
+            1_000_000,
+            "poot-wgpu-device::fixture\tbeta_case\tdrives the skip report\n",
+            "listed skip reporter did not run and report a skip: poot-wgpu-device::fixture beta_case",
+        ),
+        ("no results", None, 1_000_000, None, "no lane results at"),
+        ("results older than the run", green, -1_000_000, None, "lane results are stale"),
+        ("another profile's results", FIXTURE_GREEN, 1_000_000, None, "lane results are foreign"),
+    ]
+    for label, results_xml, offset_ns, reporters_text, needle in cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            results_path = Path(tmp) / "results.xml"
+            reporters_path = None
+            if reporters_text is not None:
+                reporters_path = Path(tmp) / "reporters.txt"
+                reporters_path.write_text(reporters_text, encoding="ascii")
+            begin(MODEL_FREE_LANE, results_path)
+            if results_xml is not None:
+                results_path.write_text(results_xml, encoding="ascii")
+                marker_ns = marker_path(results_path).stat().st_mtime_ns
+                os.utime(results_path, ns=(marker_ns + offset_ns,) * 2)
+            captured = io.StringIO()
+            with redirect_stderr(captured), redirect_stdout(io.StringIO()):
+                status = check_no_skips(results_path, reporters_path)
+        output = captured.getvalue()
+        if (status == 0) != (needle is None) or (needle is not None and needle not in output):
+            print(f"no-skip gate got {label} wrong (status {status}, wanted {needle})", file=sys.stderr)
+            print(output, file=sys.stderr)
+            return False
+        verdict = "accepted" if needle is None else f"rejected ({needle})"
+        print(f"no-skip gate: {label}: {verdict}")
+    return True
+
+
 def main(argv: list[str]) -> int:
-    usage = f"usage: {Path(sys.argv[0]).name} --self-test | begin <lane> <results.xml> | check <lane> <results.xml>"
+    usage = (
+        f"usage: {Path(sys.argv[0]).name} --self-test | begin <lane> <results.xml> | check <lane> <results.xml>"
+        " | no-skips <results.xml> [<skip reporters>]"
+    )
     if argv == ["--self-test"]:
         return self_test()
+    if len(argv) in (2, 3) and argv[0] == "no-skips" and not any(a.startswith("-") for a in argv[1:]):
+        return check_no_skips(Path(argv[1]), Path(argv[2]) if len(argv) == 3 else None)
     if len(argv) == 3 and argv[0] in ("begin", "check") and not any(a.startswith("-") for a in argv[1:]):
         command, lane, results = argv
         results_path = Path(results)

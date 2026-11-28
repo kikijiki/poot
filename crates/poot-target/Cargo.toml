@@ -11,6 +11,10 @@ publish = false
 
 # A leaf crate: nothing here depends on a compiler or runtime crate, so every other poot crate may depend
 # on it and none of them creates a cycle by doing so (card 522).
+[features]
+# ADR-0113: the numerical bounds only the rows that measure a device against them read.
+test-support = []
+
 [dependencies]
 thiserror.workspace = true
 

@@ -5,8 +5,6 @@ poot-llm::rocm_parity_models	softcapped_qwen2_matches_the_oracle_on_rocm	poot-ll
 poot-rocm-device	device::tests::copies_take_no_dispatch_index_and_no_dispatch_time	pure span arithmetic over synthetic spans: needs no device, and runs under `just test` (model-free)
 poot-rocm-device::bin/rocm-check	tests::a_missing_device_is_a_failure_when_rocm_is_required	host-only check of the rocm-check binary's own logic: needs no device, and runs under `just test`
 poot-rocm-device::bin/rocm-check	tests::out_of_resources_is_no_device_only_without_the_kfd_node	host-only check of the rocm-check binary's own logic: needs no device, and runs under `just test`
-poot-rocm-device::bin/rocm-check	tests::pcie_receipt_skip_is_decided_by_the_rocm_requirement_only	host-only check of the rocm-check binary's own logic: needs no device, and runs under `just test`
-poot-rocm-device::pcie_receipt	pcie_receipt_without_the_env_reaches_the_device_checks	runs rocm-check's PCIe receipt mode, which skips by design on an APU; the discrete-GPU receipt is a pod row
 poot-rocm-runtime	context::caps_tests::a_failed_query_stays_unknown_not_a_guessed_default	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	context::caps_tests::a_gfx11_agent_reports_its_register_file	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	context::caps_tests::agent_values_come_out_in_their_own_caps_fields	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
@@ -17,14 +15,10 @@ poot-rocm-runtime	host_memory::tests::a_pool_below_the_host_bound_stands	ROCm ru
 poot-rocm-runtime	host_memory::tests::mem_available_is_read_in_bytes	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	host_memory::tests::the_host_floor_bounds_a_pool_that_reports_more	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	publication::tests::admitted_359_packet_graph_reports_one_successful_production_submission	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	publication::tests::coherent_device_ring_has_no_pcie_fence	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
+poot-rocm-runtime	publication::tests::each_chunk_writes_bodies_then_reverse_headers_then_rings	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	publication::tests::empty_replay_has_no_reservation_or_publication	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	publication::tests::host_coherent_ring_has_no_device_fence_and_preserves_publication_order	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	publication::tests::pcie_device_ring_fences_each_chunk_between_bodies_and_reverse_headers	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	publication::tests::single_packet_dispatch_orders_body_then_fence_then_header_then_doorbell	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	publication::tests::unknown_ring_or_device_link_rejects_before_reservation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	publication::tests::unsupported_pcie_host_rejects_before_reservation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	queue::tests::a_failed_first_registration_is_reported_and_retried	pure registration bookkeeping over a fake registrar: needs no device, and runs under `just test` (model-free)
+poot-rocm-runtime	tests::a_launch_with_the_device_memory_ring_variable_is_refused	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::a_transfer_into_a_pool_is_a_host_write_exactly_when_the_pool_is_host_memory	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::allocation_arithmetic_is_checked_before_native_allocation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::allocation_layout_accepts_an_element_count_past_u32	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
@@ -32,9 +26,7 @@ poot-rocm-runtime	tests::bf16_packed_word_rejected_by_dense_i32_bind	ROCm runtim
 poot-rocm-runtime	tests::completion_wait_policy_spins_before_it_blocks	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::completion_wait_policy_stops_at_a_reported_device_fault	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::completion_wait_policy_times_out_on_a_signal_that_never_drops	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	tests::device_ring_provenance_fails_closed_unless_the_override_held_throughout	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::dispatch_geometry_table_refuses_each_malformed_shape_with_its_own_violation	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	tests::each_creation_plan_publishes_through_its_own_ring_contract	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::fnv1a_known_value	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::hsa_queue_constants_match_the_public_abi	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::hsa_status_describe_known_codes	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
@@ -56,12 +48,10 @@ poot-rocm-runtime	tests::poisoned_context_keeps_its_queue_and_healthy_one_destro
 poot-rocm-runtime	tests::poisoned_runtime_neither_frees_allocations_nor_destroys_executables	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::production_body_writer_leaves_header_invalid_on_synthetic_ring	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::profiling_ticks_convert_with_the_system_timestamp_frequency	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	tests::queue_role_and_ring_provenance_are_independent_contracts	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::raw_byte_range_and_kernarg_size_reject_before_boundary_calls	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::rejected_oversized_write_makes_zero_copy_calls	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::returned_queue_contract_is_validated_before_use	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::ring_writer_completion_signal_rides_only_the_final_packet	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	tests::ring_writer_device_store_fence_issues_the_architecture_fence	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::ring_writer_gives_each_timed_packet_its_own_completion_signal	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::ring_writer_write_body_uses_the_shared_body_writer	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	tests::the_queue_error_callback_records_the_fault_and_poisons	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`

@@ -8,6 +8,7 @@
 //! turned out to be a thin wrapper over those same public primitives. The planner half of the old fixture
 //! module (`plan_eqn` and the GPU-target accessors) lives in `poot-graph-plan`'s `test_support` module.
 
+use crate::builder::append::AppendError;
 use crate::{
     Builder, BuilderError, Graph, GraphValidationError, Storage, TensorType, Traced, ValidationId,
 };
@@ -20,7 +21,7 @@ pub fn i32_constant(b: &Builder, name: &str, shape: Vec<usize>) -> Result<Traced
     shape
         .iter()
         .try_fold(1usize, |count, extent| count.checked_mul(*extent))
-        .ok_or_else(|| BuilderError::ElementCountOverflow {
+        .ok_or_else(|| AppendError::ElementCountOverflow {
             name: name.to_string(),
             shape: shape.clone(),
         })?;

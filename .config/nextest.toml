@@ -27,6 +27,23 @@ package(poot-npu) | package(poot-npu-rows) | package(poot-l0-runtime) | package(
 '''
 test-group = 'gpu'
 
+# The model-free lane (scripts/test-model-free.sh) requires every backend and hides the wgpu, Vulkan, ROCm and
+# CUDA devices, so a test that reaches for one of those fails. No variable hides an NPU: that no test of the lane
+# dispatches on one rests on the lane's rows being host-only (its package policy and inventory), not on its
+# environment. The override above would still serialize the host-only rows of the grouped packages (card 1658:
+# the lane's wall time was the serial time of that group), so the lane runs under this profile, whose override
+# takes every test out of the group. Only that script may use the profile: with a device visible it would run
+# device tests concurrently. The lane also reads its own results to fail a row that skipped
+# (`check-required-cases.py no-skips`), so it stores passing tests' output.
+[[profile.model-free.overrides]]
+filter = 'all()'
+test-group = '@global'
+
+[profile.model-free.junit]
+path = "results.xml"
+report-name = "model-free"
+store-success-output = true
+
 # The device lanes each run under their own profile (card 670) so their JUnit results land in one
 # per-lane file: `target/nextest/device-<lane>/results.xml`, which scripts/check-required-cases.py
 # compares against the lane's hand-maintained scripts/required-device-cases/<lane>.txt. Profiles

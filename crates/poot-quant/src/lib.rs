@@ -8,6 +8,8 @@
 //! `unsafe` is denied crate-wide except in `stored/mapping.rs`, the one file mapping behind
 //! [`StoredBytes`] (ADR-0103 amendment of 2026-10-09).
 
+#[cfg(any(test, feature = "test-support"))]
+mod binding;
 mod blocks;
 mod content;
 pub mod decode;
@@ -24,13 +26,13 @@ mod tests;
 pub mod weights;
 
 use std::fmt;
-#[cfg(any(test, feature = "test-support"))]
-use std::sync::Arc;
 
 use content::{BlockContentCheck, ContentCheck};
 use decode::DecodeError;
 use format::{Axis, GroupMap, Storage, WeightFormat};
 
+#[cfg(any(test, feature = "test-support"))]
+pub use binding::{PackedComponentRef, PackedStack, PackedStackComponentRef, packed_source_words};
 pub use format::{OperandRole, PlanarRole};
 pub use stored::{
     FileIdentity, MapError, ReadError, SliceError, SourceChanged, StoredBytes, StoredReader,
@@ -150,31 +152,7 @@ pub enum PackedWeightError {
         /// The planar format that was asked to gather rows.
         format: WeightFormat,
     },
-    /// [`PackedPayload::concat_rows`] was given no parts: there is no weight to stack.
-    RowConcatEmpty,
-    /// [`PackedPayload::concat_rows`] over a planar operand whose stored rows do not follow `out`
-    /// one block of rows at a time (a K-major GPTQ/AWQ tensor, or a whole-axis grid): stacking the
-    /// parts would have to repack it.
-    RowConcatLayout {
-        /// The planar format whose parts were to be stacked.
-        format: WeightFormat,
-        /// The operand whose stored rows are not out-major in blocks.
-        role: PlanarRole,
-    },
-    /// [`PackedPayload::concat_rows`] part of `rows` rows that is not a whole number of `role`'s
-    /// `block_rows`-row blocks: its last block would straddle the boundary to the next part
-    /// (an E4M3 128x128 scale block shared by the tail of `gate` and the head of `up`).
-    RowConcatUnaligned {
-        /// The planar format whose parts were to be stacked.
-        format: WeightFormat,
-        /// The operand whose scale blocks would straddle the boundary.
-        role: PlanarRole,
-        /// Row count of the offending part.
-        rows: usize,
-        /// Rows per block of `role`; `rows` is not a multiple of it.
-        block_rows: usize,
-    },
-    /// [`PackedPayload::gather_rows`] or [`PackedPayload::concat_rows`] parts that do not share one
+    /// [`PackedPayload::gather_rows`] parts that do not share one
     /// format and `K`.
     RowGatherParts {
         /// The first part, whose format and `K` every other part must match.
@@ -189,8 +167,10 @@ pub enum PackedWeightError {
         /// Total rows stacked across the parts.
         rows: usize,
     },
+    #[cfg(any(test, feature = "test-support"))]
     /// [`PackedStack::try_new`] was given no experts: there is no table to build.
     StackEmpty,
+    #[cfg(any(test, feature = "test-support"))]
     /// [`PackedStack::try_new`] experts that do not share one format and shape: a stacked table has
     /// one descriptor, so the experts' slabs are all alike.
     StackParts {
@@ -268,30 +248,16 @@ impl fmt::Display for PackedWeightError {
                 f,
                 "{format:?} is planar: its rows are not byte runs of one source, so they cannot be gathered"
             ),
-            Self::RowConcatEmpty => {
-                write!(f, "a row concatenation needs at least one part, got none")
-            }
-            Self::RowConcatLayout { format, role } => write!(
-                f,
-                "{format:?} {role:?} rows are not stored out-major in blocks, so they cannot be concatenated"
-            ),
-            Self::RowConcatUnaligned {
-                format,
-                role,
-                rows,
-                block_rows,
-            } => write!(
-                f,
-                "{format:?} {role:?}: a {rows}-row part is not a whole number of {block_rows}-row blocks, so a block would straddle the concatenation boundary"
-            ),
             Self::RowGatherParts { first, other } => write!(
                 f,
-                "row-gather or row-concat parts must share one format and K: {first:?} vs {other:?}"
+                "row-gather parts must share one format and K: {first:?} vs {other:?}"
             ),
             Self::RowOutOfRange { row, rows } => {
                 write!(f, "row {row} is past the parts' {rows} stacked rows")
             }
+            #[cfg(any(test, feature = "test-support"))]
             Self::StackEmpty => write!(f, "an expert stack needs at least one expert, got none"),
+            #[cfg(any(test, feature = "test-support"))]
             Self::StackParts { first, other } => write!(
                 f,
                 "expert stack parts must share one format and shape: {first:?} vs {other:?}"
@@ -462,202 +428,6 @@ struct PayloadSource {
     role: SourceRole,
     bytes: StoredBytes,
 }
-
-#[cfg(any(test, feature = "test-support"))]
-/// A no-copy runtime binding for one component of an immutable packed payload.
-///
-/// Cloning this value clones only the outer [`Arc<PackedPayload>`]. The source byte owners stay
-/// private to the payload and are exposed only as borrowed slices.
-#[derive(Clone, Debug)]
-pub struct PackedComponentRef {
-    owner: Arc<PackedPayload>,
-    role: SourceRole,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PackedComponentRef {
-    /// Bind `role` of `owner`. The role is not checked here: [`Self::bytes`] panics if it is not one of the payload's sources.
-    pub fn new(owner: Arc<PackedPayload>, role: SourceRole) -> Self {
-        Self { owner, role }
-    }
-
-    /// The source of the payload this binding names.
-    pub const fn role(&self) -> SourceRole {
-        self.role
-    }
-
-    /// The payload this binding keeps alive.
-    pub fn owner(&self) -> &Arc<PackedPayload> {
-        &self.owner
-    }
-
-    /// The descriptor of the whole payload, not only of this component.
-    pub fn weight(&self) -> PackedWeight {
-        self.owner.weight()
-    }
-
-    /// This component's source bytes, borrowed from the payload.
-    pub fn bytes(&self) -> &[u8] {
-        self.owner.bytes(self.role)
-    }
-
-    /// Whether both bindings share one payload allocation (pointer identity, not byte equality).
-    pub fn same_owner(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.owner, &other.owner)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-/// The experts of one routed projection as one table: `experts` packed weights of one format and shape,
-/// held as their own payloads and read together as a stacked `[experts, out, K]` weight. A stacked
-/// table is never one payload: each expert keeps its own source bytes (ADR-0109), and the device
-/// upload lays them back to back at [`PackedWeight::slab_bytes`] strides.
-///
-/// Key convention: the GGUF loader stores a rank-3 expert tensor `key` as one entry per expert named
-/// `{key}.{expert}`, and a stack's `poot_weights::WeightView::ExpertStack` lists those keys in expert order. Test
-/// fixtures that name a stack `S` hold its experts as `S.0`, `S.1`, .. (`poot-graph-ir`'s
-/// `test_support::const_weights::ConstWeights` and `weight_map_oracle::expert_owners` read that spelling).
-#[derive(Clone, Debug)]
-pub struct PackedStack {
-    weight: PackedWeight,
-    owners: Vec<Arc<PackedPayload>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PackedStack {
-    /// Stack `owners` in order: refused when empty or when the experts differ in format or shape.
-    pub fn try_new(owners: Vec<Arc<PackedPayload>>) -> Result<Self, PackedWeightError> {
-        let first = owners.first().ok_or(PackedWeightError::StackEmpty)?.weight;
-        if let Some(other) = owners
-            .iter()
-            .map(|owner| owner.weight)
-            .find(|&w| w != first)
-        {
-            return Err(PackedWeightError::StackParts { first, other });
-        }
-        Ok(Self {
-            weight: first,
-            owners,
-        })
-    }
-
-    /// The one descriptor every expert shares.
-    pub const fn weight(&self) -> PackedWeight {
-        self.weight
-    }
-
-    /// Number of experts in the table: the leading extent of the stacked `[experts, out, K]` weight.
-    pub fn experts(&self) -> usize {
-        self.owners.len()
-    }
-
-    /// Expert `expert`'s own payload. Panics when `expert >= experts()`.
-    pub fn owner(&self, expert: usize) -> &Arc<PackedPayload> {
-        &self.owners[expert]
-    }
-
-    /// Decode logical row `row` of expert `expert` into `out` ([`PackedPayload::decode_row`]).
-    pub fn decode_row(
-        &self,
-        expert: usize,
-        row: usize,
-        out: &mut [f32],
-    ) -> Result<(), DecodeError> {
-        self.owners[expert].decode_row(row, out)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PartialEq for PackedStack {
-    fn eq(&self, other: &Self) -> bool {
-        self.owners.len() == other.owners.len()
-            && self
-                .owners
-                .iter()
-                .zip(&other.owners)
-                .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Eq for PackedStack {}
-
-#[cfg(any(test, feature = "test-support"))]
-/// A no-copy runtime binding for one source role of a [`PackedStack`] (the stacked counterpart of
-/// [`PackedComponentRef`]): cloning clones only the outer [`Arc`].
-#[derive(Clone, Debug)]
-pub struct PackedStackComponentRef {
-    stack: Arc<PackedStack>,
-    role: SourceRole,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PackedStackComponentRef {
-    /// Bind `role` of `stack`. The role is not checked here.
-    pub fn new(stack: Arc<PackedStack>, role: SourceRole) -> Self {
-        Self { stack, role }
-    }
-
-    /// The source role of every expert that this binding names.
-    pub const fn role(&self) -> SourceRole {
-        self.role
-    }
-
-    /// The stack this binding keeps alive.
-    pub fn stack(&self) -> &Arc<PackedStack> {
-        &self.stack
-    }
-
-    /// The one descriptor every expert of the stack shares.
-    pub fn weight(&self) -> PackedWeight {
-        self.stack.weight()
-    }
-
-    /// Whether both bindings share one stack allocation (pointer identity, not content equality).
-    pub fn same_owner(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.stack, &other.stack)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PartialEq for PackedStackComponentRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.role == other.role && self.same_owner(other)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Eq for PackedStackComponentRef {}
-
-/// The device transport of one packed source's bytes (dquant.md D9): its native bytes, unchanged,
-/// as zero-filled little-endian `u32` words plus one zero guard word, so a generated kernel's
-/// two-word bit read (`poot_kernelgen`'s `emit_read_bits`) never reads past the buffer. The one
-/// definition every executor's const bind uploads (card 642); no backend re-lays out or re-encodes
-/// the bytes (ADR-0101 decision 5). It takes the bytes, not a [`PackedComponentRef`]: a mapped
-/// weight's source is the stored runs its view reads (whole block rows of a fused entry, or several
-/// entries back to back, Card 564), which need not be one payload's whole source. A second copy of
-/// this function anywhere else is the bug Card 546a review found and fixed.
-#[cfg(any(test, feature = "test-support"))]
-pub fn packed_source_words(bytes: &[u8]) -> Vec<u32> {
-    let mut words = Vec::with_capacity(bytes.len().div_ceil(4) + 1);
-    words.extend(bytes.chunks(4).map(|chunk| {
-        let mut word = [0u8; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        u32::from_le_bytes(word)
-    }));
-    words.push(0);
-    words
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl PartialEq for PackedComponentRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.role == other.role && self.same_owner(other)
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Eq for PackedComponentRef {}
 
 /// Authoritative, immutable source storage for one packed weight.
 #[derive(Debug, Clone)]
@@ -992,73 +762,6 @@ impl PackedPayload {
             bytes.extend_from_slice(&part.bytes(SourceRole::Blocks)[start..start + row_bytes]);
         }
         Self::try_new(weight, [(SourceRole::Blocks, StoredBytes::from(bytes))])
-    }
-
-    /// Decode logical row `row` (all `K` values) into `out` through the one scalar decoder,
-    /// without materializing a dense weight: one [`decode::FormatDescriptor::decode_blocks`] over
-    /// the row's blocks for a block format, [`decode::FormatDescriptor::decode_planar_row`] (the
-    /// per-value planar decode with its source checks done once per row) for a planar one. `O(K)`
-    /// per row, so a whole weight decodes in `O(out * K)`. This is the CPU oracle's only packed
-    /// read (`poot-eval`'s `decode_packed_row`); the executor copies stored rows and never decodes one.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn decode_row(&self, row: usize, out: &mut [f32]) -> Result<(), DecodeError> {
-        let shape = self.weight.shape;
-        if row >= shape[0] {
-            return Err(DecodeError::Coordinate {
-                format: self.weight.format,
-                coordinate: [row, 0],
-                shape,
-            });
-        }
-        if out.len() != shape[1] {
-            return Err(DecodeError::RowOutput {
-                format: self.weight.format,
-                k: shape[1],
-                len: out.len(),
-            });
-        }
-        let descriptor = self.weight.format.descriptor();
-        match descriptor.storage {
-            Storage::Blocks(_) => {
-                let [_, row_bytes] = self.weight.source_shape(SourceRole::Blocks);
-                let start = row * row_bytes;
-                let bytes =
-                    &self.source(SourceRole::Blocks).bytes.as_slice()[start..start + row_bytes];
-                if self.content_pending() {
-                    let check = self.block_check().map_err(|_| DecodeError::Overflow {
-                        format: self.weight.format,
-                    })?;
-                    if let ContentCheck::Blocks(blocks) = &*check
-                        && let Err(PayloadReadError::Content(PackedWeightError::NonFiniteField {
-                            operand,
-                            element,
-                            ..
-                        })) = self.check_blocks(blocks, start, bytes)
-                    {
-                        return Err(DecodeError::NonFiniteStored {
-                            format: self.weight.format,
-                            role: operand,
-                            element,
-                        });
-                    }
-                }
-                descriptor.decode_blocks(bytes, out)
-            }
-            Storage::Planar(_) => {
-                let sources: Vec<(PlanarRole, &[u8])> = self
-                    .sources
-                    .iter()
-                    .map(|source| {
-                        let SourceRole::Planar(role) = source.role else {
-                            unreachable!("a planar payload holds only Planar sources")
-                        };
-                        (role, source.bytes.as_slice())
-                    })
-                    .collect();
-                descriptor.decode_planar_row(shape, &sources, row, out)?;
-                Ok(())
-            }
-        }
     }
 }
 

@@ -1,49 +1,5 @@
-use crate::{
-    BoundKernarg, DeviceStoreFence, KernelHandle, QueuePublicationContract, RocmContext, RocmError,
-    bindings, publication,
-};
+use crate::{BoundKernarg, KernelHandle, RocmContext, RocmError, bindings, publication};
 use std::ffi::c_void;
-
-/// Provenance retained for a Card 333 discrete PCIe device-ring receipt.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DeviceRingReceiptProvenance {
-    /// Whether `HSA_ALLOCATE_QUEUE_DEV_MEM=1` was set in the process environment when the queue was created.
-    pub allocate_queue_dev_mem: bool,
-    /// The queue-creation API and environment switch that produced the device-memory ring, as a label.
-    pub queue_api: &'static str,
-    /// HSA queue type passed to `hsa_queue_create` (`HSA_QUEUE_TYPE_MULTI`).
-    pub queue_type_requested: u32,
-    /// HSA queue type the created queue reports.
-    pub queue_type_returned: u32,
-    /// HSA queue feature bits the created queue reports.
-    pub queue_features: u32,
-    /// Ring size the created queue reports, in AQL packets.
-    pub queue_size: u32,
-    /// HSA agent name of the GPU.
-    pub agent_name: String,
-    /// AMD product name of the GPU, falling back to the agent name when none is reported.
-    pub product_name: String,
-    /// ISA name of the GPU (for example `amdgcn-amd-amdhsa--gfx1151`).
-    pub isa_name: String,
-    /// PCI bus/device/function id of the GPU, when the driver reports it.
-    pub bdfid: Option<u32>,
-    /// PCI domain of the GPU, when the driver reports it.
-    pub pci_domain: Option<u32>,
-    /// Number of hops on the link from the host CPU agent to the GPU's memory pool.
-    pub num_link_hops: u32,
-    /// HSA link-info type of each hop; must contain PCIe for this receipt to be taken.
-    pub link_types: Vec<u32>,
-    /// The queue publication contract the validated ring memory and host link resolved to.
-    pub contract: QueuePublicationContract,
-}
-
-impl DeviceRingReceiptProvenance {
-    /// Whether the host-to-GPU memory-pool link includes a PCIe hop.
-    pub fn has_pcie_link(&self) -> bool {
-        self.link_types
-            .contains(&bindings::HSA_AMD_LINK_INFO_TYPE_PCIE)
-    }
-}
 
 /// Header value a body write leaves in the slot until the reverse header-publication step
 /// release-stores a valid KERNEL_DISPATCH header. Note the HSA numbering: packet type 0 is
@@ -115,8 +71,7 @@ impl KernargAddress for BoundKernarg {
     }
 }
 
-/// The context-free half of [`LiveAqlChunkSink`]: everything `write_body`, `publish_header` and
-/// `device_store_fence` touch - the ring pointer, the dispatches, the completion signal and the
+/// The context-free half of [`LiveAqlChunkSink`]: everything `write_body` and `publish_header` touch - the ring pointer, the dispatches, the completion signal and the
 /// header value - with no `RocmContext` field, so a model-free test can construct it over a synthetic
 /// ring and assert publication behavior instead of reading source (card 617). `K` is the dispatches'
 /// kernarg source: [`BoundKernarg`] in production, a test newtype in `tests.rs`.
@@ -168,12 +123,6 @@ impl<K: KernargAddress> AqlRingWriter<'_, K> {
         }
     }
 
-    /// The single injected fence effect between a chunk's body writes and its header publication:
-    /// the real architecture fence, issued without a live queue in the way.
-    pub(crate) fn device_store_fence(&mut self, fence: DeviceStoreFence) {
-        fence.issue();
-    }
-
     /// Release-store the header of the slot whose body `write_body` just wrote, so the packet
     /// processor reads the completed packet exactly once.
     pub(crate) fn publish_header(&mut self, slot_index: u64) {
@@ -189,7 +138,7 @@ impl<K: KernargAddress> AqlRingWriter<'_, K> {
 
 /// Publishes packets into the context's live AQL ring. `doorbell` is the context queue's doorbell
 /// signal, and this half owns the only [`publication::AqlChunkSink`] methods that call HSA
-/// (`reserve`, `wait_for_space`, `ring_doorbell`); the three ring methods forward to the
+/// (`reserve`, `wait_for_space`, `ring_doorbell`); the two ring methods forward to the
 /// [`AqlRingWriter`] field, which needs no queue. `writer.ring` is the queue's `base_address`, so
 /// every slot index either half passes (masked by the validated power-of-two queue size, after
 /// `wait_for_space` proved the packet processor has consumed it) addresses a free slot of the ring.
@@ -249,12 +198,6 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
         self.writer
             .write_body(packet_index, slot_index, is_final_packet);
         Ok(())
-    }
-
-    fn device_store_fence(&mut self, fence: DeviceStoreFence) {
-        // Production half of the single injected fence effect from publish_chunks, on the writer that
-        // owns the body and header stores it orders.
-        self.writer.device_store_fence(fence);
     }
 
     fn publish_header(&mut self, _packet_index: usize, slot_index: u64) -> Result<(), Self::Error> {

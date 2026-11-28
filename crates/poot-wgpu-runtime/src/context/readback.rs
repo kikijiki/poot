@@ -71,10 +71,9 @@ impl Context {
         enc.copy_buffer_to_buffer(&b.buf, 0, &staging, 0, size);
         let staged_faults = self.stage_pending_faults(&mut enc);
         // NOTE (G6): this is its own `queue.submit`, separate from a preceding `submit_encoded`, and
-        // not counted by `self.submits` (only `submit_encoded`/`dispatch`/`dispatch_dev` bump it). A
-        // cached decode step is therefore at least 2 real wgpu submits (compute batch + this readback
-        // copy), not the 1 the "SC-002" doc comments describe; the on-device-argmax variant adds a third
-        // (the argmax kernel's `dispatch_dev`) plus this one again for the index.
+        // not counted by `self.submits` (only `submit_encoded` bumps it). A cached decode step is
+        // therefore at least 2 real wgpu submits (compute batch + this readback copy), not the 1 the
+        // "SC-002" doc comments describe.
         self.native_submits.set(self.native_submits.get() + 1);
         self.record_submit(poot_runtime_common::CallPurpose::Readback);
         self.queue.submit(Some(enc.finish()));
