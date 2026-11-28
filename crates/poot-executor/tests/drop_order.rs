@@ -12,11 +12,7 @@ use std::sync::Arc;
 
 use poot_executor::{Device, DeviceTime, Dispatch, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::{BinOp, Builder, Slot, SlotKey, StateRole, TensorType};
-use poot_graph_plan::{
-    CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
-    staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::{CompileLimits, CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::BufferRole;
@@ -216,13 +212,9 @@ fn program() -> (StagedProgram, Arc<WeightStore>, Arc<WeightMap>) {
     let mut names = poot_graph_ir::test_support::const_weights::ConstWeights::new(&store);
     let g = names.graph(&g);
     let map = Arc::new(names.map());
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target()),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target(),
         &CompileOptions::new(CompileLimits::STANDARD),
     )
     .expect("the fixture compiles for the fake target");

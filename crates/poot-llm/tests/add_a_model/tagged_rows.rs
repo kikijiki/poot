@@ -32,7 +32,10 @@ use poot_runtime_common::DeviceBackend;
 use poot_tensor::HostTensor;
 
 use crate::tagged::{self, GENERATED_TAG, TAG, TAGS, VOCAB};
-use crate::{CAPACITY, Counting, FakeDevice, driver_options, greedy, nz, write_checkpoint};
+use crate::{
+    CAPACITY, Counting, FakeDevice, assert_runs_the_oracles_program, driver_options, greedy, nz,
+    write_checkpoint,
+};
 
 /// The prompt, as token ids.
 const PROMPT: [u32; 6] = [3, 17, 8, 29, 5, 21];
@@ -308,6 +311,7 @@ fn assert_generate_matches_the_oracle(choice: BackendChoice, backend: DeviceBack
     let mut driver = Driver::new(Arc::new(load(&dir)), executor, driver_options(8, 64))
         .unwrap()
         .serve(Layout::Contiguous);
+    assert_runs_the_oracles_program(&driver);
     for (tags, pinned) in [(&PROMPT_TAGS, PINNED), (&OTHER_TAGS, PINNED_OTHER)] {
         assert_eq!(oracle_tokens(&*model, &fixture.store, tags), pinned);
         let generation = driver

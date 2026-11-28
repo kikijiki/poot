@@ -29,7 +29,10 @@ use poot_target::{AmdArch, Backend};
 use poot_test_util::device_caps::default_caps_for;
 
 use crate::parallel::{self, FAMILY, VOCAB};
-use crate::{Counting, FakeDevice, driver_options, oracle_tokens, shape, write_checkpoint};
+use crate::{
+    Counting, FakeDevice, assert_runs_the_oracles_program, driver_options, oracle_tokens, shape,
+    write_checkpoint,
+};
 
 /// The prompt, as token ids.
 const PROMPT: [u32; 6] = [3, 17, 8, 29, 5, 21];
@@ -198,6 +201,7 @@ fn assert_generate_matches_the_oracle(choice: BackendChoice, backend: DeviceBack
     let mut driver = Driver::new(Arc::new(load(&dir)), executor, driver_options(8, 64))
         .unwrap()
         .serve(Layout::Contiguous);
+    assert_runs_the_oracles_program(&driver);
     let generation = driver
         .generate(request(), &mut |_: u32, _: &str| {
             GenerationControl::Continue(())

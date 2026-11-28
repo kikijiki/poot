@@ -424,12 +424,6 @@ impl FormatDescriptor {
         None
     }
 
-    /// Decode a run of whole blocks (a GGUF row or tensor) into `out`, through the format's
-    /// compiled [plan](crate::plan).
-    pub fn decode_blocks(&self, bytes: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
-        crate::plan::decode_blocks(self.format, bytes, out)
-    }
-
     /// The `[rows, row_bytes]` grid of the `role` planar operand's source tensor for a logical
     /// `[out, K]` shape: `rows` stored rows, each `row_bytes` bytes. The one place a byte extent is
     /// derived from the stored element grid ([`Self::stored_shape`]) and the element width
@@ -728,7 +722,7 @@ mod tests {
         }
 
         /// Decode element `index` of one block: the reference interpreter the compiled
-        /// [plan](crate::plan) is tested against.
+        /// plan (`test_support::plan`) is tested against.
         pub(crate) fn decode_block_value(
             &self,
             block: &[u8],

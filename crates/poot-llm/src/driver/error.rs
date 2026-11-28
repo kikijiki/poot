@@ -228,7 +228,7 @@ pub enum InvalidRequest {
     #[error("no prepared sampling head serves {need:?}")]
     HeadNotPrepared {
         /// What the step's picking rows ask of the head, joined.
-        need: poot_graph_ir::ops::sampling::SampleSpec,
+        need: poot_blocks::sampling::SampleSpec,
     },
     /// `generate` on a paged driver whose pool cannot hold the request.
     #[error("the paged pool cannot hold the request: {needed_blocks} more blocks needed")]

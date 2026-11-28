@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use poot_graph_ir::{Builder, Graph, OpKind, ShapeError, Slot, TensorType, ValueId};
 
-use crate::{EvalError, EvalOptions, ExactBf16Error, ExactValue, Value, eval};
+use crate::{EvalError, EvalOptions, Value, eval};
 use poot_graph_ir::test_support::graph_fixtures;
 use poot_tensor::HostTensor;
 
@@ -284,16 +284,6 @@ fn dense_contraction_matches_the_mixed_matmul_definition() {
     assert_eq!(dense_bits(&output), expected.map(f32::to_bits));
 }
 
-// Card 554d: `dense_eval_rejects_both_packed_bf16_readers_by_name` (Card 381 FR-007)
-// deleted. Its premise - that `DenseContraction{weight:BF16}`/`DenseRowGather{source:BF16}` are a
-// packed storage scheme the dense walk cannot read, distinct from the Spec 376 BF16 lane - no longer
-// holds: `resolve::classify` admits exactly this `(F32, BF16, rank 2)` shape as
-// `WeightContraction`/`RowGatherWiden` regardless of which pass produced the equation, and the one
-// walk has no second, unsupported reading of the identical op/dtype/rank shape to reject. The two
-// sibling tests this file already keeps - `dense_contraction_matches_the_mixed_matmul_definition` and
-// `dense_row_gather_matches_gather_then_widen` - bind real data through these exact same constructed
-// graphs and assert the correct computed bits, which is what the one walk actually does with them now.
-
 /// Card 381 FR-006. The token embedding after `fold_dense_bf16_row_gathers`: one `DenseRowGather` in
 /// place of the gather and widening cast. The expected bits are the decoded words
 /// `bf16_gather_reads_the_selected_rows` asserts, not compared against another poot evaluation.
@@ -433,33 +423,33 @@ fn dense_row_gather_matches_gather_then_widen() {
     assert_eq!(dense_bits(&output), expected.map(f32::to_bits));
 }
 
+/// A BF16 Reshape shares the source's words, and a Reshape of a transposed operand holds the elements in
+/// the transposed order. Mutation: in `HostTensor::new` keep a strided payload whose shape differs from
+/// the new one; the second half reads the source's order or panics.
 #[test]
-fn bf16_reshape_aliases_contiguous_views_only() {
+fn bf16_reshape_shares_words_and_flattens_a_transpose() {
     let builder = Builder::for_tests();
     let source = builder
         .constant("table", TensorType::new([2, 3], DType::BF16))
         .unwrap();
     let reshaped = builder.reshape(source, vec![3, 2]).unwrap();
     let graph = builder.finish(reshaped).unwrap();
-    let view = table(&[2, 3]);
+    let bound = table(&[2, 3]);
     let output = eval(
         &graph,
-        &HashMap::from([(source.id(), Value::from(view))]),
+        &HashMap::from([(source.id(), Value::from(bound.clone()))]),
         EvalOptions::default(),
     )
-    .map(|r| r.output);
-    let Value::Exact(ExactValue::Bf16(output)) = output.unwrap() else {
-        panic!("reshape must stay exact BF16");
-    };
+    .unwrap()
+    .output
+    .into_host()
+    .unwrap();
     assert_eq!(output.shape(), [3, 2]);
-    assert_eq!(
-        (0..6).map(|flat| output.value(flat)).collect::<Vec<_>>(),
-        WORDS[..6]
-            .iter()
-            .map(|&(_, value)| value)
-            .collect::<Vec<_>>()
+    assert_eq!(output.dtype(), DType::BF16);
+    assert!(
+        std::ptr::eq(output.as_half().unwrap(), bound.as_half().unwrap()),
+        "a row-major reshape copies no word"
     );
-    assert_eq!(output.physical_bytes(), 12);
 
     let builder = Builder::for_tests();
     let source = builder
@@ -474,30 +464,17 @@ fn bf16_reshape_aliases_contiguous_views_only() {
         &HashMap::from([(source.id(), Value::from(table(&[2, 3])))]),
         EvalOptions::default(),
     )
-    .map(|r| r.output);
-    assert!(matches!(
-        output,
-        Err(EvalError::ExactBf16(
-            ExactBf16Error::NonContiguousReshape { .. }
-        ))
-    ));
+    .map(|r| r.output)
+    .unwrap();
+    let transposed = [0, 3, 1, 4, 2, 5].map(|row_major| WORDS[row_major].1.to_bits());
+    assert_eq!(dense_bits(&output), transposed);
 }
 
-// Card 554d: `bf16_admission_rejects_other_consumers_before_execution` deleted its
-// `Slice`/`MatMul(BF16,BF16)`/`Cast(F32,BF16)` rejection assertions. Its premise - a closed list of
-// Spec 376-admitted BF16-touching shapes, with every other shape rejected before any equation runs -
-// no longer holds: `evaluate_dense`'s own `get()` closure (the "one-equation dense bridge", card
-// 396) materializes an exact BF16 carrier through `dense_tensor_or_materialize` for ANY generic op
-// that doesn't match a Spec 376 special case, one equation's worth at a time (safe, since nothing
-// beyond that one equation's selected elements is ever materialized). `Slice` on a gathered BF16 row
-// and `MatMul` of two derived-BF16 operands both now compute a real result through that bridge
-// instead of refusing, and `Cast(F32, BF16)` was always an ordinary admitted narrowing cast
-// (`evaluate_cast`'s `(F32, BF16|F16)` arm) - never gated by this admission list to begin with.
 #[test]
 fn matmul_rejects_bf16_weight_on_the_left_at_infer_time() {
     // Card 623 (SC-001): `MatMul` rejects the reverse pairing (BF16 activation x F32 weight,
     // "weight on the left") at `infer` now, so it never reaches the evaluator at all - a trace-time
-    // `ShapeError`, not an `ExactBf16` admission rejection.
+    // `ShapeError`.
     let matmul_err = OpKind::matmul()
         .infer(&[
             TensorType::new(vec![2, 2], DType::BF16),
@@ -512,14 +489,6 @@ fn matmul_rejects_bf16_weight_on_the_left_at_infer_time() {
         }
     ));
 }
-
-// Card 554d: `bf16_reservation_failure_publishes_nothing` deleted. It forced a
-// fallible BF16-table allocation failure via `observer.bf16_mut().force_reservation_failure()` and
-// asserted `ExactBf16Error::Reservation`. Both the hook and the error variant are gone: BF16-table
-// allocation in the new `walk.rs` uses `operand::initialized_arc_slice`, which is non-fallible, so
-// there is no way to force this failure anymore. Not reinstated with an invented fallible-reservation
-// hook (would require editing `walk.rs`/`operand.rs`, outside this file and outside a mechanical
-// migration's authority).
 
 /// SC-003: an F32 chain containing a BF16 `Gather`, an I32 `Binary` and a `Select`
 /// evaluates to the same bits whether it stands alone or an unrelated `F32 -> E4M3FN -> F32` branch

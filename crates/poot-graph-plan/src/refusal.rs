@@ -60,6 +60,41 @@ pub enum Capability {
     ImportedKernelPlanning,
     /// No kernel lowers this op for this combination of operand and output dtypes.
     DtypeLowering,
+    /// A planned kernel reads or writes a buffer through a param whose element type is not the buffer's: it
+    /// would reinterpret the stored bytes. The check covers every read and write of every dispatch.
+    ParamElement {
+        /// The value whose buffer is bound (an alias or view chain's root), or `None` for a plan-local
+        /// scratch buffer.
+        value: Option<ValueId>,
+        /// The storage the buffer is planned in.
+        storage: poot_target::BufferStorage,
+        /// The kernel param's type.
+        param: poot_kernel_ir::Ty,
+    },
+    /// The op's static operand shapes or attributes violate its own layout rule.
+    OpLayout(poot_graph_ir::ShapeError),
+    /// An operand has fewer axes than the lowering reads.
+    OperandRank {
+        /// The operand.
+        value: ValueId,
+        /// Its rank.
+        rank: usize,
+        /// The least rank the lowering reads.
+        min: usize,
+    },
+    /// An additive attention mask's head axis is neither 1 (broadcast) nor the query head count (one mask
+    /// per head).
+    MaskHeadAxis {
+        /// The mask's shape, `[B, Hm, ..]`.
+        shape: Vec<usize>,
+        /// The query head count.
+        heads: usize,
+    },
+    /// The output's element count overflows the host's `usize`.
+    ElementCountOverflow {
+        /// The output shape.
+        shape: Vec<usize>,
+    },
     /// The typed packed E4M3FN storage has no lowering for this op on this target.
     E4m3Storage,
     /// A packed E4M3FN kernel over a zero-element operand or output; its packed layout has no words to
@@ -353,6 +388,13 @@ pub enum StorageGap {
     E4m3PackedLanes,
     /// The dtype is none of the widths an Intel NPU region carries (F16, F32, I32).
     VpuDtype,
+    /// A dense I8 or E4M3FN value has no element lane on any device: only a packed lane holds those bytes
+    /// (a packed-weight carrier or a row-gather table), so no equation can compute one and no input, state or
+    /// output can be one.
+    NoDeviceLane,
+    /// A checkpoint-storage-only dtype (`Bool`, `U8`, `I16`, `U16`, `U32`, `I64`, `U64`, `F64`, `E8M0`): a
+    /// checkpoint header can carry it, no device buffer holds it.
+    StorageOnlyDtype,
 }
 
 impl RefusalDtypes {
@@ -532,6 +574,33 @@ impl fmt::Display for Capability {
             Capability::ImportedKernelPlanning => f.write_str(
                 "the op lowers through imported-kernel production planning, not the generic planner",
             ),
+            Capability::ParamElement {
+                value,
+                storage,
+                param,
+            } => {
+                match value {
+                    Some(value) => write!(f, "the buffer of {value}")?,
+                    None => f.write_str("a scratch buffer")?,
+                }
+                write!(
+                    f,
+                    ", stored as {storage}, is bound to a kernel param of type {param:?}"
+                )
+            }
+            Capability::OpLayout(error) => write!(f, "{error}"),
+            Capability::OperandRank { value, rank, min } => write!(
+                f,
+                "operand {value} has rank {rank}, below the {min} the lowering reads"
+            ),
+            Capability::MaskHeadAxis { shape, heads } => write!(
+                f,
+                "the mask head axis must be 1 (broadcast) or {heads} (one per query head), got mask shape \
+                 {shape:?}"
+            ),
+            Capability::ElementCountOverflow { shape } => {
+                write!(f, "the output shape {shape:?} overflows usize")
+            }
             Capability::DtypeLowering => {
                 f.write_str("no kernel lowers this op for these operand and output dtypes")
             }
@@ -744,6 +813,13 @@ impl fmt::Display for StorageGap {
             StorageGap::VpuDtype => f.write_str(
                 "an Intel NPU region carries only F16, F32 and I32 values",
             ),
+            StorageGap::NoDeviceLane => f.write_str(
+                "a dense value of this dtype has no element lane; only packed-weight carriers and packed \
+                 row-gather tables hold its bytes",
+            ),
+            StorageGap::StorageOnlyDtype => {
+                f.write_str("a checkpoint-storage-only dtype has no device storage")
+            }
         }
     }
 }

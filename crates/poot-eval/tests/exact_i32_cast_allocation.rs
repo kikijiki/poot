@@ -24,8 +24,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use poot_eval::{EvalOptions, ExactI32TensorView, Value, eval};
+use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::Builder;
+use poot_tensor::HostTensor;
 
 /// Selected words. Both the Gather result and the f32 cast result are `SELECTED * 4` bytes.
 const SELECTED: usize = 4096;
@@ -153,11 +154,11 @@ fn selected_cast_allocates_only_its_published_result() {
     let inputs = HashMap::from([
         (
             table.id(),
-            Value::from(ExactI32TensorView::try_from_words(vec![SELECTED], table_words).unwrap()),
+            Value::from(HostTensor::i32_arc(vec![SELECTED], table_words)),
         ),
         (
             index.id(),
-            Value::from(ExactI32TensorView::try_from_words(vec![SELECTED], index_words).unwrap()),
+            Value::from(HostTensor::i32_arc(vec![SELECTED], index_words)),
         ),
     ]);
     let (result, records) =

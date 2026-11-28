@@ -4,7 +4,9 @@
 
 use std::num::NonZeroUsize;
 
-use poot_graph_plan::{CompileError, CompileLimits, CompileOptions, Target, compile};
+use poot_graph_plan::{
+    AdmissionError, CompileError, CompileLimits, CompileOptions, Target, compile,
+};
 use poot_target::Backend;
 use poot_test_util::device_caps::default_caps_for;
 
@@ -62,7 +64,7 @@ fn a_real_model_trace_under_explicit_limits_reaches_compile_and_each_budget_refu
     assert!(
         matches!(
             compile(&graph, &wgpu(), &options(tight)),
-            Err(CompileError::Expansion(_))
+            Err(CompileError::Admission(error)) if matches!(*error, AdmissionError::Expansion(_))
         ),
         "the compile's own cap refuses the graph the trace's cap admitted"
     );

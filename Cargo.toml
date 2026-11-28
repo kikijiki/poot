@@ -5,11 +5,13 @@
 resolver = "3"
 members = [
     "crates/poot-graph-ir",
+    "crates/poot-blocks",
     "crates/poot-tensor",
     "crates/poot-text",
     "crates/poot-executor",
     "crates/poot-executor-parity",
     "crates/poot-models",
+    "crates/poot-model-rows",
     "crates/poot-eval",
     "crates/poot-load",
     "crates/poot-llm",
@@ -135,11 +137,13 @@ unsafe_code = "deny"
 [workspace.dependencies]
 # internal
 poot-graph-ir = { path = "crates/poot-graph-ir" }
+poot-blocks = { path = "crates/poot-blocks" }
 poot-tensor = { path = "crates/poot-tensor" }
 poot-text = { path = "crates/poot-text" }
 poot-executor = { path = "crates/poot-executor" }
 poot-executor-parity = { path = "crates/poot-executor-parity" }
 poot-models = { path = "crates/poot-models" }
+poot-model-rows = { path = "crates/poot-model-rows" }
 poot-kernel-ir = { path = "crates/poot-kernel-ir" }
 poot-codegen = { path = "crates/poot-codegen" }
 poot-profile = { path = "crates/poot-profile" }

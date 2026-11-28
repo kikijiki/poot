@@ -4,12 +4,8 @@
 //! each query attends to the `index_topk` best of them. The indexer reads the low-rank query, so a
 //! config without `q_lora_rank` is refused.
 
-#[cfg(feature = "test-support")]
-use super::deepseek2::hf_shapes;
 use super::deepseek2::{Kind, Scoring, build_family};
 use crate::model::{FamilyKey, ModelError};
-#[cfg(feature = "test-support")]
-use crate::registry::Fixture;
 use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
 use poot_quant::weights::WeightStore;
 
@@ -31,27 +27,9 @@ fn build(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelEr
     build_family(KIND, raw, store)
 }
 
-/// The fixture's config: the V3 fixture plus an indexer of 2 heads of 16 dims keeping 3 positions
-/// (fewer than the longest prompt the rows trace, so the selection drops positions).
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture_config() -> serde_json::Value {
-    let mut config = super::deepseek3::fixture_config();
-    config["model_type"] = serde_json::json!("deepseek_v32");
-    config["index_n_heads"] = serde_json::json!(2);
-    config["index_head_dim"] = serde_json::json!(16);
-    config["index_topk"] = serde_json::json!(3);
-    config
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture() -> Fixture {
-    let config = fixture_config();
-    let shapes = hf_shapes(&config, true, true);
-    Fixture::bf16(config, shapes)
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::test_support::families::deepseek32::*;
     use serde_json::json;
 
     use super::super::deepseek2::family_tests::*;

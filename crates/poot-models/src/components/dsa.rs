@@ -533,7 +533,7 @@ pub fn pooled_dsa(
 
 #[cfg(test)]
 mod tests {
-    use poot_graph_ir::rope_table::RopeFlavor;
+    use crate::components::rope_table::RopeFlavor;
     use poot_graph_ir::{Slot, TensorType};
 
     use super::*;

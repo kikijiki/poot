@@ -70,7 +70,7 @@ fn softcapped_attention(q_scale: f32) -> Fixture {
             vec![1, HKV, LK, D],
             positive(HKV * LK * D, seed, 1.0)
                 .into_iter()
-                .map(poot_quant::scalar::f32_to_f16)
+                .map(poot_tensor::float::f32_to_f16)
                 .collect::<Vec<u16>>(),
         )
     };

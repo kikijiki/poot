@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::model::{LogitRows, StepSpec};
+use crate::exact_options;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Arg, Device, DeviceTime, Dispatch, EntryId, ExecutableId, Executor, NoSync, StepInputs,
@@ -28,18 +28,18 @@ use poot_graph_ir::{
     ValidationId,
 };
 use poot_graph_plan::{
-    CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
-    staged::TargetSet, staged::compile_staged,
+    Target, multi_device::topology::DeviceId, staged::DevicePlacement, staged::ExpertPlacement,
+    staged::Partition, staged::StagedProgram, staged::TargetSet, staged::compile_staged,
+    test_support::compile_single,
 };
+use poot_models::model::{LogitRows, StepSpec};
+use poot_models::test_support::dense::{Dense, Family, step};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
 use poot_target::BufferStorage;
 use poot_tensor::{DType, HostView};
 use poot_weights::WeightMap;
-
-use super::dense::{Dense, Family, step};
 
 /// Decode positions of the qwen2 row: the cache capacity, and the number of steps it runs.
 const CAP: usize = 16;
@@ -95,32 +95,28 @@ fn store_for(g: &Graph) -> WeightStore {
     builder.build()
 }
 
-fn compile(g: &Graph, target: Target, devices: DevicePlacement) -> StagedProgram {
+/// The program cut after each of `after_layers`, every stage on the one device.
+fn compile_pipeline(g: &Graph, target: Target, after_layers: &[usize]) -> StagedProgram {
     compile_staged(
         g,
         &TargetSet::single(DeviceId(0), target),
         &Partition {
             experts: ExpertPlacement::AllResident,
-            devices,
+            devices: DevicePlacement::Pipeline {
+                after_layers: after_layers.to_vec(),
+                devices: vec![DeviceId(0); after_layers.len() + 1],
+            },
         },
-        &CompileOptions::new(CompileLimits::STANDARD)
-            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
+        &exact_options(),
     )
     .unwrap_or_else(|error| panic!("compile_staged: {error}"))
 }
 
-fn pipeline(after_layers: &[usize]) -> DevicePlacement {
-    DevicePlacement::Pipeline {
-        after_layers: after_layers.to_vec(),
-        devices: vec![DeviceId(0); after_layers.len() + 1],
-    }
-}
-
 /// A graph whose sole output is one named state value: a production entry that reads a carried
 /// buffer through the same bind, commit and readback path as any other.
-fn state_probe(name: &str, aval: TensorType) -> Graph {
+fn state_probe(name: &str, aval: TensorType, role: StateRole) -> Graph {
     let b = Builder::for_tests();
-    let state = b.state_input(name, aval, StateRole::Recurrent).unwrap();
+    let state = b.state_input(name, aval, role).unwrap();
     b.finish(poot_graph_ir::Outputs::new(state).with_state(&[(state, state)]))
         .unwrap()
 }
@@ -179,24 +175,30 @@ fn load_pair(
     after_layers: &[usize],
 ) -> Pair {
     let store = Arc::new(store_for(plain_graph));
-    let mut load = |placement: DevicePlacement| -> (ExecutableId, EntryId, Arc<WeightMap>) {
+    let mut load = |cut: Option<&[usize]>| -> (ExecutableId, EntryId, Arc<WeightMap>) {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(g);
         let map = Arc::new(weights.map());
         let exe = exec.load_weights(store.clone(), map.clone()).unwrap();
-        let program = compile(&named, target, placement);
+        let program = match cut {
+            Some(after_layers) => compile_pipeline(&named, target, after_layers),
+            None => {
+                compile_single(&named, target, &exact_options()).expect("the uncut graph compiles")
+            }
+        };
         let entry = exec.add_entry(exe, &program).unwrap();
         (exe, entry, map)
     };
-    let (single_exe, single_entry, _) = load(DevicePlacement::Single(DeviceId(0)));
-    let (pipe_exe, pipe_entry, _) = load(pipeline(after_layers));
+    let (single_exe, single_entry, _) = load(None);
+    let (pipe_exe, pipe_entry, _) = load(Some(after_layers));
     let probes = g
         .state_pairs()
         .map(|pair| {
             let meta = g.meta(pair.input);
-            let probe = state_probe(&meta.name().unwrap(), meta.aval.clone());
+            let probe = state_probe(&meta.name().unwrap(), meta.aval.clone(), pair.role);
             let mut on = |exe| {
-                let program = compile(&probe, target, DevicePlacement::Single(DeviceId(0)));
+                let program = compile_single(&probe, target, &exact_options())
+                    .expect("the state probe compiles");
                 (exe, exec.add_entry(exe, &program).unwrap())
             };
             (on(single_exe), on(pipe_exe))

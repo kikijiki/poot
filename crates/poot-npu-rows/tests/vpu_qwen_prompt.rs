@@ -27,12 +27,13 @@ use std::time::{Duration, Instant};
 
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
+use poot_executor_parity::token_step::Step;
 use poot_graph_ir::{Builder, Graph};
+use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileLimits, WeightFormats, bind_packed_weights, staged::StagedProgram};
 use poot_load::gguf::{GgufIndex, IdentityNames, read_gguf};
 use poot_models::model::{KvDtype, StepShape, StepSpec};
 use poot_models::registry::{RawConfig, Registry};
-use poot_models::test_support::weight_map::{Step, compile};
 use poot_npu::{VpuConfig, VpuDevice};
 use poot_quant::StoredBytes;
 use poot_runtime_common::DeviceBackend;
@@ -182,12 +183,14 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
         .compile_options(CompileLimits::STANDARD)
         .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
     let compile_started = Instant::now();
-    let program: StagedProgram = compile(&traced, target, &options);
+    let program: StagedProgram =
+        compile_single(&traced, target, &options).expect("the step compiles");
     println!("planned in {:?}", compile_started.elapsed());
     let stages: Vec<_> = program.stages().collect();
     assert_eq!(stages.len(), 1, "one program, no host stage");
     let narrowed = stages[0].2.graph().clone();
-    let reader = compile(&state_reader(&narrowed), target, &options);
+    let reader =
+        compile_single(&state_reader(&narrowed), target, &options).expect("the reader compiles");
 
     let exe = engine
         .load_weights(Arc::clone(&store), Arc::clone(&map))

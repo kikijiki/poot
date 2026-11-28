@@ -1,0 +1,27 @@
+[package]
+name = "poot-blocks"
+description = "The model-family and sampler blocks that crates below poot-models consume, composed over the graph IR"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# ADR-0113: the blocks only tests call (the token-by-token recurrences, the dense mixture-of-experts reference),
+# shared by the oracle, planner, executor and device tests above this crate. Enabled only from
+# `[dev-dependencies]` edges and from the dev-only `poot-executor-parity`.
+test-support = ["poot-graph-ir/test-support"]
+
+[dependencies]
+poot-graph-ir.workspace = true
+poot-tensor.workspace = true
+
+[dev-dependencies]
+# Turns the feature on for this crate's own tests.
+poot-blocks = { path = ".", features = ["test-support"] }
+
+[lints]
+workspace = true

@@ -1,7 +1,7 @@
 //! The GGUF block formats as one list, for tests that cover every format (POOT-1514).
 //!
 //! The list is the iteration side of two mappings the compiler already checks:
-//! [`WeightFormat::descriptor`] and the const-plan dispatch behind [`crate::plan::decode_blocks`]
+//! [`WeightFormat::descriptor`] and the const-plan dispatch behind [`crate::test_support::plan::decode_blocks`]
 //! both match every variant, so a new block format does not compile without a descriptor and a
 //! plan. The loader anchors the list: `poot-load` pins that the ggml types it reads are exactly
 //! these formats, so a format the loader accepts is never missing here. A test that covers "every

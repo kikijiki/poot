@@ -11,17 +11,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
+use poot_blocks::sampling::SampleSpec;
 use poot_executor::{Device, Dispatch, Engine};
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::SampleSpec;
 use poot_graph_ir::{BinOp, Graph, Slot, SlotKey};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target};
 use poot_models::components::embed::{EMBEDS, embeds_input};
 use poot_models::components::standard::Step;
 use poot_models::io::{ModelSchema, Presence, ProgramId, ProgramSpec, RequestInputs, StateSpec};
 use poot_models::model::{
-    FamilyKey, HiddenCarry, LogitRows, Model, ModelConfig, ModelError, ModelOutput, StepShape,
-    StepSpec, TraceError,
+    FamilyKey, HiddenCarry, KvDtype, LogitRows, Model, ModelConfig, ModelError, ModelOutput,
+    StepShape, StepSpec, TraceError,
 };
 use poot_models::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig, Registry};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -34,7 +34,9 @@ use poot_weights::WeightMap;
 
 use crate::core::sampler::Sampler;
 use crate::driver::block_table::BLOCK_SIZE;
-use crate::driver::device_tests::{NO_EOS, fixture_text, nz, open, options};
+use crate::driver::device_tests::{
+    NO_EOS, assert_runs_the_oracles_program, fixture_text, nz, open, options,
+};
 use crate::driver::error::{DriverError, InvalidOptions, Unsupported};
 use crate::driver::speculate::{NotSpeculated, ProposalObserver};
 use crate::driver::tests::tiny_text;
@@ -827,6 +829,8 @@ fn glm_driver(
     let options = DriverOptions {
         hidden_window: draft.carry_window(),
         draft,
+        // `oracle_drafts` traces the f32 cache (POOT-1648).
+        kv_dtype: Some(KvDtype::F32),
         ..options(8, CAPACITY)
     };
     Some(Driver::new(Arc::clone(handle), executor, options).unwrap())
@@ -1141,6 +1145,7 @@ fn mtp_proposals_equal_the_oracle_chain(choice: BackendChoice) {
         return;
     };
     let mut driver = prepare_one(driver, &PROMPT);
+    assert_runs_the_oracles_program(&driver, KvDtype::F32);
     let served = serve(&mut driver, &PROMPT, &mut Sampler::greedy());
     assert!(
         served.rounds.iter().any(is_partial),
@@ -1257,6 +1262,7 @@ fn mtp_two_rows_equal_off(choice: BackendChoice) {
     assert!(reference.1.is_empty(), "Off proposes nothing");
     let driver = glm_driver(choice, &handle, mtp(K)).expect("the device opened a moment ago");
     let mut driver = prepare_pair(driver);
+    assert_runs_the_oracles_program(&driver, KvDtype::F32);
     let (served, proposals) = serve_pair(&mut driver);
     assert_eq!(
         served, reference.0,

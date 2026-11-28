@@ -2,7 +2,7 @@
 //! in-graph computation) and a finite output on the CPU oracle. (Moved from
 //! `poot-eval/src/tests/alibi_attention.rs`; the hand-bias attention rows stay with the oracle.)
 
-use poot_graph_ir::ComputedConst;
+use poot_blocks::alibi::AlibiSlopes;
 use poot_graph_ir::Storage;
 use poot_models::model::{LogitRows, Model};
 use poot_models::registry::Registry;
@@ -35,11 +35,12 @@ fn bloom_alibi_decode_skips_rope() {
     }
 
     // The widened per-head bias is a graph computation over Slot::Pos ([1,1]) and the slopes.
+    // The BLOOM fixture has four attention heads.
+    let slopes = Storage::Computed(AlibiSlopes { heads: 4 }.constant());
     assert!(
-        g.inputs().iter().any(|id| matches!(
-            g.values()[*id].storage,
-            Storage::Computed(ComputedConst::AlibiSlopes { .. })
-        )),
+        g.inputs()
+            .iter()
+            .any(|id| g.values()[*id].storage == slopes),
         "an ALiBi decode graph must read the per-head slopes"
     );
 

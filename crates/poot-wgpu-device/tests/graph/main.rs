@@ -170,18 +170,9 @@ fn staged_replay(
     target: Target,
 ) -> poot_graph_plan::staged::StagedProgram {
     let gc = g.clone();
-    poot_graph_plan::staged::compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &gc,
-        &poot_graph_plan::staged::TargetSet::single(
-            poot_graph_plan::multi_device::topology::DeviceId(0),
-            target,
-        ),
-        &poot_graph_plan::staged::Partition {
-            experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-            devices: poot_graph_plan::staged::DevicePlacement::Single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-            ),
-        },
+        target,
         &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -358,7 +349,7 @@ fn realistic_gdn_attn_c64(c: usize, dk: usize, seed: u64) -> Vec<f32> {
     attn
 }
 
-/// GPU-vs-CPU check for `gdn_prefill_chunked` at the real chunk size C=64: builds a small synthetic graph (`H_k=2, H_v=4`,
+/// GPU-vs-CPU check for `delta_rule_chunked` at the real chunk size C=64: builds a small synthetic graph (`H_k=2, H_v=4`,
 /// tiled GQA, per-head dim `d`) for length `l`, evaluates it on CPU and the GPU executor, and checks both the output `o`
 /// and the carried state `s_out` (a state-carry divergence would corrupt later decode steps). `gpu` is constructed by the
 /// caller, which owns the skip-if-absent guard.
@@ -369,7 +360,7 @@ fn check_gdn_prefill_chunked_gpu(
     chunk: usize,
     d: usize,
 ) {
-    use poot_graph_ir::ops::gdn_prefill_chunked;
+    use poot_graph_ir::ops::{DeltaRuleInputs, delta_rule_chunked};
     let (h_k, h_v) = (2usize, 4usize);
     let c = chunk;
 
@@ -395,7 +386,7 @@ fn check_gdn_prefill_chunked_gpu(
     let mut kd = fillv(h_k * l * d, 202);
     l2norm(&mut kd, h_k * l, d);
     let vd = fillv(h_v * l * d, 303);
-    // g: small negative log-decay (already log-domain; no Log call inside gdn_prefill_chunked).
+    // g: small negative log-decay (already log-domain; no Log call inside delta_rule_chunked).
     let gd: Vec<f32> = (0..h_v * l)
         .map(|i| -0.05 - 0.03 * ((i * 5 + i / l) % 4) as f32)
         .collect();
@@ -419,7 +410,7 @@ fn check_gdn_prefill_chunked_gpu(
     }
 
     for (pick, label) in [(0u8, "o"), (1u8, "s_out")] {
-        // gdn_prefill_chunked returns two outputs but a one-shot entry returns only the graph's single `output` (as the deleted `GpuExecutor::run` did), so (as in
+        // delta_rule_chunked returns two outputs but a one-shot entry returns only the graph's single `output` (as the deleted `GpuExecutor::run` did), so (as in
         // `causal_conv1d_decode_gpu_matches_cpu`'s pick_state loop) build a fresh Builder per picked output rather than using
         // state_input/finish_with_state (CPU-only `eval_with_state`). `s_in` is bound as a plain constant.
         let b = Builder::for_tests();
@@ -457,7 +448,21 @@ fn check_gdn_prefill_chunked_gpu(
             ti.id(),
             ts.id(),
         ];
-        let (o, s_out) = gdn_prefill_chunked(&b, q, k, v, gate, beta, s_in, ti, ts, c).unwrap();
+        let (o, s_out) = delta_rule_chunked(
+            &b,
+            DeltaRuleInputs {
+                q,
+                k,
+                v,
+                g: gate,
+                beta,
+                s_in,
+            },
+            ti,
+            ts,
+            c,
+        )
+        .unwrap();
         let graph = b.finish(if pick == 0 { o } else { s_out }).unwrap();
 
         let mut inputs = HashMap::new();
@@ -486,10 +491,10 @@ fn check_gdn_prefill_chunked_gpu(
         assert_eq!(
             got.shape(),
             cpu.shape(),
-            "gdn_prefill_chunked l={l} c={c} [{label}] shape"
+            "delta_rule_chunked l={l} c={c} [{label}] shape"
         );
         assert_prefill_op_gpu_matches_cpu(
-            "gdn_prefill_chunked",
+            "delta_rule_chunked",
             &format!("l={l} c={c} {label}"),
             got.as_f32().unwrap(),
             cpu.as_f32().unwrap(),

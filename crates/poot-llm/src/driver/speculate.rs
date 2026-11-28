@@ -56,8 +56,8 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use poot_blocks::sampling::Adjust;
 use poot_executor::{ExecutableId, NoLate};
-use poot_graph_ir::ops::sampling::Adjust;
 use poot_graph_plan::WeightFormats;
 use poot_models::io::{InputSet, RequestInputs};
 use poot_models::model::{KvLayout, LogitRows, StepShape};

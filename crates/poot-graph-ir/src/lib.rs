@@ -2,7 +2,8 @@
 //!
 //! The graph is the program: a model forward is traced once, run with type-only [`Traced`] handles, into
 //! a [`Graph`] of [`OpKind`] operations. Model blocks (attention, norms, RoPE, MoE routing) are built
-//! from these primitives as compositions under [`ops`]. Every value carries a host-computed [`TensorType`]
+//! from these primitives as compositions: the generic algebra under [`ops`], a family's blocks above this
+//! crate. Every value carries a host-computed [`TensorType`]
 //! ([`OpKind::infer`] is the single source of truth) and no data. Plain host Rust: no GPU, no LLVM. Design
 //! lineage: jaxpr / DynamicJaxprTrace.
 
@@ -11,6 +12,8 @@ pub mod budget;
 pub mod builder;
 #[cfg(test)]
 mod builder_budget_tests;
+/// A constant table defined outside the IR, as a graph names it.
+mod computed_table;
 /// Composite ops defined by their decomposition into primitives (Card 556, ADR-0101 tier 1).
 #[cfg(any(test, feature = "test-support"))]
 pub mod decompose;
@@ -29,7 +32,6 @@ pub mod packed_source;
 pub mod precision;
 /// The interval analysis of I32 values and the declared slot ranges it starts from (POOT-726).
 pub mod range;
-pub mod rope_table;
 /// The checked forward write map of an in-place row write.
 mod slot_map;
 #[cfg(any(test, feature = "test-support"))]
@@ -43,6 +45,7 @@ pub use budget::{Charged, Ledger, LedgerEvent, Reservation};
 pub use builder::{Builder, LayerScope, Outputs, ScanResult, Traced, WitnessDeclaration};
 #[cfg(any(test, feature = "test-support"))]
 pub use builder::{BuilderAppendAccounting, BuilderAppendPlan, PreparedBuilderAppend};
+pub use computed_table::{ConstTable, TableConst};
 pub use error::{
     BuilderCollection, BuilderError, BuilderValueNamespace, FusedOperandReason,
     GraphValidationError, Requirement, ScanReason, ShapeError, SideOutputReason,

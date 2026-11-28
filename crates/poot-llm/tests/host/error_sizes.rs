@@ -49,10 +49,14 @@ fn slice_one_error_types_stay_under_the_clippy_threshold() {
 }
 
 fn plan_cause() -> poot_graph_plan::PlanError {
-    poot_graph_plan::PlanError::BadShape("test cause".to_string())
+    poot_graph_plan::PlanError::ScatterNotInPlace {
+        value: poot_graph_ir::ValueId::new(0),
+    }
 }
 
-const PLAN_CAUSE_TEXT: &str = "bad shape for planning: test cause";
+const PLAN_CAUSE_TEXT: &str = "v0 is a ScatterUpdate whose output is not donated to its base's state buffer: the \
+    kernel writes only the rows its slot map names, so its base must be a carried state whose old value nothing \
+    else reads";
 
 fn stage_cause() -> poot_graph_plan::CompileError {
     poot_graph_plan::CompileError::from(plan_cause())
@@ -88,7 +92,7 @@ fn boxing_a_cause_does_not_cut_the_source_chain() {
 
     assert!(
         plan.source().is_none(),
-        "PlanError::BadShape is the root of this chain"
+        "PlanError::ScatterNotInPlace is the root of this chain"
     );
 }
 

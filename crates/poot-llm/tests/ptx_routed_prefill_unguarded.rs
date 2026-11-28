@@ -17,12 +17,14 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use poot_executor::{Device, Engine, Executor, NoSync};
+use poot_executor_parity::token_step::Step;
 use poot_graph_ir::Graph;
 use poot_graph_plan::{KernelChoice, Target};
 use poot_kernelgen::{ContractionSpec, KernelRequest};
+use poot_model_rows::exact_options;
 use poot_models::model::Model;
 use poot_models::registry::Registry;
-use poot_models::test_support::weight_map::{self, Step};
+use poot_models::test_support::weight_map;
 use poot_ptx_device::PtxDevice;
 use poot_quant::weights::WeightStore;
 use poot_runtime_common::DeviceBackend;
@@ -146,7 +148,8 @@ fn run(
     graph: &Graph,
     step: &Step,
 ) -> Run {
-    let staged = weight_map::compile(graph, target, &weight_map::standard_options());
+    let staged = poot_graph_plan::test_support::compile_single(graph, target, &exact_options())
+        .expect("the prefill compiles");
     let exe = engine
         .load_weights(Arc::clone(&fixture.store), Arc::clone(&fixture.map))
         .expect("weights load");

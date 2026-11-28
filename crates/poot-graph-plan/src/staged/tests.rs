@@ -450,7 +450,21 @@ fn moe_model(tokens: usize, layers: usize) -> Graph {
                 TensorType::f32(vec![EXPERTS, INTER, HIDDEN]),
             )
             .unwrap();
-        let y = poot_graph_ir::ops::moe(&b, x, router, w_in, w_out, EXPERTS, TOP_K, INTER).unwrap();
+        let y = poot_blocks::moe::moe(
+            &b,
+            x,
+            poot_blocks::moe::MoeWeights {
+                router_w: router,
+                w_in,
+                w_out,
+            },
+            poot_blocks::moe::MoeDims {
+                n_experts: EXPERTS,
+                k: TOP_K,
+                inter: INTER,
+            },
+        )
+        .unwrap();
         x = b.binary(BinOp::Add, x, y).unwrap();
     }
     b.finish(x).unwrap()

@@ -1,7 +1,8 @@
 //! The definition of `OpKind::SelectedAttention`: dense attention under the mask a block selection makes.
 
 use super::{
-    AttentionKeys, BinOp, Builder, BuilderError, RedOp, Scalar, Traced, attention_over_keys,
+    AttentionKeys, BinOp, Builder, BuilderError, KeyedAttention, RedOp, Scalar, Traced,
+    attention_over_keys,
 };
 use crate::precision::OperandPrecision;
 use crate::types::DType;
@@ -117,7 +118,7 @@ pub fn selected_block_mask(
 /// attention and one `[B, Lq, K, blocks]` indicator.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
+    reason = "the attention operands, the block ids and positions that select keys, and the scalar attributes (n_rep, scale, softcap, ratio, precision) of one op in the op's own order; each is a distinct graph value or typed scalar the shape rule reads, and the callers build them from locals of the same names"
 )]
 pub fn selected_attention(
     b: &Builder,
@@ -136,15 +137,17 @@ pub fn selected_attention(
     let mask = selected_block_mask(b, ids, pos, ratio, lk)?;
     attention_over_keys(
         b,
-        q,
-        AttentionKeys::Single(k),
-        v,
-        n_rep,
-        scale,
-        mask,
-        softcap,
-        None,
-        None,
-        precision,
+        KeyedAttention {
+            q,
+            keys: AttentionKeys::Single(k),
+            v,
+            n_rep,
+            scale,
+            mask,
+            attn_logit_softcap: softcap,
+            live_len: None,
+            sinks: None,
+            precision,
+        },
     )
 }

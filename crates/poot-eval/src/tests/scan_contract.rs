@@ -4,8 +4,9 @@
 
 use std::collections::HashMap;
 
+use poot_blocks::recurrence::ssd_step;
 use poot_graph_ir::ops::{
-    gdn_prefill_chunked, lower_triangle, mamba2_ssd_decode, mamba2_ssd_prefill,
+    DeltaRuleInputs, SsdInputs, delta_rule_chunked, lower_triangle, ssd_chunk,
 };
 use poot_graph_ir::test_support::scan::{ScanFixture, ScanInputs};
 use poot_graph_ir::{Builder, OpKind, Operand, ScanAttrs, ScanFamily, StateRole, TensorType};
@@ -142,14 +143,16 @@ fn the_delta_rule_scan_is_bitwise_the_pre_card_chain() {
         .unwrap();
     let ids = [q.id(), k.id(), v.id(), g.id(), beta.id(), s.id()];
     // The tables the component used to build and pass in.
-    let (o, s_chain) = gdn_prefill_chunked(
+    let (o, s_chain) = delta_rule_chunked(
         &b,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        s,
+        DeltaRuleInputs {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            s_in: s,
+        },
         lower_triangle(&b, 4, 0.0).unwrap(),
         lower_triangle(&b, 4, 1.0).unwrap(),
         4,
@@ -184,7 +187,7 @@ fn the_delta_rule_scan_is_bitwise_the_pre_card_chain() {
     assert_eq!(bits(&s_out), bits(want_s.as_f32().unwrap()), "s_out");
 }
 
-/// The SSD scan matches the decode loop (`mamba2_ssd_decode` stepped per token) within tier 2, and the
+/// The SSD scan matches the decode loop (`ssd_step` stepped per token) within tier 2, and the
 /// `h_in`-seeded whole-sequence prefill: bitwise when the sequence fits one chunk (the same single call),
 /// within tolerance when it is chunked.
 #[test]
@@ -215,8 +218,18 @@ fn the_ssd_scan_matches_the_decode_loop_and_the_seeded_prefill() {
                 vec![1, 2, len, len],
             )
             .unwrap();
-        let (py, ph) = mamba2_ssd_prefill(
-            &b, traced[0], traced[1], traced[2], traced[3], traced[4], traced[5], h, tril,
+        let (py, ph) = ssd_chunk(
+            &b,
+            SsdInputs {
+                x: traced[0],
+                b_in: traced[1],
+                c_in: traced[2],
+                delta: traced[3],
+                a_param: traced[4],
+                d_skip: traced[5],
+                h_in: h,
+            },
+            tril,
         )
         .unwrap();
         let ids: Vec<_> = traced.iter().map(|t| t.id()).chain([h.id()]).collect();
@@ -260,7 +273,7 @@ fn the_ssd_scan_matches_the_decode_loop_and_the_seeded_prefill() {
             assert_close(&s_out, want_h.as_f32().unwrap(), 3e-4);
         }
 
-        // The decode loop: `mamba2_ssd_decode` stepped per token from the same seed state.
+        // The decode loop: `ssd_step` stepped per token from the same seed state.
         let step = ScanFixture { len: 1, ..fixture };
         let step_shapes = step.operand_shapes();
         let d = Builder::for_tests();
@@ -275,8 +288,19 @@ fn the_ssd_scan_matches_the_decode_loop_and_the_seeded_prefill() {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let (dy, dh_out) =
-            mamba2_ssd_decode(&d, dt[0], dt[1], dt[2], dt[3], dt[4], dt[5], dh).unwrap();
+        let (dy, dh_out) = ssd_step(
+            &d,
+            SsdInputs {
+                x: dt[0],
+                b_in: dt[1],
+                c_in: dt[2],
+                delta: dt[3],
+                a_param: dt[4],
+                d_skip: dt[5],
+                h_in: dh,
+            },
+        )
+        .unwrap();
         let ids: Vec<_> = dt.iter().map(|t| t.id()).chain([dh.id()]).collect();
         let decode = d
             .finish(poot_graph_ir::Outputs::new(dy).with_state(&[(dh, dh_out)]))

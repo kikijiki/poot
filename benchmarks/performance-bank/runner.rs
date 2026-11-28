@@ -16,14 +16,12 @@ use std::time::Instant;
 use poot_executor::{Device, DeviceTime, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, FragmentDtype, Graph, MatmulPrecision, TensorType, ops};
-use poot_graph_plan::staged::{
-    DeviceId, DevicePlacement, ExpertPlacement, Partition, StagedProgram, TargetSet, compile_staged,
-};
+use poot_graph_plan::staged::{DeviceId, StagedProgram};
+use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileOptions, Target};
 use poot_kernelgen::RegisterTiling;
 use poot_load::packed_safetensors::sha256_digest;
 use poot_quant::format::WeightFormat;
-use poot_quant::scalar;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{PackedPayload, StoredBytes};
 use poot_tensor::{HostTensor, HostView};
@@ -692,7 +690,9 @@ fn checkpoint_scaled_payload(format: WeightFormat, shape: [usize; 2], seed: u64)
                     let scale = 2f32.powi(-8 + (index % 4) as i32);
                     let byte = (field.field.pieces[0].layout.bit(0) / 8) as usize;
                     let bits = match field.field.encoding {
-                        FieldEncoding::Float(FloatFormat::F16) => half_bits(scale),
+                        FieldEncoding::Float(FloatFormat::F16) => {
+                            poot_tensor::float::f32_to_f16(scale)
+                        }
                         FieldEncoding::Float(FloatFormat::Bf16) => (scale.to_bits() >> 16) as u16,
                         _ => continue,
                     };
@@ -703,12 +703,6 @@ fn checkpoint_scaled_payload(format: WeightFormat, shape: [usize; 2], seed: u64)
         })
         .collect();
     PackedPayload::try_new(weight, sources).expect("a rescaled payload is admitted")
-}
-
-/// The binary16 bits of `v`, a power of two inside the normal range.
-fn half_bits(v: f32) -> u16 {
-    let exponent = (v.to_bits() >> 23) as i32 - 127;
-    (((exponent + 15) as u16) << 10) | ((v.to_bits() >> 13) as u16 & 0x3ff)
 }
 
 /// One packed decode projection (POOT-1608): `m` activation rows through a packed `[N, K]` weight of the case's `storage`
@@ -1025,12 +1019,16 @@ fn attention_prefill(bank: &Value, case: &Value) -> Result<Prepared, String> {
     let mut v = stream.tensor(hkv * cap * d);
     // An f16 cache holds the rounded values: the reference reads exactly what the device reads.
     let k_words: Vec<u16> = if kv_f16 {
-        k.iter().map(|&x| scalar::f32_to_f16(x)).collect()
+        k.iter()
+            .map(|&x| poot_tensor::float::f32_to_f16(x))
+            .collect()
     } else {
         Vec::new()
     };
     let v_words: Vec<u16> = if kv_f16 {
-        v.iter().map(|&x| scalar::f32_to_f16(x)).collect()
+        v.iter()
+            .map(|&x| poot_tensor::float::f32_to_f16(x))
+            .collect()
     } else {
         Vec::new()
     };
@@ -1487,16 +1485,7 @@ pub(crate) fn staged(
     options.indexed_rows_pin = ops.indexed_rows;
     options.gemv_cols_pin = ops.gemv_cols;
     options.packed_gemv_pin = ops.packed_gemv;
-    compile_staged(
-        &g.clone(),
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        &options,
-    )
-    .map_err(|e| format!("compile_staged: {e}"))
+    compile_single(g, target, &options).map_err(|e| format!("compile_staged: {e}"))
 }
 
 /// Whether any equation of `program` reads its operands narrowed or split: the planner's choice under the `narrow`

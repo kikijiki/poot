@@ -83,8 +83,8 @@ impl Case {
         values
             .iter()
             .flat_map(|&v| match spec.dtype {
-                WmmaDtype::F16 => poot_quant::scalar::f32_to_f16(v).to_le_bytes(),
-                WmmaDtype::Bf16 => poot_quant::scalar::f32_to_bf16(v).to_le_bytes(),
+                WmmaDtype::F16 => poot_tensor::float::f32_to_f16(v).to_le_bytes(),
+                WmmaDtype::Bf16 => poot_tensor::float::f32_to_bf16(v).to_le_bytes(),
             })
             .collect()
     }

@@ -2,7 +2,7 @@
 //! every manifest edge points strictly down it.
 //!
 //! The check runs `cargo metadata --locked --offline` over the real workspace and enforces six rules, plus a
-//! seventh about where NPU code may live:
+//! seventh about where NPU code may live and an eighth about what the graph IR may hold:
 //!
 //! 1. [`RANKS`] and the workspace members agree: a member without a row, or a row naming no member, fails, so a
 //!    new crate declares its place.
@@ -22,6 +22,10 @@
 //!    executor) contains a module named after an NPU vendor ([`NPU_MODULE_NAMES`]). The AMD and Intel NPU artifact
 //!    types, ABI and lowering belong to `poot-npu-artifacts` and `poot-npu`, behind capability objects the
 //!    foundation crates define (POOT-1244).
+//! 8. `poot-graph-ir` holds the algebra only: no module named for a model family's block ([`FAMILY_MODULE_WORDS`])
+//!    or for a computed table's numerics ([`TABLE_MODULE_NAMES`]), and no RoPE-scaling or ALiBi-slope code
+//!    ([`TABLE_NUMERICS`]). A family block lives in `poot-models`' components, or in `poot-blocks` when a crate
+//!    below the models consumes it; a table's numerics live with the block that binds the table (POOT-1242).
 //!
 //! `cargo` and the manifest directory are read at run time (`CARGO`, `CARGO_MANIFEST_DIR`), never with `env!`:
 //! the compile cache reuses compile-time values across worktrees.
@@ -51,18 +55,20 @@ use serde_json::Value;
 const RANKS: &[(&str, u8)] = &[
     // 0: leaf vocabulary and standalone tools
     ("poot-target", 0),
-    ("poot-kernel-ir", 0),
     ("poot-kernel-intrinsics", 0),
     ("poot-orchestrator", 0),
     ("poot-build-identity", 0),
     ("poot-tensor", 0),
     ("poot-text", 0),
-    // 1: shared runtime helpers, the NPU artifact types, test helpers, kernel attributes
+    // 1: shared runtime helpers, the NPU artifact types, test helpers, the kernel IR (it reads the
+    // narrow float codec from poot-tensor)
+    ("poot-kernel-ir", 1),
     ("poot-runtime-common", 1),
     ("poot-npu-artifacts", 1),
     ("poot-test-util", 1),
-    ("poot-kernel-attr", 1),
-    // 2: storage formats, code generation, the profiling reports (they key on runtime-common's counters)
+    // 2: storage formats, code generation, the profiling reports (they key on runtime-common's counters),
+    // kernel attributes
+    ("poot-kernel-attr", 2),
     ("poot-quant", 2),
     ("poot-codegen", 2),
     ("poot-profile", 2),
@@ -77,31 +83,36 @@ const RANKS: &[(&str, u8)] = &[
     ("poot-rocm-runtime", 4),
     ("poot-l0-runtime", 4),
     ("poot-ptx-runtime", 4),
-    // 5: the CPU oracle and the raw Vulkan runtime
-    ("poot-eval", 5),
-    ("poot-vulkan-runtime", 5),
-    // 6: the kernel generator (its tests compile and run generated bodies)
-    ("poot-kernelgen", 6),
-    // 7: the compiler (its tests check passes against the oracle)
-    ("poot-graph-plan", 7),
-    // 8: the executor contract and the import compiler
-    ("poot-executor", 8),
-    ("pootc", 8),
-    // 9: the dev-only executor parity fixtures (ruling XC2-06: the device crates dev-depend on them)
-    ("poot-executor-parity", 9),
-    // 10: devices
-    ("poot-wgpu-device", 10),
-    ("poot-rocm-device", 10),
-    ("poot-ptx-device", 10),
-    ("poot-vulkan-device", 10),
-    ("poot-npu", 10),
-    // 11: models; 12: the driver; 13: products
-    ("poot-models", 11),
-    ("poot-llm", 12),
-    // 12: the device rows that need the model crate and an NPU device together (no lower crate may hold both)
-    ("poot-npu-rows", 12),
-    ("poot-serve", 13),
-    ("poot-bench-runner", 13),
+    // 5: the family and sampler blocks a crate below the models consumes (they compose the graph IR only)
+    ("poot-blocks", 5),
+    // 6: the CPU oracle and the raw Vulkan runtime
+    ("poot-eval", 6),
+    ("poot-vulkan-runtime", 6),
+    // 7: the kernel generator (its tests compile and run generated bodies)
+    ("poot-kernelgen", 7),
+    // 8: the compiler (its tests check passes against the oracle)
+    ("poot-graph-plan", 8),
+    // 9: the executor contract and the import compiler
+    ("poot-executor", 9),
+    ("pootc", 9),
+    // 10: the dev-only executor parity fixtures (ruling XC2-06: the device crates dev-depend on them)
+    ("poot-executor-parity", 10),
+    // 11: devices
+    ("poot-wgpu-device", 11),
+    ("poot-rocm-device", 11),
+    ("poot-ptx-device", 11),
+    ("poot-vulkan-device", 11),
+    ("poot-npu", 11),
+    // 12: models
+    ("poot-models", 12),
+    // 13: the dev-only executor rows over traced models (the driver's device tests dev-depend on them)
+    ("poot-model-rows", 13),
+    // 14: the driver, and the device rows that need the model crate and an NPU device together (no lower crate
+    // may hold both); 15: products
+    ("poot-llm", 14),
+    ("poot-npu-rows", 14),
+    ("poot-serve", 15),
+    ("poot-bench-runner", 15),
 ];
 
 /// Edges the ranks allow but the architecture forbids: `(dependents, dependency, reason)`.
@@ -148,6 +159,30 @@ const FOUNDATION_CRATES: &[&str] = &[
     "poot-codegen",
     "poot-graph-plan",
     "poot-executor",
+];
+
+/// A module of `poot-graph-ir` whose name has one of these `_`-separated words is a family's block. Rule 8.
+const FAMILY_MODULE_WORDS: &[&str] = &["ssm", "gdn", "moe", "mamba", "mamba2"];
+
+/// Module names of table numerics `poot-graph-ir` may not hold. Rule 8. `ops::rope`, the rotation over bound
+/// cos/sin operands, is algebra and stays.
+const TABLE_MODULE_NAMES: &[&str] = &["rope_table", "rope_scaling", "alibi"];
+
+/// What the code of a RoPE-scaling or ALiBi-slope implementation spells, matched case-insensitively against
+/// every non-comment line of `poot-graph-ir`. Rule 8.
+const TABLE_NUMERICS: &[&str] = &[
+    "yarn",
+    "longrope",
+    "llama3",
+    "dynamicntk",
+    "dynamic_ntk",
+    "inv_freq",
+    "freq_factor",
+    "ropeflavor",
+    "ropescaling",
+    "ropespec",
+    "alibislopes",
+    "alibi_series",
 ];
 
 /// Module names that are an NPU vendor's: AMD's AIE and Intel's VPU.
@@ -489,9 +524,8 @@ fn violations(graph: &Graph, policy: &Policy<'_>) -> Vec<String> {
     out
 }
 
-/// Every NPU vendor module under `src`: a file or directory named after one, or a `mod` declaration of one
-/// (inline, out of line or `pub`), as paths relative to `src`.
-fn npu_modules(src: &Path) -> Vec<String> {
+/// Every Rust source file under `src`.
+fn rust_sources(src: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![src.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -500,48 +534,92 @@ fn npu_modules(src: &Path) -> Vec<String> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let stem = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or_default()
-                .to_string();
-            let shown = path
-                .strip_prefix(src)
-                .unwrap_or(&path)
-                .display()
-                .to_string();
             if path.is_dir() {
-                if NPU_MODULE_NAMES.contains(&stem.as_str()) {
-                    found.push(format!("{shown}/"));
-                }
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
-                if NPU_MODULE_NAMES.contains(&stem.as_str()) {
-                    found.push(shown.clone());
-                }
-                let text = std::fs::read_to_string(&path).unwrap_or_default();
-                for line in text.lines() {
-                    let line = line.trim_start();
-                    let line = line
-                        .strip_prefix("pub(crate) ")
-                        .or_else(|| line.strip_prefix("pub "))
-                        .unwrap_or(line);
-                    let Some(rest) = line.strip_prefix("mod ") else {
-                        continue;
-                    };
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_alphanumeric() || *c == '_')
-                        .collect();
-                    if NPU_MODULE_NAMES.contains(&name.as_str()) {
-                        found.push(format!("{shown}: mod {name}"));
-                    }
-                }
+                found.push(path);
             }
         }
     }
     found.sort();
     found
+}
+
+/// Every module under `src` whose name `forbidden` accepts: a file or directory named so, or a `mod`
+/// declaration of one (inline, out of line or `pub`), as paths relative to `src`.
+fn modules_named(src: &Path, forbidden: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for path in rust_sources(src) {
+        let relative = path.strip_prefix(src).unwrap_or(&path).to_path_buf();
+        let mut directory = PathBuf::new();
+        let components: Vec<_> = relative.components().collect();
+        for component in &components[..components.len() - 1] {
+            directory.push(component);
+            if component.as_os_str().to_str().is_some_and(forbidden) {
+                found.insert(format!("{}/", directory.display()));
+            }
+        }
+        let shown = relative.display().to_string();
+        if path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(forbidden)
+        {
+            found.insert(shown.clone());
+        }
+        let text = std::fs::read_to_string(&path).expect("a listed source file reads");
+        for line in text.lines() {
+            let line = line.trim_start();
+            let line = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let Some(rest) = line.strip_prefix("mod ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if forbidden(&name) {
+                found.insert(format!("{shown}: mod {name}"));
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Every NPU vendor module under `src`.
+fn npu_modules(src: &Path) -> Vec<String> {
+    modules_named(src, &|name| NPU_MODULE_NAMES.contains(&name))
+}
+
+/// Rule 8 over one source tree: its family and table-numerics modules, then every non-comment line that
+/// spells a table's numerics.
+fn algebra_violations(src: &Path) -> Vec<String> {
+    let mut out: Vec<String> = modules_named(src, &|name| {
+        TABLE_MODULE_NAMES.contains(&name)
+            || name
+                .split('_')
+                .any(|word| FAMILY_MODULE_WORDS.contains(&word))
+    })
+    .into_iter()
+    .map(|module| format!("module `{module}`"))
+    .collect();
+    for path in rust_sources(src) {
+        let text = std::fs::read_to_string(&path).expect("a listed source file reads");
+        for (number, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            let lower = line.to_lowercase();
+            if let Some(spelled) = TABLE_NUMERICS.iter().find(|word| lower.contains(**word)) {
+                let shown = path.strip_prefix(src).unwrap_or(&path).display();
+                out.push(format!("{shown}:{}: spells `{spelled}`", number + 1));
+            }
+        }
+    }
+    out
 }
 
 /// Rule 7 over the real workspace: each foundation crate's `src` tree holds no NPU vendor module.
@@ -633,6 +711,28 @@ fn the_npu_module_scan_finds_every_spelling() {
             "planner/mod.rs: mod aie",
             "planner/vpu/",
         ]
+    );
+}
+
+/// Rule 8 over the real graph IR. Mutation: move a family module back (add `mod moe;` with an empty
+/// `moe.rs` under `crates/poot-graph-ir/src/ops/`), or paste a RoPE-scaling line into any file there; this
+/// row names it.
+#[test]
+fn the_graph_ir_holds_no_family_module_and_no_table_numerics() {
+    let metadata = workspace_metadata();
+    let package = metadata["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .find(|package| package["name"] == "poot-graph-ir")
+        .expect("the graph IR is a member");
+    let manifest = PathBuf::from(package["manifest_path"].as_str().expect("manifest_path"));
+    let found = algebra_violations(&manifest.parent().expect("manifest dir").join("src"));
+    assert!(
+        found.is_empty(),
+        "{} item(s) in poot-graph-ir that are not the algebra:\n  {}",
+        found.len(),
+        found.join("\n  ")
     );
 }
 

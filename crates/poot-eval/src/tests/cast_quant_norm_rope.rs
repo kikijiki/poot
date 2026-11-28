@@ -91,7 +91,7 @@ fn cast_f32_to_bf16_rounds_and_infers_dtype() {
 /// `cast_f32_to_bf16_rounds_and_infers_dtype`.
 #[test]
 fn cast_f32_to_f16_rounds_and_infers_dtype() {
-    let ref_f16 = |f: f32| poot_tensor::float::f16_to_f32(poot_quant::scalar::f32_to_f16(f));
+    let ref_f16 = |f: f32| poot_tensor::float::f16_to_f32(poot_tensor::float::f32_to_f16(f));
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![6])).unwrap();
     let y = b.cast(x, DType::F16).unwrap();
@@ -133,7 +133,7 @@ fn cast_f32_to_f16_rounds_and_infers_dtype() {
         Value::from(HostTensor::f16(
             vec![3],
             [0.5f32, 0.25, -0.75]
-                .map(poot_quant::scalar::f32_to_f16)
+                .map(poot_tensor::float::f32_to_f16)
                 .to_vec(),
         )),
     );
@@ -169,7 +169,7 @@ fn matmul_f16_output_narrows_the_accumulator() {
         Value::from(HostTensor::f16(
             vec![1, 2, 3],
             [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
-                .map(poot_quant::scalar::f32_to_f16)
+                .map(poot_tensor::float::f32_to_f16)
                 .to_vec(),
         )),
     );
@@ -178,7 +178,7 @@ fn matmul_f16_output_narrows_the_accumulator() {
         Value::from(HostTensor::f16(
             vec![3, 2],
             [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6]
-                .map(poot_quant::scalar::f32_to_f16)
+                .map(poot_tensor::float::f32_to_f16)
                 .to_vec(),
         )),
     );
@@ -198,7 +198,7 @@ fn matmul_f16_output_narrows_the_accumulator() {
         .zip(want_f32.iter())
         .enumerate()
     {
-        let want_f16 = poot_tensor::float::f16_to_f32(poot_quant::scalar::f32_to_f16(w));
+        let want_f16 = poot_tensor::float::f16_to_f32(poot_tensor::float::f32_to_f16(w));
         assert_eq!(
             got.to_bits(),
             want_f16.to_bits(),

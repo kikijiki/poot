@@ -1,6 +1,8 @@
 //! DeepSeek-V4 rows: the fixtures against their independent reference, the step shapes, a missing
 //! tensor, the hash table's range check, the carried state and the packed projections.
 
+use crate::registry::Fixture;
+use crate::test_support::families::deepseek4::*;
 mod claims;
 mod packed;
 mod reference;

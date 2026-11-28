@@ -78,6 +78,23 @@ impl Db {
                 created_at  TEXT NOT NULL,
                 updated_at  TEXT NOT NULL
             );
+            -- The SpendGuard's ledger: one row per create call that may have rented a pod (unix seconds).
+            CREATE TABLE IF NOT EXISTS spend_creates (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                plan_id      TEXT NOT NULL,
+                pod_name     TEXT NOT NULL,
+                created_at   INTEGER NOT NULL,
+                pod_id       TEXT,          -- NULL until Runpod answers: an ambiguous create stays NULL
+                price_per_hr REAL NOT NULL,
+                deleted_at   INTEGER
+            );
+            -- The durable halt latch: at most one row, set by the guard or `halt`, cleared only by a human.
+            CREATE TABLE IF NOT EXISTS spend_halt (
+                id     INTEGER PRIMARY KEY CHECK (id = 1),
+                kind   TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                at     INTEGER NOT NULL
+            );
             "#,
         )?;
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;

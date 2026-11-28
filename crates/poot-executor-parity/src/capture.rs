@@ -4,9 +4,11 @@
 //! mixture-of-experts layer (the `ArgTopK` router feeding indexed expert matmuls). The carried state
 //! is the two KV caches, the conv window and the recurrent matrix.
 
+use poot_blocks::conv::causal_conv1d_decode;
+use poot_blocks::moe::{MoeDims, MoeWeights, moe_grouped};
+use poot_blocks::recurrence::delta_rule_step;
 use poot_graph_ir::ops::{
-    attention_masked_softcap, causal_conv1d_decode, causal_mask_from_pos, gated_delta_net_decode,
-    linear, moe_grouped, rmsnorm, rope, sigmoid, silu, softplus,
+    attention_masked_softcap, causal_mask_from_pos, linear, rmsnorm, rope, sigmoid, silu, softplus,
 };
 use poot_graph_ir::{BinOp, Builder, IndexRange, Slot, StateRole, TensorType, UnOp};
 use poot_tensor::{DType, HostTensor};
@@ -146,7 +148,7 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
             StateRole::Recurrent,
         )
         .unwrap();
-    let (gdn_o, ssm_out) = gated_delta_net_decode(&b, q_raw, k_raw, v_raw, g, beta, ssm).unwrap();
+    let (gdn_o, ssm_out) = delta_rule_step(&b, q_raw, k_raw, v_raw, g, beta, ssm).unwrap();
     let w_gdn_out = b
         .constant("gdn.w_out", TensorType::f32(vec![H, H]))
         .unwrap();
@@ -167,7 +169,21 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
     let w_out = b
         .constant("moe.w_out", TensorType::f32(vec![EXPERTS, H, H]))
         .unwrap();
-    let moe = moe_grouped(&b, xn3, router, w_in, w_out, EXPERTS, TOP_K, H).unwrap();
+    let moe = moe_grouped(
+        &b,
+        xn3,
+        MoeWeights {
+            router_w: router,
+            w_in,
+            w_out,
+        },
+        MoeDims {
+            n_experts: EXPERTS,
+            k: TOP_K,
+            inter: H,
+        },
+    )
+    .unwrap();
     x = b
         .binary(BinOp::Add, x, b.reshape(moe, vec![1, 1, H]).unwrap())
         .unwrap();

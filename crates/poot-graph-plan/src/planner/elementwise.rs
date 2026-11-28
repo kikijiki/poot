@@ -93,7 +93,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
             .collect()
     };
     let ids = value_ids(eqn);
-    let fty = fty_ty;
+    let fty = |dtype| fty_ty(dtype).ok_or_else(|| site.refuse(Capability::DtypeLowering));
     // The launch decision (card 159, card 181 Bug 2): past the grid cap at the narrow workgroup, a
     // one-thread-per-element kernel runs at the wide one, and past it at the wide one (`is_elementwise_2d`)
     // it folds onto a 2-D grid, because a flat X dispatch cannot clear wgpu's `gridDim.x` cap however large
@@ -280,7 +280,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
             // slice/slice/neg/concat/mul/mul/add chain. Inputs [x, cos, sin]; out shape == x. One
             // thread per output element, like concat2.
             generate(KernelRequest::Rope(RopeSpec {
-                dt: fty(odt),
+                dt: fty(odt)?,
                 x_shape: shape(ids[0]),
                 cos_shape: shape(ids[1]),
                 rot: *rot,
@@ -298,7 +298,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 RedOp::Max => (BinOp::Max, f32::NEG_INFINITY),
             };
             generate(KernelRequest::Row(RowSpec::ReduceLast {
-                dt: fty(odt),
+                dt: fty(odt)?,
                 op: kb,
                 cols: a[*axis],
                 init_bits: init.to_bits(),

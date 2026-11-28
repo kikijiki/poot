@@ -1,6 +1,5 @@
 use poot_tensor::DType;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use poot_graph_ir::{BinOp, Builder, Scalar, StateRole, TensorType, UnOp};
 
@@ -465,27 +464,8 @@ fn select_takes_if_true_for_any_nonzero_condition_word() {
     assert_eq!(got.as_i32(), Some(&[10, 10][..]));
 }
 
-#[test]
-fn exact_i32_owner_identity_is_not_word_equality() {
-    use crate::ExactI32TensorView;
-
-    let first_owner: Arc<[i32]> = Arc::from([7, 11]);
-    let equal_foreign_owner: Arc<[i32]> = Arc::from([7, 11]);
-    let first = ExactI32TensorView::try_from_words(vec![2], Arc::clone(&first_owner)).unwrap();
-    let shared = ExactI32TensorView::try_from_words(vec![2], Arc::clone(&first_owner)).unwrap();
-    let equal_foreign =
-        ExactI32TensorView::try_from_words(vec![2], Arc::clone(&equal_foreign_owner)).unwrap();
-
-    assert_eq!(first.i32_words(), equal_foreign.i32_words());
-    assert_ne!(first_owner.as_ptr(), equal_foreign_owner.as_ptr());
-    assert_eq!(first, shared);
-    assert_ne!(first, equal_foreign);
-}
-
 fn exact_view<const N: usize>(shape: Vec<usize>, words: [i32; N]) -> crate::Value {
-    crate::Value::Exact(crate::ExactValue::I32(
-        crate::ExactI32TensorView::try_from_words(shape, Arc::from(words)).unwrap(),
-    ))
+    crate::Value::Host(HostTensor::i32(shape, words.to_vec()))
 }
 
 /// A BF16 host tensor over `values`, each encoded as the top half of its f32 bits.
@@ -516,12 +496,10 @@ fn gather_graph(
 
 /// Card 396: a Gather of a BF16 host table by exact-I32 index reads the right elements.
 ///
-/// Red mutation: in `walk.rs::evaluate_bf16`'s `Bf16Equation::Gather` arm, read `table.word(0)` for
-/// every output element; the gathered values collapse to the first word.
+/// Red mutation: in `ops::gather::gather_host`'s `HostData::Half` arm, read `d.word(0)` for every output
+/// element; the gathered values collapse to the first word.
 #[test]
 fn exact_i32_gather_reads_a_bf16_data_source() {
-    use crate::ExactValue;
-
     let (builder, table, index, output) = gather_graph(4, DType::BF16, 2);
     let graph = builder.finish(output).unwrap();
     let result = eval(
@@ -534,18 +512,12 @@ fn exact_i32_gather_reads_a_bf16_data_source() {
     )
     .unwrap()
     .output;
-    // Card 554d: a Gather of a BF16 table by I32 index is one answer now, not two - the
-    // same Spec 376 admission the Exact-BF16 lane always used, keeping the result BF16-exact rather
-    // than widening it the moment any I32 index touches it.
-    let Value::Exact(ExactValue::Bf16(result)) = result else {
-        panic!("expected an exact BF16 gather result, got {result:?}")
+    // A Gather of a BF16 table keeps the table's dtype: the rows stay BF16 words.
+    let Value::Host(result) = result else {
+        panic!("expected a host gather result, got {result:?}")
     };
-    assert_eq!(
-        (0..result.numel())
-            .map(|i| result.value(i))
-            .collect::<Vec<_>>(),
-        vec![8.0, -2.25]
-    );
+    assert_eq!(result.dtype(), DType::BF16);
+    assert_eq!(result.to_f32().unwrap().as_ref(), [8.0, -2.25]);
 }
 
 /// Card 396: the same over an F32 host table.
@@ -576,8 +548,8 @@ fn exact_i32_gather_reads_an_f32_data_source() {
 
 /// Card 396: index bounds are checked against the table's shape on the exact-I32 index path.
 ///
-/// Red mutation: in the Spec-376 Gather arm (`walk::evaluate_bf16`), pass `usize::MAX` as the `index_at`
-/// extent, so an out-of-range index reads past the table's extent.
+/// Red mutation: in `ops::gather::gather`, pass `usize::MAX` as the `index_at` extent, so an
+/// out-of-range index reads past the table's extent.
 #[test]
 fn exact_i32_gather_still_checks_bounds_on_a_bf16_data_source() {
     use crate::ops::index_rule::IndexFaultKind;
@@ -593,9 +565,7 @@ fn exact_i32_gather_still_checks_bounds_on_a_bf16_data_source() {
         ]),
         EvalOptions::default(),
     );
-    // Card 555: a BF16 table + I32 index Gather is one answer, the same Spec 376
-    // admission the Exact-BF16 lane always used, so the bounds check is now the one index rule's
-    // `EvalError::Index`, not `ExactBf16Error::GatherIndex` or a plain `gather` `Unsupported` refusal.
+    // The bounds check is the one index rule's, whatever the table's dtype.
     let Err(EvalError::Index(fault)) = &result else {
         panic!("expected a bounds rejection, got {result:?}")
     };
@@ -605,15 +575,15 @@ fn exact_i32_gather_still_checks_bounds_on_a_bf16_data_source() {
 }
 
 /// Card 396: gathering a few rows out of a large BF16 source does not materialize the whole source,
-/// the falsifiable form of the memory-safety claim behind the Spec-376 Gather (Qwen3.5's
+/// the falsifiable form of the memory-safety claim of the lazy half-word Gather (Qwen3.5's
 /// `embed.weight` is 248,320 x 5,120, ~5GB as F32).
 ///
-/// Red mutation: decode the whole table eagerly in `walk::evaluate_bf16`'s `Bf16Equation::Gather` arm
-/// (`(0..table.numel()).map(|f| table.value(f)).collect::<Vec<f32>>()`); that allocates ~`ROWS * 4`
+/// Red mutation: decode the whole table eagerly in `ops::gather::gather_host`'s `HostData::Half` arm
+/// (`d.iter().map(poot_tensor::float::bf16_to_f32).collect::<Vec<f32>>()`); that allocates ~`ROWS * 4`
 /// bytes regardless of how many rows are selected, failing this row's allocation bound.
 #[test]
 fn exact_i32_gather_does_not_materialize_the_whole_bf16_source() {
-    use crate::{ExactValue, Value};
+    use crate::Value;
 
     const ROWS: usize = 100_000;
     let mut values = vec![0.0f32; ROWS];
@@ -629,17 +599,11 @@ fn exact_i32_gather_does_not_materialize_the_whole_bf16_source() {
 
     let (result, bytes) =
         allocated_bytes(|| eval(&graph, &inputs, EvalOptions::default()).map(|e| e.output));
-    // Card 554d: a BF16 table + I32 index Gather is one answer now (the Spec 376 lane),
-    // which keeps the two selected rows BF16-exact rather than widening them to a dense F32 result.
-    let Value::Exact(ExactValue::Bf16(result)) = result.unwrap() else {
-        panic!("expected an exact BF16 gather result")
+    let Value::Host(result) = result.unwrap() else {
+        panic!("expected a host gather result")
     };
-    assert_eq!(
-        (0..result.numel())
-            .map(|i| result.value(i))
-            .collect::<Vec<_>>(),
-        vec![8.0, -16.0]
-    );
+    assert_eq!(result.dtype(), DType::BF16);
+    assert_eq!(result.to_f32().unwrap().as_ref(), [8.0, -16.0]);
     assert!(
         bytes < 10_000,
         "gathering 2 rows out of {ROWS} allocated {bytes} bytes on this thread - an eager f32 decode of \
@@ -670,12 +634,7 @@ fn exact_i32_compare_sub_select_are_wordwise() {
     let result = eval(&graph, &inputs, EvalOptions::default())
         .unwrap()
         .output;
-    // Card 554d: the unified walk always publishes an I32 equation's output as `Value::Host`
-    // (`HostTensor::i32`), never `Value::Exact(ExactValue::I32(..))`; the one carrier-preserving
-    // exception is a plain `Reshape` of an exact-I32-bound input, which this graph's `Select` output
-    // is not. The deleted `ExactI32Observer` accounting assertions this test used to carry
-    // (`operation_derived_i32_allocations`/`ExactI32AllocationKind`/`retained_full_f32_mirror_bytes`)
-    // have no replacement (flagged in the migration report); only the value-correctness half survives.
+    // The value-correctness half of the row: an I32 equation publishes an I32 host tensor.
     let Value::Host(result) = result else {
         panic!("expected a dense I32 result, got {result:?}")
     };
@@ -1100,33 +1059,26 @@ fn address_chain_graph(
 
 #[test]
 fn exact_i32_reshape_is_a_view_over_the_same_words() {
-    use crate::{ExactI32TensorView, Value};
+    use crate::Value;
 
     // View half: the same word allocation under a new shape.
-    let source =
-        ExactI32TensorView::try_from_words(vec![6], Arc::from([7, 8, 9, 10, 11, 12])).unwrap();
-    let reshaped = source.reshaped(vec![2, 3]).unwrap();
+    let source = HostTensor::i32(vec![6], vec![7, 8, 9, 10, 11, 12]);
+    let reshaped = crate::ops::movement::reshape(&source, &[2, 3]).unwrap();
     assert_eq!(reshaped.shape(), [2, 3]);
-    assert_eq!(reshaped.i32_words(), source.i32_words());
-    assert!(Arc::ptr_eq(reshaped.word_owner(), source.word_owner()));
-    // Card 554d: `ExactI32Error::ElementCount` is gone; `ExactI32TensorView::reshaped` now reports a
-    // mismatched element count through the plain `EvalError::unsupported` helper every other
-    // low-level view/word-count mismatch in this crate uses.
-    let error = source.reshaped(vec![4]).unwrap_err();
-    let crate::EvalError::Unsupported { op, detail, .. } = &error else {
-        panic!("expected an Unsupported element-count mismatch, got {error:?}")
-    };
-    assert_eq!(*op, "exact_i32_view");
+    assert!(std::ptr::eq(
+        reshaped.as_i32().unwrap(),
+        source.as_i32().unwrap()
+    ));
+    let error = crate::ops::movement::reshape(&source, &[4]).unwrap_err();
     assert!(
-        detail.contains("I32 shape [4] expected 4 words, got 6"),
-        "{detail}"
+        matches!(
+            error,
+            crate::EvalError::Carrier(poot_tensor::CarrierError::PayloadLength { .. })
+        ),
+        "{error:?}"
     );
 
-    // Evaluator half: a reshaped address reads the rows its new shape names. Card 554d: Gather over an
-    // exact-I32 table always publishes `Value::Host(HostTensor::i32(..))` now (never
-    // `Value::Exact(ExactValue::I32(..))`); the deleted `ExactI32Observer` accounting
-    // (`operation_derived_i32_allocations`/`ExactI32AllocationKind`) that used to prove the Reshape
-    // itself derived no allocation has no replacement (flagged in the migration report).
+    // Evaluator half: a reshaped address reads the rows its new shape names.
     let (graph, rows, slots, table) = address_chain_graph(2, 3, 3, 6);
     let result = eval(
         &graph,
@@ -1143,36 +1095,6 @@ fn exact_i32_reshape_is_a_view_over_the_same_words() {
         panic!("expected a dense gather result, got {result:?}")
     };
     assert_eq!(result.shape(), vec![6]);
-    assert_eq!(result.as_i32(), Some(&[10, 11, 12, 13, 14, 15][..]));
-}
-
-#[test]
-fn exact_i32_reshape_accepts_a_dense_carrier_too() {
-    use crate::Value;
-
-    // Card 554d: this test used to be `exact_i32_reshape_refuses_a_non_authoritative_value`, proving
-    // the deleted exact-I32 lane's own rule that `Reshape` required its input to be literally
-    // `Value::Exact(ExactValue::I32(..))`, refusing a plain `Value::Host` I32 carrier (even with
-    // authoritative `the I32 words`) as "non-authoritative". The unified walk has no such distinction:
-    // `walk.rs`'s `i32_tensor` helper reads a dense-with-ints carrier and an exact-I32 view
-    // identically (both are zero-copy `Arc` reads), so `Reshape` of either now evaluates to the same
-    // result - there is nothing left to refuse. This row keeps the shape of the old one (same graph,
-    // same inputs) but checks the surviving behavior: a dense carrier for `rows` computes the same
-    // gather result as the all-exact-view binding above.
-    let (graph, rows, slots, table) = address_chain_graph(2, 3, 3, 6);
-    let result = eval(
-        &graph,
-        &HashMap::from([
-            (table, exact_view(vec![6], [10, 11, 12, 13, 14, 15])),
-            (rows, Value::from(i32_tensor(vec![2], &[0, 1]))),
-            (slots, exact_view(vec![3], [0, 1, 2])),
-        ]),
-        EvalOptions::default(),
-    )
-    .unwrap()
-    .output
-    .into_host()
-    .unwrap();
     assert_eq!(result.as_i32(), Some(&[10, 11, 12, 13, 14, 15][..]));
 }
 
@@ -1358,10 +1280,7 @@ fn exact_i32_with_state_publishes_every_pair_in_graph_order() {
     };
     assert_eq!(output.as_f32().unwrap(), &[3.0, -1.0]);
     assert_eq!(state.len(), 2, "one value per state pair");
-    // Pair order is the graph's. Card 554d: an I32 equation (`counter_next` is a `Binary(Sub)`) now
-    // always publishes `Value::Host(HostTensor::i32(..))`, never `Value::Exact(ExactValue::I32(..))` -
-    // and `check_state_storage` would refuse the exact carrier for I32 state even if it appeared (see
-    // `exact_i32_with_state_requires_the_dense_carrier`), so both pairs publish dense now.
+    // Pair order is the graph's.
     let Value::Host(cache_out) = &state[0] else {
         panic!(
             "the f32 cache publishes on the dense lane, got {:?}",
@@ -1385,87 +1304,11 @@ fn exact_i32_with_state_publishes_every_pair_in_graph_order() {
 // and the rest of this file's state-carrying tests already demonstrate.
 
 #[test]
-fn exact_i32_with_state_requires_the_dense_carrier() {
-    use crate::{EvalError, Value};
-
-    // Card 554d: this test used to be named `..._rejects_a_state_value_that_left_the_exact_lane` and
-    // proved the OPPOSITE of what the unified walk does now: the deleted exact-I32 lane required an
-    // I32 state value to stay on the exact carrier, rejecting a plain `Value::Host` (even with
-    // authoritative the I32 words) as having "left the exact lane". The unified walk's own
-    // `check_state_storage` (`walk.rs`) does the reverse: its `carrier_matches` for `DType::I32` admits
-    // only `Value::Host(_)`, with no arm for `Value::Exact(ExactValue::I32(_))` at all - so an I32
-    // state value now round-trips only on the dense carrier, and a bound `Value::Exact` state value is
-    // the one that is refused.
-    let b = Builder::for_tests();
-    let counter = b
-        .state_input(
-            "counter",
-            TensorType::new(vec![2], DType::I32),
-            StateRole::Recurrent,
-        )
-        .unwrap();
-    let cache = b.constant("cache", TensorType::f32(vec![2])).unwrap();
-    let logits = b.binary(BinOp::Add, cache, cache).unwrap();
-    let graph = b
-        .finish(poot_graph_ir::Outputs::new(logits).with_state(&[(counter, counter)]))
-        .unwrap();
-
-    // The dense carrier now round-trips: an identity I32 state pair published on `Value::Host`.
-    let dense_inputs = HashMap::from([
-        (
-            counter.id(),
-            Value::Host(HostTensor::i32(vec![2], vec![5, 7])),
-        ),
-        (
-            cache.id(),
-            Value::Host(HostTensor::f32(vec![2], vec![1.0, 2.0])),
-        ),
-    ]);
-    let state = eval(&graph, &dense_inputs, EvalOptions::default())
-        .unwrap()
-        .state;
-    let Value::Host(counter_out) = &state[0] else {
-        panic!("expected a dense I32 state value, got {:?}", state[0])
-    };
-    assert_eq!(counter_out.as_i32(), Some(&[5, 7][..]));
-
-    // The exact carrier is now the one `check_state_storage` refuses for I32 state.
-    let exact_inputs = HashMap::from([
-        (counter.id(), exact_view(vec![2], [5, 7])),
-        (
-            cache.id(),
-            Value::Host(HostTensor::f32(vec![2], vec![1.0, 2.0])),
-        ),
-    ]);
-    let error = eval(&graph, &exact_inputs, EvalOptions::default()).unwrap_err();
-    assert!(
-        matches!(
-            &error,
-            EvalError::Input {
-                value,
-                got: "Value::Exact(ExactValue::I32)",
-                ..
-            } if *value == counter.id()
-        ),
-        "{error:?}"
-    );
-}
-
-#[test]
 fn exact_i32_with_state_publishes_shared_allocations() {
     use crate::Value;
 
     // Identity state pairs, so the published value must be the caller's own allocation; a copy would
     // duplicate every cache/counter once per token.
-    //
-    // Card 554d: the exact-I32 half of this test used to bind `counter` on the exact carrier and prove
-    // its `Arc<[i32]>` was shared by `Arc::ptr_eq`. The unified walk's `check_state_storage` now
-    // refuses `Value::Exact(ExactValue::I32(_))` as an I32 state value altogether (see
-    // `exact_i32_with_state_requires_the_dense_carrier`), so that half is migrated onto the dense
-    // carrier instead - still zero-copy, just through `the I32 words`'s own `Arc` rather than
-    // `ExactI32TensorView::word_owner`. The deleted `ExactI32Observer`'s "a published owner the
-    // observer already accounted costs nothing to feed back" accounting assertion has no replacement
-    // (flagged in the migration report).
     let b = Builder::for_tests();
     let cache = b
         .state_input("cache", TensorType::f32(vec![2]), StateRole::Recurrent)

@@ -8,11 +8,12 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::{
-    Adjust, HISTORY_WRITE_TAG, LogprobRecord, MASKED_LOGIT, SampleSpec, SamplerInput, sample_head,
+use poot_blocks::sampling::{
+    Adjust, HISTORY_WRITE_TAG, LogprobRecord, SampleSpec, SamplerInput, sample_head,
 };
+use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::op::MASKED_LOGIT;
+use poot_graph_ir::op::SampleRule;
 use poot_graph_ir::{Builder, Graph, Outputs, Slot, SlotKey, TensorType, ValueId};
 use poot_tensor::{DType, HostTensor};
 

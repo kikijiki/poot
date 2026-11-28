@@ -57,3 +57,13 @@ slice	58f208b4ac1adf03
 transpose	736b697e806eed9d
 unary f32 neg	aafae1ea68cb474b
 unary i32 not	b8bf89a8569ceadf
+bf16 transpose	56b15c78ebefb58e
+bf16 transpose twice	4d8abd4b2f4b880e
+bf16 reshape	534bb40ae107033d
+bf16 reshape then transpose	d45d8caf285eb94d
+bf16 gather of a transpose, axis 0	ed209e9fa59e0323
+bf16 gather of a transpose, axis 1	8e0d1b6dadba050b
+bf16 slice of a transpose	2484b3c381425c1a
+bf16 concat of transposes	86a6115c1b6d66e1
+bf16 cast of a transpose	4d8abd4b2f4b880e
+bf16 matmul by a transposed weight	edc76d4ad6b0d051

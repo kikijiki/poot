@@ -15,9 +15,9 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use poot_blocks::sampling::SampleSpec;
 use poot_executor::{Collectives, Coordinator, Device, Executor, SharedKernelsMismatch};
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::SampleSpec;
 use poot_graph_plan::multi_device::DeviceSpec;
 use poot_graph_plan::{
     Refusal, ShardRule, multi_device::topology::DeviceId, staged::DevicePlacement,

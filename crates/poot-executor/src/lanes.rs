@@ -305,12 +305,12 @@ mod tests {
 
     /// The magnitude bit test is the f16 conversion's refusal, element for element: for every one of the 65536 BF16
     /// bit patterns, the test accepts exactly the values whose rounding to f16 is finite (the oracle is the
-    /// rounding the narrowed contraction itself stages with, [`poot_quant::scalar::f32_to_f16`]). Mutation: lower
+    /// rounding the narrowed contraction itself stages with, [`poot_tensor::float::f32_to_f16`]). Mutation: lower
     /// `BF16_FIRST_PAST_F16` to `0x477f`; 65280, which f16 holds, is refused and this row goes red.
     #[test]
     fn the_f16_range_bit_test_is_the_conversions_refusal() {
         for bits in 0..=u16::MAX {
-            let half = poot_quant::scalar::f32_to_f16(poot_tensor::float::bf16_to_f32(bits));
+            let half = poot_tensor::float::f32_to_f16(poot_tensor::float::bf16_to_f32(bits));
             let refused = half & 0x7c00 == 0x7c00;
             assert_eq!(
                 first_past_f16_range(&bits.to_le_bytes()),

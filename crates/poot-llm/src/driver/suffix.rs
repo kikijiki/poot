@@ -5,7 +5,7 @@
 //! Everything a request asks of its sampler runs in that suffix (POOT-1268): the draw, the penalties and
 //! logit bias read from a per-sequence history kept on the device, a guided-decoding mask, and top-n
 //! logprobs. [`with_head`] appends the suffix via `Builder::resume` + `sample_head`
-//! (`poot_graph_ir::ops::sampling`); [`Head`] names which suffix (if any) a compiled decode entry carries;
+//! (`poot_blocks::sampling`); [`Head`] names which suffix (if any) a compiled decode entry carries;
 //! [`need_of`] and [`narrowest`] pick, from a step's rows, the prepared head that covers all of them;
 //! [`DrawRow`] derives one device row's seed, knobs and top-k from a [`Sampler`]'s knobs; [`read_pick`]
 //! turns the suffix's readback into a token (and its logprobs) or Card 601's typed fault. The host draw is
@@ -13,9 +13,9 @@
 //! held to by the nucleus-mass tolerance, and the only head that still needs it is the logits head of a
 //! caller that asked for the full logits.
 
+use poot_blocks::sampling::{Adjust, LogprobRecord, SampleSpec, sample_head};
 use poot_graph_ir::builder::Resumed;
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::{Adjust, LogprobRecord, SampleSpec, sample_head};
 use poot_graph_ir::{BoundaryId, Builder, BuilderError, Graph, Outputs, TraceLimits};
 use poot_models::model::{KvLayout, StepShape};
 use std::num::NonZeroUsize;

@@ -150,7 +150,7 @@ fn arithmetic_scalar(scalar: Scalar, dtype: DType) -> Result<VpuScalar, Capabili
     let value = literal_value(scalar);
     match dtype {
         DType::F16 => {
-            let bits = poot_quant::scalar::f32_to_f16(value);
+            let bits = poot_tensor::float::f32_to_f16(value);
             if !value.is_nan()
                 && poot_tensor::float::f16_to_f32(bits).is_finite() == value.is_finite()
             {

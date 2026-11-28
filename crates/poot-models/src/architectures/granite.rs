@@ -15,11 +15,7 @@ use crate::components::router::RouterKind;
 use crate::components::standard::{LayerParams, StackParams};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::GGUF_BASE;
-#[cfg(feature = "test-support")]
-use crate::names::hf_base_shapes;
 use crate::names::{ExpertNames, HF_BASE, MoeNames};
-#[cfg(feature = "test-support")]
-use crate::registry::Fixture;
 use crate::registry::{ConfigSource, FamilyEntry, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 use std::sync::Arc;
@@ -225,86 +221,9 @@ impl StandardFamily for Granite {
     }
 }
 
-/// The fixture's config: a tiny untied granite with non-trivial multipliers, whose projection widths
-/// are multiples of 32 (so a Q8_0 copy of its store is a valid checkpoint too).
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture_config() -> serde_json::Value {
-    serde_json::json!({
-        "model_type": "granite",
-        "vocab_size": 48,
-        "hidden_size": 64,
-        "intermediate_size": 96,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "rms_norm_eps": 1e-6,
-        "max_position_embeddings": 64,
-        "rope_theta": 10000.0,
-        "tie_word_embeddings": false,
-        "embedding_multiplier": 2.0,
-        "attention_multiplier": 0.2,
-        "residual_multiplier": 0.5,
-        "logits_scaling": 2.0,
-        "eos_token_id": 47,
-        "bos_token_id": 1,
-    })
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture() -> Fixture {
-    let config = fixture_config();
-    let shapes = hf_base_shapes(&config, false);
-    Fixture::bf16(config, shapes)
-}
-
-/// The shape of the `granitemoe` fixture.
-#[cfg(feature = "test-support")]
-const FIXTURE_EXPERTS: usize = 4;
-#[cfg(feature = "test-support")]
-const FIXTURE_WIDTH: usize = 64;
-#[cfg(feature = "test-support")]
-const FIXTURE_INTER: usize = 64;
-
-#[cfg(feature = "test-support")]
-fn moe_config() -> serde_json::Value {
-    let mut config = fixture_config();
-    config["model_type"] = serde_json::json!("granitemoe");
-    config["intermediate_size"] = serde_json::json!(FIXTURE_INTER);
-    config["num_local_experts"] = serde_json::json!(FIXTURE_EXPERTS);
-    config["num_experts_per_tok"] = serde_json::json!(2);
-    config
-}
-
-/// A tiny untied granitemoe: every layer routes; HF stores the experts fused, `input_linear`
-/// `[experts, 2 * inter, width]` (gate rows then up rows) and `output_linear` `[experts, width,
-/// inter]`.
-#[cfg(feature = "test-support")]
-pub(crate) fn moe_fixture() -> Fixture {
-    let config = moe_config();
-    let mut shapes: Vec<_> = hf_base_shapes(&config, false)
-        .into_iter()
-        .filter(|(name, _)| !name.contains(".mlp."))
-        .collect();
-    for l in 0..2 {
-        let k = |s: &str| format!("model.layers.{l}.block_sparse_moe.{s}");
-        shapes.push((
-            k("router.layer.weight"),
-            vec![FIXTURE_EXPERTS, FIXTURE_WIDTH],
-        ));
-        shapes.push((
-            k("input_linear.weight"),
-            vec![FIXTURE_EXPERTS, 2 * FIXTURE_INTER, FIXTURE_WIDTH],
-        ));
-        shapes.push((
-            k("output_linear.weight"),
-            vec![FIXTURE_EXPERTS, FIXTURE_WIDTH, FIXTURE_INTER],
-        ));
-    }
-    Fixture::bf16(config, shapes)
-}
-
 #[cfg(test)]
 mod family_tests {
+    use crate::test_support::families::granite::*;
     use poot_load::gguf::GgufValue;
     use serde_json::json;
 
@@ -588,6 +507,8 @@ mod family_tests {
 /// granitemoe: the granite body whose feed-forward routes every layer through experts.
 #[cfg(test)]
 mod moe_tests {
+    use crate::registry::Fixture;
+    use crate::test_support::families::granite::*;
     use std::sync::Arc;
 
     use poot_load::gguf::GgufValue;
@@ -608,7 +529,9 @@ mod moe_tests {
     use crate::model::Model;
     use crate::registry::{LoadModelError, Registry};
 
-    use super::{FIXTURE_EXPERTS as EXPERTS, FIXTURE_INTER as INTER, FIXTURE_WIDTH as WIDTH};
+    use crate::test_support::families::granite::{
+        FIXTURE_EXPERTS as EXPERTS, FIXTURE_INTER as INTER, FIXTURE_WIDTH as WIDTH,
+    };
 
     fn is_attention(key: &str) -> bool {
         key.ends_with("_proj.weight")

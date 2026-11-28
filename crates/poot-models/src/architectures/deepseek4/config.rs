@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-use poot_graph_ir::rope_table::RopeFlavor;
+use crate::components::rope_table::RopeFlavor;
 
 use super::FAMILY;
 use crate::components::dims::{Field, Fields};

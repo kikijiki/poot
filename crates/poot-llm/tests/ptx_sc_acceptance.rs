@@ -16,19 +16,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use poot_blocks::sampling::{SampleSpec, sample_head};
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{
     Device, Dispatch, Engine, EntryId, ExecutableId, Executor, ExecutorStats, NoSync, StepInputs,
 };
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::op::{BinOp, RedOp, SampleRule};
-use poot_graph_ir::ops::sampling::{SampleSpec, sample_head};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Graph, Slot, SlotKey, Storage, TensorType, ValueId};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_ptx_device::PtxDevice;
@@ -124,13 +121,9 @@ fn map_source(weights: ConstWeights<'_>) -> Arc<poot_weights::WeightMap> {
 
 fn staged(g: &Graph, target: Target) -> poot_graph_plan::staged::StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -932,7 +925,7 @@ fn sc011_engine_drains_pending_release_once_synchronize_proves_completion_ptx() 
 
 // ── Card 551b SC-001 / SC-003 (PTX leg) ─────────────────────────────────────
 
-/// Card 551b's sampling suffix (`poot_graph_ir::ops::sampling::sample_head`, appended via
+/// Card 551b's sampling suffix (`poot_blocks::sampling::sample_head`, appended via
 /// `Builder::resume` after a finished dense decode graph's raw logits - the same mechanism
 /// `poot-llm`'s `driver::suffix::with_head` uses, exercised here directly at the IR/executor
 /// level since `poot-ptx-device` cannot depend on `poot-llm`'s driver) on real PTX hardware,
@@ -984,14 +977,14 @@ fn card551b_push_sampler_rows(
     let seed_shape = g.meta(seed_id).aval.shape.clone();
     let params_shape = g.meta(params_id).aval.shape.clone();
     values.push(SlotValue {
-        key: poot_graph_ir::ops::sampling::SamplerInput::Seed.key(),
+        key: poot_blocks::sampling::SamplerInput::Seed.key(),
         shape: seed_shape,
         f32s: vec![],
         i32s: vec![seed],
         dtype: DType::I32,
     });
     values.push(SlotValue {
-        key: poot_graph_ir::ops::sampling::SamplerInput::Params.key(),
+        key: poot_blocks::sampling::SamplerInput::Params.key(),
         shape: params_shape,
         f32s: params.to_vec(),
         i32s: vec![],

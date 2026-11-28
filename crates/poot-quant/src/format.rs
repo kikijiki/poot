@@ -125,8 +125,9 @@
 //!
 //! ## Whole-tensor decoding
 //!
-//! The interpreter in [`crate::decode`] reads one element at a time and is the reference. Loaders
-//! decode whole tensors through [`crate::plan`], which is const-evaluated from the same
+//! The interpreter in [`crate::decode`] reads one element at a time and is the reference. No production
+//! path decodes a whole tensor (weights stay as stored). Tests and the CPU oracle decode whole blocks
+//! through the `test_support::plan` module, which is const-evaluated from the same
 //! descriptor: every bit layout is evaluated at compile time and each format gets its own
 //! instantiation of one generic block decoder. A test pins the plan to the interpreter bit for
 //! bit.
@@ -670,19 +671,6 @@ impl BlockLayout {
     /// The field with this role, if the format has one.
     pub fn field(self, role: OperandRole) -> Option<&'static BlockField> {
         self.fields.iter().find(|field| field.role == role)
-    }
-
-    /// [`Self::field`], usable from `const fn` context (discriminants compared as `u8` rather than
-    /// through `PartialEq`, matching `plan::ConstPlan`'s const-time field lookup).
-    pub(crate) const fn const_field(self, role: OperandRole) -> Option<&'static BlockField> {
-        let mut index = 0;
-        while index < self.fields.len() {
-            if self.fields[index].role as u8 == role as u8 {
-                return Some(&self.fields[index]);
-            }
-            index += 1;
-        }
-        None
     }
 }
 

@@ -31,6 +31,10 @@
 //! The ROCm executor against poot's CPU oracle on the first short window: largest logit difference 2.2e-4,
 //! top-1 and top-5 identical (`phi_4_mini_short_window_rocm_matches_the_cpu_oracle`).
 //!
+//! Configuration (POOT-1648): the `follows_llamacpp` rows gate the production program, [`TeacherForced::new`]
+//! (`Narrow`, f16 cache), against llama.cpp's own run. Only the oracle row is exact: it names
+//! `MatmulPrecision::Exact` and `KvDtype::F32` and asserts that its program holds no narrowed operation.
+//!
 //! [`GATE`] allows a few times the worst right-table value: the remaining difference is f16 weight rounding
 //! against f32 accumulation and the executor's summation order (2.2e-4 in a logit), which flips an arg-max only
 //! at a near-tie (one position of 3071 did) and moves a log-probability by at most 0.13 (the reference stores

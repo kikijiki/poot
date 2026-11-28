@@ -13,16 +13,15 @@ use std::sync::Arc;
 use poot_graph_ir::TraceLimits;
 use poot_graph_ir::decompose::{Decomposition, decompose};
 use poot_graph_ir::{
-    ComputedConst, Eqn, Graph, OpClass, OpKind, Operand as IrOperand, ScanAttrs, TensorType,
-    ValueId, ValueTable,
+    ComputedConst, Eqn, Graph, OpClass, OpKind, Operand as IrOperand, OperandPrecision, ScanAttrs,
+    TensorType, ValueId, ValueTable,
 };
 
-use crate::exact_bf16::{self, ExactBf16TensorView};
-use crate::exact_value::ExactValue;
 use crate::observer::{EvalObserver, Publication};
-use crate::operand::{e4m3_tensor, env_value, host_tensor, i32_words, value_i32_words};
+use crate::operand::{
+    bf16_words, e4m3_tensor, env_tensor, env_value, host_tensor, i32_words, value_i32_words,
+};
 use crate::ops::elementwise::{I32Operand, LaneOperand, SelectLane};
-use crate::resolve::Bf16Equation;
 use crate::{EvalError, Value, ops, resolve};
 
 /// Options for one [`eval`] call. The builder methods take and return `self`, so no field is public.
@@ -265,8 +264,7 @@ fn check_state_storage(
     let expected = g.aval(state_in);
     let carrier_matches = match value {
         Value::Host(tensor) => tensor.dtype() == expected.dtype,
-        Value::Exact(ExactValue::Bf16(_)) => expected.dtype == DType::BF16,
-        Value::Exact(_) | Value::Packed(_) | Value::PackedStack(_) => false,
+        Value::Packed(_) | Value::PackedStack(_) => false,
     };
     if !carrier_matches || value.shape().as_ref() != expected.shape.as_slice() {
         return Err(EvalError::Input {
@@ -298,8 +296,6 @@ fn check_published(g: &Graph, eqn: &Eqn, value: &Value) -> Result<(), EvalError>
     let shape_ok = value.shape().as_ref() == expected.shape.as_slice();
     let class_ok = match value {
         Value::Host(tensor) => tensor.dtype() == expected.dtype,
-        Value::Exact(ExactValue::Bf16(_)) => expected.dtype == DType::BF16,
-        Value::Exact(ExactValue::I32(_)) => expected.dtype == DType::I32,
         Value::Packed(_) | Value::PackedStack(_) => false,
     };
     debug_assert!(
@@ -326,8 +322,7 @@ fn check_published(g: &Graph, eqn: &Eqn, value: &Value) -> Result<(), EvalError>
 
 /// Fail-closed checks every bound input must pass before any equation runs: a host tensor must be of
 /// exactly the declared dtype and shape (a payload cannot disagree with its dtype, so no narrowing or
-/// widening happens at bind), and a non-output exact-dense view must be consumed by an
-/// equation that actually reads it.
+/// widening happens at bind), and a packed component binds only an I8-declared input.
 fn preflight_bindings(g: &Graph, inputs: &HashMap<ValueId, Value>) -> Result<(), EvalError> {
     for &id in g.inputs() {
         let aval = g.aval(id);
@@ -351,8 +346,6 @@ fn preflight_bindings(g: &Graph, inputs: &HashMap<ValueId, Value>) -> Result<(),
                     got: "Value::Host of a different dtype",
                 });
             }
-            (DType::BF16, Value::Exact(ExactValue::Bf16(_))) => {}
-            (DType::I32, Value::Exact(ExactValue::I32(_))) => {}
             (DType::I8, Value::Packed(_) | Value::PackedStack(_)) => {}
             (_, other) => {
                 return Err(EvalError::Input {
@@ -378,7 +371,6 @@ fn check_declared_range(
     range: poot_graph_ir::IndexRange,
 ) -> Result<(), EvalError> {
     let words = match value {
-        Value::Exact(ExactValue::I32(view)) => std::borrow::Cow::Borrowed(view.i32_words()),
         Value::Host(tensor) => crate::operand::host_i32_words(tensor, id)?,
         other => {
             return Err(EvalError::Input {
@@ -467,8 +459,8 @@ fn evaluate_equation(
                 IrOperand::Lit(_) => unreachable!("infer admits value operands only"),
             });
             let (x, ids) = (
-                dense_tensor_or_materialize(x, env)?,
-                dense_tensor_or_materialize(ids, env)?,
+                env_tensor(env, x, DType::F32)?,
+                env_tensor(env, ids, DType::I32)?,
             );
             let stack = ops::packed_stack_components(g, eqn, env, descriptor, experts)?;
             let [out, k] = descriptor.shape();
@@ -496,15 +488,15 @@ fn evaluate_equation(
             )?))
         }
         OpKind::Cast { to } => evaluate_cast(g, eqn, to, env, idx, opts),
-        OpKind::Gather { axis } => evaluate_gather(g, eqn, axis, env, idx, opts),
+        OpKind::Gather { axis } => evaluate_gather(g, eqn, axis, env),
+        OpKind::MatMul { precision, .. } if reads_bf16_weight(g, eqn) => {
+            evaluate_bf16_weight_matmul(g, eqn, precision, env, idx, opts)
+        }
         _ => {
-            if let Some(equation) = resolve::classify(g, eqn) {
-                return evaluate_bf16(g, eqn, equation, env, idx, opts);
-            }
             if touches_e4m3(g, eqn) {
                 return evaluate_e4m3(g, eqn, env);
             }
-            evaluate_dense(g, eqn, env, idx, opts)
+            evaluate_dense(g, eqn, env)
         }
     }
 }
@@ -855,27 +847,13 @@ fn evaluate_cast(
         (DType::F32, DType::E4M3FN) | (DType::E4M3FN, DType::F32) => {
             ops::cast::cast_value(from, to, env_value(env, input_id)?.clone())
         }
-        (DType::BF16, DType::F32) => {
-            if let Value::Host(tensor) = env_value(env, input_id)? {
-                // A plain host BF16 value: its words widen exactly; no exact view to
-                // materialize, so nothing is reported.
-                return Ok(Value::Host(HostTensor::f32(
-                    out_shape.clone(),
-                    tensor.to_f32()?.into_owned(),
-                )));
-            }
-            let view = crate::operand::bf16_view(eqn, 0, env)?;
-            let elements = view.numel();
-            opts.allocated(eqn.out, idx, DType::F32, elements * 4);
-            let data = crate::operand::initialized_arc_slice(elements, |flat| view.value(flat));
-            Ok(Value::Host(HostTensor::f32_arc(out_shape.clone(), data)))
-        }
-        // F16 has no exact carrier (unlike BF16): its words widen exactly.
-        (DType::F16, DType::F32) => {
+        // A half-width operand widens exactly, through the carrier's one widening.
+        (DType::BF16 | DType::F16, DType::F32) => {
             let tensor = host_tensor(eqn, 0, env)?;
-            Ok(Value::Host(HostTensor::f32(
+            opts.allocated(eqn.out, idx, DType::F32, tensor.numel() * 4);
+            Ok(Value::Host(HostTensor::f32_arc(
                 out_shape.clone(),
-                tensor.to_f32()?.into_owned(),
+                tensor.to_f32_arc()?,
             )))
         }
         (DType::I32, DType::F32) => {
@@ -962,32 +940,14 @@ fn evaluate_cast(
             )?))
         }
         // BF16/F16 <-> E4M3FN: via F32 (deval 4), composed from the float-precision widen/narrow above
-        // and the E4M3 codec (`fp8::encode_e4m3fn`/`poot_tensor::float::e4m3fn_to_f32`) `cast_value`
+        // and the E4M3 codec (`poot_tensor::float::{f32_to_e4m3fn, e4m3fn_to_f32}`) `cast_value`
         // already uses for the direct F32 <-> E4M3FN pair.
-        (DType::BF16, DType::E4M3FN) => {
-            let bytes: Vec<u8> = if let Value::Host(tensor) = env_value(env, input_id)? {
-                tensor
-                    .to_f32()?
-                    .iter()
-                    .map(|&v| crate::fp8::encode_e4m3fn(v))
-                    .collect()
-            } else {
-                let view = crate::operand::bf16_view(eqn, 0, env)?;
-                (0..view.numel())
-                    .map(|i| crate::fp8::encode_e4m3fn(view.value(i)))
-                    .collect()
-            };
-            Ok(Value::Host(crate::fp8::e4m3fn_tensor(
-                out_shape.clone(),
-                bytes,
-            )?))
-        }
-        (DType::F16, DType::E4M3FN) => {
+        (DType::BF16 | DType::F16, DType::E4M3FN) => {
             let tensor = host_tensor(eqn, 0, env)?;
             let bytes: Vec<u8> = tensor
                 .to_f32()?
                 .iter()
-                .map(|&v| crate::fp8::encode_e4m3fn(v))
+                .map(|&v| poot_tensor::float::f32_to_e4m3fn(v))
                 .collect();
             Ok(Value::Host(crate::fp8::e4m3fn_tensor(
                 out_shape.clone(),
@@ -1012,7 +972,7 @@ fn evaluate_cast(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Gather: data-carrier-aware (I32 index over I32/dense/exact data; E4M3FN)
+// Gather: an I32 index over a host table of any dtype, read in the table's own storage class
 // ---------------------------------------------------------------------------------------------
 
 fn evaluate_gather(
@@ -1020,8 +980,6 @@ fn evaluate_gather(
     eqn: &Eqn,
     axis: usize,
     env: &ValueTable<Option<Value>>,
-    idx: usize,
-    opts: &mut EvalOptions<'_>,
 ) -> Result<Value, EvalError> {
     let (data_id, index_id) = match eqn.inputs.as_slice() {
         [IrOperand::Value(data), IrOperand::Value(index)] => (*data, *index),
@@ -1033,11 +991,7 @@ fn evaluate_gather(
             });
         }
     };
-    if let Some(equation) = resolve::classify(g, eqn) {
-        return evaluate_bf16(g, eqn, equation, env, idx, opts);
-    }
     let index_shape = g.aval(index_id).shape.clone();
-    let out_shape = g.aval(eqn.out).shape.clone();
     // Read the index lazily, straight from its I32 words - no intermediate `Vec<IndexValue>` the size of
     // `index` (card 554c allocation bound).
     let (index_words, _) = value_i32_words(index_id, env)?;
@@ -1052,25 +1006,6 @@ fn evaluate_gather(
             axis,
             eqn.out,
         )?)),
-        Value::Exact(ExactValue::I32(view)) => {
-            let words = view.i32_words();
-            let out = ops::gather::gather(
-                |i| words[i],
-                view.shape(),
-                index_at_pos,
-                index_len,
-                &index_shape,
-                axis,
-                eqn.out,
-            )?;
-            Ok(Value::Host(HostTensor::i32_arc(out_shape, out)))
-        }
-        // A `Value::Exact(Bf16)` is only ever bound to, or produced for, a BF16-typed value
-        // (`preflight_bindings` and the Spec 376 equations), `Gather` infers only I32 ids, and
-        // `classify` routes every such `Gather` through `evaluate_bf16` above.
-        Value::Exact(ExactValue::Bf16(_)) => unreachable!(
-            "a Gather of a BF16 table is the Spec 376 Gather equation, classified before this match"
-        ),
         Value::Packed(_) | Value::PackedStack(_) => {
             Err(EvalError::Packed(crate::PackedEvalError::WrongConsumer {
                 operation: "Gather",
@@ -1080,103 +1015,56 @@ fn evaluate_gather(
 }
 
 // ---------------------------------------------------------------------------------------------
-// BF16 table (Spec 376): Widen, Gather/RowGatherWiden, Reshape, Transpose, Weight{MatMul,Contraction}
+// The mixed-dtype linear: `MatMul(F32 activation, BF16 weight) -> F32`
 // ---------------------------------------------------------------------------------------------
 
-fn evaluate_bf16(
+fn reads_bf16_weight(g: &Graph, eqn: &Eqn) -> bool {
+    let dtype = |position: usize| match eqn.inputs.get(position) {
+        Some(IrOperand::Value(value)) => Some(g.aval(*value).dtype),
+        _ => None,
+    };
+    (dtype(0), dtype(1)) == (Some(DType::F32), Some(DType::BF16))
+}
+
+/// The weight is read word by word, so a checkpoint-sized head is never widened ahead of the contraction.
+fn evaluate_bf16_weight_matmul(
     g: &Graph,
     eqn: &Eqn,
-    equation: Bf16Equation<'_>,
+    precision: OperandPrecision,
     env: &ValueTable<Option<Value>>,
     idx: usize,
     opts: &mut EvalOptions<'_>,
 ) -> Result<Value, EvalError> {
     let out_shape = &g.aval(eqn.out).shape;
-    match equation {
-        Bf16Equation::Widen => {
-            let source = crate::operand::bf16_view(eqn, 0, env)?;
-            opts.allocated(eqn.out, idx, DType::F32, source.numel() * 4);
-            let data =
-                crate::operand::initialized_arc_slice(source.numel(), |flat| source.value(flat));
-            Ok(Value::Host(HostTensor::f32_arc(out_shape.clone(), data)))
-        }
-        Bf16Equation::Gather { axis } => {
-            let table = crate::operand::bf16_view(eqn, 0, env)?;
-            let (rows, index_shape) = i32_words(eqn, 1, env)?;
-            let extent = table.shape()[axis];
-            let rows: Vec<usize> = rows
-                .iter()
-                .enumerate()
-                .map(|(position, &value)| {
-                    ops::index_rule::index_at(
-                        ops::index_rule::IndexValue::I32(value),
-                        position,
-                        extent,
-                        eqn.out,
-                    )
-                })
-                .collect::<Result<_, _>>()?;
-            let data_strides = exact_bf16::canonical_strides(table.shape())?;
-            let index_strides = exact_bf16::canonical_strides(&index_shape)?;
-            let source_flat = |flat: usize| {
-                crate::gather_source_flat(
-                    flat,
-                    out_shape,
-                    &data_strides,
-                    &index_strides,
-                    axis,
-                    |p| rows[p],
-                )
-            };
-            let elements: usize = out_shape.iter().product();
-            opts.allocated(eqn.out, idx, DType::BF16, elements * 2);
-            let words: Arc<[u16]> = crate::operand::initialized_arc_slice(elements, |flat| {
-                table.word(source_flat(flat))
-            });
-            let view = ExactBf16TensorView::from_derived(words, out_shape.clone())?;
-            Ok(Value::Exact(ExactValue::Bf16(view)))
-        }
-        Bf16Equation::Reshape { shape } => Ok(Value::Exact(ExactValue::Bf16(
-            crate::operand::bf16_view(eqn, 0, env)?.reshape(shape.to_vec())?,
-        ))),
-        Bf16Equation::Transpose { perm } => Ok(Value::Exact(ExactValue::Bf16(
-            crate::operand::bf16_view(eqn, 0, env)?.transpose(perm),
-        ))),
-        Bf16Equation::WeightMatMul { precision } => {
-            let activation = host_tensor(eqn, 0, env)?;
-            let activation_values = activation.to_f32()?;
-            let elements: usize = out_shape.iter().product();
-            opts.allocated(eqn.out, idx, DType::F32, elements * 4);
-            let mut data = crate::operand::initialized_arc_slice(elements, |_| 0.0f32);
-            // The weight is a BF16 host tensor or an exact view; both read through the same
-            // exact BF16 view, never widened ahead of the contraction.
-            let weight = crate::operand::bf16_view(eqn, 1, env)?;
-            let out = Arc::get_mut(&mut data).expect("a fresh allocation is uniquely owned");
-            if precision.is_exact() {
-                ops::contraction::matmul_accumulate(
-                    activation.shape(),
-                    &[&|flat| activation_values[flat]],
-                    weight.shape(),
-                    &[&|flat| weight.value(flat)],
-                    out_shape,
-                    out,
-                );
-            } else {
-                // A narrowed read rounds every element, so the view is read once, in full.
-                let weight_values: Vec<f32> = (0..weight.shape().iter().product())
-                    .map(|flat| weight.value(flat))
-                    .collect();
-                ops::contraction::matmul_narrowed(
-                    (activation.shape(), &activation_values, activation.dtype()),
-                    (weight.shape(), &weight_values, DType::BF16),
-                    out_shape,
-                    out,
-                    precision,
-                );
-            }
-            Ok(Value::Host(HostTensor::f32_arc(out_shape.clone(), data)))
-        }
+    let activation = host_tensor(eqn, 0, env)?;
+    let activation_values = activation.to_f32()?;
+    let elements: usize = out_shape.iter().product();
+    opts.allocated(eqn.out, idx, DType::F32, elements * 4);
+    let mut data = crate::operand::initialized_arc_slice(elements, |_| 0.0f32);
+    let (weight, weight_shape) = bf16_words(eqn, 1, env)?;
+    let value = |flat: usize| poot_tensor::float::bf16_to_f32(weight.word(flat));
+    let out = Arc::get_mut(&mut data).expect("a fresh allocation is uniquely owned");
+    if precision.is_exact() {
+        ops::contraction::matmul_accumulate(
+            activation.shape(),
+            &[&|flat| activation_values[flat]],
+            weight_shape,
+            &[&value],
+            out_shape,
+            out,
+        );
+    } else {
+        // A narrowed read rounds every element, so the weight is read once, in full.
+        let weight_values: Vec<f32> = (0..weight.len()).map(value).collect();
+        ops::contraction::matmul_narrowed(
+            (activation.shape(), &activation_values, activation.dtype()),
+            (weight_shape, &weight_values, DType::BF16),
+            out_shape,
+            out,
+            precision,
+        );
     }
+    Ok(Value::Host(HostTensor::f32_arc(out_shape.clone(), data)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1283,55 +1171,23 @@ fn evaluate_e4m3(
 // Dense (F32 and I32 words over HostTensor; the common case)
 // ---------------------------------------------------------------------------------------------
 
-/// A `HostTensor` over any I32-bearing operand: a host tensor as-is, or a zero-copy alias of an
-/// exact-I32 view's word `Arc` (a huge checkpoint-derived table costs one `Arc` clone, not a copy).
-fn i32_tensor(id: ValueId, env: &ValueTable<Option<Value>>) -> Result<HostTensor, EvalError> {
-    match env_value(env, id)? {
-        Value::Host(tensor) => Ok(tensor.clone()),
-        Value::Exact(ExactValue::I32(view)) => Ok(HostTensor::i32_arc(
-            view.shape().to_vec(),
-            Arc::clone(view.word_owner()),
-        )),
-        other => Err(EvalError::Input {
-            value: id,
-            expected: poot_graph_ir::TensorType::new(Vec::new(), DType::I32),
-            got: other.carrier_name(),
-        }),
-    }
-}
-
 fn evaluate_dense(
     g: &Graph,
     eqn: &Eqn,
     env: &ValueTable<Option<Value>>,
-    idx: usize,
-    opts: &mut EvalOptions<'_>,
 ) -> Result<Value, EvalError> {
     let out_shape = g.aval(eqn.out).shape.clone();
     let out_dtype = g.aval(eqn.out).dtype;
+    // Every operand keeps its stored dtype and words: an arithmetic op widens what it reads, and a
+    // site that only moves elements moves the words, so a NaN payload reaches the output unchanged.
     let get = |operand: &IrOperand| -> Result<HostTensor, EvalError> {
         match operand {
-            IrOperand::Value(id) => {
-                if g.aval(*id).dtype == DType::I32 {
-                    i32_tensor(*id, env)
-                } else {
-                    dense_tensor_or_materialize(*id, env)
-                }
-            }
+            IrOperand::Value(id) => env_tensor(env, *id, g.aval(*id).dtype),
             IrOperand::Lit(poot_graph_ir::Scalar::F32(v)) => Ok(HostTensor::scalar(*v)),
             IrOperand::Lit(poot_graph_ir::Scalar::I32(v)) => {
                 Ok(HostTensor::i32(Vec::new(), vec![*v]))
             }
         }
-    };
-    // The operand a site that only moves elements reads: an exact BF16 view (what a reshape or
-    // transpose of a BF16 value is) materializes as its own two-byte words, never as the F32 values
-    // arithmetic reads, so a NaN payload reaches the output unchanged and the parts of a concat agree.
-    let stored = |operand: &IrOperand| match operand {
-        IrOperand::Value(id) if g.aval(*id).dtype != DType::I32 => {
-            stored_tensor_or_materialize(*id, env)
-        }
-        other => get(other),
     };
     let result = match &eqn.op {
         OpKind::Unary(u) => {
@@ -1349,8 +1205,8 @@ fn evaluate_dense(
         OpKind::Select => {
             let operands = [
                 get(&eqn.inputs[0])?,
-                stored(&eqn.inputs[1])?,
-                stored(&eqn.inputs[2])?,
+                get(&eqn.inputs[1])?,
+                get(&eqn.inputs[2])?,
             ];
             let condition = I32Operand {
                 shape: operands[0].shape(),
@@ -1420,20 +1276,14 @@ fn evaluate_dense(
         OpKind::Reduce { op, axis, keepdim } => {
             ops::reduce::reduce(*op, &get(&eqn.inputs[0])?, *axis, *keepdim)?
         }
-        OpKind::Broadcast { shape } => {
-            ops::movement::broadcast_to(&stored(&eqn.inputs[0])?, shape)?
-        }
-        OpKind::Reshape { shape } => ops::movement::reshape(&stored(&eqn.inputs[0])?, shape)?,
-        OpKind::Transpose { perm } => ops::movement::transpose(&stored(&eqn.inputs[0])?, perm)?,
+        OpKind::Broadcast { shape } => ops::movement::broadcast_to(&get(&eqn.inputs[0])?, shape)?,
+        OpKind::Reshape { shape } => ops::movement::reshape(&get(&eqn.inputs[0])?, shape)?,
+        OpKind::Transpose { perm } => ops::movement::transpose(&get(&eqn.inputs[0])?, perm)?,
         OpKind::Slice { axis, start, end } => {
-            ops::movement::slice(&stored(&eqn.inputs[0])?, *axis, *start, *end)?
+            ops::movement::slice(&get(&eqn.inputs[0])?, *axis, *start, *end)?
         }
         OpKind::Concat { axis } => {
-            let parts = eqn
-                .inputs
-                .iter()
-                .map(stored)
-                .collect::<Result<Vec<_>, _>>()?;
+            let parts = eqn.inputs.iter().map(get).collect::<Result<Vec<_>, _>>()?;
             let refs: Vec<&HostTensor> = parts.iter().collect();
             ops::movement::concat(&refs, *axis)?
         }
@@ -1553,42 +1403,7 @@ fn evaluate_dense(
             unreachable!("a composite evaluates through its decomposition (evaluate_composite)")
         }
     };
-    let _ = idx;
-    let _ = opts;
     Ok(Value::Host(result))
-}
-
-/// An F32-lane reading of operand `id`: a plain `Value::Host`, or an exact BF16/F32
-/// view materialized once (card 396's "one-equation dense bridge", folded into the common dense path
-/// now that every equation dispatches on its own operands, not a graph-wide switch). Never the large
-/// embedding-table case: a `Gather`/`DenseRowGather` data operand reads the exact view lazily
-/// instead (`evaluate_gather`), so this is reached only for an ordinary activation-sized operand (a
-/// norm weight, a small table) bound as an exact view instead of eagerly loaded.
-fn dense_tensor_or_materialize(
-    id: ValueId,
-    env: &ValueTable<Option<Value>>,
-) -> Result<HostTensor, EvalError> {
-    match env_value(env, id)? {
-        Value::Host(tensor) => Ok(tensor.clone()),
-        Value::Exact(exact @ ExactValue::Bf16(_)) => Ok(exact.materialize_dense()),
-        other => Err(EvalError::Input {
-            value: id,
-            expected: poot_graph_ir::TensorType::new(Vec::new(), DType::F32),
-            got: other.carrier_name(),
-        }),
-    }
-}
-
-/// [`dense_tensor_or_materialize`] keeping the value's stored dtype and bits: an exact BF16 view
-/// materializes as BF16 words.
-fn stored_tensor_or_materialize(
-    id: ValueId,
-    env: &ValueTable<Option<Value>>,
-) -> Result<HostTensor, EvalError> {
-    match env_value(env, id)? {
-        Value::Exact(exact @ ExactValue::Bf16(_)) => Ok(exact.materialize_stored()),
-        _ => dense_tensor_or_materialize(id, env),
-    }
 }
 
 /// A `Select` branch's lanes in the result's lane type, or the typed refusal naming the mismatch.

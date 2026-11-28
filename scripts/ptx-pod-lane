@@ -40,13 +40,15 @@
 # Run it in `nix develop` (patchelf, strip, cargo-nextest, just, zstd, curl). It builds with plain `cargo`: wrap it like any other
 # job: `poot-cargo nix develop -c scripts/ptx-pod-lane`. It takes /tmp/poot-heavy.lock itself for the builds (steps 2-4)
 # and releases it before the pod, whose wait is long and not heavy, so do not wrap it in flock. Needs RUNPOD_API_KEY.
-# Environment: PTX_POD_GPU_TYPES (tried in order), PTX_POD_MAX_PRICE (USD/h, default 1.0), PTX_POD_MAX_CMD (default 3h),
+# Environment: PTX_POD_BUDGET_USD (required, USD: the orchestrator's SpendGuard refuses a pod that could pass it),
+# PTX_POD_GPU_TYPES (tried in order), PTX_POD_MAX_PRICE (USD/h, default 1.0), PTX_POD_MAX_CMD (default 3h),
 # PTX_POD_WORK (default target/ptx-pod-lane), PTX_POD_DISK_GB (container disk, default 40; checkpoints need more).
 # Prints the pod id, its price and the teardown line from the orchestrator.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 : "${RUNPOD_API_KEY:?RUNPOD_API_KEY must be set (it is read only from the environment)}"
+: "${PTX_POD_BUDGET_USD:?PTX_POD_BUDGET_USD must be set: the most this run may spend in total (no default)}"
 gpu_types=${PTX_POD_GPU_TYPES:-"NVIDIA RTX 4000 Ada Generation,NVIDIA A40,NVIDIA RTX PRO 4500 Blackwell,NVIDIA GeForce RTX 4090"}
 max_price=${PTX_POD_MAX_PRICE:-1.0}
 max_cmd=${PTX_POD_MAX_CMD:-3h}
@@ -205,7 +207,7 @@ if [ -z "$device_lane" ] && [ -z "$two_gpu" ]; then
   : > "$work/no-device-lane"
   uploads+=(--upload "$work/no-device-lane:/root/no-device-lane")
 fi
-cargo run -q --release -p poot-orchestrator -- exec --image ghcr.io/kikijiki/poot-bench:latest --cloud secure \
+cargo run -q --release -p poot-orchestrator -- exec --budget-usd "$PTX_POD_BUDGET_USD" --image ghcr.io/kikijiki/poot-bench:latest --cloud secure \
   --gpu-types "$gpu_types" --max-price-per-hour "$max_price" --gpu-count "$([ -n "$two_gpu" ] && echo 2 || echo 1)" --max-cmd "$max_cmd" --container-disk-gb "$disk_gb" \
   ${keep_warm:+--keep-warm "$keep_warm"} "${uploads[@]}" --cmd 'bash /root/ptx-pod-lane-remote.sh' | tee "$work/exec.log"
 

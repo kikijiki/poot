@@ -410,7 +410,7 @@ impl ChatSession {
 
 #[cfg(test)]
 mod tests {
-    use poot_graph_ir::ops::sampling::Adjust;
+    use poot_blocks::sampling::Adjust;
     use poot_text::ChatFormat;
     use tokenizers::Tokenizer;
     use tokenizers::models::wordlevel::WordLevel;

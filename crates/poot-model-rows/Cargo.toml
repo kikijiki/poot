@@ -1,0 +1,38 @@
+[package]
+name = "poot-model-rows"
+description = "Dev-only executor rows over traced models: parity fixtures, the staged-pipeline rows and the weight-map rows the device test binaries share"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# This crate is itself test-only (every dependent takes it from `[dev-dependencies]`), so the fixtures it builds
+# on are its normal surface and each owner's `test-support` feature is enabled here. It ranks above
+# `poot-models`, which `poot-executor-parity` cannot reach, and takes no CPU oracle: a row that compares with
+# one receives it from the caller.
+[dependencies]
+poot-codegen.workspace = true
+poot-executor.workspace = true
+poot-executor-parity.workspace = true
+poot-graph-ir = { workspace = true, features = ["test-support"] }
+poot-graph-plan = { workspace = true, features = ["test-support"] }
+poot-models = { workspace = true, features = ["test-support"] }
+poot-profile.workspace = true
+poot-quant = { workspace = true, features = ["test-support"] }
+poot-runtime-common.workspace = true
+poot-target.workspace = true
+poot-tensor.workspace = true
+poot-test-util.workspace = true
+poot-weights = { workspace = true, features = ["test-support"] }
+bytemuck.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The oracle of `tests/parity_fixtures.rs`.
+poot-eval = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

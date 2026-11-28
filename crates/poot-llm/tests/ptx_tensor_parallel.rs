@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use poot_executor::{Coordinator, Device, Engine, Executor, NoSync};
+use poot_executor_parity::token_step::{Step, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{IndexRange, Slot};
 use poot_graph_plan::{
@@ -23,7 +24,7 @@ use poot_graph_plan::{
     staged::TargetSet, staged::compile_staged,
 };
 use poot_models::test_support::dense::{Dense, Family};
-use poot_models::test_support::weight_map::{MappedModel, Step, decode_steps, trace};
+use poot_models::test_support::weight_map::{MappedModel, trace};
 use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_test_util::assert_close_scaled;
@@ -106,16 +107,8 @@ fn single_device(mapped: &MappedModel, steps: &[Step]) -> (Vec<Vec<f32>>, Tier2C
         .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
         .unwrap();
     let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
-    let program = compile_staged(
-        &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        &options(),
-    )
-    .expect("the fixture compiles on one device");
+    let program = poot_graph_plan::test_support::compile_single(&g, target, &options())
+        .expect("the fixture compiles on one device");
     let entry = engine.add_entry(exe, &program).unwrap();
     (
         logits(&mut engine, exe, entry, steps),

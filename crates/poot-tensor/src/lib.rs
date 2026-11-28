@@ -15,8 +15,10 @@
 use std::fmt;
 
 pub mod float;
+mod half;
 mod host;
 
+pub use half::HalfWords;
 #[cfg(feature = "read-counter")]
 pub use host::read_counter;
 pub use host::{CarrierError, HostData, HostTensor, StorageClass};

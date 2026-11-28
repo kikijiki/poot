@@ -285,7 +285,7 @@ fn weights(n: usize, k: usize, seed: u64) -> Vec<f32> {
     let mut rng = Rng(seed);
     (0..n * k)
         .map(|_| {
-            let bits = poot_quant::scalar::f32_to_bf16((rng.gauss() * 0.02) as f32);
+            let bits = poot_tensor::float::f32_to_bf16((rng.gauss() * 0.02) as f32);
             f32::from_bits(u32::from(bits) << 16)
         })
         .collect()
@@ -296,7 +296,7 @@ fn bf16_words(values: &[f32]) -> Vec<u32> {
     values
         .chunks(2)
         .map(|pair| {
-            let half = |v: f32| u32::from(poot_quant::scalar::f32_to_bf16(v));
+            let half = |v: f32| u32::from(poot_tensor::float::f32_to_bf16(v));
             half(pair[0]) | (pair.get(1).map_or(0, |&v| half(v)) << 16)
         })
         .collect()

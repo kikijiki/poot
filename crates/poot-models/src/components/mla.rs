@@ -303,7 +303,7 @@ pub fn mla(
 mod tests {
     use std::collections::BTreeMap;
 
-    use poot_graph_ir::rope_table::RopeFlavor;
+    use crate::components::rope_table::RopeFlavor;
     use poot_graph_ir::{Slot, TensorType};
 
     use super::*;

@@ -20,6 +20,8 @@ poot-kernel-ir.workspace = true
 poot-npu-artifacts.workspace = true
 poot-runtime-common.workspace = true
 poot-target.workspace = true
+# `e4m3fn_to_f32`: the values of the software E4M3FN encoder's midpoint table.
+poot-tensor.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

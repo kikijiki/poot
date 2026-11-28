@@ -42,7 +42,10 @@ pub use device::{
     NativeCounters, RegionLoadError, RegionLoader, SupportBound, WeightUpload, write_slice,
 };
 pub use engine::Engine;
-pub use error::{BindError, ChainError, DeviceError, DispatchError, ExecError, LoadError};
+pub use error::{
+    BindError, ChainError, DeviceError, DispatchError, ExecError, LoadError, PlanInvalid,
+    SourceCut, StateSchema, TargetMismatch, Unsupported, ValueUse,
+};
 pub use host_memory::{HostMemory, LoadMemory};
 pub use kernel_registers::{KernelRegisters, KernelRegistersError, device_facts};
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};

@@ -46,7 +46,10 @@ use crate::device::{
     Arg, CopyKernel, CopyMechanism, Device, DeviceTime, Dispatch, LaunchKind, RegionLoader,
     WeightUpload,
 };
-use crate::error::{BindError, ChainError, DeviceError, DispatchError, ExecError, LoadError};
+use crate::error::{
+    BindError, ChainError, DeviceError, DispatchError, ExecError, LoadError, PlanInvalid,
+    StateSchema, TargetMismatch, Unsupported, ValueUse,
+};
 use crate::shared_kernels::{SharedKernels, SharedKernelsMismatch};
 use crate::timing::TimingOptions;
 use crate::{
@@ -278,7 +281,7 @@ struct ResidentBuf<D: Device> {
 struct StateBuffer<D: Device> {
     name: String,
     aval: TensorType,
-    /// The role the first graph to declare this state traced it with: whether the leading axis is
+    /// The role every graph that declares this state traced it with: whether the leading axis is
     /// a row axis [`StateScope::Row`] addresses.
     role: StateRole,
     /// The range every word of an I32 state lies in, which the host's writes are checked against (a block
@@ -991,10 +994,11 @@ impl<D: Device> Engine<D> {
         {
             return Ok(());
         }
-        let Target::Gpu { .. } = self.device.target() else {
-            return Err(LoadError::Unimplemented(
-                "a kernel state copy on a device without a thread grid",
-            )
+        let target = self.device.target();
+        let Target::Gpu { .. } = target else {
+            return Err(LoadError::from(TargetMismatch::NoThreadGrid {
+                device: Box::new(target),
+            })
             .into());
         };
         let compiled = self.compile(
@@ -1050,9 +1054,12 @@ impl<D: Device> Engine<D> {
     ) -> Result<(usize, LaunchKind), ExecError> {
         let members = region.members();
         let key = format!("region[{}..{}]", members.start, members.end);
-        let loader = self.device.region_loader().ok_or(LoadError::Unimplemented(
-            "a region program on a device with no region loader",
-        ))?;
+        let target = self.device.target();
+        let loader = self.device.region_loader().ok_or_else(|| {
+            LoadError::from(TargetMismatch::NoRegionLoader {
+                device: Box::new(target),
+            })
+        })?;
         let compiled = loader
             .compile_region(program, region, max_artifact_bytes)
             .map_err(|source| LoadError::Region {
@@ -1086,9 +1093,7 @@ impl<D: Device> Engine<D> {
         storage: BufferStorage,
         shape: &[usize],
     ) -> Result<(D::Buffer, usize, usize), ExecError> {
-        let elems = storage
-            .device_elems(shape)
-            .ok_or(LoadError::Unimplemented("E4M3/raw-byte device lanes"))?;
+        let elems = element_count(storage, shape)?;
         let buffer = self.allocate_arena_slot(name, role, storage, elems)?;
         Ok((buffer, elems * storage.element().byte_width(), elems))
     }
@@ -1349,10 +1354,7 @@ impl<D: Device> Engine<D> {
                     .into());
                 }
                 Some(crate::lanes::Encoding::PackedWordsFiniteF16) => {
-                    return Err(LoadError::Unimplemented(
-                        "a pooled F16 table in a packed lane (its finite check reads every expert)",
-                    )
-                    .into());
+                    return Err(LoadError::from(PlanInvalid::PooledPackedF16 { name }).into());
                 }
                 Some(_) => {}
             }
@@ -1371,9 +1373,7 @@ impl<D: Device> Engine<D> {
             )?;
             (buffer, slab_bytes, words, words * 4)
         } else {
-            let total = storage
-                .device_elems(&full.shape)
-                .ok_or(LoadError::Unimplemented("E4M3/raw-byte device lanes"))?;
+            let total = element_count(storage, &full.shape)?;
             if total % experts != 0 {
                 return Err(LoadError::PoolRowAlignment {
                     name,
@@ -1610,10 +1610,10 @@ impl<D: Device> Engine<D> {
         let links = part.links;
         let device_target = self.device.target();
         if *program.target() != device_target {
-            return Err(LoadError::TargetMismatch {
+            return Err(LoadError::from(TargetMismatch::Program {
                 program: Box::new(*program.target()),
                 device: Box::new(device_target),
-            }
+            })
             .into());
         }
         let g = program.graph();
@@ -1627,9 +1627,7 @@ impl<D: Device> Engine<D> {
         // alongside each input's `Loc`): a packed-source const's uploaded word count is not a
         // function of its declared `TensorType` alone, so this formula must never be applied to one.
         let elems_of = |id: ValueId| -> Result<usize, ExecError> {
-            Ok(storage_of(id)
-                .device_elems(&g.aval(id).shape)
-                .ok_or(LoadError::Unimplemented("E4M3/raw-byte device lanes"))?)
+            Ok(element_count(storage_of(id), &g.aval(id).shape)?)
         };
         let mut values: ValueTable<Option<(Loc, usize)>> =
             ValueTable::filled(g.values().len(), None);
@@ -1858,7 +1856,9 @@ impl<D: Device> Engine<D> {
                     }
                 }
                 Storage::Device => {
-                    return Err(LoadError::Unimplemented("a Device-storage graph input").into());
+                    return Err(
+                        LoadError::from(Unsupported::DeviceStorageInput { value: id }).into(),
+                    );
                 }
             };
             values[id] = Some((loc, elems));
@@ -1905,7 +1905,7 @@ impl<D: Device> Engine<D> {
             let operand = |values: &ValueTable<Option<(Loc, usize)>>,
                            v: ValueId|
              -> Result<(Loc, usize), ExecError> {
-                values[v].ok_or(LoadError::Unimplemented("use before def").into())
+                Ok(materialized(values, v, ValueUse::Operand)?)
             };
             // Card 547b: each operand's own `(Loc, elems)` pair, exactly as it was recorded when
             // that value was bound or computed above - never re-derived here, so a packed-source
@@ -1935,10 +1935,11 @@ impl<D: Device> Engine<D> {
                 }
                 let (kernel, launch) = match self.device.target() {
                     Target::Npu(_) => self.region_kernel(program, region, max_artifact_bytes)?,
-                    Target::Gpu { .. } => {
-                        return Err(
-                            LoadError::Unimplemented("a region program on a GPU target").into()
-                        );
+                    target @ Target::Gpu { .. } => {
+                        return Err(LoadError::from(PlanInvalid::RegionOnGpu {
+                            target: Box::new(target),
+                        })
+                        .into());
                     }
                 };
                 // The region's bindings, in the order its shape ABI declares them: what it reads, then what
@@ -1964,9 +1965,12 @@ impl<D: Device> Engine<D> {
                     values[write] = Some(placed);
                     args.push(Bound::whole(placed));
                 }
-                let output = args
-                    .pop()
-                    .ok_or(LoadError::Unimplemented("a region that returns no value"))?;
+                let output = args.pop().ok_or_else(|| {
+                    LoadError::from(PlanInvalid::RegionReturnsNothing {
+                        first: region.members().start,
+                        end: region.members().end,
+                    })
+                })?;
                 let work = region
                     .members()
                     .map(|member| region_member_work(g, &g.eqns()[member]))
@@ -2015,16 +2019,14 @@ impl<D: Device> Engine<D> {
                 // `package` puts every node of a graph artifact in the program's one region, and the
                 // walk above handled it.
                 Plan::Graph => {
-                    return Err(LoadError::Unimplemented("a graph node outside any region").into());
+                    return Err(LoadError::from(PlanInvalid::GraphNodeOutsideRegion {
+                        eqn: eqn.out,
+                    })
+                    .into());
                 }
                 // The region's dispatch placed this buffer and writes it.
                 Plan::SideOutput { .. } => {
-                    if values[eqn.out].is_none() {
-                        return Err(LoadError::Unimplemented(
-                            "a side output its region's dispatch did not write",
-                        )
-                        .into());
-                    }
+                    materialized(&values, eqn.out, ValueUse::SideOutput)?;
                 }
                 Plan::Dispatches(dispatches) => {
                     let output_loc = out_loc(
@@ -2065,20 +2067,24 @@ impl<D: Device> Engine<D> {
                     let mut scratch = Vec::with_capacity(dispatches.scratch().len());
                     for (index, decl) in dispatches.scratch().iter().enumerate() {
                         let id = poot_graph_plan::ScratchId::new(index as u32);
-                        let slot = buffer_plan.scratch_slot(eqn_index, id).ok_or(
-                            LoadError::Unimplemented(
-                                "a scratch buffer the buffer plan never colored",
-                            ),
-                        )?;
+                        let slot = buffer_plan.scratch_slot(eqn_index, id).ok_or_else(|| {
+                            LoadError::from(PlanInvalid::NoArenaSlot {
+                                eqn: eqn.out,
+                                what: Sink::Scratch(id),
+                            })
+                        })?;
                         let loc = stage_arena.bind(&self.device, slot, decl.storage())?;
                         scratch.push((loc, decl.elems()));
                     }
                     let scratch_of =
                         |id: poot_graph_plan::ScratchId| -> Result<(Loc, usize), ExecError> {
-                            scratch.get(id.index() as usize).copied().ok_or(
-                                LoadError::Unimplemented("a dispatch binds an undeclared scratch")
-                                    .into(),
-                            )
+                            scratch.get(id.index() as usize).copied().ok_or_else(|| {
+                                LoadError::from(PlanInvalid::UndeclaredScratch {
+                                    eqn: eqn.out,
+                                    scratch: id,
+                                })
+                                .into()
+                            })
                         };
                     for dispatch in dispatches.iter() {
                         let (body, launch) = (dispatch.body(), dispatch.launch());
@@ -2092,10 +2098,10 @@ impl<D: Device> Engine<D> {
                             ),
                             // `package` puts every dispatching equation of an NPU program in a region, and
                             // the walk above handled those.
-                            Target::Npu(_) => {
-                                return Err(LoadError::Unimplemented(
-                                    "an NPU runs regions, not per-equation kernels",
-                                )
+                            target @ Target::Npu(_) => {
+                                return Err(LoadError::from(PlanInvalid::KernelsOnNpu {
+                                    target: Box::new(target),
+                                })
                                 .into());
                             }
                         };
@@ -2108,9 +2114,12 @@ impl<D: Device> Engine<D> {
                         for source in binding.reads() {
                             inputs.push(match *source {
                                 Source::Operand(operand) => {
-                                    *operands.get(operand).ok_or(LoadError::Unimplemented(
-                                        "a dispatch binds an operand its equation lacks",
-                                    ))?
+                                    *operands.get(operand).ok_or_else(|| {
+                                        LoadError::from(PlanInvalid::UnboundOperand {
+                                            eqn: eqn.out,
+                                            operand,
+                                        })
+                                    })?
                                 }
                                 Source::Scratch(id) => Bound::whole(scratch_of(id)?),
                             });
@@ -2123,9 +2132,11 @@ impl<D: Device> Engine<D> {
                         // declares them.
                         if binding.side_writes() > 0 {
                             if binding.side_writes() != sides.len() {
-                                return Err(LoadError::Unimplemented(
-                                    "a dispatch writes other side outputs than its region projects",
-                                )
+                                return Err(LoadError::from(PlanInvalid::SideOutputCount {
+                                    eqn: eqn.out,
+                                    written: binding.side_writes(),
+                                    projected: sides.len(),
+                                })
                                 .into());
                             }
                             inputs.extend(sides.iter().copied());
@@ -2151,9 +2162,7 @@ impl<D: Device> Engine<D> {
         let mut commits = Vec::new();
         for (state_input, state_output) in g.state() {
             let dst = values[state_input].expect("state bound").0;
-            let src = values[state_output]
-                .ok_or(LoadError::Unimplemented("unmaterialized state output"))?
-                .0;
+            let src = materialized(&values, state_output, ValueUse::StateOutput)?.0;
             if src == dst {
                 continue;
             }
@@ -2185,15 +2194,16 @@ impl<D: Device> Engine<D> {
                     row: transfer.row,
                     stage: stages.len(),
                     loc: placed.0,
-                    bytes: usize::try_from(transfer.bytes)
-                        .map_err(|_| LoadError::Unimplemented("a transfer larger than usize"))?,
+                    bytes: usize::try_from(transfer.bytes).map_err(|_| {
+                        LoadError::from(Unsupported::TransferTooLarge {
+                            bytes: transfer.bytes,
+                        })
+                    })?,
                 });
             }
         }
 
-        let output = values[g.result()]
-            .ok_or(LoadError::Unimplemented("unmaterialized output"))?
-            .0;
+        let output = materialized(&values, g.result(), ValueUse::Output)?.0;
         let preserve_output = if commit_plan.preserve_output {
             let (buf, _bytes, _elems) = self.allocate(
                 &format!("stage {stage:?} preserved output"),
@@ -2205,19 +2215,14 @@ impl<D: Device> Engine<D> {
         } else {
             None
         };
-        let output_bytes = storage_of(g.result())
-            .device_elems(&g.aval(g.result()).shape)
-            .ok_or(LoadError::Unimplemented("E4M3/raw-byte device lanes"))?
-            * storage_of(g.result()).element().byte_width();
+        let output_bytes = elems_of(g.result())? * storage_of(g.result()).element().byte_width();
         let output_host = host_dtype(storage_of(g.result()))
             .map(|dtype| (dtype, g.aval(g.result()).shape.clone()));
 
         let validation_layout = program.validation().layout.clone();
         let mut validation_sources = Vec::new();
         for source in &program.validation().sources {
-            let loc = values[source.value]
-                .ok_or(LoadError::Unimplemented("validation source unmaterialized"))?
-                .0;
+            let loc = materialized(&values, source.value, ValueUse::ValidationSource)?.0;
             validation_sources.push((loc, source.lane_count));
         }
 
@@ -2250,9 +2255,8 @@ impl<D: Device> Engine<D> {
             poot_target::ElementKind::I32,
             poot_target::LogicalDType::RawBytes,
         );
-        // Not `self.allocate`: a meta buffer's "elements" are already native raw-byte words (the
-        // plan's own dims/length metadata), never a logical value `device_elems` lane-encodes - the
-        // E4M3/raw-byte refusal that function applies to graph *values* does not apply here.
+        // Not `self.allocate`: a meta buffer's "elements" are already native words (the plan's own
+        // dims/length metadata), never a logical value `device_elems` lane-encodes.
         let elems = meta.len().max(1);
         let buffer = self.allocate_arena_slot("plan metadata", BufferRole::Meta, storage, elems)?;
         crate::device::write_slice(&mut self.device, &buffer, 0, bytemuck::cast_slice(meta))
@@ -2260,9 +2264,9 @@ impl<D: Device> Engine<D> {
         Ok(Loc::Local(LocalBuffer::push(locals, buffer)))
     }
 
-    /// The executable's state buffer for (name, aval, storage), allocated zeroed on first
-    /// declaration. The same name with another aval or storage is a typed refusal
-    /// (SC-004). Returns `(index, elems)`: a state buffer is never arena-shared, so
+    /// The executable's state buffer for (name, aval, role, storage), allocated zeroed on first
+    /// declaration. The same name with another aval, role or storage is a typed refusal
+    /// ([`BindError::StateSchema`]): the role decides how the buffer is reset and rolled back. Returns `(index, elems)`: a state buffer is never arena-shared, so
     /// `elems` is always this buffer's exact native device-element count (Card 547b).
     fn state_buffer(
         &mut self,
@@ -2280,11 +2284,21 @@ impl<D: Device> Engine<D> {
             .enumerate()
             .find(|(_, s)| s.name == name)
         {
-            if existing.aval != aval || existing.storage != storage {
+            let expected = StateSchema {
+                aval: existing.aval.clone(),
+                role: existing.role,
+                storage: existing.storage,
+            };
+            let got = StateSchema {
+                aval,
+                role,
+                storage,
+            };
+            if expected != got {
                 return Err(BindError::StateSchema {
                     name,
-                    expected: existing.aval.clone(),
-                    got: aval,
+                    expected: Box::new(expected),
+                    got: Box::new(got),
                 }
                 .into());
             }
@@ -3272,7 +3286,7 @@ impl<D: Device> Engine<D> {
         if let Some(values) = &writes.map {
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             let encoded = crate::lanes::encode_host(DType::I32, &bytes, *storage)
-                .ok_or(LoadError::Unimplemented("a pool map lane that is not I32"))?;
+                .ok_or_else(|| LoadError::from(PlanInvalid::PoolMapLane { storage: *storage }))?;
             crate::device::write_slice(device, &map.buffer, 0, &encoded)
                 .map_err(device_error(label))?;
         }
@@ -3501,6 +3515,23 @@ impl<D: Device> StageArena<'_, D> {
     }
 }
 
+/// The native element count of a value of `shape` in `storage`. `compile` refuses a value whose storage has
+/// no element lane, so a program that holds one is invalid.
+fn element_count(storage: BufferStorage, shape: &[usize]) -> Result<usize, LoadError> {
+    storage
+        .device_elems(shape)
+        .ok_or_else(|| PlanInvalid::NoElementLane { storage }.into())
+}
+
+/// Where `value` was placed by an earlier input or step, which `usage` reads.
+fn materialized(
+    values: &ValueTable<Option<(Loc, usize)>>,
+    value: ValueId,
+    usage: ValueUse,
+) -> Result<(Loc, usize), LoadError> {
+    values[value].ok_or_else(|| PlanInvalid::Unmaterialized { value, usage }.into())
+}
+
 /// The output location for one computed equation: the paired state input's buffer when
 /// `commit_plan` donates this output in place, or the view of its arena slot as its own `storage`
 /// otherwise (Card 547b, POOT-1450).
@@ -3520,10 +3551,12 @@ fn out_loc<D: Device>(
     if let Some(&state_input) = args.commit_plan.inplace.get(&args.out) {
         return Ok(values[state_input].expect("state bound").0);
     }
-    let slot = args
-        .buffer_plan
-        .slot(args.out)
-        .ok_or(LoadError::Unimplemented("E4M3/raw-byte device lanes"))?;
+    let slot = args.buffer_plan.slot(args.out).ok_or_else(|| {
+        LoadError::from(PlanInvalid::NoArenaSlot {
+            eqn: args.out,
+            what: Sink::Out,
+        })
+    })?;
     arena.bind(device, slot, args.storage)
 }
 
@@ -3857,9 +3890,7 @@ impl<D: Device> OutputSource for Engine<D> {
         self.loaded_entry(exe, entry)?
             .output_host
             .clone()
-            .ok_or_else(|| {
-                LoadError::Unimplemented("a host tensor of a packed or mirrored output lane").into()
-            })
+            .ok_or_else(|| LoadError::from(Unsupported::PackedHostOutput).into())
     }
 }
 
@@ -4220,9 +4251,12 @@ impl<D: Device> Executor for Engine<D> {
             }
         }
         let encoded = crate::lanes::encode_host(state.aval.dtype, values.bytes(), state.storage)
-            .ok_or(LoadError::Unimplemented(
-                "a state row in a lane the host cannot encode",
-            ))?;
+            .ok_or_else(|| {
+                LoadError::from(Unsupported::StateRowLane {
+                    name: state.name.clone(),
+                    storage: state.storage,
+                })
+            })?;
         let row_bytes = state.bytes / rows;
         let elem_bytes = row_bytes / row_elems;
         if encoded.len() != values.elems() * elem_bytes {
@@ -4846,10 +4880,7 @@ mod f16_packed_weight_upload_tests {
     use super::*;
     use crate::Executor;
     use poot_graph_ir::{Builder, MatmulPrecision};
-    use poot_graph_plan::{
-        CompileOptions, multi_device::topology::DeviceId, staged::DevicePlacement,
-        staged::ExpertPlacement, staged::Partition, staged::TargetSet, staged::compile_staged,
-    };
+    use poot_graph_plan::CompileOptions;
     use poot_quant::StoredBytes;
     use poot_quant::weights::{DenseWeight, WeightEntry};
     use poot_runtime_common::BufferRole;
@@ -5057,13 +5088,9 @@ mod f16_packed_weight_upload_tests {
                 .unwrap();
         }
         let weights = weights.build();
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &g,
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &CompileOptions {
                 declare_precision: true,
                 ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
@@ -5135,13 +5162,9 @@ mod f16_packed_weight_upload_tests {
         let mut engine = Engine::new(UploadRecorder::default());
         let map = Arc::new(map);
         for &precision in precisions {
-            let program = compile_staged(
+            let program = poot_graph_plan::test_support::compile_single(
                 &g,
-                &TargetSet::single(DeviceId(0), engine.device().target()),
-                &Partition {
-                    experts: ExpertPlacement::AllResident,
-                    devices: DevicePlacement::Single(DeviceId(0)),
-                },
+                engine.device().target(),
                 &CompileOptions {
                     declare_precision: true,
                     ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
@@ -5389,13 +5412,9 @@ mod f16_packed_weight_upload_tests {
         }
         let weights = weights.build();
         let mut engine = Engine::new(device);
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &g,
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
         )
         .expect("the projection compiles");
@@ -5900,9 +5919,7 @@ mod weight_source_tests {
     use poot_graph_ir::{BinOp, Builder, Graph, IndexRange, WeightRef};
 
     use poot_graph_plan::{
-        CompileOptions, WeightFormats, bind_packed_weights, multi_device::topology::DeviceId,
-        staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::TargetSet,
-        staged::compile_staged,
+        CompileOptions, WeightFormats, bind_packed_weights, staged::ExpertPlacement,
     };
     use poot_quant::format::WeightFormat;
     use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey};
@@ -6104,13 +6121,9 @@ mod weight_source_tests {
     }
 
     fn compile(engine: &Engine<Recorder>, g: &Graph) -> StagedProgram {
-        compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g.clone(),
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
         )
         .expect("the fixture compiles")
@@ -6638,13 +6651,9 @@ mod weight_source_tests {
         };
         let engine = Engine::new(Recorder::default());
         let compiled = |g: &Graph| {
-            compile_staged(
+            poot_graph_plan::test_support::compile_single(
                 g,
-                &TargetSet::single(DeviceId(0), engine.device().target()),
-                &Partition {
-                    experts: ExpertPlacement::AllResident,
-                    devices: DevicePlacement::Single(DeviceId(0)),
-                },
+                engine.device().target(),
                 &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
             )
         };
@@ -6657,8 +6666,8 @@ mod weight_source_tests {
             matches!(
                 refused,
                 poot_graph_plan::staged::StagedCompileError::Compile(
-                    poot_graph_plan::CompileError::CastRange(_)
-                )
+                    poot_graph_plan::CompileError::Admission(ref admission)
+                ) if matches!(**admission, poot_graph_plan::AdmissionError::CastRange(_))
             ),
             "expected the cast-range refusal, got {refused:?}"
         );
@@ -8009,13 +8018,9 @@ mod weight_source_tests {
         if late_cut {
             options = options.with_late(boundary);
         }
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &graph,
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &options,
         )
         .expect("the fixture compiles");
@@ -8386,8 +8391,21 @@ mod weight_source_tests {
                         TensorType::f32(vec![EXPERTS, INTER, WIDTH]),
                     )
                     .unwrap();
-                let y = poot_graph_ir::ops::moe(&b, x, router, gate_up, down, EXPERTS, 2, INTER)
-                    .unwrap();
+                let y = poot_blocks::moe::moe(
+                    &b,
+                    x,
+                    poot_blocks::moe::MoeWeights {
+                        router_w: router,
+                        w_in: gate_up,
+                        w_out: down,
+                    },
+                    poot_blocks::moe::MoeDims {
+                        n_experts: EXPERTS,
+                        k: 2,
+                        inter: INTER,
+                    },
+                )
+                .unwrap();
                 x = b.binary(BinOp::Add, x, y).unwrap();
             }
         }
@@ -8429,14 +8447,11 @@ mod weight_source_tests {
     }
 
     fn compile_pooled(engine: &Engine<Recorder>, g: &Graph) -> StagedProgram {
-        compile_staged(
+        poot_graph_plan::test_support::compile_placed(
             &g.clone(),
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::Pooled {
-                    slots_per_layer: POOL,
-                },
-                devices: DevicePlacement::Single(DeviceId(0)),
+            engine.device().target(),
+            ExpertPlacement::Pooled {
+                slots_per_layer: POOL,
             },
             &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
         )
@@ -8984,14 +8999,11 @@ mod weight_source_tests {
             let mut engine = Engine::new(FailingWrites::default());
             let compiled = {
                 // Compile on a recorder-shaped target: the wrapper reports the recorder's.
-                compile_staged(
+                poot_graph_plan::test_support::compile_placed(
                     &routed_decode(1),
-                    &TargetSet::single(DeviceId(0), engine.device().target()),
-                    &Partition {
-                        experts: ExpertPlacement::Pooled {
-                            slots_per_layer: POOL,
-                        },
-                        devices: DevicePlacement::Single(DeviceId(0)),
+                    engine.device().target(),
+                    ExpertPlacement::Pooled {
+                        slots_per_layer: POOL,
                     },
                     &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
                 )
@@ -9209,13 +9221,9 @@ mod weight_source_tests {
     }
 
     fn compile_resident(engine: &Engine<Resident>, g: &Graph) -> StagedProgram {
-        compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g.clone(),
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
         )
         .expect("the fixture compiles")

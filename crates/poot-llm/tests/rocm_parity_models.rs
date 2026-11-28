@@ -3,6 +3,8 @@
 //! oracle within tolerance (ADR-0101 tier 1). The fixtures trace `poot-models`, which sits above the device
 //! crate, so these rows live here; the model-free table is `poot-rocm-device/tests/parity.rs`.
 
+use poot_model_rows::parity_fixtures;
+
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, Engine, Executor};
 use poot_rocm_device::device::RocmDevice;
@@ -18,8 +20,8 @@ fn parity_table_matches_the_oracle_on_rocm() {
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
 
     let fixtures = [
-        poot_models::test_support::fixtures::qwen2_decode_fixture(8),
-        poot_models::test_support::fixtures::qwen2_prefill_fixture(3, 8),
+        parity_fixtures::qwen2_decode_fixture(8),
+        parity_fixtures::qwen2_prefill_fixture(3, 8),
     ];
     for fixture in &fixtures {
         let mut oracle = oracle_for(&fixture.graph, &fixture.store);
@@ -43,15 +45,15 @@ fn softcapped_qwen2_matches_the_oracle_on_rocm() {
     let t = device.target();
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
 
-    let softcap = Some(poot_models::test_support::fixtures::ATTN_LOGIT_SOFTCAP);
+    let softcap = Some(parity_fixtures::ATTN_LOGIT_SOFTCAP);
     let pairs = [
         (
-            poot_models::test_support::fixtures::qwen2_softcap_decode_fixture(8, softcap),
-            poot_models::test_support::fixtures::qwen2_softcap_decode_fixture(8, None),
+            parity_fixtures::qwen2_softcap_decode_fixture(8, softcap),
+            parity_fixtures::qwen2_softcap_decode_fixture(8, None),
         ),
         (
-            poot_models::test_support::fixtures::qwen2_softcap_prefill_fixture(3, 8, softcap),
-            poot_models::test_support::fixtures::qwen2_softcap_prefill_fixture(3, 8, None),
+            parity_fixtures::qwen2_softcap_prefill_fixture(3, 8, softcap),
+            parity_fixtures::qwen2_softcap_prefill_fixture(3, 8, None),
         ),
     ];
     for (softcapped, uncapped) in &pairs {

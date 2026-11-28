@@ -39,6 +39,20 @@ enum ScaleRun {
     PerElement,
 }
 
+/// Where a planar decode reads: the weight's sources and the logical row `o` of the `[out_total, k_total]` weight,
+/// the coordinates every emitter of one run shares (each emitter adds its own `K` index or run start).
+#[derive(Clone, Copy)]
+pub(crate) struct PlanarRow<'a> {
+    /// One source per planar operand, in `PackedWeight::sources()` order.
+    pub(crate) src: &'a [Source],
+    /// The logical output row.
+    pub(crate) o: Local,
+    /// The `K` extent.
+    pub(crate) k_total: Local,
+    /// The output-row extent.
+    pub(crate) out_total: Local,
+}
+
 pub(crate) struct PlanarPlan {
     format: WeightFormat,
     /// Operands in `PackedWeight::sources()` order: one kernel parameter per entry.
@@ -112,15 +126,7 @@ impl PlanarPlan {
     /// The `Scale` factor at logical `(o, k)`, or `Factors { scale: None, min: None }` when the
     /// format has no `Scale` operand (never true for the four families this front end serves, kept
     /// for symmetry with the block front end's `Factors`). Planar formats never have `Min`.
-    pub(crate) fn emit_factors(
-        &self,
-        e: &mut Emit,
-        src: &[Source],
-        o: Local,
-        k: Local,
-        k_total: Local,
-        out_total: Local,
-    ) -> Factors {
+    pub(crate) fn emit_factors(&self, e: &mut Emit, at: PlanarRow, k: Local) -> Factors {
         let Some(scale_pos) = self.scale else {
             return Factors {
                 scale: None,
@@ -128,7 +134,7 @@ impl PlanarPlan {
             };
         };
         let operand = self.operands[scale_pos];
-        let bits = self.emit_operand_bits(e, src, scale_pos, &operand, o, k, k_total, out_total);
+        let bits = self.emit_operand_bits(e, at, scale_pos, &operand, k);
         let FieldEncoding::Float(format) = operand.encoding else {
             unreachable!("format tests: a Scale operand is always Float-encoded")
         };
@@ -147,23 +153,15 @@ impl PlanarPlan {
     /// format has one) and subtracts it from the code as an integer, before the one f32 cast
     /// (`poot_quant::decode::Formula::evaluate`'s `(code.integer() - zero) as f32`, never
     /// `code as f32 - zero as f32`): the codes bit reads to `emit_factors`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     pub(crate) fn emit_value(
         &self,
         e: &mut Emit,
-        src: &[Source],
-        o: Local,
+        at: PlanarRow,
         k: Local,
-        k_total: Local,
-        out_total: Local,
         factors: &Factors,
     ) -> Local {
         let codes_operand = self.operands[self.codes];
-        let code_bits =
-            self.emit_operand_bits(e, src, self.codes, &codes_operand, o, k, k_total, out_total);
+        let code_bits = self.emit_operand_bits(e, at, self.codes, &codes_operand, k);
         let value = match self.value {
             ValueMap::Float => self
                 .float
@@ -174,16 +172,7 @@ impl PlanarPlan {
                 let zero_int = match self.zero {
                     Some(zero_pos) => {
                         let zero_operand = self.operands[zero_pos];
-                        let zero_bits = self.emit_operand_bits(
-                            e,
-                            src,
-                            zero_pos,
-                            &zero_operand,
-                            o,
-                            k,
-                            k_total,
-                            out_total,
-                        );
+                        let zero_bits = self.emit_operand_bits(e, at, zero_pos, &zero_operand, k);
                         emit_encoded_integer(e, zero_operand.encoding, zero_bits)
                     }
                     None => e.let_(
@@ -222,22 +211,15 @@ impl PlanarPlan {
     /// reads the whole run as one `count * bits` field (at most 32 bits) and slices it, so the address chain and
     /// the word loads are emitted once per run instead of once per element. It is [`Self::emit_run_load`] then
     /// [`Self::emit_run_decode`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     pub(crate) fn emit_run(
         &self,
         e: &mut Emit,
-        src: &[Source],
-        o: Local,
+        at: PlanarRow,
         k0: Local,
         count: usize,
-        k_total: Local,
-        out_total: Local,
     ) -> Vec<Local> {
-        let loaded = self.emit_run_load(e, src, o, k0, count, k_total, out_total);
-        self.emit_run_decode(e, src, o, k0, count, k_total, out_total, &loaded)
+        let loaded = self.emit_run_load(e, at, k0, count);
+        self.emit_run_decode(e, at, k0, count, &loaded)
     }
 
     /// The width in bits of the one field a run of `count` reads whole, or `None` when the run reads each element's
@@ -256,47 +238,33 @@ impl PlanarPlan {
     /// What a run reads from memory ahead of its decode: the scale the run shares (decoded, when its elements cannot
     /// straddle a scale group) then the one field of codes ([`Self::run_field_bits`]). A run that has neither loads
     /// nothing here and reads per element in [`Self::emit_run_decode`], so a software pipeline over it is a no-op.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     pub(crate) fn emit_run_load(
         &self,
         e: &mut Emit,
-        src: &[Source],
-        o: Local,
+        at: PlanarRow,
         k0: Local,
         count: usize,
-        k_total: Local,
-        out_total: Local,
     ) -> Vec<Local> {
         let mut loaded = Vec::new();
         if self.run_shares_factors(count) {
-            let factors = self.emit_factors(e, src, o, k0, k_total, out_total);
+            let factors = self.emit_factors(e, at, k0);
             loaded.extend(factors.scale);
         }
         if let Some(field_bits) = self.run_field_bits(count) {
             let codes = self.operands[self.codes];
-            let bit = self.emit_operand_bit(e, src, &codes, o, k0, k_total, out_total);
-            loaded.push(src[self.codes].read_bits(e, bit, field_bits));
+            let bit = self.emit_operand_bit(e, at, &codes, k0);
+            loaded.push(at.src[self.codes].read_bits(e, bit, field_bits));
         }
         loaded
     }
 
     /// The values of the run whose loads are `loaded` ([`Self::emit_run_load`]).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     pub(crate) fn emit_run_decode(
         &self,
         e: &mut Emit,
-        src: &[Source],
-        o: Local,
+        at: PlanarRow,
         k0: Local,
         count: usize,
-        k_total: Local,
-        out_total: Local,
         loaded: &[Local],
     ) -> Vec<Local> {
         let shared = self.run_shares_factors(count).then(|| Factors {
@@ -304,7 +272,7 @@ impl PlanarPlan {
             min: None,
         });
         let Some(field_bits) = self.run_field_bits(count) else {
-            return self.emit_run_elements(e, src, o, k0, count, k_total, out_total, shared);
+            return self.emit_run_elements(e, at, k0, count, shared);
         };
         let codes = self.operands[self.codes];
         let decode = self.float.expect("a field run has a float decode");
@@ -330,7 +298,7 @@ impl PlanarPlan {
                     Some(factors) => factors,
                     None => {
                         let k_index = bin(e, Ty::Usize, BinOp::Add, copy(k0), cu(j));
-                        own = self.emit_factors(e, src, o, k_index, k_total, out_total);
+                        own = self.emit_factors(e, at, k_index);
                         &own
                     }
                 };
@@ -347,19 +315,12 @@ impl PlanarPlan {
 
     /// [`Self::emit_run`]'s element-by-element form: each element addresses its own codes, and decodes its own
     /// factors unless `shared` holds the run's.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     fn emit_run_elements(
         &self,
         e: &mut Emit,
-        src: &[Source],
-        o: Local,
+        at: PlanarRow,
         k0: Local,
         count: usize,
-        k_total: Local,
-        out_total: Local,
         shared: Option<Factors>,
     ) -> Vec<Local> {
         (0..count)
@@ -369,11 +330,11 @@ impl PlanarPlan {
                 let factors = match &shared {
                     Some(factors) => factors,
                     None => {
-                        own = self.emit_factors(e, src, o, k_index, k_total, out_total);
+                        own = self.emit_factors(e, at, k_index);
                         &own
                     }
                 };
-                self.emit_value(e, src, o, k_index, k_total, out_total, factors)
+                self.emit_value(e, at, k_index, factors)
             })
             .collect()
     }
@@ -417,40 +378,32 @@ impl PlanarPlan {
 
     /// `operand`'s raw stored bits at logical `(o, k)`: `poot_quant::decode::read_planar`'s
     /// `element`/`lane`/`stored_shape`/bit-offset chain, emitted.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     fn emit_operand_bits(
         &self,
         e: &mut Emit,
-        src: &[Source],
+        at: PlanarRow,
         source_index: usize,
         operand: &PlanarOperand,
-        o: Local,
         k: Local,
-        k_total: Local,
-        out_total: Local,
     ) -> Local {
-        let bit = self.emit_operand_bit(e, src, operand, o, k, k_total, out_total);
-        src[source_index].read_bits(e, bit, operand.bits)
+        let bit = self.emit_operand_bit(e, at, operand, k);
+        at.src[source_index].read_bits(e, bit, operand.bits)
     }
 
     /// The bit offset in `operand`'s source of the stored bits at logical `(o, k)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a planar-decode emitter: the emitter and source plus the run coordinates (output row, first element, count, extents) are the emission's independent inputs, threaded through one recursion"
-    )]
     fn emit_operand_bit(
         &self,
         e: &mut Emit,
-        src: &[Source],
+        at: PlanarRow,
         operand: &PlanarOperand,
-        o: Local,
         k: Local,
-        k_total: Local,
-        out_total: Local,
     ) -> Local {
+        let PlanarRow {
+            src,
+            o,
+            k_total,
+            out_total,
+        } = at;
         let needs_group = operand.grid.contains(&Extent::Group);
         let group_of_k = needs_group.then(|| self.emit_group_of(e, src, k));
         let groups_total = needs_group.then(|| self.emit_groups_total(e, k_total));

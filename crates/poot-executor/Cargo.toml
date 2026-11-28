@@ -27,6 +27,7 @@ bytemuck.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+poot-blocks = { workspace = true, features = ["test-support"] }
 poot-kernelgen.workspace = true
 poot-graph-plan = { workspace = true, features = ["test-support"] }
 poot-quant = { workspace = true, features = ["test-support"] }

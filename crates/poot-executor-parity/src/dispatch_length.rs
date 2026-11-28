@@ -21,10 +21,7 @@ use poot_executor::{
 use poot_graph_ir::op::{BinOp, RedOp};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, TensorType};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
@@ -221,13 +218,9 @@ pub fn over_length_dispatch_is_refused<D: Device + 'static>(device: D) {
         dispatches: Rc::clone(&dispatches),
     };
     let target = device.target();
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )

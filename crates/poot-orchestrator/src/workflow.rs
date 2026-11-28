@@ -11,8 +11,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::cli::CloudChoice;
 use crate::cli::{ExecArgs, ImageArgs, LogsArgs, RunArgs};
 use crate::clock::{
-    Clock, SystemClock, created_within_listing_grace, iso_from_secs, iso_in_minutes,
-    new_exec_run_id, now_iso, now_secs,
+    Clock, LISTING_GRACE_SECS, SystemClock, created_within_listing_grace, iso_from_secs,
+    iso_in_minutes, new_exec_run_id, now_iso, now_secs,
 };
 use crate::cuda::CudaVersion;
 use crate::db::runs::OwnerLiveness;
@@ -31,13 +31,12 @@ use crate::logging::{list_logs, log, logs_dir, read_log_tail, run_streaming, set
 use crate::manifest::{Model, parse_manifest_models, select_models};
 use crate::runpod::{
     CatalogPrice, CloudType, CreateError, CreateSpec, GpuCatalog, Pod, PodNotFound, PodStatus,
-    RunPod,
+    RunPod, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL, Ticker,
 };
 use crate::ssh::{self, Remote, SSH_UNREACHABLE};
 
-/// The RunPod operations the orchestrator uses. Production is [`RunPod`]; tests fake it.
+/// The RunPod operations that never spend: reads and deletes. Production is [`RunPod`]; tests fake it.
 pub(crate) trait PodApi {
-    fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod>;
     fn get_pod(&self, id: &str) -> Result<Pod>;
     fn list_pods(&self) -> Result<Vec<Pod>>;
     /// The GPU catalog with each cloud's hourly price, for pricing a cloud before a create.
@@ -46,10 +45,15 @@ pub(crate) trait PodApi {
     fn delete_pod(&self, id: &str) -> Result<()>;
 }
 
+/// The one operation that spends. Production is the [`SpendGuard`] (no other type can reach Runpod's create);
+/// tests fake it.
+pub(crate) trait PodCreate: PodApi {
+    fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod>;
+    /// One look at the account between polls: spend rate, pod ages, the hard stop of a latched halt.
+    fn tick(&self) -> Result<()>;
+}
+
 impl PodApi for RunPod {
-    fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
-        RunPod::create_pod(self, spec)
-    }
     fn get_pod(&self, id: &str) -> Result<Pod> {
         RunPod::get_pod(self, id)
     }
@@ -121,6 +125,7 @@ fn warm_pod_over_cap(db: &Db, pod_id: &str, max: Option<f64>) -> Result<bool> {
 /// live and the error is returned.
 fn terminate_recorded_pod<P: PodApi + ?Sized>(db: &Db, pods: &P, pod_id: &str) -> Result<()> {
     delete_pod_confirmed(pods, pod_id)?;
+    db.spend_pod_deleted(pod_id, now_secs())?;
     db.set_pod_status(pod_id, "terminated")
 }
 
@@ -379,8 +384,21 @@ impl Drop for Scratch {
 /// for poot tests on real NVIDIA hardware. SIGINT and SIGTERM tear the run's pod down; the pod also
 /// removes itself after its TTL even if this process is gone.
 pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
+    // The burn limit is checked before anything else happens: a plan without one never starts.
+    let policy = a.spend.policy(
+        a.max_price_per_hour,
+        pod_ttl(&a) + Duration::from_secs(a.provision_timeout_s),
+    )?;
     let key = runpod_api_key()?;
-    let rp = RunPod::new(key.clone())?;
+    // Keeps ticking while `--cmd` runs, which can be hours.
+    let (rp, ticker) = spend_session(
+        db,
+        state_db,
+        &key,
+        crate::runpod::BASE,
+        policy,
+        TICK_INTERVAL,
+    )?;
     // Finalize and reap any killed prior exec (stale row, leaked pod) first.
     reap(db, &rp, false)?;
     let ssh_key = expand_tilde(&a.ssh_key);
@@ -439,7 +457,50 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
         PROVISION_POLL_INTERVAL,
     )?;
     let remote = ssh::Endpoint::new(pod.host.clone(), pod.port, ssh_key, scratch.known_hosts());
-    exec_on_pod(db, &rp, &remote, &a, &run_id, &logpath, &pod)
+    let result = exec_on_pod(db, &rp, &remote, &a, &run_id, &logpath, &pod);
+    drop(ticker);
+    settle_spend(&rp);
+    result
+}
+
+/// What every spending command runs under: the one guard that creates pods and the ticker that keeps looking at the
+/// account while the command blocks (an `exec`'s `--cmd`, a model download). Both commands start here, so neither
+/// can have the guard without the ticker. `base` is Runpod's v2 origin ([`crate::runpod::BASE`] in production).
+fn spend_session<'a>(
+    db: &'a Db,
+    state_db: &str,
+    key: &str,
+    base: &str,
+    policy: SpendPolicy,
+    interval: Duration,
+) -> Result<(SpendGuard<'a>, Ticker)> {
+    let guard = SpendGuard::new(
+        RunPod::with_base(key.to_string(), base)?,
+        db,
+        policy,
+        SpendLimits::STANDARD,
+        now_secs,
+    );
+    let ticker = Ticker::start(
+        state_db.to_string(),
+        RunPod::with_base(key.to_string(), base)?,
+        policy,
+        SpendLimits::STANDARD,
+        interval,
+        now_secs,
+    );
+    Ok((guard, ticker))
+}
+
+/// After the work drains, compare the balance delta with the ledger. A failed read is logged, never fatal: the
+/// work is already done and the next create re-reads the balance.
+fn settle_spend(guard: &SpendGuard<'_>) {
+    match guard.settle() {
+        Ok((delta, ledger)) => log(format!(
+            "spend settled: the balance fell {delta:.2} USD, the ledger accounts for {ledger:.2} USD"
+        )),
+        Err(e) => log(format!("spend not settled: {e:#}")),
+    }
 }
 
 /// Run `teardown` when the process gets SIGINT or SIGTERM, then `then`. The handler runs on its own
@@ -876,7 +937,7 @@ struct ExecPod {
     clippy::too_many_arguments,
     reason = "the pod-acquisition step's collaborators (database, pod API, resolver, run identity, warm policy, environment, poll cadence) are injected separately so each is replaceable in tests"
 )]
-fn acquire_exec_pod<P: PodApi + ?Sized>(
+fn acquire_exec_pod<P: PodCreate + ?Sized>(
     db: &Db,
     pods: &P,
     resolver: &dyn DigestResolver,
@@ -1237,6 +1298,16 @@ pub(crate) fn reconcile_listed(db: &Db, pods: &[Pod], now: i64) -> Result<Reconc
             report.pods_gone.push(pod.id);
         }
     }
+    // The spend ledger follows the same rule: a pod a successful list no longer shows is gone and stops accruing.
+    // (An ambiguous create has no pod id yet: the guard's `tick` resolves it by name.)
+    for pod in db.spend_live_pods()? {
+        if let Some(pod_id) = &pod.pod_id
+            && !listed.contains(pod_id.as_str())
+            && pod.created_at <= now - LISTING_GRACE_SECS
+        {
+            db.spend_pod_deleted(pod_id, now)?;
+        }
+    }
     for warm in db.expired_warm_execs(&iso_from_secs(now))? {
         if !listed.contains(warm.pod_id.as_str()) && db.try_abort_warm_exec(&warm)? {
             log(format!(
@@ -1281,9 +1352,12 @@ pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<u
     let mut failed = Vec::new();
     for id in &targets {
         log(format!("reaping orphan pod {id}"));
-        if let Err(e) = delete_pod_confirmed(rp, id) {
-            log(format!("  {e:#}"));
-            failed.push(id.as_str());
+        match delete_pod_confirmed(rp, id) {
+            Ok(()) => db.spend_pod_deleted(id, now_secs())?,
+            Err(e) => {
+                log(format!("  {e:#}"));
+                failed.push(id.as_str());
+            }
         }
     }
     if !failed.is_empty() {
@@ -1317,6 +1391,10 @@ pub(crate) fn finalize_stale_claims(db: &Db, force: bool) -> Result<ExecReapRepo
 }
 
 pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
+    // Refuse a plan with no burn limit before the (long) build. A dry run rents nothing, so it needs none.
+    if !a.dry_run {
+        a.spend.max_burn(a.max_price_per_hour)?;
+    }
     let repo = repo_root()?;
     // models
     let manifest_path = repo.join("benchmarks").join("manifest.toml");
@@ -1366,7 +1444,19 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
     // sweep records it in `env.json`, so a result names the image it ran.
     let a = pin_run_image(&RegistryV2Resolver::new()?, a)?;
     let key = runpod_api_key()?;
-    let rp = RunPod::new(key.clone())?;
+    let policy = a.spend.policy(
+        a.max_price_per_hour,
+        sweep_pod_ttl(&a, models.len()) + Duration::from_secs(a.provision_timeout_s),
+    )?;
+    // Keeps ticking through setup, downloads and gathers, which the sweep's own probe does not cover.
+    let (rp, ticker) = spend_session(
+        &db,
+        &state_db,
+        &key,
+        crate::runpod::BASE,
+        policy,
+        TICK_INTERVAL,
+    )?;
     // Reap orphans from a previous dead run (also finalizes killed exec rows).
     reap(&db, &rp, false)?;
 
@@ -1478,6 +1568,8 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
         }
     };
     let finished = finish_run(&db, &rp, &run.id, pid.as_deref(), keep_pod, &status);
+    drop(ticker);
+    settle_spend(&rp);
     guard.armed = false;
     if let Err(teardown_error) = finished {
         return Err(match result {
@@ -1958,7 +2050,7 @@ fn run_phases(live: &mut LiveRun<'_>) -> Result<()> {
 /// The production [`Healing`]: one `run`'s pod, phases and local result sets.
 struct LiveRun<'a> {
     db: &'a Db,
-    rp: &'a RunPod,
+    rp: &'a SpendGuard<'a>,
     run: &'a Run,
     models: &'a [Model],
     scratch: &'a Scratch,
@@ -2561,7 +2653,7 @@ struct PriceCheck<'a> {
 /// price is above it is deleted as the backstop. Both are that cloud's capacity miss. A pod whose price
 /// RunPod never reports is kept: the cap is not enforced on a price nobody knows. A refused delete of an
 /// over-cap pod never aborts the run: it goes on `strays`, which the caller keeps deleting.
-fn create_in_first_cloud<P: PodApi + ?Sized>(
+fn create_in_first_cloud<P: PodCreate + ?Sized>(
     pods: &P,
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
@@ -2657,6 +2749,9 @@ fn create_in_first_cloud<P: PodApi + ?Sized>(
 /// Can waiting fix this create failure? A refusal that is not a capacity one (bad GPU type, cloud value, auth,
 /// image) never can; a transport failure and a capacity refusal can.
 fn is_capacity_error(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<SpendRefusal>().is_some() {
+        return false;
+    }
     error
         .downcast_ref::<CreateError>()
         .is_none_or(CreateError::is_capacity)
@@ -2686,7 +2781,7 @@ fn jittered(base: u64) -> Duration {
 /// that waiting cannot fix fails at once as [`Unrecoverable`]. `on_create` gets the pod id right after creation
 /// (before the SSH wait) so callers can persist it and never leak a pod on a crash; a pod that does not boot in
 /// time is deleted before the next try. `waiting` is told the pass number whenever it starts waiting.
-fn provision_pod<P: PodApi + ?Sized>(
+fn provision_pod<P: PodCreate + ?Sized>(
     pods: &P,
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
@@ -2729,7 +2824,7 @@ fn wait_line(
 }
 
 /// The pass loop of [`provision_pod`]; `strays` collects over-cap pods whose delete was refused.
-fn provision_attempts<P: PodApi + ?Sized>(
+fn provision_attempts<P: PodCreate + ?Sized>(
     pods: &P,
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
@@ -2771,6 +2866,7 @@ fn provision_attempts<P: PodApi + ?Sized>(
                 cfg.cloud, cfg.image
             ));
             retry_strays(pods, strays);
+            pods.tick()?;
             let mut checks = PriceCheck {
                 catalog: catalog.as_ref(),
                 strays: &mut *strays,
@@ -2849,7 +2945,7 @@ fn provision_attempts<P: PodApi + ?Sized>(
     unreachable!("the pass loop only ends by returning")
 }
 
-fn provision<P: PodApi + ?Sized>(
+fn provision<P: PodCreate + ?Sized>(
     rp: &P,
     a: &RunArgs,
     pubkey: &str,
@@ -3225,7 +3321,7 @@ struct Watch<'a> {
 
 fn sweep(
     db: &Db,
-    rp: &RunPod,
+    rp: &SpendGuard<'_>,
     run: &Run,
     models: &[Model],
     ep: &ssh::Endpoint,
@@ -3333,6 +3429,7 @@ fn sweep(
                 if iters.is_multiple_of(PROBE_EVERY)
                     && let Some(pid) = pod_id
                 {
+                    rp.tick()?;
                     if pod_alive(rp, pid) {
                         strikes = 0;
                     } else {
@@ -3863,6 +3960,55 @@ mod tests {
     }
 
     impl PodApi for FakePods {
+        fn get_pod(&self, id: &str) -> Result<Pod> {
+            let reads = {
+                let mut reads = self.reads.borrow_mut();
+                let n = reads.entry(id.to_string()).or_default();
+                *n += 1;
+                *n
+            };
+            self.cloud
+                .borrow()
+                .iter()
+                .find(|p| p.0 == id)
+                .map(|entry| Pod {
+                    cost_per_hr: self.read_cost.get(),
+                    cuda_version: self.reported_cuda.borrow().get(id).cloned().or_else(|| {
+                        (reads >= 3)
+                            .then(|| self.late_reported.borrow().get(id).cloned())
+                            .flatten()
+                    }),
+                    ..Self::to_pod(entry)
+                })
+                .ok_or_else(|| PodNotFound(id.to_string()).into())
+        }
+
+        fn list_pods(&self) -> Result<Vec<Pod>> {
+            if self.refuse_list.get() {
+                return Err(anyhow!("list_pods failed (503): unavailable"));
+            }
+            Ok(self.cloud.borrow().iter().map(Self::to_pod).collect())
+        }
+
+        fn gpu_catalog(&self) -> Result<GpuCatalog> {
+            self.catalog_reads.set(self.catalog_reads.get() + 1);
+            self.catalog
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow!("catalog unreachable"))
+        }
+
+        fn delete_pod(&self, id: &str) -> Result<()> {
+            if self.refuse_delete.get() {
+                return Err(anyhow!("delete_pod {id} failed (500): refused"));
+            }
+            self.cloud.borrow_mut().retain(|p| p.0 != id);
+            self.deleted.borrow_mut().push(id.to_string());
+            Ok(())
+        }
+    }
+
+    impl PodCreate for FakePods {
         fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
             let n = self.created.get() + 1;
             self.created.set(n);
@@ -3924,51 +4070,7 @@ mod tests {
             self.cloud.borrow_mut().push(entry);
             Ok(pod)
         }
-
-        fn get_pod(&self, id: &str) -> Result<Pod> {
-            let reads = {
-                let mut reads = self.reads.borrow_mut();
-                let n = reads.entry(id.to_string()).or_default();
-                *n += 1;
-                *n
-            };
-            self.cloud
-                .borrow()
-                .iter()
-                .find(|p| p.0 == id)
-                .map(|entry| Pod {
-                    cost_per_hr: self.read_cost.get(),
-                    cuda_version: self.reported_cuda.borrow().get(id).cloned().or_else(|| {
-                        (reads >= 3)
-                            .then(|| self.late_reported.borrow().get(id).cloned())
-                            .flatten()
-                    }),
-                    ..Self::to_pod(entry)
-                })
-                .ok_or_else(|| PodNotFound(id.to_string()).into())
-        }
-
-        fn list_pods(&self) -> Result<Vec<Pod>> {
-            if self.refuse_list.get() {
-                return Err(anyhow!("list_pods failed (503): unavailable"));
-            }
-            Ok(self.cloud.borrow().iter().map(Self::to_pod).collect())
-        }
-
-        fn gpu_catalog(&self) -> Result<GpuCatalog> {
-            self.catalog_reads.set(self.catalog_reads.get() + 1);
-            self.catalog
-                .borrow()
-                .clone()
-                .ok_or_else(|| anyhow!("catalog unreachable"))
-        }
-
-        fn delete_pod(&self, id: &str) -> Result<()> {
-            if self.refuse_delete.get() {
-                return Err(anyhow!("delete_pod {id} failed (500): refused"));
-            }
-            self.cloud.borrow_mut().retain(|p| p.0 != id);
-            self.deleted.borrow_mut().push(id.to_string());
+        fn tick(&self) -> Result<()> {
             Ok(())
         }
     }
@@ -4113,6 +4215,101 @@ mod tests {
         assert_eq!(status("expired-gone"), "aborted");
         assert_eq!(status("expired-listed"), "warm");
         assert_eq!(status("inside-window"), "warm");
+    }
+
+    /// The production create path is the guard: `provision_pod` over a [`SpendGuard`] with a halt latched stops at
+    /// once as an unrecoverable refusal (not a capacity wait) and no create reaches Runpod. Mutation: drop the
+    /// latch check in `SpendGuard::create_pod` and a pod is created.
+    #[test]
+    fn provisioning_through_the_guard_stops_on_a_latched_halt() {
+        let mock = crate::runpod::mock::Mock::start();
+        let db = Db::open(":memory:").unwrap();
+        db.latch_halt(crate::db::HaltKind::Drain, "test", now_secs())
+            .unwrap();
+        let guard = SpendGuard::new(
+            RunPod::with_base("key".into(), mock.base.clone()).unwrap(),
+            &db,
+            run_args(&[])
+                .spend
+                .policy(None, Duration::from_secs(3600))
+                .unwrap(),
+            SpendLimits::STANDARD,
+            now_secs,
+        );
+        let owner = db.pod_owner_prefix().unwrap();
+        let mut cfg = provision_cfg(&owner, "run-1");
+        cfg.gpu_types = "NVIDIA GeForce RTX 3090";
+        let error = provision_pod(
+            &guard,
+            &cfg,
+            &HashMap::new(),
+            |_, _, _| Ok(()),
+            |_| {},
+            &FakeClock::default(),
+        )
+        .unwrap_err();
+        assert!(error.downcast_ref::<Unrecoverable>().is_some(), "{error:#}");
+        assert!(
+            format!("{error:#}").contains("spend halt latched"),
+            "{error:#}"
+        );
+        assert_eq!(mock.count("POST /v2/pods"), 0);
+    }
+
+    /// `cmd_exec` and `cmd_run` both get their guard from `spend_session`, which starts the ticker with it: a
+    /// session that has run for a few intervals has read the account's limits on the mock. Mutation: give the
+    /// ticker an hour-long interval (or drop its start) and no limits read ever arrives.
+    #[test]
+    fn a_spend_session_starts_its_ticker() {
+        let mock = crate::runpod::mock::Mock::start();
+        let path = std::env::temp_dir().join(format!("poot-session-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let path = path.to_string_lossy().into_owned();
+        let db = Db::open(&path).unwrap();
+        let policy = run_args(&[])
+            .spend
+            .policy(None, Duration::from_secs(3600))
+            .unwrap();
+        let (_guard, ticker) = spend_session(
+            &db,
+            &path,
+            "key",
+            &mock.base,
+            policy,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        for _ in 0..500 {
+            if mock.count("GET /v2/account/limits") > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(ticker);
+        assert!(
+            mock.count("GET /v2/account/limits") > 0,
+            "the session's ticker never read the account limits"
+        );
+    }
+
+    /// The spend ledger follows reconcile: a pod a successful list no longer shows stops accruing, and a young one
+    /// stays. Mutation: drop the ledger loop in `reconcile_listed` and the old pod stays live.
+    #[test]
+    fn reconcile_closes_ledger_pods_runpod_no_longer_lists() {
+        let db = Db::open(":memory:").unwrap();
+        let now = now_secs();
+        for (pod, age) in [("old", 3600), ("young", 5)] {
+            let intent = db.spend_intent("run-1", pod, 0.22, now - age).unwrap();
+            db.spend_intent_created(intent, pod, 0.22).unwrap();
+        }
+        reconcile_listed(&db, &[], now).unwrap();
+        let live: Vec<String> = db
+            .spend_live_pods()
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| p.pod_id)
+            .collect();
+        assert_eq!(live, ["young"]);
     }
 
     /// POOT-1638 (e): the pod's `updated_at` is unchanged by being recorded gone (the dashboard ends its billing
@@ -4284,7 +4481,14 @@ mod tests {
     }
 
     fn run_args(extra: &[&str]) -> RunArgs {
-        let mut argv = vec!["poot-orchestrator", "run"];
+        let mut argv = vec![
+            "poot-orchestrator",
+            "run",
+            "--budget-usd",
+            "5",
+            "--max-burn-usd-per-hour",
+            "5",
+        ];
         argv.extend_from_slice(extra);
         let Command::Run(args) = Cli::try_parse_from(argv).unwrap().command else {
             panic!("`run` parses to Command::Run");
@@ -4537,6 +4741,8 @@ mod tests {
         let Command::Exec(args) = Cli::try_parse_from([
             "poot-orchestrator",
             "exec",
+            "--budget-usd",
+            "5",
             "--cmd",
             "true",
             "--image",
@@ -5089,7 +5295,15 @@ mod tests {
         for m in &models {
             db.set_model_setup(&run.id, &m.id, true).unwrap();
         }
-        let rp = RunPod::with_base("key".into(), "http://127.0.0.1:1").unwrap();
+        let rp = SpendGuard::new(
+            RunPod::with_base("key".into(), "http://127.0.0.1:1").unwrap(),
+            &db,
+            args.spend
+                .policy(args.max_price_per_hour, Duration::from_secs(3600))
+                .unwrap(),
+            SpendLimits::STANDARD,
+            now_secs,
+        );
         let scratch = Scratch::new("live").unwrap();
         let cursor = Cursor::default();
         let mut live = LiveRun {
@@ -5553,6 +5767,8 @@ mod tests {
             Cli::try_parse_from([
                 "poot-orchestrator",
                 "exec",
+                "--budget-usd",
+                "5",
                 "--cmd",
                 "true",
                 "--max-price-per-hour",
@@ -5597,7 +5813,16 @@ mod tests {
     #[test]
     fn cloud_flag_parses_the_three_choices_and_nothing_else() {
         let parse = |v: &str| {
-            Cli::try_parse_from(["poot-orchestrator", "exec", "--cmd", "true", "--cloud", v])
+            Cli::try_parse_from([
+                "poot-orchestrator",
+                "exec",
+                "--budget-usd",
+                "5",
+                "--cmd",
+                "true",
+                "--cloud",
+                v,
+            ])
         };
         for (arg, want) in [
             ("ALL", CloudChoice::All),
@@ -5644,6 +5869,8 @@ mod tests {
         let Command::Run(a) = Cli::try_parse_from([
             "poot-orchestrator",
             "run",
+            "--budget-usd",
+            "5",
             "--sweep-timeout-s",
             "600",
             "--repeats",
@@ -5699,9 +5926,16 @@ mod tests {
     }
 
     fn exec_args_with(extra: &[&str]) -> ExecArgs {
-        let argv = ["poot-orchestrator", "exec"]
-            .into_iter()
-            .chain(extra.iter().copied());
+        let argv = [
+            "poot-orchestrator",
+            "exec",
+            "--budget-usd",
+            "5",
+            "--max-burn-usd-per-hour",
+            "5",
+        ]
+        .into_iter()
+        .chain(extra.iter().copied());
         let Command::Exec(args) = Cli::try_parse_from(argv).unwrap().command else {
             panic!("`exec` parses to Command::Exec");
         };
@@ -5892,9 +6126,6 @@ mod tests {
     }
 
     impl PodApi for SharedPods {
-        fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
-            unimplemented!("the pod already exists")
-        }
         fn get_pod(&self, _id: &str) -> Result<Pod> {
             unimplemented!("not used")
         }
@@ -5906,6 +6137,15 @@ mod tests {
         }
         fn delete_pod(&self, id: &str) -> Result<()> {
             self.deleted.lock().unwrap().push(id.to_string());
+            Ok(())
+        }
+    }
+
+    impl PodCreate for SharedPods {
+        fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
+            unimplemented!("the pod already exists")
+        }
+        fn tick(&self) -> Result<()> {
             Ok(())
         }
     }
@@ -6149,10 +6389,16 @@ mod tests {
     #[test]
     fn a_new_run_records_the_repeats_it_was_asked_for() {
         let db = Db::open(":memory:").unwrap();
-        let Command::Run(args) =
-            Cli::try_parse_from(["poot-orchestrator", "run", "--repeats", "5"])
-                .unwrap()
-                .command
+        let Command::Run(args) = Cli::try_parse_from([
+            "poot-orchestrator",
+            "run",
+            "--budget-usd",
+            "5",
+            "--repeats",
+            "5",
+        ])
+        .unwrap()
+        .command
         else {
             panic!("`run` parses to Command::Run");
         };
@@ -6164,22 +6410,39 @@ mod tests {
 
     #[test]
     fn repeats_default_to_one_and_must_be_positive() {
-        let Command::Run(args) = Cli::try_parse_from(["poot-orchestrator", "run"])
-            .unwrap()
-            .command
-        else {
-            panic!("`run` parses to Command::Run");
-        };
-        assert_eq!(args.repeats, 1);
         let Command::Run(args) =
-            Cli::try_parse_from(["poot-orchestrator", "run", "--repeats", "5"])
+            Cli::try_parse_from(["poot-orchestrator", "run", "--budget-usd", "5"])
                 .unwrap()
                 .command
         else {
             panic!("`run` parses to Command::Run");
         };
+        assert_eq!(args.repeats, 1);
+        let Command::Run(args) = Cli::try_parse_from([
+            "poot-orchestrator",
+            "run",
+            "--budget-usd",
+            "5",
+            "--repeats",
+            "5",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("`run` parses to Command::Run");
+        };
         assert_eq!(args.repeats, 5);
-        assert!(Cli::try_parse_from(["poot-orchestrator", "run", "--repeats", "0"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "poot-orchestrator",
+                "run",
+                "--budget-usd",
+                "5",
+                "--repeats",
+                "0"
+            ])
+            .is_err()
+        );
     }
     const GGUF_MANIFEST: &str = r#"
 [[model]]
@@ -6255,7 +6518,14 @@ frameworks.llamacpp = { support = true, precision = "f16" }
     #[test]
     fn a_run_has_no_cuda_floor_unless_told() {
         let parse = |extra: &[&str]| {
-            let mut argv = vec!["poot-orchestrator", "run"];
+            let mut argv = vec![
+                "poot-orchestrator",
+                "run",
+                "--budget-usd",
+                "5",
+                "--max-burn-usd-per-hour",
+                "5",
+            ];
             argv.extend_from_slice(extra);
             let Command::Run(args) = Cli::try_parse_from(argv).unwrap().command else {
                 panic!("`run` parses to Command::Run");
@@ -6268,8 +6538,15 @@ frameworks.llamacpp = { support = true, precision = "f16" }
             Some("13.0".parse().unwrap())
         );
         assert!(
-            Cli::try_parse_from(["poot-orchestrator", "run", "--min-cuda-version", "thirteen"])
-                .is_err()
+            Cli::try_parse_from([
+                "poot-orchestrator",
+                "run",
+                "--budget-usd",
+                "5",
+                "--min-cuda-version",
+                "thirteen"
+            ])
+            .is_err()
         );
     }
 

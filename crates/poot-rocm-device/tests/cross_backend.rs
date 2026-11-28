@@ -72,18 +72,9 @@ fn run_once_rocm_classed(
     let mut weights = ConstWeights::new(&store);
     let staged = {
         let g = weights.graph(g);
-        poot_graph_plan::staged::compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g,
-            &poot_graph_plan::staged::TargetSet::single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-                target,
-            ),
-            &poot_graph_plan::staged::Partition {
-                experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-                devices: poot_graph_plan::staged::DevicePlacement::Single(
-                    poot_graph_plan::multi_device::topology::DeviceId(0),
-                ),
-            },
+            target,
             &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         )
@@ -752,18 +743,9 @@ fn i32_table_gather_is_exact_beyond_f32_rocm() {
     let mut weights = ConstWeights::new(&store);
     let staged = {
         let g = weights.graph(&g);
-        poot_graph_plan::staged::compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g,
-            &poot_graph_plan::staged::TargetSet::single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-                target,
-            ),
-            &poot_graph_plan::staged::Partition {
-                experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-                devices: poot_graph_plan::staged::DevicePlacement::Single(
-                    poot_graph_plan::multi_device::topology::DeviceId(0),
-                ),
-            },
+            target,
             &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         )
@@ -1209,18 +1191,9 @@ fn sample_token_greedy_rocm_matches_cpu() {
     let mut weights = ConstWeights::new(&store);
     let staged = {
         let g = weights.graph(&g);
-        poot_graph_plan::staged::compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g,
-            &poot_graph_plan::staged::TargetSet::single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-                target,
-            ),
-            &poot_graph_plan::staged::Partition {
-                experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-                devices: poot_graph_plan::staged::DevicePlacement::Single(
-                    poot_graph_plan::multi_device::topology::DeviceId(0),
-                ),
-            },
+            target,
             &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         )
@@ -1251,7 +1224,7 @@ fn sample_token_greedy_rocm_matches_cpu() {
 
 /// Card 551a (SC-001, SC-010): `OpKind::RandomUniform` through the full compile/planner/executor
 /// contract matches the CPU oracle bit for bit on ROCm (tier 1, ADR-0101). `seed` is I32, so it rides
-/// as a `Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER)` (not a `Storage::Const`: `run_once_rocm` panics on any non-Const input and
+/// as a `Slot::Owned(poot_blocks::sampling::SAMPLER)` (not a `Storage::Const`: `run_once_rocm` panics on any non-Const input and
 /// hardcodes F32 weight storage, since every other fixture in this file is F32-const-only).
 #[test]
 fn random_uniform_rocm_matches_cpu() {
@@ -1266,7 +1239,7 @@ fn random_uniform_rocm_matches_cpu() {
     let b = Builder::for_tests();
     let seed = b
         .slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "seed",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1287,18 +1260,9 @@ fn random_uniform_rocm_matches_cpu() {
 
     let staged = {
         let g = g.clone();
-        poot_graph_plan::staged::compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g,
-            &poot_graph_plan::staged::TargetSet::single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-                target,
-            ),
-            &poot_graph_plan::staged::Partition {
-                experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-                devices: poot_graph_plan::staged::DevicePlacement::Single(
-                    poot_graph_plan::multi_device::topology::DeviceId(0),
-                ),
-            },
+            target,
             &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         )
@@ -1311,7 +1275,7 @@ fn random_uniform_rocm_matches_cpu() {
     let mut step_in = StepInputs::new();
     let seed_shape = [rows];
     step_in.push(
-        poot_graph_ir::ops::sampling::SamplerInput::Seed.key(),
+        poot_blocks::sampling::SamplerInput::Seed.key(),
         &seed_shape,
         HostView::new(DType::I32, rows, &seed_bytes).unwrap(),
     );
@@ -1332,7 +1296,7 @@ fn random_uniform_rocm_matches_cpu() {
 
 /// Builds and runs a Gumbel-family `SampleToken` graph through the full contract on ROCm: `logits`/
 /// `noise`/`params` as F32 consts (`run_once_rocm` panics on any non-Const input and hardcodes F32,
-/// as `random_uniform_rocm_matches_cpu` documents), `top_k` (when present) as an I32 `Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER)`
+/// as `random_uniform_rocm_matches_cpu` documents), `top_k` (when present) as an I32 `Slot::Owned(poot_blocks::sampling::SAMPLER)`
 /// bind, same pattern as that test's `seed`.
 fn run_gumbel_family_contract_rocm(
     rocm: &mut Engine<RocmDevice>,
@@ -1357,18 +1321,9 @@ fn run_gumbel_family_contract_rocm(
     let mut weights = ConstWeights::new(&store);
     let staged = {
         let g = weights.graph(g);
-        poot_graph_plan::staged::compile_staged(
+        poot_graph_plan::test_support::compile_single(
             &g,
-            &poot_graph_plan::staged::TargetSet::single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-                target,
-            ),
-            &poot_graph_plan::staged::Partition {
-                experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-                devices: poot_graph_plan::staged::DevicePlacement::Single(
-                    poot_graph_plan::multi_device::topology::DeviceId(0),
-                ),
-            },
+            target,
             &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         )
@@ -1386,7 +1341,7 @@ fn run_gumbel_family_contract_rocm(
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<u8>>();
         step_in.push(
-            poot_graph_ir::ops::sampling::SamplerInput::TopK.key(),
+            poot_blocks::sampling::SamplerInput::TopK.key(),
             shape,
             HostView::new(DType::I32, shape.iter().product(), &top_k_bytes).unwrap(),
         );
@@ -1515,7 +1470,7 @@ fn sample_token_gumbel_topk_rocm_matches_cpu() {
     let top_k = {
         use poot_graph_ir::Slot;
         b.slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1624,7 +1579,7 @@ fn sample_token_topp_nucleus_rocm_matches_cpu() {
         let top_k = {
             use poot_graph_ir::Slot;
             b.slot_named(
-                Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+                Slot::Owned(poot_blocks::sampling::SAMPLER),
                 "top_k",
                 TensorType::new(vec![rows], DType::I32),
             )
@@ -1736,7 +1691,7 @@ fn sample_token_gumbel_topk_topp_rocm_matches_cpu() {
     let top_k = {
         use poot_graph_ir::Slot;
         b.slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1832,7 +1787,7 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_rocm_matches_cpu() 
     let top_k = {
         use poot_graph_ir::Slot;
         b.slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1936,18 +1891,9 @@ fn run_under(
     let exe = engine
         .load_weights(Arc::clone(&store), Arc::new(weights.map()))
         .unwrap();
-    let staged = poot_graph_plan::staged::compile_staged(
+    let staged = poot_graph_plan::test_support::compile_single(
         &named,
-        &poot_graph_plan::staged::TargetSet::single(
-            poot_graph_plan::multi_device::topology::DeviceId(0),
-            target,
-        ),
-        &poot_graph_plan::staged::Partition {
-            experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-            devices: poot_graph_plan::staged::DevicePlacement::Single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-            ),
-        },
+        target,
         &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -2101,12 +2047,6 @@ fn a_dense_gemv_epilogue_matches_the_oracle_on_rocm() {
     assert_fused_matches_oracle(&mut rocm, target, &g, &inputs, "dense gemv epilogue");
 }
 
-/// Round an f32 to its BF16 bits, nearest even.
-fn bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
 /// POOT-1032 (ROCm, the generated tiled GEMM): the dense head at `M > 1` over an F32 and a packed-BF16 `[N, K]`
 /// weight, with the same chain, fuses into one `ContractionEpilogue { head: Dense }` at a single partial row-tile
 /// (`M == 5`) and at many (`M == 160`); the device result meets the oracle. Mutation: drop the
@@ -2132,7 +2072,10 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_rocm() {
             let weight = match weight_dtype {
                 DType::BF16 => HostTensor::bf16(
                     vec![n, k],
-                    weight_values.into_iter().map(bf16_bits).collect(),
+                    weight_values
+                        .into_iter()
+                        .map(poot_tensor::float::f32_to_bf16)
+                        .collect(),
                 ),
                 _ => HostTensor::f32(vec![n, k], weight_values),
             };

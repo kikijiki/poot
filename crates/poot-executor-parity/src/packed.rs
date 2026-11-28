@@ -159,24 +159,15 @@ fn random_bytes(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-/// The binary16 bits of a positive normal `value`.
-pub(crate) fn f16_bits(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    assert!(
-        (1..31).contains(&exponent),
-        "{value} is not a binary16 normal"
-    );
-    ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
-}
-
 /// Write the `index`th scale of a payload (in `[0.5, 1.0) * peak / max_code`) into `out`, as `float`.
 fn write_scale(float: FloatFormat, out: &mut [u8], index: u64, peak: f32, max_code: f32) {
     let unit = (random_bytes(1, index.wrapping_mul(0x9E37_79B9) | 1)[0] as f32) / 256.0;
     let scale = peak / max_code * (0.5 + 0.5 * unit);
     match float {
         FloatFormat::F32 => out[..4].copy_from_slice(&scale.to_le_bytes()),
-        FloatFormat::F16 => out[..2].copy_from_slice(&f16_bits(scale).to_le_bytes()),
+        FloatFormat::F16 => {
+            out[..2].copy_from_slice(&poot_tensor::float::f32_to_f16(scale).to_le_bytes())
+        }
         FloatFormat::Bf16 => {
             out[..2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes())
         }

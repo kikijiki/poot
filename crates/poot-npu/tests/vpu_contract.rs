@@ -20,9 +20,9 @@ use poot_npu::{VpuConfig, VpuDevice, VpuError};
 use poot_npu::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuTensor, VpuValue, emit_vpu};
 use poot_npu_artifacts::{AieInvocation, VpuInvocation};
 use poot_npu_artifacts::{VpuBinding, VpuGraphArtifact, VpuLayer};
-use poot_quant::scalar::f32_to_f16;
 use poot_runtime_common::BufferRole;
 use poot_target::{BufferStorage, VpuTargetId};
+use poot_tensor::float::f32_to_f16;
 
 use vpu_common::{add_artifact, device};
 

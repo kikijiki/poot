@@ -5,6 +5,7 @@
 //! reads the checkpoint tensors by their literal HF names and computes the model one token at a
 //! time.
 
+use crate::test_support::families::minimax_m2::*;
 use std::num::NonZeroUsize;
 
 use poot_graph_plan::{CompileLimits, CompileOptions, Target, compile};

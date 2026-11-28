@@ -24,8 +24,8 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
+use poot_blocks::sampling::{Adjust, HISTORY_STATE, SampleSpec};
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::{Adjust, HISTORY_STATE, SampleSpec};
 use poot_graph_ir::{ForwardSlotMap, StateRole};
 use poot_models::components::standard::KV_TABLE_STATE;
 use poot_models::io::{InputError, InputSet, InputValue, ProgramId, RequestInputs, StepInput};
@@ -252,7 +252,7 @@ pub(super) struct Lane<'a> {
 }
 
 /// The guided-decoding mask of a step's picking lanes, as the late input of an [`Adjust::Guided`] head:
-/// `0` for a permitted token and [`MASKED_LOGIT`](poot_graph_ir::ops::sampling::MASKED_LOGIT) for an
+/// `0` for a permitted token and [`MASKED_LOGIT`](poot_graph_ir::op::MASKED_LOGIT) for an
 /// excluded one, the neutral zero row for every lane that does not pick. The executor asks for it once
 /// the device is running the forward pass, so the host work of walking each constraint overlaps it.
 struct GuidedMask<'l, 'a> {

@@ -143,8 +143,9 @@ pub(super) fn epilogue_of(
     let odt = if narrowed.is_some() { DType::F32 } else { odt };
     let dt = match odt {
         DType::F32 | DType::BF16 | DType::F16 => fty_ty(odt),
-        _ => return Err(site.refuse(Capability::DtypeLowering)),
-    };
+        _ => None,
+    }
+    .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
     let last_step = region.steps.len().checked_sub(1);
     let mut leaves = Vec::new();
     for (position, operand) in eqn.inputs.iter().enumerate().skip(head_operands) {
@@ -289,7 +290,7 @@ pub(super) fn plan(
     let site = ctx.site(backend);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);
-    let fty = fty_ty;
+    let fty = |dtype| fty_ty(dtype).ok_or_else(|| site.refuse(Capability::DtypeLowering));
     // How the equation reads its operands: every schedule below implements it.
     let precision = eqn.op.operand_precision().unwrap_or_default();
     let generate = |request: KernelRequest| Planned::generated(site, request, backend, caps);
@@ -309,7 +310,7 @@ pub(super) fn plan(
             let serial = || {
                 refuse_unless_exact(site, precision)?;
                 generate(KernelRequest::Contraction(ContractionSpec::Serial {
-                    dt: fty(odt),
+                    dt: fty(odt)?,
                     epilogue: None,
                     shapes: shapes(),
                     fold: serial_matmul_fold(out_numel, caps),
@@ -427,7 +428,7 @@ pub(super) fn plan(
             }
             refuse_unless_exact(site, precision)?;
             generate(KernelRequest::Contraction(ContractionSpec::Serial {
-                dt: fty(odt),
+                dt: fty(odt)?,
                 epilogue: Some(epilogue),
                 shapes: MatmulShapes {
                     out_shape: out_shape.to_vec(),

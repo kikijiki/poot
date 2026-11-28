@@ -15,15 +15,12 @@
     reason = "operand storage is filled element by element and then assumed initialised"
 )]
 
-pub mod exact_bf16;
-pub mod exact_value;
 pub mod fp8;
 pub mod observer;
 mod weight_store;
 
 pub use weight_store::{MaterializeError, materialize_dense};
 
-pub use exact_bf16::ExactBf16Error;
 pub use ops::precision::round_to_fragment;
 
 use std::borrow::Cow;
@@ -44,7 +41,6 @@ mod value;
 mod walk;
 
 pub use error::{CastFault, CastOperand, EvalError, GroupingFault, SlotRangeFault};
-pub use exact_value::{ExactI32TensorView, ExactValue};
 pub use ops::index_rule::{IndexFault, IndexFaultKind, IndexValue};
 #[cfg(any(test, feature = "test-support"))]
 pub use ops::movement::apply_movement;

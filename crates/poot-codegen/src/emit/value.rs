@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 
 use crate::spirv_postprocess::NO_CONTRACT_MARKER;
+use poot_tensor::float::e4m3fn_to_f32;
 
 use super::{
     AtomicOp, BinOp, EmitError, Emitter, Fp8Format, NO_CONTRACT_STRICTFP_ATTR, Operand, ResultTy,
     Rvalue, Target, Ty, align_of, binop_inst, float_bits, int_bits, intrinsic_overload,
-    positive_e4m3fn_value,
 };
 
 impl<'a> Emitter<'a> {
@@ -404,7 +404,7 @@ impl<'a> Emitter<'a> {
                 // f32 -> bf16, round-to-nearest-even: bias = 0x7FFF + ((bits>>16)&1); (bits+bias)>>16. The bias
                 // add is wrong for a NaN (a payload in the low bits carries into the exponent and yields Inf, an
                 // all-ones payload wraps to -0.0), so a NaN takes its top 16 bits with the quiet bit forced, the
-                // same value `poot_quant::scalar::f32_to_bf16` produces on the host.
+                // same value `poot_tensor::float::f32_to_bf16` produces on the host.
                 let iv = self.fresh();
                 let _ = writeln!(w, "  {iv} = bitcast float {v} to i32");
                 let sh = self.fresh();
@@ -534,8 +534,8 @@ impl<'a> Emitter<'a> {
 
         let mut selected = "0".to_string();
         for upper in 1u8..=0x7e {
-            let lower_value = positive_e4m3fn_value(upper - 1);
-            let upper_value = positive_e4m3fn_value(upper);
+            let lower_value = e4m3fn_to_f32(upper - 1);
+            let upper_value = e4m3fn_to_f32(upper);
             let midpoint = (lower_value + upper_value) * 0.5;
             let midpoint_literal = format!("0x{:016X}", (midpoint as f64).to_bits());
             let choose_upper = self.fresh();

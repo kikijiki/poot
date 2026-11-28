@@ -16,7 +16,8 @@
 //! A contiguous K or V cache is declared at the logical capacity: how many positions a device stores per head
 //! is the planner's decision from the device's data, never the tracer's.
 
-use poot_graph_ir::{BinOp, Builder, ComputedConst, Scalar, StateRole, TensorType, Traced, ops};
+use poot_blocks::alibi::AlibiSlopes;
+use poot_graph_ir::{BinOp, Builder, Scalar, StateRole, TensorType, Traced, ops};
 use poot_tensor::DType;
 use poot_weights::{AttnRole, WeightId, WeightMap, WeightRole};
 
@@ -826,7 +827,7 @@ fn score_masked(
     let (rows, t, cap) = (shape.rows.get(), shape.tokens.get(), shape.capacity.get());
     let (hq, hkv) = (p.heads, p.kv_heads);
     let mask = if p.alibi {
-        let slopes = b.computed(ComputedConst::AlibiSlopes { heads: hq })?;
+        let slopes = b.computed(AlibiSlopes { heads: hq }.constant())?;
         ops::alibi_mask_from_pos(b, step.pos(), cap, p.window, slopes, hq)?
     } else {
         ops::causal_mask_from_pos(b, step.pos(), cap, p.window)?
@@ -903,7 +904,7 @@ fn finish(
 mod tests {
     use std::num::NonZeroUsize;
 
-    use poot_graph_ir::rope_table::RopeFlavor;
+    use crate::components::rope_table::RopeFlavor;
     use poot_graph_ir::{Builder, Slot};
 
     use super::*;

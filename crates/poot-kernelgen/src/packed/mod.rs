@@ -149,7 +149,7 @@ mod float_shift_tests {
 
     use super::decode_plan::DecodePlan;
     use super::fixtures::{self, GEMV_SCHEDULES};
-    use super::planar::PlanarPlan;
+    use super::planar::{PlanarPlan, PlanarRow};
     use super::planar_fixtures::{self, every_planar_format, pack_words};
     use super::source::Source;
     use crate::contraction::Schedule;
@@ -315,7 +315,17 @@ mod float_shift_tests {
                             |e, words, [row, k0, k, out_total]| {
                                 let src: Vec<Source> =
                                     words.iter().copied().map(Source::plain).collect();
-                                plan.emit_run(e, &src, row, k0, count, k, out_total)
+                                plan.emit_run(
+                                    e,
+                                    PlanarRow {
+                                        src: &src,
+                                        o: row,
+                                        k_total: k,
+                                        out_total,
+                                    },
+                                    k0,
+                                    count,
+                                )
                             },
                         )
                     };
@@ -367,7 +377,8 @@ mod float_shift_tests {
                     block[(bit / 8) as usize] = block[(bit / 8) as usize].min(0xf0);
                 }
                 let mut expected = vec![0.0f32; k];
-                poot_quant::plan::decode_blocks(format, &bytes, &mut expected).unwrap();
+                poot_quant::test_support::plan::decode_blocks(format, &bytes, &mut expected)
+                    .unwrap();
                 let words = vec![fixtures::pack_words(&bytes)];
                 for count in [4, 16] {
                     let plan = DecodePlan::of(&descriptor)
@@ -864,7 +875,7 @@ mod fixtures {
             poot_quant::test_support::packed::sanitize_block_factors(layout, block);
         }
         let mut expected = vec![0.0f32; out_rows * k];
-        poot_quant::plan::decode_blocks(format, &bytes, &mut expected)
+        poot_quant::test_support::plan::decode_blocks(format, &bytes, &mut expected)
             .unwrap_or_else(|error| panic!("{format:?}: fixture must decode: {error}"));
         (k, bytes, expected)
     }
@@ -921,7 +932,7 @@ mod fixtures {
             }
         }
         let mut decoded = vec![0.0f32; rows * layout.values];
-        poot_quant::plan::decode_blocks(format, &bytes, &mut decoded)
+        poot_quant::test_support::plan::decode_blocks(format, &bytes, &mut decoded)
             .unwrap_or_else(|error| panic!("{format:?}: the grid fixture must decode: {error}"));
         (rows, layout.values, bytes, decoded)
     }
@@ -1330,7 +1341,7 @@ mod planar_fixtures {
 #[cfg(test)]
 mod row_gather_tests {
     //! SC-001 (card 542a, RowGather row): `packed_kernel(RowGather)` run in the KIR interpreter
-    //! selects the same rows `poot_quant::plan::decode_blocks` decodes (tier 1, GPU-free).
+    //! selects the same rows `poot_quant::test_support::plan::decode_blocks` decodes (tier 1, GPU-free).
 
     use poot_kernel_ir::interp::{Buffer, run};
     use poot_kernel_ir::test_support::workgroups_covering;
@@ -1679,7 +1690,7 @@ mod row_gather_tests {
 mod contraction_tests {
     //! SC-005 (card 542a, GPU-free rehearsal): `packed_kernel(Contraction)` (Gemv and RegisterTiled,
     //! blocks 1 and 2) run in the KIR interpreter is within tier-2 tolerance of a
-    //! plain f32 reference contraction over `poot_quant::plan::decode_blocks`'s decode. Device rows
+    //! plain f32 reference contraction over `poot_quant::test_support::plan::decode_blocks`'s decode. Device rows
     //! (wgpu/ROCm/PTX) are separate, real-hardware evidence (the card's final report).
 
     use poot_kernel_ir::interp::{Buffer, run};

@@ -30,7 +30,7 @@ use poot_target::BufferStorage;
 use poot_tensor::{DType, HostView};
 use poot_weights::{HandleFormat, WeightId, WeightMap, WeightView};
 
-use crate::error::{BindError, ExecError, LoadError};
+use crate::error::{BindError, ExecError, LoadError, SourceCut, Unsupported};
 use crate::lanes::{EncodeError, Encoding, first_non_finite_f16, first_past_f16_range};
 
 /// A position in an entry's `locals`: the buffers the entry owns outright. Distinct from an arena slot, a weight,
@@ -134,6 +134,15 @@ pub(crate) struct StoredSpan {
     /// narrows each word ([`narrow_word`]). The map range-checked the table against this very entry when
     /// it was built.
     pub narrowed: bool,
+}
+
+/// A view of weight `name` cuts `cut` out of a planar packed source.
+fn planar_cut(name: &str, cut: SourceCut) -> LoadError {
+    Unsupported::PlanarSourceCut {
+        name: name.to_string(),
+        cut,
+    }
+    .into()
 }
 
 /// How a weight const's stored bytes are encoded.
@@ -823,13 +832,11 @@ impl WeightBinder {
         let runs: Vec<Range<usize>> = match part {
             Part::Whole(_) | Part::Narrowed(_) => std::iter::once(0..len).collect(),
             Part::Rows(_, rows) => {
-                let row_bytes =
-                    row_bytes.ok_or(LoadError::Unimplemented("a row range of a planar source"))?;
+                let row_bytes = row_bytes.ok_or_else(|| planar_cut(name, SourceCut::RowRange))?;
                 std::iter::once(rows.start * row_bytes..rows.end * row_bytes).collect()
             }
             Part::Ordered(_, order) => {
-                let row_bytes =
-                    row_bytes.ok_or(LoadError::Unimplemented("a row order of a planar source"))?;
+                let row_bytes = row_bytes.ok_or_else(|| planar_cut(name, SourceCut::RowOrder))?;
                 order
                     .iter()
                     .map(|&row| row * row_bytes..(row + 1) * row_bytes)
@@ -855,9 +862,7 @@ impl WeightBinder {
                     let poot_quant::format::Storage::Blocks(layout) =
                         weight.format().descriptor().storage
                     else {
-                        return Err(LoadError::Unimplemented(
-                            "a column range of a planar source",
-                        ));
+                        return Err(planar_cut(name, SourceCut::ColumnRange));
                     };
                     let row_bytes = row_bytes.expect("a blocks source has byte rows");
                     let first = cols.start / layout.values * layout.bytes;
@@ -867,9 +872,7 @@ impl WeightBinder {
                         .collect()
                 }
                 _ => {
-                    return Err(LoadError::Unimplemented(
-                        "a column range of a planar source",
-                    ));
+                    return Err(planar_cut(name, SourceCut::ColumnRange));
                 }
             },
         };
@@ -913,9 +916,10 @@ impl WeightBinder {
         match bound {
             ValueBound::Index(range) => self.check_range(name, bytes, range),
             ValueBound::FiniteIn(FragmentDtype::F16) => self.check_finite_in_f16(name, bytes),
-            ValueBound::FiniteIn(FragmentDtype::Bf16) => Err(LoadError::Unimplemented(
-                "a bf16 finiteness bound on a weight",
-            )),
+            ValueBound::FiniteIn(FragmentDtype::Bf16) => Err(Unsupported::Bf16FiniteBound {
+                name: name.to_string(),
+            }
+            .into()),
         }
     }
 
@@ -924,9 +928,10 @@ impl WeightBinder {
     /// fixed, so it is refused at bind and never scaled at run time).
     fn check_finite_in_f16(&self, name: &str, bytes: &ConstBytes) -> Result<(), LoadError> {
         let StoredAs::Dense(dtype) = bytes.stored else {
-            return Err(LoadError::Unimplemented(
-                "a finiteness bound on a packed weight source",
-            ));
+            return Err(Unsupported::BoundOnPackedSource {
+                name: name.to_string(),
+            }
+            .into());
         };
         if dtype != DType::BF16 {
             return Err(LoadError::WeightDtype {
@@ -980,9 +985,10 @@ impl WeightBinder {
         range: IndexRange,
     ) -> Result<(), LoadError> {
         let StoredAs::Dense(dtype) = bytes.stored else {
-            return Err(LoadError::Unimplemented(
-                "a declared range on a packed weight source",
-            ));
+            return Err(Unsupported::BoundOnPackedSource {
+                name: name.to_string(),
+            }
+            .into());
         };
         if dtype != DType::I32 {
             return Err(LoadError::WeightDtype {

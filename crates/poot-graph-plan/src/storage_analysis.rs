@@ -3,7 +3,7 @@
 use crate::Views;
 use crate::predicates::GraphTables;
 use crate::refusal::refusal_at;
-use crate::types::{GraphStorage, StorageKind, ValueStorage};
+use crate::types::{DeviceDType, GraphStorage, StorageKind, ValueStorage};
 use poot_tensor::DType;
 use std::collections::{HashMap, HashSet};
 
@@ -12,9 +12,13 @@ use poot_target::TargetId;
 
 use crate::dtype_widen::{Bf16ConstLane, bf16_const_lane};
 use crate::passes::{KvExtent, kv_extents};
-use crate::{Capability, Plan, PlanError, Source, StorageGap, Target, compute_views, value_ids};
+use crate::{
+    Capability, Plan, PlanError, ScratchId, Sink, Source, StorageGap, Target, compute_views,
+    value_ids,
+};
 use poot_graph_ir::op::OpKind;
-use poot_graph_ir::{Eqn, Graph, Operand, ValueId};
+use poot_graph_ir::{Eqn, Graph, Operand, ValueId, ValueTable};
+use poot_kernel_ir::Ty;
 
 /// Card 526: every value's physical storage (dtype and packing) for one graph on one backend,
 /// computed once for the whole graph. Folds in the packed-vs-native distinction of a BF16 const each
@@ -28,9 +32,10 @@ use poot_graph_ir::{Eqn, Graph, Operand, ValueId};
 /// `poot_graph_ir::ValueMeta`, are not restated here.
 ///
 /// A value's storage is its declared dtype (POOT-725): an I32 value is stored as I32 words, so there is no
-/// per-consumer lane to choose. The plans are read for two checks the declared dtype cannot make alone: a BF16
-/// const's readers must have the lane the storage plan gave it, and no kernel may read an I32 value through
-/// a `Slice<f32>` param ([`PlanError::I32ReadAsF32`]).
+/// per-consumer lane to choose. The record is then checked against the program that uses it, and this is the
+/// only place a value's storage is refused: every value that needs a buffer of its own has an element lane
+/// ([`check_device_lanes`]), and every dispatch param reads and writes its buffer in the buffer's own element
+/// type ([`check_param_elements`]).
 ///
 /// Every value's storage, read from one plan per equation (in `g.eqns` order; `None` for an equation that
 /// did not plan, which constrains no operand). A pure function of the graph and the plans:
@@ -44,13 +49,91 @@ pub(crate) fn value_storage_of_plans<'p>(
     plans: impl Iterator<Item = Option<&'p Plan>>,
 ) -> Result<GraphStorage, PlanError> {
     let plans: Vec<Option<&Plan>> = plans.collect();
-    check_i32_reads(g, &plans)?;
-    let mut weights = dense_contraction_weight_storages(g)?;
-    weights.extend(e4m3_row_gather_table_storages(g)?);
+    let mut weights = dense_contraction_weight_storages(g, target.id())?;
+    weights.extend(e4m3_row_gather_table_storages(g, target.id())?);
     let views = compute_views(g, target);
-    let storage = storage_of_kinds(g, target, &views, &weights);
-    check_bf16_const_reads(g, target.id(), &storage, &plans)?;
+    let storage = storage_of_kinds(g, target, &views, &weights)?;
+    let roots = buffer_roots(g, &plans);
+    check_device_lanes(g, target.id(), &storage, &roots)?;
+    check_param_elements(g, target.id(), &storage, &plans, &roots)?;
     Ok(storage)
+}
+
+/// Refuse every value of `g` whose dtype no device buffer holds ([`DeviceDType::of`]), naming the first.
+/// [`crate::compile`] asks before it runs any pass: a pass asks the planner about candidate equations, and
+/// no planner or storage rule is asked about such a value.
+pub(crate) fn admit_value_dtypes(g: &Graph, target: TargetId) -> Result<(), PlanError> {
+    g.values()
+        .ids()
+        .try_for_each(|id| device_dtype(g, id, target).map(drop))
+}
+
+/// The device dtype of value `id`, or the refusal naming it.
+fn device_dtype(g: &Graph, id: ValueId, target: TargetId) -> Result<DeviceDType, PlanError> {
+    let dtype = g.aval(id).dtype;
+    DeviceDType::of(dtype).ok_or(PlanError::UnrepresentableValue {
+        value: id,
+        dtype,
+        target,
+        gap: StorageGap::StorageOnlyDtype,
+    })
+}
+
+/// Each value's buffer: itself, or for a [`Plan::Alias`] or [`Plan::View`] output the value its chain
+/// bottoms out at. Equations are topological, so a source's root is known before any alias of it.
+fn buffer_roots(g: &Graph, plans: &[Option<&Plan>]) -> ValueTable<ValueId> {
+    let mut roots: ValueTable<ValueId> = g.values().ids().collect();
+    for (eqn, plan) in g.eqns().iter().zip(plans) {
+        if let Some(source) = plan.and_then(Plan::aliased_source) {
+            roots[eqn.out] = roots[source];
+        }
+    }
+    roots
+}
+
+/// Every value that needs a buffer of its own has one a device can allocate
+/// ([`poot_target::BufferStorage::device_elems`]): the engine and the buffer plan ask no further.
+///
+/// A dense I8 or E4M3FN value has no element lane. The one such buffer a program holds is a packed-weight
+/// carrier: an I8 input that holds weight bytes (a constant, or a hosted or pooled weight slot), which the
+/// executor uploads as the stored bytes' `u32` words and no caller observes or commits. An alias or view
+/// has no buffer of its own; its root is the one checked.
+fn check_device_lanes(
+    g: &Graph,
+    target: TargetId,
+    storage: &GraphStorage,
+    roots: &ValueTable<ValueId>,
+) -> Result<(), PlanError> {
+    let observed: HashSet<ValueId> = g.liveness_roots().map(|value| roots[value]).collect();
+    let inputs: HashSet<ValueId> = g.inputs().iter().copied().collect();
+    // The values a program materializes. A rewrite can leave a value in the table that is neither an input
+    // nor defined by an equation (the stack a legalize split replaced): nothing binds it.
+    let inputs_and_outputs = g
+        .inputs()
+        .iter()
+        .copied()
+        .chain(g.eqns().iter().map(|eqn| eqn.out));
+    for id in inputs_and_outputs {
+        let allocatable = storage
+            .storage(id)
+            .buffer_storage()
+            .device_elems(&g.aval(id).shape)
+            .is_some();
+        let carrier = inputs.contains(&id)
+            && g.meta(id).storage.holds_weight_bytes()
+            && g.aval(id).dtype == DType::I8
+            && !observed.contains(&id);
+        // An observed alias is refused at its root.
+        if !allocatable && !carrier && roots[id] == id {
+            return Err(PlanError::UnrepresentableValue {
+                value: id,
+                dtype: g.aval(id).dtype,
+                target,
+                gap: StorageGap::NoDeviceLane,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// POOT-1229: no contiguous KV cache of `g` stores a head stride that camps on `target`'s DRAM channels unless the
@@ -76,53 +159,109 @@ pub(crate) fn check_kv_head_strides(g: &Graph, target: &Target) -> Result<(), Pl
     Ok(())
 }
 
-/// Card 1011: a BF16 const is never widened on upload, so the kernel param each reader binds it to must be
-/// the lane the storage plan gave it ([`bf16_const_lane`]): `u32` words for a packed const (bf16, or f16
-/// converted at bind), BF16
-/// elements for a native one. A reader whose body has no such lane (a plain `Gather` over a packed table on
-/// wgpu, a packed-lane contraction sharing a native-lane weight) is refused by name, naming the equation,
-/// instead of reading the buffer at the wrong element width or failing later in codegen.
+/// The consistency check between a program's kernels and its buffers: each dispatch param is a slice of an
+/// element type its bound buffer's storage holds ([`param_reads_storage`]), for every data read, side
+/// output and write, whether the buffer is a value's or a plan-local scratch's. A param of any other type
+/// would reinterpret the stored bytes: I32 words read as `f32` (POOT-725, the class of POOT-643), a packed
+/// BF16 const bound to a native reader (Card 1011: a const is never widened on upload), an `f32` body storing
+/// into a two-byte buffer. The refusal names the equation, the buffer and the param.
 ///
-/// Each dispatch is read through its own binding: its data param `p` reads the value operand
-/// `binding.reads()[p]` names (data params come first with or without a metadata buffer, which rides after
-/// them). A read bound to scratch has no graph value and is skipped.
-/// `bf16_const_reads_refuse_a_reader_without_the_lane` pins the refusal on a real reader.
-fn check_bf16_const_reads(
+/// The check reads buffers, not values: a [`Plan::Alias`] or [`Plan::View`] output shares its root's buffer,
+/// so a read of it is a read of the root's bytes. Each dispatch is read through its own binding. Params are
+/// `[reads.., meta?, side writes.., write]`; the metadata buffer holds no graph value.
+fn check_param_elements(
     g: &Graph,
     target: TargetId,
     storage: &GraphStorage,
     plans: &[Option<&Plan>],
+    roots: &ValueTable<ValueId>,
 ) -> Result<(), PlanError> {
-    let mut roots: HashMap<ValueId, ValueId> = HashMap::new();
-    for (eqn, plan) in g.eqns().iter().zip(plans) {
-        if let Some(Plan::Alias(src) | Plan::View { src, .. }) = plan {
-            let root = roots.get(src).copied().unwrap_or(*src);
-            roots.insert(eqn.out, root);
-            continue;
-        }
-        let operands = value_ids(eqn);
-        for (body, vid, param) in plan.iter().flat_map(|plan| operand_reads(plan, &operands)) {
-            let root = roots.get(&vid).copied().unwrap_or(vid);
-            if !g.meta(root).storage.holds_weight_bytes() || g.aval(root).dtype != DType::BF16 {
-                continue;
+    // The side outputs of each multi-output region, by the region's result and the output's index.
+    let sides: HashMap<(ValueId, usize), ValueId> = g
+        .eqns()
+        .iter()
+        .filter_map(|eqn| match (&eqn.op, eqn.inputs.as_slice()) {
+            (OpKind::SideOutput { index, .. }, [Operand::Value(region)]) => {
+                Some(((*region, *index), eqn.out))
             }
-            let lane = storage.storage(root).buffer_storage();
-            let want = if lane == poot_target::BufferStorage::bf16_packed() {
-                poot_kernel_ir::Ty::U32
-            } else {
-                poot_kernel_ir::Ty::BF16
-            };
-            if slice_elem(body.local_ty(param)).is_some_and(|elem| *elem != want) {
-                return Err(refusal_at(
-                    GraphTables::from(g),
-                    eqn,
-                    target,
-                    Capability::DtypeLowering,
-                ));
+            _ => None,
+        })
+        .collect();
+    for (eqn, plan) in g.eqns().iter().zip(plans) {
+        let Some(Plan::Dispatches(dispatches)) = plan else {
+            continue;
+        };
+        let operands = value_ids(eqn);
+        // The buffer of a value: its root's planned storage.
+        let of_value = |value: ValueId| {
+            let root = roots[value];
+            (Some(root), storage.storage(root).buffer_storage())
+        };
+        let of_scratch = |id: ScratchId| {
+            dispatches
+                .scratch()
+                .get(id.index() as usize)
+                .map(|decl| (None, decl.storage()))
+        };
+        for dispatch in dispatches.iter() {
+            let body = dispatch.body();
+            let params: Vec<_> = body.params().collect();
+            let binding = dispatch.binding();
+            // A read naming an operand the equation lacks has no buffer to compare: the engine refuses it.
+            let reads = binding
+                .reads()
+                .iter()
+                .enumerate()
+                .filter_map(|(position, source)| {
+                    let bound = match *source {
+                        Source::Operand(operand) => operands.get(operand).copied().map(of_value),
+                        Source::Scratch(id) => of_scratch(id),
+                    };
+                    Some((position, bound?))
+                });
+            let side_writes = binding.side_writes();
+            let first_side = params.len() - 1 - side_writes;
+            let side_writes = (0..side_writes).filter_map(|index| {
+                let value = sides.get(&(eqn.out, index)).copied()?;
+                Some((first_side + index, of_value(value)))
+            });
+            let write = match binding.write() {
+                Sink::Out => Some((Some(eqn.out), storage.storage(eqn.out).buffer_storage())),
+                Sink::Scratch(id) => of_scratch(id),
+            }
+            .map(|bound| (params.len() - 1, bound));
+            for (position, (value, held)) in reads.chain(side_writes).chain(write) {
+                let param = body.local_ty(params[position]);
+                if !slice_elem(param).is_some_and(|elem| param_reads_storage(elem, held)) {
+                    return Err(refusal_at(
+                        GraphTables::from(g),
+                        eqn,
+                        target,
+                        Capability::ParamElement {
+                            value,
+                            storage: held,
+                            param: param.clone(),
+                        },
+                    ));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Whether a kernel slice of `elem` reads a buffer of `storage` as the bytes it holds. A buffer of `i32`
+/// elements is a buffer of 32-bit words (I32 values and every packed lane), which a body may read as signed
+/// or unsigned; a dense I8 buffer is a packed-weight carrier, uploaded as `u32` words.
+fn param_reads_storage(elem: &Ty, storage: poot_target::BufferStorage) -> bool {
+    use poot_target::ElementKind;
+    match storage.element() {
+        ElementKind::F32 => *elem == Ty::F32,
+        ElementKind::Bf16 => *elem == Ty::BF16,
+        ElementKind::F16 => *elem == Ty::F16,
+        ElementKind::I32 => matches!(elem, Ty::I32 | Ty::U32),
+        ElementKind::RawBytes => *elem == Ty::U32,
+    }
 }
 
 fn storage_of_kinds(
@@ -130,18 +269,19 @@ fn storage_of_kinds(
     target: &Target,
     views: &Views,
     weights: &HashMap<ValueId, StorageKind>,
-) -> GraphStorage {
+) -> Result<GraphStorage, PlanError> {
     let values = g
         .values()
         .ids()
         .map(|id| {
-            ValueStorage::new(match weights.get(&id) {
+            let kind = match weights.get(&id) {
                 Some(&kind) => kind,
-                None => value_storage_kind(g, views, id, target),
-            })
+                None => value_storage_kind(g, views, id, device_dtype(g, id, target.id())?, target),
+            };
+            Ok(ValueStorage::new(kind))
         })
-        .collect();
-    GraphStorage::new(values)
+        .collect::<Result<_, PlanError>>()?;
+    Ok(GraphStorage::new(values))
 }
 
 /// The storage a `DenseContraction` weight of `dtype` is read in by the generated `[N, K]` bodies (Card 645,
@@ -151,7 +291,7 @@ fn storage_of_kinds(
 /// whose imported packed-lane kernels take the BF16 const storage rule ([`value_storage_kind`]).
 pub(crate) fn dense_contraction_weight_storage(dtype: DType) -> Option<StorageKind> {
     match dtype {
-        DType::F32 => Some(StorageKind::Dense(DType::F32)),
+        DType::F32 => Some(StorageKind::Dense(DeviceDType::F32)),
         DType::F16 => Some(StorageKind::F16Packed),
         _ => None,
     }
@@ -169,7 +309,7 @@ fn packed_weight_read(eqn: &Eqn) -> Option<(ValueId, usize, StorageKind)> {
         return None;
     };
     dense_contraction_weight_storage(dtype)
-        .filter(|&kind| kind != StorageKind::Dense(dtype))
+        .filter(|&kind| DeviceDType::of(dtype).map(StorageKind::Dense) != Some(kind))
         .map(|kind| (*value, position, kind))
 }
 
@@ -181,6 +321,7 @@ fn packed_weight_read(eqn: &Eqn) -> Option<(ValueId, usize, StorageKind)> {
 /// produces F16 readers that satisfy this, so a refusal here is a graph some other path built.
 fn dense_contraction_weight_storages(
     g: &Graph,
+    target: TargetId,
 ) -> Result<HashMap<ValueId, StorageKind>, PlanError> {
     let weights: HashMap<ValueId, StorageKind> = g
         .eqns()
@@ -202,6 +343,7 @@ fn dense_contraction_weight_storages(
             return Err(PlanError::UnrepresentableValue {
                 value,
                 dtype: g.aval(value).dtype,
+                target,
                 gap: StorageGap::F16PackedLanes,
             });
         }
@@ -213,8 +355,11 @@ fn dense_contraction_weight_storages(
 /// ([`StorageKind::E4m3Packed`], POOT-1060). A buffer has one storage, so such a table must be a non-escaping
 /// const whose every reader is a `DenseRowGather` at its table operand: anything else is
 /// [`PlanError::UnrepresentableValue`] with [`StorageGap::E4m3PackedLanes`], naming the table. An E4M3FN value
-/// no row gather reads keeps its dense record, which no executor binds (the engine refuses it by name).
-fn e4m3_row_gather_table_storages(g: &Graph) -> Result<HashMap<ValueId, StorageKind>, PlanError> {
+/// no row gather reads keeps its dense record, which has no element lane ([`check_device_lanes`]).
+fn e4m3_row_gather_table_storages(
+    g: &Graph,
+    target: TargetId,
+) -> Result<HashMap<ValueId, StorageKind>, PlanError> {
     let gathers = |eqn: &Eqn| match (&eqn.op, eqn.inputs.first()) {
         (
             OpKind::DenseRowGather {
@@ -239,6 +384,7 @@ fn e4m3_row_gather_table_storages(g: &Graph) -> Result<HashMap<ValueId, StorageK
             return Err(PlanError::UnrepresentableValue {
                 value: table,
                 dtype: DType::E4M3FN,
+                target,
                 gap: StorageGap::E4m3PackedLanes,
             });
         }
@@ -249,72 +395,8 @@ fn e4m3_row_gather_table_storages(g: &Graph) -> Result<HashMap<ValueId, StorageK
         .collect())
 }
 
-/// The consistency check on I32 reads (POOT-725, the structural fix of POOT-643's class): an I32 value's
-/// buffer holds I32 words, so a kernel that reads it through a `Slice<f32>` param would read reinterpreted
-/// bits. The planner never produces such a body; a plan that does is refused here, naming the buffer and
-/// the equation that reads it.
-///
-/// The check reads buffers, not values: a [`Plan::Alias`] or [`Plan::View`] output shares its source's
-/// buffer, so a read of it is a read of the source's bytes. Each read is keyed by its root buffer (the value
-/// an alias/view chain bottoms out at). Data-input params come first, with or without a metadata buffer (it
-/// rides after them): each dispatch of a plan is scanned through its own binding.
-fn check_i32_reads(g: &Graph, plans: &[Option<&Plan>]) -> Result<(), PlanError> {
-    // Each alias/view output's root buffer. Equations are topological, so a source's root is known
-    // before any alias of it, and before any reader of that alias.
-    let mut roots: HashMap<ValueId, ValueId> = HashMap::new();
-    for (eqn, plan) in g.eqns().iter().zip(plans) {
-        if let Some(Plan::Alias(src) | Plan::View { src, .. }) = plan {
-            let root = roots.get(src).copied().unwrap_or(*src);
-            roots.insert(eqn.out, root);
-            continue;
-        }
-        let operands = value_ids(eqn);
-        for (body, vid, param) in plan.iter().flat_map(|plan| operand_reads(plan, &operands)) {
-            let root = roots.get(&vid).copied().unwrap_or(vid);
-            if g.aval(root).dtype == DType::I32
-                && matches!(
-                    slice_elem(body.local_ty(param)),
-                    Some(poot_kernel_ir::Ty::F32)
-                )
-            {
-                return Err(PlanError::I32ReadAsF32 {
-                    value: root,
-                    reader: eqn.out,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Every operand read of `plan`, per dispatch: the dispatch's body, the graph value its binding names (an
-/// entry of `operands`, the equation's value ids) and the kernel param that reads it. A read bound to
-/// scratch has no graph value and is not listed.
-fn operand_reads<'a>(
-    plan: &'a Plan,
-    operands: &'a [ValueId],
-) -> impl Iterator<Item = (&'a poot_kernel_ir::Body, ValueId, poot_kernel_ir::Local)> + 'a {
-    plan.dispatches().iter().flat_map(move |dispatch| {
-        let params: Vec<_> = dispatch.body().params().collect();
-        dispatch
-            .binding()
-            .reads()
-            .iter()
-            .enumerate()
-            .filter_map(move |(position, source)| match *source {
-                Source::Operand(operand) => Some((
-                    dispatch.body(),
-                    *operands.get(operand)?,
-                    *params.get(position)?,
-                )),
-                Source::Scratch(_) => None,
-            })
-    })
-}
-
 /// A kernel param's slice element type (`Slice<T>` or `&[mut] Slice<T>`).
-fn slice_elem(ty: &poot_kernel_ir::Ty) -> Option<&poot_kernel_ir::Ty> {
-    use poot_kernel_ir::Ty;
+fn slice_elem(ty: &Ty) -> Option<&Ty> {
     let inner = match ty {
         Ty::Ref { pointee, .. } => pointee.as_ref(),
         other => other,
@@ -328,29 +410,33 @@ fn slice_elem(ty: &poot_kernel_ir::Ty) -> Option<&poot_kernel_ir::Ty> {
 /// One value's storage kind. A value keeps its declared dtype, densely stored, except a BF16 const: it is never
 /// widened (Card 1011), it is BF16 on every backend, and [`bf16_const_lane`] decides whether the buffer is packed
 /// two-per-`u32` word or native two-byte bf16, the one answer the planners read too.
-fn value_storage_kind(g: &Graph, views: &Views, id: ValueId, target: &Target) -> StorageKind {
-    let declared = g.aval(id).dtype;
-    if !g.meta(id).storage.holds_weight_bytes() || declared != DType::BF16 {
+fn value_storage_kind(
+    g: &Graph,
+    views: &Views,
+    id: ValueId,
+    declared: DeviceDType,
+    target: &Target,
+) -> StorageKind {
+    if !g.meta(id).storage.holds_weight_bytes() || declared != DeviceDType::Bf16 {
         return StorageKind::Dense(declared);
     }
     match bf16_const_lane(g, views, id, target) {
         Bf16ConstLane::Packed => StorageKind::Bf16Packed,
-        Bf16ConstLane::Native => StorageKind::Dense(DType::BF16),
+        Bf16ConstLane::Native => StorageKind::Dense(DeviceDType::Bf16),
     }
 }
 
 #[cfg(test)]
 mod value_storage_tests {
     use crate::Target;
-    use crate::staged::{
-        DeviceId, DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged,
-    };
+
     use poot_graph_ir::{Builder, Graph, OpKind, Storage, TensorType};
     use poot_target::{AmdArch, Backend, DeviceCaps};
     use poot_tensor::DType;
 
     use super::{GraphStorage, Plan};
     use crate::planner::plan_eqn;
+    use poot_target::ElementKind;
 
     /// The public `plan_value_storage` entry point was deleted (Card 626; its only callers were the
     /// pre-`compile` executors); `compile`'s live path is [`super::value_storage_of_plans`], which
@@ -573,16 +659,40 @@ mod value_storage_tests {
         }
     }
 
+    /// The refusal of a param bound to a buffer of another element type: the refused equation, the buffer it
+    /// names, and the element type the buffer holds.
+    fn param_refusal(
+        result: Result<GraphStorage, crate::PlanError>,
+    ) -> (
+        poot_graph_ir::ValueId,
+        Option<poot_graph_ir::ValueId>,
+        ElementKind,
+    ) {
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("a param of another element type was planned"),
+        };
+        match error {
+            crate::PlanError::Refused(refusal) => match refusal.missing {
+                crate::Capability::ParamElement { value, storage, .. } => {
+                    (refusal.eqn, value, storage.element())
+                }
+                other => panic!("expected ParamElement, got {other:?}"),
+            },
+            other => panic!("expected a typed refusal, got {other}"),
+        }
+    }
+
     /// POOT-725 SC-004 (the consistency check, POOT-643's class): a plan that binds an I32 value to a
-    /// `Slice<f32>` param is a typed [`crate::PlanError::I32ReadAsF32`] naming the buffer and the reading
-    /// equation, through the production storage entry `value_storage_of_plans` that `compile` calls.
+    /// `Slice<f32>` param is a typed [`crate::Capability::ParamElement`] refusal naming the buffer and the
+    /// reading equation, through the production storage entry `value_storage_of_plans` that `compile` calls.
     ///
     /// The plan is hand-built from the planner's own body for the F32 twin of the equation: `y = x + 1` over an
     /// F32 `x` plans a `Slice<f32>` body, which is then offered as the plan of `y = x + 1` over an I32 `x`.
     /// The honest I32 plan of the same equation (the planner's own) is accepted.
     ///
-    /// Mutation: delete the `check_i32_reads` call in `value_storage_of_plans`; the F32 body is accepted and
-    /// this row goes red.
+    /// Mutation: delete the `check_param_elements` call in `value_storage_of_plans`; the F32 body is accepted
+    /// and this row goes red.
     #[test]
     fn an_i32_value_read_through_a_slice_f32_param_is_a_typed_plan_error() {
         use poot_graph_ir::Scalar;
@@ -614,23 +724,57 @@ mod value_storage_tests {
         .expect("the planner's own I32 body reads Slice<i32>");
 
         let forged = plan_of(&f32_graph);
-        match super::value_storage_of_plans(
+        let refused = super::value_storage_of_plans(
             &i32_graph,
             &Target::Gpu { backend, caps },
             [Some(&forged)].into_iter(),
-        ) {
-            Err(crate::PlanError::I32ReadAsF32 { value, reader }) => {
-                assert_eq!((value, reader), (x, y));
-            }
-            other => panic!("expected I32ReadAsF32 naming {x} read by {y}, got {other:?}"),
-        }
+        );
+        assert_eq!(param_refusal(refused), (y, Some(x), ElementKind::I32));
+    }
+
+    /// POOT-1249: the check covers the write too. The planner's body for `y = x + 1` over an F32 `x`, offered
+    /// as the plan of the same equation over BF16, reads and writes two-byte buffers as `f32`. With the read
+    /// params honest (an F32 `x`) and only the output two-byte (`y = cast(x, bf16)`), the write alone is
+    /// refused.
+    ///
+    /// Mutation: leave `write` out of the chain `check_param_elements` iterates; the `f32` store into a bf16
+    /// buffer is accepted and this row goes red.
+    #[test]
+    fn an_f32_write_into_a_two_byte_buffer_is_refused() {
+        use poot_graph_ir::Scalar;
+        use poot_graph_ir::op::BinOp;
+
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
+        let y = b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0)).unwrap();
+        let (f32_graph, y) = (b.finish(y).unwrap(), y.id());
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
+        let narrow = b.cast(x, DType::BF16).unwrap();
+        let narrow_graph = b.finish(narrow).unwrap();
+        let backend = Backend::Nvptx;
+        let caps = poot_test_util::device_caps::default_caps_for(backend);
+        let forged = plan_eqn(
+            &f32_graph,
+            &f32_graph.eqns()[0],
+            backend,
+            &caps,
+            &crate::test_support::roomy_body_limits(),
+        )
+        .unwrap();
+        let refused = super::value_storage_of_plans(
+            &narrow_graph,
+            &Target::Gpu { backend, caps },
+            [Some(&forged)].into_iter(),
+        );
+        assert_eq!(param_refusal(refused), (y, Some(y), ElementKind::Bf16));
     }
 
     /// POOT-1115 SC-002: the storage checks read a dispatch's params through its binding, not by position.
     /// The planner's own plan for `gather(table: f32, index: i32)` is rebuilt with its two reads swapped:
     /// the kernel's first param, a `Slice<f32>`, now reads the I32 index. The honest binding is accepted.
     ///
-    /// Mutation: in `operand_reads`, pair param `p` with operand `p` instead of the operand
+    /// Mutation: in `check_param_elements`, pair read param `p` with operand `p` instead of the operand
     /// `binding.reads()[p]` names; the swapped plan is accepted and this row goes red.
     #[test]
     fn storage_checks_read_params_through_the_binding() {
@@ -678,30 +822,27 @@ mod value_storage_tests {
             })
             .collect();
         let swapped = Plan::Dispatches(crate::DispatchPlan::new(swapped, Vec::new()).unwrap());
-        match super::value_storage_of_plans(
+        let refused = super::value_storage_of_plans(
             &g,
             &Target::Gpu {
                 backend,
                 caps: poot_test_util::device_caps::default_caps_for(backend),
             },
             [Some(&swapped)].into_iter(),
-        ) {
-            Err(crate::PlanError::I32ReadAsF32 { value, reader }) => {
-                assert_eq!((value, reader), (index, gathered));
-            }
-            other => {
-                panic!("expected I32ReadAsF32 naming {index} read by {gathered}, got {other:?}")
-            }
-        }
+        );
+        assert_eq!(
+            param_refusal(refused),
+            (gathered, Some(index), ElementKind::I32)
+        );
     }
 
     /// Card 1011: a reader whose body has no packed lane for a BF16 const is refused by `compile` with the
-    /// typed `DtypeLowering` refusal naming the equation, on every backend where the const is packed. A plain
+    /// typed `ParamElement` refusal naming the equation, on every backend where the const is packed. A plain
     /// `Gather` of a BF16 table (the shape `fold_dense_bf16_row_gathers` does not match: no widening cast
     /// follows) binds the packed buffer to a BF16-element param.
     ///
-    /// Mutation: delete the `check_bf16_const_reads` call in `value_storage_of_plans`; `compile` accepts the
-    /// graph and the three refusals below go red.
+    /// Mutation: delete the `check_param_elements` call in `value_storage_of_plans`; `compile` accepts the
+    /// graph and this row goes red.
     #[test]
     fn bf16_const_reads_refuse_a_reader_without_the_lane() {
         use poot_graph_ir::Slot;
@@ -731,13 +872,9 @@ mod value_storage_tests {
             backend,
             caps: poot_test_util::device_caps::default_caps_for(backend),
         };
-        let error = compile_staged(
+        let error = crate::test_support::compile_single(
             &g,
-            &TargetSet::single(DeviceId(0), target),
-            &crate::staged::Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            target,
             &CompileOptions::new(crate::CompileLimits::STANDARD),
         )
         .expect_err("a gather over a packed BF16 table has no lane to read");
@@ -748,9 +885,17 @@ mod value_storage_tests {
         match *plan {
             PlanError::Refused(refusal) => {
                 assert_eq!(refusal.eqn, gather, "the refusal names the gather equation");
-                assert_eq!(refusal.missing, Capability::DtypeLowering);
+                assert!(
+                    matches!(
+                        refusal.missing,
+                        Capability::ParamElement { storage, .. }
+                            if storage == poot_target::BufferStorage::bf16_packed()
+                    ),
+                    "{:?}",
+                    refusal.missing
+                );
             }
-            other => panic!("expected a Refused DtypeLowering, got {other}"),
+            other => panic!("expected a Refused ParamElement, got {other}"),
         }
     }
 
@@ -788,13 +933,9 @@ mod value_storage_tests {
                 backend,
                 caps: poot_test_util::device_caps::default_caps_for(backend),
             };
-            let staged = compile_staged(
+            let staged = crate::test_support::compile_single(
                 &g,
-                &TargetSet::single(DeviceId(0), target),
-                &Partition {
-                    experts: ExpertPlacement::AllResident,
-                    devices: DevicePlacement::Single(DeviceId(0)),
-                },
+                target,
                 &CompileOptions::new(crate::CompileLimits::STANDARD)
                     .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
             )
@@ -909,6 +1050,7 @@ mod value_storage_tests {
                     value,
                     dtype: DType::E4M3FN,
                     gap: crate::StorageGap::E4m3PackedLanes,
+                    ..
                 }) => assert_eq!(value, table, "{backend:?}"),
                 Err(other) => panic!("{backend:?}: expected the packed-E4M3 refusal, got {other}"),
                 Ok(_) => panic!("{backend:?}: a shared E4M3 table was planned"),

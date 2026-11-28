@@ -1,16 +1,17 @@
 //! Dev-only table-driven parity fixtures for the executor contract: one
 //! table of fixture programs, run through the object-safe `Executor` on whichever `Device` the
-//! caller built, with the oracle passed in by the caller rather than depended on here. The crate
-//! sits below `poot-models` (the fixtures that trace a model live in `poot_models::test_support`)
-//! and takes no model; `poot-executor` stays free of the oracle transitively too.
+//! caller built. The crate ranks below `poot-models` and takes no model (the rows that trace one live in
+//! `poot-model-rows`); `poot-executor` never depends on it, so it stays free of the oracle.
+//! Every single-device program here and in the crates above compiles through
+//! `poot_graph_plan::test_support::compile_single`.
 //!
 //! SC-002: for each fixture, every step's replayed output (the entry's first step, which records
 //! then replays in one call, and every later pure-replay step) matches an independently-computed
 //! CPU oracle, within float tolerance (ADR-0101 tier 1).
 //!
-//! The oracle is supplied by the caller as a per-step callback (`run_parity`'s `oracle` parameter):
-//! this crate never depends on `poot-eval`, so the caller (`poot-wgpu-device/src/tests/parity.rs`, which
-//! already does) computes each step's expected bytes from `fixture.graph`/`fixture.store` and feeds
+//! [`run_parity`] takes the oracle from the caller as a per-step callback (its `oracle` parameter; the
+//! [`scan`] and [`scan_schedule`] rows evaluate the CPU oracle themselves):
+//! the caller (`poot-wgpu-device/src/tests/parity.rs`) computes each step's expected bytes from `fixture.graph`/`fixture.store` and feeds
 //! them back in the same order `run_parity` steps the device, including the final repeat of step
 //! 0's inputs. Comparing every step against an independent computation (not just a later replay of
 //! the same inputs against an earlier one, as this crate's previous self-consistency check did)
@@ -25,7 +26,8 @@
 //! decode), [`packed`] (a packed linear per scheme and the
 //! canonical expert chain, at real weight magnitude), [`capture`] (the GDN, MoE and bias toy graphs),
 //! [`gdn`] (the chunked prefill) and [`launch`] (the tiled region, WMMA and a grid past 255
-//! workgroups). Besides [`run_parity`] they use [`run_outputs`], for rows that assert values the oracle
+//! workgroups). [`scan`] and [`scan_schedule`] hold the recurrence-scan rows each backend calls, and
+//! [`token_step`] the token and position rows of a step. Besides [`run_parity`] they use [`run_outputs`], for rows that assert values the oracle
 //! could share a fault with, and [`run_capture_replay`], for the bit-for-bit replay check.
 
 pub mod alibi;
@@ -55,11 +57,13 @@ pub mod routing;
 pub mod row_scale;
 pub mod sample_token;
 pub mod scan;
+pub mod scan_schedule;
 pub mod select;
 pub mod selected_attention;
 pub mod stable_rank;
 pub mod state_row;
 pub mod strided_read;
+pub mod token_step;
 pub mod view_probe;
 pub mod write_probe;
 
@@ -71,11 +75,7 @@ use poot_executor::{Executor, NoSync, StateScope, StepInputs};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{ForwardSlotMap, Graph, MatmulPrecision, Slot, Storage, TensorType};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor};
@@ -697,16 +697,8 @@ pub(crate) fn try_compile_fixture(
     options: &CompileOptions,
 ) -> Result<StagedProgram, String> {
     let g = bound(fixture).0;
-    compile_staged(
-        &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        options,
-    )
-    .map_err(|error| format!("{error:?}"))
+    poot_graph_plan::test_support::compile_single(&g, target, options)
+        .map_err(|error| format!("{error:?}"))
 }
 
 /// `oracle` is called once per device step, in the exact order `run_parity` steps the device
@@ -864,13 +856,9 @@ pub fn run_once_classed_under(
     let exe = exec
         .load_weights(Arc::new(store.clone()), Arc::new(weights.map()))
         .map_err(|e| format!("run_once: load_weights: {e}"))?;
-    let staged = compile_staged(
+    let staged = poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             indexed_rows_pin: policy.indexed_rows,
             ..exec

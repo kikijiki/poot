@@ -17,9 +17,6 @@ use poot_graph_ir::test_support::packed_graphs::{
     PackedExpertStack, TEST_STACK, packed_indexed_linear,
 };
 use poot_graph_ir::{Builder, IndexRange, MatmulPrecision, Slot, TensorType};
-use poot_graph_plan::staged::{
-    DeviceId, DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged,
-};
 use poot_graph_plan::{CompileLimits, RegisterProbe};
 use poot_ptx_device::PtxDevice;
 use poot_quant::PackedPayload;
@@ -136,16 +133,7 @@ fn run(gpu: PtxDevice, rows: usize, precision: Option<MatmulPrecision>) -> Run {
     if let Some(precision) = precision {
         options = options.with_matmul_precision(precision);
     }
-    let program = compile_staged(
-        &bound,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        &options,
-    )
-    .unwrap();
+    let program = poot_graph_plan::test_support::compile_single(&bound, target, &options).unwrap();
 
     let mut contractions = Vec::new();
     let mut local_bytes = 0;

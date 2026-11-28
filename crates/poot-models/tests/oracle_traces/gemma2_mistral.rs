@@ -1,6 +1,6 @@
 //! Gemma2 and llama-shaped (Mistral) decode/prefill bit-exact reference checks with hand-rolled reference math.
 
-use poot_graph_ir::rope_table::{RopeFlavor, rope_tables};
+use poot_models::components::rope_table::{RopeFlavor, rope_tables};
 use poot_tensor::HostTensor;
 
 use super::swa_gemma3::{named_weights, run_step};

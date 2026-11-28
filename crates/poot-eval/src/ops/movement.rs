@@ -182,7 +182,7 @@ macro_rules! in_class {
                 HostData::I32($body.into())
             }
             HostData::Half($d) => {
-                let $d: &[u16] = $d;
+                let $d: &[u16] = $d.row_major();
                 HostData::Half($body.into())
             }
             HostData::Bytes($d) => {
@@ -233,7 +233,7 @@ fn i32_lane(data: &HostData) -> Option<&[i32]> {
 
 fn half_lane(data: &HostData) -> Option<&[u16]> {
     match data {
-        HostData::Half(v) => Some(v),
+        HostData::Half(v) => Some(v.row_major()),
         _ => None,
     }
 }
@@ -255,7 +255,12 @@ pub(crate) fn broadcast_to(x: &HostTensor, shape: &[usize]) -> Result<HostTensor
     republish(x, shape.to_vec(), data)
 }
 
+/// `Transpose`: a half-width operand becomes a strided view over its own words (a transposed checkpoint
+/// weight copies nothing); every other class is copied in the permuted order.
 pub(crate) fn transpose(x: &HostTensor, perm: &[usize]) -> Result<HostTensor, EvalError> {
+    if let Some(view) = x.transposed_half(perm) {
+        return Ok(view);
+    }
     let out_shape: Vec<usize> = perm.iter().map(|&p| x.shape()[p]).collect();
     let data = in_class!(x, d => generic::transpose(d, x.shape(), perm));
     republish(x, out_shape, data)
@@ -318,9 +323,16 @@ pub(crate) fn scatter_update(
         (HostData::I32(b), HostData::I32(s)) => {
             HostData::I32(generic::scatter_update(b, base.shape(), s, &slot_values, eqn)?.into())
         }
-        (HostData::Half(b), HostData::Half(s)) => {
-            HostData::Half(generic::scatter_update(b, base.shape(), s, &slot_values, eqn)?.into())
-        }
+        (HostData::Half(b), HostData::Half(s)) => HostData::Half(
+            generic::scatter_update(
+                b.row_major(),
+                base.shape(),
+                s.row_major(),
+                &slot_values,
+                eqn,
+            )?
+            .into(),
+        ),
         (HostData::Bytes(b), HostData::Bytes(s)) => {
             HostData::Bytes(generic::scatter_update(b, base.shape(), s, &slot_values, eqn)?.into())
         }
@@ -352,8 +364,15 @@ pub(crate) fn dynamic_update_slice(
                 .into(),
         ),
         (HostData::Half(o), HostData::Half(u)) => HostData::Half(
-            generic::dynamic_update_slice(o, operand.shape(), u, update.shape(), index, axis)
-                .into(),
+            generic::dynamic_update_slice(
+                o.row_major(),
+                operand.shape(),
+                u.row_major(),
+                update.shape(),
+                index,
+                axis,
+            )
+            .into(),
         ),
         (HostData::Bytes(o), HostData::Bytes(u)) => HostData::Bytes(
             generic::dynamic_update_slice(o, operand.shape(), u, update.shape(), index, axis)
@@ -414,13 +433,12 @@ pub fn apply_movement(op: &OpKind, ins: &[HostTensor]) -> Result<HostTensor, Eva
 }
 
 /// The storage-aware walk's movement over every carrier: host tensors through the functions above
-/// (every dtype, in its own storage class), and a refusal for exact and packed carriers.
+/// (every dtype, in its own storage class), and a refusal for packed carriers.
 impl Value {
-    /// Reshape a host or exact value to `shape`; a packed carrier is refused.
+    /// Reshape a host value to `shape`; a packed carrier is refused.
     pub fn reshape(&self, shape: Vec<usize>) -> Result<Self, EvalError> {
         match self {
             Value::Host(t) => Ok(reshape(t, &shape)?.into()),
-            Value::Exact(value) => value.reshape(shape).map(Value::Exact),
             Value::Packed(_) | Value::PackedStack(_) => {
                 Err(EvalError::Packed(PackedEvalError::WrongConsumer {
                     operation: "Reshape",
@@ -433,7 +451,6 @@ impl Value {
     pub fn transpose(&self, perm: &[usize]) -> Result<Self, EvalError> {
         match self {
             Value::Host(t) => Ok(transpose(t, perm)?.into()),
-            Value::Exact(value) => value.transpose(perm),
             Value::Packed(_) | Value::PackedStack(_) => {
                 Err(EvalError::Packed(PackedEvalError::WrongConsumer {
                     operation: "Transpose",
@@ -446,7 +463,6 @@ impl Value {
     pub fn slice(&self, axis: usize, start: usize, end: usize) -> Result<Self, EvalError> {
         match self {
             Value::Host(t) => Ok(slice(t, axis, start, end)?.into()),
-            Value::Exact(value) => Err(value.unsupported("Slice")),
             Value::Packed(_) | Value::PackedStack(_) => {
                 Err(EvalError::Packed(PackedEvalError::WrongConsumer {
                     operation: "Slice",
@@ -461,7 +477,6 @@ impl Value {
             .iter()
             .map(|part| match part {
                 Value::Host(tensor) => Ok(tensor),
-                Value::Exact(value) => Err(value.unsupported("Concat")),
                 Value::Packed(_) | Value::PackedStack(_) => {
                     Err(EvalError::Packed(PackedEvalError::WrongConsumer {
                         operation: "Concat",
@@ -480,9 +495,6 @@ impl Value {
         axis: usize,
     ) -> Result<Self, EvalError> {
         match (self, update) {
-            (Value::Exact(value), _) | (_, Value::Exact(value)) => {
-                Err(value.unsupported("DynamicUpdateSlice"))
-            }
             (Value::Host(operand), Value::Host(update)) => {
                 Ok(dynamic_update_slice(operand, update, index, axis)?.into())
             }
@@ -496,7 +508,6 @@ impl Value {
     pub fn broadcast(&self, shape: Vec<usize>) -> Result<Self, EvalError> {
         match self {
             Value::Host(t) => Ok(broadcast_to(t, &shape)?.into()),
-            Value::Exact(value) => Err(value.unsupported("Broadcast")),
             Value::Packed(_) | Value::PackedStack(_) => {
                 Err(EvalError::Packed(PackedEvalError::WrongConsumer {
                     operation: "Broadcast",
@@ -513,9 +524,6 @@ impl Value {
         eqn: ValueId,
     ) -> Result<Self, EvalError> {
         match (self, src) {
-            (Value::Exact(value), _) | (_, Value::Exact(value)) => {
-                Err(value.unsupported("ScatterUpdate"))
-            }
             (Value::Host(base), Value::Host(src)) => {
                 Ok(scatter_update(base, src, slots, base.shape(), eqn)?.into())
             }

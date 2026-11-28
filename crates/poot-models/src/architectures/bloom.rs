@@ -27,7 +27,7 @@
 //! **Attention shape.** Plain multi-head attention (`n_kv_heads == n_heads`), so `n_rep = 1`
 //! throughout.
 
-use poot_graph_ir::rope_table::RopeFlavor;
+use crate::components::rope_table::RopeFlavor;
 use poot_quant::weights::WeightStore;
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightMap, WeightRole};
 
@@ -40,8 +40,6 @@ use crate::components::standard::{LayerParams, StackParams};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::GGUF_BLOOM;
 use crate::names::{FusedDims, NameRow, Presence, Source, family_weights_fused};
-#[cfg(feature = "test-support")]
-use crate::registry::Fixture;
 use crate::registry::{ConfigSource, FamilyEntry, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 use std::sync::Arc;
@@ -304,76 +302,9 @@ impl StandardFamily for Bloom {
     }
 }
 
-/// The fixture's config: a tiny BLOOM whose projection widths are multiples of 32 (so a Q8_0 copy
-/// of its store is a valid checkpoint too).
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture_config() -> serde_json::Value {
-    serde_json::json!({
-        "model_type": "bloom",
-        "vocab_size": 48,
-        "hidden_size": 64,
-        "n_head": 4,
-        "n_layer": 2,
-        "layer_norm_epsilon": 1e-5,
-        "seq_length": 64,
-        "eos_token_id": 47,
-        "bos_token_id": 1,
-    })
-}
-
-/// The shape of every tensor a BLOOM checkpoint with `config`'s dims carries, by HF name.
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture_shapes(config: &serde_json::Value) -> Vec<(String, Vec<usize>)> {
-    let n = |f: &str| crate::registry::Fixture::count(config, f);
-    let (vocab, h) = (n("vocab_size"), n("hidden_size"));
-    let inter = 4 * h;
-    let mut shapes = vec![
-        (
-            "transformer.word_embeddings.weight".to_string(),
-            vec![vocab, h],
-        ),
-        (
-            "transformer.word_embeddings_layernorm.weight".to_string(),
-            vec![h],
-        ),
-        (
-            "transformer.word_embeddings_layernorm.bias".to_string(),
-            vec![h],
-        ),
-        ("transformer.ln_f.weight".to_string(), vec![h]),
-        ("transformer.ln_f.bias".to_string(), vec![h]),
-        // BLOOM ties its head; an explicit one keeps the fixture's greedy decode from echoing.
-        ("lm_head.weight".to_string(), vec![vocab, h]),
-    ];
-    for l in 0..n("n_layer") {
-        let k = |s: &str| format!("transformer.h.{l}.{s}");
-        shapes.extend([
-            (k("input_layernorm.weight"), vec![h]),
-            (k("input_layernorm.bias"), vec![h]),
-            (k("post_attention_layernorm.weight"), vec![h]),
-            (k("post_attention_layernorm.bias"), vec![h]),
-            (k("self_attention.query_key_value.weight"), vec![3 * h, h]),
-            (k("self_attention.query_key_value.bias"), vec![3 * h]),
-            (k("self_attention.dense.weight"), vec![h, h]),
-            (k("self_attention.dense.bias"), vec![h]),
-            (k("mlp.dense_h_to_4h.weight"), vec![inter, h]),
-            (k("mlp.dense_h_to_4h.bias"), vec![inter]),
-            (k("mlp.dense_4h_to_h.weight"), vec![h, inter]),
-            (k("mlp.dense_4h_to_h.bias"), vec![h]),
-        ]);
-    }
-    shapes
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture() -> Fixture {
-    let config = fixture_config();
-    let shapes = fixture_shapes(&config);
-    Fixture::bf16(config, shapes)
-}
-
 #[cfg(test)]
 mod family_tests {
+    use crate::test_support::families::bloom::*;
     use poot_load::gguf::GgufValue;
     use serde_json::json;
 

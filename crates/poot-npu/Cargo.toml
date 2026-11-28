@@ -9,6 +9,10 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+# A product, though no other member links it yet: dead-pub counts its references as production use.
+[package.metadata.dead-pub]
+product = true
+
 [dependencies]
 blake3 = { workspace = true, optional = true }
 poot-codegen.workspace = true

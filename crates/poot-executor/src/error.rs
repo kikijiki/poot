@@ -171,6 +171,221 @@ pub enum DispatchError {
     },
 }
 
+/// Why a program does not run on the device the engine drives.
+#[derive(Debug, thiserror::Error)]
+pub enum TargetMismatch {
+    /// The program was compiled for a different target than the device's.
+    #[error("program was compiled for {program:?}, the device is {device:?}")]
+    Program {
+        /// The target the program was compiled for.
+        program: Box<Target>,
+        /// The target of the device.
+        device: Box<Target>,
+    },
+    /// The state-commit copy kernel launches a thread grid, which the device does not have.
+    #[error("a kernel state copy needs a thread grid, which {device:?} does not have")]
+    NoThreadGrid {
+        /// The target of the device.
+        device: Box<Target>,
+    },
+    /// The program has regions and the device has no region loader.
+    #[error("the program has regions, and the device {device:?} loads none")]
+    NoRegionLoader {
+        /// The target of the device.
+        device: Box<Target>,
+    },
+}
+
+/// Which of a stage's values a [`PlanInvalid::Unmaterialized`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueUse {
+    /// An operand of an equation or a region.
+    Operand,
+    /// The next value of a carried state.
+    StateOutput,
+    /// The stage's primary output.
+    Output,
+    /// A validation packet source.
+    ValidationSource,
+    /// A side output, which its region's dispatch writes.
+    SideOutput,
+}
+
+/// An invariant of a compiled program the engine found broken while loading it. [`poot_graph_plan::compile`]
+/// establishes every one, so each names a defect in the program, not a missing capability.
+#[derive(Debug, thiserror::Error)]
+pub enum PlanInvalid {
+    /// A value needs a buffer of a storage with no element lane
+    /// ([`poot_target::BufferStorage::device_elems`]): compile refuses such a value.
+    #[error("a buffer of storage {storage} has no element lane")]
+    NoElementLane {
+        /// The planned storage.
+        storage: BufferStorage,
+    },
+    /// A value is read, committed or returned before any step placed it in a buffer.
+    #[error("{value} is used as {usage:?} before anything materializes it")]
+    Unmaterialized {
+        /// The value.
+        value: ValueId,
+        /// What read it.
+        usage: ValueUse,
+    },
+    /// A computed value or a scratch buffer has no arena slot in the buffer plan.
+    #[error("the buffer plan gave equation {eqn} no arena slot for {what:?}")]
+    NoArenaSlot {
+        /// The equation's output.
+        eqn: ValueId,
+        /// The buffer: the output, or a scratch.
+        what: poot_graph_plan::Sink,
+    },
+    /// A dispatch binds an operand its equation does not have.
+    #[error("a dispatch of equation {eqn} binds operand {operand}, which the equation lacks")]
+    UnboundOperand {
+        /// The equation's output.
+        eqn: ValueId,
+        /// The operand index.
+        operand: usize,
+    },
+    /// A dispatch binds a scratch buffer its plan does not declare.
+    #[error("a dispatch of equation {eqn} binds the undeclared scratch {scratch:?}")]
+    UndeclaredScratch {
+        /// The equation's output.
+        eqn: ValueId,
+        /// The scratch.
+        scratch: poot_graph_plan::ScratchId,
+    },
+    /// A dispatch writes a different number of side outputs than its region projects.
+    #[error(
+        "a dispatch of equation {eqn} writes {written} side outputs, but its region projects {projected}"
+    )]
+    SideOutputCount {
+        /// The equation's output.
+        eqn: ValueId,
+        /// Side outputs the dispatch writes.
+        written: usize,
+        /// Side outputs the graph projects from the region.
+        projected: usize,
+    },
+    /// A graph-artifact equation belongs to no region.
+    #[error("equation {eqn} is a graph node outside any region")]
+    GraphNodeOutsideRegion {
+        /// The equation's output.
+        eqn: ValueId,
+    },
+    /// A region returns no value.
+    #[error("the region of equations {first}..{end} returns no value")]
+    RegionReturnsNothing {
+        /// The region's first equation index.
+        first: usize,
+        /// One past its last equation index.
+        end: usize,
+    },
+    /// A program for a GPU target has a region: [`poot_graph_plan::compile`] gives such a target per-equation
+    /// kernels.
+    #[error("the program has regions, and {target:?} runs per-equation kernels")]
+    RegionOnGpu {
+        /// The program's target, which is the device's.
+        target: Box<Target>,
+    },
+    /// A program for an NPU target dispatches an equation outside every region.
+    #[error("the program has per-equation kernels, and the NPU {target:?} runs only regions")]
+    KernelsOnNpu {
+        /// The program's target, which is the device's.
+        target: Box<Target>,
+    },
+    /// A pooled F16 table is planned in the packed-F16 lane, which only a const holds: the pool replaces a
+    /// table's const with a slot.
+    #[error("pooled table {name} is planned in the packed-F16 lane")]
+    PooledPackedF16 {
+        /// The table's name.
+        name: String,
+    },
+    /// A pool map slot is planned in a lane that cannot hold its I32 words.
+    #[error("a pool map slot of storage {storage} cannot hold I32 words")]
+    PoolMapLane {
+        /// The slot's planned storage.
+        storage: BufferStorage,
+    },
+}
+
+/// Which rows or columns of a stored source a view asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceCut {
+    /// A run of rows.
+    RowRange,
+    /// Rows in a given order.
+    RowOrder,
+    /// A run of columns.
+    ColumnRange,
+}
+
+/// What a valid program asks for that the engine does not implement.
+#[derive(Debug, thiserror::Error)]
+pub enum Unsupported {
+    /// A weight view cuts rows or columns out of a packed source stored planar, which has no byte range
+    /// for that cut.
+    #[error("weight {name}: a {cut:?} cut of a planar packed source")]
+    PlanarSourceCut {
+        /// The const's name.
+        name: String,
+        /// The cut.
+        cut: SourceCut,
+    },
+    /// A weight declares that its values are finite in bf16, which no bind check reads.
+    #[error("weight {name}: a bf16 finiteness bound")]
+    Bf16FiniteBound {
+        /// The const's name.
+        name: String,
+    },
+    /// A packed weight source declares a bound on its values, which a check cannot read from packed bytes.
+    #[error("weight {name}: a declared value bound on a packed source")]
+    BoundOnPackedSource {
+        /// The const's name.
+        name: String,
+    },
+    /// A graph input with device storage, which the executor binds to nothing.
+    #[error("{value} is a graph input with device storage")]
+    DeviceStorageInput {
+        /// The input.
+        value: ValueId,
+    },
+    /// A cross-device transfer of more bytes than this host can address.
+    #[error("a transfer of {bytes} bytes is past the host's address space")]
+    TransferTooLarge {
+        /// The transfer's size.
+        bytes: u64,
+    },
+    /// The host asked for a tensor of an output whose lane is packed or mirrored.
+    #[error("a host tensor of an output in a packed or mirrored lane")]
+    PackedHostOutput,
+    /// A write of rows into a carried state whose lane the host cannot encode.
+    #[error("state {name}: the host cannot encode rows in storage {storage}")]
+    StateRowLane {
+        /// The state's name.
+        name: String,
+        /// The state's storage.
+        storage: BufferStorage,
+    },
+}
+
+/// What a carried state was declared as. Two entries of one executable that name one state share its buffer,
+/// so they must agree on all of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateSchema {
+    /// The state's shape and dtype.
+    pub aval: poot_graph_ir::TensorType,
+    /// The role its graph traced it with, which decides its reset, rollback and row policy.
+    pub role: poot_graph_ir::StateRole,
+    /// Its device storage.
+    pub storage: BufferStorage,
+}
+
+impl std::fmt::Display for StateSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {:?} in {}", self.aval, self.role, self.storage)
+    }
+}
+
 /// Why weights, an entry or a kernel could not be loaded onto a device. Every variant is raised before the failed load publishes anything an entry could run.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -178,14 +393,16 @@ pub enum LoadError {
     /// (ADR-0103 amendment: the identity check at each bind batch). Nothing was uploaded from it.
     #[error(transparent)]
     SourceChanged(#[from] poot_quant::SourceChanged),
-    /// The program was compiled for a different target than the device the engine drives.
-    #[error("program was compiled for {program:?}, the device is {device:?}")]
-    TargetMismatch {
-        /// The target the program was compiled for.
-        program: Box<Target>,
-        /// The target of the device.
-        device: Box<Target>,
-    },
+    /// The program and the device the engine drives do not fit each other; see [`TargetMismatch`].
+    #[error(transparent)]
+    TargetMismatch(#[from] TargetMismatch),
+    /// The program breaks an invariant [`poot_graph_plan::compile`] establishes: a defect of whatever built
+    /// it, never something a caller's model or inputs can cause. See [`PlanInvalid`].
+    #[error("invalid program: {0}")]
+    PlanInvalid(#[from] PlanInvalid),
+    /// A valid program asks for something the engine does not implement; see [`Unsupported`].
+    #[error("unsupported: {0}")]
+    Unsupported(#[from] Unsupported),
     /// A view's plan binds its root at a byte offset that is not inside it: not a whole number of the root's
     /// elements, or past its end. The planner's split never produces one; the engine checks it where it reads the
     /// plan, before any device sees an argument at that offset.
@@ -378,10 +595,6 @@ pub enum LoadError {
         /// The mismatch.
         source: poot_codegen::ArtifactMismatch,
     },
-    /// A graph input, a value's storage, or a program shape this card's contract does not implement.
-    /// Never left as a silent fallback: each site names what it refused.
-    #[error("not implemented: {0}")]
-    Unimplemented(&'static str),
     /// An executable, entry or stage handle names nothing this engine holds (unloaded, removed, or from another engine).
     #[error("unknown executable, entry, or stage handle")]
     UnknownHandle,
@@ -622,15 +835,16 @@ pub enum BindError {
         /// Entries the map must have, one per expert.
         experts: usize,
     },
-    /// A carried state this executable already holds has a different aval than the entry declares for it.
-    #[error("state {name}: existing {expected:?}, entry declares {got:?}")]
+    /// A carried state this executable already holds is declared differently by the entry: its aval, its
+    /// role or its storage.
+    #[error("state {name}: existing {expected}, entry declares {got}")]
     StateSchema {
         /// The state's name.
         name: String,
-        /// The aval of the existing state.
-        expected: poot_graph_ir::TensorType,
-        /// The aval the entry declares.
-        got: poot_graph_ir::TensorType,
+        /// What the existing state was declared as.
+        expected: Box<StateSchema>,
+        /// What the entry declares.
+        got: Box<StateSchema>,
     },
 }
 

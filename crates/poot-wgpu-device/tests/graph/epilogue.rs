@@ -42,12 +42,6 @@ fn fill(seed: u64, count: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Round an f32 to its BF16 bits, nearest even.
-fn bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
 /// `g` run once on `gpu`, every input a named const, with the numerics class the compiled program publishes.
 fn run_under(
     gpu: &mut dyn Executor,
@@ -293,7 +287,10 @@ fn a_dense_bf16_weight_epilogue_matches_the_oracle_on_wgpu() {
     let residual = b.constant("residual", TensorType::f32(vec![m, n])).unwrap();
     let head = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
     let out = epilogue_chain(&b, head, bias, residual);
-    let weight: Vec<u16> = fill(22, n * k).into_iter().map(bf16_bits).collect();
+    let weight: Vec<u16> = fill(22, n * k)
+        .into_iter()
+        .map(poot_tensor::float::f32_to_bf16)
+        .collect();
     let inputs = HashMap::from([
         (x.id(), HostTensor::f32(vec![m, k], fill(21, m * k))),
         (w.id(), HostTensor::bf16(vec![n, k], weight)),
@@ -338,7 +335,10 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_wgpu() {
             let weight = match weight_dtype {
                 DType::BF16 => HostTensor::bf16(
                     vec![n, k],
-                    weight_values.into_iter().map(bf16_bits).collect(),
+                    weight_values
+                        .into_iter()
+                        .map(poot_tensor::float::f32_to_bf16)
+                        .collect(),
                 ),
                 _ => HostTensor::f32(vec![n, k], weight_values),
             };
@@ -371,7 +371,8 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_wgpu() {
 /// SC-006 (wgpu): SPIR-V has no scalar bf16, so no narrow-head contraction schedule is admitted on wgpu. The
 /// narrow rows (BF16 and F16 heads, multistage narrow chains) therefore run on ROCm (and PTX in the pod batch);
 /// here the planner refuses the narrow head by name, so a narrow epilogue can never reach a wgpu kernel with its
-/// rounding dropped: `DtypeLowering` on the `bf16` result.
+/// rounding dropped: the body the planner picks reads the packed bf16 const through a two-byte bf16 param, a
+/// `ParamElement` refusal on the equation with the `bf16` result.
 #[test]
 fn a_narrow_head_is_refused_by_name_on_wgpu() {
     use poot_graph_plan::{Capability, CompileError, PlanError};
@@ -404,6 +405,14 @@ fn a_narrow_head_is_refused_by_name_on_wgpu() {
     let PlanError::Refused(refusal) = *plan else {
         panic!("a typed refusal, got {plan}");
     };
-    assert_eq!(refusal.missing, Capability::DtypeLowering);
+    assert!(
+        matches!(
+            refusal.missing,
+            Capability::ParamElement { storage, .. }
+                if storage == poot_target::BufferStorage::bf16_packed()
+        ),
+        "{:?}",
+        refusal.missing
+    );
     assert_eq!(refusal.dtypes.output, DType::BF16);
 }

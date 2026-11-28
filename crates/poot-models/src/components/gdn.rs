@@ -17,7 +17,7 @@
 //! `[head_dim, head_dim]` matrix per value head carried across steps, and the conv carries its input
 //! window ([`super::conv::causal_conv`]), so a chunk continues the previous one exactly and one token
 //! is a decode step. Every token count runs the one scan composite ([`ScanFamily::DeltaRule`], whose
-//! reference definition is the chunked form [`ops::gdn_prefill_chunked`], the UT-transform over `chunk`
+//! reference definition is the chunked form [`ops::delta_rule_chunked`], the UT-transform over `chunk`
 //! positions, the same recurrence solved in closed form); a single token is its length-1 case.
 //!
 //! A checkpoint spells the layer two ways. GGUF stores one projection per quantity and the decay
@@ -899,7 +899,7 @@ mod tests {
     /// SC-005: for each checkpoint spelling (GGUF, HF, HF with separate projections) the mixer
     /// equals the f64 recurrence at every output and every carried element, whole (a chunk and a
     /// ragged tail), split in two chunks, and token by token; and each weight changes the output.
-    /// Mutation: apply the decay after the state update instead of before (in `gated_delta_net_decode`
+    /// Mutation: apply the decay after the state update instead of before (in `delta_rule_step`
     /// and the chunked form's gate), or swap the head order in `GdnHeadOrder::expand`; each goes red.
     #[test]
     fn the_mixer_matches_the_recurrence_and_continues_across_chunks_for_every_spelling() {

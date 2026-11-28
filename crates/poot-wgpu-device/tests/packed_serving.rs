@@ -27,11 +27,7 @@ use poot_graph_ir::{
     Builder, Graph, PackedSourceName, Slot, SlotKey, StateRole, Storage, TensorType, ValueId,
 };
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
-use poot_graph_plan::{
-    CompileOptions, IndexedRows, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, IndexedRows, Target, staged::StagedProgram};
 use poot_quant::format::WeightFormat;
 use poot_quant::test_support::formats::{packed_block_formats, packed_formats};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -52,13 +48,9 @@ fn staged(g: &Graph, target: Target) -> StagedProgram {
 /// move it to the other.
 fn staged_rows(g: &Graph, target: Target, rows: Option<IndexedRows>) -> StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             indexed_rows_pin: rows,
             ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)

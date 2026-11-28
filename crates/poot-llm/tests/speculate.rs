@@ -447,7 +447,7 @@ fn the_policy_compiles_one_window_entry_per_head_and_off_compiles_none() {
     let sampled = sampled
         .prepare(&contiguous(&[
             Head::GREEDY,
-            Head::Sample(poot_graph_ir::ops::sampling::SampleSpec::draw(
+            Head::Sample(poot_blocks::sampling::SampleSpec::draw(
                 poot_graph_ir::op::SampleRule::Gumbel,
             )),
         ]))
@@ -458,7 +458,7 @@ fn the_policy_compiles_one_window_entry_per_head_and_off_compiles_none() {
         let off = off
             .prepare(&contiguous(&[
                 Head::GREEDY,
-                Head::Sample(poot_graph_ir::ops::sampling::SampleSpec::draw(
+                Head::Sample(poot_blocks::sampling::SampleSpec::draw(
                     poot_graph_ir::op::SampleRule::Gumbel,
                 )),
             ]))
@@ -771,7 +771,24 @@ fn device_driver(
     executor: Box<dyn Executor>,
     policy: DraftPolicy,
 ) -> Driver {
-    Driver::new(handle, executor, options(policy)).unwrap()
+    let driver = Driver::new(Arc::clone(&handle), executor, options(policy)).unwrap();
+    assert_runs_the_replayed_program(&driver, &handle);
+    driver
+}
+
+/// The oracle these rows replay traces the cache dtype the driver resolves (the engine default, `` exact
+/// contraction): `driver` must run both, or the replay and the device evaluate different programs (POOT-1648).
+fn assert_runs_the_replayed_program(driver: &Driver, handle: &ModelHandle) {
+    assert_eq!(
+        driver.matmul_precision(),
+        poot_graph_ir::MatmulPrecision::Exact,
+        "the replay evaluates f32 contractions"
+    );
+    assert_eq!(
+        driver.kv_dtype(),
+        KvDtype::resolve(None, handle.config().kv_dtype),
+        "the replay traces the cache dtype the driver resolves"
+    );
 }
 
 /// The first index of the largest logit, and how far it leads the runner-up.
@@ -1059,9 +1076,9 @@ fn assert_sampled_speculation_matches_the_host_replay(
 
     let mut driver = device_driver(target, executor, draft_model(draft)).serve(Layout::Contiguous);
     let mut sampler = Sampler::new(1.0, 0, 1.0, SEED);
-    let heads = [Head::Sample(
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
-    )];
+    let heads = [Head::Sample(poot_blocks::sampling::SampleSpec::draw(
+        poot_graph_ir::op::SampleRule::Gumbel,
+    ))];
     let (served, rounds) = serve(&mut driver, &PROMPT, NEW_TOKENS, &mut sampler, &heads);
     assert_eq!(
         served, reference,
@@ -1110,10 +1127,8 @@ fn assert_rows_report_why_they_did_not_speculate(choice: BackendChoice, backend:
             heads: &[
                 Head::GREEDY,
                 Head::Sample(
-                    poot_graph_ir::ops::sampling::SampleSpec::draw(
-                        poot_graph_ir::op::SampleRule::Greedy,
-                    )
-                    .adjusted(),
+                    poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy)
+                        .adjusted(),
                 ),
                 Head::Logits,
             ],
@@ -1422,9 +1437,9 @@ fn assert_sampled_prompt_lookup_matches_the_host_replay(
     };
     let mut driver = device_driver(target, executor, policy).serve(Layout::Contiguous);
     let mut sampler = Sampler::new(COLD, 0, 1.0, SEED);
-    let heads = [Head::Sample(
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
-    )];
+    let heads = [Head::Sample(poot_blocks::sampling::SampleSpec::draw(
+        poot_graph_ir::op::SampleRule::Gumbel,
+    ))];
     let (served, rounds) = serve(&mut driver, &prompt, NEW_TOKENS, &mut sampler, &heads);
     assert_eq!(
         served, reference,
@@ -1664,7 +1679,7 @@ fn assert_paged_mixed_draft_rows_match(choice: BackendChoice, backend: DeviceBac
     // Rows of different rules in one step pick on the host, from the logits entry.
     let heads = [
         Head::GREEDY,
-        Head::Sample(poot_graph_ir::ops::sampling::SampleSpec::draw(
+        Head::Sample(poot_blocks::sampling::SampleSpec::draw(
             poot_graph_ir::op::SampleRule::Gumbel,
         )),
         Head::Logits,

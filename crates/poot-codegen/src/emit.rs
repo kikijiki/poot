@@ -211,19 +211,6 @@ fn axis_index(dim: IndexAxis) -> usize {
     }
 }
 
-/// Positive finite E4M3FN value used only while generating the software encoder's exact midpoint table.
-fn positive_e4m3fn_value(bits: u8) -> f32 {
-    let exponent = (bits >> 3) & 0x0f;
-    let mantissa = bits & 0x07;
-    if exponent == 0 {
-        (mantissa as f32) * (1.0 / 512.0)
-    } else {
-        let f32_exponent = (exponent as u32 + 120) << 23;
-        let f32_mantissa = (mantissa as u32) << 20;
-        f32::from_bits(f32_exponent | f32_mantissa)
-    }
-}
-
 /// Format a constant operand, returning (text, llvm type). Floats use the LLVM hex-double form (exact).
 fn fmt_const(c: &Constant, usize_llty: &str) -> (String, String) {
     match c {

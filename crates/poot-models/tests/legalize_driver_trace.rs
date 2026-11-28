@@ -14,10 +14,7 @@ use std::num::NonZeroUsize;
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_eval::{EvalOptions, Value, eval, materialize_dense};
 use poot_graph_ir::{Slot, SlotKey, Storage, ValueId};
-use poot_graph_plan::multi_device::topology::DeviceId;
-use poot_graph_plan::staged::{
-    DevicePlacement, ExpertPlacement, Partition, StagedCompileError, TargetSet, compile_staged,
-};
+use poot_graph_plan::staged::StagedCompileError;
 use poot_graph_plan::{CompileError, CompileLimits, CompileOptions, LegalizeError, Target};
 use poot_models::model::{StepShape, StepSpec};
 use poot_models::registry::{RawConfig, Registry};
@@ -51,15 +48,7 @@ fn compile_one_device(
     graph: &poot_graph_ir::Graph,
     target: Target,
 ) -> Result<poot_graph_plan::staged::StagedProgram, StagedCompileError> {
-    compile_staged(
-        graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        &options(),
-    )
+    poot_graph_plan::test_support::compile_single(graph, target, &options())
 }
 
 struct Driver {

@@ -363,21 +363,10 @@ fn a_cap_below_the_largest_projection_splits_it_on_every_backend() {
         gpu_caps_mut(&mut target).max_buffer_bytes = cap;
         // The production entry: the embedding gather is hosted by `compile_staged` before the stage compiles,
         // so the cap binds every other constant.
-        let staged = poot_graph_plan::staged::compile_staged(
-            &graph,
-            &poot_graph_plan::staged::TargetSet::single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-                target,
-            ),
-            &poot_graph_plan::staged::Partition {
-                experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-                devices: poot_graph_plan::staged::DevicePlacement::Single(
-                    poot_graph_plan::multi_device::topology::DeviceId(0),
-                ),
-            },
-            &options(),
-        )
-        .unwrap_or_else(|e| panic!("{backend:?}: a cap of {cap} bytes over {name} ({bytes}): {e}"));
+        let staged = poot_graph_plan::test_support::compile_single(&graph, target, &options())
+            .unwrap_or_else(|e| {
+                panic!("{backend:?}: a cap of {cap} bytes over {name} ({bytes}): {e}")
+            });
         let (_, _, program) = staged.stages().next().expect("one stage");
         assert_eq!(
             staged.hosted().len(),

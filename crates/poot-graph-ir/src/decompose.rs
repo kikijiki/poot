@@ -139,16 +139,18 @@ pub fn decompose(
             };
             ops::attention_over_keys(
                 &b,
-                q,
-                keys,
-                v,
-                attrs.n_rep,
-                attrs.scale,
-                mask,
-                attrs.softcap,
-                len,
-                sinks,
-                attrs.precision,
+                ops::KeyedAttention {
+                    q,
+                    keys,
+                    v,
+                    n_rep: attrs.n_rep,
+                    scale: attrs.scale,
+                    mask,
+                    attn_logit_softcap: attrs.softcap,
+                    live_len: len,
+                    sinks,
+                    precision: attrs.precision,
+                },
             )?
         }
         OpKind::Rope { rot } => {
@@ -198,15 +200,34 @@ pub fn decompose(
                 return Ok(None);
             }
             match (attrs.family, inputs.as_slice()) {
-                (ScanFamily::DeltaRule, &[q, k, v, g, beta, s_in]) => {
-                    ops::scan_delta_rule_packed(&b, q, k, v, g, beta, s_in, attrs.chunk)?
-                }
+                (ScanFamily::DeltaRule, &[q, k, v, g, beta, s_in]) => ops::scan_delta_rule_packed(
+                    &b,
+                    ops::DeltaRuleInputs {
+                        q,
+                        k,
+                        v,
+                        g,
+                        beta,
+                        s_in,
+                    },
+                    attrs.chunk,
+                )?,
                 (ScanFamily::Kda, &[q, k, v, g, beta, s_in]) => {
                     ops::scan_kda_packed(&b, q, k, v, g, beta, s_in)?
                 }
-                (ScanFamily::Ssd, &[x, b_in, c_in, delta, a, d, h_in]) => {
-                    ops::scan_ssd_packed(&b, x, b_in, c_in, delta, a, d, h_in, attrs.chunk)?
-                }
+                (ScanFamily::Ssd, &[x, b_in, c_in, delta, a, d, h_in]) => ops::scan_ssd_packed(
+                    &b,
+                    ops::SsdInputs {
+                        x,
+                        b_in,
+                        c_in,
+                        delta,
+                        a_param: a,
+                        d_skip: d,
+                        h_in,
+                    },
+                    attrs.chunk,
+                )?,
                 _ => return Ok(None),
             }
         }

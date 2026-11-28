@@ -113,7 +113,7 @@ pub(super) fn plan(
         .collect();
     let layout = attrs
         .layout(&operand_types)
-        .map_err(|e| PlanError::BadShape(format!("scan: {e}")))?;
+        .map_err(|e| site.refuse(Capability::OpLayout(e)))?;
     let rows = layout.state_rows;
     let ScanGeometry { state_cols, split } = scan_geometry(&layout, caps).ok_or_else(|| {
         site.refuse(Capability::ScanLds {

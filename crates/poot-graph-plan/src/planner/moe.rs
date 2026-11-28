@@ -78,9 +78,11 @@ pub(super) fn plan(
             // `e` and `k` are both baked (trace-time constants); F32-only (fork c), so no `dt`/`fty`.
             let rank_shape = shape(ids[0]);
             let Some(&e) = rank_shape.last() else {
-                return Err(PlanError::BadShape(
-                    "ArgTopK rank operand needs a last (expert) axis, got a 0-D shape".into(),
-                ));
+                return Err(site.refuse(Capability::OperandRank {
+                    value: ids[0],
+                    rank: 0,
+                    min: 1,
+                }));
             };
             Planned::generated(
                 site,

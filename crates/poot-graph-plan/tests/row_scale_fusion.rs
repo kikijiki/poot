@@ -90,7 +90,7 @@ fn block(projections: usize, norm_scale: f32, scaled: bool) -> (Graph, HashMap<V
             .unwrap();
         let words = values(K * K, 3 + p as u64, 1.0)
             .into_iter()
-            .map(poot_quant::scalar::f32_to_f16)
+            .map(poot_tensor::float::f32_to_f16)
             .collect();
         inputs.insert(w.id(), Value::Host(HostTensor::f16(vec![K, K], words)));
         let w = b.transpose(w, vec![1, 0]).unwrap();

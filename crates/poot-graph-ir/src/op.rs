@@ -172,18 +172,39 @@ impl SampleRule {
     }
 }
 
+/// The integer hash `RandomUniform` and its CPU oracle both compute (murmur3's `fmix32` finalizer,
+/// mixed with the position via an odd golden-ratio multiplier): deterministic, counter-based, no RNG
+/// state. A pure `fn` (not a graph composition - `OpKind::RandomUniform` is one primitive, not built
+/// from smaller ops), so this is the one place the formula is written; the oracle's counterpart in
+/// `poot-eval` calls it by value.
+pub const fn hash32(seed: u32, idx: u32) -> u32 {
+    let mut x = seed ^ idx.wrapping_mul(0x9E3779B9);
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x85EBCA6B);
+    x ^= x >> 13;
+    x = x.wrapping_mul(0xC2B2AE35);
+    x ^= x >> 16;
+    x
+}
+
+/// The finite stand-in a caller writes for a token it excluded from the row (a guided-decoding mask).
+/// `SampleToken` flags a non-finite logit, so a masked token cannot be `-inf`; it is the lowest finite
+/// f32 instead, and the bisection floor ignores it so top-k and top-p search the real logits only.
+pub const MASKED_LOGIT: f32 = f32::MIN;
+
 /// The `RandomUniform` value at column `idx` under `seed`: `u = (2 * (hash32(seed, idx) >> 9) + 1) *
 /// 2^-24`, an exact I32->F32 conversion and a power-of-two multiply, always in `[2^-24, 1 - 2^-24]`. The
 /// one definition of the per-element noise coordinate, read by the host sampler (the device kernels and
 /// the oracle compute the same value; tier 1, ADR-0101). The coordinate is the column alone, so a seed
 /// draws the same noise whichever row of a batch it rides in.
 pub fn random_uniform_at(seed: u32, idx: u32) -> f32 {
-    let mantissa = (crate::ops::sampling::hash32(seed, idx) >> 9) as i32;
+    let mantissa = (hash32(seed, idx) >> 9) as i32;
     (2.0f32 * (mantissa as f32) + 1.0f32) * 5.9604645e-8f32
 }
 
 /// Standard Gumbel(0,1) noise from a uniform `u` in `(0, 1)`: `-ln(-ln(u))`, the scalar form of
-/// [`crate::ops::sampling::gumbel`]'s graph composition (tier 2 against a device `log`, ADR-0114).
+/// the graph composition the sampler suffix draws through (`poot_blocks::sampling::gumbel`; tier 2 against a
+/// device `log`, ADR-0114).
 pub fn gumbel_noise(u: f32) -> f32 {
     -(-u.ln()).ln()
 }
@@ -1550,7 +1571,7 @@ pub enum OpKind {
     /// draws the same noise whichever row of a batch it rides in), `u = (2 * (x >> 9) +
     /// 1) * 2^-24`: an exact I32->F32 conversion below `2^24` and a power-of-two multiply, so `u` is
     /// always in `[2^-24, 1 - 2^-24]` and a double `log` of it never diverges. See
-    /// [`crate::ops::sampling::hash32`] and [`crate::ops::sampling::random_uniform`].
+    /// [`hash32`] and [`random_uniform_at`].
     RandomUniform {
         /// The number of noise columns per seed: the last extent of the output.
         cols: usize,
@@ -1564,7 +1585,7 @@ pub enum OpKind {
     /// `!logits[i].is_finite()`, or `-1` when every logit in the row is finite; `token` is forced to `0`
     /// when `non_finite_index >= 0`, so the output is fully determined even though the driver (card
     /// 551b) never commits a faulted row's token. F32 logits only (every other dtype is a typed
-    /// `ShapeError`); see [`crate::ops::sampling::sample_head`].
+    /// `ShapeError`); see `poot_blocks::sampling::sample_head`.
     ///
     /// A primitive with a closed rule set, not a composite: its top-k and top-p floors are value-threshold
     /// bisections over the row (a data-dependent search no elementwise or last-axis reduction composition

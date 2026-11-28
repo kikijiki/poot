@@ -11,11 +11,7 @@ use std::sync::Arc;
 
 use poot_executor::{Executor, NoSync, StepInputs};
 use poot_graph_ir::{Builder, Slot, TensorType, WeightRef};
-use poot_graph_plan::{
-    CompileLimits, CompileOptions, LoraPlan, Target, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileLimits, CompileOptions, LoraPlan, Target};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_tensor::{DType, HostTensor};
@@ -232,13 +228,9 @@ fn run_projection(
         factor_dtype: poot_tensor::DType::F32,
         projections: vec![lora_target],
     };
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact)
             .with_lora(plan),

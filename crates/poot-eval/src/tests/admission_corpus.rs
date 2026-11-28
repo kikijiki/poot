@@ -33,7 +33,6 @@ use std::num::NonZeroU32;
 use poot_graph_ir::op::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_graph_ir::{BinOp, Builder, OpKind, Operand, RedOp, StateRole, TensorType, UnOp};
 
-use crate::exact_value::ExactValue;
 use crate::observer::EvalObserver;
 use crate::ops;
 use crate::{EvalError, EvalOptions, Value, eval};
@@ -139,13 +138,10 @@ fn assert_digest(label: &str, value: &Value, bits: &[u32]) {
 /// A representation-agnostic comparison of one value's published bits (ADR-0101: every element),
 /// dtype-semantic so a row's recorded digest is independent of the carrier's storage class: I32 words
 /// as `u32`, F32/BF16/F16 values widened to f32 (`to_f32` is exact) as their bits, E4M3FN as its raw
-/// bytes. Every `Value::Exact` kind too: the Spec-376 BF16 lane and the
-/// exact-I32 lane both publish `Value::Exact`, not just `Value::Host`.
+/// bytes.
 fn value_bits(value: &Value) -> Vec<u32> {
     match value {
         Value::Host(tensor) => host_bits(tensor),
-        Value::Exact(ExactValue::I32(view)) => view.i32_words().iter().map(|&i| i as u32).collect(),
-        Value::Exact(exact) => host_bits(&exact.materialize_dense()),
         other => panic!("value_bits: unexpected published carrier {other:?}"),
     }
 }
@@ -685,10 +681,10 @@ fn resume_appends_a_greedy_sample_head_and_keeps_state_unchanged() {
         .unwrap();
 
     let resumed = Builder::resume(g, poot_graph_ir::TraceLimits::for_tests()).unwrap();
-    let head = poot_graph_ir::ops::sampling::sample_head(
+    let head = poot_blocks::sampling::sample_head(
         &resumed.builder,
         resumed.outputs.result,
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy),
         None,
     )
     .unwrap();
@@ -957,22 +953,14 @@ fn cast_bf16_to_e4m3fn_evaluates_a_walk_published_bf16() {
 // ---------------------------------------------------------------------------------------------
 // SC-001's own named row: the BF16/F16 dtype tuples `infer` admits for
 // the families found reading a narrowed operand's empty `data` directly (`Gather` x2,
-// `IndexedMatMul`, `Reshape`), plus the Spec-376 BF16 admission table's own
-// `Gather` row (`resolve::classify`), whose mutation this file did not reach before (every row
-// above binds a plain F32 table, never a BF16 one).
+// `IndexedMatMul`, `Reshape`).
 // ---------------------------------------------------------------------------------------------
 
-/// SC-001's named row. Mutation: disable the `Gather` arm in `resolve::classify` (the card's own
-/// named mutation - comment out its match arm, since a `-D dead-code`-clean literal deletion needs
-/// the same no-op edit); the BF16-table/I32-index row below still evaluates (the I32-index Gather
-/// fallback made robust to a narrowed table), but publishes
-/// `Value::Host` instead of the Spec-376 lane's `Value::Exact(ExactValue::Bf16(_))` - a different
-/// carrier for the same bits, so the `matches!` assertion goes red even though the bits agree.
+/// SC-001's named row. Mutation: in `ops::gather::gather_host` widen a `HostData::Half` table to F32 words
+/// before gathering; the BF16-table row publishes the wrong dtype and goes red.
 #[test]
 fn every_infer_admitted_pair_evaluates() {
-    // Spec-376 lane: a BF16 table (narrowed at bind time from a plain f32 const)
-    // gathered by I32 ids matches `resolve::classify`'s `Gather` row and publishes the exact
-    // Bf16 carrier, never a materialized `Dense` fallback.
+    // A BF16 table gathered by I32 ids publishes BF16 words, never a widened F32 tensor.
     let b = Builder::for_tests();
     let table = b
         .constant("table", TensorType::new(vec![3, 2], DType::BF16))
@@ -990,8 +978,8 @@ fn every_infer_admitted_pair_evaluates() {
     let out =
         eval_every_combination("gather bf16 table, i32 index (spec-376)", &g, &inputs).unwrap();
     assert!(
-        matches!(out, Value::Exact(ExactValue::Bf16(_))),
-        "expected the Spec-376 exact Bf16 carrier, got {out:?}"
+        matches!(&out, Value::Host(t) if t.dtype() == DType::BF16),
+        "expected BF16 words, got {out:?}"
     );
     assert_eq!(
         value_bits(&out),
@@ -1003,9 +991,7 @@ fn every_infer_admitted_pair_evaluates() {
         ]
     );
 
-    // Probe: an F16 table (never in the Spec-376 admission table, which only matches
-    // BF16) gathered by I32 ids falls to the dense `Value::Host` arm of `walk::evaluate_gather`
-    // (`ops::gather::gather` over its f32 lane), which must decode through `to_f32` too.
+    // Probe: an F16 table gathered by I32 ids reads its own words too.
     let b = Builder::for_tests();
     let table = b
         .constant("table", TensorType::new(vec![3, 2], DType::F16))
@@ -1027,7 +1013,7 @@ fn every_infer_admitted_pair_evaluates() {
     assert!(t.numel() > 0, "published an empty payload");
     assert_eq!(t.to_f32().unwrap().as_ref(), &[5.0, 6.0, 1.0, 2.0]);
 
-    // Probe: `IndexedMatMul` has no Spec-376 row either, so an F32 activation times a
+    // Probe: `IndexedMatMul` of an F32 activation and a
     // BF16 weight must decode the weight through `to_f32` in `ops::contraction::indexed_matmul`.
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![1, 2])).unwrap();
@@ -1223,7 +1209,7 @@ fn movement_ops_match_the_literal_index_permutation_on_every_t_copy_lane() {
     fn tagged_e4m3(shape: Vec<usize>) -> HostTensor {
         let n: usize = shape.iter().product();
         // Every byte 0..=0x7d decodes to a distinct finite value and round-trips through
-        // `encode_e4m3fn` (card 555's own `encode_specials_boundaries_and_all_halfway_ties`), so a
+        // `f32_to_e4m3fn` (card 555's own `encode_specials_boundaries_and_all_halfway_ties`), so a
         // literal byte tag survives the carrier's own codec unchanged.
         crate::fp8::e4m3fn_tensor(shape, (0..n).map(|i| (i % 0x7e) as u8).collect()).unwrap()
     }
@@ -1582,4 +1568,86 @@ fn scatter_update_dynamic_update_slice_indexed_matmul_arg_top_k_route_through_in
         };
         assert_eq!(fault.kind, IndexFaultKind::NotIntegral);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// BF16 movement (POOT-1242 SC-003): every composition of BF16 Transpose, Reshape and Gather, and the
+// reads of a permuted operand, publishes the bits recorded before the strided carrier replaced the
+// separate BF16 word view.
+// ---------------------------------------------------------------------------------------------
+
+/// `[2, 3, 4]` BF16 words with 24 distinct values, so a wrong stride on any axis moves a bit.
+fn bf16_ramp() -> HostTensor {
+    let values: Vec<f32> = (1..=24).map(|v| v as f32).collect();
+    bf16_host(vec![2, 3, 4], &values)
+}
+
+/// One BF16 movement row over [`bf16_ramp`]: `build` traces it from the table.
+fn bf16_movement_row(
+    label: &str,
+    build: impl Fn(&Builder, poot_graph_ir::Traced) -> poot_graph_ir::Traced,
+) -> Value {
+    let b = Builder::for_tests();
+    let table = b
+        .constant("table", TensorType::new(vec![2, 3, 4], DType::BF16))
+        .unwrap();
+    let out = build(&b, table);
+    let g = b.finish(out).unwrap();
+    eval_every_combination(label, &g, &dense_inputs([(table.id(), bf16_ramp())])).unwrap()
+}
+
+/// Mutation: in the strided half-word carrier read the physical word at the logical index (ignore the
+/// strides); every row that reads a permuted operand publishes different bits.
+#[test]
+fn bf16_movement_publishes_the_recorded_bits() {
+    bf16_movement_row("bf16 transpose", |b, t| {
+        b.transpose(t, vec![2, 0, 1]).unwrap()
+    });
+    bf16_movement_row("bf16 transpose twice", |b, t| {
+        let once = b.transpose(t, vec![2, 0, 1]).unwrap();
+        b.transpose(once, vec![0, 2, 1]).unwrap()
+    });
+    bf16_movement_row("bf16 reshape", |b, t| b.reshape(t, vec![4, 6]).unwrap());
+    bf16_movement_row("bf16 reshape then transpose", |b, t| {
+        let flat = b.reshape(t, vec![4, 6]).unwrap();
+        b.transpose(flat, vec![1, 0]).unwrap()
+    });
+    for (label, axis) in [
+        ("bf16 gather of a transpose, axis 0", 0),
+        ("bf16 gather of a transpose, axis 1", 1),
+    ] {
+        bf16_movement_row(label, |b, t| {
+            let turned = b.transpose(t, vec![1, 2, 0]).unwrap();
+            let ids = b.iota_i32(2).unwrap();
+            b.gather(turned, axis, ids).unwrap()
+        });
+    }
+    bf16_movement_row("bf16 slice of a transpose", |b, t| {
+        let turned = b.transpose(t, vec![2, 1, 0]).unwrap();
+        b.slice(turned, 1, 1, 3).unwrap()
+    });
+    bf16_movement_row("bf16 concat of transposes", |b, t| {
+        let turned = b.transpose(t, vec![1, 0, 2]).unwrap();
+        b.concat(0, &[turned, turned]).unwrap()
+    });
+    bf16_movement_row("bf16 cast of a transpose", |b, t| {
+        let turned = b.transpose(t, vec![2, 1, 0]).unwrap();
+        b.cast(turned, DType::F32).unwrap()
+    });
+
+    // A mixed MatMul reading a permuted BF16 weight.
+    let b = Builder::for_tests();
+    let x = b.constant("x", TensorType::f32(vec![1, 3])).unwrap();
+    let w = b
+        .constant("w", TensorType::new(vec![4, 3], DType::BF16))
+        .unwrap();
+    let turned = b.transpose(w, vec![1, 0]).unwrap();
+    let out = b.matmul(x, turned).unwrap();
+    let g = b.finish(out).unwrap();
+    let weight: Vec<f32> = (1..=12).map(|v| v as f32).collect();
+    let inputs = dense_inputs([
+        (x.id(), HostTensor::f32(vec![1, 3], vec![1.0, 10.0, 100.0])),
+        (w.id(), bf16_host(vec![4, 3], &weight)),
+    ]);
+    eval_every_combination("bf16 matmul by a transposed weight", &g, &inputs).unwrap();
 }

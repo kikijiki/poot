@@ -815,7 +815,24 @@ fn handle_of(case: &Case, name: &str) -> (Arc<ModelHandle>, poot_test_util::Uniq
 }
 
 fn driver_of(handle: &Arc<ModelHandle>, executor: Box<dyn poot_executor::Executor>) -> Driver {
-    Driver::new(Arc::clone(handle), executor, options()).unwrap()
+    let driver = Driver::new(Arc::clone(handle), executor, options()).unwrap();
+    assert_runs_the_replayed_program(&driver, handle);
+    driver
+}
+
+/// The oracle these rows replay traces the cache dtype the driver resolves (the engine default, `` exact
+/// contraction): `driver` must run both, or the replay and the device evaluate different programs (POOT-1648).
+fn assert_runs_the_replayed_program(driver: &Driver, handle: &ModelHandle) {
+    assert_eq!(
+        driver.matmul_precision(),
+        poot_graph_ir::MatmulPrecision::Exact,
+        "the replay evaluates f32 contractions"
+    );
+    assert_eq!(
+        driver.kv_dtype(),
+        KvDtype::resolve(None, handle.config().kv_dtype),
+        "the replay traces the cache dtype the driver resolves"
+    );
 }
 
 fn beam_or_panic<S: State>(driver: &mut Driver<S>, request: BeamRequest) -> Vec<Beam> {

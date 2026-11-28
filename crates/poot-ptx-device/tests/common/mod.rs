@@ -24,11 +24,7 @@ use poot_executor::{Device, EntryId, ExecutableId, Executor, NoSync, StepInputs}
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Graph, PackedSourceName, Storage, ValueId};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_ptx_device::PtxDevice;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -46,13 +42,9 @@ pub(crate) fn staged_program_rows(
     rows: Option<poot_graph_plan::IndexedRows>,
 ) -> StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             indexed_rows_pin: rows,
             ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
@@ -142,9 +134,6 @@ fn const_store(g: &Graph, inputs: &HashMap<ValueId, Value>) -> WeightStore {
                             .unwrap_or_else(|e| panic!("{key}: {e}"));
                     }
                 }
-            }
-            other => {
-                panic!("{name}: const value kind {other:?} is not supported by this test helper")
             }
         }
     }

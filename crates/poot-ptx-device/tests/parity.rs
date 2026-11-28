@@ -37,7 +37,7 @@ fn checkpoint_orientation_projection_matches_the_oracle_on_ptx() {
 /// projection and a head over BF16 tables) at one row (the decode GEMV) and at 64 (the tiled schedules), compiled
 /// with the narrowing declared, match the CPU oracle of the declared graph: the weight the device stages is the one
 /// the oracle rounds, whichever schedule reads it. Owed a pod run (POOT-1478); the wgpu, Vulkan and ROCm rows hold the fixtures.
-/// Mutation: in `Bf16Equation::WeightMatMul` (poot-eval) read the weight unrounded; the oracle skips the weight's
+/// Mutation: in `walk::evaluate_bf16_weight_matmul` (poot-eval) read the weight unrounded; the oracle skips the weight's
 /// rounding and the subnormal fixture goes red.
 #[test]
 fn a_narrowed_bf16_weight_matches_the_declared_oracle_on_ptx() {
@@ -80,10 +80,10 @@ fn bf16_grouped_projection_matches_the_oracle_on_ptx() {
 }
 
 /// Card 736: the ALiBi attention BLOOM and MPT trace (`alibi_mask_from_pos` over a
-/// `ComputedConst::AlibiSlopes` of 6 heads, decode at three positions and a 4-token prefill), compiled for
+/// the `AlibiSlopes` constant of 6 heads, decode at three positions and a 4-token prefill), compiled for
 /// PTX, matches `eval(g)` at every replayed step (ADR-0101 tier 1) AND an f64 reference that writes the
 /// published slopes out as literals (tier 2), so a slope formula both the oracle and the device read from
-/// the same constant cannot hide. Mutation: in `ComputedConst::tensor` return zero slopes (or drop the
+/// the same constant cannot hide. Mutation: in `AlibiSlopes`'s `values` (poot-blocks) return zero slopes (or drop the
 /// odd-index series of the second half); the reference comparison goes red.
 #[test]
 fn alibi_slopes_attention_matches_the_oracle_and_the_reference_on_ptx() {

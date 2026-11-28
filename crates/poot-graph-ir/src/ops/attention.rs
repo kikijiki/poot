@@ -42,7 +42,7 @@ pub fn repeat_kv_tiled(b: &Builder, k: Traced, n_rep: usize) -> Result<Traced, B
 /// is the fusion of this chain.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
+    reason = "the attention tracer vocabulary: q, k, v and the additive mask in the op's own order, then `n_rep` (usize), `scale` (f32) and the sinks; no two adjacent arguments share a type except the graph values, which the shape rule checks, and a parameter struct would only rename the same eight names at every model call site (the keyed composite they all share is `KeyedAttention`)"
 )]
 pub fn attention_masked_sinks(
     b: &Builder,
@@ -56,16 +56,18 @@ pub fn attention_masked_sinks(
 ) -> Result<Traced, BuilderError> {
     attention_over_keys(
         b,
-        q,
-        AttentionKeys::Single(k),
-        v,
-        n_rep,
-        scale,
-        mask,
-        None,
-        None,
-        Some(sinks),
-        OperandPrecision::Exact,
+        KeyedAttention {
+            q,
+            keys: AttentionKeys::Single(k),
+            v,
+            n_rep,
+            scale,
+            mask,
+            attn_logit_softcap: None,
+            live_len: None,
+            sinks: Some(sinks),
+            precision: OperandPrecision::Exact,
+        },
     )
 }
 
@@ -140,7 +142,7 @@ pub fn attention_masked(
 /// across tracing, the oracle and every lowering.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
+    reason = "the attention tracer vocabulary: q, k, v and the additive mask in the op's own order, then `n_rep` (usize), `scale` (f32) and the optional softcap (Option<f32>); the scalars are of distinct types, and a parameter struct would only rename the same eight names at every model, test and parity call site (the keyed composite they all share is `KeyedAttention`)"
 )]
 pub fn attention_masked_softcap(
     b: &Builder,
@@ -154,16 +156,18 @@ pub fn attention_masked_softcap(
 ) -> Result<Traced, BuilderError> {
     attention_over_keys(
         b,
-        q,
-        AttentionKeys::Single(k),
-        v,
-        n_rep,
-        scale,
-        mask,
-        attn_logit_softcap,
-        None,
-        None,
-        OperandPrecision::Exact,
+        KeyedAttention {
+            q,
+            keys: AttentionKeys::Single(k),
+            v,
+            n_rep,
+            scale,
+            mask,
+            attn_logit_softcap,
+            live_len: None,
+            sinks: None,
+            precision: OperandPrecision::Exact,
+        },
     )
 }
 
@@ -246,7 +250,7 @@ pub struct LiveAttention {
 /// nothing through the validation channel and the graph reads a valid in-range fallback.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
+    reason = "`attention_masked_softcap`'s arguments with the key layout and the live-length operand; the same tracer vocabulary, the only graph-value positions that could swap (`mask`, `len`) differ in rank and dtype and the shape rule rejects a swap; the keyed composite they feed is `KeyedAttention`"
 )]
 pub fn attention_live(
     b: &Builder,
@@ -265,21 +269,43 @@ pub fn attention_live(
     let live_len = b.binary_scalar(BinOp::Add, guard.guarded, Scalar::I32(1))?;
     let out = attention_over_keys(
         b,
-        q,
-        keys,
-        v,
-        n_rep,
-        scale,
-        mask,
-        attn_logit_softcap,
-        Some(live_len),
-        None,
-        OperandPrecision::Exact,
+        KeyedAttention {
+            q,
+            keys,
+            v,
+            n_rep,
+            scale,
+            mask,
+            attn_logit_softcap,
+            live_len: Some(live_len),
+            sinks: None,
+            precision: OperandPrecision::Exact,
+        },
     )?;
     Ok(LiveAttention {
         out,
         witness: guard.witness,
     })
+}
+
+/// The operands and attributes of one [`attention_over_keys`] composite, named: `live_len` and `sinks` are both
+/// optional graph values, so a positional call cannot tell them apart.
+pub(crate) struct KeyedAttention {
+    pub(crate) q: Traced,
+    pub(crate) keys: AttentionKeys,
+    pub(crate) v: Traced,
+    /// Query heads per key/value head (`Hq / Hkv`).
+    pub(crate) n_rep: usize,
+    /// Multiplier on the `Q K^T` scores.
+    pub(crate) scale: f32,
+    pub(crate) mask: Traced,
+    /// `Some(c)` applies `c * tanh(scores / c)` to the scaled scores before the mask.
+    pub(crate) attn_logit_softcap: Option<f32>,
+    /// `Some(len [B])` bounds the keys each batch row reads; `None` visits every key.
+    pub(crate) live_len: Option<Traced>,
+    /// The per-head sink logits `[Hq]`, when the softmax carries them.
+    pub(crate) sinks: Option<Traced>,
+    pub(crate) precision: OperandPrecision,
 }
 
 /// The one attention definition behind [`attention_masked_softcap`] and [`attention_live`], and the
@@ -290,23 +316,22 @@ pub fn attention_live(
 /// inactive K and V rows are *selected* to zero before either matmul (a float `Select`, never a multiplication
 /// by zero, so a NaN there cannot survive) and inactive scores are selected to `-inf` after the mask is
 /// added, so inactive positions weigh exactly zero. Both parts of a split key are guarded.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
-)]
 pub(crate) fn attention_over_keys(
     b: &Builder,
-    q: Traced,
-    keys: AttentionKeys,
-    v: Traced,
-    n_rep: usize,
-    scale: f32,
-    mask: Traced,
-    attn_logit_softcap: Option<f32>,
-    live_len: Option<Traced>,
-    sinks: Option<Traced>,
-    precision: OperandPrecision,
+    attention: KeyedAttention,
 ) -> Result<Traced, BuilderError> {
+    let KeyedAttention {
+        q,
+        keys,
+        v,
+        n_rep,
+        scale,
+        mask,
+        attn_logit_softcap,
+        live_len,
+        sinks,
+        precision,
+    } = attention;
     let live = match live_len {
         Some(len) => {
             let v_type = b.aval(v)?;

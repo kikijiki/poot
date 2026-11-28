@@ -37,7 +37,9 @@ fn is_test_path(path: &Path) -> bool {
             c.as_os_str().to_str(),
             Some("tests" | "benches" | "target" | ".patched" | "test_support")
         )
-    }) || text.contains("poot-executor-parity")
+    }) || ["poot-executor-parity", "poot-model-rows"]
+        .iter()
+        .any(|harness| text.contains(harness))
         || path
             .file_name()
             .and_then(|name| name.to_str())

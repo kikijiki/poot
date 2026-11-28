@@ -16,9 +16,7 @@ use poot_graph_ir::{
 };
 use poot_graph_plan::{
     CompileError, CompileOptions, PlanError, Target, device_validation::DeviceWitnessRejection,
-    multi_device::topology::DeviceId, staged::DevicePlacement, staged::ExpertPlacement,
-    staged::Partition, staged::StagedCompileError, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
+    staged::StagedCompileError, staged::StagedProgram,
 };
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -34,13 +32,9 @@ fn gpu_lock() -> std::sync::MutexGuard<'static, ()> {
 /// file's other migrated helpers, this one must NOT route through a `with_validations(Vec::new())`
 /// type-coercion step, which would silently strip the very validations under test) for `target`.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -371,13 +365,9 @@ fn wgpu_validation_prefill_refuses_noncanonical_witness_at_compile_staged() {
         &[(ValidationId(27), "float-difference", noncanonical)],
     )
     .unwrap();
-    let error = compile_staged(
+    let error = poot_graph_plan::test_support::compile_single(
         &rejected,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -655,13 +645,9 @@ fn wgpu_live_attention_two_byte_branches_are_a_typed_refusal() {
             dtype,
         };
         let built = fixture.build(true);
-        let refused = compile_staged(
+        let refused = poot_graph_plan::test_support::compile_single(
             &built.graph,
-            &TargetSet::single(DeviceId(0), target),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            target,
             &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         );

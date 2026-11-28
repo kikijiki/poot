@@ -465,7 +465,7 @@ fn bf16_experts(m: usize, checkpoint_order: bool, gate: bool) -> Graph {
 /// Mutations: restore the all-f32 operand check in `indexed_matmul_lowers` (`predicates.rs`) and every row is
 /// refused (`Refused { op: IndexedMatMul, dtypes: [F32, BF16, I32], missing: DtypeLowering }`); drop the indexed
 /// arm of `packed_bf16_reader` (`dtype_widen.rs`) and the AMD and NVPTX consts upload native BF16, which
-/// `check_bf16_const_reads` refuses against the packed-lane body.
+/// `check_param_elements` refuses against the packed-lane body.
 #[test]
 fn a_bf16_expert_stack_plans_the_packed_lane_without_a_widened_copy() {
     for backend in backends() {

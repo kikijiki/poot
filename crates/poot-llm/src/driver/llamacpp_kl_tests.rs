@@ -12,6 +12,16 @@
 //!
 //! Small models only (a 0.5B Q8_0 and Q4_K_M GGUF); a 20B+ checkpoint never runs locally.
 //!
+//! What the rows run (POOT-1648). A row that scores a device against llama.cpp gates the production
+//! configuration: the engine's default `MatmulPrecision` (`Narrow`, f16 contraction operands) and its default
+//! KV cache dtype (f16, which is llama.cpp's own default cache type), through [`TeacherForced::new`]. The reference
+//! is llama.cpp's real run, whose f16 and quantized contractions round their activations too, so the production
+//! program is the right one to hold to it; compiling it exact over an f32 cache would measure a program poot
+//! does not serve. A row that claims a noise floor or an exactness bound against the CPU oracle, which evaluates
+//! the graph as traced (f32 activations, f32 cache), is another kind: it names `MatmulPrecision::Exact` and
+//! `KvDtype::F32` ([`TeacherForced::with_kv_dtype`]) and asserts that its program holds no narrowed operation
+//! (`phi_4_mini_short_window_rocm_matches_the_cpu_oracle`).
+//!
 //! Layout of the reference file (llama.cpp `tools/perplexity/perplexity.cpp`, `perplexity()` and
 //! `kl_divergence()`): the magic `_logits_`; `n_ctx`, `n_vocab` and `n_chunk` as little-endian 32-bit
 //! integers; the `n_chunk * n_ctx` tokens as 32-bit integers; then, for each chunk, one record for each of
@@ -26,16 +36,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use poot_executor::{EntryId, ExecutableId, Executor, StateScope};
+use poot_executor_parity::token_step::Step;
 use poot_graph_ir::Graph;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, WeightFormats, bind_packed_weights,
     multi_device::topology::DeviceId,
-    staged::{
-        DevicePlacement, ExpertPlacement, Partition, StagedProgram, TargetSet, compile_staged,
-    },
+    staged::{StagedProgram, TargetSet},
 };
 use poot_models::model::{KvDtype, LogitRows, StepShape, StepSpec};
-use poot_models::test_support::weight_map::Step;
 
 use super::{BackendChoice, ModelHandle, open_executor, serving_trace_limits};
 
@@ -403,13 +411,11 @@ pub(super) struct TeacherForced {
 
 /// The teacher-forced prefill `graph` compiled for `targets` under `options`.
 fn compile_window(graph: &Graph, targets: &TargetSet, options: &CompileOptions) -> StagedProgram {
-    compile_staged(
+    poot_graph_plan::test_support::compile_on(
         graph,
         targets,
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        DeviceId(0),
+        poot_graph_plan::staged::ExpertPlacement::AllResident,
         options,
     )
     .expect("compile the teacher-forced prefill")
@@ -1034,9 +1040,9 @@ mod checkpoint_rows {
     use poot_load::gguf::GgufIndex;
     use poot_models::registry::Registry;
     use poot_quant::StoredBytes;
-    use poot_quant::scalar::f32_to_f16;
     use poot_runtime_common::DeviceBackend;
     use poot_tensor::float::f16_to_f32;
+    use poot_tensor::float::f32_to_f16;
 
     /// What poot measured against llama.cpp `d812350` on the wgpu device (RADV, Strix Halo), over [`CORPUS`]
     /// (315 scored positions), compared over the tokens the reference file represents (see

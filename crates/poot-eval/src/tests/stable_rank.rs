@@ -73,7 +73,7 @@ fn chain_ranks(scores: &[Vec<f32>], eligible: Option<&[Vec<f32>]>) -> Vec<Vec<f3
 }
 
 /// The composite equals the plain sort and the primitive chain on every row, bit for bit (design section 5:
-/// the oracle evaluates the decomposition). Mutations in `ops/moe.rs`: the tie-break `j <= i` for `j < i`
+/// the oracle evaluates the decomposition). Mutations in `ops/rank.rs`: the tie-break `j <= i` for `j < i`
 /// (higher index first on equal scores), or no `-0` equality (drop the canonicalization).
 #[test]
 fn the_definition_ranks_what_the_plain_sort_ranks() {
@@ -102,7 +102,7 @@ fn the_masked_definition_ranks_the_eligible_class_first() {
     assert_eq!(chain_ranks(&scores, Some(&masks)), got);
 }
 
-/// Eligibility is a class: a value of 0.5 is not eligible, 2.0 is, and NaN is not. Mutation in `ops/moe.rs`:
+/// Eligibility is a class: a value of 0.5 is not eligible, 2.0 is, and NaN is not. Mutation in `ops/rank.rs`:
 /// drop the `Ge(eligible, 1.0)` so the operand's value is read as a number.
 #[test]
 fn eligibility_is_the_class_eligible_at_least_one() {

@@ -1,4 +1,4 @@
-//! ALiBi attention over [`ComputedConst::AlibiSlopes`]: the graph BLOOM and MPT trace (the in-graph
+//! ALiBi attention over the [`AlibiSlopes`] computed constant: the graph BLOOM and MPT trace (the in-graph
 //! `alibi_mask_from_pos` over a computed slope constant, then masked attention), run on a device
 //! for a head count that is not a power of two (so the slope series' second half is exercised).
 //!
@@ -6,8 +6,9 @@
 //! slopes are written out as literals, so a wrong slope formula or zero slopes disagree with the
 //! device output even though a device and the oracle both read the same constant.
 
+use poot_blocks::alibi::AlibiSlopes;
 use poot_graph_ir::ops::{alibi_mask_from_pos, attention_masked};
-use poot_graph_ir::{Builder, ComputedConst, Graph, IndexRange, Slot, TensorType};
+use poot_graph_ir::{Builder, Graph, IndexRange, Slot, TensorType};
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor};
 
@@ -41,9 +42,7 @@ fn graph(tokens: usize) -> Graph {
             IndexRange::below(CAP).expect("a nonempty cache"),
         )
         .unwrap();
-    let slopes = b
-        .computed(ComputedConst::AlibiSlopes { heads: HEADS })
-        .unwrap();
+    let slopes = b.computed(AlibiSlopes { heads: HEADS }.constant()).unwrap();
     let mask = alibi_mask_from_pos(&b, pos, CAP, None, slopes, HEADS).unwrap();
     let y = attention_masked(&b, q, k, v, 1, 1.0 / (D as f32).sqrt(), mask).unwrap();
     b.finish(y).unwrap()

@@ -13,10 +13,10 @@ use poot_executor::Engine;
 use poot_graph_ir::{Slot, SlotKey};
 use poot_npu::{VpuConfig, VpuDevice};
 use poot_quant::StoredBytes;
-use poot_quant::scalar::f32_to_f16;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
+use poot_tensor::float::f32_to_f16;
 use poot_tensor::{DType, HostTensor};
 
 /// The held lock and an engine over the NPU. The lock is released when this drops.
@@ -147,18 +147,11 @@ pub(crate) fn refusal_of(
     graph: poot_graph_ir::Graph,
     target: poot_graph_plan::Target,
 ) -> poot_graph_plan::Refusal {
-    use poot_graph_plan::multi_device::topology::DeviceId;
-    use poot_graph_plan::staged::{
-        DevicePlacement, ExpertPlacement, Partition, StagedCompileError, TargetSet, compile_staged,
-    };
+    use poot_graph_plan::staged::StagedCompileError;
     use poot_graph_plan::{CompileError, CompileLimits, CompileOptions, PlanError};
-    let Err(error) = compile_staged(
+    let Err(error) = poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             npu: Some(poot_npu::npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)

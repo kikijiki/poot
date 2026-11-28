@@ -103,7 +103,7 @@ pub(crate) fn attention_fixture(
             vec![1, hkv, lk, d],
             centered(seed, n, kv_scale)
                 .into_iter()
-                .map(poot_quant::scalar::f32_to_f16)
+                .map(poot_tensor::float::f32_to_f16)
                 .collect::<Vec<u16>>(),
         )
     };

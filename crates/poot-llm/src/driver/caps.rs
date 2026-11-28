@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 
-use poot_graph_ir::ops::sampling::{Adjust, SampleSpec};
+use poot_blocks::sampling::{Adjust, SampleSpec};
 use poot_models::io::{InputId, InputSet, RequestInputs};
 use poot_models::model::{KvLayout, LogitRows, StepShape};
 

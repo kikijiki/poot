@@ -16,6 +16,7 @@ sidebar_position: 3
 | Crate                            | Role                                                             |
 | -------------------------------- | ---------------------------------------------------------------- |
 | `poot-graph-ir`                  | `Builder`, `ops::*`, `Graph`                                     |
+| `poot-blocks`                    | Blocks shared below the models: MoE, sampler suffix, ALiBi slopes |
 | `poot-eval`                      | CPU oracle: `eval(&graph, &inputs, EvalOptions) -> Evaluation`   |
 | `poot-executor`                  | Executor contract: `Engine<D>` over a per-backend `Device` trait |
 | `poot-wgpu-device`               | wgpu/Vulkan: `WgpuDevice`, the contract's wgpu `Device`          |
@@ -92,7 +93,7 @@ let program = compile(&g, &target, &CompileOptions::new(CompileLimits::STANDARD)
 
 | Limit                | Error                                                  |
 | -------------------- | ------------------------------------------------------ |
-| A graph              | `CompileError::Expansion`                              |
+| A graph              | `CompileError::Admission(AdmissionError::Expansion)`   |
 | A kernel body        | a planner refusal carrying `KernelGenError::BodyLimit` |
 | An oversize artifact | a load error                                           |
 

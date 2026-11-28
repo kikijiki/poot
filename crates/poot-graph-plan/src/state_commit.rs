@@ -1,11 +1,11 @@
 //! Backend-neutral planning for native captured-state commit.
 //!
 //! A graph state transition is simultaneous assignment. Native executors may donate a state input buffer to
-//! its producing equation only when overwriting that input cannot change any later graph read, the primary
-//! output, or another state source. Every remaining non-identity edge is committed by the backend through a
+//! its producing equation only when overwriting that input cannot change any later graph read, any value the
+//! caller observes (the primary output, a validation witness or an export), or another state source. Every remaining non-identity edge is committed by the backend through a
 //! two-phase device copy after equation execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::{Graph, OpKind, Operand, ValueId, ValueTable};
 
@@ -95,10 +95,12 @@ fn check_state_shapes(g: &Graph) -> Result<(), PlanError> {
         let input = g.aval(state_input);
         let output = g.aval(state_output);
         if input.shape != output.shape || input.dtype != output.dtype {
-            return Err(PlanError::BadShape(format!(
-                "state {state_input} <- {state_output} has mismatched types: {:?} {:?} <- {:?} {:?}",
-                input.shape, input.dtype, output.shape, output.dtype
-            )));
+            return Err(PlanError::StateShape {
+                state_input,
+                state_output,
+                input: Box::new(input.clone()),
+                output: Box::new(output.clone()),
+            });
         }
     }
     Ok(())
@@ -121,6 +123,10 @@ fn commit_from_roots(
     }
 
     let output_root = roots[g.result()];
+    // Everything read after the equations: the epilogue reads each by a whole buffer, so none may be the
+    // bytes a donation overwrites.
+    let observed_roots: HashSet<ValueId> =
+        g.observable_values().map(|value| roots[value]).collect();
     let mut result = StateCommitPlan::default();
     for (edge_idx, ((state_input, state_output), &state_root)) in
         g.state().zip(&state_roots).enumerate()
@@ -141,7 +147,7 @@ fn commit_from_roots(
                 .iter()
                 .enumerate()
                 .all(|(other_idx, &root)| other_idx == edge_idx || root != state_input);
-            let input_is_not_primary_output = output_root != state_input;
+            let input_is_not_observed = !observed_roots.contains(&state_input);
             let input_dead_after_update = g.eqns()[producer_idx + 1..].iter().all(|eqn| {
                 value_ids(eqn)
                     .into_iter()
@@ -152,7 +158,7 @@ fn commit_from_roots(
                 && independent_update_inputs
                 && unique_state_source
                 && input_is_not_another_state_source
-                && input_is_not_primary_output
+                && input_is_not_observed
                 && input_dead_after_update
         });
 

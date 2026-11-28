@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use poot_l0_runtime::{GraphDirection, GraphIr, GraphPrecision, L0Context, L0Error};
-use poot_quant::scalar::f32_to_f16;
+use poot_tensor::float::f32_to_f16;
 
 const N: usize = 16;
 

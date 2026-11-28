@@ -18,7 +18,9 @@ out-of-line modules it declares, an item gated by `feature = "test-support"` (PO
 for test-only API that needs private state), and every `tests/`, `examples/` and `benches/` target, `#[ignore]`d
 tests included. A crate that every workspace dependent takes only as a dev-dependency (`poot-test-util`, the
 parity fixtures) is test infrastructure: its own source is test code for the crates it references, and a test
-that uses one of its items keeps that item alive.
+that uses one of its items keeps that item alive. A product crate that no other member links yet looks the same
+from its edges, so it says what it is in its manifest (`[package.metadata.dead-pub] product = true`): its
+references then count as production, and its own items are held to the same rule as any product's.
 
 Every other reference counts: a crate's non-test code, its `src/bin`, a build script, or another production
 crate. The scan is name based: a name shared with another item reads as used, so it can miss a dead item but
@@ -579,13 +581,15 @@ class Graph:
     # (dependent, dependency) -> the kinds of the edge that count as production: "normal" or "build". A dev
     # edge, and an optional dependency only a `test-support` feature enables, are test edges and are absent.
     production_edges: set[tuple[str, str]]
+    # Members whose manifest declares them products, whatever their dependents take them as.
+    products: set[str]
 
     def dev_only(self) -> set[str]:
         """Test infrastructure: crates with workspace dependents that no production crate takes as a normal or
-        build dependency. A dev-only crate's own normal edges do not make its dependencies production (the
+        build dependency, declared products aside. A dev-only crate's own normal edges do not make its dependencies production (the
         greatest fixpoint: `poot-executor-parity` is dev-only and so is the `poot-test-util` it depends on)."""
         dependents = {d for deps in self.direct.values() for d in deps if d in self.direct}
-        dev = set(dependents)
+        dev = dependents - self.products
         changed = True
         while changed:
             changed = False
@@ -607,10 +611,13 @@ def cargo_metadata_graph(root: Path) -> Graph:
     names = {pkg["name"] for pkg in packages}
     direct: dict[str, set[str]] = {}
     production: set[tuple[str, str]] = set()
+    products: set[str] = set()
     for pkg in packages:
         name = pkg["name"]
         features: dict[str, list[str]] = pkg["features"]
         direct[name] = {dep["name"] for dep in pkg["dependencies"]}
+        if ((pkg["metadata"] or {}).get("dead-pub") or {}).get("product"):
+            products.add(name)
         for dep in pkg["dependencies"]:
             if dep["kind"] == "dev" or dep["name"] not in names or dep["name"] == name:
                 continue
@@ -618,7 +625,7 @@ def cargo_metadata_graph(root: Path) -> Graph:
             if dep["optional"] and optional_only_for_test_support(features, alias):
                 continue
             production.add((name, dep["name"]))
-    return Graph(direct, production)
+    return Graph(direct, production, products)
 
 
 def optional_only_for_test_support(features: dict[str, list[str]], alias: str) -> bool:
@@ -882,6 +889,7 @@ pub fn held_but_dead() {} // a hold attribute exempts nothing: there is no allow
 pub fn used_only_by_kernel_source() {}
 pub fn used_only_by_build_script() {}
 pub fn used_only_by_test_infrastructure() {} // `t` is a dev-only crate: its source is test code
+pub fn used_only_by_unlinked_product() {} // `p` declares itself a product: its source is production
 pub fn cross_crate_shadow() {} // F7: dead, but `c` (which does not depend on `a`) has a same-named fn
 pub const DEAD_CONST: u32 = 1; // used only by this crate's own integration test: still dead
 pub const USED_CONST: u32 = 2;
@@ -991,12 +999,16 @@ def self_test() -> int:
         write_fixture(
             root,
             {
-                "Cargo.toml": '[workspace]\nmembers = ["crates/a", "crates/b", "crates/c", "crates/t"]\n',
+                "Cargo.toml": '[workspace]\nmembers = ["crates/a", "crates/b", "crates/c", "crates/p", "crates/t"]\n',
                 "crates/a/Cargo.toml": manifest.format("a") + features,
                 # `b` takes `a` as a normal dependency, and `a`'s test-support feature from a dev edge only.
                 "crates/b/Cargo.toml": manifest.format("b")
                 + '[dependencies]\na = { path = "../a" }\n'
-                + '[dev-dependencies]\na = { path = "../a", features = ["test-support"] }\nt = { path = "../t" }\n',
+                + '[dev-dependencies]\na = { path = "../a", features = ["test-support"] }\nt = { path = "../t" }\np = { path = "../p" }\n',
+                # `p` has the same edges as `t` (only `b` takes it, as a dev-dependency) and is a product.
+                "crates/p/Cargo.toml": manifest.format("p")
+                + '[package.metadata.dead-pub]\nproduct = true\n[dependencies]\na = { path = "../a" }\n',
+                "crates/p/src/lib.rs": "fn private_caller() { a::used_only_by_unlinked_product(); }\npub fn product_entry_used_only_by_a_test() {}\n",
                 "crates/c/Cargo.toml": manifest.format("c"),
                 # `t` is test infrastructure: only `b` takes it, as a dev-dependency. Its own normal edge
                 # may enable `a`'s test-support feature.
@@ -1009,7 +1021,7 @@ def self_test() -> int:
                 "crates/a/tests/it.rs": "fn t() { a::only_own_test(); a::DEAD_CONST; }\n",
                 "crates/a/tests/kernels/probe.rs": "fn t() { a::used_only_by_kernel_source(); }\n",
                 "crates/b/src/main.rs": "fn main() { a::used_by_b(); a::live_method(); let _ = a::USED_CONST; a::LiveType.live_method(); }\n",
-                "crates/b/tests/it.rs": "fn t() { a::used_by_b_integration_test(); t::fixture_used_by_b_test(); }\n",
+                "crates/b/tests/it.rs": "fn t() { a::used_by_b_integration_test(); t::fixture_used_by_b_test(); p::product_entry_used_only_by_a_test(); }\n",
                 # `c` depends on neither `a` nor `b`: its own same-named fn must not keep `a::cross_crate_shadow` alive.
                 "crates/c/src/lib.rs": "fn cross_crate_shadow() {}\nfn caller() { cross_crate_shadow(); }\n",
                 "crates/t/src/lib.rs": "pub fn fixture_used_by_b_test() { a::used_only_by_test_infrastructure(); }\npub fn fixture_nobody_uses() {}\n",
@@ -1038,6 +1050,7 @@ def self_test() -> int:
             "crates/a/src/inner.rs struct ReexportedOnly",
             "crates/a/src/lib.rs struct Holder",
             "crates/t/src/lib.rs fn fixture_nobody_uses",
+            "crates/p/src/lib.rs fn product_entry_used_only_by_a_test",
         }
         # `new` on a type nothing uses is dead even though `new` is a common name
         if dead != expected:

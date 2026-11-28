@@ -7,7 +7,7 @@
 //! ops over the same inputs, so the masks (hence every query's selected set, ties included) and every
 //! completed block key must be bitwise equal at every step of every plan.
 
-use poot_graph_ir::rope_table::RopeFlavor;
+use crate::components::rope_table::RopeFlavor;
 use poot_graph_ir::{BinOp, Builder, Graph, RedOp, Scalar, Slot, TraceLimits, Traced};
 use poot_weights::{QsaRole, WeightId, WeightRole};
 

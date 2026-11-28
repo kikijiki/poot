@@ -16,6 +16,8 @@ runs it, after stating the hourly price.
 ```
 benchmarks/pod/qwen38-27b/stage.sh            # once; binaries already staged for BUILD_SHA in $STAGE/BUILD_SHA
 export RUNPOD_API_KEY=...                      # then, after stating the price:
+export BUDGET_USD=...                          # required, no default: the most this session may spend in total
+# optional MAX_BURN_USD_PER_HOUR (default 5): the spend rate above which the guard latches a halt (H100 3.99/h + margin)
 benchmarks/pod/qwen38-27b/launch.sh print      # review
 benchmarks/pod/qwen38-27b/launch.sh start      # pod id: grep 'pod .* created' /tmp/claude-1000/poot-1184-exec.log
 # live progress (the exec only returns at the end): ssh -i ~/.ssh/id_ed25519 -p PORT root@HOST tail -f /root/results/progress.log
@@ -72,7 +74,7 @@ A failed phase is a recorded row, not an abort; `MAX_TOTAL_S` (4 h) stops new ph
 
 ## Dry run (done, no GPU/pod/network)
 
-`dry-run.sh <runner> <serve> <orchestrator>`: 43 checks. The launcher's argv is parsed by the real clap parser (stopped
+`dry-run.sh <runner> <serve> <orchestrator>` (it sets `BUDGET_USD=1` for the argv check): 43 checks. The launcher's argv is parsed by the real clap parser (stopped
 at the missing API key); the real runner accepts the exact curve/roofline/profile flags and rejects unknown ones; the
 real `poot-serve` takes `--backend ptx MODEL ADDR`; the whole of `pod-sweep.sh` runs against mock engines (phases,
 VRAM sampling, budget skip, summarize, oracle fixture, tarball) and `launch.sh extract` round-trips the tarball. Mock

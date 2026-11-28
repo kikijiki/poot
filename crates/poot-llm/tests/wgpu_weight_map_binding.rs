@@ -2,9 +2,11 @@
 //! fused and stacked views (SC-004), and a hosted embed gather the binder fills (SC-006). Skips
 //! without a Vulkan adapter.
 
+use poot_model_rows::weight_map_rows as fixture;
+
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{Device, Engine, Executor};
-use poot_models::test_support::weight_map::{self as fixture, Projections};
+use poot_models::test_support::weight_map::Projections;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_wgpu_device::device::WgpuDevice;

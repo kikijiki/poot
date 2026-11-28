@@ -27,7 +27,8 @@
 //! shard's row with a select, so the ids stay I32 end to end (exact above `2^24`) and a non-owning
 //! row never reaches the result. A sharded table carries one scale the rows are multiplied by.
 
-use poot_graph_ir::ops::{self, sigmoid, silu, u64_mul_i32_const, u64_rem_u32, u64_xor};
+use crate::components::u64_hash::{u64_mul_i32_const, u64_rem_u32, u64_xor};
+use poot_graph_ir::ops::{self, sigmoid, silu};
 use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, UnOp, ValidationId};
 use poot_tensor::DType;
 use poot_weights::{PleRole, WeightId, WeightMap, WeightRole};

@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use poot_graph_ir::rope_table::RopeFlavor;
+use crate::components::rope_table::RopeFlavor;
 
 use crate::components::attention::{AttentionParams, QkNorm};
 use crate::components::dims::{Field, Fields};

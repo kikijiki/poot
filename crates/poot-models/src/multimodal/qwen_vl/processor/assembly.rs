@@ -648,7 +648,7 @@ pub(crate) fn gather_from(
             HostData::I32(gather_arc(&slices(srcs, HostTensor::as_i32), count, order))
         }
         HostData::Half(_) => {
-            HostData::Half(gather_arc(&slices(srcs, HostTensor::as_half), count, order))
+            HostData::Half(gather_arc(&slices(srcs, HostTensor::as_half), count, order).into())
         }
         HostData::Bytes(_) => {
             // An element is `byte_size` consecutive bytes, so its byte order is the element

@@ -1432,7 +1432,7 @@ mod tests {
 
     /// POOT-1541 SC-1 (kernel side): `IQ1_S` and `IQ1_M`, whose value is `scale * (grid + shift)` with the shift a
     /// one-bit `+/-1/8` field read per 32 or per eight values, decode in the emitted KIR as
-    /// `poot_quant::plan::decode_blocks` does, bit for bit: element by element (`emit_value`) and as runs of 8, 16
+    /// `poot_quant::test_support::plan::decode_blocks` does, bit for bit: element by element (`emit_value`) and as runs of 8, 16
     /// (a run the factors and windows are shared over) and 32 (one that is not: `IQ1_M`'s scale changes every 16).
     /// Mutation: emit `value - shift`, or drop the shift field from `DecodePlan::of`'s extras; both formats go
     /// red naming the run length.
@@ -1448,7 +1448,7 @@ mod tests {
             };
             let bytes = &every_field_blocks(format)[..blocks * layout.bytes];
             let mut want = vec![0.0f32; blocks * layout.values];
-            poot_quant::plan::decode_blocks(format, bytes, &mut want).unwrap();
+            poot_quant::test_support::plan::decode_blocks(format, bytes, &mut want).unwrap();
             let want: Vec<u32> = want.into_iter().map(f32::to_bits).collect();
             let plan = DecodePlan::of(&descriptor).unwrap();
             let k_total = blocks * layout.values;

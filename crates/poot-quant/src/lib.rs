@@ -11,11 +11,9 @@
 mod blocks;
 mod content;
 pub mod decode;
-mod encode;
 pub mod families;
 pub mod format;
 mod grids;
-pub mod plan;
 mod planar;
 pub mod scalar;
 mod stored;
@@ -33,7 +31,6 @@ use content::{BlockContentCheck, ContentCheck};
 use decode::DecodeError;
 use format::{Axis, GroupMap, Storage, WeightFormat};
 
-pub use encode::{EncodeError, encode};
 pub use format::{OperandRole, PlanarRole};
 pub use stored::{
     FileIdentity, MapError, ReadError, SliceError, SourceChanged, StoredBytes, StoredReader,
@@ -362,11 +359,6 @@ impl PackedWeight {
         self.shape
     }
 
-    /// `out * K`.
-    pub fn logical_values(self) -> usize {
-        self.shape[0] * self.shape[1]
-    }
-
     /// This weight's source tensors, in the descriptor's order.
     pub fn sources(self) -> Vec<SourceRole> {
         match self.format.descriptor().storage {
@@ -624,21 +616,6 @@ impl PackedStackComponentRef {
     /// Whether both bindings share one stack allocation (pointer identity, not content equality).
     pub fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.stack, &other.stack)
-    }
-
-    /// The stacked table's `role` bytes as the device holds them: every expert's source padded to
-    /// [`PackedWeight::slab_bytes`], back to back (the one definition of that layout; the executor
-    /// binder pads a mapped stack the same way from its stored runs).
-    pub fn slab_bytes(&self) -> Vec<u8> {
-        let weight = self.stack.weight();
-        let slab = weight.slab_bytes(self.role);
-        let mut bytes = Vec::with_capacity(slab * self.stack.experts());
-        for expert in 0..self.stack.experts() {
-            let source = self.stack.owner(expert).bytes(self.role);
-            bytes.extend_from_slice(source);
-            bytes.resize((expert + 1) * slab, 0);
-        }
-        bytes
     }
 }
 

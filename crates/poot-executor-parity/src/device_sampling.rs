@@ -10,13 +10,14 @@
 
 use std::num::NonZeroUsize;
 
+use poot_blocks::sampling::{
+    Adjust, HISTORY_WRITE_TAG, LogprobRecord, SampleSpec, SamplerInput, sample_head,
+};
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Executor;
+use poot_graph_ir::op::MASKED_LOGIT;
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::{
-    Adjust, HISTORY_WRITE_TAG, LogprobRecord, MASKED_LOGIT, SampleSpec, SamplerInput, sample_head,
-};
 use poot_graph_ir::{Builder, Outputs, Slot, SlotKey, TensorType};
 use poot_graph_plan::Target;
 use poot_quant::weights::WeightStore;
@@ -219,7 +220,7 @@ mod tests {
     /// primitive the composition used without a lowering (a float-to-integer cast was one) is a typed
     /// refusal here, not a failure on the first machine that has the backend.
     ///
-    /// Mutation: in `ops/sampling.rs`'s `blend` build the flag through `b.cast(flag, DType::I32)` and a
+    /// Mutation: in `poot-blocks`' `sampling::blend` build the flag through `b.cast(flag, DType::I32)` and a
     /// `select`; planning refuses with `DtypeLowering` (a float-to-integer cast has no lowering).
     #[test]
     fn every_case_plans_on_every_gpu_backend() {

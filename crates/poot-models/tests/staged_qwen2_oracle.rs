@@ -13,6 +13,7 @@ use poot_graph_ir::{Graph, Slot, ValueId};
 use poot_graph_plan::staged::{
     DeviceId, DevicePlacement, ExpertPlacement, Partition, StagedProgram, TargetSet, compile_staged,
 };
+use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CollectiveKind, CompileLimits, CompileOptions, LoraPlan, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
@@ -151,7 +152,8 @@ fn a_lora_graph_cut_across_stages_equals_the_unpartitioned_adapted_graph() {
     };
     let with_lora = options().with_lora(lora);
 
-    let single = staged(&graph, DevicePlacement::Single(DeviceId(0)), &with_lora);
+    let single = compile_single(&graph, target(), &with_lora)
+        .unwrap_or_else(|error| panic!("compile_staged: {error}"));
     let cut = staged(&graph, pipeline(&[0]), &with_lora);
 
     // The adapted graph is the one the oracle evaluates, so bind its inputs by declared identity.

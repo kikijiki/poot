@@ -12,15 +12,11 @@ use poot_quant::weights::WeightStore;
 use self::front::Qwen25VlFrontEnd;
 use self::processor::Qwen25VlImageProcessorConfig;
 use self::tower::Qwen25VlVisionParams;
-#[cfg(feature = "test-support")]
-use crate::architectures::qwen2::model::vl_fixture_config;
 use crate::architectures::qwen2::model::{Qwen25VlText, VL_FAMILY};
 use crate::components::standard_family::{StandardFamily, build_standard};
 use crate::model::{ConfigReason, ModelError};
 use crate::multimodal::front_end::TowerId;
 use crate::multimodal::mrope::MropeConfigMetadata;
-#[cfg(feature = "test-support")]
-use crate::registry::Fixture;
 use crate::registry::{FamilyEntry, ModelParts, RawConfig};
 
 mod front;
@@ -76,46 +72,4 @@ fn build(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelEr
     Ok(text
         .with_tower(VISION, tower)
         .with_front_end(Box::new(Qwen25VlFrontEnd::new(processor, mrope, params))))
-}
-
-/// The marker ids of the fixture's 48-word vocabulary.
-#[cfg(feature = "test-support")]
-const FIXTURE_VISION_START: u32 = 40;
-#[cfg(feature = "test-support")]
-const FIXTURE_IMAGE: u32 = 41;
-#[cfg(feature = "test-support")]
-const FIXTURE_VIDEO: u32 = 42;
-
-/// A tiny Qwen2.5-VL: the qwen2 text fixture beside the tower fixture (2-pixel patches that merge 2 x 2
-/// into rows of the text tower's width), one set of weights.
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture() -> Fixture {
-    let text = crate::architectures::qwen2::model::vl_fixture();
-    let vision = tower::fixture();
-    let mut store = WeightStore::builder();
-    for (key, entry) in text.store.iter().chain(vision.store.iter()) {
-        store
-            .insert(key.clone(), entry.clone())
-            .expect("the text and tower keys are disjoint");
-    }
-    let mut config = vl_fixture_config();
-    let mut vision_config = vision.config;
-    vision_config["tokens_per_second"] = 2.into();
-    config["vision_config"] = vision_config;
-    config["vision_start_token_id"] = FIXTURE_VISION_START.into();
-    config["image_token_id"] = FIXTURE_IMAGE.into();
-    config["video_token_id"] = FIXTURE_VIDEO.into();
-    Fixture {
-        config,
-        generation: None,
-        preprocessor: Some(serde_json::json!({
-            "do_resize": false,
-            "min_pixels": 1,
-            "max_pixels": 4096,
-            "patch_size": 2,
-            "temporal_patch_size": 2,
-            "merge_size": 2,
-        })),
-        store: store.build(),
-    }
 }

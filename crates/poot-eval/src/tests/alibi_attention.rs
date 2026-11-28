@@ -114,7 +114,7 @@ fn attention_alibi_ref(
 
 /// `attention_masked` fed a per-head ALiBi bias (`[1,Hq,1,cap]` instead of `[1,1,1,cap]`) matches the
 /// hand-rolled reference bit-for-bit: elementwise-add broadcast already carries a per-head bias, so no
-/// new op is needed (see `attention_masked` in poot-graph-ir/src/ops.rs).
+/// new op is needed (see `attention_masked` in poot-graph-ir/src/ops/attention.rs).
 #[test]
 fn attention_masked_with_alibi_bias_matches_hand_rolled_reference() {
     let (hq, hkv, cap, d, pos) = (4usize, 2usize, 5usize, 4usize, 2usize);

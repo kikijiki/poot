@@ -1,5 +1,5 @@
 //! A staged pipeline on ROCm/AMD (POOT-745): the same rows as the wgpu and PTX twins
-//! (`poot_models::test_support::pipeline`). A program cut into stages on one device agrees with the
+//! (`poot_model_rows::pipeline`). A program cut into stages on one device agrees with the
 //! one-stage program on every output and carried buffer, writes the same host bytes per step, and
 //! records each stage once. `RocmDevice::replay` only enqueues, so a three-stage step waits on the
 //! host once, counted at the HSA completion-signal wait and not only at `Device::synchronize`.
@@ -7,7 +7,7 @@
 //! Skips cleanly with no AMD GPU/HSA runtime.
 
 use poot_executor::{Device, Engine};
-use poot_models::test_support::pipeline::{
+use poot_model_rows::pipeline::{
     Agreement, Counting, assert_export_fixture_matches_single_stage, assert_pipeline_waits_once,
     assert_qwen2_pipeline_matches_single_stage,
 };

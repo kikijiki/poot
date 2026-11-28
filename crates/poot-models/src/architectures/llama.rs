@@ -16,11 +16,7 @@ use crate::components::rope::{GGUF_ROPE_FREQS, rope_freq_factors};
 use crate::components::router::RouterKind;
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::{GGUF_BASE, GGUF_PAIRED_QK};
-#[cfg(feature = "test-support")]
-use crate::names::hf_base_shapes;
 use crate::names::{ExpertNames, HF_BASE, MoeNames, NameRow};
-#[cfg(feature = "test-support")]
-use crate::registry::Fixture;
 use crate::registry::{ConfigSource, FamilyEntry, RawConfig};
 use std::sync::Arc;
 
@@ -224,72 +220,9 @@ impl StandardFamily for Llama {
     }
 }
 
-/// The fixture's config: a tiny untied llama whose projection widths are multiples of 32 (so a
-/// Q8_0 copy of its store is a valid checkpoint too).
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture_config() -> serde_json::Value {
-    serde_json::json!({
-        "model_type": "llama",
-        "vocab_size": 48,
-        "hidden_size": 64,
-        "intermediate_size": 96,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "rms_norm_eps": 1e-6,
-        "max_position_embeddings": 64,
-        "rope_theta": 10000.0,
-        "tie_word_embeddings": false,
-        "eos_token_id": 47,
-        "bos_token_id": 1,
-    })
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture() -> Fixture {
-    let config = fixture_config();
-    let shapes = hf_base_shapes(&config, false);
-    Fixture::bf16(config, shapes)
-}
-
-/// How many experts the Mixtral fixture holds.
-#[cfg(feature = "test-support")]
-const FIXTURE_EXPERTS: usize = 4;
-
-#[cfg(feature = "test-support")]
-fn mixtral_config() -> serde_json::Value {
-    let mut config = fixture_config();
-    config["model_type"] = serde_json::json!("mixtral");
-    config["intermediate_size"] = serde_json::json!(64);
-    config["num_local_experts"] = serde_json::json!(FIXTURE_EXPERTS);
-    config["num_experts_per_tok"] = serde_json::json!(2);
-    config
-}
-
-/// A tiny untied Mixtral: every layer routes, `intermediate_size` is each expert's width.
-#[cfg(feature = "test-support")]
-pub(crate) fn mixtral_fixture() -> Fixture {
-    let config = mixtral_config();
-    let h = 64;
-    let inter = 64;
-    let mut shapes: Vec<_> = hf_base_shapes(&config, false)
-        .into_iter()
-        .filter(|(name, _)| !name.contains(".mlp."))
-        .collect();
-    for l in 0..2 {
-        let k = |s: &str| format!("model.layers.{l}.block_sparse_moe.{s}");
-        shapes.push((k("gate.weight"), vec![FIXTURE_EXPERTS, h]));
-        for e in 0..FIXTURE_EXPERTS {
-            shapes.push((k(&format!("experts.{e}.w1.weight")), vec![inter, h]));
-            shapes.push((k(&format!("experts.{e}.w3.weight")), vec![inter, h]));
-            shapes.push((k(&format!("experts.{e}.w2.weight")), vec![h, inter]));
-        }
-    }
-    Fixture::bf16(config, shapes)
-}
-
 #[cfg(test)]
 mod tests {
+    use crate::test_support::families::llama::*;
     use poot_load::gguf::{GgufValue, write_gguf};
     use poot_quant::StoredBytes;
     use serde_json::json;
@@ -855,6 +788,7 @@ mod tests {
 /// Mixtral: the llama body whose feed-forward routes every layer through experts.
 #[cfg(test)]
 mod moe_tests {
+    use crate::test_support::families::llama::*;
     use poot_load::gguf::GgufValue;
     use poot_quant::weights::{WeightEntry, WeightKey};
     use poot_weights::{MoeRole, WeightMapError, WeightRole};
@@ -873,7 +807,7 @@ mod moe_tests {
     use crate::model::Model;
     use crate::registry::{LoadModelError, Registry};
 
-    use super::FIXTURE_EXPERTS as EXPERTS;
+    use crate::test_support::families::llama::FIXTURE_EXPERTS as EXPERTS;
 
     fn is_packed(key: &str) -> bool {
         key.ends_with("_proj.weight")

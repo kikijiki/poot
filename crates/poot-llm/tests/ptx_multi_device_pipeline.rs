@@ -19,8 +19,10 @@ use poot_executor::{
     Collectives, Coordinator, CoordinatorCounters, Device, DeviceTime, Dispatch, Engine, ExecError,
     Executor, NativeCounters, NoSync, SupportBound,
 };
+use poot_executor_parity::token_step::{Step, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{IndexRange, Slot};
+use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
     staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
@@ -28,7 +30,7 @@ use poot_graph_plan::{
 };
 use poot_models::registry::Registry;
 use poot_models::test_support::dense::{Dense, Family};
-use poot_models::test_support::weight_map::{MappedModel, Step, decode_steps, trace};
+use poot_models::test_support::weight_map::{MappedModel, trace};
 use poot_ptx_device::{PtxDevice, PtxGpuError};
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_test_util::assert_close_scaled;
@@ -83,10 +85,14 @@ fn compile(
             experts: ExpertPlacement::AllResident,
             devices,
         },
-        &CompileOptions::new(CompileLimits::STANDARD)
-            .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
+        &options(),
     )
     .unwrap_or_else(|error| panic!("compile_staged: {error}"))
+}
+
+fn options() -> CompileOptions {
+    CompileOptions::new(CompileLimits::STANDARD)
+        .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact)
 }
 
 fn targets(first: Target, second: Target) -> TargetSet {
@@ -118,17 +124,17 @@ fn single_device(
     let exe = engine
         .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
         .unwrap();
-    let set = TargetSet::single(DeviceId(0), target);
     let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
-    let placement = if after_layers.is_empty() {
-        DevicePlacement::Single(DeviceId(0))
+    let program = if after_layers.is_empty() {
+        compile_single(&g, target, &options())
+            .unwrap_or_else(|error| panic!("compile_staged: {error}"))
     } else {
-        DevicePlacement::Pipeline {
+        let placement = DevicePlacement::Pipeline {
             after_layers: after_layers.to_vec(),
             devices: vec![DeviceId(0); after_layers.len() + 1],
-        }
+        };
+        compile(&g, &TargetSet::single(DeviceId(0), target), placement)
     };
-    let program = compile(&g, &set, placement);
     let entry = engine.add_entry(exe, &program).unwrap();
     let logits = steps
         .iter()

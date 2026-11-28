@@ -8,24 +8,16 @@ use poot_eval::test_support::live_attention::{Inputs, LiveAttentionGraph};
 use poot_executor::{ExecError, Executor, NoSync, StepInputs};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Graph, Slot, Storage};
-use poot_graph_plan::{
-    CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
-    staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::{CompileLimits, CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostView};
 
 /// `graph` compiled for `target` on the executor contract's one shape: single stage, single device. Its own validations stay intact, so a validation under test is not stripped.
 pub fn compile_live(graph: &Graph, target: Target) -> StagedProgram {
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )

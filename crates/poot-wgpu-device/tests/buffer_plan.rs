@@ -37,11 +37,7 @@ use std::sync::Arc;
 use poot_executor::{Arg, Device, Dispatch, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::op::RedOp;
 use poot_graph_ir::{Builder, TensorType};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::BufferRole;
@@ -113,16 +109,7 @@ const REPLAY: CompileOptions = CompileOptions::new(poot_graph_plan::CompileLimit
     .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
 
 fn staged(g: &Graph, target: Target) -> StagedProgram {
-    compile_staged(
-        g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        &REPLAY,
-    )
-    .expect("the fixture compiles")
+    poot_graph_plan::test_support::compile_single(g, target, &REPLAY).expect("the fixture compiles")
 }
 
 fn oracle(a: &[f32], b: &[f32], c: f32) -> f32 {

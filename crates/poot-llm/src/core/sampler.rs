@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use poot_blocks::sampling::Adjust;
+use poot_graph_ir::op::MASKED_LOGIT;
 use poot_graph_ir::op::{SampleRule, gumbel_noise, random_uniform_at};
-use poot_graph_ir::ops::sampling::{Adjust, MASKED_LOGIT};
 use poot_text::Constraint;
 
 /// The index of the largest logit (the first on a tie). A [`SamplerFault`] when `v` holds a NaN or `+inf`, or no
@@ -615,8 +616,8 @@ mod device_head_tests;
 mod sampler_tests {
     use std::collections::HashMap;
 
+    use poot_blocks::sampling::Adjust;
     use poot_graph_ir::op::SampleRule;
-    use poot_graph_ir::ops::sampling::Adjust;
 
     use super::argmax;
     use super::{Constraint, Sampler, SamplerFault};
@@ -1616,8 +1617,8 @@ mod sampler_tests {
     /// bit-exact reference of the device kernels, ADR-0114 tier 1) over `rows` identical copies of `logits`
     /// with distinct seeds, as a test-local graph. Returns the tokens drawn, ascending.
     fn device_support(logits: &[f32], temperature: f32, top_p: f32, rows: usize) -> Vec<usize> {
+        use poot_blocks::sampling::{SampleSpec, sample_head};
         use poot_eval::{EvalOptions, Value};
-        use poot_graph_ir::ops::sampling::{SampleSpec, sample_head};
         use poot_graph_ir::{Builder, Slot, TensorType};
         use poot_tensor::{DType, HostTensor};
 

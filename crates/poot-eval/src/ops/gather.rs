@@ -1,5 +1,5 @@
-//! `Gather`: one generic function over `T: Copy`, shared by every data carrier (the dense f32/i32
-//! lanes, the exact-I32 word lane and E4M3FN), and one index rule ([`index_at`]) shared with every
+//! `Gather`: one generic function over `T: Copy`, shared by every storage class (f32, i32 words, half
+//! words and bytes), and one index rule ([`index_at`]) shared with every
 //! other index-consuming op.
 //!
 //! `out = data[..axis] ++ index.shape ++ data[axis+1..]`. A scalar index drops the axis
@@ -110,15 +110,19 @@ pub(crate) fn gather_host(
             axis,
             eqn,
         )?),
-        HostData::Half(d) => HostData::Half(gather(
-            |i| d[i],
-            shape,
-            index_at_pos,
-            index_len,
-            index_shape,
-            axis,
-            eqn,
-        )?),
+        // Read by logical index, so gathering a few rows of a transposed table copies only them.
+        HostData::Half(d) => HostData::Half(
+            gather(
+                |i| d.word(i),
+                shape,
+                index_at_pos,
+                index_len,
+                index_shape,
+                axis,
+                eqn,
+            )?
+            .into(),
+        ),
         HostData::Bytes(d) => HostData::Bytes(gather(
             |i| d[i],
             shape,
@@ -134,9 +138,8 @@ pub(crate) fn gather_host(
 
 impl crate::Value {
     /// The `Gather` entry point outside the walk's own equation loop (tests, and any future caller
-    /// with no equation id in scope): every carrier `OpKind::Gather` admits except [`crate::ExactValue`],
-    /// whose row-selecting lanes only exist inside the walk's own I32-index dispatch
-    /// (`walk::evaluate_gather`). `eqn` reads as `0` (the `EvalError::unsupported` convention).
+    /// with no equation id in scope): a host table of any dtype. `eqn` reads as `0` (the
+    /// `EvalError::unsupported` convention).
     ///
     /// `index` is read through its own I32 words (an id above 2^24 is never rounded through f32, card 363's
     /// E4M3 PLE n-gram ids); any other dtype is refused.
@@ -150,7 +153,6 @@ impl crate::Value {
                         .into(),
                 )
             }
-            crate::Value::Exact(value) => Err(value.unsupported("Gather")),
             crate::Value::Packed(_) | crate::Value::PackedStack(_) => {
                 Err(EvalError::Packed(crate::PackedEvalError::WrongConsumer {
                     operation: "Gather",

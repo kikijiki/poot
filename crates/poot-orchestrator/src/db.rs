@@ -17,10 +17,12 @@ use crate::clock::now_iso;
 mod core;
 mod pods;
 pub(crate) mod runs;
+mod spend;
 
 pub(crate) use core::Db;
 pub(crate) use pods::{Pod, pick_idle_pod};
 pub(crate) use runs::{ExecOwner, ExecReapReport, ReapProtection, Run, WarmExec};
+pub(crate) use spend::{Halt, HaltKind, LedgerPod};
 
 /// Every pod this orchestrator creates is named `poot-orch-<state id>-<run id>-a<attempt>`.
 const POD_NAME_PREFIX: &str = "poot-orch-";

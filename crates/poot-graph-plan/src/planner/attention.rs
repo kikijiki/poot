@@ -76,7 +76,11 @@ pub(super) fn plan(
         KeyLayout::Single | KeyLayout::Split { .. } => (k[2], v[3]),
     };
     let mask_kind = match mask_operand {
-        MaskOperand::Additive if flash_mask_per_head(&mask, hq, "attention")? => MaskKind::PerHead,
+        MaskOperand::Additive
+            if flash_mask_per_head(&mask, hq).map_err(|missing| site.refuse(missing))? =>
+        {
+            MaskKind::PerHead
+        }
         MaskOperand::Additive => MaskKind::Broadcast,
         MaskOperand::Causal { window } => MaskKind::Causal { window: *window },
     };
@@ -173,7 +177,7 @@ fn plan_selected(
         .collect();
     let layout = attrs
         .layout(&operand_types)
-        .map_err(|e| PlanError::BadShape(format!("selected attention: {e}")))?;
+        .map_err(|e| site.refuse(Capability::OpLayout(e)))?;
     let score = match attrs.softcap {
         None => ScoreTransform::Scale {
             scale_bits: attrs.scale.to_bits(),

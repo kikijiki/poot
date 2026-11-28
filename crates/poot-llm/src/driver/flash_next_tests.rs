@@ -4,10 +4,7 @@
 
 use std::num::NonZeroUsize;
 
-use poot_graph_plan::multi_device::topology::DeviceId;
-use poot_graph_plan::staged::{
-    DevicePlacement, ExpertPlacement, Partition, SyncAction, TargetSet, compile_staged,
-};
+use poot_graph_plan::staged::SyncAction;
 use poot_graph_plan::{CompileLimits, CompileOptions, IndexSource, Target, WeightFormats};
 use poot_models::model::{StepShape, StepSpec};
 use poot_models::registry::Registry;
@@ -57,13 +54,9 @@ fn flash_next_per_layer_table_is_a_hosted_device_indexed_gather_on_every_backend
             memory_budget_bytes: Some(128 << 30),
             ..poot_test_util::device_caps::default_caps_for(backend)
         };
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &graph,
-            &TargetSet::single(DeviceId(0), Target::Gpu { backend, caps }),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            Target::Gpu { backend, caps },
             &CompileOptions::new(CompileLimits::STANDARD),
         )
         .unwrap_or_else(|e| panic!("{name}: Flash-Next decode must compile: {e}"));

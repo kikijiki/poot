@@ -1,11 +1,12 @@
 //! Attention and linear-attention decode/prefill, UT transform inverse, GDN chunked prefill, causal conv1d.
 
 use crate::{EvalOptions, Value, eval};
+use poot_blocks::conv::{causal_conv1d_decode, causal_conv1d_prefill};
+use poot_blocks::recurrence::{delta_rule_step, gated_linear_attention_step};
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::graph::StateRole;
 use poot_graph_ir::ops::{
-    attention, causal_conv1d_decode, causal_conv1d_prefill, gated_delta_net_decode,
-    gdn_prefill_chunked, linear_attention_decode_gated, linear_attention_prefill,
+    DeltaRuleInputs, attention, delta_rule_chunked, linear_attention_prefill,
     unit_lower_triangular_inverse,
 };
 use poot_graph_ir::types::TensorType;
@@ -131,7 +132,7 @@ fn linear_attention_decode_gated_matches_direct() {
         let s = b
             .constant("s", TensorType::f32(vec![1, hq, dk, dv]))
             .unwrap();
-        let (o, s_out) = linear_attention_decode_gated(&b, q, k, v, n_rep, gate, s).unwrap();
+        let (o, s_out) = gated_linear_attention_step(&b, q, k, v, n_rep, gate, s).unwrap();
         let (qi, ki, vi, gi, si) = (q.id(), k.id(), v.id(), gate.id(), s.id());
         let g = b.finish(if pick_state { s_out } else { o }).unwrap();
         let mut inputs = HashMap::new();
@@ -507,10 +508,10 @@ fn ut_transform_inverse_reconstructs_identity_batched() {
     );
 }
 
-/// `gdn_prefill_chunked` must reproduce `l` sequential [`gated_delta_net_decode`] calls exactly (output and final
+/// `delta_rule_chunked` must reproduce `l` sequential [`delta_rule_step`] calls exactly (output and final
 /// state). The decode op is the llama.cpp-validated oracle; only an external oracle catches a wrong delta-rule
 /// chunk formula. `h_k=2, h_v=4` (tiled GQA): the decode reference gets a host-tiled H_v copy of q/k (`hv` reads
-/// kv-head `hv % h_k`, matching [`repeat_kv_tiled`]), while `gdn_prefill_chunked` gets raw H_k q/k. `s_in` is a
+/// kv-head `hv % h_k`, matching [`repeat_kv_tiled`]), while `delta_rule_chunked` gets raw H_k q/k. `s_in` is a
 /// nonzero random state so both state-dependent cross terms (`k_cumdecay @ S_in`, `(Q (.) A) @ S_in`) are
 /// exercised. `l` / `chunk` are parameters so the `L % C != 0` test reuses this.
 fn check_gdn_prefill_chunked_matches_decode(l: usize, chunk: usize, abs_tol_only: bool) {
@@ -594,7 +595,7 @@ fn check_gdn_prefill_chunked_matches_decode_ex(
             StateRole::Recurrent,
         )
         .unwrap();
-    let (o, s_out) = gated_delta_net_decode(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
+    let (o, s_out) = delta_rule_step(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
     let dg = db
         .finish(poot_graph_ir::Outputs::new(o).with_state(&[(ds_in, s_out)]))
         .unwrap();
@@ -706,14 +707,16 @@ fn check_gdn_prefill_chunked_matches_decode_ex(
     let ctril_strict = cb
         .constant("tril_strict", TensorType::f32(vec![1, 1, c, c]))
         .unwrap();
-    let (co, cs_out) = gdn_prefill_chunked(
+    let (co, cs_out) = delta_rule_chunked(
         &cb,
-        cq,
-        ck,
-        cv,
-        cg,
-        cbeta,
-        cs_in,
+        DeltaRuleInputs {
+            q: cq,
+            k: ck,
+            v: cv,
+            g: cg,
+            beta: cbeta,
+            s_in: cs_in,
+        },
         ctril_incl,
         ctril_strict,
         c,
@@ -722,12 +725,12 @@ fn check_gdn_prefill_chunked_matches_decode_ex(
     assert_eq!(
         cb.aval(co).unwrap().shape,
         vec![1, h_v, l, d],
-        "gdn_prefill_chunked output shape [1,H_v,L,D]"
+        "delta_rule_chunked output shape [1,H_v,L,D]"
     );
     assert_eq!(
         cb.aval(cs_out).unwrap().shape,
         vec![1, h_v, d, d],
-        "gdn_prefill_chunked state shape [1,H_v,D,D]"
+        "delta_rule_chunked state shape [1,H_v,D,D]"
     );
     let cgraph = cb
         .finish(poot_graph_ir::Outputs::new(co).with_state(&[(cs_in, cs_out)]))
@@ -789,7 +792,7 @@ fn check_gdn_prefill_chunked_matches_decode_ex(
     let o_err = max_abs_error(got_o.as_f32().unwrap(), &want_o);
     let s_err = max_abs_error(got_state.as_f32().unwrap(), &want_state);
     eprintln!(
-        "gdn_prefill_chunked l={l} chunk={c}: output_max_abs_err={o_err:.2e} state_max_abs_err={s_err:.2e}"
+        "delta_rule_chunked l={l} chunk={c}: output_max_abs_err={o_err:.2e} state_max_abs_err={s_err:.2e}"
     );
     if abs_tol_only {
         // Heavy padding (C=64) leaves many near-zero output elements where the relative `close` bound is
@@ -823,7 +826,7 @@ fn gdn_prefill_chunked_matches_decode_recurrence_heavy_pad() {
     check_gdn_prefill_chunked_matches_decode(10, 64, true);
 }
 
-/// Card 158: multi-chunk at the production chunk size C=64. Other `gdn_prefill_chunked` oracle tests use toy chunk
+/// Card 158: multi-chunk at the production chunk size C=64. Other `delta_rule_chunked` oracle tests use toy chunk
 /// sizes or a single padded C=64 chunk, so the inter-chunk state carry at C=64 was unchecked. Cases: L=100 (64+36),
 /// L=128 (two full chunks), L=130 (64+64+2), L=200 (64+64+64+8), with GQA n_rep=2 and n_rep=1 configs and
 /// independent seed streams. Uses `abs_tol_only` because small-magnitude outputs (~1e-3..1e-4) turn ~1e-7 float
@@ -845,7 +848,7 @@ fn gdn_prefill_chunked_matches_decode_recurrence_multi_chunk_c64() {
 /// synthetic oracle (g in [-0.05, -0.17], D <= 8). Prints the errors and holds each level to a ceiling relative to
 /// the output's magnitude.
 ///
-/// Mutation: in `gdn_prefill_chunked` drop the key decay of the state update (`k_gdiff = kr`); the first level goes
+/// Mutation: in `delta_rule_chunked` drop the key decay of the state update (`k_gdiff = kr`); the first level goes
 /// red on `chunked prefill diverges from the sequential recurrence` (4.1e-2 against the 1e-5 ceiling).
 #[test]
 fn gdn_prefill_chunked_decay_magnitude_sweep_real_dims() {
@@ -926,7 +929,21 @@ fn gdn_prefill_chunked_decay_magnitude_sweep_real_dims() {
     let cts = cb
         .constant("tril_strict", TensorType::f32(vec![1, 1, c, c]))
         .unwrap();
-    let (co, cs_out) = gdn_prefill_chunked(&cb, cq, ck, cv, cg, cbeta, cs_in, cti, cts, c).unwrap();
+    let (co, cs_out) = delta_rule_chunked(
+        &cb,
+        DeltaRuleInputs {
+            q: cq,
+            k: ck,
+            v: cv,
+            g: cg,
+            beta: cbeta,
+            s_in: cs_in,
+        },
+        cti,
+        cts,
+        c,
+    )
+    .unwrap();
     let cgraph = cb
         .finish(poot_graph_ir::Outputs::new(co).with_state(&[(cs_in, cs_out)]))
         .unwrap();
@@ -955,13 +972,13 @@ fn gdn_prefill_chunked_decay_magnitude_sweep_real_dims() {
             StateRole::Recurrent,
         )
         .unwrap();
-    let (o, s_out) = gated_delta_net_decode(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
+    let (o, s_out) = delta_rule_step(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
     let dg = db
         .finish(poot_graph_ir::Outputs::new(o).with_state(&[(ds_in, s_out)]))
         .unwrap();
 
     eprintln!(
-        "=== gdn_prefill_chunked vs sequential recurrence, REAL dims (H_v=32,D=128,C=64,L=115) ==="
+        "=== delta_rule_chunked vs sequential recurrence, REAL dims (H_v=32,D=128,C=64,L=115) ==="
     );
     // Sweep both decay and value magnitude: the block feeds v = silu(conv(proj)), which can be O(10-100), and per-head
     // ssm_a spans -0.02..-72.
@@ -1216,8 +1233,21 @@ fn gdn_decode_continuation_one_level(
     let cts = cb
         .constant("tril_strict", TensorType::f32(vec![1, 1, c, c]))
         .unwrap();
-    let (_co, cs_out) =
-        gdn_prefill_chunked(&cb, cq, ck, cv, cg, cbeta, cs_in, cti, cts, c).unwrap();
+    let (_co, cs_out) = delta_rule_chunked(
+        &cb,
+        DeltaRuleInputs {
+            q: cq,
+            k: ck,
+            v: cv,
+            g: cg,
+            beta: cbeta,
+            s_in: cs_in,
+        },
+        cti,
+        cts,
+        c,
+    )
+    .unwrap();
     let cgraph = cb
         .finish(poot_graph_ir::Outputs::new(_co).with_state(&[(cs_in, cs_out)]))
         .unwrap();
@@ -1296,7 +1326,7 @@ fn gdn_decode_continuation_one_level(
             StateRole::Recurrent,
         )
         .unwrap();
-    let (o, s_out) = gated_delta_net_decode(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
+    let (o, s_out) = delta_rule_step(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
     let dg = db
         .finish(poot_graph_ir::Outputs::new(o).with_state(&[(ds_in, s_out)]))
         .unwrap();
@@ -1510,7 +1540,7 @@ fn cumulative_log_decay_scan_at_least_as_precise_as_matmul_cumsum() {
     );
 }
 
-/// Card 158: `gdn_prefill_chunked` must stay within decode's float-noise floor (~1e-5) even when one position
+/// Card 158: `delta_rule_chunked` must stay within decode's float-noise floor (~1e-5) even when one position
 /// mid-chunk applies a huge decay (g down to -60) while its neighbors stay modest. A multiplicative
 /// absolute-decay-with-division formulation loses the shared reference magnitude once any position's cumulative
 /// decay underflows to 0.0 (max_abs_err ~0.46; see `cumulative_log_decay_scan`). H_v=1, H_k=1, D=2, C=8, L=8
@@ -1592,7 +1622,21 @@ fn gdn_prefill_chunked_matches_decode_at_extreme_within_chunk_decay_step() {
     let cts = cb
         .constant("ts", TensorType::f32(vec![1, 1, c, c]))
         .unwrap();
-    let (co, cso) = gdn_prefill_chunked(&cb, cq, ck, cv, cg, cbeta, cs, cti, cts, c).unwrap();
+    let (co, cso) = delta_rule_chunked(
+        &cb,
+        DeltaRuleInputs {
+            q: cq,
+            k: ck,
+            v: cv,
+            g: cg,
+            beta: cbeta,
+            s_in: cs,
+        },
+        cti,
+        cts,
+        c,
+    )
+    .unwrap();
     let cgraph = cb
         .finish(poot_graph_ir::Outputs::new(co).with_state(&[(cs, cso)]))
         .unwrap();
@@ -1663,7 +1707,7 @@ fn gdn_prefill_chunked_matches_decode_at_extreme_within_chunk_decay_step() {
             StateRole::Recurrent,
         )
         .unwrap();
-    let (o, s_out) = gated_delta_net_decode(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
+    let (o, s_out) = delta_rule_step(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
     let dg = db
         .finish(poot_graph_ir::Outputs::new(o).with_state(&[(ds_in, s_out)]))
         .unwrap();

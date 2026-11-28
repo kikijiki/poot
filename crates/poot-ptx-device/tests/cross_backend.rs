@@ -1005,7 +1005,7 @@ fn sample_token_greedy_ptx_matches_cpu() {
 
 /// Card 551a (SC-001, SC-010): `OpKind::RandomUniform` through the full compile/planner/executor
 /// contract matches the CPU oracle bit for bit on PTX/NVIDIA (tier 1, ADR-0101). `seed` is I32, so it
-/// rides as a `Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER)` (`make_inputs` is F32-only, like every other fixture in this file).
+/// rides as a `Slot::Owned(poot_blocks::sampling::SAMPLER)` (`make_inputs` is F32-only, like every other fixture in this file).
 #[test]
 fn random_uniform_ptx_matches_cpu() {
     use poot_graph_ir::Slot;
@@ -1018,7 +1018,7 @@ fn random_uniform_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let seed = b
         .slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "seed",
             TensorType::new(vec![rows], poot_tensor::DType::I32),
         )
@@ -1086,7 +1086,7 @@ fn sample_token_topp_nucleus_ptx_matches_cpu() {
         let top_k = {
             use poot_graph_ir::Slot;
             b.slot_named(
-                Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+                Slot::Owned(poot_blocks::sampling::SAMPLER),
                 "top_k",
                 TensorType::new(vec![rows], poot_tensor::DType::I32),
             )
@@ -1194,7 +1194,7 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_ptx_matches_cpu() {
         .unwrap();
     let top_k = b
         .slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], poot_tensor::DType::I32),
         )
@@ -1270,12 +1270,6 @@ fn i32_table_gather_is_exact_beyond_f32_ptx() {
 // i32_slot_gather`, shared ground truth); only PTX's own row is missing until the contract gains a
 // seeding primitive or a priming-step pattern.
 
-/// Round an f32 to its BF16 bits, nearest even.
-fn bf16_bits(x: f32) -> u16 {
-    let bits = x.to_bits();
-    ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-}
-
 /// POOT-1032 (PTX, the generated tiled GEMM): a dense head over an F32 and a packed-BF16 `[N, K]` weight at
 /// `M > 1` (a single partial row-tile at `M == 5`, many at `M == 160`) with a bias and a residual fuses into one
 /// `ContractionEpilogue { head: Dense }`, and the device result meets the CPU oracle. Mutation: drop the epilogue from the tiled store in
@@ -1312,7 +1306,10 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_ptx() {
             let weight = match weight_dtype {
                 DType::BF16 => HostTensor::bf16(
                     vec![n, k],
-                    weight_values.into_iter().map(bf16_bits).collect(),
+                    weight_values
+                        .into_iter()
+                        .map(poot_tensor::float::f32_to_bf16)
+                        .collect(),
                 ),
                 _ => HostTensor::f32(vec![n, k], weight_values),
             };

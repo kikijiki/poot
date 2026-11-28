@@ -145,7 +145,7 @@ fn every_quantized_format_decodes_its_fixture_like_llamacpp() {
                 .map(|word| f32::from_le_bytes(*word))
                 .collect();
             let mut decoded = vec![0.0f32; expected.len()];
-            poot_quant::plan::decode_blocks(format, &blocks, &mut decoded)
+            poot_quant::test_support::plan::decode_blocks(format, &blocks, &mut decoded)
                 .unwrap_or_else(|error| panic!("{format:?}: {error}"));
             let differing: Vec<usize> = (0..decoded.len())
                 .filter(|&i| decoded[i].to_bits() != expected[i].to_bits())

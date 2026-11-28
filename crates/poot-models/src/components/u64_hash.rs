@@ -1,14 +1,70 @@
-//! Little-endian two-limb u64 helpers for hash-style compositions (sibling of the counter ops).
+//! Little-endian two-limb u64 helpers for hash-style compositions (the n-gram hash of per-layer embeddings).
 //!
-//! Values are I32 `[..., 2]` bit patterns, the same representation the counter ops use. Limb
+//! Values are I32 `[..., 2]` bit patterns, low limb first. Limb
 //! intermediates are kept as `[..., 1]` lanes so a later last-axis `Concat` packs them without a
-//! reshape barrier (same convention as `counter_lanes`). Multiplies split through 16-bit halves so
+//! reshape barrier. Multiplies split through 16-bit halves so
 //! every multiplication operand is under 2^16. The remainder path is Horner in base 16: each step is
 //! `(r * 16 + nibble) % modulus` with `r < modulus`, so intermediates stay below `16 * modulus`. A
-//! modulus under 2^28 therefore never overflows a u32 lane (checked by [`u64_rem_u32`]).
+//! modulus under 2^28 therefore never overflows a u32 lane (checked by `u64_rem_u32`).
 
-use super::counter::{U64Words, counter_lanes, i32_lit, pack_i32_lanes, zero_like};
-use super::{BinOp, Builder, BuilderError, DType, Requirement, Scalar, Traced};
+use poot_graph_ir::error::Requirement;
+use poot_graph_ir::{BinOp, Builder, BuilderError, Scalar, TensorType, Traced};
+use poot_tensor::DType;
+
+/// The leading axes of a packed little-endian u64 `ty`: I32 words whose last axis is `[low, high]`.
+fn word_pair_prefix(operation: &'static str, ty: &TensorType) -> Result<Vec<usize>, BuilderError> {
+    if ty.dtype != DType::I32 {
+        return Err(BuilderError::Requirement {
+            operation,
+            requirement: Requirement::Dtype {
+                expected: DType::I32,
+                found: ty.dtype,
+            },
+        });
+    }
+    match ty.shape.split_last() {
+        Some((&2, prefix)) => Ok(prefix.to_vec()),
+        _ => Err(BuilderError::Requirement {
+            operation,
+            requirement: Requirement::TrailingWordPair {
+                found: ty.shape.clone(),
+            },
+        }),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct U64Words {
+    low: Traced,
+    high: Traced,
+}
+
+/// Limb slices kept as `[..., 1]` so a later last-axis Concat can pack them without a reshape barrier.
+fn counter_lanes(b: &Builder, value: Traced) -> Result<U64Words, BuilderError> {
+    let axis = counter_prefix(b, value)?.len();
+    Ok(U64Words {
+        low: b.slice(value, axis, 0, 1)?,
+        high: b.slice(value, axis, 1, 2)?,
+    })
+}
+
+fn pack_i32_lanes(b: &Builder, parts: &[Traced]) -> Result<Traced, BuilderError> {
+    let axis = b.aval(parts[0])?.shape.len() - 1;
+    b.concat(axis, parts)
+}
+
+fn zero_like(b: &Builder, value: Traced) -> Result<Traced, BuilderError> {
+    b.binary_scalar(BinOp::And, value, Scalar::I32(0))
+}
+
+fn i32_lit(b: &Builder, like: Traced, value: i32) -> Result<Traced, BuilderError> {
+    b.binary_scalar(BinOp::Add, zero_like(b, like)?, Scalar::I32(value))
+}
+
+fn counter_prefix(b: &Builder, value: Traced) -> Result<Vec<usize>, BuilderError> {
+    let ty = b.aval(value)?;
+    word_pair_prefix("u64 counter", &ty)
+}
 
 /// Why a u64-hash graph cannot be built for the requested modulus.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -129,7 +185,7 @@ fn u64_mul_const_lanes(
 }
 
 /// Widen an I32 lane of shape `S` and multiply by a `u64` constant to packed u64 `S ++ [2]`.
-pub fn u64_mul_i32_const(
+pub(crate) fn u64_mul_i32_const(
     b: &Builder,
     token: Traced,
     multiplier: u64,
@@ -141,7 +197,7 @@ pub fn u64_mul_i32_const(
 }
 
 /// Bitwise XOR of two packed little-endian u64 values of matching shape.
-pub fn u64_xor(b: &Builder, left: Traced, right: Traced) -> Result<Traced, BuilderError> {
+pub(crate) fn u64_xor(b: &Builder, left: Traced, right: Traced) -> Result<Traced, BuilderError> {
     let (l, r) = (unpack(b, left)?, unpack(b, right)?);
     pack(
         b,
@@ -155,12 +211,16 @@ pub fn u64_xor(b: &Builder, left: Traced, right: Traced) -> Result<Traced, Build
 /// Horner base-16 `rem_euclid` of a packed little-endian u64 by a nonzero `modulus`, as a
 /// non-negative I32 of the prefix shape. Every intermediate is `(r * 16 + nibble)` with
 /// `r < modulus`, so `modulus` must be `< 2^28` to keep that sum inside a u32 lane.
-pub fn u64_rem_u32(b: &Builder, value: Traced, modulus: u32) -> Result<Traced, U64HashError> {
+pub(crate) fn u64_rem_u32(
+    b: &Builder,
+    value: Traced,
+    modulus: u32,
+) -> Result<Traced, U64HashError> {
     if modulus == 0 || modulus >= (1 << 28) {
         return Err(U64HashError::ModulusOutOfRange { modulus });
     }
     let ty = b.aval(value)?;
-    let prefix = super::word_pair_prefix("u64_rem_u32", &ty)?;
+    let prefix = word_pair_prefix("u64_rem_u32", &ty)?;
     let lanes = unpack(b, value)?;
     let mod_lit = Scalar::I32(modulus as i32);
     // Seed `r` as a prefix-shaped zero (the low lane is zero, reshaped off the trailing unit axis).

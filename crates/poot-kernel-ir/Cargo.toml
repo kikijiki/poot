@@ -19,6 +19,8 @@ serde = ["dep:serde"]
 test-support = []
 
 [dependencies]
+# The narrow float codec the interpreter rounds and decodes with (`poot_tensor::float`), a rank-0 leaf.
+poot-tensor.workspace = true
 serde = { workspace = true, optional = true }
 thiserror.workspace = true
 

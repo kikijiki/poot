@@ -4,6 +4,8 @@
 //! fixtures trace `poot-models`, which sits above the device crate, so these rows live here; the model-free
 //! table is `poot-vulkan-device/tests/parity.rs`.
 
+use poot_model_rows::parity_fixtures;
+
 use std::sync::Arc;
 
 use poot_eval::test_support::StepFixture;
@@ -50,8 +52,8 @@ fn parity_table_matches_the_oracle_on_vulkan() {
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
 
     let fixtures = [
-        poot_models::test_support::fixtures::qwen2_decode_fixture(8),
-        poot_models::test_support::fixtures::qwen2_prefill_fixture(3, 8),
+        parity_fixtures::qwen2_decode_fixture(8),
+        parity_fixtures::qwen2_prefill_fixture(3, 8),
     ];
     for fixture in &fixtures {
         let mut oracle = oracle_for(&fixture.graph, &fixture.store);
@@ -75,15 +77,15 @@ fn softcapped_qwen2_matches_the_oracle_on_vulkan() {
     let t = device.target();
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
 
-    let softcap = Some(poot_models::test_support::fixtures::ATTN_LOGIT_SOFTCAP);
+    let softcap = Some(parity_fixtures::ATTN_LOGIT_SOFTCAP);
     let pairs = [
         (
-            poot_models::test_support::fixtures::qwen2_softcap_decode_fixture(8, softcap),
-            poot_models::test_support::fixtures::qwen2_softcap_decode_fixture(8, None),
+            parity_fixtures::qwen2_softcap_decode_fixture(8, softcap),
+            parity_fixtures::qwen2_softcap_decode_fixture(8, None),
         ),
         (
-            poot_models::test_support::fixtures::qwen2_softcap_prefill_fixture(3, 8, softcap),
-            poot_models::test_support::fixtures::qwen2_softcap_prefill_fixture(3, 8, None),
+            parity_fixtures::qwen2_softcap_prefill_fixture(3, 8, softcap),
+            parity_fixtures::qwen2_softcap_prefill_fixture(3, 8, None),
         ),
     ];
     for (softcapped, uncapped) in &pairs {
@@ -101,7 +103,7 @@ fn decode_over_multi_head_and_multi_query_layouts_matches_the_oracle_on_vulkan()
     let Some((mut exec, target)) = vulkan_executor() else {
         return;
     };
-    for fixture in &poot_models::test_support::fixtures::head_layout_decode_fixtures(8) {
+    for fixture in &parity_fixtures::head_layout_decode_fixtures(8) {
         assert_matches_oracle(exec.as_mut(), target, fixture);
     }
 }
@@ -120,7 +122,7 @@ fn sixteen_replayed_steps_record_once() {
     };
     let target = device.target();
     let mut engine = Engine::new(device);
-    let fixture = poot_models::test_support::fixtures::qwen2_decode_fixture(STEPS);
+    let fixture = parity_fixtures::qwen2_decode_fixture(STEPS);
     assert_eq!(fixture.steps.len(), STEPS);
     let mut oracle = oracle_for(&fixture.graph, &fixture.store);
     let exe = engine

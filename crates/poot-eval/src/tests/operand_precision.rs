@@ -201,7 +201,7 @@ fn a_dense_contraction_reads_its_operands_as_declared() {
 /// dtype. The expected values are the f16-rounded weights as an F32 weight of an exact contraction, so the row holds
 /// the weight to the definition rather than to a second copy of the narrowing code.
 ///
-/// Mutation: in `Bf16Equation::WeightMatMul` pass the weight's stored dtype as `DType::F16` to `matmul_narrowed`;
+/// Mutation: in `walk::evaluate_bf16_weight_matmul` pass the weight's stored dtype as `DType::F16` to `matmul_narrowed`;
 /// the weight is read unrounded, as if f16-resident, and this row goes red.
 #[test]
 fn a_narrowed_dense_contraction_rounds_its_bf16_weight_to_the_fragment_dtype() {
@@ -212,7 +212,7 @@ fn a_narrowed_dense_contraction_rounds_its_bf16_weight_to_the_fragment_dtype() {
     let rounded: Vec<f32> = words
         .iter()
         .map(|&w| {
-            poot_tensor::float::f16_to_f32(poot_quant::scalar::f32_to_f16(
+            poot_tensor::float::f16_to_f32(poot_tensor::float::f32_to_f16(
                 poot_tensor::float::bf16_to_f32(w),
             ))
         })

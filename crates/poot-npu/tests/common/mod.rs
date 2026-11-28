@@ -142,18 +142,11 @@ pub(crate) fn refusal_of(
     graph: Graph,
     target: poot_graph_plan::Target,
 ) -> poot_graph_plan::Refusal {
-    use poot_graph_plan::multi_device::topology::DeviceId;
-    use poot_graph_plan::staged::{
-        DevicePlacement, ExpertPlacement, Partition, StagedCompileError, TargetSet, compile_staged,
-    };
+    use poot_graph_plan::staged::StagedCompileError;
     use poot_graph_plan::{CompileError, CompileLimits, CompileOptions, PlanError};
-    let Err(error) = compile_staged(
+    let Err(error) = poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             npu: Some(poot_npu::npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)

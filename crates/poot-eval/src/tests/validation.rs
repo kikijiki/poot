@@ -14,7 +14,7 @@ use poot_graph_ir::{
 
 use crate::fp8::encode_e4m3fn_tensor;
 use crate::observer::{EvalObserver, Publication};
-use crate::{EvalError, EvalOptions, ExactI32TensorView, Value, eval};
+use crate::{EvalError, EvalOptions, Value, eval};
 use poot_graph_ir::test_support::graph_fixtures;
 use poot_tensor::HostTensor;
 
@@ -136,10 +136,7 @@ fn exact_i32_stateful_fixture(value: f32) -> (Graph, HashMap<ValueId, Value>) {
     let inputs = HashMap::from([
         (
             counter.id(),
-            Value::from(
-                ExactI32TensorView::try_from_words(vec![2], std::sync::Arc::from(vec![5, 7]))
-                    .unwrap(),
-            ),
+            Value::Host(HostTensor::i32(vec![2], vec![5, 7])),
         ),
         (x.id(), dense_value(vec![2.0, 3.0])),
         (witness.id(), dense_value(vec![0.0, value])),

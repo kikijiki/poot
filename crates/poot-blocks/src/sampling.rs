@@ -1,36 +1,22 @@
-//! Sampling primitives (card 551a, R472-007, deval.md section 8): `hash32` (the integer mix
-//! [`OpKind::RandomUniform`] and the oracle share), the Gumbel-noise composition, and [`sample_head`],
-//! the suffix a driver appends after a graph's raw logits.
+//! The sampler suffix (card 551a, R472-007, deval.md section 8): the Gumbel-noise composition and
+//! [`sample_head`], what a driver appends after a graph's raw logits.
 //!
 //! Everything a request can ask of its sampler runs in that suffix (POOT-1268): per-sequence token counts
 //! and logit bias kept on the device, the repetition, presence and frequency penalties, a guided-decoding
 //! mask, the draw, and the top-n logprobs of the adjusted distribution. All of it is composed from the
-//! primitives below and the one [`OpKind::SampleToken`] draw, so it lowers on every backend without a
+//! primitives below and the one [`OpKind::SampleToken`](poot_graph_ir::OpKind::SampleToken) draw, so it lowers on every backend without a
 //! kernel of its own. The exact host sampler stays the reference the suffix is held to.
 
 use std::num::NonZeroUsize;
 
-use super::{
-    BinOp, Builder, BuilderError, DType, RedOp, Requirement, Scalar, TensorType, Traced, UnOp,
+use poot_graph_ir::error::Requirement;
+use poot_graph_ir::op::{MASKED_LOGIT, SampleRule};
+use poot_graph_ir::ops::last_axis;
+use poot_graph_ir::{
+    BinOp, Builder, BuilderError, IndexRange, OwnedSlot, RedOp, Scalar, Slot, SlotKey, StateRole,
+    TensorType, Traced, UnOp,
 };
-use crate::graph::{OwnedSlot, Slot, SlotKey, StateRole};
-use crate::op::SampleRule;
-use crate::range::IndexRange;
-
-/// The integer hash `RandomUniform` and its CPU oracle both compute (murmur3's `fmix32` finalizer,
-/// mixed with the position via an odd golden-ratio multiplier): deterministic, counter-based, no RNG
-/// state. A pure `fn` (not a graph composition - `OpKind::RandomUniform` is one primitive, not built
-/// from smaller ops), so this is the one place the formula is written; the oracle's counterpart in
-/// `poot-eval` calls it by value.
-pub const fn hash32(seed: u32, idx: u32) -> u32 {
-    let mut x = seed ^ idx.wrapping_mul(0x9E3779B9);
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x85EBCA6B);
-    x ^= x >> 13;
-    x = x.wrapping_mul(0xC2B2AE35);
-    x ^= x >> 16;
-    x
-}
+use poot_tensor::DType;
 
 /// Standard Gumbel(0,1) noise from a uniform `u` in `(0, 1)` (deval.md section 8.1): `-log(-log(u))`,
 /// an ordinary composition of [`UnOp::Log`] and [`UnOp::Neg`] that `fuse` folds into the rest of the
@@ -211,11 +197,6 @@ impl SamplerInput {
 /// row whose draw is not kept (a prefill chunk, a masked row).
 pub const HISTORY_WRITE_TAG: &str = "history_write";
 
-/// The finite stand-in a caller writes for a token it excluded from the row (a guided-decoding mask).
-/// `SampleToken` flags a non-finite logit, so a masked token cannot be `-inf`; it is the lowest finite
-/// f32 instead, and the bisection floor ignores it so top-k and top-p search the real logits only.
-pub const MASKED_LOGIT: f32 = f32::MIN;
-
 /// The layout of the F32 record a head with logprobs publishes, per row:
 /// `[token, non_finite_index, chosen_logprob, (alternative_token, alternative_logprob) x n]`.
 /// Token ids and indices ride as exact F32 integers (a vocabulary is below 2^24, which the greedy pick
@@ -239,7 +220,7 @@ impl LogprobRecord {
 
 /// A finished sampler suffix (card 551a, R-551a-3/R-551a-4): the result, plus the [`SAMPLER`] inputs
 /// this call declared (`None` for [`SampleRule::Greedy`], which reads only `logits`). A caller binds
-/// `seed`/`params`/`top_k` by their [`crate::graph::SlotKey`] name (`"sampler.seed"`, `"sampler.params"`,
+/// `seed`/`params`/`top_k` by their [`SlotKey`] name (`"sampler.seed"`, `"sampler.params"`,
 /// `"sampler.top_k"`); the driver wires that through its binder instead of exposing these fields.
 pub struct SampleHead {
     /// The result: `[.., 2]` I32 `(token, non_finite)`, or the F32 [`LogprobRecord`] of a head with
@@ -310,7 +291,7 @@ pub fn sample_head(
     };
     let rank = shape.len();
     let leading = shape[..rank - 1].to_vec();
-    let vocab = super::last_axis("sample_head", &shape)?;
+    let vocab = last_axis("sample_head", &shape)?;
 
     let (z, history) = if adjust != Adjust::None {
         let pool_rows = pool_rows.ok_or(BuilderError::Requirement {
@@ -575,4 +556,48 @@ fn logprob_record(
         .map(column)
         .collect::<Result<Vec<_>, _>>()?;
     b.concat(1, &parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sampler input is told apart by tag: an unknown tag is refused as "not a sampler input" at any dtype,
+    /// which is a different refusal from a known tag at the wrong dtype.
+    ///
+    /// Mutation: make the unknown-tag arm of `SlotKey::admits` accept (`None`); the unknown-tag rows go red.
+    #[test]
+    fn an_unknown_sampler_tag_is_refused_apart_from_a_wrong_dtype() {
+        let unknown = SlotKey::new(Slot::Owned(SAMPLER), Some("bogus"));
+        let wrong_dtype = SlotKey::new(Slot::Owned(SAMPLER), Some("seed"));
+        let untagged = SlotKey::new(Slot::Owned(SAMPLER), None);
+        for aval in [
+            TensorType::f32(vec![2]),
+            TensorType::new(vec![2], DType::I32),
+        ] {
+            for key in [&unknown, &untagged] {
+                let error = key.admits(&aval).expect_err("not a sampler input");
+                assert_eq!(
+                    error.expected, "one of the sampler inputs by tag",
+                    "{key} {aval}"
+                );
+                assert_eq!(error.actual, aval);
+            }
+        }
+        let error = wrong_dtype
+            .admits(&TensorType::f32(vec![2]))
+            .expect_err("seed is I32");
+        assert_eq!(error.expected, "an I32 tensor");
+        assert_eq!(error.tag.as_deref(), Some("seed"));
+        assert!(
+            wrong_dtype
+                .admits(&TensorType::new(vec![2], DType::I32))
+                .is_ok()
+        );
+        let b = Builder::for_tests();
+        assert!(matches!(
+            b.slot_named(Slot::Owned(SAMPLER), "bogus", TensorType::f32(vec![2])),
+            Err(BuilderError::SlotType(e)) if e.expected == "one of the sampler inputs by tag"
+        ));
+    }
 }

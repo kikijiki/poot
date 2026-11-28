@@ -3,12 +3,13 @@
 //! the cache exists); f32 stays the exact reference and traces no narrowing at all; a backend that cannot
 //! hold the dtype refuses it by name; and the oracle evaluates the narrowed state the device stores.
 
+use poot_executor_parity::token_step::Step;
 use poot_graph_ir::{Graph, OpKind, StateRole};
 use poot_graph_plan::{CompileError, KernelChoice, PlanError, Program, Target, compile};
 use poot_kernelgen::{KernelRequest, KvLane};
 use poot_models::model::{KvDtype, LogitRows, StepShape, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, paged_step, step};
-use poot_models::test_support::weight_map::{MappedModel, Step};
+use poot_models::test_support::weight_map::MappedModel;
 use poot_target::{AmdArch, Backend};
 use poot_tensor::{DType, HostTensor};
 
@@ -260,7 +261,7 @@ fn the_oracle_evaluates_the_cache_the_device_stores() {
             first_layer += 1;
             let rounded: Vec<u16> = f32_values
                 .iter()
-                .map(|&v| poot_quant::scalar::f32_to_f16(v))
+                .map(|&v| poot_tensor::float::f32_to_f16(v))
                 .collect();
             assert_eq!(
                 f16_cache.as_half().expect("the f16 cache's words"),

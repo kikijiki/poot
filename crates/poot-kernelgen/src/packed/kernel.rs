@@ -11,7 +11,7 @@ use poot_quant::format::{Storage, WeightFormat};
 
 use super::decode_plan::DecodePlan;
 use super::indexed::ExpertRows;
-use super::planar::PlanarPlan;
+use super::planar::{PlanarPlan, PlanarRow};
 use super::source::Source;
 use crate::KernelGenError;
 use crate::PackedRows;
@@ -545,16 +545,28 @@ fn contraction_gemv_planar(
                 loaded.extend((0..n).map(|index| selected.slab_bit(index)));
                 loaded.extend(plan.emit_run_load(
                     e,
-                    &sources,
-                    selected.weight_row,
+                    PlanarRow {
+                        src: &sources,
+                        o: selected.weight_row,
+                        k_total: at.k,
+                        out_total: selected.out_rows,
+                    },
                     at.k0,
                     at.count,
-                    at.k,
-                    selected.out_rows,
                 ));
                 loaded
             }
-            None => plan.emit_run_load(e, &plain, at.row, at.k0, at.count, at.k, at.out_total),
+            None => plan.emit_run_load(
+                e,
+                PlanarRow {
+                    src: &plain,
+                    o: at.row,
+                    k_total: at.k,
+                    out_total: at.out_total,
+                },
+                at.k0,
+                at.count,
+            ),
         },
         decode: |e: &mut Emit, at: RunAt, loaded: &[Local]| match selection {
             Some(_) => {
@@ -569,24 +581,28 @@ fn contraction_gemv_planar(
                     .collect();
                 let decoded = plan.emit_run_decode(
                     e,
-                    &sources,
-                    row,
+                    PlanarRow {
+                        src: &sources,
+                        o: row,
+                        k_total: at.k,
+                        out_total: out_rows,
+                    },
                     at.k0,
                     at.count,
-                    at.k,
-                    out_rows,
                     &loaded[3 + n..],
                 );
                 poisoned(e, decoded, Some(poison))
             }
             None => plan.emit_run_decode(
                 e,
-                &plain,
-                at.row,
+                PlanarRow {
+                    src: &plain,
+                    o: at.row,
+                    k_total: at.k,
+                    out_total: at.out_total,
+                },
                 at.k0,
                 at.count,
-                at.k,
-                at.out_total,
                 loaded,
             ),
         },
@@ -681,7 +697,17 @@ fn contraction_register_tiled(
             spec,
             launch,
             TiledWeight::Rows(&mut |e, _step, row, k0, count, k, weight_rows| {
-                plan.emit_run(e, &sources, row, k0, count, k, weight_rows)
+                plan.emit_run(
+                    e,
+                    PlanarRow {
+                        src: &sources,
+                        o: row,
+                        k_total: k,
+                        out_total: weight_rows,
+                    },
+                    k0,
+                    count,
+                )
             }),
         ),
         (None, None) => unreachable!("a storage is block or planar"),

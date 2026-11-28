@@ -623,13 +623,13 @@ fn execute(body: &Body, args: &[(Buf, usize)], workgroups: [u32; 3]) -> Result<(
                 .to_halves()
                 .map_err(fault)?
                 .iter()
-                .flat_map(|&v| poot_quant::scalar::f32_to_f16(v).to_le_bytes())
+                .flat_map(|&v| poot_tensor::float::f32_to_f16(v).to_le_bytes())
                 .collect(),
             Ty::BF16 => buffer
                 .to_halves()
                 .map_err(fault)?
                 .iter()
-                .flat_map(|&v| poot_quant::scalar::f32_to_bf16(v).to_le_bytes())
+                .flat_map(|&v| poot_tensor::float::f32_to_bf16(v).to_le_bytes())
                 .collect(),
             Ty::F32 => buffer
                 .to_f32s()

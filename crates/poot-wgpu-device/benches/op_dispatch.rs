@@ -19,10 +19,7 @@ use poot_executor::{Device as _, EntryId, ExecutableId, Executor as _, NoSync, S
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::op::{BinOp, RedOp, UnOp};
 use poot_graph_ir::types::TensorType;
-use poot_graph_plan::{
-    CompileOptions, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::CompileOptions;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::DType;
@@ -60,13 +57,9 @@ fn setup(
     let store = builder.build();
     let (g, map) = ConstWeights::bind(g, &store);
     let exe = engine.load_weights(Arc::new(store), Arc::new(map)).ok()?;
-    let staged = compile_staged(
+    let staged = poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
     )
     .ok()?;

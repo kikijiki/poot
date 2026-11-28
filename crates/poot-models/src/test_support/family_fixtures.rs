@@ -12,6 +12,7 @@ use crate::architectures::{
 };
 use crate::model::FamilyKey;
 use crate::registry::Fixture;
+use crate::test_support::families;
 
 /// A named extra fixture of a family: `(option name, fixture)`.
 pub type FixtureVariant = (&'static str, fn() -> Fixture);
@@ -42,85 +43,81 @@ const fn row(
 
 /// Every shipped family's checkpoints, in the order of [`crate::registry::SHIPPED`].
 pub const FIXTURES: &[FamilyFixtures] = &[
-    row(qwen2::model::FAMILY, qwen2::model::fixture, &[]),
+    row(qwen2::model::FAMILY, families::qwen2::fixture, &[]),
     row(
         llama::FAMILY,
-        llama::fixture,
-        &[("mixtral", llama::mixtral_fixture)],
+        families::llama::fixture,
+        &[("mixtral", families::llama::mixtral_fixture)],
     ),
-    row(qwen3::FAMILY, qwen3::fixture, &[]),
-    row(olmo2::FAMILY, olmo2::fixture, &[]),
-    row(phi3::FAMILY, phi3::fixture, &[]),
-    row(smollm3::FAMILY, smollm3::fixture, &[]),
+    row(qwen3::FAMILY, families::qwen3::fixture, &[]),
+    row(olmo2::FAMILY, families::olmo2::fixture, &[]),
+    row(phi3::FAMILY, families::phi3::fixture, &[]),
+    row(smollm3::FAMILY, families::smollm3::fixture, &[]),
     row(
         granite::FAMILY,
-        granite::fixture,
-        &[("granitemoe", granite::moe_fixture)],
+        families::granite::fixture,
+        &[("granitemoe", families::granite::moe_fixture)],
     ),
-    row(mpt::FAMILY, mpt::fixture, &[]),
-    row(bloom::FAMILY, bloom::fixture, &[]),
-    row(gemma3::FAMILY, gemma3::fixture, &[]),
-    row(gemma2::FAMILY, gemma2::fixture, &[]),
-    row(qwen3moe::FAMILY, qwen3moe::fixture, &[]),
-    row(gpt_oss::FAMILY, gpt_oss::fixture, &[]),
-    row(olmoe::FAMILY, olmoe::fixture, &[]),
+    row(mpt::FAMILY, families::mpt::fixture, &[]),
+    row(bloom::FAMILY, families::bloom::fixture, &[]),
+    row(gemma3::FAMILY, families::gemma3::fixture, &[]),
+    row(gemma2::FAMILY, families::gemma2::fixture, &[]),
+    row(qwen3moe::FAMILY, families::qwen3moe::fixture, &[]),
+    row(gpt_oss::FAMILY, families::gpt_oss::fixture, &[]),
+    row(olmoe::FAMILY, families::olmoe::fixture, &[]),
     row(
         gemma4::FAMILY,
-        gemma4::fixture,
-        &[("moe", gemma4::moe_fixture)],
+        families::gemma4::fixture,
+        &[("moe", families::gemma4::moe_fixture)],
     ),
     row(
         minimax_m2::FAMILY,
-        minimax_m2::fixture,
-        &[("finetune", minimax_m2::finetune_fixture)],
+        families::minimax_m2::fixture,
+        &[("finetune", families::minimax_m2::finetune_fixture)],
     ),
-    row(deepseek2::FAMILY, deepseek2::fixture, &[]),
-    row(deepseek3::FAMILY, deepseek3::fixture, &[]),
-    row(deepseek32::FAMILY, deepseek32::fixture, &[]),
-    row(nemotron_h::FAMILY, nemotron_h::fixture, &[]),
+    row(deepseek2::FAMILY, families::deepseek2::fixture, &[]),
+    row(deepseek3::FAMILY, families::deepseek3::fixture, &[]),
+    row(deepseek32::FAMILY, families::deepseek32::fixture, &[]),
+    row(nemotron_h::FAMILY, families::nemotron_h::fixture, &[]),
     row(
         deepseek4::FAMILY,
-        deepseek4::fixture,
-        &[("finetune", deepseek4::finetune_fixture)],
+        families::deepseek4::fixture,
+        &[("finetune", families::deepseek4::finetune_fixture)],
     ),
     row(
         bert::FAMILY,
-        bert::fixture,
-        &[("cross_encoder", bert::cross_encoder_fixture)],
+        families::bert::fixture,
+        &[("cross_encoder", families::bert::cross_encoder_fixture)],
     ),
     row(
         crate::multimodal::idefics3::FAMILY,
-        crate::multimodal::idefics3::fixture,
+        families::idefics3::fixture,
         &[],
     ),
-    row(qwen3next::FAMILY, qwen3next::fixture, &[]),
+    row(qwen3next::FAMILY, families::qwen3next::fixture, &[]),
     row(
         qwen38_27b::FAMILY,
-        qwen38_27b::fixture,
+        families::qwen38_27b::fixture,
         &[
-            ("text", qwen38_27b::fixture_text),
-            ("fp8", qwen38_27b::fixture_fp8),
-            ("finetune", qwen38_27b::finetune_fixture),
+            ("text", families::qwen38_27b::fixture_text),
+            ("fp8", families::qwen38_27b::fixture_fp8),
+            ("finetune", families::qwen38_27b::finetune_fixture),
         ],
     ),
     row(
         qwen38::FAMILY,
-        qwen38::fixture,
+        families::qwen38::fixture,
         &[
-            ("packed", qwen38::packed_fixture),
-            ("finetune", qwen38::finetune_fixture),
+            ("packed", families::qwen38::packed_fixture),
+            ("finetune", families::qwen38::finetune_fixture),
         ],
     ),
     row(
         glm53_flash::FAMILY,
-        glm53_flash::fixture,
-        &[("finetune", glm53_flash::finetune_fixture)],
+        families::glm53_flash::fixture,
+        &[("finetune", families::glm53_flash::finetune_fixture)],
     ),
-    row(
-        qwen2::model::VL_FAMILY,
-        crate::multimodal::qwen_vl::fixture,
-        &[],
-    ),
+    row(qwen2::model::VL_FAMILY, families::qwen_vl::fixture, &[]),
 ];
 
 /// `family`'s checkpoints.

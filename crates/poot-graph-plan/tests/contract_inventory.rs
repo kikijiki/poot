@@ -7,6 +7,9 @@
 //!
 //! Mutation: re-add `prepare_target_graph` behind `#[cfg(test)]` anywhere in the workspace; `deleted_contracts_stay_deleted`
 //! goes red naming the file.
+//!
+//! POOT-1249 SC-005 mutation: re-add an `Unimplemented(&'static str)` variant to `poot_executor::LoadError`;
+//! `deleted_contracts_stay_deleted` goes red naming `error.rs` and the line.
 
 use std::path::{Path, PathBuf};
 
@@ -182,6 +185,35 @@ fn deleted_contracts_stay_deleted() {
             );
         }
     }
+    // POOT-1249: the executor's catch-all refusal was a variant, which `defines` does not see. A load refusal is
+    // `PlanInvalid`, `Unsupported` or `TargetMismatch`.
+    let mut executor_files = 0;
+    for (path, text) in &sources {
+        if !path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("poot-executor/src/")
+        {
+            continue;
+        }
+        executor_files += 1;
+        for (number, line) in text.lines().enumerate() {
+            let named = !line.trim_start().starts_with("//")
+                && line
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| word == "Unimplemented");
+            assert!(
+                !named,
+                "`Unimplemented` (an untyped load refusal) is back at {}:{}",
+                path.display(),
+                number + 1
+            );
+        }
+    }
+    assert!(
+        executor_files > 0,
+        "the inventory walked no executor source"
+    );
 }
 
 /// The packed graph builders are fixtures with no production caller (a model declares dense weights and

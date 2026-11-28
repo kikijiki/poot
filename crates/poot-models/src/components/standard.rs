@@ -957,10 +957,6 @@ pub(crate) mod oracle {
             .collect()
     }
 
-    fn bf16_bits(v: f32) -> u16 {
-        (v.to_bits() >> 16) as u16
-    }
-
     /// A packed payload's logical `[rows, K]` values.
     fn decoded(payload: &PackedPayload) -> Vec<f32> {
         let [rows, k] = payload.weight().shape();
@@ -1015,7 +1011,7 @@ pub(crate) mod oracle {
             let n = shape.iter().product();
             let bits = random(n, self.next_seed())
                 .into_iter()
-                .map(bf16_bits)
+                .map(poot_tensor::float::f32_to_bf16)
                 .collect();
             self.entries
                 .insert(id, (shape.to_vec(), Stored::Bf16(bits)));
@@ -1086,7 +1082,12 @@ pub(crate) mod oracle {
                 .map(|(v, r)| v + 0.25 + r)
                 .collect();
             let stored = match self.entries[&id].1 {
-                Stored::Bf16(_) => Stored::Bf16(values.into_iter().map(bf16_bits).collect()),
+                Stored::Bf16(_) => Stored::Bf16(
+                    values
+                        .into_iter()
+                        .map(poot_tensor::float::f32_to_bf16)
+                        .collect(),
+                ),
                 Stored::F32(_) => Stored::F32(values),
                 Stored::E4m3(_) | Stored::Packed(_) | Stored::PackedStack(_) => {
                     panic!("perturb an F32 or BF16 weight")
@@ -1285,10 +1286,10 @@ pub(crate) mod oracle {
                     state[i].iter().map(|&v| v as i32).collect(),
                 ),
                 DType::F16 => {
-                    HostTensor::f16(aval.shape.clone(), halves(poot_quant::scalar::f32_to_f16))
+                    HostTensor::f16(aval.shape.clone(), halves(poot_tensor::float::f32_to_f16))
                 }
                 DType::BF16 => {
-                    HostTensor::bf16(aval.shape.clone(), halves(poot_quant::scalar::f32_to_bf16))
+                    HostTensor::bf16(aval.shape.clone(), halves(poot_tensor::float::f32_to_bf16))
                 }
                 _ => HostTensor::f32(aval.shape.clone(), state[i].to_vec()),
             };
@@ -1538,10 +1539,6 @@ pub(crate) mod oracle {
         start: i32,
         state: &[Vec<f32>],
     ) -> (Vec<f32>, Vec<Vec<f32>>, Hosting) {
-        use poot_graph_plan::multi_device::topology::DeviceId;
-        use poot_graph_plan::staged::{
-            DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged,
-        };
         let logits = if tokens.len() == 1 {
             LogitRows::Last
         } else {
@@ -1580,13 +1577,9 @@ pub(crate) mod oracle {
             backend: poot_target::Backend::SpirvVulkan,
             caps: poot_test_util::device_caps::wgpu_rdna3_igpu(),
         };
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &g,
-            &TargetSet::single(DeviceId(0), target),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            target,
             &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
         )

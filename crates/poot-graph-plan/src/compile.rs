@@ -28,6 +28,7 @@ use crate::planner::{OutputBuffer, plan_eqn_compiled, plan_graph};
 use crate::predicates::GraphTables;
 use crate::refusal::{Pins, refusal_at};
 use crate::state_commit::StateCommitPlan;
+use crate::storage_analysis::admit_value_dtypes;
 #[cfg(feature = "test-support")]
 use crate::types::{DispatchPlanError, ScratchDecl};
 use crate::types::{GraphStorage, ValueStorage};
@@ -365,7 +366,7 @@ impl CompileOptions {
 ///
 /// - `max_intermediate_values` and `max_intermediate_eqns` cap the value table and the equation list of
 ///   every graph a pass produces, the traced input and the final program included. A pass that would
-///   append past either returns [`CompileError::Expansion`] before the append.
+///   append past either returns [`AdmissionError::Expansion`] before the append.
 /// - `max_graph_literal_bytes` and `max_graph_owned_bytes` cap the inline scalar literals and the
 ///   requested owned storage (records, names, operand lists) of the graphs a pass builds through a
 ///   tracer [`Builder`](poot_graph_ir::Builder): the same two [`TraceLimits`](poot_graph_ir::TraceLimits)
@@ -473,16 +474,9 @@ pub enum CompileError {
     /// claimed contraction.
     #[error(transparent)]
     PackedDequant(Box<PackedDequantProductionError>),
-    /// A pass would have grown the graph past [`CompileLimits`]: nothing past the limit was appended and no
-    /// program exists.
+    /// The graph itself is not admitted, whatever the target lowers: see [`AdmissionError`].
     #[error(transparent)]
-    Expansion(Box<ExpansionError>),
-    /// An `I32 -> F32` cast whose operand the graph does not prove exactly representable (POOT-726).
-    #[error(transparent)]
-    CastRange(Box<CastRangeError>),
-    /// An `IndexedMatMul` whose expert ids the graph does not prove inside `[0, E)` (POOT-1119).
-    #[error(transparent)]
-    ExpertIds(Box<ExpertIdsError>),
+    Admission(Box<AdmissionError>),
     /// A pass produced a graph the edit check refused: a defect of the pass, never of the input graph
     /// (every `Graph` is well formed on its own).
     #[error(transparent)]
@@ -496,6 +490,22 @@ pub enum CompileError {
         /// The target's backend.
         backend: poot_target::Backend,
     },
+}
+
+/// Why a graph is not admitted to compilation: a fact the graph must prove about itself, or a resource
+/// limit it must stay within. None is a gap of a target's lowering table, which is a [`PlanError::Refused`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AdmissionError {
+    /// A pass would have grown the graph past [`CompileLimits`]: nothing past the limit was appended and no
+    /// program exists.
+    #[error(transparent)]
+    Expansion(#[from] ExpansionError),
+    /// An `I32 -> F32` cast whose operand the graph does not prove exactly representable (POOT-726).
+    #[error(transparent)]
+    CastRange(#[from] CastRangeError),
+    /// An `IndexedMatMul` whose expert ids the graph does not prove inside `[0, E)` (POOT-1119).
+    #[error(transparent)]
+    ExpertIds(#[from] ExpertIdsError),
 }
 
 /// Refuse `feedback` for `target` when its compiler does not compile for the target's backend.
@@ -678,7 +688,7 @@ fn refuse_unproven_expert_ids(g: &Graph) -> Result<(), ExpertIdsError> {
 
 impl From<ExpertIdsError> for CompileError {
     fn from(error: ExpertIdsError) -> Self {
-        CompileError::ExpertIds(Box::new(error))
+        CompileError::Admission(Box::new(error.into()))
     }
 }
 
@@ -708,7 +718,7 @@ impl From<LoraError> for CompileError {
 
 impl From<ExpansionError> for CompileError {
     fn from(error: ExpansionError) -> Self {
-        CompileError::Expansion(Box::new(error))
+        CompileError::Admission(Box::new(error.into()))
     }
 }
 
@@ -720,7 +730,7 @@ impl From<EditError> for CompileError {
 
 impl From<CastRangeError> for CompileError {
     fn from(error: CastRangeError) -> Self {
-        CompileError::CastRange(Box::new(error))
+        CompileError::Admission(Box::new(error.into()))
     }
 }
 
@@ -1021,6 +1031,7 @@ pub fn compile(
     refuse_foreign_feedback(target, options.register_feedback.as_ref())?;
     let budget = GraphBudget::of(&options.limits);
     budget.admit("compile input", g)?;
+    admit_value_dtypes(g, target.id())?;
     // The LoRA mode transform comes first: it rewrites the traced graph, and everything after it
     // (the baseline numerics included) sees the adapted graph as the one it was handed.
     let adapted;
@@ -1883,9 +1894,12 @@ fn npu_region_error(
                 .expect("a lowering refuses an equation of the graph it was given");
             refusal_at(GraphTables::from(graph), eqn, target, missing)
         }
-        NpuRegionRefusal::Argument { value, dtype, gap } => {
-            PlanError::UnrepresentableValue { value, dtype, gap }
-        }
+        NpuRegionRefusal::Argument { value, dtype, gap } => PlanError::UnrepresentableValue {
+            value,
+            dtype,
+            target: target.into(),
+            gap,
+        },
         NpuRegionRefusal::StepWidth { width, configured } => {
             PlanError::StepWidth { width, configured }
         }
@@ -2015,23 +2029,33 @@ mod tests {
         assert_eq!(program.numerics_class(), Tier2Class::BitExact);
     }
 
-    /// SC-002: the target's grid is data. The E4M3FN decode dispatch plans on the measured wgpu grid and is
+    /// SC-002: the target's grid is data. The packed-E4M3FN row gather plans on the measured wgpu grid and is
     /// refused, naming the equation, the target and the synthetic limit, on a device whose x-grid holds
     /// fewer workgroups than the dispatch needs.
     #[test]
     fn compile_refuses_a_dispatch_beyond_the_target_grid() {
         let b = Builder::for_tests();
-        let raw = b
-            .constant("raw", TensorType::new(vec![1024, 1], DType::E4M3FN))
+        let table = b
+            .constant("table", TensorType::new(vec![16, 256], DType::E4M3FN))
             .unwrap();
-        let out = b.cast(raw, DType::F32).unwrap();
+        let ids = b
+            .slot_named_ranged(
+                Slot::Token,
+                "ids",
+                TensorType::new(vec![4], DType::I32),
+                IndexRange::below(16).unwrap(),
+            )
+            .unwrap();
+        let out = b
+            .cast(b.gather(table, 0, ids).unwrap(), DType::F32)
+            .unwrap();
         let g = b.finish(out).unwrap();
         compile(&g, &wgpu(), &REPLAY).expect("the measured wgpu grid holds the dispatch");
 
         let mut narrow = wgpu();
         gpu_caps_mut(&mut narrow).max_grid = [2, 65_535, 65_535];
         let refusal = refusal(compile(&g, &narrow, &REPLAY), "a two-workgroup x-grid");
-        assert_eq!(refusal.eqn, out.id());
+        assert_eq!(refusal.eqn, out.id(), "the row gather the fold made");
         assert_eq!(refusal.target, TargetId::Gpu(Backend::SpirvVulkan));
         let Capability::DispatchGridLimit {
             workgroups_x,
@@ -3112,7 +3136,7 @@ mod tests {
     /// reads it, so that reader is the region's I32 leaf (a view of the slot).
     ///
     /// Mutation (never left in the tree): type the Gather's index param `Slice<f32>` in the movement
-    /// generator -> `Plan(I32ReadAsF32 { value: 0, reader: .. })`.
+    /// generator -> a `ParamElement` refusal naming value 0.
     #[test]
     fn compile_reads_an_i32_slot_on_one_lane_for_gather_and_cast() {
         let b = Builder::for_tests();
@@ -3179,7 +3203,7 @@ mod tests {
     /// `compile` plans one dense I32 buffer for the slot.
     ///
     /// Mutation (never left in the tree): type the scatter's slot map as `Ty::F32`
-    /// (`kernelgen data_movement`) -> `Plan(I32ReadAsF32)`.
+    /// (`kernelgen data_movement`) -> a `ParamElement` refusal.
     #[test]
     fn compile_reads_an_i32_slot_on_one_lane_for_gather_and_scatter_update() {
         let b = Builder::for_tests();
@@ -3464,9 +3488,17 @@ mod tests {
         compile(g, &wgpu(), &REPLAY).map(|_| ())
     }
 
-    fn refused_cast(error: CompileError) -> CastRangeError {
+    /// The admission refusal of `error`.
+    fn admission(error: CompileError) -> AdmissionError {
         match error {
-            CompileError::CastRange(error) => *error,
+            CompileError::Admission(error) => *error,
+            other => panic!("expected an admission refusal, got {other:?}"),
+        }
+    }
+
+    fn refused_cast(error: CompileError) -> CastRangeError {
+        match admission(error) {
+            AdmissionError::CastRange(error) => error,
             other => panic!("expected a cast-range refusal, got {other:?}"),
         }
     }
@@ -3591,8 +3623,10 @@ mod tests {
         fn verdict(g: &Graph) -> Verdict {
             match compile_verdict(g) {
                 Ok(()) => Verdict::Proved,
-                Err(CompileError::CastRange(_)) => Verdict::Refused,
-                Err(other) => panic!("a refusal other than the cast range: {other:?}"),
+                Err(error) => {
+                    refused_cast(error);
+                    Verdict::Refused
+                }
             }
         }
         fn guarded_selector(bound: usize) -> Graph {
@@ -3746,8 +3780,8 @@ mod tests {
         }
 
         fn refused(error: CompileError) -> ExpertIdsError {
-            match error {
-                CompileError::ExpertIds(error) => *error,
+            match admission(error) {
+                AdmissionError::ExpertIds(error) => error,
                 other => panic!("expected an expert-ids refusal, got {other:?}"),
             }
         }
@@ -4868,7 +4902,7 @@ mod tests {
     /// POOT-1119, through `compile`: the split of a routed stack keeps the expert-id proof. The ids of the
     /// unsplit graph are declared in `[0, E)`; each piece's ids (`max(id - lo, 0) % (hi - lo)`) are proven in
     /// the piece's own `[0, hi - lo)` by the range rules, so `compile` admits the split graph, and a split
-    /// that lost the proof (ids left as shifted arithmetic) would be refused as `ExpertIds`.
+    /// that lost the proof (ids left as shifted arithmetic) would be refused as `AdmissionError::ExpertIds`.
     /// Mutation: in `split_oversized_expert_stacks` replace the `RemU` by the piece length with an `Add` of
     /// `0` (the ids stay unbounded arithmetic); the split graph is refused with `ExpertIds ... OutOfRange`
     /// and this goes red.

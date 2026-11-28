@@ -82,19 +82,19 @@ fn f32_words_le(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// f16 bits of a normal `value` with at most 10 mantissa bits (exact, no rounding).
-fn f16_bits_exact(value: f32) -> u16 {
-    let bits = value.to_bits();
-    assert_eq!(bits & 0x1fff, 0, "{value} is not exact in f16");
-    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    assert!((1..31).contains(&exponent), "{value} is not a normal f16");
-    (((bits >> 16) & 0x8000) | ((exponent as u32) << 10) | ((bits >> 13) & 0x3ff)) as u16
-}
-
+/// The little-endian f16 words of `values`, each of which f16 holds exactly.
 fn f16_words_le(values: &[f32]) -> Vec<u8> {
     values
         .iter()
-        .flat_map(|&v| f16_bits_exact(v).to_le_bytes())
+        .flat_map(|&v| {
+            let word = poot_tensor::float::f32_to_f16(v);
+            assert_eq!(
+                poot_tensor::float::f16_to_f32(word),
+                v,
+                "{v} is not exact in f16"
+            );
+            word.to_le_bytes()
+        })
         .collect()
 }
 

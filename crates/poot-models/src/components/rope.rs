@@ -1,13 +1,13 @@
 //! Half-split rotary position embedding at absolute positions, its checked parameters, and the HF
 //! `rope_scaling` block as a [`RopeFlavor`].
 //!
-//! The cos/sin tables are [`ComputedConst::Rope`](poot_graph_ir::ComputedConst::Rope) constants
+//! The cos/sin tables are computed constants ([`RopeSpec::computed`])
 //! sized by the step's capacity, not weights; a step gathers its rows by the
 //! absolute positions in `Slot::Pos`, so a chunk continuing a sequence rotates at its true
 //! positions.
 
-use poot_graph_ir::rope_table::{
-    RopeFactors, RopeFlavor, RopeSpec, RopeSpecError, RopeTable, rope_tables,
+use crate::components::rope_table::{
+    RopeFlavor, RopeSpec, RopeSpecError, RopeTable, intern_factors, rope_tables,
 };
 use poot_graph_ir::{BinOp, Builder, Slot, SlotKey, Traced, UnOp, ops};
 
@@ -129,12 +129,6 @@ impl RopeParams {
                 ConfigReason::Mismatch {
                     expected,
                     found: got,
-                },
-            ),
-            RopeSpecError::Extent { what, .. } => ParamError::new(
-                what,
-                ConfigReason::Exceeds {
-                    max: u32::MAX as usize,
                 },
             ),
         })?;
@@ -418,7 +412,7 @@ pub fn hf_rope_flavor(
                     .iter()
                     .map(|v| v.as_f64().map(|v| v as f32).ok_or(wrong(field)))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(RopeFactors::intern(&values).as_slice())
+                Ok(intern_factors(&values))
             };
             RopeFlavor::LongRope {
                 original: original()?.or(config_original).unwrap_or(max_positions),
@@ -467,7 +461,7 @@ pub fn rope_rows(
     let (rows, tokens) = (shape[0], shape[1]);
     let rotary = p.rotary();
     let table = |table| {
-        let computed = p.spec.computed(table, capacity)?;
+        let computed = p.spec.computed(table, capacity);
         let full = b.computed(computed)?;
         Ok::<_, TraceError>(b.reshape(b.gather(full, 0, pos)?, vec![rows, 1, tokens, rotary])?)
     };
@@ -494,7 +488,7 @@ pub fn apply_rope_sectioned(
     let shape = b.aval(x)?.shape;
     let (rows, tokens) = (shape[0], shape[2]);
     let table = |table| {
-        let computed = p.spec.computed(table, capacity)?;
+        let computed = p.spec.computed(table, capacity);
         Ok::<_, TraceError>(b.computed(computed)?)
     };
     let axes: Vec<Traced> = (0..3)
@@ -528,7 +522,7 @@ pub fn rope_strided_rows(
 ) -> Result<RopeRows, TraceError> {
     let rotary = p.rotary();
     let table = |table| {
-        let computed = p.spec.computed(table, capacity)?;
+        let computed = p.spec.computed(table, capacity);
         let full = b.computed(computed)?;
         let tiles = b.reshape(
             b.slice(full, 0, 0, count * stride)?,

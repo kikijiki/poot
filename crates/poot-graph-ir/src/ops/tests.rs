@@ -1,5 +1,6 @@
 use super::*;
 use crate::op::OpKind;
+use crate::types::TensorType;
 
 /// The equation kinds `f` emits over one `[2, 3]` input, in trace order.
 fn trace_kinds(f: fn(&Builder, Traced) -> Result<Traced, BuilderError>) -> Vec<OpKind> {
@@ -206,7 +207,6 @@ fn a_live_attention_bound_types_at_every_float_dtype() {
 /// `Rank { expected: 2, found: [2, 3] }`.
 #[test]
 fn a_paged_view_over_a_mis_ranked_map_or_pool_is_a_typed_refusal() {
-    use crate::types::TensorType;
     let b = Builder::for_tests();
     let pool = b.constant("pool", TensorType::f32(vec![8, 2, 4])).unwrap();
     let flat_pool = b

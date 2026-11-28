@@ -15,11 +15,7 @@ use poot_graph_ir::op::{BinOp, RedOp, UnOp};
 use poot_graph_ir::ops::{attention_masked, rmsnorm, silu};
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Graph, SlotKey, Storage, ValueId};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor, HostView};
@@ -40,13 +36,9 @@ fn try_gpu() -> Option<(Box<dyn Executor>, Target)> {
 /// Compile `g` for `target` through the executor contract's one staged program.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -970,13 +962,13 @@ fn random_uniform_cross_backend() {
     };
     let (rows, cols) = (3usize, 37usize);
     let b = Builder::for_tests();
-    // `seed` is I32, so it rides as a `Slot` (card 551a's `Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER)`), not a `Storage::Const`:
+    // `seed` is I32, so it rides as a `Slot` (card 551a's `Slot::Owned(poot_blocks::sampling::SAMPLER)`), not a `Storage::Const`:
     // `split_consts_and_slots`'s shared helper hardcodes F32 weight storage for consts (every other
     // cross_backend test is F32-only), so this test builds its own slot bind with the real I32 dtype
     // instead of widening the test helper for this one case.
     let seed = b
         .slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "seed",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1007,7 +999,7 @@ fn random_uniform_cross_backend() {
     let entry = exec.add_entry(exe, &program).unwrap();
     let seed_bytes: Vec<u8> = seed_data.iter().flat_map(|v| v.to_le_bytes()).collect();
     let bind = SlotBind {
-        key: poot_graph_ir::ops::sampling::SamplerInput::Seed.key(),
+        key: poot_blocks::sampling::SamplerInput::Seed.key(),
         shape: vec![rows],
         dtype: DType::I32,
         bytes: seed_bytes,
@@ -1028,7 +1020,7 @@ fn random_uniform_cross_backend() {
 
 /// Builds and runs a Gumbel-family `SampleToken` graph through the full contract: `logits`/`noise`/
 /// `params` as F32 consts (`split_consts_and_slots` elsewhere in this file hardcodes F32 for consts,
-/// which is right for these three), `top_k` (when present) as an I32 `Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER)` bind - the same
+/// which is right for these three), `top_k` (when present) as an I32 `Slot::Owned(poot_blocks::sampling::SAMPLER)` bind - the same
 /// dtype problem `random_uniform_cross_backend` documents, handled the same way.
 fn run_gumbel_family_contract(
     exec: &mut dyn Executor,
@@ -1056,7 +1048,7 @@ fn run_gumbel_family_contract(
     if let Some((_, shape, data)) = &top_k {
         let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
         binds.push(SlotBind {
-            key: poot_graph_ir::ops::sampling::SamplerInput::TopK.key(),
+            key: poot_blocks::sampling::SamplerInput::TopK.key(),
             shape: shape.clone(),
             dtype: DType::I32,
             bytes,
@@ -1188,7 +1180,7 @@ fn sample_token_gumbel_topk_cross_backend() {
     let top_k = {
         use poot_graph_ir::Slot;
         b.slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1297,7 +1289,7 @@ fn sample_token_topp_nucleus_matches_cpu_cross_backend() {
         let top_k = {
             use poot_graph_ir::Slot;
             b.slot_named(
-                Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+                Slot::Owned(poot_blocks::sampling::SAMPLER),
                 "top_k",
                 TensorType::new(vec![rows], DType::I32),
             )
@@ -1414,7 +1406,7 @@ fn sample_token_gumbel_topk_topp_cross_backend() {
     let top_k = {
         use poot_graph_ir::Slot;
         b.slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], DType::I32),
         )
@@ -1519,7 +1511,7 @@ fn sample_token_gumbel_topp_only_excludes_untruncated_winner_cross_backend() {
     let top_k = {
         use poot_graph_ir::Slot;
         b.slot_named(
-            Slot::Owned(poot_graph_ir::ops::sampling::SAMPLER),
+            Slot::Owned(poot_blocks::sampling::SAMPLER),
             "top_k",
             TensorType::new(vec![rows], DType::I32),
         )

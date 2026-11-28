@@ -54,6 +54,14 @@ Capability	IntegerToFloat	covered	crates/poot-npu/src/vpu_lowering.rs	an_integer
 Capability	NarrowingRange	covered	crates/poot-npu/src/vpu_lowering.rs	a_multiplicative_literal_past_f16_is_refused_under_the_narrowing_contract
 Capability	VpuOpset	covered	crates/poot-npu/src/vpu_lowering.rs	ops_without_an_opset_lowering_are_refused_by_name
 Capability	PackedSourceAddressing	covered	crates/poot-graph-plan/src/compile.rs	compile_refuses_a_packed_source_past_the_backends_index_width
+Capability	ParamElement	covered	crates/poot-graph-plan/src/storage_analysis.rs	bf16_const_reads_refuse_a_reader_without_the_lane
+Capability	ElementCountOverflow	covered	crates/poot-graph-plan/src/tests.rs	exact_i32_planner_rejects_static_numel_overflow
+# OpLayout, OperandRank, MaskHeadAxis: each guards a layout rule `OpKind::infer` already enforces, and every
+# graph the planner reads passed `infer`, so no checked graph reaches them; they stand where the planner reads the
+# layout instead of panicking (POOT-1249 replaced `PlanError::BadShape(String)` with them).
+Capability	OpLayout	gap	-	-
+Capability	OperandRank	gap	-	-
+Capability	MaskHeadAxis	gap	-	-
 @enum	BindError	crates/poot-executor/src/error.rs	crates/poot-executor,crates/poot-llm
 BindError	Missing	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed
 BindError	Unknown	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed

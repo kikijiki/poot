@@ -535,7 +535,7 @@ fn a_narrowed_packed_indexed_contraction_reads_its_operands_as_declared() {
             let blocks: Vec<u8> = (0..3u8)
                 .flat_map(|row| {
                     let scale =
-                        poot_quant::scalar::f32_to_f16(0.0123 + 0.0071 * f32::from(row + expert));
+                        poot_tensor::float::f32_to_f16(0.0123 + 0.0071 * f32::from(row + expert));
                     let codes = (0..32u8).map(move |c| {
                         (c.wrapping_mul(37).wrapping_add(row * 11 + expert * 5)) as i8 as u8
                     });

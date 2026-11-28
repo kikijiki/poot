@@ -765,12 +765,6 @@ pub enum WiringError {
     /// A sandwich layer built without its two post norms.
     #[error("a sandwich layer needs its post norms")]
     SandwichWithoutPostNorms,
-    /// A vision step whose patch count does not fit the rotary table's `u32` positions.
-    #[error("{patches} patches do not fit a rotary table of u32 positions")]
-    PatchesOutOfRange {
-        /// The step's patch count.
-        patches: usize,
-    },
     /// A sharded embedding table with no shard to read.
     #[error("a sharded table has no shards")]
     TableWithoutShards,
@@ -874,15 +868,15 @@ pub enum TraceError {
         /// Why the shape is refused.
         reason: ShapeReason,
     },
-    /// A rope table the step's capacity or the family's spec cannot build.
+    /// A rope table the family's spec cannot build.
     #[error("rope table: {0}")]
-    RopeTable(#[from] poot_graph_ir::rope_table::RopeSpecError),
+    RopeTable(#[from] crate::components::rope_table::RopeSpecError),
     /// An index-bounds guard the tracer emitted refused its selector or bound.
     #[error("index guard: {0}")]
     IndexGuard(Box<poot_graph_ir::IndexGuardError>),
     /// A u64-hash composition refused its modulus or operand.
     #[error("u64 hash: {0}")]
-    Hash(Box<poot_graph_ir::ops::U64HashError>),
+    Hash(Box<crate::components::u64_hash::U64HashError>),
     /// The family's wiring is defective: see [`WiringError`].
     #[error("the family's tracer wiring is defective: {0}")]
     Wiring(#[from] WiringError),
@@ -906,10 +900,10 @@ impl From<poot_graph_ir::IndexGuardError> for TraceError {
     }
 }
 
-impl From<poot_graph_ir::ops::U64HashError> for TraceError {
-    fn from(error: poot_graph_ir::ops::U64HashError) -> Self {
+impl From<crate::components::u64_hash::U64HashError> for TraceError {
+    fn from(error: crate::components::u64_hash::U64HashError) -> Self {
         match error {
-            poot_graph_ir::ops::U64HashError::Build(build) => build.into(),
+            crate::components::u64_hash::U64HashError::Build(build) => build.into(),
             other => TraceError::Hash(Box::new(other)),
         }
     }

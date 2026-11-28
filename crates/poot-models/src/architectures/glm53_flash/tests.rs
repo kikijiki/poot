@@ -2,6 +2,8 @@
 //! decode, the step shapes, a missing tensor, the multi-token-prediction tensors, the mHC streams and
 //! the config.
 
+use crate::registry::Fixture;
+use crate::test_support::families::glm53_flash::*;
 mod reference;
 
 use std::num::NonZeroUsize;

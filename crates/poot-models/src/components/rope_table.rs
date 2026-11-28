@@ -1,5 +1,5 @@
-//! RoPE cos/sin tables: the one formula behind the driver's host `rope.cos`/`rope.sin` constants and
-//! [`ComputedConst::Rope`](crate::ComputedConst::Rope) (Card 562a, R-562-2).
+//! RoPE cos/sin tables: the one formula behind a model's rotary constants ([`RopeSpec::computed`]) and the
+//! host tables the llama.cpp factor decode and the tests build with [`rope_tables`].
 //!
 //! A table is `[positions, dim]` row-major with its two halves duplicated (the half-split rotary
 //! decomposition: row `p`, column `i` is `cos(p * inv_freq[i % (dim / 2)])`, times the flavor's
@@ -10,16 +10,10 @@
 //! in with its own `positions`, the largest position it can serve.
 
 use std::hash::{Hash, Hasher};
-use std::sync::Mutex;
+use std::mem::discriminant;
+use std::sync::{Mutex, PoisonError};
 
-use crate::graph::ComputedConst;
-
-/// One LongRoPE per-frequency divisor table, interned for the life of the process so a
-/// [`RopeSpec`] (and the [`ComputedConst`] holding it) stays `Copy + Eq + Hash`. Equality and hashing
-/// are by `f32` bit pattern, so two specs are the same constant exactly when their tables are bit
-/// for bit equal. A process interns one table per distinct checkpoint config, a few hundred bytes each.
-#[derive(Clone, Copy, Debug)]
-pub struct RopeFactors(&'static [f32]);
+use poot_graph_ir::{ComputedConst, ConstTable, TableConst};
 
 static INTERNED_FACTORS: Mutex<Vec<&'static [f32]>> = Mutex::new(Vec::new());
 
@@ -27,46 +21,25 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
-impl RopeFactors {
-    /// The interned copy of `values`: the table already interned when one is bit for bit equal.
-    pub fn intern(values: &[f32]) -> Self {
-        let mut interned = INTERNED_FACTORS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(found) = interned.iter().find(|t| same_bits(t, values)) {
-            return Self(found);
-        }
-        let leaked: &'static [f32] = Box::leak(values.to_vec().into_boxed_slice());
-        interned.push(leaked);
-        Self(leaked)
+/// The interned copy of one LongRoPE per-frequency divisor table, for a flavor that outlives its source:
+/// the table already interned when one is bit for bit equal. A process interns one table per distinct
+/// checkpoint config, a few hundred bytes each.
+pub(crate) fn intern_factors(values: &[f32]) -> &'static [f32] {
+    let mut interned = INTERNED_FACTORS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = interned.iter().find(|t| same_bits(t, values)) {
+        return found;
     }
-
-    /// The divisors, one per frequency pair.
-    pub fn as_slice(self) -> &'static [f32] {
-        self.0
-    }
-}
-
-impl PartialEq for RopeFactors {
-    fn eq(&self, other: &Self) -> bool {
-        same_bits(self.0, other.0)
-    }
-}
-
-impl Eq for RopeFactors {}
-
-impl Hash for RopeFactors {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.len().hash(state);
-        for v in self.0 {
-            v.to_bits().hash(state);
-        }
-    }
+    let leaked: &'static [f32] = Box::leak(values.to_vec().into_boxed_slice());
+    interned.push(leaked);
+    leaked
 }
 
 /// How a table's inverse frequencies are derived from the base. Every flavor is fully determined by
-/// a checkpoint config; [`rope_tables`] also takes GGUF's per-frequency factors separately.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// a checkpoint config; [`rope_tables`] also takes GGUF's per-frequency factors separately. Two flavors are
+/// equal, and hash alike, when every parameter is equal bit for bit: they are then one table.
+#[derive(Clone, Copy, Debug)]
 pub enum RopeFlavor<'a> {
     /// `inv_freq[j] = theta^(-2j / dim)`.
     Plain,
@@ -132,6 +105,76 @@ pub enum RopeFlavor<'a> {
         /// The number of leading frequency pairs that rotate; every later pair is NoPE.
         rotated: usize,
     },
+}
+
+impl RopeFlavor<'_> {
+    /// Every parameter's bits in declaration order, a LongRoPE table's presence and length before its
+    /// divisors: with the variant, the identity two flavors share exactly when they build one table.
+    fn parameter_bits(&self) -> Vec<u64> {
+        let float = |v: f32| u64::from(v.to_bits());
+        let extent = |v: usize| v as u64;
+        match *self {
+            RopeFlavor::Plain => Vec::new(),
+            RopeFlavor::Linear { factor } => vec![float(factor)],
+            RopeFlavor::DynamicNtk { factor, original } => vec![float(factor), extent(original)],
+            RopeFlavor::Yarn {
+                factor,
+                original,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+            } => {
+                let mut bits = vec![
+                    float(factor),
+                    extent(original),
+                    float(beta_fast),
+                    float(beta_slow),
+                ];
+                bits.extend(attention_factor.map(float));
+                bits
+            }
+            RopeFlavor::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original,
+            } => vec![
+                float(factor),
+                float(low_freq_factor),
+                float(high_freq_factor),
+                extent(original),
+            ],
+            RopeFlavor::LongRope {
+                original,
+                max_positions,
+                short,
+                long,
+            } => {
+                let mut bits = vec![extent(original), extent(max_positions)];
+                for table in [short, long] {
+                    bits.push(table.map_or(0, |t| 1 + extent(t.len())));
+                    bits.extend(table.into_iter().flatten().map(|&v| float(v)));
+                }
+                bits
+            }
+            RopeFlavor::Proportional { rotated } => vec![extent(rotated)],
+        }
+    }
+}
+
+impl PartialEq for RopeFlavor<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        discriminant(self) == discriminant(other) && self.parameter_bits() == other.parameter_bits()
+    }
+}
+
+impl Eq for RopeFlavor<'_> {}
+
+impl Hash for RopeFlavor<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        discriminant(self).hash(state);
+        self.parameter_bits().hash(state);
+    }
 }
 
 /// A `[positions, dim]` cos table and sin table, row-major.
@@ -334,7 +377,7 @@ fn yarn_inv_freq(
     (inv_freq, attention_factor)
 }
 
-/// Which table of a RoPE pair a [`ComputedConst::Rope`] materializes.
+/// Which table of a RoPE pair a rotary constant materializes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RopeTable {
     /// The cosine table.
@@ -343,78 +386,34 @@ pub enum RopeTable {
     Sin,
 }
 
-/// A [`RopeFlavor`] whose parameters are all scalars, floats stored as `f32` bit patterns so a
-/// [`ComputedConst`] stays `Copy + Eq + Hash` (graph identity folds it) and small (it sits in every
-/// value's [`Storage`](crate::Storage)): extents are `u32`, and YaRN's attention factor is resolved
-/// when the spec is made. LongRoPE's per-frequency arrays are interned ([`RopeFactors`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RopeScaling {
-    /// [`RopeFlavor::Plain`].
-    Plain,
-    /// [`RopeFlavor::Linear`].
-    Linear {
-        /// `factor`'s `f32` bit pattern.
-        factor_bits: u32,
-    },
-    /// [`RopeFlavor::DynamicNtk`].
-    DynamicNtk {
-        /// `factor`'s `f32` bit pattern.
-        factor_bits: u32,
-        /// The trained position count.
-        original: u32,
-    },
-    /// [`RopeFlavor::Yarn`], its attention factor resolved.
-    Yarn {
-        /// `factor`'s `f32` bit pattern.
-        factor_bits: u32,
-        /// The trained position count.
-        original: u32,
-        /// `beta_fast`'s `f32` bit pattern.
-        beta_fast_bits: u32,
-        /// `beta_slow`'s `f32` bit pattern.
-        beta_slow_bits: u32,
-        /// The resolved attention factor's `f32` bit pattern.
-        attention_factor_bits: u32,
-    },
-    /// [`RopeFlavor::Llama3`].
-    Llama3 {
-        /// `factor`'s `f32` bit pattern.
-        factor_bits: u32,
-        /// `low_freq_factor`'s `f32` bit pattern.
-        low_freq_factor_bits: u32,
-        /// `high_freq_factor`'s `f32` bit pattern.
-        high_freq_factor_bits: u32,
-        /// The trained position count.
-        original: u32,
-    },
-    /// [`RopeFlavor::Proportional`].
-    Proportional {
-        /// The number of leading frequency pairs that rotate.
-        rotated: u32,
-    },
-    /// [`RopeFlavor::LongRope`], its factor tables interned.
-    LongRope {
-        /// The trained position count.
-        original: u32,
-        /// The longest supported position, which sets the attention scale.
-        max_positions: u32,
-        /// The short regime's divisors.
-        short: Option<RopeFactors>,
-        /// The long regime's divisors.
-        long: Option<RopeFactors>,
-    },
-}
-
 /// The config facts of one RoPE table: rotary width, base and scaling. With a table and a position
-/// count it is a [`ComputedConst::Rope`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// count it is a computed constant ([`RopeSpec::computed`]).
+#[derive(Clone, Copy, Debug)]
 pub struct RopeSpec {
-    dim: u32,
-    theta_bits: u32,
-    scaling: RopeScaling,
+    dim: usize,
+    theta: f32,
+    flavor: RopeFlavor<'static>,
 }
 
-/// Why a [`RopeSpec`] or its computed constant cannot be made.
+impl PartialEq for RopeSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.dim == other.dim
+            && self.theta.to_bits() == other.theta.to_bits()
+            && self.flavor == other.flavor
+    }
+}
+
+impl Eq for RopeSpec {}
+
+impl Hash for RopeSpec {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.dim.hash(state);
+        self.theta.to_bits().hash(state);
+        self.flavor.hash(state);
+    }
+}
+
+/// Why a [`RopeSpec`] cannot be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RopeSpecError {
     /// A LongRoPE factor table does not have one divisor per frequency pair.
@@ -429,59 +428,43 @@ pub enum RopeSpecError {
         /// The entries the table holds.
         got: usize,
     },
-    /// A width, position count or other extent exceeds `u32`.
-    #[error("RoPE {what} {value} does not fit a computed constant's u32 extent")]
-    Extent {
-        /// Which extent overflowed (for example the rotary width).
-        what: &'static str,
-        /// The offending value.
-        value: usize,
-    },
-}
-
-fn extent(what: &'static str, value: usize) -> Result<u32, RopeSpecError> {
-    u32::try_from(value).map_err(|_| RopeSpecError::Extent { what, value })
 }
 
 impl RopeSpec {
-    /// The spec of `flavor` at rotary width `dim` and base `theta`, every float kept bit for bit.
+    /// The spec of `flavor` at rotary width `dim` and base `theta`, every float kept bit for bit. YaRN's
+    /// attention factor is resolved here, so an unset one and its default are one table.
     pub fn new(dim: usize, theta: f32, flavor: &RopeFlavor<'_>) -> Result<Self, RopeSpecError> {
-        let scaling = match *flavor {
-            RopeFlavor::Plain => RopeScaling::Plain,
-            RopeFlavor::Linear { factor } => RopeScaling::Linear {
-                factor_bits: factor.to_bits(),
-            },
-            RopeFlavor::DynamicNtk { factor, original } => RopeScaling::DynamicNtk {
-                factor_bits: factor.to_bits(),
-                original: extent("original context", original)?,
-            },
+        let flavor = match *flavor {
+            RopeFlavor::Plain => RopeFlavor::Plain,
+            RopeFlavor::Linear { factor } => RopeFlavor::Linear { factor },
+            RopeFlavor::DynamicNtk { factor, original } => {
+                RopeFlavor::DynamicNtk { factor, original }
+            }
             RopeFlavor::Yarn {
                 factor,
                 original,
                 beta_fast,
                 beta_slow,
                 attention_factor,
-            } => RopeScaling::Yarn {
-                factor_bits: factor.to_bits(),
-                original: extent("original context", original)?,
-                beta_fast_bits: beta_fast.to_bits(),
-                beta_slow_bits: beta_slow.to_bits(),
-                attention_factor_bits: yarn_attention_factor(factor, attention_factor).to_bits(),
+            } => RopeFlavor::Yarn {
+                factor,
+                original,
+                beta_fast,
+                beta_slow,
+                attention_factor: Some(yarn_attention_factor(factor, attention_factor)),
             },
             RopeFlavor::Llama3 {
                 factor,
                 low_freq_factor,
                 high_freq_factor,
                 original,
-            } => RopeScaling::Llama3 {
-                factor_bits: factor.to_bits(),
-                low_freq_factor_bits: low_freq_factor.to_bits(),
-                high_freq_factor_bits: high_freq_factor.to_bits(),
-                original: extent("original context", original)?,
+            } => RopeFlavor::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original,
             },
-            RopeFlavor::Proportional { rotated } => RopeScaling::Proportional {
-                rotated: extent("rotated pairs", rotated)?,
-            },
+            RopeFlavor::Proportional { rotated } => RopeFlavor::Proportional { rotated },
             RopeFlavor::LongRope {
                 original,
                 max_positions,
@@ -492,7 +475,7 @@ impl RopeSpec {
                     values
                         .map(|values| {
                             if values.len() == dim / 2 {
-                                Ok(RopeFactors::intern(values))
+                                Ok(intern_factors(values))
                             } else {
                                 Err(RopeSpecError::FactorLength {
                                     regime,
@@ -503,99 +486,58 @@ impl RopeSpec {
                         })
                         .transpose()
                 };
-                RopeScaling::LongRope {
-                    original: extent("original context", original)?,
-                    max_positions: extent("maximum context", max_positions)?,
+                RopeFlavor::LongRope {
+                    original,
+                    max_positions,
                     short: table("short", short)?,
                     long: table("long", long)?,
                 }
             }
         };
-        Ok(Self {
-            dim: extent("rotary width", dim)?,
-            theta_bits: theta.to_bits(),
-            scaling,
-        })
+        Ok(Self { dim, theta, flavor })
     }
 
     /// The rotary width: the table's column count.
     pub fn dim(self) -> usize {
-        self.dim as usize
+        self.dim
     }
 
     /// The base the inverse frequencies derive from.
     pub fn theta(self) -> f32 {
-        f32::from_bits(self.theta_bits)
+        self.theta
     }
 
-    /// The flavor this spec stores. YaRN's attention factor comes back resolved (`Some`), which
-    /// builds the same table as the `None` it may have been made from.
-    pub fn flavor(self) -> RopeFlavor<'static> {
-        match self.scaling {
-            RopeScaling::Plain => RopeFlavor::Plain,
-            RopeScaling::Linear { factor_bits } => RopeFlavor::Linear {
-                factor: f32::from_bits(factor_bits),
-            },
-            RopeScaling::DynamicNtk {
-                factor_bits,
-                original,
-            } => RopeFlavor::DynamicNtk {
-                factor: f32::from_bits(factor_bits),
-                original: original as usize,
-            },
-            RopeScaling::Yarn {
-                factor_bits,
-                original,
-                beta_fast_bits,
-                beta_slow_bits,
-                attention_factor_bits,
-            } => RopeFlavor::Yarn {
-                factor: f32::from_bits(factor_bits),
-                original: original as usize,
-                beta_fast: f32::from_bits(beta_fast_bits),
-                beta_slow: f32::from_bits(beta_slow_bits),
-                attention_factor: Some(f32::from_bits(attention_factor_bits)),
-            },
-            RopeScaling::Llama3 {
-                factor_bits,
-                low_freq_factor_bits,
-                high_freq_factor_bits,
-                original,
-            } => RopeFlavor::Llama3 {
-                factor: f32::from_bits(factor_bits),
-                low_freq_factor: f32::from_bits(low_freq_factor_bits),
-                high_freq_factor: f32::from_bits(high_freq_factor_bits),
-                original: original as usize,
-            },
-            RopeScaling::Proportional { rotated } => RopeFlavor::Proportional {
-                rotated: rotated as usize,
-            },
-            RopeScaling::LongRope {
-                original,
-                max_positions,
-                short,
-                long,
-            } => RopeFlavor::LongRope {
-                original: original as usize,
-                max_positions: max_positions as usize,
-                short: short.map(RopeFactors::as_slice),
-                long: long.map(RopeFactors::as_slice),
-            },
-        }
-    }
-
-    /// The [`ComputedConst`] for `table` over `positions` rows: the entry's capacity, never the
-    /// model's maximum context (R-562-2).
-    pub fn computed(
-        self,
-        table: RopeTable,
-        positions: usize,
-    ) -> Result<ComputedConst, RopeSpecError> {
-        Ok(ComputedConst::Rope {
+    /// The graph constant of `table` over `positions` rows, shape `[positions, dim]`: `positions` is the
+    /// entry's capacity, never the model's maximum context (R-562-2).
+    pub fn computed(self, table: RopeTable, positions: usize) -> ComputedConst {
+        ComputedConst::Table(TableConst::intern(RopeConst {
             table,
-            positions: extent("positions", positions)?,
+            positions,
             spec: self,
-        })
+        }))
+    }
+}
+
+/// One table of a RoPE pair as the graph's computed constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RopeConst {
+    table: RopeTable,
+    positions: usize,
+    spec: RopeSpec,
+}
+
+impl ConstTable for RopeConst {
+    fn shape(&self) -> Vec<usize> {
+        vec![self.positions, self.spec.dim]
+    }
+
+    fn values(&self) -> Vec<f32> {
+        let RopeSpec { dim, theta, flavor } = self.spec;
+        let tables = rope_tables(dim, self.positions, theta, &flavor, None);
+        match self.table {
+            RopeTable::Cos => tables.cos,
+            RopeTable::Sin => tables.sin,
+        }
     }
 }
 
@@ -711,7 +653,7 @@ mod tests {
     /// The computed constant's cos and sin tables against the recorded pair, at a capacity of four.
     fn assert_computed(label: &str, spec: RopeSpec, cos: &[u32], sin: &[u32]) {
         for (table, want) in [(RopeTable::Cos, cos), (RopeTable::Sin, sin)] {
-            let c = spec.computed(table, 4).unwrap();
+            let c = spec.computed(table, 4);
             assert_eq!(c.shape(), vec![4, spec.dim()], "{label} {table:?}: shape");
             assert_table(
                 &format!("{label} {table:?}"),
@@ -819,7 +761,16 @@ mod tests {
         let a = spec(4, 10_000.0, flavor(&[2.0, 2.5]));
         assert_eq!(a, spec(4, 10_000.0, flavor(&[2.0, 2.5])));
         assert_ne!(a, spec(4, 10_000.0, flavor(&[2.0, 2.75])));
-        assert_eq!(a.flavor(), flavor(&[2.0, 2.5]));
+        assert_eq!(a.flavor, flavor(&[2.0, 2.5]));
+        assert_eq!(
+            a.computed(RopeTable::Cos, 4),
+            spec(4, 10_000.0, flavor(&[2.0, 2.5])).computed(RopeTable::Cos, 4),
+            "equal specs are one constant"
+        );
+        assert_ne!(
+            a.computed(RopeTable::Cos, 4),
+            spec(4, 10_000.0, flavor(&[2.0, 2.75])).computed(RopeTable::Cos, 4)
+        );
     }
 
     #[test]
@@ -852,7 +803,7 @@ mod tests {
         // A plain table's rows do not depend on its length: a two-position entry is the first two rows
         // of the four-position recording, and nothing more.
         let s = spec(4, 10_000.0, RopeFlavor::Plain);
-        let c = s.computed(RopeTable::Cos, 2).unwrap();
+        let c = s.computed(RopeTable::Cos, 2);
         assert_eq!(c.shape(), vec![2, 4]);
         assert_table(
             "plain cos, capacity 2",
@@ -861,33 +812,64 @@ mod tests {
         );
     }
 
+    /// A flavor's identity is its parameters' bits: every parameter of every flavor separates two tables,
+    /// and `-0.0` is not `0.0`. Mutation: leave `beta_slow` out of `RopeFlavor::parameter_bits`.
     #[test]
-    fn rope_spec_round_trips_every_scalar_flavor_bit_for_bit() {
-        let flavors = [
+    fn every_flavor_parameter_separates_two_constants() {
+        let yarn = |factor, original, beta_fast, beta_slow, af| RopeFlavor::Yarn {
+            factor,
+            original,
+            beta_fast,
+            beta_slow,
+            attention_factor: Some(af),
+        };
+        let llama3 = |factor, low, high, original| RopeFlavor::Llama3 {
+            factor,
+            low_freq_factor: low,
+            high_freq_factor: high,
+            original,
+        };
+        let longrope = |original, max_positions, short, long| RopeFlavor::LongRope {
+            original,
+            max_positions,
+            short,
+            long,
+        };
+        let distinct = [
             RopeFlavor::Plain,
-            RopeFlavor::Linear { factor: 0.1 },
+            RopeFlavor::Linear { factor: 0.0 },
+            RopeFlavor::Linear { factor: -0.0 },
             RopeFlavor::DynamicNtk {
-                factor: 1.7,
+                factor: 2.0,
                 original: 9,
             },
-            RopeFlavor::Yarn {
-                factor: 2.5,
-                original: 7,
-                beta_fast: 31.5,
-                beta_slow: 0.75,
-                attention_factor: Some(1.0e-3),
+            RopeFlavor::DynamicNtk {
+                factor: 2.0,
+                original: 10,
             },
-            RopeFlavor::Llama3 {
-                factor: 8.5,
-                low_freq_factor: 1.25,
-                high_freq_factor: 3.5,
-                original: 11,
-            },
+            yarn(2.0, 7, 32.0, 1.0, 1.5),
+            yarn(3.0, 7, 32.0, 1.0, 1.5),
+            yarn(2.0, 8, 32.0, 1.0, 1.5),
+            yarn(2.0, 7, 31.0, 1.0, 1.5),
+            yarn(2.0, 7, 32.0, 2.0, 1.5),
+            yarn(2.0, 7, 32.0, 1.0, 1.25),
+            llama3(8.0, 1.0, 4.0, 11),
+            llama3(9.0, 1.0, 4.0, 11),
+            llama3(8.0, 2.0, 4.0, 11),
+            llama3(8.0, 1.0, 5.0, 11),
+            llama3(8.0, 1.0, 4.0, 12),
+            longrope(2, 4, None, None),
+            longrope(3, 4, None, None),
+            longrope(2, 5, None, None),
+            longrope(2, 4, Some(&[1.0, 2.0]), None),
+            longrope(2, 4, None, Some(&[1.0, 2.0])),
+            RopeFlavor::Proportional { rotated: 1 },
+            RopeFlavor::Proportional { rotated: 2 },
         ];
-        for flavor in flavors {
-            let s = spec(6, 123_456.79, flavor);
-            assert_eq!(s.flavor(), flavor);
-            assert_eq!(s.theta().to_bits(), 123_456.79f32.to_bits());
+        for (i, a) in distinct.iter().enumerate() {
+            for (j, b) in distinct.iter().enumerate() {
+                assert_eq!(a == b, i == j, "{a:?} vs {b:?}");
+            }
         }
     }
 
@@ -900,7 +882,7 @@ mod tests {
             beta_slow: 1.0,
             attention_factor: None,
         };
-        let resolved = spec(8, 10_000.0, unset).flavor();
+        let resolved = spec(8, 10_000.0, unset).flavor;
         assert_eq!(
             resolved,
             RopeFlavor::Yarn {
@@ -915,23 +897,6 @@ mod tests {
             rope_tables(8, 4, 10_000.0, &resolved, None),
             rope_tables(8, 4, 10_000.0, &unset, None)
         );
-    }
-
-    #[test]
-    fn extents_past_u32_are_a_typed_refusal() {
-        let s = spec(4, 10_000.0, RopeFlavor::Plain);
-        let too_many = u32::MAX as usize + 1;
-        assert_eq!(
-            s.computed(RopeTable::Cos, too_many),
-            Err(RopeSpecError::Extent {
-                what: "positions",
-                value: too_many
-            })
-        );
-        assert!(matches!(
-            RopeSpec::new(too_many, 1.0, &RopeFlavor::Plain),
-            Err(RopeSpecError::Extent { .. })
-        ));
     }
 
     // The scaled flavors' helpers, against independent references (moved with the formula from

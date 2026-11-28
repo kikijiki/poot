@@ -11,8 +11,8 @@
 use crate::decode::DecodeError;
 use crate::families::{float, integer};
 use crate::format::{
-    BlockField, Field, FieldEncoding, FloatFormat, FormatDescriptor, MinSign, OperandRole, Storage,
-    ValueMap, WeightFormat,
+    BlockField, BlockLayout, Field, FieldEncoding, FloatFormat, FormatDescriptor, MinSign,
+    OperandRole, Storage, ValueMap, WeightFormat,
 };
 use crate::scalar::{float_to_f32, half_step_to_f32, signed_power_of_two_to_f32};
 
@@ -281,6 +281,21 @@ macro_rules! unrolled {
     }};
 }
 
+impl BlockLayout {
+    /// [`Self::field`], usable from `const fn` context (discriminants compared as `u8` rather than
+    /// through `PartialEq`, matching [`ConstPlan`]'s const-time field lookup).
+    const fn const_field(self, role: OperandRole) -> Option<&'static BlockField> {
+        let mut index = 0;
+        while index < self.fields.len() {
+            if self.fields[index].role as u8 == role as u8 {
+                return Some(&self.fields[index]);
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
 /// A block format of `N` values compiled at compile time.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConstPlan<const N: usize> {
@@ -512,6 +527,14 @@ pub fn decode_blocks(
 ) -> Result<(), DecodeError> {
     check_blocks(format, bytes, out.len())?;
     with_plan!(format, |plan| plan.decode_blocks(bytes, out), otherwise decode_dense(format, bytes, out))
+}
+
+impl FormatDescriptor {
+    /// Decode a run of whole blocks (a GGUF row or tensor) into `out`, through the format's compiled
+    /// [plan](crate::test_support::plan).
+    pub fn decode_blocks(&self, bytes: &[u8], out: &mut [f32]) -> Result<(), DecodeError> {
+        decode_blocks(self.format, bytes, out)
+    }
 }
 
 /// A dense format: every one-value block is one little-endian float of the codes field's format.

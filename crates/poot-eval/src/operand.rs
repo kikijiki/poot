@@ -10,10 +10,8 @@ use std::sync::Arc;
 
 use poot_graph_ir::{Eqn, Operand as IrOperand, Scalar, ValueId, ValueTable};
 
-use crate::exact_bf16::ExactBf16TensorView;
-use crate::exact_value::ExactValue;
 use crate::{EvalError, Value};
-use poot_tensor::{HostData, HostTensor};
+use poot_tensor::{HalfWords, HostData, HostTensor};
 
 /// The bound value of environment slot `id`, or [`EvalError::UseBeforeDef`].
 pub(crate) fn env_value(env: &ValueTable<Option<Value>>, id: ValueId) -> Result<&Value, EvalError> {
@@ -54,8 +52,8 @@ pub(crate) fn host_tensor<'a>(
     }
 }
 
-/// The authoritative I32 words of operand `position`, from a literal, an I32 (or I8) host tensor, or
-/// an exact-I32 view - the one definition every I32-consuming op shares (never an f32 value).
+/// The authoritative I32 words of operand `position`, from a literal or an I32 (or I8) host tensor:
+/// the one definition every I32-consuming op shares (never an f32 value).
 pub(crate) fn i32_words<'a>(
     eqn: &Eqn,
     position: usize,
@@ -77,9 +75,6 @@ pub(crate) fn value_i32_words(
     env: &ValueTable<Option<Value>>,
 ) -> Result<(Cow<'_, [i32]>, Vec<usize>), EvalError> {
     match env_value(env, id)? {
-        Value::Exact(ExactValue::I32(view)) => {
-            Ok((Cow::Borrowed(view.i32_words()), view.shape().to_vec()))
-        }
         Value::Host(tensor) => Ok((host_i32_words(tensor, id)?, tensor.shape().to_vec())),
         other => Err(EvalError::Input {
             value: id,
@@ -108,28 +103,41 @@ pub(crate) fn host_i32_words(
     }
 }
 
-/// The BF16 operand at `position`: a derived exact view, or a BF16 host tensor's own
-/// words (shared, never decoded through f32).
-pub(crate) fn bf16_view(
+/// The BF16 operand at `position`: its words, read by logical index and never decoded here.
+pub(crate) fn bf16_words<'a>(
     eqn: &Eqn,
     position: usize,
-    env: &ValueTable<Option<Value>>,
-) -> Result<ExactBf16TensorView, EvalError> {
+    env: &'a ValueTable<Option<Value>>,
+) -> Result<(&'a HalfWords, &'a [usize]), EvalError> {
     let id = operand_value(eqn, position)?;
     match env_value(env, id)? {
-        Value::Exact(ExactValue::Bf16(view)) => Ok(view.clone()),
-        Value::Host(tensor) if tensor.dtype() == DType::BF16 => {
-            let HostData::Half(words) = tensor.data() else {
-                unreachable!("a BF16 HostTensor holds Half words")
-            };
-            Ok(ExactBf16TensorView::from_derived(
-                Arc::clone(words),
-                tensor.shape().to_vec(),
-            )?)
-        }
+        Value::Host(tensor) => match (tensor.dtype(), tensor.data()) {
+            (DType::BF16, HostData::Half(words)) => Ok((words, tensor.shape())),
+            _ => Err(EvalError::Input {
+                value: id,
+                expected: poot_graph_ir::TensorType::new(Vec::new(), DType::BF16),
+                got: "Value::Host that is not a BF16 tensor",
+            }),
+        },
         other => Err(EvalError::Input {
             value: id,
             expected: poot_graph_ir::TensorType::new(Vec::new(), DType::BF16),
+            got: other.carrier_name(),
+        }),
+    }
+}
+
+/// The host tensor of environment slot `id`, shared (a clone never copies the elements).
+pub(crate) fn env_tensor(
+    env: &ValueTable<Option<Value>>,
+    id: ValueId,
+    expected: DType,
+) -> Result<HostTensor, EvalError> {
+    match env_value(env, id)? {
+        Value::Host(tensor) => Ok(tensor.clone()),
+        other => Err(EvalError::Input {
+            value: id,
+            expected: poot_graph_ir::TensorType::new(Vec::new(), expected),
             got: other.carrier_name(),
         }),
     }
@@ -167,8 +175,6 @@ impl Value {
     pub(crate) fn carrier_name(&self) -> &'static str {
         match self {
             Value::Host(_) => "Value::Host",
-            Value::Exact(ExactValue::Bf16(_)) => "Value::Exact(ExactValue::Bf16)",
-            Value::Exact(ExactValue::I32(_)) => "Value::Exact(ExactValue::I32)",
             Value::Packed(_) => "Value::Packed",
             Value::PackedStack(_) => "Value::PackedStack",
         }

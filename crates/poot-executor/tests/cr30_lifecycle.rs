@@ -16,11 +16,7 @@ use poot_executor::{
     Device, Dispatch, Engine, ExecError, Executor, NoSync, StateScope, StepInputs,
 };
 use poot_graph_ir::{BinOp, Builder, StateRole, TensorType};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::BufferRole;
@@ -253,13 +249,9 @@ fn fixture() -> (
 }
 
 fn staged(g: &poot_graph_ir::Graph, target: Target) -> StagedProgram {
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
     )
     .expect("fixture graph compiles for the fake target")

@@ -14,6 +14,7 @@ Which crate owns which layer, and the few constraints that span several pages.
 | --- | --- | --- |
 | Foundations | `poot-tensor`, `poot-target` | `DType`, host tensors; `Backend`, `TargetId`, `DeviceCaps` |
 | Graph IR | `poot-graph-ir` | Graph, `Builder`, `ops`, `transform` passes |
+| Shared blocks | `poot-blocks` | MoE, recurrences, causal conv, sampler suffix, ALiBi slopes: blocks used below the models |
 | CPU oracle | `poot-eval` | Test-side reference evaluator |
 | Planning | `poot-graph-plan` | `compile`: passes, plans, storage, slots; typed refusals |
 | Kernel import | `poot-kernel-attr`, `poot-kernel-intrinsics`, `pootc` | `#[kernel]`, intrinsics, the rustc importer |

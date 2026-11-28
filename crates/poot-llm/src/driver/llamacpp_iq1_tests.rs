@@ -56,6 +56,12 @@
 //! the f16 rows see on every build. So the reference is pinned instead, and a binary built another way fails the
 //! row by name.
 //!
+//! Configuration (POOT-1648): every device row here runs the production program, [`TeacherForced::new`]: the
+//! default `MatmulPrecision::Narrow` and f16 cache. The f16-copy rows do not claim exact arithmetic. llama.cpp's
+//! f16 contraction rounds its activations to f16 and keeps an f16 cache, which is the program they hold poot to; an
+//! f32 program would be the one that differs from the reference's arithmetic. They remove the quantized
+//! activations, which the native rows cannot.
+//!
 //! Mutation: change the shift's exponent in `blocks/lattice.rs` from -3 to -2; the f16 rows go red.
 
 use std::path::Path;

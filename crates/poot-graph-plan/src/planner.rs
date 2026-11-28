@@ -401,17 +401,16 @@ pub fn plan_eqn(
 /// spec 024: map an output storage dtype to the kernel element `Ty`. bf16/f16 bridge to their own
 /// 2-byte kernel type (arithmetic still accumulates in f32); I32 is its own element type (POOT-725: no
 /// I32 value is computed or stored through f32); everything else runs the plain f32 kernel body. A free
-/// function so planners outside the main `match` can build a dtype-correct `Body` too.
-pub(crate) fn fty_ty(d: DType) -> Ty {
+/// function so planners outside the main `match` can build a dtype-correct `Body` too. `None` for a dtype
+/// with no scalar kernel element: a packed E4M3FN payload and the checkpoint-storage-only dtypes.
+pub(crate) fn fty_ty(d: DType) -> Option<Ty> {
     match d {
-        DType::BF16 => Ty::BF16,
-        DType::F16 => Ty::F16,
-        DType::I32 => Ty::I32,
-        DType::F32 | DType::I8 => Ty::F32,
-        DType::E4M3FN => {
-            unreachable!("e4m3fn is rejected before scalar kernel type selection")
-        }
-        DType::Bool
+        DType::BF16 => Some(Ty::BF16),
+        DType::F16 => Some(Ty::F16),
+        DType::I32 => Some(Ty::I32),
+        DType::F32 | DType::I8 => Some(Ty::F32),
+        DType::E4M3FN
+        | DType::Bool
         | DType::U8
         | DType::I16
         | DType::U16
@@ -419,9 +418,7 @@ pub(crate) fn fty_ty(d: DType) -> Ty {
         | DType::I64
         | DType::U64
         | DType::F64
-        | DType::E8M0 => unreachable!(
-            "{d:?} is a checkpoint-storage-only dtype; no traced graph value declares it"
-        ),
+        | DType::E8M0 => None,
     }
 }
 
@@ -606,7 +603,7 @@ pub(crate) struct PlanCtx<'a> {
 impl<'a> PlanCtx<'a> {
     /// The context of `eqn` in `graph`: its output facts are the graph's own inferred ones (card 525 R469-019: no
     /// entry point takes a caller-supplied shape that could disagree with them). `out_numel` saturates
-    /// ([`out_numel_saturating`]), so the real overflow diagnostic is the planner's own `BadShape`.
+    /// ([`out_numel_saturating`]), so the real overflow diagnostic is the planner's own typed refusal.
     pub(crate) fn new(
         graph: &'a Graph,
         eqn: &'a Eqn,
@@ -640,7 +637,7 @@ impl<'a> PlanCtx<'a> {
 /// `exact_i32_planner_rejects_static_numel_overflow` proves a value's `aval` can itself hold an
 /// out-of-range shape) can overflow `usize` on plain multiplication. Saturates instead, so the real
 /// overflow diagnostic is `plan_gpu_eqn`'s own `checked_mul` scan over `out_shape` (a typed
-/// `PlanError::BadShape`), not a panic in the entry point that derives `out_numel` before that scan runs.
+/// [`Capability::ElementCountOverflow`]), not a panic in the entry point that derives `out_numel` before that scan runs.
 fn out_numel_saturating(shape: &[usize]) -> usize {
     shape
         .iter()
@@ -895,9 +892,9 @@ fn plan_gpu_eqn(
             .try_fold(1usize, |n, &dim| n.checked_mul(dim))
             .is_none()
     {
-        return Err(PlanError::BadShape(format!(
-            "I32 output shape {out_shape:?} overflows usize"
-        )));
+        return Err(site.refuse(Capability::ElementCountOverflow {
+            shape: out_shape.to_vec(),
+        }));
     }
     if odt == DType::I32 && matches!(eqn.op, OpKind::Reduce { .. } | OpKind::FusedRow(_)) {
         return Err(site.refuse(Capability::ExactI32Op));

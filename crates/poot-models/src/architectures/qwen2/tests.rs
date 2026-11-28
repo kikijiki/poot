@@ -488,10 +488,11 @@ fn optimize_fuses_flash_prefill_olmo2_no_materialized_scores() {
 // The Qwen2.5-VL text tower: qwen2 with sectioned RoPE over `Slot::MropePosition`.
 
 mod vl {
+    use crate::test_support::families::qwen2::*;
     use poot_graph_ir::Slot;
     use poot_quant::weights::WeightStore;
 
-    use super::super::model::{Qwen25VlText, VL_FAMILY, vl_fixture};
+    use super::super::model::{Qwen25VlText, VL_FAMILY};
     use super::*;
     use crate::components::standard::oracle;
     use crate::components::standard_family::build_standard;

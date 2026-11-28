@@ -19,11 +19,7 @@ use poot_executor_parity::assert_within_class;
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::op::{FusedOp, FusedOperand, OpKind, UnOp};
 use poot_graph_ir::{Graph, Slot, SlotKey, Storage, ValueId};
-use poot_graph_plan::{
-    CompileOptions, KernelChoice, Target, cse, fuse, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
-    staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, KernelChoice, Target, cse, fuse, staged::StagedProgram};
 use poot_kernelgen::{KernelRequest, ScoreTransform};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
@@ -36,13 +32,9 @@ use poot_wgpu_device::device::WgpuDevice;
 /// Compile `g` for `target` through the executor contract's one staged program.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )

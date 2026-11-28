@@ -618,13 +618,11 @@ fn state_probe(name: &str) -> Graph {
 }
 
 fn probe_program(name: &str, device: u32) -> StagedProgram {
-    compile_staged(
+    poot_graph_plan::test_support::compile_on(
         &state_probe(name),
         &targets(2),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(device)),
-        },
+        DeviceId(device),
+        ExpertPlacement::AllResident,
         &CompileOptions::new(CompileLimits::STANDARD),
     )
     .unwrap()

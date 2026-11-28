@@ -629,8 +629,8 @@ mod tests {
     /// refuses every other dtype with a typed error (the loader's former `decode` contract).
     #[test]
     fn dense_weight_decodes_the_float_dtypes_and_refuses_the_rest() {
-        use crate::scalar::f32_to_f16;
         use poot_tensor::DType;
+        use poot_tensor::float::f32_to_f16;
 
         let dense = |dtype, bytes: Vec<u8>, len| {
             DenseWeight::try_new(dtype, vec![len], StoredBytes::from(bytes)).unwrap()

@@ -1594,7 +1594,7 @@ fn host_random_uniform_row(seed: u32, vocab: usize) -> Vec<f32> {
         .collect()
 }
 
-/// `-log(-log(u))`: the Gumbel(0,1) transform `poot_graph_ir::ops::sampling::gumbel` composes in-graph
+/// `-log(-log(u))`: the Gumbel(0,1) transform `poot_blocks::sampling::gumbel` composes in-graph
 /// (`UnOp::Log`/`UnOp::Neg`), applied host-side here since this file dispatches the kernel directly
 /// (bypassing the planner/graph). `random_uniform.rs`'s `u` is always in `[2^-24, 1-2^-24]`, so this is
 /// always finite.

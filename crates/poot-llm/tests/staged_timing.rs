@@ -1,5 +1,5 @@
 //! Device timing across the stages of one step (POOT-745, SC-006), on the device twins the staged
-//! pipeline rows share (`poot_models::test_support::pipeline`). One `replay` per stage, one timing per
+//! pipeline rows share (`poot_model_rows::pipeline`). One `replay` per stage, one timing per
 //! step: a three-stage step reports every stage's dispatches (wgpu, per dispatch) or one span around
 //! all its launches (PTX), never only the last stage's.
 //!
@@ -8,7 +8,7 @@
 use std::num::NonZeroUsize;
 
 use poot_executor::{DetailedTiming, Device, DrainPolicy, Engine, TimingOptions};
-use poot_models::test_support::pipeline::{
+use poot_model_rows::pipeline::{
     Counting, assert_detailed_timing_reports_every_stage,
     assert_pipeline_step_reports_a_device_span,
 };

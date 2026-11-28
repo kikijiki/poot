@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::PodOwnerPrefix;
 
-const BASE: &str = "https://api.runpod.io/v2";
+#[cfg(test)]
+pub(crate) mod mock;
+mod spend;
+pub(crate) use spend::{SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL, Ticker};
+
+pub(crate) const BASE: &str = "https://api.runpod.io/v2";
 
 pub(crate) struct RunPod {
     client: reqwest::blocking::Client,
@@ -296,6 +301,25 @@ impl GpuCatalog {
     }
 }
 
+/// `GET /v2/billing/balance`: the prepaid balance in USD.
+#[derive(Deserialize)]
+struct Balance {
+    #[serde(rename = "balanceAmount")]
+    amount: f64,
+}
+
+/// `GET /v2/account/limits`, as far as spend goes.
+#[derive(Deserialize)]
+struct AccountLimits {
+    #[serde(rename = "spendRate")]
+    spend_rate: SpendRate,
+}
+
+#[derive(Deserialize)]
+struct SpendRate {
+    current: f64,
+}
+
 /// One page of `GET /v2/pods`: the wrapped pods and the cursor of the next page.
 #[derive(Debug, Deserialize)]
 struct PodPage {
@@ -375,7 +399,9 @@ impl RunPod {
         rb.bearer_auth(&self.key)
     }
 
-    pub(crate) fn create_pod(&self, spec: &CreateSpec) -> Result<Pod> {
+    /// Create a pod. Visible only inside the `runpod` module tree: the one caller is [`spend::SpendGuard`], so no
+    /// create can bypass the spend checks.
+    pub(super) fn create_pod(&self, spec: &CreateSpec) -> Result<Pod> {
         let body = create_pod_body(spec);
         let resp = self
             .auth(self.client.post(format!("{}/pods", self.base)))
@@ -393,6 +419,37 @@ impl RunPod {
         }
         serde_json::from_str::<Pod>(&text)
             .with_context(|| format!("parse create_pod response: {text}"))
+    }
+
+    /// The account balance in USD (`GET /v2/billing/balance`).
+    pub(crate) fn balance(&self) -> Result<f64> {
+        let text = self.get_text("billing/balance", "balance")?;
+        serde_json::from_str::<Balance>(&text)
+            .map(|balance| balance.amount)
+            .with_context(|| format!("parse balance: {text}"))
+    }
+
+    /// The account's current spend rate in USD per hour (`GET /v2/account/limits`). It counts storage and pods
+    /// created outside this orchestrator, which no local ledger can see.
+    pub(crate) fn spend_rate(&self) -> Result<f64> {
+        let text = self.get_text("account/limits", "account limits")?;
+        serde_json::from_str::<AccountLimits>(&text)
+            .map(|limits| limits.spend_rate.current)
+            .with_context(|| format!("parse account limits: {text}"))
+    }
+
+    /// GET a v2 path and return its body; a non-2xx answer is an error carrying the problem text.
+    fn get_text(&self, path: &str, what: &str) -> Result<String> {
+        let resp = self
+            .auth(self.client.get(format!("{}/{path}", self.base)))
+            .send()
+            .with_context(|| format!("{what} request"))?;
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(anyhow!("{what} failed ({status}): {}", problem_text(&text)));
+        }
+        Ok(text)
     }
 
     /// The GPU catalog with each cloud's hourly price per GPU.

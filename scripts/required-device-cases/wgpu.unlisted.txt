@@ -105,6 +105,7 @@ poot-executor	timing::tests::default_is_counters_only	executor-contract row agai
 poot-executor	timing::tests::every_step_has_sample_every_one	executor-contract row against the mock device; also runs under `just test`, selected here by binary so a new row is classified
 poot-executor::cr30_lifecycle	a_rejected_validation_packet_marks_needs_reset	executor failure-lifecycle row; also runs under `just test`
 poot-executor::staged_pipeline	a_dispatch_binding_an_operand_its_equation_lacks_is_refused_at_load	executor staged-pipeline row; also runs under `just test`
+poot-executor::staged_pipeline	a_shared_state_of_another_role_is_refused	executor staged-pipeline row; also runs under `just test`
 poot-llm::wgpu_executor_contract	unload_on_the_wgpu_engine_reads_zero_memory	poot-llm `wgpu_executor_contract` binary selected whole by the lane; covered by its own assertion, the lane's named cases are in the required list
 poot-llm::wgpu_gemma2	gemma2_geglu_fused_decode_matches_unfused_and_cpu_on_gpu	poot-llm `wgpu_gemma2` binary selected whole by the lane; covered by its own assertion, the lane's named cases are in the required list
 poot-llm::wgpu_gemma2	gemma2_softcap_flash_prefill_gpu_matches_cpu	poot-llm `wgpu_gemma2` binary selected whole by the lane; covered by its own assertion, the lane's named cases are in the required list

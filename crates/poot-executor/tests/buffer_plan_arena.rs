@@ -76,16 +76,7 @@ fn fixture() -> (Graph, Arc<WeightStore>, Arc<poot_weights::WeightMap>) {
 }
 
 fn staged(g: &Graph, target: Target) -> StagedProgram {
-    compile_staged(
-        g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        &REPLAY,
-    )
-    .expect("the fixture compiles")
+    poot_graph_plan::test_support::compile_single(g, target, &REPLAY).expect("the fixture compiles")
 }
 
 fn fake_target() -> Target {

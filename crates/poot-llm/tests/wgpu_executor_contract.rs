@@ -10,7 +10,6 @@
 //! value - an ordinary production entry, not a test-only accessor.
 
 use poot_graph_ir::test_support::const_weights::ConstWeights;
-use poot_graph_plan::staged::{DeviceId, DevicePlacement, ExpertPlacement, Partition, TargetSet};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,7 +22,7 @@ use poot_graph_ir::{
     Graph, PackedSourceName, Slot, SlotKey, StateRole, Storage, TensorType, ValueId,
 };
 use poot_graph_plan::test_support::{gpu_caps, gpu_caps_mut};
-use poot_graph_plan::{CompileOptions, Target, staged::compile_staged};
+use poot_graph_plan::{CompileOptions, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_quant::format::{GroupMap, WeightFormat};
@@ -133,13 +132,9 @@ fn wgpu_target(device: &WgpuDevice) -> Target {
 
 fn staged(g: &Graph, target: Target) -> poot_graph_plan::staged::StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -275,9 +270,9 @@ fn bytemuck_f32(bytes: &[u8]) -> Vec<f32> {
 /// any other, which happens to let the test read a state buffer through its real step output
 /// (no `read_state` accessor exists, and this is not one - it is the same binder,
 /// commit and readback path every other entry uses).
-fn state_probe_graph(name: &str, aval: TensorType) -> Graph {
+fn state_probe_graph(name: &str, aval: TensorType, role: StateRole) -> Graph {
     let b = poot_graph_ir::Builder::for_tests();
-    let state = b.state_input(name, aval, StateRole::Recurrent).unwrap();
+    let state = b.state_input(name, aval, role).unwrap();
     b.finish(poot_graph_ir::Outputs::new(state).with_state(&[(state, state)]))
         .unwrap()
 }
@@ -397,7 +392,8 @@ fn prefill_and_decode_entries_share_state_and_reset_without_rerecording() {
         let meta = decode_g.meta(id);
         if meta.storage == Storage::State {
             let name = meta.name().unwrap().into_owned();
-            let probe_graph = state_probe_graph(&name, meta.aval.clone());
+            let role = decode_g.state_role(id).expect("a state input has a role");
+            let probe_graph = state_probe_graph(&name, meta.aval.clone(), role);
             let probe = engine
                 .add_entry(exe, &staged(&probe_graph, target))
                 .unwrap();
@@ -869,7 +865,7 @@ fn binder_and_target_refusals_are_typed() {
         .add_entry(exe, &staged(&named[0], other))
         .unwrap_err();
     assert!(
-        matches!(&err, poot_executor::ExecError::Load(l) if matches!(**l, LoadError::TargetMismatch { .. })),
+        matches!(&err, poot_executor::ExecError::Load(l) if matches!(**l, LoadError::TargetMismatch(poot_executor::TargetMismatch::Program { .. }))),
         "{err}"
     );
 }
@@ -1505,18 +1501,9 @@ fn planted_bad_validation_packet_fails_before_any_output_readback() {
     };
 
     let (g, map) = ConstWeights::bind(&g, &store);
-    let staged_program = poot_graph_plan::staged::compile_staged(
+    let staged_program = poot_graph_plan::test_support::compile_single(
         &g,
-        &poot_graph_plan::staged::TargetSet::single(
-            poot_graph_plan::multi_device::topology::DeviceId(0),
-            target,
-        ),
-        &poot_graph_plan::staged::Partition {
-            experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-            devices: poot_graph_plan::staged::DevicePlacement::Single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-            ),
-        },
+        target,
         &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -1582,7 +1569,7 @@ fn bf16_embed_weight_feeds_gather_and_decode_gemv_with_no_host_f32_copy() {
     let w_values: Vec<f32> = fill(rows * cols, 0x6a54);
     let w_bytes: Vec<u8> = w_values
         .iter()
-        .flat_map(|&v| poot_quant::scalar::f32_to_bf16(v).to_le_bytes())
+        .flat_map(|&v| poot_tensor::float::f32_to_bf16(v).to_le_bytes())
         .collect();
     let store = {
         let mut builder = WeightStore::builder();

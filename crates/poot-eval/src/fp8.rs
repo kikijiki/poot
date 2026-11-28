@@ -4,7 +4,7 @@
 
 use poot_tensor::{DType, HostData, HostTensor};
 
-use poot_tensor::float::e4m3fn_to_f32;
+use poot_tensor::float::f32_to_e4m3fn;
 
 use crate::EvalError;
 use crate::ops::index_rule::{IndexValue, index_at};
@@ -28,6 +28,7 @@ pub enum Fp8Error {
 }
 
 /// Static layout of the normative Stage 1 portable representation.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortableE4m3FnLayout {
     /// Product of every axis but the last (`1` for a scalar or vector).
@@ -44,6 +45,7 @@ pub struct PortableE4m3FnLayout {
     pub host_bytes: usize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PortableE4m3FnLayout {
     /// The layout of a tensor of `shape`; a rank-0 shape is one row of one element.
     pub fn for_shape(shape: &[usize]) -> Self {
@@ -81,7 +83,7 @@ pub fn e4m3fn_tensor(shape: Vec<usize>, bytes: Vec<u8>) -> Result<HostTensor, Fp
 /// Encode `values` as an E4M3FN [`HostTensor`] (round-to-nearest-even, saturating to finite).
 pub fn encode_e4m3fn_tensor(shape: Vec<usize>, values: &[f32]) -> Result<HostTensor, Fp8Error> {
     validate_elements(&shape, values.len())?;
-    let bytes = values.iter().copied().map(encode_e4m3fn).collect();
+    let bytes = values.iter().copied().map(f32_to_e4m3fn).collect();
     e4m3fn_tensor(shape, bytes)
 }
 
@@ -96,33 +98,6 @@ fn validate_elements(shape: &[usize], got: usize) -> Result<(), Fp8Error> {
             got,
         })
     }
-}
-
-/// Encode one f32 as OCP E4M3FN with round-to-nearest-even and saturate-to-finite behavior.
-pub fn encode_e4m3fn(value: f32) -> u8 {
-    if value.is_nan() {
-        return 0x7f;
-    }
-    let sign = if value.is_sign_negative() { 0x80 } else { 0 };
-    let magnitude = value.abs();
-    if magnitude.is_infinite() || magnitude >= 448.0 {
-        return sign | 0x7e;
-    }
-
-    // Search the 127 nonnegative finite values; f64 distance is exact for these dyadic f32 values.
-    // On an exact midpoint the byte's low mantissa bit selects the even significand.
-    let mut best = 0u8;
-    let mut best_distance = magnitude as f64;
-    for code in 1u8..=0x7e {
-        let candidate = e4m3fn_to_f32(code) as f64;
-        let distance = (candidate - magnitude as f64).abs();
-        if distance < best_distance || (distance == best_distance && code & 1 == 0 && best & 1 != 0)
-        {
-            best = code;
-            best_distance = distance;
-        }
-    }
-    sign | best
 }
 
 /// Validate a runtime `DynamicUpdateSlice` start through the one index rule
@@ -158,6 +133,7 @@ pub fn validate_dynamic_update_runtime_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use poot_tensor::float::e4m3fn_to_f32;
     use std::collections::HashMap;
 
     use poot_graph_ir::{Builder, StateRole, TensorType};
@@ -189,47 +165,6 @@ mod tests {
                 );
             } else {
                 assert_eq!(got.to_bits(), expected.to_bits(), "bits {bits:#04x}");
-            }
-        }
-    }
-
-    #[test]
-    fn encode_specials_boundaries_and_all_halfway_ties() {
-        assert_eq!(encode_e4m3fn(0.0), 0x00);
-        assert_eq!(encode_e4m3fn(-0.0), 0x80);
-        assert_eq!(encode_e4m3fn(f32::INFINITY), 0x7e);
-        assert_eq!(encode_e4m3fn(f32::NEG_INFINITY), 0xfe);
-        assert_eq!(encode_e4m3fn(f32::NAN), 0x7f);
-        assert_eq!(encode_e4m3fn(f32::from_bits(0xffc1_2345)), 0x7f);
-        assert_eq!(encode_e4m3fn(1.0 / 512.0), 0x01);
-        assert_eq!(encode_e4m3fn(448.0), 0x7e);
-        assert_eq!(encode_e4m3fn(449.0), 0x7e);
-        assert_eq!(encode_e4m3fn(-449.0), 0xfe);
-
-        for lower in 0u8..0x7e {
-            let upper = lower + 1;
-            let midpoint = (e4m3fn_to_f32(lower) + e4m3fn_to_f32(upper)) * 0.5;
-            let expected = if lower & 1 == 0 { lower } else { upper };
-            let below = f32::from_bits(midpoint.to_bits() - 1);
-            let above = f32::from_bits(midpoint.to_bits() + 1);
-            assert_eq!(encode_e4m3fn(below), lower, "below midpoint {midpoint}");
-            assert_eq!(
-                encode_e4m3fn(midpoint),
-                expected,
-                "tie between {lower:#04x} and {upper:#04x}"
-            );
-            assert_eq!(encode_e4m3fn(above), upper, "above midpoint {midpoint}");
-        }
-    }
-
-    #[test]
-    fn every_finite_byte_round_trips_and_nan_canonicalizes() {
-        for bits in 0u8..=u8::MAX {
-            let decoded = e4m3fn_to_f32(bits);
-            if decoded.is_nan() {
-                assert_eq!(encode_e4m3fn(decoded), 0x7f);
-            } else {
-                assert_eq!(encode_e4m3fn(decoded), bits, "bits {bits:#04x}");
             }
         }
     }
@@ -334,7 +269,7 @@ mod tests {
         };
         assert_eq!(
             tensor.view().bytes(),
-            [encode_e4m3fn(1.0), encode_e4m3fn(2.0)],
+            [f32_to_e4m3fn(1.0), f32_to_e4m3fn(2.0)],
             "the cast must encode, not reinterpret, the f32 bits"
         );
     }
@@ -390,7 +325,7 @@ mod tests {
         };
         let expected: Vec<f32> = values
             .into_iter()
-            .map(encode_e4m3fn)
+            .map(f32_to_e4m3fn)
             .map(e4m3fn_to_f32)
             .collect();
         assert_eq!(got.as_f32().unwrap(), expected);

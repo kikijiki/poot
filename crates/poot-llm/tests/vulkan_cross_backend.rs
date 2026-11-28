@@ -3,6 +3,8 @@
 //! even for tests. A row skips when a device does not open (`POOT_REQUIRE_VULKAN=1` and `POOT_REQUIRE_WGPU=1`
 //! turn that into a failure); rows run serially under `/tmp/poot-gpu.lock`.
 
+use poot_model_rows::parity_fixtures;
+
 use std::sync::Arc;
 
 use poot_executor::{Device, Engine, Executor};
@@ -30,7 +32,7 @@ fn memory_counters_charge_the_roles_a_decode_entry_allocates_as_wgpu_does() {
     ) else {
         return;
     };
-    let fixture = poot_models::test_support::fixtures::qwen2_decode_fixture(8);
+    let fixture = parity_fixtures::qwen2_decode_fixture(8);
     let load = |target, device: &mut dyn Executor| {
         let exe = device
             .load_weights(

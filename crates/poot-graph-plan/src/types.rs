@@ -3,7 +3,8 @@
 //! Re-exported at the crate root.
 
 use crate::device_validation::DeviceWitnessRejection;
-use poot_graph_ir::{ValidationId, ValueId, ValueTable};
+use poot_graph_ir::{TensorType, ValidationId, ValueId, ValueTable};
+use poot_target::TargetId;
 use poot_tensor::DType;
 
 use crate::{KernelChoice, Refusal, StorageGap};
@@ -21,15 +22,18 @@ pub enum PlanError {
     /// carrying a `PlanError` stays small.
     #[error(transparent)]
     Refused(Box<Refusal>),
-    /// The graph holds a value whose storage a tensor-bound executor entry point cannot represent. The
-    /// check is graph-wide and runs before any equation is planned, so it names a value, not an equation.
-    #[error("{value} ({dtype}) cannot bind to this executor entry point: {gap}")]
+    /// The graph holds a value no device buffer of the target can hold. The check is graph-wide, so it
+    /// names a value, not an equation: [`crate::compile`] is the only admission point, and no executor
+    /// refuses a value's storage again.
+    #[error("{value} ({dtype}) has no device storage on {target:?}: {gap}")]
     UnrepresentableValue {
         /// The value that cannot be represented.
         value: ValueId,
         /// Its dtype.
         dtype: DType,
-        /// What about the dtype the executor entry point cannot carry.
+        /// The target the graph was compiled for.
+        target: TargetId,
+        /// Why no device buffer holds the value.
         gap: StorageGap,
     },
     /// Two equations planned the same kernel key with different bodies. The key names the kernel, and a plan
@@ -62,20 +66,18 @@ pub enum PlanError {
         /// The widths the device is configured for.
         configured: poot_target::StepWidths,
     },
-    /// The op is valid but a static shape it depends on violates its precondition (e.g. an `ArgTopK`
-    /// whose rank operand is 0-D). A caller-triggerable shape mismatch is a typed error, not a panic.
-    #[error("bad shape for planning: {0}")]
-    BadShape(String),
-    /// An I32 value's buffer holds I32 words, but a planned kernel reads it through a `Slice<f32>` param, so
-    /// it would read reinterpreted bits (POOT-643's class, spike-562 F-9). `value` is the buffer's root: a
-    /// read through a `Plan::Alias`/`Plan::View` chain counts as a read of it. The reader is named by its
-    /// output.
-    #[error("I32 {value} is read through a Slice<f32> param by the equation defining {reader}")]
-    I32ReadAsF32 {
-        /// The buffer's root value, whose I32 words are read as `f32`.
-        value: ValueId,
-        /// The value defined by the reading equation.
-        reader: ValueId,
+    /// A carried state's next value does not have the state's own shape and dtype, so it cannot be
+    /// committed over it.
+    #[error("state {state_input} <- {state_output} has mismatched types: {input} <- {output}")]
+    StateShape {
+        /// The state's graph input.
+        state_input: ValueId,
+        /// The value holding the state's next contents.
+        state_output: ValueId,
+        /// The state input's type.
+        input: Box<TensorType>,
+        /// The next value's type.
+        output: Box<TensorType>,
     },
     /// A KV cache state's stored head stride camps on a device whose DRAM channel data says so, and no typed
     /// exemption applies: the planner's stored extent (`legalize`) could have fixed it with one more position
@@ -99,19 +101,6 @@ pub enum PlanError {
         value: ValueId,
         /// Why the value is not a canonical device witness.
         reason: DeviceWitnessRejection,
-    },
-    /// `state_commit_from_aliases` donated `state_input`, but a native transaction's rollback journal needs
-    /// the exact bytes the donation overwrote, known without inspecting device data. Only
-    /// `DynamicUpdateSlice` provides that; `op` names the producing equation that does not. There is no
-    /// whole-buffer snapshot fallback.
-    #[error(
-        "state {state_input} is donated by {op}, whose overwrite region a native transaction cannot statically recover for rollback"
-    )]
-    UnrecoverableDonation {
-        /// The state input that was donated.
-        state_input: ValueId,
-        /// Name of the op that produces the state's new value.
-        op: String,
     },
     /// A `ScatterUpdate` writes only the rows its slot map names, into the buffer of its base: the kernel
     /// never copies the rest. Its output must therefore be donated to the base's own state buffer, which
@@ -849,7 +838,7 @@ impl Plan {
 pub(crate) enum StorageKind {
     /// One buffer element per value element, at `dtype`'s natural width (f32/i32 four bytes,
     /// bf16/f16 native two bytes).
-    Dense(DType),
+    Dense(DeviceDType),
     /// BF16 checkpoint bytes packed two elements per device `u32` word; the consuming kernel widens
     /// each pair in-register instead of reading two natively-stored two-byte elements (card 380's
     /// `DenseContraction`, card 381's `DenseRowGather`, and the decode GEMV weight lane). Always BF16
@@ -890,7 +879,7 @@ impl ValueStorage {
     pub(crate) fn new(kind: StorageKind) -> Self {
         let storage = match kind {
             StorageKind::Dense(dtype) => {
-                poot_target::BufferStorage::dense(dtype_to_element(dtype), dtype_to_logical(dtype))
+                poot_target::BufferStorage::dense(dtype.element(), dtype.logical())
             }
             StorageKind::Bf16Packed => poot_target::BufferStorage::bf16_packed(),
             StorageKind::F16Packed => poot_target::BufferStorage::f16_packed(),
@@ -913,57 +902,67 @@ impl ValueStorage {
     }
 }
 
-/// [`DType`] -> `poot_target::ElementKind`: the native device-word representation a `Dense`-layout
-/// value of this dtype uses. Not a `From` impl (both types are foreign to this crate; see
-/// `ValueStorage::new`).
-fn dtype_to_element(dtype: DType) -> poot_target::ElementKind {
-    match dtype {
-        DType::F32 => poot_target::ElementKind::F32,
-        DType::BF16 => poot_target::ElementKind::Bf16,
-        DType::F16 => poot_target::ElementKind::F16,
-        DType::I32 => poot_target::ElementKind::I32,
-        DType::I8 | DType::E4M3FN => poot_target::ElementKind::RawBytes,
-        // Checkpoint-storage-only dtypes: `poot_tensor::DType` names every stored
-        // dtype a checkpoint header can carry, but a traced graph value's declared dtype is always
-        // one of the six arms above (`infer` never produces the others).
-        DType::Bool
-        | DType::U8
-        | DType::I16
-        | DType::U16
-        | DType::U32
-        | DType::I64
-        | DType::U64
-        | DType::F64
-        | DType::E8M0 => unreachable!(
-            "{dtype:?} is a checkpoint-storage-only dtype; no traced graph value declares it"
-        ),
+/// A dtype a graph value can have in a device buffer: the [`DType`]s with a device storage record. A
+/// checkpoint header can carry the others (`Bool`, `U8`, `I64`, `F64`, `E8M0`, ...), but no device buffer
+/// holds them, so [`DeviceDType::of`] is the one place they are turned away. A dense I8 or E4M3FN storage
+/// exists as a record, but has no element lane ([`poot_target::BufferStorage::device_elems`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DeviceDType {
+    F32,
+    Bf16,
+    F16,
+    I32,
+    I8,
+    E4m3Fn,
+}
+
+impl DeviceDType {
+    /// Total over [`DType`]: `None` for a checkpoint-storage-only dtype.
+    pub(crate) fn of(dtype: DType) -> Option<Self> {
+        match dtype {
+            DType::F32 => Some(Self::F32),
+            DType::BF16 => Some(Self::Bf16),
+            DType::F16 => Some(Self::F16),
+            DType::I32 => Some(Self::I32),
+            DType::I8 => Some(Self::I8),
+            DType::E4M3FN => Some(Self::E4m3Fn),
+            DType::Bool
+            | DType::U8
+            | DType::I16
+            | DType::U16
+            | DType::U32
+            | DType::I64
+            | DType::U64
+            | DType::F64
+            | DType::E8M0 => None,
+        }
+    }
+
+    /// The native device-word representation of a dense value of this dtype.
+    fn element(self) -> poot_target::ElementKind {
+        match self {
+            Self::F32 => poot_target::ElementKind::F32,
+            Self::Bf16 => poot_target::ElementKind::Bf16,
+            Self::F16 => poot_target::ElementKind::F16,
+            Self::I32 => poot_target::ElementKind::I32,
+            Self::I8 | Self::E4m3Fn => poot_target::ElementKind::RawBytes,
+        }
+    }
+
+    /// The same dtype in the leaf-crate vocabulary.
+    fn logical(self) -> poot_target::LogicalDType {
+        match self {
+            Self::F32 => poot_target::LogicalDType::F32,
+            Self::Bf16 => poot_target::LogicalDType::Bf16,
+            Self::F16 => poot_target::LogicalDType::F16,
+            Self::I32 => poot_target::LogicalDType::I32,
+            Self::I8 => poot_target::LogicalDType::I8,
+            Self::E4m3Fn => poot_target::LogicalDType::E4M3FN,
+        }
     }
 }
 
-/// [`DType`] -> `poot_target::LogicalDType`: the same dtype, in the leaf-crate vocabulary.
-fn dtype_to_logical(dtype: DType) -> poot_target::LogicalDType {
-    match dtype {
-        DType::F32 => poot_target::LogicalDType::F32,
-        DType::BF16 => poot_target::LogicalDType::Bf16,
-        DType::F16 => poot_target::LogicalDType::F16,
-        DType::I32 => poot_target::LogicalDType::I32,
-        DType::I8 => poot_target::LogicalDType::I8,
-        DType::E4M3FN => poot_target::LogicalDType::E4M3FN,
-        DType::Bool
-        | DType::U8
-        | DType::I16
-        | DType::U16
-        | DType::U32
-        | DType::I64
-        | DType::U64
-        | DType::F64
-        | DType::E8M0 => unreachable!(
-            "{dtype:?} is a checkpoint-storage-only dtype; no traced graph value declares it"
-        ),
-    }
-}
-
-/// The inverse of [`dtype_to_logical`]. `RawBytes` never appears in a [`ValueStorage`] (the plan only
+/// The graph dtype of a [`ValueStorage`] record's logical dtype. `RawBytes` never appears in a [`ValueStorage`] (the plan only
 /// ever builds one from a [`StorageKind`], never from an opaque runtime-side word buffer), so it has no
 /// `DType` counterpart to return.
 fn logical_to_dtype(logical: poot_target::LogicalDType) -> DType {
@@ -1252,7 +1251,7 @@ mod tests {
     /// The one field of [`ValueStorage`] is private: the planner is the only constructor.
     #[test]
     fn value_storage_dtype_and_packed() {
-        let dense = ValueStorage::new(StorageKind::Dense(DType::F32));
+        let dense = ValueStorage::new(StorageKind::Dense(DeviceDType::F32));
         assert_eq!(dense.dtype(), DType::F32);
         assert_eq!(
             dense.buffer_storage().layout(),
@@ -1282,10 +1281,10 @@ mod tests {
     /// different-meaning case R484-001 describes.
     #[test]
     fn value_storage_internal_representation_is_buffer_storage() {
-        let dense_f32 = ValueStorage::new(StorageKind::Dense(DType::F32));
+        let dense_f32 = ValueStorage::new(StorageKind::Dense(DeviceDType::F32));
         assert_eq!(dense_f32.storage, poot_target::BufferStorage::f32());
 
-        let dense_i8 = ValueStorage::new(StorageKind::Dense(DType::I8));
+        let dense_i8 = ValueStorage::new(StorageKind::Dense(DeviceDType::I8));
         assert_eq!(dense_i8.dtype(), DType::I8);
         assert_eq!(
             dense_i8.storage,
@@ -1303,7 +1302,7 @@ mod tests {
         assert_eq!(packed.storage.dtype(), poot_target::LogicalDType::Bf16);
         // Canonical packed element (review F2) is I32, the word every executor's packed-BF16 upload
         // actually uses - same element kind as a dense I32 record, only dtype/layout distinguish them.
-        let dense_i32 = ValueStorage::new(StorageKind::Dense(DType::I32));
+        let dense_i32 = ValueStorage::new(StorageKind::Dense(DeviceDType::I32));
         assert_eq!(packed.storage.element(), dense_i32.storage.element());
         assert_ne!(packed.storage, dense_i32.storage);
     }

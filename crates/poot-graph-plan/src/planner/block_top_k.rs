@@ -34,7 +34,7 @@ pub(super) fn plan(
         .collect();
     let layout = attrs
         .layout(&operand_types)
-        .map_err(|e| PlanError::BadShape(format!("block top-k: {e}")))?;
+        .map_err(|e| site.refuse(Capability::OpLayout(e)))?;
     let spec = BlockTopKSpec {
         queries: layout.rows * layout.tokens,
         blocks: layout.blocks,

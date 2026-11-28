@@ -6,7 +6,7 @@
 //! device is refused with a typed placement error before anything is allocated, and a recording
 //! failure in a later stage leaves no partial entry behind. Model-free: only real SPIR-V codegen to
 //! compile the fixture's kernels, which the fake never runs. What the stages compute is the device
-//! lanes' business (`poot_models::test_support::pipeline`'s rows).
+//! lanes' business (`poot_model_rows::pipeline`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,11 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use poot_executor::{
-    DetailedTiming, Device, DeviceTime, Dispatch, DispatchDeviceTime, DrainPolicy, Engine,
-    ExecError, ExecutableId, Executor, LoadError, MeasuredDeviceTime, NoSync, StepInputs,
-    TimingOptions,
+    BindError, DetailedTiming, Device, DeviceTime, Dispatch, DispatchDeviceTime, DrainPolicy,
+    Engine, ExecError, ExecutableId, Executor, LoadError, MeasuredDeviceTime, NoSync, PlanInvalid,
+    StepInputs, TimingOptions,
 };
 use poot_graph_ir::{BinOp, BoundaryId, Builder, Slot, SlotKey, StateRole, TensorType};
+use poot_graph_plan::test_support::compile_on;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
     staged::DevicePlacement, staged::ExpertPlacement, staged::Link, staged::Partition,
@@ -320,6 +321,10 @@ fn target() -> Target {
     }
 }
 
+const OPTIONS: CompileOptions = CompileOptions::new(CompileLimits::STANDARD);
+
+const COMPILES: &str = "the layered fixture compiles for the fake target";
+
 fn compile(g: &poot_graph_ir::Graph, device: DeviceId, devices: DevicePlacement) -> StagedProgram {
     compile_staged(
         g,
@@ -328,13 +333,19 @@ fn compile(g: &poot_graph_ir::Graph, device: DeviceId, devices: DevicePlacement)
             experts: ExpertPlacement::AllResident,
             devices,
         },
-        &CompileOptions::new(CompileLimits::STANDARD),
+        &OPTIONS,
     )
-    .expect("the layered fixture compiles for the fake target")
+    .expect(COMPILES)
+}
+
+/// The uncut program on `device`, the only device of its set.
+fn single_on(g: &poot_graph_ir::Graph, device: DeviceId) -> StagedProgram {
+    let targets = TargetSet::single(device, target());
+    compile_on(g, &targets, device, ExpertPlacement::AllResident, &OPTIONS).expect(COMPILES)
 }
 
 fn single(g: &poot_graph_ir::Graph) -> StagedProgram {
-    compile(g, DeviceId(0), DevicePlacement::Single(DeviceId(0)))
+    single_on(g, DeviceId(0))
 }
 
 /// Cut after layers 0 and 1: three stages, all on device 0.
@@ -478,7 +489,7 @@ fn a_program_for_another_device_is_refused_before_allocation() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = layered();
     let exe = engine.load_weights(store, map).unwrap();
-    let foreign = compile(&g, DeviceId(1), DevicePlacement::Single(DeviceId(1)));
+    let foreign = single_on(&g, DeviceId(1));
     control.clear();
     let error = engine
         .add_entry(exe, &foreign)
@@ -687,6 +698,62 @@ fn load_refusal(parts: StagedParts, store: Arc<WeightStore>, map: Arc<WeightMap>
     }
 }
 
+/// A program that carries one state `k` of `[4]` f32 traced with `role`.
+fn carries_k(role: StateRole) -> StagedProgram {
+    let b = Builder::for_tests();
+    let x = b.slot(Slot::Activation, TensorType::f32(vec![4])).unwrap();
+    let k_in = b.state_input("k", TensorType::f32(vec![4]), role).unwrap();
+    let k_out = b.binary(BinOp::Add, k_in, x).unwrap();
+    let graph = b
+        .finish(poot_graph_ir::Outputs::new(k_out).with_state(&[(k_in, k_out)]))
+        .unwrap();
+    single(&graph)
+}
+
+/// POOT-1249 SC-003: two entries of one executable that name one carried state share its buffer, and its role
+/// decides how that buffer is reset and rolled back. The same name, aval and storage under another role is
+/// `StateSchema`; the same declaration twice shares the state.
+///
+/// Mutation: drop the role from the compared `StateSchema` in `state_buffer` (give `expected` and `got` the same
+/// role); the second entry loads and this goes red.
+#[test]
+fn a_shared_state_of_another_role_is_refused() {
+    let (_, store, map) = layered();
+    let (mut engine, _control) = new_engine();
+    let exe = engine.load_weights(store, map).unwrap();
+    engine
+        .add_entry(exe, &carries_k(StateRole::Recurrent))
+        .unwrap();
+    engine
+        .add_entry(exe, &carries_k(StateRole::Recurrent))
+        .expect("the same declaration shares the state");
+    let error = engine
+        .add_entry(exe, &carries_k(StateRole::Positional { axis: 0 }))
+        .map(|_| ())
+        .expect_err("another role must not share the buffer");
+    let ExecError::Bind(bind) = error else {
+        panic!("expected a bind refusal, got {error}");
+    };
+    let BindError::StateSchema {
+        name,
+        expected,
+        got,
+    } = *bind
+    else {
+        panic!("expected StateSchema, got {bind}");
+    };
+    assert_eq!(name, "k");
+    assert_eq!(
+        (expected.role, got.role),
+        (StateRole::Recurrent, StateRole::Positional { axis: 0 })
+    );
+    assert_eq!(
+        (&expected.aval, expected.storage),
+        (&got.aval, got.storage),
+        "only the role differs"
+    );
+}
+
 /// A link whose consumer loads before its producer has exported anything is `BoundaryUnresolved`.
 ///
 /// Mutation: bind the link's slot as an ordinary input when the exported map has no entry; the
@@ -838,7 +905,10 @@ fn a_dispatch_binding_an_operand_its_equation_lacks_is_refused_at_load() {
         Binding::new(reads, binding.write())
     });
     assert!(
-        matches!(error, LoadError::Unimplemented(what) if what.contains("operand")),
+        matches!(
+            error,
+            LoadError::PlanInvalid(PlanInvalid::UnboundOperand { .. })
+        ),
         "got {error:?}"
     );
 }

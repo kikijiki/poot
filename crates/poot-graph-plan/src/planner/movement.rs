@@ -21,13 +21,12 @@ use poot_kernelgen::{MovementOp, MovementRead, MovementSpec, Storage, UpdateInde
 use poot_target::{AieTargetId, Backend, DeviceCaps};
 
 /// The storage a movement over values of `dtype` reads and writes: the packed byte rows of an E4M3FN
-/// value, else one element per value in its own element type (an I32 value keeps its i32 bits).
-fn movement_storage(dtype: DType) -> Storage {
+/// value, else one element per value in its own element type (an I32 value keeps its i32 bits). `None` for a
+/// dtype with neither.
+fn movement_storage(dtype: DType) -> Option<Storage> {
     match dtype {
-        DType::E4M3FN => Storage::BYTE_LANES,
-        _ => Storage::Elements {
-            carrier: fty_ty(dtype),
-        },
+        DType::E4M3FN => Some(Storage::BYTE_LANES),
+        _ => fty_ty(dtype).map(|carrier| Storage::Elements { carrier }),
     }
 }
 
@@ -58,7 +57,7 @@ pub(super) fn plan_serialized(
     }
     let data = g.aval(ids[0]).shape.clone();
     let spec = MovementSpec::new(
-        movement_storage(odt),
+        movement_storage(odt).ok_or_else(|| site.refuse(Capability::DtypeLowering))?,
         out_shape.to_vec(),
         MovementOp::Gather {
             index_numel: numel(&g.aval(ids[1]).shape),
@@ -138,7 +137,7 @@ pub(super) fn plan(
     let site = Site::new(g, eqn, backend, limits);
     let shape = |vid: ValueId| g.aval(vid).shape.clone();
     let ids = value_ids(eqn);
-    let storage = movement_storage(odt);
+    let storage = movement_storage(odt).ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
     let packed = odt == DType::E4M3FN;
     // A write of f32 values into a two-byte buffer stores them narrowed (the IR's `stores_as`): the body
     // reads the update in its own element type and converts on the store.
@@ -146,7 +145,10 @@ pub(super) fn plan(
         OpKind::DynamicUpdateSlice { .. } | OpKind::ScatterUpdate
             if g.aval(ids[1]).dtype != odt =>
         {
-            Some(fty_ty(g.aval(ids[1]).dtype))
+            Some(
+                fty_ty(g.aval(ids[1]).dtype)
+                    .ok_or_else(|| site.refuse(Capability::DtypeLowering))?,
+            )
         }
         _ => None,
     };

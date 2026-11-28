@@ -133,9 +133,6 @@ pub enum EvalError {
     /// A packed-carrier refusal, carried through unchanged.
     #[error(transparent)]
     Packed(#[from] PackedEvalError),
-    /// An exact BF16 carrier refusal, carried through unchanged.
-    #[error(transparent)]
-    ExactBf16(#[from] crate::exact_bf16::ExactBf16Error),
     /// An E4M3FN carrier refusal, carried through unchanged.
     #[error(transparent)]
     Fp8(#[from] crate::fp8::Fp8Error),

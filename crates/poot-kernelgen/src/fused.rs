@@ -1384,7 +1384,7 @@ pub fn fused_i32_views_grid_pack(
 /// which the launch's `x_groups` (`fold_groups`) and workgroup width must match.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a kernel-body emitter: the kernel name plus the shape, layout, epilogue, precision and conversion inputs are the emission's independent parameters"
+    reason = "the kernel name, the allocator, the thread-index local and the three prebuilt blocks of one pointwise body, plus the grid fold; the blocks are the emitter's own products threaded through one function, not a configuration to name"
 )]
 fn pointwise_body(
     name: &str,
@@ -1691,7 +1691,7 @@ enum RowKind {
 /// `off += (i / out_strides[d] % out_shape[d]) * eff[d]`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a kernel-body emitter: the kernel name plus the shape, layout, epilogue, precision and conversion inputs are the emission's independent parameters"
+    reason = "the leaf's effective strides and base, the output strides and shape, the flat-index and offset locals, and the allocator and statement sink being appended to; the two `&mut` sinks are the emission's accumulator, which a struct would only wrap"
 )]
 pub(crate) fn emit_leaf_offset(
     leaf_eff: &[usize],

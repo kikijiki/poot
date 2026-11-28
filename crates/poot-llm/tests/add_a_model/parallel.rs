@@ -14,12 +14,12 @@
 
 use std::sync::Arc;
 
-use poot_graph_ir::rope_table::RopeFlavor;
 use poot_models::components::attention::AttentionParams;
 use poot_models::components::dims::{Field, Fields};
 use poot_models::components::ffn::Gelu;
 use poot_models::components::norm::{NormKind, NormParams};
 use poot_models::components::rope::RopeParams;
+use poot_models::components::rope_table::RopeFlavor;
 use poot_models::components::standard::{LayerParams, NormPlacement, StackParams};
 use poot_models::components::standard_family::{
     LayerNormKind, Mlp, StandardFamily, StandardParams, entry,

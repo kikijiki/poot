@@ -1,8 +1,8 @@
 //! The gated delta-net decode op against a hand-rolled recurrence.
 
 use crate::{EvalError, EvalOptions, Value};
+use poot_blocks::recurrence::delta_rule_step;
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::ops::gated_delta_net_decode;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{StateRole, ValueId};
 use poot_tensor::HostTensor;
@@ -47,7 +47,7 @@ fn gated_delta_net_decode_matches_recurrence() {
     let s_in = b
         .state_input("s", TensorType::f32(vec![1, h, d, d]), StateRole::Recurrent)
         .unwrap();
-    let (o, s_out) = gated_delta_net_decode(&b, q_in, k_in, v_in, g_in, bt_in, s_in).unwrap();
+    let (o, s_out) = delta_rule_step(&b, q_in, k_in, v_in, g_in, bt_in, s_in).unwrap();
     // check shape inference before b is consumed
     assert_eq!(b.aval(o).unwrap().shape, vec![1, h, 1, d], "output shape");
     assert_eq!(
@@ -155,7 +155,7 @@ fn gated_delta_net_decode_matches_recurrence() {
     assert_close_rel(&got_outs, &want_outs, 1e-5);
 }
 
-/// Card 188 / SC-001: `gated_delta_net_decode` (ops.rs:666-697) reads every shape off its inputs and never hardcodes a
+/// Card 188 / SC-001: `delta_rule_step` reads every shape off its inputs and never hardcodes a
 /// leading batch dim (its `matmul` calls treat leading `[B,H,...]` dims as batch dims, the graph architecture notes, sec
 /// 3.2). This CPU oracle proves it is batch-generic: pack `B` independent rows (distinct nonzero q/k/v/g/beta and distinct
 /// nonzero starting state per row) into one call and check every row's `(o, s_out)` is bit-identical to an independent
@@ -205,8 +205,7 @@ fn gated_delta_net_decode_batch_generalizes_from_batch1() {
                 let s0 = b
                     .state_input("s", TensorType::f32(vec![1, h, d, d]), StateRole::Recurrent)
                     .unwrap();
-                let (o, s_out) =
-                    gated_delta_net_decode(&b, q_in, k_in, v_in, g_in, bt_in, s0).unwrap();
+                let (o, s_out) = delta_rule_step(&b, q_in, k_in, v_in, g_in, bt_in, s0).unwrap();
                 let g_graph = b
                     .finish(poot_graph_ir::Outputs::new(o).with_state(&[(s0, s_out)]))
                     .unwrap();
@@ -264,7 +263,7 @@ fn gated_delta_net_decode_batch_generalizes_from_batch1() {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let (o, s_out) = gated_delta_net_decode(&b, q_in, k_in, v_in, g_in, bt_in, s0).unwrap();
+        let (o, s_out) = delta_rule_step(&b, q_in, k_in, v_in, g_in, bt_in, s0).unwrap();
         assert_eq!(
             b.aval(o).unwrap().shape,
             vec![b_batch, h, 1, d],

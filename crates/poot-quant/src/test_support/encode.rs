@@ -5,14 +5,15 @@
 //! lives beside the decoder so one crate owns both directions of every layout, and a round trip proves the
 //! two agree on one descriptor. Each scheme is the simple ggml reference encoder: one block scale from the
 //! block's largest magnitude, each element rounded to the nearest code. The scale is stored as the f16 the
-//! decoder will read back ([`crate::scalar::f32_to_f16`]), but the codes divide by the unrounded scale, as
+//! decoder will read back ([`poot_tensor::float::f32_to_f16`]), but the codes divide by the unrounded scale, as
 //! ggml's `quantize_row_*_ref` do.
 
 use std::fmt;
 
 use crate::format::{Storage, WeightFormat};
-use crate::scalar::{e2m1_to_f32, e8m0_to_f32, f32_to_f16};
+use crate::scalar::{e2m1_to_f32, e8m0_to_f32};
 use crate::{PackedPayload, PackedWeight, PackedWeightError, SourceRole, StoredBytes};
+use poot_tensor::float::f32_to_f16;
 
 /// Values per block of every scheme [`encode`] supports.
 const BLOCK_VALUES: usize = 32;
@@ -92,7 +93,7 @@ pub fn encode(
         unreachable!("{format:?} has a block encoder, so block storage");
     };
     debug_assert_eq!(layout.values, BLOCK_VALUES);
-    if values.len() != weight.logical_values() {
+    if rows.checked_mul(cols) != Some(values.len()) {
         return Err(EncodeError::ValueCount {
             rows,
             cols,

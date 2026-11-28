@@ -12,6 +12,8 @@
 //! Each row names the deleted probe it replaces and the mutation that turns it red; the mutations
 //! guard code outside this file, so each was applied once, observed red, and restored.
 
+use poot_model_rows::parity_fixtures;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -170,7 +172,7 @@ fn decode_over_multi_head_and_multi_query_layouts_matches_the_oracle_on_rocm() {
     let Some((mut exec, target)) = rocm() else {
         return;
     };
-    for fixture in &poot_models::test_support::fixtures::head_layout_decode_fixtures(8) {
+    for fixture in &parity_fixtures::head_layout_decode_fixtures(8) {
         assert_matches_oracle(exec.as_mut(), target, fixture);
     }
 }
@@ -303,13 +305,13 @@ fn packed_decode_gemv_matches_llama_cpp_dequantisation_on_real_blocks_on_rocm() 
 /// chained dependent dispatches in one recorded program: a Hillis-Steele chunked decay scan, a tiled
 /// key-head repeat `hv -> hv % h_k`) over two calls that carry one recurrent state, so the second call
 /// starts from a nonzero state and both state-dependent cross terms are exercised. Each call equals
-/// the oracle of the chunked graph, and equals the sequential `gated_delta_net_decode` recurrence run
+/// the oracle of the chunked graph, and equals the sequential `delta_rule_step` recurrence run
 /// token by token on the CPU oracle (state threaded across the two calls), which the chunked algebra
 /// must reproduce.
 #[test]
 fn chunked_gdn_prefill_matches_the_sequential_recurrence_on_rocm() {
+    use poot_blocks::recurrence::delta_rule_step;
     use poot_executor_parity::gdn::{D, GdnInputs, H_K, H_V, LEN};
-    use poot_graph_ir::ops::gated_delta_net_decode;
     use poot_graph_ir::{Builder, StateRole, TensorType};
 
     let Some((mut exec, target)) = rocm() else {
@@ -335,7 +337,7 @@ fn chunked_gdn_prefill_matches_the_sequential_recurrence_on_rocm() {
             StateRole::Recurrent,
         )
         .unwrap();
-    let (out, state_out) = gated_delta_net_decode(&b, q, k, v, g, beta, state).unwrap();
+    let (out, state_out) = delta_rule_step(&b, q, k, v, g, beta, state).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(state, state_out)]))
         .unwrap();

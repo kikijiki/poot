@@ -4,10 +4,9 @@
 //! sit above poot-graph-plan (POOT-1130); its own `compile` unit tests build their graphs by hand.
 
 use poot_graph_ir::OpKind;
+use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{
-    CompileLimits, CompileOptions, KernelChoice, Program, Target, compile,
-    multi_device::topology::DeviceId, routed_expert_sites, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::TargetSet, staged::compile_staged,
+    CompileLimits, CompileOptions, KernelChoice, Program, Target, compile, routed_expert_sites,
 };
 use poot_kernelgen::{ContractionSpec, KernelRequest};
 use poot_models::model::StepSpec;
@@ -207,18 +206,13 @@ fn every_moe_family_prefill_has_routed_expert_sites_and_runs_every_pass_on_rocm(
         backend: Backend::AmdGcn(AmdArch::gfx1151()),
         caps: poot_test_util::device_caps::default_caps_for(Backend::AmdGcn(AmdArch::gfx1151())),
     };
-    let targets = TargetSet::single(DeviceId(0), rocm);
-    let partition = Partition {
-        experts: ExpertPlacement::AllResident,
-        devices: DevicePlacement::Single(DeviceId(0)),
-    };
     for (family, variant) in MOE_FAMILIES {
         let prefill = registered_step_and_weights(family, variant, 4).0;
         assert!(
             !routed_expert_sites(&prefill).is_empty(),
             "{family}: the prefill finds no routed-expert site"
         );
-        let staged = compile_staged(&prefill, &targets, &partition, &REPLAY)
+        let staged = compile_single(&prefill, rocm, &REPLAY)
             .unwrap_or_else(|e| panic!("{family}: prefill compiles: {e:?}"));
         let stages: Vec<_> = staged.stages().collect();
         // Resident experts add no cut; a hosted gather whose ids the device computes (deepseek4's hashed

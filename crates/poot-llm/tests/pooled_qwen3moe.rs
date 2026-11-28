@@ -11,9 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use poot_graph_plan::{
-    CompileLimits, CompileOptions, WeightFormats, bind_packed_weights, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StageId, staged::TargetSet,
-    staged::compile_staged,
+    CompileLimits, CompileOptions, WeightFormats, bind_packed_weights, staged::ExpertPlacement,
+    staged::StageId, staged::TargetSet,
 };
 use poot_llm::driver::{
     BackendChoice, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions, ModelHandle,
@@ -240,13 +239,11 @@ fn pooled_qwen3moe_stages_run_the_contraction_and_pointwise_passes() {
         let target = poot_graph_plan::Target::Gpu { backend, caps };
         let device = poot_graph_plan::multi_device::topology::DeviceId(0);
         let compile = |experts| {
-            compile_staged(
+            poot_graph_plan::test_support::compile_on(
                 &graph,
                 &TargetSet::single(device, target),
-                &Partition {
-                    experts,
-                    devices: DevicePlacement::Single(device),
-                },
+                device,
+                experts,
                 &CompileOptions::new(CompileLimits::STANDARD)
                     .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
             )

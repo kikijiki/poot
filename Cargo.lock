@@ -1813,6 +1813,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "poot-blocks"
+version = "0.0.0"
+dependencies = [
+ "poot-blocks",
+ "poot-graph-ir",
+ "poot-tensor",
+]
+
+[[package]]
 name = "poot-build-identity"
 version = "0.0.0"
 
@@ -1825,6 +1834,7 @@ dependencies = [
  "poot-npu-artifacts",
  "poot-runtime-common",
  "poot-target",
+ "poot-tensor",
  "poot-test-util",
  "thiserror 2.0.18",
  "tracing",
@@ -1835,6 +1845,7 @@ name = "poot-eval"
 version = "0.0.0"
 dependencies = [
  "libm",
+ "poot-blocks",
  "poot-graph-ir",
  "poot-quant",
  "poot-target",
@@ -1850,6 +1861,7 @@ name = "poot-executor"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "poot-blocks",
  "poot-codegen",
  "poot-graph-ir",
  "poot-graph-plan",
@@ -1870,6 +1882,7 @@ dependencies = [
 name = "poot-executor-parity"
 version = "0.0.0"
 dependencies = [
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-executor",
@@ -1902,6 +1915,7 @@ name = "poot-graph-plan"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-graph-ir",
@@ -1937,6 +1951,7 @@ version = "0.0.0"
 name = "poot-kernel-ir"
 version = "0.0.0"
 dependencies = [
+ "poot-tensor",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1969,6 +1984,7 @@ version = "0.0.0"
 dependencies = [
  "poot-quant",
  "poot-runtime-common",
+ "poot-tensor",
  "thiserror 2.0.18",
  "tracing",
 ]
@@ -1983,6 +1999,7 @@ dependencies = [
  "bytemuck",
  "clap",
  "image",
+ "poot-blocks",
  "poot-build-identity",
  "poot-codegen",
  "poot-eval",
@@ -1994,6 +2011,7 @@ dependencies = [
  "poot-kernelgen",
  "poot-llm",
  "poot-load",
+ "poot-model-rows",
  "poot-models",
  "poot-npu-artifacts",
  "poot-profile",
@@ -2035,13 +2053,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "poot-models"
+name = "poot-model-rows"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "poot-codegen",
+ "poot-eval",
+ "poot-executor",
+ "poot-executor-parity",
+ "poot-graph-ir",
+ "poot-graph-plan",
+ "poot-models",
+ "poot-profile",
+ "poot-quant",
+ "poot-runtime-common",
+ "poot-target",
+ "poot-tensor",
+ "poot-test-util",
+ "poot-weights",
+ "serde_json",
+]
+
+[[package]]
+name = "poot-models"
+version = "0.0.0"
+dependencies = [
  "criterion",
  "image",
- "poot-codegen",
+ "poot-blocks",
  "poot-eval",
  "poot-executor",
  "poot-executor-parity",
@@ -2052,7 +2091,6 @@ dependencies = [
  "poot-load",
  "poot-models",
  "poot-npu",
- "poot-profile",
  "poot-quant",
  "poot-runtime-common",
  "poot-target",
@@ -2106,6 +2144,7 @@ version = "0.0.0"
 dependencies = [
  "poot-eval",
  "poot-executor",
+ "poot-executor-parity",
  "poot-graph-ir",
  "poot-graph-plan",
  "poot-load",
@@ -2148,6 +2187,7 @@ name = "poot-ptx-device"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-executor",
@@ -2196,6 +2236,7 @@ name = "poot-rocm-device"
 version = "0.0.0"
 dependencies = [
  "object",
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-executor",
@@ -2247,6 +2288,7 @@ dependencies = [
  "clap",
  "image",
  "libc",
+ "poot-blocks",
  "poot-build-identity",
  "poot-codegen",
  "poot-executor",
@@ -2316,6 +2358,7 @@ dependencies = [
 name = "poot-vulkan-device"
 version = "0.0.0"
 dependencies = [
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-executor",
@@ -2365,6 +2408,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "criterion",
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-executor",
@@ -2407,6 +2451,7 @@ dependencies = [
 name = "pootc"
 version = "0.0.0"
 dependencies = [
+ "poot-blocks",
  "poot-codegen",
  "poot-eval",
  "poot-graph-plan",

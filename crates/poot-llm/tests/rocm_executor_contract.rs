@@ -127,18 +127,9 @@ fn decode_staged(
     target: poot_graph_plan::Target,
 ) -> poot_graph_plan::staged::StagedProgram {
     let g = g.clone();
-    poot_graph_plan::staged::compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &poot_graph_plan::staged::TargetSet::single(
-            poot_graph_plan::multi_device::topology::DeviceId(0),
-            target,
-        ),
-        &poot_graph_plan::staged::Partition {
-            experts: poot_graph_plan::staged::ExpertPlacement::AllResident,
-            devices: poot_graph_plan::staged::DevicePlacement::Single(
-                poot_graph_plan::multi_device::topology::DeviceId(0),
-            ),
-        },
+        target,
         &poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -1015,8 +1006,12 @@ fn i32_slot_gather_variants_compiled_match_cpu_oracle_on_rocm() {
             let name = meta.name().unwrap().to_string();
             let shape = meta.aval.shape.clone();
             let b = Builder::for_tests();
+            let role = variant
+                .graph
+                .state_role(si)
+                .expect("a state input has a role");
             let state_in = b
-                .state_input(&name, TensorType::f32(shape.clone()), StateRole::Recurrent)
+                .state_input(&name, TensorType::f32(shape.clone()), role)
                 .unwrap();
             let seed_const = b
                 .constant(&format!("seed_{i}"), TensorType::f32(shape))

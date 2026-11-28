@@ -62,7 +62,15 @@ pub(crate) enum CliError {
         "invalid --max-price-per-hour {0:?}: expected a positive number of USD per hour (e.g. 0.50)"
     )]
     MaxPrice(String),
+    #[error(
+        "no burn limit: give --max-price-per-hour (the limit is that price plus {BURN_MARGIN_USD_PER_HOUR} USD per hour) \
+         or --max-burn-usd-per-hour"
+    )]
+    NoBurnLimit,
 }
+
+/// What the account may spend per hour beyond the most expensive pod the plan allows: storage and rounding.
+pub(crate) const BURN_MARGIN_USD_PER_HOUR: f64 = 0.5;
 
 /// Parse `--max-cmd`: a whole number of seconds, minutes or hours, above zero and at most
 /// [`MAX_CMD_CEILING`].
@@ -147,10 +155,81 @@ pub(crate) enum Command {
     /// Provision a pod, scp a binary, run a command, tear down. For poot tests on real NVIDIA hardware,
     /// not the bench sweep.
     Exec(ExecArgs),
+    /// Latch a halt in the state database: every create is refused until `--clear`. Works with no scheduler and no
+    /// network (`--now` also deletes the pods, which needs `RUNPOD_API_KEY`).
+    Halt(HaltArgs),
+}
+
+/// What a plan may spend. Mandatory: there is no default budget.
+#[derive(Args, Debug, Clone, Copy)]
+pub(crate) struct SpendArgs {
+    /// the most this run may spend in total (USD), counting every pod it creates at its price over the pod's
+    /// maximum age. It never renews: the next run needs its own budget.
+    #[arg(long, value_name = "USD", value_parser = parse_usd)]
+    pub(crate) budget_usd: f64,
+    /// latch a halt (no more creates) when the account's spend rate, which includes storage and pods made
+    /// elsewhere, rises above this many USD per hour. Without it the limit is `--max-price-per-hour` plus 0.5:
+    /// a plan has one pod at a time, so the dearest pod it may rent is the most it should burn. One of the two
+    /// is required.
+    #[arg(long, value_name = "USD_PER_HOUR", value_parser = parse_usd)]
+    pub(crate) max_burn_usd_per_hour: Option<f64>,
+}
+
+impl SpendArgs {
+    /// The most the account may burn per hour before the guard latches a halt: the explicit flag, else the plan's
+    /// price cap (one live pod at a time) plus [`BURN_MARGIN_USD_PER_HOUR`]. A plan with neither has no
+    /// per-pod bound to derive it from and is refused.
+    pub(crate) fn max_burn(self, max_price_per_hour: Option<f64>) -> Result<f64, CliError> {
+        self.max_burn_usd_per_hour
+            .or(max_price_per_hour.map(|price| price + BURN_MARGIN_USD_PER_HOUR))
+            .ok_or(CliError::NoBurnLimit)
+    }
+
+    /// The guard's policy for pods that may live `max_pod_age`.
+    pub(crate) fn policy(
+        self,
+        max_price_per_hour: Option<f64>,
+        max_pod_age: Duration,
+    ) -> Result<crate::runpod::SpendPolicy, CliError> {
+        Ok(crate::runpod::SpendPolicy {
+            budget_usd: self.budget_usd,
+            max_burn_usd_per_hour: self.max_burn(max_price_per_hour)?,
+            max_pod_age,
+        })
+    }
+}
+
+/// A positive, finite USD amount.
+fn parse_usd(text: &str) -> Result<f64, String> {
+    let usd: f64 = text
+        .parse()
+        .map_err(|e| format!("{text:?} is not a number: {e}"))?;
+    if usd.is_finite() && usd > 0.0 {
+        Ok(usd)
+    } else {
+        Err(format!("{text:?} must be a positive amount of USD"))
+    }
+}
+
+/// `halt`: stop spending, durably.
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("mode").required(true).args(["drain", "now", "clear"])))]
+pub(crate) struct HaltArgs {
+    /// stop every create; pods that are running finish their work and tear down as usual.
+    #[arg(long)]
+    pub(crate) drain: bool,
+    /// stop every create and delete every pod this state database owns, now (gathering is not waited for).
+    #[arg(long)]
+    pub(crate) now: bool,
+    /// lift the latch. Only a human does this, once the cause is understood.
+    #[arg(long)]
+    pub(crate) clear: bool,
 }
 
 #[derive(Args)]
 pub(crate) struct ExecArgs {
+    #[command(flatten)]
+    pub(crate) spend: SpendArgs,
     /// the command to run on the pod (its output is printed when it exits).
     #[arg(long)]
     pub(crate) cmd: String,
@@ -281,6 +360,8 @@ pub(crate) struct ServeArgs {
 
 #[derive(Args)]
 pub(crate) struct RunArgs {
+    #[command(flatten)]
+    pub(crate) spend: SpendArgs,
     /// git ref to benchmark (records the sha; a non-HEAD ref builds from a clean worktree).
     #[arg(long, default_value = "HEAD")]
     pub(crate) git_ref: String,
@@ -391,6 +472,68 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// A budget is mandatory and positive: `run` and `exec` refuse to parse without one. Removing `required` (an
+    /// `Option` or a default) makes the first case parse and this red.
+    #[test]
+    fn a_budget_is_mandatory_and_positive() {
+        for command in ["run", "exec"] {
+            let extra: &[&str] = if command == "exec" {
+                &["--cmd", "true"]
+            } else {
+                &[]
+            };
+            fn argv<'a>(command: &'a str, extra: &[&'a str], budget: &[&'a str]) -> Vec<&'a str> {
+                ["poot-orchestrator", command]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .chain(budget.iter().copied())
+                    .collect()
+            }
+            let Err(err) = Cli::try_parse_from(argv(command, extra, &[])) else {
+                panic!("{command} parsed without --budget-usd");
+            };
+            assert!(err.to_string().contains("--budget-usd"), "{err}");
+            for bad in ["0", "-1", "nan", "inf", "x"] {
+                assert!(
+                    Cli::try_parse_from(argv(command, extra, &["--budget-usd", bad])).is_err(),
+                    "{command} --budget-usd {bad}"
+                );
+            }
+            assert!(Cli::try_parse_from(argv(command, extra, &["--budget-usd", "4.5"])).is_ok());
+        }
+    }
+
+    /// The burn limit is explicit, or the price cap plus the margin; with neither the plan has no limit to derive and
+    /// is refused. Mutation: default the limit to the budget and the last assertion is red.
+    #[test]
+    fn the_burn_limit_is_explicit_or_derived_from_the_price_cap() {
+        let spend = |burn: Option<f64>| SpendArgs {
+            budget_usd: 3.0,
+            max_burn_usd_per_hour: burn,
+        };
+        assert_eq!(
+            spend(Some(2.0)).max_burn(Some(1.0)),
+            Ok(2.0),
+            "explicit wins"
+        );
+        assert_eq!(
+            spend(None).max_burn(Some(1.0)),
+            Ok(1.0 + BURN_MARGIN_USD_PER_HOUR)
+        );
+        assert_eq!(spend(None).max_burn(None), Err(CliError::NoBurnLimit));
+        assert!(spend(None).policy(None, Duration::from_secs(60)).is_err());
+    }
+
+    /// `halt` needs exactly one mode.
+    #[test]
+    fn halt_takes_one_mode() {
+        assert!(Cli::try_parse_from(["poot-orchestrator", "halt"]).is_err());
+        assert!(Cli::try_parse_from(["poot-orchestrator", "halt", "--drain", "--now"]).is_err());
+        for mode in ["--drain", "--now", "--clear"] {
+            assert!(Cli::try_parse_from(["poot-orchestrator", "halt", mode]).is_ok());
+        }
+    }
+
     /// Valid ids pass; invalid ids surface the typed `CliError::DataCenter`.
     #[test]
     fn parse_data_center_id_accepts_and_rejects() {
@@ -417,7 +560,15 @@ mod tests {
     /// `exec --data-center` is repeatable and accepts comma lists; absent means empty (no pin).
     #[test]
     fn exec_data_center_flag_is_repeatable_and_comma_list() {
-        let absent = Cli::try_parse_from(["poot-orchestrator", "exec", "--cmd", "true"]).unwrap();
+        let absent = Cli::try_parse_from([
+            "poot-orchestrator",
+            "exec",
+            "--budget-usd",
+            "5",
+            "--cmd",
+            "true",
+        ])
+        .unwrap();
         match &absent.command {
             Command::Exec(a) => assert!(a.data_center.is_empty()),
             _ => panic!("expected exec"),
@@ -426,6 +577,8 @@ mod tests {
         let multi = Cli::try_parse_from([
             "poot-orchestrator",
             "exec",
+            "--budget-usd",
+            "5",
             "--cmd",
             "true",
             "--data-center",
@@ -443,6 +596,8 @@ mod tests {
         let bad = Cli::try_parse_from([
             "poot-orchestrator",
             "exec",
+            "--budget-usd",
+            "5",
             "--cmd",
             "true",
             "--data-center",
@@ -464,6 +619,8 @@ mod tests {
         let over = Cli::try_parse_from([
             "poot-orchestrator",
             "exec",
+            "--budget-usd",
+            "5",
             "--cmd",
             "true",
             "--keep-warm",
@@ -477,6 +634,8 @@ mod tests {
         let at_cap = Cli::try_parse_from([
             "poot-orchestrator",
             "exec",
+            "--budget-usd",
+            "5",
             "--cmd",
             "true",
             "--keep-warm",
@@ -511,9 +670,16 @@ mod tests {
                 "{bad:?}"
             );
         }
-        let Command::Exec(a) = Cli::try_parse_from(["poot-orchestrator", "exec", "--cmd", "x"])
-            .unwrap()
-            .command
+        let Command::Exec(a) = Cli::try_parse_from([
+            "poot-orchestrator",
+            "exec",
+            "--budget-usd",
+            "5",
+            "--cmd",
+            "x",
+        ])
+        .unwrap()
+        .command
         else {
             panic!("expected exec");
         };
@@ -522,6 +688,8 @@ mod tests {
             Cli::try_parse_from([
                 "poot-orchestrator",
                 "exec",
+                "--budget-usd",
+                "5",
                 "--cmd",
                 "x",
                 "--runpod-api-key",

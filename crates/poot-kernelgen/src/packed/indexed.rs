@@ -16,7 +16,7 @@ use poot_kernel_ir::{BinOp, Body, Local, Ty};
 use poot_quant::format::Storage;
 
 use super::decode_plan::DecodePlan;
-use super::planar::PlanarPlan;
+use super::planar::{PlanarPlan, PlanarRow};
 use super::source::Source;
 use crate::KernelGenError;
 use crate::contraction::{
@@ -177,7 +177,17 @@ pub(super) fn indexed_register_tiled(
         let sources = in_slab(step);
         match &decode {
             Decode::Block(plan) => plan.emit_run(e, sources[0], row, k0, count, k),
-            Decode::Planar(plan) => plan.emit_run(e, &sources, row, k0, count, k, weight_rows),
+            Decode::Planar(plan) => plan.emit_run(
+                e,
+                PlanarRow {
+                    src: &sources,
+                    o: row,
+                    k_total: k,
+                    out_total: weight_rows,
+                },
+                k0,
+                count,
+            ),
         }
     };
     let spec = TiledBody {
@@ -286,9 +296,25 @@ fn emit_stub_run(
                 })
                 .collect();
             if loads_only {
-                carried = plan.emit_run_load(&mut e, &sources, row, k0, run, k, weight_rows);
+                let at = PlanarRow {
+                    src: &sources,
+                    o: row,
+                    k_total: k,
+                    out_total: weight_rows,
+                };
+                carried = plan.emit_run_load(&mut e, at, k0, run);
             } else {
-                plan.emit_run(&mut e, &sources, row, k0, run, k, weight_rows);
+                plan.emit_run(
+                    &mut e,
+                    PlanarRow {
+                        src: &sources,
+                        o: row,
+                        k_total: k,
+                        out_total: weight_rows,
+                    },
+                    k0,
+                    run,
+                );
             }
         }
     }
@@ -310,7 +336,7 @@ mod tests {
     use poot_kernel_ir::interp::{Buffer, run};
     use poot_quant::format::WeightFormat;
     use poot_quant::test_support::formats::packed_formats;
-    use poot_quant::{PackedPayload, PackedStack, PackedStackComponentRef, packed_source_words};
+    use poot_quant::{PackedPayload, PackedStack, packed_source_words};
 
     use super::super::fixtures::{GEMV_SCHEDULES, schedule_tag};
     use super::super::kernel::packed_contraction;
@@ -373,9 +399,15 @@ mod tests {
             .sources()
             .into_iter()
             .map(|role| {
-                packed_source_words(
-                    &PackedStackComponentRef::new(Arc::clone(&stack), role).slab_bytes(),
-                )
+                // The stacked source as the executor binder uploads it: every expert's bytes padded to the
+                // slab stride, back to back.
+                let slab = weight.slab_bytes(role);
+                let mut bytes = Vec::with_capacity(slab * stack.experts());
+                for expert in 0..stack.experts() {
+                    bytes.extend_from_slice(stack.owner(expert).bytes(role));
+                    bytes.resize((expert + 1) * slab, 0);
+                }
+                packed_source_words(&bytes)
             })
             .collect();
         Case { stack, sources }

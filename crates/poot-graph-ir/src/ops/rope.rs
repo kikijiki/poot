@@ -166,7 +166,7 @@ pub fn rope_sectioned(
 /// result matches [`rope`]/[`rope_prefill`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
+    reason = "the input, the per-section cos/sin tables and the section geometry (sections, d, rot, last) of one op in the op's own order; the four usize geometry arguments are validated against each other by the shape rule"
 )]
 pub fn rope_sectioned_partial(
     b: &Builder,

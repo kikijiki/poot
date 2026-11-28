@@ -2,7 +2,7 @@
 //! matching executor must reproduce bit for bit, written as raw bit patterns and hand-computed values
 //! rather than recomputed with the production function under test.
 
-use poot_quant::scalar::f32_to_bf16;
+use poot_tensor::float::f32_to_bf16;
 
 /// EV-1: `f32_to_bf16` rounds a tie to even. `0x3F81_8000` is exactly halfway between the bf16 values
 /// `0x3F81_0000` and `0x3F82_0000`; the retained low bit is 1 (odd), so round-to-nearest-even carries

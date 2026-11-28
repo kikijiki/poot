@@ -21,7 +21,7 @@ for f in pod-sweep.sh launch.sh stage.sh dry-run.sh; do bash -n "$HERE/$f" && ok
 python3 -I -m py_compile "$HERE/summarize.py" && ok "py_compile summarize.py" || bad "py_compile summarize.py"
 
 # 2. the orchestrator accepts the launcher's argv. Take it from `launch.sh print` so the check cannot drift.
-eval "set -- $(ORCH="$ORCH" STAGE=/nonexistent "$HERE/launch.sh" print)"
+eval "set -- $(ORCH="$ORCH" STAGE=/nonexistent BUDGET_USD=1 "$HERE/launch.sh" print)"
 out=$(env -u RUNPOD_API_KEY "$@" 2>&1); rc=$?
 if [ "$rc" -ne 0 ] && echo "$out" | grep -qi 'runpod_api_key\|api key'; then ok "orchestrator exec argv parses (stopped at the API key, rc=$rc)"
 else bad "orchestrator exec argv: rc=$rc: $(echo "$out" | head -3)"; fi
@@ -123,7 +123,7 @@ M
 chmod +x "$MOCK"/* "$T"/bin/* "$T"/venv/bin/*
 mkdir -p "$T/stage"; cp "$HERE/pod-sweep.sh" "$HERE/summarize.py" "$HERE/oracle_fixture.py" "$T/stage/"
 # a tiny budget for the last phases proves the skip path: MAX_TOTAL_S large here, skip tested separately below
-( cd "$T" && env -i PATH="$MOCK:$T/venv/bin:$PATH" HOME="$T" OUT="$T/results" WORK="$T/work" BIN="$T/bin" ORACLE_ARCHIVE="$T/oracle-lane.tar.zst" WS_TAR="$T/ws.tar" WS_DIR="$T/ws" EX_DIR="$T/ex" REAL_RUNNER="$RUNNER" PORT_POOT=18080 PORT_VLLM=18000 PORT_LLAMA=18081 \
+( cd "$T" && env -i POOT_BENCH_IMAGE_DIGEST=sha256:dry-run PATH="$MOCK:$T/venv/bin:$PATH" HOME="$T" OUT="$T/results" WORK="$T/work" BIN="$T/bin" ORACLE_ARCHIVE="$T/oracle-lane.tar.zst" WS_TAR="$T/ws.tar" WS_DIR="$T/ws" EX_DIR="$T/ex" REAL_RUNNER="$RUNNER" PORT_POOT=18080 PORT_VLLM=18000 PORT_LLAMA=18081 \
     VENV_VLLM="$T/venv" LLAMACPP_TAG=bMOCK BATCH_ISLS=512 CONCS=4 BATCH_PROMPTS=8 ISLS=128 \
     bash "$T/stage/pod-sweep.sh" ) >"$T/sweep.out" 2>&1
 [ -e "$T/results/SWEEP_DONE" ] && ok "mock sweep reached SWEEP_DONE" || { bad "mock sweep did not finish"; tail -20 "$T/sweep.out"; }
@@ -158,7 +158,7 @@ if [ -s "$STAGED/oracle-lane.tar.zst" ] && command -v cargo-nextest >/dev/null &
   rm -rf "$X"
 else echo "SKIP  oracle archive extraction (no staged archive / cargo-nextest)"; fi
 # budget skip: MAX_TOTAL_S=0 skips every phase but still finishes
-( cd "$T" && env -i PATH="$MOCK:$T/venv/bin:$PATH" HOME="$T" OUT="$T/results0" WORK="$T/work0" BIN="$T/bin" \
+( cd "$T" && env -i POOT_BENCH_IMAGE_DIGEST=sha256:dry-run PATH="$MOCK:$T/venv/bin:$PATH" HOME="$T" OUT="$T/results0" WORK="$T/work0" BIN="$T/bin" \
     VENV_VLLM="$T/venv" MAX_TOTAL_S=0 bash "$T/stage/pod-sweep.sh" ) >"$T/sweep0.out" 2>&1
 grep -q 'skipped: budget' "$T/results0/phases.tsv" && ok "MAX_TOTAL_S=0 skips phases" || bad "budget cap did not skip"
 # launcher extract round trip: a fake exec stdout carrying the tarball

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn causal_conv1d_decode_gpu_matches_cpu() {
     // Depthwise causal conv1d decode step, GPU == CPU. Pure primitives (concat, transpose, broadcast multiply, last-axis reduce, slice). K=4, C=6.
-    use poot_graph_ir::ops::causal_conv1d_decode;
+    use poot_blocks::conv::causal_conv1d_decode;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -128,7 +128,8 @@ fn in_graph_decay_mask_gated_linear_attention_gpu_matches_cpu() {
 #[test]
 fn mamba2_ssd_decode_gpu_matches_cpu() {
     // Mamba2 / SSD decode step (discretization exp(Delta*A), Delta*B + gated linear-attn step + D*x skip), GPU == CPU. Pure primitives. Hq=2, N=3, P=4.
-    use poot_graph_ir::ops::mamba2_ssd_decode;
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::SsdInputs;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -152,7 +153,19 @@ fn mamba2_ssd_decode_gpu_matches_cpu() {
         let a_param = b.constant("a", TensorType::f32(vec![1, hq, 1, 1])).unwrap();
         let d_skip = b.constant("d", TensorType::f32(vec![1, hq, 1, 1])).unwrap();
         let h_in = b.constant("h", TensorType::f32(vec![1, hq, n, p])).unwrap();
-        let (y, h_out) = mamba2_ssd_decode(&b, x, bin, cin, delta, a_param, d_skip, h_in).unwrap();
+        let (y, h_out) = ssd_step(
+            &b,
+            SsdInputs {
+                x,
+                b_in: bin,
+                c_in: cin,
+                delta,
+                a_param,
+                d_skip,
+                h_in,
+            },
+        )
+        .unwrap();
         let (xi, bi, ci, dli, ai, di, hi) = (
             x.id(),
             bin.id(),
@@ -202,7 +215,9 @@ fn mamba_core_path_gpu_matches_cpu() {
     // Full Mamba SSM core fused into one graph on the GPU: causal conv1d -> SiLU -> reshape to heads -> SSD with
     // Delta = softplus(dt), with two carried states. Each of the three outputs (y, conv cache, SSM state) must match CPU.
     // Hq=2, P=4 (conv channels = 8), N=3, K=4.
-    use poot_graph_ir::ops::{causal_conv1d_decode, mamba2_ssd_decode, softplus};
+    use poot_blocks::conv::causal_conv1d_decode;
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::{SsdInputs, softplus};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -251,7 +266,19 @@ fn mamba_core_path_gpu_matches_cpu() {
         let xact = poot_graph_ir::ops::silu(&b, conv_out).unwrap();
         let xheads = b.reshape(xact, vec![1, hq, 1, pdim]).unwrap();
         let delta = softplus(&b, dt).unwrap();
-        let (y, h_out) = mamba2_ssd_decode(&b, xheads, bb, cc, delta, ap, dsk, h_in).unwrap();
+        let (y, h_out) = ssd_step(
+            &b,
+            SsdInputs {
+                x: xheads,
+                b_in: bb,
+                c_in: cc,
+                delta,
+                a_param: ap,
+                d_skip: dsk,
+                h_in,
+            },
+        )
+        .unwrap();
         let g = b
             .finish(match pick {
                 0 => y,
@@ -300,8 +327,10 @@ fn mamba2_block_gpu_matches_cpu() {
     // Full Mamba2 mixer block fused into one graph: in_proj (z/x_conv/B/C/dt) -> causal conv1d -> SiLU -> softplus(dt) -> SSD ->
     // gate y*silu(z) -> out_proj -> residual (~10 matmuls); GPU == CPU. H=8, Hq=2, P=4, N=3, K=4. Checks block result, conv
     // cache and SSM state.
+    use poot_blocks::conv::causal_conv1d_decode;
+    use poot_blocks::recurrence::ssd_step;
     use poot_graph_ir::op::BinOp;
-    use poot_graph_ir::ops::{causal_conv1d_decode, linear, mamba2_ssd_decode, softplus};
+    use poot_graph_ir::ops::{SsdInputs, linear, softplus};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -368,8 +397,19 @@ fn mamba2_block_gpu_matches_cpu() {
         let delta = softplus(&b, b.reshape(dt_raw, vec![1, hq, 1, 1]).unwrap()).unwrap();
         let bheads = b.reshape(bproj, vec![1, hq, 1, n]).unwrap();
         let cheads = b.reshape(cproj, vec![1, hq, 1, n]).unwrap();
-        let (y, h_out) =
-            mamba2_ssd_decode(&b, xheads, bheads, cheads, delta, ca, cd, h_in).unwrap();
+        let (y, h_out) = ssd_step(
+            &b,
+            SsdInputs {
+                x: xheads,
+                b_in: bheads,
+                c_in: cheads,
+                delta,
+                a_param: ca,
+                d_skip: cd,
+                h_in,
+            },
+        )
+        .unwrap();
         let zheads = b.reshape(z, vec![1, hq, 1, pdim]).unwrap();
         let ygated = b
             .binary(BinOp::Mul, y, poot_graph_ir::ops::silu(&b, zheads).unwrap())
@@ -428,7 +468,7 @@ fn mamba2_block_gpu_matches_cpu() {
 fn linear_attention_decode_gated_gpu_matches_cpu() {
     // Gated variant: the per-key-channel gate [1,Hq,D_k,1] broadcasts over D_v in the state update. Same primitives as the
     // scalar form plus a broadcast multiply; GPU must match CPU.
-    use poot_graph_ir::ops::linear_attention_decode_gated;
+    use poot_blocks::recurrence::gated_linear_attention_step;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -461,7 +501,7 @@ fn linear_attention_decode_gated_gpu_matches_cpu() {
         let s = b
             .constant("s", TensorType::f32(vec![1, hq, dk, dv]))
             .unwrap();
-        let (o, s_out) = linear_attention_decode_gated(&b, q, k, v, n_rep, gate, s).unwrap();
+        let (o, s_out) = gated_linear_attention_step(&b, q, k, v, n_rep, gate, s).unwrap();
         let (qi, ki, vi, gi, si) = (q.id(), k.id(), v.id(), gate.id(), s.id());
         let g = b.finish(if pick_state { s_out } else { o }).unwrap();
         let mut inputs = HashMap::new();
@@ -567,7 +607,7 @@ fn linear_attention_prefill_gpu_matches_cpu() {
 fn gpu_causal_conv1d_prefill_matches_cpu() {
     // Batched depthwise causal conv1d of the GDN block's prefill path, GPU vs CPU. K=4, C=8 channels, L=16. Pure primitives
     // (concat/slice/broadcast-multiply/reduce).
-    use poot_graph_ir::ops::causal_conv1d_prefill;
+    use poot_blocks::conv::causal_conv1d_prefill;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -612,7 +652,8 @@ fn mamba2_ssd_decode_gpu_fuzz_matches_cpu() {
     // Device-path shape fuzzer for the Mamba2 / SSD decode step, the companion to the CPU recurrence fuzzer (0307). Sweeps
     // random Hq / N / P, asserting gpu.run == CPU eval (exp discretization, gated linear-attn update, D*x skip). 24 seeds.
     // Picks both the output and the carried state.
-    use poot_graph_ir::ops::mamba2_ssd_decode;
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::SsdInputs;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -662,7 +703,19 @@ fn mamba2_ssd_decode_gpu_fuzz_matches_cpu() {
                 dsk.id(),
                 h_in.id(),
             ];
-            let (y, h_out) = mamba2_ssd_decode(&b, x, bin, cin, dl, a, dsk, h_in).unwrap();
+            let (y, h_out) = ssd_step(
+                &b,
+                SsdInputs {
+                    x,
+                    b_in: bin,
+                    c_in: cin,
+                    delta: dl,
+                    a_param: a,
+                    d_skip: dsk,
+                    h_in,
+                },
+            )
+            .unwrap();
             let g = b.finish(if pick_state { h_out } else { y }).unwrap();
             let mut inputs = HashMap::new();
             inputs.insert(

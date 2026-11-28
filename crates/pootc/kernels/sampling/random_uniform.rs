@@ -3,7 +3,7 @@
 //! `cols`; output is `[rows, cols]` F32. For row `r` (`i / cols`) and column `c` (`i % cols`):
 //! `x = fmix32(seed[r] XOR c*0x9E3779B9)` (murmur3's finalizer, row-local so a seed draws the same noise
 //! whichever row of a batch it rides in, matching
-//! `poot_graph_ir::ops::sampling::hash32` and the CPU oracle bit for bit), `u = (2*(x>>9)+1) * 2^-24`.
+//! `poot_graph_ir::op::hash32` and the CPU oracle bit for bit), `u = (2*(x>>9)+1) * 2^-24`.
 //! `x >> 9` keeps the top 23 bits (`< 2^23`), so `2*(x>>9)+1` is an odd integer in `[1, 2^24-1]`: both the
 //! `u32 -> f32` conversion and the power-of-two multiply are exact, giving `u` in `[2^-24, 1-2^-24]` on
 //! every backend (tier 1, ADR-0101) - always nonzero and never 1, so a later `log(-log(u))` (the Gumbel

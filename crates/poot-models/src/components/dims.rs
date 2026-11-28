@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use poot_graph_ir::rope_table::RopeFlavor;
+use crate::components::rope_table::RopeFlavor;
 use poot_load::gguf::GgufIndex;
 
 use super::attention::AttentionParams;

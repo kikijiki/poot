@@ -218,8 +218,8 @@ fn sampler_of_applies_adjusters_on_both_greedy_and_temperature_paths() {
     // The API->engine mapping (`sampler_of`) must apply penalties / logit_bias on both the greedy
     // (temperature<=0) and temperature bases. The adjusted device head applies them, so a request with one
     // asks for it, whatever its draw.
+    use poot_blocks::sampling::Adjust;
     use poot_graph_ir::op::SampleRule;
-    use poot_graph_ir::ops::sampling::Adjust;
     let greedy_penalty: CompletionReq =
         serde_json::from_str(r#"{"prompt":"x","temperature":0.0,"repetition_penalty":1.2}"#)
             .unwrap();

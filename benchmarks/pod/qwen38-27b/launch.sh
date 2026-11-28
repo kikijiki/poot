@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # POOT-1184 launcher (LOCAL). Starts ONE pod, runs pod-sweep.sh on it detached, and returns the results.
 #
+# Needs BUDGET_USD (USD, no default) for print and start.
 #   launch.sh print                 print the exact poot-orchestrator command (no pod, no key needed)
 #   launch.sh start                 setsid-nohup the exec; log -> $LOG; needs RUNPOD_API_KEY and the staged binaries
 #   launch.sh extract LOG DEST      unpack the results tarball the exec printed into DEST
@@ -18,6 +19,12 @@ GPU_TYPES="${GPU_TYPES:-NVIDIA H100 80GB HBM3,NVIDIA A100-SXM4-80GB}"
 MIN_CUDA="${MIN_CUDA:-13.0}"
 KEEP_WARM_MIN="${KEEP_WARM_MIN:-120}"
 WAIT_CEILING_S="${WAIT_CEILING_S:-21600}"
+# The most this session may spend in total (USD); the orchestrator's SpendGuard refuses any pod that could pass it. No default.
+# The account may burn at most this much per hour before the guard latches a halt: the H100 at 3.99 plus storage and margin.
+MAX_BURN_USD_PER_HOUR="${MAX_BURN_USD_PER_HOUR:-5}"
+# Required by `print` and `start` (checked below); `extract` needs none.
+BUDGET_USD="${BUDGET_USD:-}"
+need_budget() { : "${BUDGET_USD:?BUDGET_USD must be set: the most this run may spend in total (USD)}"; }
 
 # Flat uploads; --setup moves them into place (nothing is uploaded to a nested path that may not exist yet).
 setup='set -e; mkdir -p /root/bin; mv /root/poot-bench-runner /root/poot-serve /root/bin/; chmod +x /root/bin/* /root/pod-sweep.sh; (command -v patchelf >/dev/null || (apt-get update -qq && apt-get install -y -qq patchelf)) >/dev/null 2>&1; patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 /root/bin/poot-bench-runner /root/bin/poot-serve 2>/dev/null || true'
@@ -26,6 +33,7 @@ setup='set -e; mkdir -p /root/bin; mv /root/poot-bench-runner /root/poot-serve /
 cmd='setsid nohup bash /root/pod-sweep.sh >/root/sweep.out 2>&1 </dev/null & n=0; while [ ! -e /root/results/SWEEP_DONE ] && [ "$n" -lt '"$WAIT_CEILING_S"' ]; do sleep 20; n=$((n+20)); done; echo ===SUMMARY-BEGIN===; cat /root/results/summary.tsv; echo ===SUMMARY-END===; echo ===RESULTS-TGZ-BEGIN===; base64 -w0 /root/results.tgz; echo; echo ===RESULTS-TGZ-END==='
 
 args=(exec
+  --budget-usd "$BUDGET_USD" --max-burn-usd-per-hour "$MAX_BURN_USD_PER_HOUR"
   --image ghcr.io/kikijiki/poot-bench:latest
   --gpu-count 1 --gpu-types "$GPU_TYPES" --cloud SECURE --min-cuda-version "$MIN_CUDA"
   --container-disk-gb 200 --provision-timeout-s 1800 --ssh-timeout-s 900
@@ -40,8 +48,9 @@ args=(exec
   --setup "$setup" --cmd "$cmd")
 
 case "${1:-}" in
-  print) printf '%q ' "$ORCH" "${args[@]}"; echo ;;
+  print) need_budget; printf '%q ' "$ORCH" "${args[@]}"; echo ;;
   start)
+    need_budget
     : "${RUNPOD_API_KEY:?RUNPOD_API_KEY must be set}"
     for f in poot-bench-runner poot-serve oracle-lane.tar.zst ws.tar; do [ -s "$STAGE/$f" ] || { echo "missing $STAGE/$f: run stage.sh" >&2; exit 1; }; done
     setsid nohup "$ORCH" "${args[@]}" >"$LOG" 2>"$LOG.err" </dev/null &

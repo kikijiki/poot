@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
+use poot_blocks::sampling::SampleSpec;
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::ops::sampling::SampleSpec;
 use poot_graph_plan::CompileOptions;
 use poot_models::model::KvDtype;
 use poot_models::registry::{RawConfig, Registry};
@@ -181,6 +181,9 @@ pub(super) fn options(chunk: usize, capacity: usize) -> DriverOptions {
         hidden_window: None,
         // Design 6.4 (POOT-1438): these rows compare device tokens across backends and with tokens recorded
         // under f32 semantics; pinned to the exact class so the row holds when the engine default narrows.
+        // `kv_dtype` stays the engine's: a row that compares logits with the CPU oracle or an f32 reference
+        // names the cache it traced (`assert_runs_the_oracles_program`, `reference_driver`, POOT-1648); the
+        // recorded-token rows hold under the default f16 cache and so gate it.
         matmul_precision: Some(crate::driver::MatmulPrecision::Exact),
     }
 }
@@ -216,6 +219,27 @@ fn driver(
     capacity: usize,
 ) -> Option<Driver<Serving>> {
     Some(bare_driver(choice, handle, chunk, capacity)?.serve(Layout::Contiguous))
+}
+
+/// A driver serving the contiguous layout for a row held to an independent f32 reference's literals within a
+/// numeric bound: exact contraction and an f32 cache, the semantics the reference computed (the engine defaults,
+/// Narrow and an f16 cache, round further than the bound allows for; POOT-1648).
+fn reference_driver(
+    choice: BackendChoice,
+    handle: &Arc<ModelHandle>,
+    chunk: usize,
+    capacity: usize,
+) -> Option<Driver<Serving>> {
+    let executor = open(choice)?;
+    let exact = DriverOptions {
+        kv_dtype: Some(KvDtype::F32),
+        ..options(chunk, capacity)
+    };
+    let driver = Driver::new(Arc::clone(handle), executor, exact)
+        .unwrap()
+        .serve(Layout::Contiguous);
+    assert_runs_the_oracles_program(&driver, KvDtype::F32);
+    Some(driver)
 }
 
 /// A driver with the token-row encode shapes prepared: four rows, every length up to `capacity`.
@@ -2057,8 +2081,8 @@ fn a_gpt_oss_mxfp4_checkpoint_loads_packed_and_equals_its_dense_dequantization()
         .count();
     assert_eq!(stacks, 4, "every expert stack is mapped packed");
     let (got, want) = (
-        oracle_top5(&packed, &PROMPT, CAPACITY),
-        oracle_top5(&dense, &PROMPT, CAPACITY),
+        oracle_top5(&packed, &PROMPT, CAPACITY, driver_kv(&packed)),
+        oracle_top5(&dense, &PROMPT, CAPACITY, driver_kv(&dense)),
     );
     assert_eq!(
         got.iter().map(|&(t, _)| t).collect::<Vec<_>>(),
@@ -2088,10 +2112,11 @@ fn gpt_oss_mxfp4_first_step_matches_the_oracle(choice: BackendChoice) {
         )
         .unwrap(),
     );
-    let want = oracle_top5(&handle, &PROMPT, CAPACITY);
+    let want = oracle_top5(&handle, &PROMPT, CAPACITY, driver_kv(&handle));
     let Some(mut driver) = driver(choice, &handle, 8, CAPACITY) else {
         return;
     };
+    assert_runs_the_oracles_program(&driver, driver_kv(&handle));
     let generated = driver
         .generate(
             GenerateRequest {
@@ -3321,6 +3346,8 @@ mod checkpoint {
         let mut driver = Driver::new(Arc::clone(&handle), executor, limits)
             .unwrap()
             .serve(Layout::Contiguous);
+        // The receipt's caller scores the oracle over the cache this driver runs.
+        assert_runs_the_oracles_program(&driver, driver_kv(&handle));
         let generated = driver
             .generate(
                 GenerateRequest {
@@ -3380,7 +3407,7 @@ mod checkpoint {
             return Vec::new();
         };
         let got = &generated.logprobs[0].top;
-        let want = oracle_top5(&handle, &ids, capacity);
+        let want = oracle_top5(&handle, &ids, capacity, driver_kv(&handle));
         eprintln!("RECEIPT oracle first-token top5 {want:?}");
         assert_eq!(generated.tokens[0], want[0].0, "first token");
         assert_eq!(
@@ -4934,7 +4961,7 @@ fn glm53_flash_every_position_matches_the_reference_with(choice: BackendChoice, 
         .map(|line| line.split(' ').map(|v| v.parse().unwrap()).collect())
         .collect();
     assert_eq!(want.len(), recorded.tokens.len());
-    let Some(mut driver) = driver(choice, &handle, chunk, CAPACITY) else {
+    let Some(mut driver) = reference_driver(choice, &handle, chunk, CAPACITY) else {
         return;
     };
     let generated = driver
@@ -5013,11 +5040,7 @@ const GLM53_FLASH_REFERENCE_MTP_LOGITS: &str =
 fn glm53_flash_mtp_chain_matches_the_reference(choice: BackendChoice) {
     use poot_executor::{NoSync, StepInputs};
     use poot_graph_ir::{Slot, SlotKey};
-    use poot_graph_plan::{
-        WeightFormats, bind_packed_weights, multi_device::topology::DeviceId,
-        staged::DevicePlacement, staged::ExpertPlacement, staged::Partition,
-        staged::compile_staged,
-    };
+    use poot_graph_plan::{WeightFormats, bind_packed_weights, multi_device::topology::DeviceId};
     use poot_models::components::standard::HIDDEN_CARRY_STATE;
     use poot_models::io::ProgramId;
     use poot_models::model::{HiddenCarry, StepShape, StepSpec};
@@ -5066,13 +5089,11 @@ fn glm53_flash_mtp_chain_matches_the_reference(choice: BackendChoice) {
             "{program} at {tokens} tokens declares the carry"
         );
         let graph = bind_packed_weights(&graph, &formats).unwrap();
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_on(
             &graph,
             &exec.target_set(),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            DeviceId(0),
+            poot_graph_plan::staged::ExpertPlacement::AllResident,
             &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
                 .with_matmul_precision(crate::driver::MatmulPrecision::Exact),
         )
@@ -5211,12 +5232,13 @@ fn oracle_step_logits(
     tokens: &[u32],
     steps: &[(usize, usize)],
     capacity: usize,
+    kv: KvDtype,
 ) -> Vec<Vec<f64>> {
     let model = handle.model();
     let mut state: Vec<poot_tensor::HostTensor> = Vec::new();
     let mut rows = Vec::new();
     for &(start, len) in steps {
-        let shape = StepShape::new(nz(1), nz(len), nz(capacity)).with_kv_dtype(driver_kv(handle));
+        let shape = StepShape::new(nz(1), nz(len), nz(capacity)).with_kv_dtype(kv);
         let graph = model
             .trace(
                 &StepSpec::step(shape),
@@ -5280,6 +5302,26 @@ fn driver_kv(handle: &ModelHandle) -> KvDtype {
     KvDtype::resolve(None, handle.config().kv_dtype)
 }
 
+/// What a row that compares a device with the CPU oracle measures: `driver` contracts exactly (the oracle
+/// evaluates the graph as traced, f32 activations) and stores its cache in `oracle_kv`, the dtype the oracle
+/// traced. `driver` reports the policy it resolved, so a default that moves under the row (2022c8ad7 made Narrow
+/// and an f16 cache the engine's) fails here by name instead of as a logit or token difference (POOT-1648).
+pub(super) fn assert_runs_the_oracles_program<S: crate::driver::State>(
+    driver: &Driver<S>,
+    oracle_kv: KvDtype,
+) {
+    assert_eq!(
+        driver.matmul_precision(),
+        crate::driver::MatmulPrecision::Exact,
+        "the oracle evaluates f32 contractions"
+    );
+    assert_eq!(
+        driver.kv_dtype(),
+        oracle_kv,
+        "the oracle traced this cache dtype"
+    );
+}
+
 /// `logits` as log-probabilities.
 fn log_softmax(logits: &[f64]) -> Vec<f64> {
     let max = logits.iter().copied().fold(f64::MIN, f64::max);
@@ -5289,7 +5331,12 @@ fn log_softmax(logits: &[f64]) -> Vec<f64> {
 
 /// The oracle's top five `(token, log-probability)` for the last position of `prompt` on `handle`'s
 /// model, over its own traced prefill graph (a cache of `capacity` positions) and weight map.
-fn oracle_top5(handle: &ModelHandle, prompt: &[u32], capacity: usize) -> Vec<(u32, f64)> {
+fn oracle_top5(
+    handle: &ModelHandle,
+    prompt: &[u32],
+    capacity: usize,
+    kv: KvDtype,
+) -> Vec<(u32, f64)> {
     let n = prompt.len();
     // The prompt as the driver runs it: one prefill of the largest multiple of the model's granule
     // (none when the prompt is shorter than it) and a decode step for each remaining token.
@@ -5300,7 +5347,7 @@ fn oracle_top5(handle: &ModelHandle, prompt: &[u32], capacity: usize) -> Vec<(u3
         .into_iter()
         .chain((aligned..n).map(|at| (at, 1)))
         .collect();
-    let rows = oracle_step_logits(handle, prompt, &steps, capacity);
+    let rows = oracle_step_logits(handle, prompt, &steps, capacity, kv);
     let last = rows.last().expect("a prompt has at least one step");
     let mut ranked: Vec<(u32, f64)> = log_softmax(last)
         .into_iter()
@@ -5322,10 +5369,11 @@ fn moe_first_step_matches_the_oracle(family: &str, choice: BackendChoice) {
         .find(|recorded| recorded.family == family)
         .unwrap_or_else(|| panic!("no recorded row for {family}"));
     let handle = recorded_family_handle(recorded);
-    let want = oracle_top5(&handle, recorded.prompt, CAPACITY);
+    let want = oracle_top5(&handle, recorded.prompt, CAPACITY, driver_kv(&handle));
     let Some(mut driver) = driver(choice, &handle, 8, CAPACITY) else {
         return;
     };
+    assert_runs_the_oracles_program(&driver, driver_kv(&handle));
     let generated = driver
         .generate(
             GenerateRequest {
@@ -6532,7 +6580,7 @@ fn qwen4exp_ple_histories_match_the_reference(choice: BackendChoice) {
 
 /// `handle`'s first-step top five on the three [`PLE_HISTORIES`] prompts against the reference's.
 fn ple_histories_match_the_reference(choice: BackendChoice, handle: &Arc<ModelHandle>) {
-    let Some(mut driver) = driver(choice, handle, 8, CAPACITY) else {
+    let Some(mut driver) = reference_driver(choice, handle, 8, CAPACITY) else {
         return;
     };
     for (prompt, want) in PLE_HISTORIES.iter().zip(PLE_HISTORIES_TOP5) {
@@ -6639,7 +6687,7 @@ per_backend!(
 fn qwen4exp_ple_histories_match_the_reference_on_the_cpu_oracle() {
     let handle = qwen4exp_handle();
     for (prompt, want) in PLE_HISTORIES.iter().zip(PLE_HISTORIES_TOP5) {
-        let got = oracle_top5(&handle, prompt, CAPACITY);
+        let got = oracle_top5(&handle, prompt, CAPACITY, KvDtype::F32);
         for ((token, got), (want_token, want)) in got.iter().zip(want) {
             assert_eq!(
                 *token, want_token,
@@ -6886,11 +6934,7 @@ fn lora_factor(
     let bytes: Vec<u8> = values
         .iter()
         .flat_map(|v| match dtype {
-            poot_tensor::DType::BF16 => {
-                let bits = v.to_bits();
-                let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) >> 16;
-                (rounded as u16).to_le_bytes().to_vec()
-            }
+            poot_tensor::DType::BF16 => poot_tensor::float::f32_to_bf16(*v).to_le_bytes().to_vec(),
             _ => v.to_le_bytes().to_vec(),
         })
         .collect();

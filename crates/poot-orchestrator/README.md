@@ -13,6 +13,49 @@ A local, resumable runner for poot benchmark sweeps on rented RunPod GPUs. It ru
 It is a CLI you run locally in `nix develop`, which provides `cargo`/`pootc` to build the runner and
 `ssh`/`scp`.
 
+## Spend guard
+
+Every pod is created through one `SpendGuard` (`RunPod::create_pod` is private to the `runpod` module tree, so no
+other path can rent a pod). `run` and `exec` need `--budget-usd`, the most the run may spend in total; there is no
+default and it never renews. They also need a burn limit: `--max-burn-usd-per-hour`, or else it is derived as
+`--max-price-per-hour` plus 0.5 (a plan has one live pod, so its dearest allowed pod is the most it should burn). A
+plan with neither is refused before anything is built or rented (`--dry-run` rents nothing and needs neither).
+
+Before each create the guard refuses when
+
+- a halt is latched (`halt --drain`, `halt --now`, a 402, a breaker, a burn above the limit, a balance mismatch after a
+  drain); only `halt --clear` lifts it;
+- the catalog does not price the GPU, or the created pod reports no price (the pod is deleted);
+- a breaker is spent (8 creates per run, 6 per hour across runs);
+- the budget cannot cover the pod's price over its maximum age, or `GET /v2/billing/balance` cannot be read, or the
+  balance minus what live pods may still bill is below the reserve (gather and delete every live pod, plus 1 USD).
+
+The breaker, budget and reserve checks and the ledger insert for the new create are one `BEGIN IMMEDIATE` transaction on
+the state database, so two orchestrator processes on one database cannot both pass the same room. The network reads
+(catalog, balance) happen before it, never inside it.
+
+A create that gets no HTTP answer may have rented a pod (an ambiguous create). The ledger counts it as a pod at the
+class's catalog price that lives to the maximum age: that money stays committed against the budget and the reserve and
+shows in `settle`. After two minutes `tick` looks the pod up by its name in Runpod's list: found, it becomes a normal
+ledger pod; not found, the row is dropped. A pod that appears in the list later is still taken by `reap` (by owner prefix).
+
+A background ticker calls the guard's `tick` every minute for the whole of `run` and `exec`, including while `--cmd` or a
+setup download runs: it reads `GET /v2/account/limits` (`spendRate.current` includes storage and pods made elsewhere) and
+latches a halt above the burn limit, deletes pods past their maximum age, and after a halt latches gives live pods 30
+minutes to gather, then deletes them. The ledger and the latch live in the state database (`spend_creates`,
+`spend_halt`), so `halt` works with no scheduler running.
+
+After a run drains, `settle` compares the balance fall with the ledger. It is account-wide: the baseline is the balance
+at the run's first create, so pods or storage created or billed elsewhere in the window (another orchestrator, the
+console, a volume) can make the two differ and latch a `mismatch` halt. Only `halt --clear`, typed by a human, lifts it,
+and until then live pods are deleted after the gather window.
+
+```sh
+cargo run -p poot-orchestrator --release -- halt --drain   # no more creates, running work finishes
+cargo run -p poot-orchestrator --release -- halt --now     # no more creates, delete every pod now
+cargo run -p poot-orchestrator --release -- halt --clear   # a human lifts the latch
+```
+
 ## Resilience
 
 - **Durable state.** Every phase transition and per-model flag is committed to a SQLite DB
@@ -52,17 +95,17 @@ right; a peer that is alive is not an orphan.
 export RUNPOD_API_KEY=...                      # a RunPod API key (pod create/terminate)
 
 # full sweep of all poot-supported models at HEAD:
-cargo run -p poot-orchestrator --release -- run
+cargo run -p poot-orchestrator --release -- run --budget-usd 3 --max-price-per-hour 1.0
 
 # specific models / GPU / ref:
-cargo run -p poot-orchestrator --release -- run --models qwen2.5-0.5b,qwen3-0.6b --gpu-types "NVIDIA GeForce RTX 3090"
-cargo run -p poot-orchestrator --release -- run --git-ref v0.3.0          # builds that ref from a clean worktree
+cargo run -p poot-orchestrator --release -- run --budget-usd 3 --max-price-per-hour 1.0 --models qwen2.5-0.5b,qwen3-0.6b --gpu-types "NVIDIA GeForce RTX 3090"
+cargo run -p poot-orchestrator --release -- run --budget-usd 3 --max-price-per-hour 1.0 --git-ref v0.3.0          # builds that ref from a clean worktree
 
 # five repeats of the matrix per model (`<run-id>-r1` .. `-r5` under the results root), the baseline `bench compare` wants:
-cargo run -p poot-orchestrator --release -- run --models qwen2.5-0.5b --repeats 5
+cargo run -p poot-orchestrator --release -- run --budget-usd 3 --max-price-per-hour 1.0 --models qwen2.5-0.5b --repeats 5
 
 # build + validate config without touching RunPod:
-cargo run -p poot-orchestrator --release -- run --dry-run
+cargo run -p poot-orchestrator --release -- run --budget-usd 3 --max-price-per-hour 1.0 --dry-run
 
 # clean up orphaned pods (safe anytime); --all force-kills every poot-bench-* pod:
 cargo run -p poot-orchestrator --release -- reap
@@ -86,7 +129,7 @@ cargo run -p poot-orchestrator --release -- image --dockerfile docker/Dockerfile
 cargo run -p poot-orchestrator --release -- logs image-latest.log --follow   # or: just sweep-logs ...
 
 # one-off: rent an NVIDIA pod, scp a binary, run a command, tear down (PTX/CUDA verification, not a sweep):
-cargo run -p poot-orchestrator --release -- exec --image ghcr.io/kikijiki/poot-bench:latest --bin <binary> --cmd '<args>'
+cargo run -p poot-orchestrator --release -- exec --budget-usd 3 --max-price-per-hour 1.0 --image ghcr.io/kikijiki/poot-bench:latest --bin <binary> --cmd '<args>'
 ```
 
 Fire it in the background and it will keep going; re-run the same `run` command after a crash to resume.

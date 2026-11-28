@@ -17,11 +17,7 @@ use std::sync::Arc;
 
 use poot_executor::{Device, Executor, NoSync, StepInputs};
 use poot_graph_ir::{Builder, Graph, Slot, TensorType};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::PackedPayload;
 use poot_quant::format::WeightFormat;
 use poot_quant::weights::{WeightEntry, WeightStore};
@@ -32,13 +28,9 @@ use poot_wgpu_device::device::WgpuDevice;
 /// Compile `g` for `target`, single-stage, single-device.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )

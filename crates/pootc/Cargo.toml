@@ -25,6 +25,7 @@ serde_json.workspace = true
 # poot-wgpu-runtime dispatches pootc's emitted .spv in the import-and-run tests. The macro test builds
 # poot-kernel-attr itself (see tests/macro_kernel.rs), so it is not a dependency here.
 [dev-dependencies]
+poot-blocks = { workspace = true, features = ["test-support"] }
 poot-kernel-ir = { workspace = true, features = ["test-support"] }
 poot-wgpu-runtime = { workspace = true, features = ["test-support"] }
 # Card 559: `committed_assets_match_their_kernel_sources` iterates `poot_graph_plan::MANIFEST`, the one

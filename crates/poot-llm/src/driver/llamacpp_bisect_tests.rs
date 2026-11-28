@@ -22,10 +22,10 @@ use std::process::Command;
 use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval, materialize_dense};
+use poot_executor_parity::token_step::Step;
 use poot_graph_ir::{PackedSourceName, Storage, ValueId};
 use poot_graph_plan::{WeightFormats, bind_packed_weights};
 use poot_models::model::{LogitRows, StepShape, StepSpec};
-use poot_models::test_support::weight_map::Step;
 use poot_quant::PackedComponentRef;
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_tensor::HostTensor;

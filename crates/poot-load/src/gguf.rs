@@ -231,8 +231,8 @@ pub fn read_gguf(index: &GgufIndex, names: &dyn TensorNameMap) -> Result<WeightS
 mod tests {
     use super::*;
     use poot_quant::format::Storage;
-    use poot_quant::scalar::f32_to_f16;
     use poot_quant::weights::WeightEntry;
+    use poot_tensor::float::f32_to_f16;
     use poot_tensor::float::{bf16_to_f32, f16_to_f32};
 
     // ggml tensor type ids the fixtures below write.
@@ -343,7 +343,8 @@ mod tests {
 
     /// One Q8_0 block of `vals`, from the reference encoder.
     fn q8_0_block(vals: &[f32; 32]) -> Vec<u8> {
-        let payload = poot_quant::encode(WeightFormat::Q8_0, 1, 32, vals).unwrap();
+        let payload =
+            poot_quant::test_support::encode::encode(WeightFormat::Q8_0, 1, 32, vals).unwrap();
         payload.bytes(SourceRole::Blocks).to_vec()
     }
 

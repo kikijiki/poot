@@ -87,9 +87,9 @@ struct SlotInfo {
 
 /// Lifetimes and arena-slot assignment for one compiled graph's locally-computed values (Card 547b).
 /// Built once by `plan_buffers` and carried on [`crate::Program`]; a graph input (state, const, or
-/// slot), a value donated in place into state, and a value whose lane this crate does not device-encode
-/// (E4M3FN/RawBytes/I8) have no slot - the engine resolves the first two without asking here and
-/// refuses to load the third, exactly as it did before arena slots existed.
+/// slot), a value donated in place into state and a value that never leaves its region have no slot - the
+/// engine resolves none of them here. Every other computed value that owns its bytes has one: `compile`
+/// refuses a value with no element lane.
 #[derive(Clone, Debug, Default)]
 pub struct BufferPlan {
     slots: Vec<SlotInfo>,
@@ -135,8 +135,7 @@ impl BufferPlan {
     }
 
     /// The arena slot backing `value`'s own buffer, or `None` when `value` has no local allocation at
-    /// all (a graph input, a state-donated output, or an E4M3/raw-byte lane the engine already refuses
-    /// to load). An `Alias`/`View` output is never a key here: it shares its root's `Loc` directly, so
+    /// all (a graph input, a state-donated output, or a value that never leaves its region). An `Alias`/`View` output is never a key here: it shares its root's `Loc` directly, so
     /// a caller that already resolves aliases before asking (as `crate::compile`'s one production
     /// consumer, `poot_executor::Engine::load_entry`, does) never needs this module to resolve them
     /// again.
@@ -266,11 +265,11 @@ pub(crate) fn plan_buffers(
             continue;
         }
         let value_storage = storage.storage(eqn.out).buffer_storage();
-        let Some(value_elems) = value_storage.device_elems(&g.aval(eqn.out).shape) else {
-            // E4M3/raw-byte lanes: `Engine::load_entry`'s own `allocate` refuses this value the same
-            // way at load time (`LoadError::Unimplemented`), so leaving it unassigned here changes
-            // nothing a caller could observe.
-            continue;
+        let value_elems = match plan {
+            Plan::Dispatches(_) | Plan::Graph | Plan::SideOutput { .. } => value_storage
+                .device_elems(&g.aval(eqn.out).shape)
+                .expect("the storage analysis refuses a computed value with no element lane"),
+            Plan::Alias(_) | Plan::View { .. } => unreachable!("an alias or view continued above"),
         };
         let key = BufferKey::Value(eqn.out);
         let born = match plan {

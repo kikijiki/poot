@@ -19,7 +19,9 @@ use crate::components::testing::values;
 use poot_quant::weights::WeightStore;
 
 use crate::model::{KvLayout, LogitRows, StepShape};
+use crate::registry::Fixture;
 use crate::registry::Registry;
+use crate::test_support::families::qwen38::*;
 
 /// The cache capacity the rows trace at: a multiple of the fixture's block of two, and exactly
 /// the prompt's length, so every position of a continuation is a position of the reference.
@@ -32,6 +34,7 @@ const TOKENS: [i32; 8] = [3, 17, 47, 5, 22, 9, 31, 12];
 
 /// A plain-loop f64 reference of the family, over the fixture's checkpoint bytes.
 mod reference {
+    use crate::registry::Fixture;
     use std::collections::HashMap;
 
     use super::*;
@@ -892,12 +895,12 @@ fn matches_the_reference(case: &Case, label: &str) {
 
 #[test]
 fn bf16_experts_match_the_independent_reference() {
-    matches_the_reference(&Case::new(super::fixture()), "bf16");
+    matches_the_reference(&Case::new(fixture()), "bf16");
 }
 
 #[test]
 fn e4m3_packed_experts_match_the_independent_reference() {
-    matches_the_reference(&Case::new(super::packed_fixture()), "e4m3");
+    matches_the_reference(&Case::new(packed_fixture()), "e4m3");
 }
 
 /// SC-002: a config the old pinned counts rejected (two layers, three experts, one expert per
@@ -907,7 +910,7 @@ fn e4m3_packed_experts_match_the_independent_reference() {
 /// and the row goes red at `built`.
 #[test]
 fn a_finetune_like_config_loads_traces_and_matches_its_reference() {
-    matches_the_reference(&Case::new(super::finetune_fixture()), "finetune");
+    matches_the_reference(&Case::new(finetune_fixture()), "finetune");
 }
 
 /// SC-003: a store missing any one tensor of the checkpoint fails the build with the typed
@@ -922,10 +925,7 @@ fn a_missing_tensor_is_named_before_any_trace() {
     use poot_weights::WeightMapError;
 
     let registry = Registry::builtin().unwrap();
-    for (label, fixture) in [
-        ("fused", super::fixture()),
-        ("packed", super::packed_fixture()),
-    ] {
+    for (label, fixture) in [("fused", fixture()), ("packed", packed_fixture())] {
         let keys: Vec<String> = fixture
             .store
             .keys()
@@ -970,7 +970,7 @@ fn a_missing_tensor_is_named_before_any_trace() {
 /// its state input); every plan with a second chunk goes red at the first logit of that chunk.
 #[test]
 fn chunked_prefill_and_decode_continue_to_the_same_logits_and_state() {
-    let case = Case::new(super::fixture());
+    let case = Case::new(fixture());
     let model = case.model();
     let (whole, whole_state) = case.run(&*model, &[8]);
     for plan in [
@@ -996,7 +996,7 @@ fn chunked_prefill_and_decode_continue_to_the_same_logits_and_state() {
 fn a_shape_off_the_granule_is_a_typed_refusal() {
     use crate::model::{ShapeReason, TraceError};
 
-    let model = built(&super::fixture());
+    let model = built(&fixture());
     assert_eq!(model.config().prefill_granule.get(), 2);
     let shape = |tokens: usize, capacity: usize| {
         StepShape::new(
@@ -1049,7 +1049,7 @@ fn a_shape_off_the_granule_is_a_typed_refusal() {
 fn a_paged_step_is_a_typed_indexer_refusal() {
     use crate::model::{ShapeReason, TraceError};
 
-    let model = built(&super::fixture());
+    let model = built(&fixture());
     let shape = StepShape::new(
         NonZeroUsize::MIN,
         NonZeroUsize::new(2).unwrap(),
@@ -1085,7 +1085,7 @@ fn a_paged_step_is_a_typed_indexer_refusal() {
 fn the_block_key_cache_is_declared_blocked() {
     use poot_graph_ir::StateRole;
 
-    let case = Case::new(super::fixture());
+    let case = Case::new(fixture());
     let model = case.model();
     let shape = StepShape::new(
         NonZeroUsize::MIN,
@@ -1123,7 +1123,7 @@ fn the_block_key_cache_is_declared_blocked() {
 /// state read as this step's ids); the first prefix's continuation goes red at its first logit.
 #[test]
 fn the_ple_layer_follows_the_token_history() {
-    let fixture = super::fixture();
+    let fixture = fixture();
     let reference = Reference::new(&fixture);
     let model = built(&fixture);
     let continuation = [9, 31];
@@ -1212,7 +1212,7 @@ fn replaced(store: &WeightStore, key: &str, by: f32) -> WeightStore {
 fn an_out_of_vocabulary_token_is_a_typed_validation_fault() {
     use crate::components::ple::PleWitness;
 
-    let fixture = super::fixture();
+    let fixture = fixture();
     let model = built(&fixture);
     let shape = StepShape::new(
         NonZeroUsize::MIN,
@@ -1282,14 +1282,14 @@ fn packed_experts_trace_as_packed_weights_and_dense_ones_as_stored_stacks() {
             .collect();
         (dequants, expert_consts)
     };
-    let (dequants, consts) = analyze(&super::fixture());
+    let (dequants, consts) = analyze(&fixture());
     assert_eq!(dequants, 0, "no packed weight in the BF16 fixture");
     assert!(!consts.is_empty());
     assert!(
         consts.iter().all(|(_, dtype)| *dtype == DType::BF16),
         "the dense experts stay BF16 as stored: {consts:?}"
     );
-    let (dequants, consts) = analyze(&super::packed_fixture());
+    let (dequants, consts) = analyze(&packed_fixture());
     assert!(dequants > 0, "the packed experts decode in the graph");
     assert!(
         consts.iter().all(|(_, dtype)| *dtype != DType::F32),
@@ -1305,7 +1305,7 @@ fn packed_experts_trace_as_packed_weights_and_dense_ones_as_stored_stacks() {
 /// complete blocks sees all of them, and the logits of positions 5 and after go red.
 #[test]
 fn tied_indexer_scores_keep_exactly_the_budget() {
-    let mut fixture = super::fixture();
+    let mut fixture = fixture();
     let key = "model.language_model.layers.2.self_attn.indexer.index_qk_proj.weight";
     let mut store = poot_quant::weights::WeightStore::builder();
     for (k, entry) in fixture.store.iter() {
@@ -1332,7 +1332,7 @@ fn tied_indexer_scores_keep_exactly_the_budget() {
 #[test]
 fn from_raw_refuses_what_the_family_cannot_configure() {
     let refuse = |edit: &dyn Fn(&mut serde_json::Value)| -> ModelError {
-        let mut config = super::fixture_config();
+        let mut config = fixture_config();
         edit(&mut config);
         Qwen4ExpParams::from_raw(&RawConfig::HfJson {
             config: &config,
@@ -1413,7 +1413,7 @@ fn the_hf_output_gate_follows_output_gate_type_then_hidden_act() {
     use crate::components::gdn::OutputGate;
 
     let gate = |edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
-        let mut config = super::fixture_config();
+        let mut config = fixture_config();
         edit(config["text_config"].as_object_mut().unwrap());
         let params = Qwen4ExpParams::from_raw(&RawConfig::HfJson {
             config: &config,
@@ -1532,9 +1532,9 @@ fn reference_greedy(fixture: &Fixture) -> Vec<u32> {
 #[test]
 fn the_fixtures_generate_the_recorded_tokens() {
     for (label, fixture, recorded) in [
-        ("dense", super::fixture(), GREEDY),
-        ("packed", super::packed_fixture(), GREEDY_PACKED),
-        ("finetune", super::finetune_fixture(), GREEDY_FINETUNE),
+        ("dense", fixture(), GREEDY),
+        ("packed", packed_fixture(), GREEDY_PACKED),
+        ("finetune", finetune_fixture(), GREEDY_FINETUNE),
     ] {
         assert_eq!(
             reference_greedy(&fixture),
@@ -1602,7 +1602,7 @@ fn top5(logits: &[f64]) -> [(u32, f64); 5] {
 
 #[test]
 fn the_ple_history_literals_are_the_references_first_step() {
-    let fixture = super::fixture();
+    let fixture = fixture();
     let reference = Reference::new(&fixture);
     let model = built(&fixture);
     for (prompt, want) in HISTORIES.iter().zip(HISTORIES_TOP5) {
@@ -1687,7 +1687,7 @@ fn sharded_ple_store(fixture: &Fixture) -> WeightStore {
 /// logits differ.
 #[test]
 fn a_checkpoint_with_sharded_ple_tables_matches_the_single_table() {
-    let fixture = super::fixture();
+    let fixture = fixture();
     let store = sharded_ple_store(&fixture);
     let registry = Registry::builtin().unwrap();
     let sharded = registry.build(&fixture.raw(), &store).unwrap();
@@ -1713,7 +1713,7 @@ fn a_checkpoint_with_sharded_ple_tables_matches_the_single_table() {
 #[test]
 fn a_hosted_ple_program_equals_the_unhosted_graph_over_chunked_prefill_and_decode() {
     use crate::components::standard::oracle::run_step_hosted;
-    let fixture = super::fixture();
+    let fixture = fixture();
     let sharded = sharded_ple_store(&fixture);
     let registry = Registry::builtin().unwrap();
     let sharded_model = registry.build(&fixture.raw(), &sharded).unwrap().model;

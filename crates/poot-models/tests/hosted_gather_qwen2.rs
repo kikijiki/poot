@@ -12,10 +12,6 @@ use std::collections::HashMap as Map;
 use poot_eval::test_support::stage_chain::chain;
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::{Slot, SlotKey, Storage, ValueId};
-use poot_graph_plan::multi_device::topology::DeviceId;
-use poot_graph_plan::staged::{
-    DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged,
-};
 use poot_graph_plan::{CompileLimits, CompileOptions, IndexSource, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
@@ -169,13 +165,9 @@ fn hosted_hidden_equals_unhosted(tokens: &[i32], pos: i32, cap: usize) -> usize 
         backend: Backend::SpirvVulkan,
         caps: poot_test_util::device_caps::default_caps_for(Backend::SpirvVulkan),
     };
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_single(
         &gd,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )

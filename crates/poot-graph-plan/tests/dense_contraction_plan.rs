@@ -376,6 +376,7 @@ fn a_packed_f16_weight_with_a_native_reader_is_a_typed_refusal() {
                     value,
                     dtype: DType::F16,
                     gap: StorageGap::F16PackedLanes,
+                    ..
                 } => assert_eq!(value, w.id(), "{backend:?}"),
                 other => panic!("{backend:?}: expected the packed-F16 refusal, got {other}"),
             },

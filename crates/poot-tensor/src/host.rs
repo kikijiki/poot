@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::float::{bf16_to_f32, e4m3fn_to_f32, f16_to_f32};
-use crate::{DType, HostView};
+use crate::{DType, HalfWords, HostView};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("poot-tensor hands payload words out as little-endian bytes without a copy");
@@ -59,8 +59,8 @@ pub enum HostData {
     F32(Arc<[f32]>),
     /// 32-bit signed integer elements.
     I32(Arc<[i32]>),
-    /// Half-width float bit patterns (`F16` or `BF16`).
-    Half(Arc<[u16]>),
+    /// Half-width float bit patterns (`F16` or `BF16`), row-major or a strided view.
+    Half(HalfWords),
     /// Raw bytes: the packed or narrow dtypes (bool, 8-bit, FP8, 64-bit and so on).
     Bytes(Arc<[u8]>),
 }
@@ -81,7 +81,7 @@ impl HostData {
         match self {
             HostData::F32(words) => std::mem::size_of_val(&**words),
             HostData::I32(words) => std::mem::size_of_val(&**words),
-            HostData::Half(words) => std::mem::size_of_val(&**words),
+            HostData::Half(words) => words.len() * std::mem::size_of::<u16>(),
             HostData::Bytes(bytes) => bytes.len(),
         }
     }
@@ -90,7 +90,7 @@ impl HostData {
         match self {
             HostData::F32(words) => bytemuck::cast_slice(words),
             HostData::I32(words) => bytemuck::cast_slice(words),
-            HostData::Half(words) => bytemuck::cast_slice(words),
+            HostData::Half(words) => bytemuck::cast_slice(words.row_major()),
             HostData::Bytes(bytes) => bytes,
         }
     }
@@ -168,7 +168,8 @@ fn element_count(shape: &[usize]) -> Result<usize, CarrierError> {
 
 impl HostTensor {
     /// Build a tensor from a payload, checking that its storage class is the dtype's and that it
-    /// holds exactly `shape`'s elements.
+    /// holds exactly `shape`'s elements. A strided half-width payload given another shape than its
+    /// own is flattened to row-major first.
     pub fn new(dtype: DType, shape: Vec<usize>, data: HostData) -> Result<Self, CarrierError> {
         let expected = dtype.storage_class();
         if data.class() != expected {
@@ -187,6 +188,12 @@ impl HostTensor {
                 actual_bytes: data.byte_len(),
             });
         }
+        let data = match data {
+            HostData::Half(words) if words.view_shape().is_some_and(|held| held != shape) => {
+                HostData::Half(words.flattened())
+            }
+            data => data,
+        };
         Ok(Self { dtype, shape, data })
     }
 
@@ -220,7 +227,8 @@ impl HostTensor {
                     .0
                     .iter()
                     .map(|word| u16::from_le_bytes(*word))
-                    .collect(),
+                    .collect::<Vec<u16>>()
+                    .into(),
             ),
             StorageClass::Bytes => HostData::Bytes(Arc::from(bytes)),
         };
@@ -255,7 +263,7 @@ impl HostTensor {
 
     /// A BF16 tensor over already-shared bit patterns. Panics if they do not hold `shape`'s elements.
     pub fn bf16_arc(shape: Vec<usize>, words: Arc<[u16]>) -> Self {
-        Self::of_class(DType::BF16, shape, HostData::Half(words))
+        Self::of_class(DType::BF16, shape, HostData::Half(words.into()))
     }
 
     /// An F16 tensor from its bit patterns. Panics if `words` does not hold `shape`'s elements.
@@ -265,7 +273,7 @@ impl HostTensor {
 
     /// An F16 tensor over already-shared bit patterns. Panics if they do not hold `shape`'s elements.
     pub fn f16_arc(shape: Vec<usize>, words: Arc<[u16]>) -> Self {
-        Self::of_class(DType::F16, shape, HostData::Half(words))
+        Self::of_class(DType::F16, shape, HostData::Half(words.into()))
     }
 
     /// A rank-0 F32 tensor.
@@ -339,15 +347,34 @@ impl HostTensor {
         }
     }
 
-    /// The bit patterns of an `F16` or `BF16` tensor.
+    /// The bit patterns of an `F16` or `BF16` tensor, row-major (a strided view is copied once,
+    /// [`HalfWords::row_major`]; a reader of a few elements uses [`HalfWords::word`]).
     pub fn as_half(&self) -> Option<&[u16]> {
         match &self.data {
-            HostData::Half(words) => Some(words),
+            HostData::Half(words) => Some(words.row_major()),
             _ => None,
         }
     }
 
-    /// The same payload under a new shape of the same element count (the allocation is shared).
+    /// A half-width tensor with its axes permuted by `perm`, as a strided view over the same words
+    /// (no element is copied); `None` for a tensor of another storage class, whose transpose is a copy.
+    ///
+    /// # Panics
+    /// `perm` is not a permutation of the tensor's axes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn transposed_half(&self, perm: &[usize]) -> Option<Self> {
+        let HostData::Half(words) = &self.data else {
+            return None;
+        };
+        Some(Self {
+            dtype: self.dtype,
+            data: HostData::Half(words.permuted(&self.shape, perm)),
+            shape: perm.iter().map(|&axis| self.shape[axis]).collect(),
+        })
+    }
+
+    /// The same payload under a new shape of the same element count (the allocation is shared, except
+    /// a strided view's, which is flattened).
     #[cfg(any(test, feature = "test-support"))]
     pub fn reshaped(&self, shape: Vec<usize>) -> Result<Self, CarrierError> {
         Self::new(self.dtype, shape, self.data.clone())
@@ -363,12 +390,7 @@ impl HostTensor {
         read_counter::record();
         match (&self.data, self.dtype) {
             (HostData::F32(values), _) => Ok(Cow::Borrowed(values)),
-            (HostData::Half(words), DType::BF16) => Ok(Cow::Owned(
-                words.iter().map(|&bits| bf16_to_f32(bits)).collect(),
-            )),
-            (HostData::Half(words), _) => Ok(Cow::Owned(
-                words.iter().map(|&bits| f16_to_f32(bits)).collect(),
-            )),
+            (HostData::Half(words), dtype) => Ok(Cow::Owned(widen_half(words, dtype))),
             (HostData::I32(words), _) => {
                 if let Some((index, &value)) = words
                     .iter()
@@ -385,9 +407,39 @@ impl HostTensor {
             (HostData::Bytes(_), dtype) => Err(CarrierError::NotWidenable { dtype }),
         }
     }
+
+    /// [`Self::to_f32`] as a shared payload, for a widened result that is a tensor of its own: an `F32`
+    /// payload is shared and a half-width one is decoded into the one allocation it is published in.
+    /// The other widenings are copied into theirs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn to_f32_arc(&self) -> Result<Arc<[f32]>, CarrierError> {
+        match &self.data {
+            HostData::F32(values) => {
+                #[cfg(feature = "read-counter")]
+                read_counter::record();
+                Ok(Arc::clone(values))
+            }
+            HostData::Half(words) => {
+                #[cfg(feature = "read-counter")]
+                read_counter::record();
+                Ok(widen_half(words, self.dtype))
+            }
+            HostData::I32(_) | HostData::Bytes(_) => Ok(Arc::from(self.to_f32()?.into_owned())),
+        }
+    }
 }
 
-/// A count of [`HostTensor::to_f32`] calls, for the test that proves a bind path never widens.
+/// The exact widening of a half-width payload of `dtype` (`BF16`, else `F16`), collected straight into
+/// `C`: the length is known, so a `Vec` or an `Arc` slice is allocated once.
+fn widen_half<C: FromIterator<f32>>(words: &HalfWords, dtype: DType) -> C {
+    if dtype == DType::BF16 {
+        words.iter().map(bf16_to_f32).collect()
+    } else {
+        words.iter().map(f16_to_f32).collect()
+    }
+}
+
+/// A count of [`HostTensor::to_f32`] and `to_f32_arc` calls, for the test that proves a bind path never widens.
 /// Process-wide, so a test that asserts on it is red-capable only while each test runs in its own
 /// process (nextest's isolation); under plain `cargo test` other threads' reads would race it.
 #[cfg(feature = "read-counter")]
@@ -400,7 +452,7 @@ pub mod read_counter {
         READS.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `to_f32` calls so far in this process.
+    /// Widening reads so far in this process.
     pub fn reads() -> usize {
         READS.load(Ordering::Relaxed)
     }
@@ -475,7 +527,7 @@ mod tests {
             HostTensor::new(
                 DType::BF16,
                 vec![2],
-                HostData::Half(Arc::from([0x3f80u16, 0x8000]))
+                HostData::Half(vec![0x3f80u16, 0x8000].into())
             )
             .is_ok()
         );

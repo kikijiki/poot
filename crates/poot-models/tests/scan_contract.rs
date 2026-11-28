@@ -409,7 +409,7 @@ fn the_model_prefills_plan_bounded_generated_scans() {
 /// A recurrent layer's decode step (one token) and its prefill (several) are one recurrence definition: both plan
 /// the same generated scan kernel, the decode as a length-1 scan, one per recurrent layer, with no second
 /// decode-only composition beside it. The delta-rule families (GDN) and the Kimi delta rule (KDA) both. Mutation:
-/// restore the `t == 1` special case in `gdn_scan` (the decode traces `gated_delta_net_decode` again), or trace
+/// restore the `t == 1` special case in `gdn_scan` (the decode traces `delta_rule_step` again), or trace
 /// `kda`'s recurrence token by token again: the decode graph holds no scan (or, for KDA, the prefill's size grows
 /// with its tokens) and the row goes red.
 #[test]

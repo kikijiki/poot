@@ -4,7 +4,7 @@
 //! depthwise conv ([`super::conv`]) and SiLU run over `xBC` (the SSM input `x` and the grouped `B`
 //! and `C` together), `Delta = softplus(dt + dt_bias)`, and the SSD recurrence runs per head with
 //! the decay `A = -exp(A_log)` (the [`ScanFamily::Ssd`] scan, whose reference definition runs
-//! [`ops::mamba2_ssd_prefill`] per chunk, each continuing the previous chunk's state exactly: one token is a
+//! [`ops::ssd_chunk`] per chunk, each continuing the previous chunk's state exactly: one token is a
 //! decode step). The output is the gated
 //! RMSNorm `rmsnorm(y * silu(z), scale)` and the output projection.
 //!
@@ -24,7 +24,7 @@ use crate::model::ConfigReason;
 use crate::model::TraceError;
 
 /// The chunk length of the SSD scan's reference decomposition (a power of two): a sequence of at most this
-/// many positions is one [`ops::mamba2_ssd_prefill`] call, a longer one is cut into chunks that each continue
+/// many positions is one [`ops::ssd_chunk`] call, a longer one is cut into chunks that each continue
 /// from the previous one's state. A device schedule is free to differ.
 const SSD_CHUNK: usize = 64;
 

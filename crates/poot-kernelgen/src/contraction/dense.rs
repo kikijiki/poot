@@ -308,7 +308,7 @@ mod tests {
                 halves(|v| (v.to_bits() >> 16) as u16)
             }
             DenseTiledWeight::Nk(storage) if storage == BufferStorage::f16_packed() => {
-                halves(poot_quant::scalar::f32_to_f16)
+                halves(poot_tensor::float::f32_to_f16)
             }
             _ => Buffer::from_f32s(values),
         }

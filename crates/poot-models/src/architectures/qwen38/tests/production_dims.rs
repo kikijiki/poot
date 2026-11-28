@@ -10,6 +10,7 @@
 //! of 24 query heads over 2 key heads of 256, a 128K cache (32768 blocks). The width and the other layers'
 //! sizes are small: they do not enter the selection.
 
+use crate::registry::Fixture;
 use poot_graph_ir::{Graph, OpKind, TraceLimits};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target, compile};
 use poot_target::{AmdArch, Backend, DeviceCaps};

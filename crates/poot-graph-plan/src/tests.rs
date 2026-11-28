@@ -628,7 +628,7 @@ fn half_width_select_is_refused_as_a_dtype_lowering_gap() {
 #[test]
 fn i32_is_its_own_kernel_element_type() {
     // POOT-725: no I32 value is computed through f32. Its element type is I32 wherever it is read.
-    assert_eq!(fty_ty(GDt::I32), Ty::I32);
+    assert_eq!(fty_ty(GDt::I32), Some(Ty::I32));
 
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::new(vec![2], GDt::I32)).unwrap();
@@ -995,7 +995,17 @@ fn exact_i32_planner_rejects_static_numel_overflow() {
         &crate::test_support::roomy_body_limits(),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("overflows usize"), "{error}");
+    assert!(
+        matches!(
+            &error,
+            PlanError::Refused(refusal)
+                if matches!(
+                    &refusal.missing,
+                    Capability::ElementCountOverflow { shape } if shape == &[usize::MAX, 2]
+                )
+        ),
+        "{error}"
+    );
 }
 
 /// Card 525 SC-003 / R469-019: `plan_eqn` derives `out_shape`/`out_numel` from `g.aval(eqn.out).shape`
@@ -2809,8 +2819,8 @@ fn decode_attn_scores_v_matmul_lowers_to_the_lds_gemv_kernel() {
 
 #[test]
 fn gdn_decode_matmuls_route_as_expected_on_amdgcn() {
-    // Pins the routing of `gated_delta_net_decode`'s 3 per-layer decode MatMul eqns
-    // (`crates/poot-graph-ir/src/ops.rs`, H=32, D=128) on `Backend::AmdGcn`:
+    // Pins the routing of `delta_rule_step`'s 3 per-layer decode MatMul eqns
+    // (`poot_blocks::recurrence`, H=32, D=128) on `Backend::AmdGcn`:
     //   - `kv = k @ s_decayed`   [1,32,1,128] @ [1,32,128,128] -> [1,32,1,128]  (M=1, operand-2 not a
     //     Transpose output) hits `is_decode_attn_gemv` -> the LDS-parallel `attn_scores_v_gemv_lds`
     //     kernel, same as decode `scores @ V` above.

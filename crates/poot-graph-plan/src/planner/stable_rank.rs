@@ -35,7 +35,7 @@ pub(super) fn plan(
     let out = eqn
         .op
         .infer(&operand_types)
-        .map_err(|e| PlanError::BadShape(format!("stable rank: {e}")))?;
+        .map_err(|e| site.refuse(Capability::OpLayout(e)))?;
     let experts = out.shape.last().copied().unwrap_or(1);
     let spec = StableRankSpec {
         rows: out.numel() / experts,

@@ -23,6 +23,7 @@
 //! stack; GQ-8 the PLE table name loses its `.weight`; GQ-9 the interval cross-check is skipped;
 //! GQ-10 (poot-load) the per-expert stride is one block short.
 
+use crate::registry::Fixture;
 use std::collections::{BTreeMap, BTreeSet};
 
 use poot_load::gguf::{
@@ -914,7 +915,7 @@ fn built_from_gguf(
 /// layout too.
 #[test]
 fn the_converted_fixture_has_the_table_s_tensors_and_shapes() {
-    let fixture = super::super::fixture();
+    let fixture = fixture();
     let (index, store, kvs) = converted(&fixture);
     let rows = index.tensors["per_layer_token_embd.weight"].dims[1] as usize;
     let expected = expected_shapes(&kvs, rows);
@@ -935,7 +936,7 @@ fn the_converted_fixture_has_the_table_s_tensors_and_shapes() {
 /// from the stored constants' own base) are each red here.
 #[test]
 fn the_converted_checkpoint_matches_the_hf_logits_and_state() {
-    let fixture = super::super::fixture();
+    let fixture = fixture();
     let (index, gguf_store, _) = converted(&fixture);
     let model = built_from_gguf(&index, &gguf_store).unwrap_or_else(|e| panic!("{e}"));
     let case = Case::new(fixture.clone());
@@ -996,7 +997,7 @@ fn the_converted_checkpoint_matches_the_hf_logits_and_state() {
 /// ignored) turns the first rows red.
 #[test]
 fn a_gguf_config_the_family_cannot_configure_is_refused_typed() {
-    let fixture = super::super::fixture();
+    let fixture = fixture();
     let (index, _, kvs) = converted(&fixture);
     let refuse = |edit: &dyn Fn(&mut Kvs, &mut BTreeMap<String, GgufTensorInfo>)| {
         let mut kvs = kvs.clone();

@@ -1,12 +1,12 @@
 //! Linear-attention fuzz, hybrid model loops, decay masks, mamba2 block, layer-level decode-vs-prefill.
 
 use crate::{EvalOptions, Value, eval};
+use poot_blocks::conv::causal_conv1d_decode;
 use poot_graph_ir::builder::{Builder, Traced};
 use poot_graph_ir::graph::{Operand, StateRole};
 use poot_graph_ir::op::{BinOp, OpKind};
 use poot_graph_ir::ops::{
-    attention, attention_prefill, causal_conv1d_decode, linear, linear_attention_prefill,
-    repeat_kv, rmsnorm,
+    attention, attention_prefill, linear, linear_attention_prefill, repeat_kv, rmsnorm,
 };
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{AttentionAttrs, ValueId};
@@ -75,7 +75,7 @@ fn linear_attention_decode_gated_fuzz_matches_recurrence() {
     // Hkv / n_rep / D_k / D_v / L (rectangular state, GQA repeat) and runs the multi-step decode loop carrying S against
     // a from-scratch recurrence. GPU==CPU cannot catch a state-shape derivation bug (same decomposition); an independent
     // reference can. 40 seeds.
-    use poot_graph_ir::ops::linear_attention_decode_gated;
+    use poot_blocks::recurrence::gated_linear_attention_step;
     let mut s: u64 = 0xA17F_C0DE_1234_5678;
     let mut rng = || {
         s ^= s << 13;
@@ -132,7 +132,7 @@ fn linear_attention_decode_gated_fuzz_matches_recurrence() {
         let gc = b
             .constant("g", TensorType::f32(vec![1, hq, dk, 1]))
             .unwrap();
-        let (o, s_out) = linear_attention_decode_gated(&b, qc, kc, vc, n_rep, gc, s_in).unwrap();
+        let (o, s_out) = gated_linear_attention_step(&b, qc, kc, vc, n_rep, gc, s_in).unwrap();
         let g = b
             .finish(poot_graph_ir::Outputs::new(o).with_state(&[(s_in, s_out)]))
             .unwrap();
@@ -213,7 +213,8 @@ fn mamba2_ssd_decode_fuzz_matches_recurrence() {
     // card 035: independent-oracle shape fuzzer for the Mamba2 / SSD decode step. Sweeps random Hq / N / P / L against a
     // from-scratch SSD recurrence (Abar=exp(Delta*A), Bbar=Delta*B, state update, C@state + D*x). Guards the [N,P] state
     // shape and the Delta/A/B/C/D broadcasts. 40 seeds.
-    use poot_graph_ir::ops::mamba2_ssd_decode;
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::SsdInputs;
     let mut s: u64 = 0x5EED_1357_9BDF_2468;
     let mut rng = || {
         s ^= s << 13;
@@ -266,7 +267,19 @@ fn mamba2_ssd_decode_fuzz_matches_recurrence() {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let (y, h_out) = mamba2_ssd_decode(&b, x, bin, cin, delta, a, dsk, h_in).unwrap();
+        let (y, h_out) = ssd_step(
+            &b,
+            SsdInputs {
+                x,
+                b_in: bin,
+                c_in: cin,
+                delta,
+                a_param: a,
+                d_skip: dsk,
+                h_in,
+            },
+        )
+        .unwrap();
         let g = b
             .finish(poot_graph_ir::Outputs::new(y).with_state(&[(h_in, h_out)]))
             .unwrap();
@@ -349,10 +362,11 @@ fn mamba2_ssd_decode_fuzz_matches_recurrence() {
 
 #[test]
 fn mamba2_ssd_prefill_matches_decode_loop() {
-    // `mamba2_ssd_prefill` (`decay_mask_from_gates` + `linear_attention_prefill`) shape fuzzer. Ground truth is
-    // `mamba2_ssd_decode` (verified by `mamba2_ssd_decode_fuzz_matches_recurrence`) run `L` times from a zero state.
+    // `ssd_chunk` (`decay_mask_from_gates` + `linear_attention_prefill`) shape fuzzer. Ground truth is
+    // `ssd_step` (verified by `mamba2_ssd_decode_fuzz_matches_recurrence`) run `L` times from a zero state.
     // Checks both the per-position `y` and the final SSM state `h_out`. Random Hq/N/P/L, 30 seeds.
-    use poot_graph_ir::ops::{mamba2_ssd_decode, mamba2_ssd_prefill};
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::{SsdInputs, ssd_chunk};
     let mut s: u64 = 0x9A55_3311_7788_BBCC;
     let mut rng = || {
         s ^= s << 13;
@@ -417,7 +431,19 @@ fn mamba2_ssd_prefill_matches_decode_loop() {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let (yd, h_outd) = mamba2_ssd_decode(&bd, xd, bind, cind, deltad, ad, dskd, h_ind).unwrap();
+        let (yd, h_outd) = ssd_step(
+            &bd,
+            SsdInputs {
+                x: xd,
+                b_in: bind,
+                c_in: cind,
+                delta: deltad,
+                a_param: ad,
+                d_skip: dskd,
+                h_in: h_ind,
+            },
+        )
+        .unwrap();
         let gd = bd
             .finish(poot_graph_ir::Outputs::new(yd).with_state(&[(h_ind, h_outd)]))
             .unwrap();
@@ -500,8 +526,20 @@ fn mamba2_ssd_prefill_matches_decode_loop() {
         let h0p = bp
             .constant("h0", TensorType::f32(vec![1, hq, n, p]))
             .unwrap();
-        let (yp, h_outp) =
-            mamba2_ssd_prefill(&bp, xp, binp, cinp, deltap, ap, dskp, h0p, trilp).unwrap();
+        let (yp, h_outp) = ssd_chunk(
+            &bp,
+            SsdInputs {
+                x: xp,
+                b_in: binp,
+                c_in: cinp,
+                delta: deltap,
+                a_param: ap,
+                d_skip: dskp,
+                h_in: h0p,
+            },
+            trilp,
+        )
+        .unwrap();
         let gy = bp.finish(yp).unwrap();
         let gh = poot_graph_ir::test_support::graph_fixtures::derive(&gy, |draft| {
             draft.set_result(h_outp.id())
@@ -598,7 +636,7 @@ fn causal_conv1d_decode_fuzz_matches_reference() {
     // card 035: independent-oracle shape fuzzer for the depthwise causal conv1d decode step (the op that had the non-last-axis
     // keepdim reduce shape bug; this op now uses a last-axis reduce). Sweeps random channels C / kernel K / steps L, runs
     // the decode loop carrying the (K-1)-wide ring buffer against a from-scratch windowed-conv reference. 40 seeds.
-    use poot_graph_ir::ops::causal_conv1d_decode;
+    use poot_blocks::conv::causal_conv1d_decode;
     let mut s: u64 = 0xC0FF_EE15_F00D_BA77;
     let mut rng = || {
         s ^= s << 13;
@@ -1545,7 +1583,9 @@ fn mamba2_block_decode_loop_matches_reference() {
     // conv1d -> SiLU -> Delta=softplus(dt) -> SSD -> output gate y*silu(z) -> out_proj -> residual. The decode loop,
     // carrying the conv ring buffer and SSM state, must equal a from-scratch Mamba2 reference. H=8, Hq=2, P=4 (Hq*P=H),
     // N=3 state, K=4 conv. (Separate projections are equivalent to the real fused in_proj-then-split.)
-    use poot_graph_ir::ops::{causal_conv1d_decode, mamba2_ssd_decode, softplus};
+    use poot_blocks::conv::causal_conv1d_decode;
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::{SsdInputs, softplus};
     let (l, hh, hq, pdim, n, kk) = (4usize, 8usize, 2usize, 4usize, 3usize, 4usize);
     let ch = hq * pdim; // conv channels = inner dim = 8
     let eps_silu = |x: f32| x / (1.0 + (-x).exp());
@@ -1602,7 +1642,19 @@ fn mamba2_block_decode_loop_matches_reference() {
     let delta = softplus(&b, b.reshape(dt_raw, vec![1, hq, 1, 1]).unwrap()).unwrap();
     let bheads = b.reshape(bproj, vec![1, hq, 1, n]).unwrap();
     let cheads = b.reshape(cproj, vec![1, hq, 1, n]).unwrap();
-    let (y, h_out) = mamba2_ssd_decode(&b, xheads, bheads, cheads, delta, ca, cd, h_in).unwrap();
+    let (y, h_out) = ssd_step(
+        &b,
+        SsdInputs {
+            x: xheads,
+            b_in: bheads,
+            c_in: cheads,
+            delta,
+            a_param: ca,
+            d_skip: cd,
+            h_in,
+        },
+    )
+    .unwrap();
     // output gate y * silu(z), out_proj, residual.
     let zheads = b.reshape(z, vec![1, hq, 1, pdim]).unwrap();
     let ygated = b
@@ -2039,7 +2091,7 @@ fn linear_attention_decode_loop_matches_prefill() {
 /// state go NaN and this row goes red.
 #[test]
 fn mamba2_ssd_prefill_stays_finite_when_delta_a_underflows_the_gate() {
-    use poot_graph_ir::ops::mamba2_ssd_prefill;
+    use poot_graph_ir::ops::{SsdInputs, ssd_chunk};
     let (hq, l, n, p) = (1usize, 4usize, 2usize, 2usize);
     let (delta, a, d_skip) = (50.0f32, -3.0f32, 0.5f32);
     let x: Vec<f32> = (0..l * p).map(|i| 0.1 * (i as f32 + 1.0)).collect();
@@ -2068,7 +2120,20 @@ fn mamba2_ssd_prefill_stays_finite_when_delta_a_underflows_the_gate() {
     let h = b
         .constant("h0", TensorType::f32(vec![1, hq, n, p]))
         .unwrap();
-    let (y, h_out) = mamba2_ssd_prefill(&b, xs, bs, cs, dl, ap, dk, h, tr).unwrap();
+    let (y, h_out) = ssd_chunk(
+        &b,
+        SsdInputs {
+            x: xs,
+            b_in: bs,
+            c_in: cs,
+            delta: dl,
+            a_param: ap,
+            d_skip: dk,
+            h_in: h,
+        },
+        tr,
+    )
+    .unwrap();
     let gy = b.finish(y).unwrap();
     let gh = poot_graph_ir::test_support::graph_fixtures::derive(&gy, |draft| {
         draft.set_result(h_out.id())

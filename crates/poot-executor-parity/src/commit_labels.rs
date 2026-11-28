@@ -12,11 +12,7 @@ use std::sync::Arc;
 
 use poot_executor::{DeviceTime, ExecError, Executor, LateInputs, NoSync, StepInputs};
 use poot_graph_ir::{BinOp, Builder, Outputs, Scalar, Slot, SlotKey, StateRole, TensorType, UnOp};
-use poot_graph_plan::{
-    CompileLimits, Target,
-    multi_device::topology::DeviceId,
-    staged::{DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged},
-};
+use poot_graph_plan::{CompileLimits, Target};
 use poot_quant::weights::WeightStore;
 use poot_tensor::{DType, HostTensor};
 use poot_weights::WeightMap;
@@ -71,13 +67,9 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
                 .with_state(&[(state, carried)]),
         )
         .map_err(|e| e.to_string())?;
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &exec
             .compile_options(CompileLimits::STANDARD)
             .with_late(boundary),

@@ -1,7 +1,7 @@
 //! The chunked Gated-DeltaNet prefill: many small chained dependent dispatches in one recorded
 //! program, carrying the recurrent state across calls.
 
-use poot_graph_ir::ops::gdn_prefill_chunked;
+use poot_graph_ir::ops::{DeltaRuleInputs, delta_rule_chunked};
 use poot_graph_ir::{Builder, Slot, StateRole, TensorType};
 use poot_tensor::HostTensor;
 
@@ -107,8 +107,21 @@ pub fn gdn_prefill_chunked_case() -> GdnChunkedCase {
     let tril_strict = b
         .constant("gdn.tril_strict", TensorType::f32(vec![1, 1, CHUNK, CHUNK]))
         .unwrap();
-    let (out, state_out) =
-        gdn_prefill_chunked(&b, q, k, v, g, beta, state, tril_incl, tril_strict, CHUNK).unwrap();
+    let (out, state_out) = delta_rule_chunked(
+        &b,
+        DeltaRuleInputs {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            s_in: state,
+        },
+        tril_incl,
+        tril_strict,
+        CHUNK,
+    )
+    .unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(state, state_out)]))
         .unwrap();
@@ -146,7 +159,7 @@ pub fn gdn_prefill_chunked_case() -> GdnChunkedCase {
         .collect();
     GdnChunkedCase {
         fixture: Fixture {
-            name: "gdn_prefill_chunked",
+            name: "delta_rule_chunked",
             graph,
             store,
             steps,

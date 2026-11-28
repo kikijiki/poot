@@ -22,10 +22,10 @@ pub enum Publication {
 pub trait EvalObserver {
     /// An equation's output was reserved: `eqn` is its position in `Graph::eqns`, `out` its value id.
     ///
-    /// This hook reports the materialization of the packed, cast and Spec-376 BF16 arms
+    /// This hook reports the materialization of the packed and cast arms and the mixed BF16 linear
     /// (`walk.rs`'s `opts.allocated` call sites: `PackedDequant`, `PackedRowGather`, an indexed
-    /// `PackedContraction` (one `[out, K]` report per expert decoded), `Cast`'s `I32 -> F32` and BF16 widens,
-    /// and the Spec-376 `Widen`/`Gather`/`WeightMatMul` arms) - the paths where one equation can lazily
+    /// `PackedContraction` (one `[out, K]` report per expert decoded), `Cast`'s `I32 -> F32` and half-width `-> F32`
+    /// widens, and `MatMul(F32, BF16)`) - the paths where one equation can lazily
     /// materialize an allocation whose size depends on a checkpoint table far larger than the graph's own
     /// declared shapes would suggest. Every intermediate of a composite's decomposition reports too (Card
     /// 556), attributed to the composite equation: a decomposed prefill attention materializes

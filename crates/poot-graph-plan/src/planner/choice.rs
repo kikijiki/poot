@@ -5,6 +5,7 @@
 //! that builds a [`Plan`] and its choice together, so a plan's key, body and launch are always the ones
 //! its choice names. The executor never reads the choice.
 
+use crate::DispatchPlanError;
 use crate::ViewBinding;
 use crate::planner::Lowering;
 use crate::planner::kg::Layout;
@@ -538,9 +539,7 @@ impl Planned {
         scratch: Vec<ScratchDecl>,
     ) -> Result<Self, PlanError> {
         let Some(first) = dispatches.first() else {
-            return Err(PlanError::BadShape(
-                "a split plan needs at least one dispatch (zero-element output)".into(),
-            ));
+            return Err(DispatchPlanError::Empty.into());
         };
         let choice = first.dispatch.choice().clone();
         let dispatches = dispatches
@@ -1145,7 +1144,7 @@ mod tests {
     fn an_empty_split_is_a_typed_refusal() {
         assert!(matches!(
             Planned::split(Vec::new()),
-            Err(PlanError::BadShape(_))
+            Err(PlanError::InvalidDispatchPlan(DispatchPlanError::Empty))
         ));
     }
 

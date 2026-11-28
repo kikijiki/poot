@@ -23,7 +23,7 @@ use poot_executor::{DetailedTiming, Device, Dispatch, Engine, Executor, NoSync, 
 use poot_graph_ir::{Builder, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::compile_staged,
+    staged::ExpertPlacement,
 };
 use poot_llm::driver::capacity::Planner;
 use poot_llm::driver::error::DriverError;
@@ -412,13 +412,6 @@ impl Device for CountingDevice {
     }
 }
 
-fn partition() -> Partition {
-    Partition {
-        experts: ExpertPlacement::AllResident,
-        devices: DevicePlacement::Single(DeviceId(0)),
-    }
-}
-
 fn compile_options() -> CompileOptions {
     CompileOptions::new(CompileLimits::STANDARD)
 }
@@ -474,10 +467,11 @@ fn live_shadow_bytes(state: &[Carried]) -> u64 {
     let mut engine = Engine::new(CountingDevice {
         memory: MemoryCounters::new(),
     });
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_on(
         &graph,
         &engine.target_set(),
-        &partition(),
+        DeviceId(0),
+        ExpertPlacement::AllResident,
         &compile_options(),
     )
     .unwrap();
@@ -667,10 +661,11 @@ fn time_arm(
     exe: poot_executor::ExecutableId,
     arm: &Arm,
 ) -> (Option<std::time::Duration>, std::time::Duration, u64) {
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_on(
         &arm.graph,
         &executor.target_set(),
-        &partition(),
+        DeviceId(0),
+        ExpertPlacement::AllResident,
         &compile_options(),
     )
     .unwrap();

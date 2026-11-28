@@ -15,6 +15,7 @@ publish = false
 [dev-dependencies]
 poot-eval = { workspace = true, features = ["test-support"] }
 poot-executor.workspace = true
+poot-executor-parity.workspace = true
 poot-graph-ir.workspace = true
 poot-graph-plan.workspace = true
 poot-load.workspace = true

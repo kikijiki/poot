@@ -1,151 +1,35 @@
-use super::{
-    BinOp, Builder, BuilderError, RedOp, Requirement, Scalar, Traced, UnOp, linear, swiglu,
+//! The mixture-of-experts MLP: top-k routing over a router's scores and the expert contractions it
+//! selects, gather-free.
+
+use poot_graph_ir::error::Requirement;
+#[cfg(any(test, feature = "test-support"))]
+use poot_graph_ir::ops::last_axis;
+use poot_graph_ir::ops::{
+    canonical_router_scores, linear, stable_descending_rank, swiglu, top_k_keep_mask,
 };
+use poot_graph_ir::{BinOp, Builder, BuilderError, RedOp, Traced, UnOp};
 
-/// Canonicalize router scores before ranking or weighting. Every finite `f32` is unchanged, NaN and
-/// negative infinity become `f32::MIN`, and positive infinity becomes `f32::MAX`. `BinOp::Max` has
-/// max-number semantics in the eager evaluator and LLVM lowering, so this stays backend-neutral and makes
-/// every score participating in the route finite.
-pub fn canonical_router_scores(b: &Builder, x: Traced) -> Result<Traced, BuilderError> {
-    let lower = b.binary_scalar(BinOp::Max, x, Scalar::F32(f32::MIN))?;
-    let neg = b.binary_scalar(BinOp::Mul, lower, Scalar::F32(-1.0))?;
-    let neg_capped = b.binary_scalar(BinOp::Max, neg, Scalar::F32(f32::MIN))?;
-    b.binary_scalar(BinOp::Mul, neg_capped, Scalar::F32(-1.0))
+/// The learned tensors of one MoE layer, as the MoE builders ([`moe`], [`moe_sparse`], [`moe_grouped`]) read them:
+/// the router `[H, E]`, the fused gate||up `[E, H, 2*I]` and the per-expert down `[E, I, H]`.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeWeights {
+    /// The router `[H, E]`.
+    pub router_w: Traced,
+    /// The fused gate||up projection `[E, H, 2*I]`.
+    pub w_in: Traced,
+    /// The per-expert down projection `[E, I, H]`.
+    pub w_out: Traced,
 }
 
-/// Stable descending rank along the trailing axis, expressed only with primitive graph operations.
-/// `rank[..,i]` counts scores strictly greater than score `i`, plus equal scores at lower expert indices.
-/// The result is therefore a permutation of `0..E` for every row, including tied and canonicalized
-/// non-finite inputs. An `iota` range (card 558a) supplies the index tie-break.
-pub fn stable_descending_rank(b: &Builder, x: Traced) -> Result<Traced, BuilderError> {
-    let shape = b.aval(x)?.shape;
-    let e = super::last_axis("stable_descending_rank", &shape)?;
-    if e == 0 {
-        return Err(BuilderError::Requirement {
-            operation: "stable_descending_rank",
-            requirement: Requirement::NoExperts,
-        });
-    }
-    let last = shape.len() - 1;
-    let scores = canonical_router_scores(b, x)?;
-
-    // Pairwise scores: P[..,i,j] = score_i, Q[..,i,j] = score_j.
-    let mut pair_shape = shape.clone();
-    pair_shape.push(e); // [.., E, E]
-    let mut p_shape = shape.clone();
-    p_shape.push(1); // [.., E, 1]
-    let p = b.broadcast(b.reshape(scores, p_shape.clone())?, pair_shape.clone())?;
-    let mut q_shape = shape.clone();
-    q_shape[last] = 1;
-    q_shape.push(e); // [.., 1, E]
-    let q = b.broadcast(b.reshape(scores, q_shape.clone())?, pair_shape.clone())?;
-
-    // q > p = (q >= p) and not (p >= q). Equality is both comparisons true.
-    let pgeq = b.binary(BinOp::Ge, p, q)?;
-    let qgep = b.binary(BinOp::Ge, q, p)?;
-    let not_pgeq = b.binary_scalar(BinOp::Mul, pgeq, Scalar::F32(-1.0))?;
-    let not_pgeq = b.binary_scalar(BinOp::Add, not_pgeq, Scalar::F32(1.0))?;
-    let greater = b.binary(BinOp::Mul, qgep, not_pgeq)?;
-    let equal = b.binary(BinOp::Mul, pgeq, qgep)?;
-
-    // On equal scores, expert j precedes expert i iff j < i. Indices are exact, finite, and distinct.
-    // Card 558a: compute the range with `iota` (no bound named-constant range). The F32 iota is rank
-    // arithmetic (it is compared with the F32 rank counts), never an index: an index operand is I32.
-    let iota = b.iota(e)?;
-    let mut iota_shape = vec![1usize; shape.len()];
-    iota_shape[last] = e;
-    let iota = b.broadcast(b.reshape(iota, iota_shape)?, shape)?;
-    let i_idx = b.broadcast(b.reshape(iota, p_shape)?, pair_shape.clone())?;
-    let j_idx = b.broadcast(b.reshape(iota, q_shape)?, pair_shape)?;
-    let jgei = b.binary(BinOp::Ge, j_idx, i_idx)?;
-    let j_lt_i = b.binary_scalar(BinOp::Mul, jgei, Scalar::F32(-1.0))?;
-    let j_lt_i = b.binary_scalar(BinOp::Add, j_lt_i, Scalar::F32(1.0))?;
-    let earlier_equal = b.binary(BinOp::Mul, equal, j_lt_i)?;
-    let precedes = b.binary(BinOp::Add, greater, earlier_equal)?;
-    b.reduce(RedOp::Sum, precedes, last + 1, false)
-}
-
-/// Stable descending rank restricted by an eligibility of the same shape. An entry is eligible when
-/// `eligible >= 1.0` (a NaN is not), so the class is one comparison and every value of the operand has a
-/// meaning; an exact `0.0`/`1.0` mask is its own class. Eligible entries always precede ineligible entries, then
-/// canonical score descending and lower index break ties within each class. The result remains a permutation
-/// of `0..E`; this is the group-limited MoE equivalent of setting excluded softmax probabilities to zero,
-/// without relying on an additive sentinel that can collide with `f32::MIN`.
-pub fn stable_descending_rank_masked(
-    b: &Builder,
-    x: Traced,
-    eligible: Traced,
-) -> Result<Traced, BuilderError> {
-    let shape = b.aval(x)?.shape;
-    let eligible_shape = b.aval(eligible)?.shape;
-    if eligible_shape != shape {
-        return Err(BuilderError::Requirement {
-            operation: "stable_descending_rank_masked",
-            requirement: Requirement::ShapesMatch {
-                left: shape,
-                right: eligible_shape,
-            },
-        });
-    }
-    let e = super::last_axis("stable_descending_rank_masked", &shape)?;
-    if e == 0 {
-        return Err(BuilderError::Requirement {
-            operation: "stable_descending_rank_masked",
-            requirement: Requirement::NoExperts,
-        });
-    }
-    let last = shape.len() - 1;
-    let scores = canonical_router_scores(b, x)?;
-    let eligible = b.binary_scalar(BinOp::Ge, eligible, Scalar::F32(1.0))?;
-
-    let mut pair_shape = shape.clone();
-    pair_shape.push(e);
-    let mut p_shape = shape.clone();
-    p_shape.push(1);
-    let mut q_shape = shape.clone();
-    q_shape[last] = 1;
-    q_shape.push(e);
-
-    let p = b.broadcast(b.reshape(scores, p_shape.clone())?, pair_shape.clone())?;
-    let q = b.broadcast(b.reshape(scores, q_shape.clone())?, pair_shape.clone())?;
-    let pgeq = b.binary(BinOp::Ge, p, q)?;
-    let qgep = b.binary(BinOp::Ge, q, p)?;
-    let not_pgeq = b.binary_scalar(BinOp::Mul, pgeq, Scalar::F32(-1.0))?;
-    let not_pgeq = b.binary_scalar(BinOp::Add, not_pgeq, Scalar::F32(1.0))?;
-    let greater = b.binary(BinOp::Mul, qgep, not_pgeq)?;
-    let equal = b.binary(BinOp::Mul, pgeq, qgep)?;
-
-    // Card 558a: computed via `iota`, not a bound named-constant range - see `stable_descending_rank`.
-    let iota = b.iota(e)?;
-    let mut iota_shape = vec![1usize; shape.len()];
-    iota_shape[last] = e;
-    let iota = b.broadcast(b.reshape(iota, iota_shape)?, shape.clone())?;
-    let i_idx = b.broadcast(b.reshape(iota, p_shape.clone())?, pair_shape.clone())?;
-    let j_idx = b.broadcast(b.reshape(iota, q_shape.clone())?, pair_shape.clone())?;
-    let jgei = b.binary(BinOp::Ge, j_idx, i_idx)?;
-    let j_lt_i = b.binary_scalar(BinOp::Mul, jgei, Scalar::F32(-1.0))?;
-    let j_lt_i = b.binary_scalar(BinOp::Add, j_lt_i, Scalar::F32(1.0))?;
-    let earlier_equal = b.binary(BinOp::Mul, equal, j_lt_i)?;
-    let score_precedes = b.binary(BinOp::Add, greater, earlier_equal)?;
-
-    let p_keep = b.broadcast(b.reshape(eligible, p_shape)?, pair_shape.clone())?;
-    let q_keep = b.broadcast(b.reshape(eligible, q_shape)?, pair_shape)?;
-    let pgeq = b.binary(BinOp::Ge, p_keep, q_keep)?;
-    let qgep = b.binary(BinOp::Ge, q_keep, p_keep)?;
-    let same_class = b.binary(BinOp::Mul, pgeq, qgep)?;
-    let not_p_keep = b.binary_scalar(BinOp::Mul, p_keep, Scalar::F32(-1.0))?;
-    let not_p_keep = b.binary_scalar(BinOp::Add, not_p_keep, Scalar::F32(1.0))?;
-    let eligible_precedes = b.binary(BinOp::Mul, q_keep, not_p_keep)?;
-    let within_class = b.binary(BinOp::Mul, same_class, score_precedes)?;
-    let precedes = b.binary(BinOp::Add, eligible_precedes, within_class)?;
-    b.reduce(RedOp::Sum, precedes, last + 1, false)
-}
-
-/// Exact `0.0`/`1.0` mask for the first `k` positions of a stable rank tensor.
-pub fn top_k_keep_mask(b: &Builder, rank: Traced, k: usize) -> Result<Traced, BuilderError> {
-    let rge = b.binary_scalar(BinOp::Ge, rank, Scalar::F32(k as f32))?;
-    let keep = b.binary_scalar(BinOp::Mul, rge, Scalar::F32(-1.0))?;
-    b.binary_scalar(BinOp::Add, keep, Scalar::F32(1.0))
+/// The sizes of one MoE layer: `E` experts, `k` selected per token, `I` the per-expert intermediate width.
+#[derive(Clone, Copy, Debug)]
+pub struct MoeDims {
+    /// `E`, the expert count.
+    pub n_experts: usize,
+    /// How many experts each token selects.
+    pub k: usize,
+    /// `I`, the per-expert intermediate width (half of `w_in`'s last axis).
+    pub inter: usize,
 }
 
 pub(crate) fn check_top_k(e: usize, k: usize, operation: &'static str) -> Result<(), BuilderError> {
@@ -186,7 +70,7 @@ pub(crate) fn normalized_top_k_gate_from_rank(
 #[cfg(any(test, feature = "test-support"))]
 pub fn top_k_gate(b: &Builder, x: Traced, k: usize) -> Result<Traced, BuilderError> {
     let shape = b.aval(x)?.shape;
-    let e = super::last_axis("top_k_gate", &shape)?;
+    let e = last_axis("top_k_gate", &shape)?;
     check_top_k(e, k, "top_k_gate")?;
     let rank = stable_descending_rank(b, x)?;
     normalized_top_k_gate_from_rank(b, x, rank, k)
@@ -207,19 +91,11 @@ pub fn top_k_gate(b: &Builder, x: Traced, k: usize) -> Result<Traced, BuilderErr
 /// Experts held in the checkpoint's stored orientation `[E, N, K]` are passed as `transpose(w, [0, 2, 1])`:
 /// `compile` plans that transpose as a view the indexed contraction reads in place, so it never runs as a copy
 /// (while the transposed value has no other non-strided reader).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
-)]
 pub fn moe(
     b: &Builder,
     x: Traced,
-    router_w: Traced,
-    w_in: Traced,
-    w_out: Traced,
-    n_experts: usize,
-    k: usize,
-    inter: usize,
+    weights: MoeWeights,
+    dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
     // Decode (L=1): gather-free sparse form (card 088). Prefill (L>1): grouped form (spec 136),
     // flattening to `M = L*k` rows over the same `indexed_matmul`. `moe_dense` is kept only as the
@@ -227,9 +103,9 @@ pub fn moe(
     let shape = b.aval(x)?.shape;
     let l = shape[shape.len() - 2];
     if l == 1 {
-        moe_sparse(b, x, router_w, w_in, w_out, n_experts, k, inter)
+        moe_sparse(b, x, weights, dims)
     } else {
-        moe_grouped(b, x, router_w, w_in, w_out, n_experts, k, inter)
+        moe_grouped(b, x, weights, dims)
     }
 }
 
@@ -238,21 +114,23 @@ pub fn moe(
 /// of [`moe_sparse`]. Not called by [`moe`] (spec 136 fork b); kept as the CPU-eval correctness
 /// oracle that [`moe_grouped`] is checked against (`moe_grouped_matches_dense`), since the grouped
 /// summation order differs (`~1e-5`, not bit-exact).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
-)]
 #[cfg(any(test, feature = "test-support"))]
 pub fn moe_dense(
     b: &Builder,
     x: Traced,
-    router_w: Traced,
-    w_in: Traced,
-    w_out: Traced,
-    n_experts: usize,
-    k: usize,
-    inter: usize,
+    weights: MoeWeights,
+    dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
+    let MoeWeights {
+        router_w,
+        w_in,
+        w_out,
+    } = weights;
+    let MoeDims {
+        n_experts,
+        k,
+        inter,
+    } = dims;
     let shape = b.aval(x)?.shape;
     let (h, l) = (shape[shape.len() - 1], shape[shape.len() - 2]);
     let xm = b.reshape(x, vec![l, h])?;
@@ -286,20 +164,22 @@ pub fn moe_dense(
 /// Routing is the `L=1` case of [`moe_grouped_prep`], so dense, sparse, grouped, router-only, and
 /// pooled paths share the same stable rank, exact mask, and normalized selected weights. Needs the
 /// shared `iota[E]` range for the lower-index tie-break and gate-slot reconstruction.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
-)]
 pub fn moe_sparse(
     b: &Builder,
     x: Traced,
-    router_w: Traced,
-    w_in: Traced,
-    w_out: Traced,
-    n_experts: usize,
-    k: usize,
-    inter: usize,
+    weights: MoeWeights,
+    dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
+    let MoeWeights {
+        router_w,
+        w_in,
+        w_out,
+    } = weights;
+    let MoeDims {
+        n_experts,
+        k,
+        inter,
+    } = dims;
     let shape = b.aval(x)?.shape;
     let (h, l) = (shape[shape.len() - 1], shape[shape.len() - 2]);
     if l != 1 {
@@ -406,20 +286,22 @@ pub fn moe_grouped_prep(
 ///    rows at once: `gu = indexed_matmul(x_flat,w_in,idx_flat)` -> swiglu -> `indexed_matmul(_,w_out,idx_flat)`.
 /// 7. Gate-weight, reshape to `[L,k,H]`, and reduce over `k` via TRANSPOSE-TO-LAST-AXIS (S3, since the GPU
 ///    executor only reduces the last axis): `[L,k,H] -> transpose [L,H,k] -> reduce(Sum,axis=2) -> [L,H]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a graph-ir builder method: the builder plus the op's operands and attributes in the op's own order; each is a distinct graph value or scalar the op's shape rule reads"
-)]
 pub fn moe_grouped(
     b: &Builder,
     x: Traced,
-    router_w: Traced,
-    w_in: Traced,
-    w_out: Traced,
-    n_experts: usize,
-    k: usize,
-    inter: usize,
+    weights: MoeWeights,
+    dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
+    let MoeWeights {
+        router_w,
+        w_in,
+        w_out,
+    } = weights;
+    let MoeDims {
+        n_experts,
+        k,
+        inter,
+    } = dims;
     let shape = b.aval(x)?.shape;
     let (h, l) = (shape[shape.len() - 1], shape[shape.len() - 2]);
     let xm = b.reshape(x, vec![l, h])?; // [L, H]

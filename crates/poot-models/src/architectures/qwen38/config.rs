@@ -127,14 +127,14 @@ pub(crate) struct Qwen4ExpParams {
     pub(super) vocab: usize,
     pub(super) width: usize,
     pub(super) max_positions: usize,
-    pub(super) kinds: Vec<LayerKind>,
+    pub(crate) kinds: Vec<LayerKind>,
     pub(super) attention: AttentionParams,
     pub(super) qsa: QsaParams,
     pub(super) gdn: GdnParams,
     pub(super) moe: MoeParams,
     pub(super) hyper: HyperParams,
     /// One per layer: the PLE block in front of it, for the layers the checkpoint names.
-    pub(super) ple: Vec<Option<PleParams>>,
+    pub(crate) ple: Vec<Option<PleParams>>,
     /// `indexer_compress_ratio`: the prefill granule, and the width of an indexer block.
     pub(super) ratio: NonZeroUsize,
     pub(super) head_required: bool,

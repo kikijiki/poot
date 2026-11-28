@@ -26,6 +26,8 @@
 //! - Warp-collective `Wmma*` statements are refused by name: their fragment layout is per target, not part of the
 //!   backend-neutral IR.
 
+use poot_tensor::float::{f16_to_f32, f32_to_e4m3fn, round_to_bf16, round_to_f16};
+
 use crate::{
     AtomicOp, BinOp, Body, COLLECTIVE_LANES, Constant, Fp8Format, IndexAxis, IntScalarOp, Local,
     MathOp, Operand, Place, ProjectionElem, Rvalue, Site, Statement, Terminator, Ty, UnOp,
@@ -941,7 +943,10 @@ impl Workgroup<'_> {
                 let Scalar::F32(value) = self.scalar_operand(lane, operand)? else {
                     return Err(Fault::IllTyped("fp8 encode reads an f32"));
                 };
-                Ok(Value::Scalar(Scalar::U32(fp8_encode(*format, value))))
+                let code = match format {
+                    Fp8Format::E4M3Fn => f32_to_e4m3fn(value),
+                };
+                Ok(Value::Scalar(Scalar::U32(u32::from(code))))
             }
             Rvalue::WorkgroupLocalRead { idx, array } => {
                 let index = self.index_operand(lane, idx)?;
@@ -1433,34 +1438,6 @@ fn compare_exchange_matches(old: Scalar, expected: Scalar) -> Result<bool, Fault
 
 // --- narrow floats and FP8 ----------------------------------------------------------------------
 
-/// The NaN a two-byte float holds for the f32 NaN `x`: its sign and the payload bits the type keeps (all but the
-/// low `dropped` bits), quiet. An f16 or bf16 cannot hold the rest, so no two-byte scalar carries them (POOT-1458:
-/// the exact `Narrow` of a widened f16 then never faults on a NaN, as on every device).
-fn two_byte_nan(x: f32, dropped: u32) -> f32 {
-    f32::from_bits((x.to_bits() & !dropped) | 0x0040_0000)
-}
-
-/// Round to the nearest `f16` (ties to even); overflow becomes infinity, a NaN [`two_byte_nan`].
-fn round_to_f16(x: f32) -> f32 {
-    if x.is_nan() {
-        return two_byte_nan(x, 0x1fff);
-    }
-    let magnitude = x.abs();
-    let rounded = if magnitude >= 65520.0 {
-        f32::INFINITY
-    } else if magnitude < f32::from_bits(0x3880_0000) {
-        // Subnormal range (below 2^-14): a fixed quantum of 2^-24.
-        let quantum = f32::from_bits(0x3380_0000);
-        (magnitude / quantum).round_ties_even() * quantum
-    } else {
-        // Normal range: 10 mantissa bits, so the quantum is 2^(exponent - 10).
-        let exponent = (magnitude.to_bits() >> 23) as i32 - 127;
-        let quantum = f32::from_bits(((exponent - 10 + 127) as u32) << 23);
-        (magnitude / quantum).round_ties_even() * quantum
-    };
-    rounded.copysign(x)
-}
-
 /// `value` as a value of the two-byte float `to`, when it is one: the f32 bits `to` drops are zero (for a NaN, so
 /// that the payload `to` keeps is still a NaN) and, for any other value, rounding to `to` leaves it unchanged.
 fn narrow(to: &Ty, value: f32) -> Result<Scalar, Fault> {
@@ -1498,69 +1475,11 @@ fn from_low_bits(to: &Ty, word: u32) -> Result<Scalar, Fault> {
     }
     match to {
         Ty::BF16 => Ok(Scalar::BF16(f32::from_bits(word << 16))),
-        Ty::F16 => {
-            let sign = (word & 0x8000) << 16;
-            let (exponent, mantissa) = ((word >> 10) & 0x1f, word & 0x03ff);
-            let value = match exponent {
-                0 => {
-                    f32::from_bits((mantissa as f32 * f32::from_bits(0x3380_0000)).to_bits() | sign)
-                }
-                0x1f => f32::from_bits(sign | 0x7f80_0000 | (mantissa << 13)),
-                _ => f32::from_bits(sign | ((exponent + 112) << 23) | (mantissa << 13)),
-            };
-            Ok(Scalar::F16(value))
-        }
+        // The high half is zero, checked above: the cast keeps the whole word.
+        Ty::F16 => Ok(Scalar::F16(f16_to_f32(word as u16))),
         _ => Err(Fault::IllTyped(
             "a low-bits reinterpretation targets f16 or bf16",
         )),
-    }
-}
-
-/// Round to the nearest `bfloat16` (ties to even); a NaN becomes [`two_byte_nan`].
-fn round_to_bf16(x: f32) -> f32 {
-    if x.is_nan() {
-        return two_byte_nan(x, 0xffff);
-    }
-    let bits = x.to_bits();
-    let round_up = 0x7fff + ((bits >> 16) & 1);
-    f32::from_bits(bits.wrapping_add(round_up) & 0xffff_0000)
-}
-
-/// The value of the non-negative E4M3FN code `code` (`0..=0x7e`).
-fn e4m3fn_magnitude(code: u8) -> f32 {
-    let exponent = i32::from(code >> 3);
-    let mantissa = f32::from(code & 7);
-    if exponent == 0 {
-        mantissa / 512.0
-    } else {
-        (1.0 + mantissa / 8.0) * 2.0f32.powi(exponent - 7)
-    }
-}
-
-/// Round to the nearest E4M3FN code (ties to even code), saturating at the largest finite value; NaN encodes
-/// as `0x7f`.
-fn fp8_encode(format: Fp8Format, value: f32) -> u32 {
-    match format {
-        Fp8Format::E4M3Fn => {
-            if value.is_nan() {
-                return 0x7f;
-            }
-            let magnitude = value.abs();
-            let mut code = 0u8;
-            for upper in 1u8..=0x7e {
-                let midpoint = (e4m3fn_magnitude(upper - 1) + e4m3fn_magnitude(upper)) * 0.5;
-                let take_upper = if upper % 2 == 0 {
-                    magnitude >= midpoint
-                } else {
-                    magnitude > midpoint
-                };
-                if take_upper {
-                    code = upper;
-                }
-            }
-            let sign = if value.is_sign_negative() { 0x80 } else { 0 };
-            u32::from(code | sign)
-        }
     }
 }
 
@@ -2155,39 +2074,30 @@ mod tests {
         }
     }
 
+    /// A cast to a two-byte float holds the value the format's codec rounds to. Mutation: make the `F16`
+    /// arm of `cast` keep the f32 value; the first row goes red.
     #[test]
     fn narrow_floats_round_to_nearest_even() {
-        // f16: 1 + 2^-11 is the tie between 1.0 and 1 + 2^-10; ties go to the even mantissa (1.0).
-        assert_eq!(round_to_f16(1.0 + 2.0f32.powi(-11)), 1.0);
+        let to = |ty: Ty, x: f32| match cast(&ty, Scalar::F32(x)) {
+            Ok(Scalar::F16(v) | Scalar::BF16(v)) => v,
+            other => panic!("an f32 casts to {ty:?}, got {other:?}"),
+        };
+        // f16: 1 + 3 * 2^-11 is a tie; it goes to the even mantissa above it.
         assert_eq!(
-            round_to_f16(1.0 + 3.0 * 2.0f32.powi(-11)),
+            to(Ty::F16, 1.0 + 3.0 * 2.0f32.powi(-11)),
             1.0 + 2.0f32.powi(-9)
         );
-        assert_eq!(round_to_f16(65504.0), 65504.0);
-        assert_eq!(round_to_f16(65520.0), f32::INFINITY);
+        assert_eq!(to(Ty::F16, 65520.0), f32::INFINITY);
+        // bf16: 1 + 3 * 2^-8 is a tie; it goes to the even mantissa above it.
         assert_eq!(
-            round_to_f16(2.0f32.powi(-24)),
-            2.0f32.powi(-24),
-            "smallest subnormal"
-        );
-        assert_eq!(
-            round_to_f16(2.0f32.powi(-25)),
-            0.0,
-            "half the smallest subnormal ties to zero"
-        );
-        assert_eq!(round_to_f16(-0.1), -0.099975586);
-        // bf16: 1 + 2^-8 is the tie between 1.0 and 1 + 2^-7.
-        assert_eq!(round_to_bf16(1.0 + 2.0f32.powi(-8)), 1.0);
-        assert_eq!(
-            round_to_bf16(1.0 + 3.0 * 2.0f32.powi(-8)),
+            to(Ty::BF16, 1.0 + 3.0 * 2.0f32.powi(-8)),
             1.0 + 2.0f32.powi(-6)
         );
-        assert_eq!(round_to_bf16(3.140625), 3.140625);
     }
 
     /// POOT-1458: a cast to a two-byte float of a NaN holds only what the type can: the sign and the payload bits
     /// it keeps, quiet. Widened back, the value is a NaN the exact `Narrow` accepts. Mutation: return `x` from
-    /// `round_to_f16`'s NaN branch; the cast keeps the low payload bit and this row goes red.
+    /// `poot_tensor::float::f32_to_f16`'s NaN branch; the cast keeps the low payload bit and this row goes red.
     #[test]
     fn a_two_byte_cast_of_a_nan_keeps_only_the_bits_the_type_holds() {
         let signalling = f32::from_bits(0xff80_0001);
@@ -2202,35 +2112,6 @@ mod tests {
         };
         assert_eq!(brain.to_bits(), 0x7fe1_0000);
         assert!(narrow(&Ty::BF16, brain).is_ok());
-    }
-
-    #[test]
-    fn e4m3fn_encode_rounds_every_finite_code_back_to_itself() {
-        for code in 0u32..=0xff {
-            if code & 0x7f == 0x7f {
-                continue;
-            }
-            let magnitude = e4m3fn_magnitude((code & 0x7f) as u8);
-            let value = if code & 0x80 == 0 {
-                magnitude
-            } else {
-                -magnitude
-            };
-            assert_eq!(
-                fp8_encode(Fp8Format::E4M3Fn, value),
-                code,
-                "0x{code:02x} = {value}"
-            );
-        }
-        // Landmarks.
-        assert_eq!(e4m3fn_magnitude(0x38), 1.0);
-        assert_eq!(e4m3fn_magnitude(0x7e), 448.0);
-        assert_eq!(e4m3fn_magnitude(0x01), 1.0 / 512.0);
-        // Saturation, NaN, and the tie between 0x38 (1.0) and 0x39 (1.125) going to the even code.
-        assert_eq!(fp8_encode(Fp8Format::E4M3Fn, 1.0e9), 0x7e);
-        assert_eq!(fp8_encode(Fp8Format::E4M3Fn, f32::INFINITY), 0x7e);
-        assert_eq!(fp8_encode(Fp8Format::E4M3Fn, f32::NAN), 0x7f);
-        assert_eq!(fp8_encode(Fp8Format::E4M3Fn, 1.0625), 0x38);
     }
 
     /// `out[i] = Narrow(to, input[i])` for one lane per element, a scheduling boundary between the read and the

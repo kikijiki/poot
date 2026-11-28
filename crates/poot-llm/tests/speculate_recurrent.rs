@@ -29,8 +29,7 @@ use poot_executor::{
 use poot_graph_ir::{BinOp, Builder, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
-    staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
-    staged::TargetSet, staged::compile_staged,
+    staged::ExpertPlacement, staged::StagedProgram, staged::TargetSet,
 };
 use poot_llm::Sampler;
 use poot_llm::driver::block_table::BLOCK_SIZE;
@@ -125,7 +124,9 @@ fn options(draft: DraftPolicy) -> DriverOptions {
     let compile = CompileOptions::new(CompileLimits::STANDARD)
         .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
     DriverOptions {
-        kv_dtype: None,
+        // The host replay's oracle rows trace the f32 cache; a hybrid family's attention layers would otherwise
+        // keep the engine's f16 one (POOT-1648).
+        kv_dtype: Some(poot_models::model::KvDtype::F32),
         prefill: compile.clone(),
         decode: compile,
         capacity: nz(CAPACITY),
@@ -643,6 +644,21 @@ fn serve(
     Served { tokens, rounds }
 }
 
+/// The host replay's oracle rows evaluate f32 contractions and trace an f32 cache; `driver` reports the policy it
+/// resolved, so a moved default fails here by name (POOT-1648).
+fn assert_runs_the_oracles_program<S: State>(driver: &Driver<S>) {
+    assert_eq!(
+        driver.matmul_precision(),
+        poot_graph_ir::MatmulPrecision::Exact,
+        "the host replay's oracle rows evaluate f32 contractions"
+    );
+    assert_eq!(
+        driver.kv_dtype(),
+        poot_models::model::KvDtype::F32,
+        "the host replay's oracle rows trace an f32 cache"
+    );
+}
+
 /// A driver for `family`'s fixture on `backend`, or `None` when the device is unavailable.
 fn device_driver(
     handle: &Arc<ModelHandle>,
@@ -770,16 +786,24 @@ fn greedy_prompt_lookup_equals_off_on_mamba2_ptx() {
 struct ProbeShared {
     /// The first executable the driver loaded: the target's.
     exe: Option<ExecutableId>,
-    /// The recurrent values to read before the next step, by state name and aval.
-    armed: Vec<(String, TensorType)>,
+    /// The values to read before the next step.
+    armed: Vec<ProbedState>,
     /// What the last armed read returned, in the order it was armed.
     read: Vec<HostTensor>,
     entries: HashMap<String, EntryId>,
 }
 
+/// One carried value a probe reads, as the driver's entries declare it.
+#[derive(Clone)]
+struct ProbedState {
+    name: String,
+    aval: TensorType,
+    role: StateRole,
+}
+
 /// An executor that reads carried state on request. Executor state has no read accessor; the test adds
 /// an entry per state value whose program is the identity over it (a state input aliased to itself,
-/// returned as the output), shares its buffer by name and aval with the driver's entries, and steps
+/// returned as the output), shares its buffer by name, aval and role with the driver's entries, and steps
 /// it. The read happens before the next step the driver issues, so it sees the state the step before
 /// left.
 struct Probed {
@@ -791,27 +815,29 @@ impl Probed {
     fn probe_entry(
         &mut self,
         exe: ExecutableId,
-        name: &str,
-        aval: &TensorType,
+        probed: &ProbedState,
     ) -> Result<EntryId, ExecError> {
+        let name = probed.name.as_str();
         if let Some(&entry) = self.shared.borrow().entries.get(name) {
             return Ok(entry);
         }
         let b = Builder::for_tests();
         let state = b
-            .state_input(name, aval.clone(), StateRole::Recurrent)
+            .state_input(name, probed.aval.clone(), probed.role)
             .unwrap();
         let graph = b
             .finish(poot_graph_ir::Outputs::new(state).with_state(&[(state, state)]))
             .unwrap();
-        let partition = Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        };
         let options = CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact);
-        let program = compile_staged(&graph, &self.inner.target_set(), &partition, &options)
-            .unwrap_or_else(|e| panic!("the probe of {name} compiles: {e}"));
+        let program = poot_graph_plan::test_support::compile_on(
+            &graph,
+            &self.inner.target_set(),
+            DeviceId(0),
+            ExpertPlacement::AllResident,
+            &options,
+        )
+        .unwrap_or_else(|e| panic!("the probe of {name} compiles: {e}"));
         let entry = self.inner.add_entry(exe, &program)?;
         self.shared
             .borrow_mut()
@@ -827,8 +853,8 @@ impl Probed {
         let armed = std::mem::take(&mut self.shared.borrow_mut().armed);
         if !armed.is_empty() && self.shared.borrow().exe == Some(exe) {
             let mut read = Vec::with_capacity(armed.len());
-            for (name, aval) in &armed {
-                let probe = self.probe_entry(exe, name, aval)?;
+            for probed in &armed {
+                let probe = self.probe_entry(exe, probed)?;
                 let mut outputs = self
                     .inner
                     .step(exe, probe, &StepInputs::new(), &mut NoSync)?;
@@ -927,7 +953,7 @@ impl Executor for Probed {
 struct Probing<S: State = Unprepared> {
     driver: Driver<S>,
     shared: Rc<RefCell<ProbeShared>>,
-    schema: Vec<(String, TensorType)>,
+    schema: Vec<ProbedState>,
 }
 
 impl Probing<Unprepared> {
@@ -963,13 +989,8 @@ impl<S: State> Probing<S> {
 }
 
 /// The values of `family`'s decode program over `kv` a probe reads: its recurrent state, or under a
-/// hidden-state carry of `hidden` positions the carry itself. Name and aval, as the driver's entries
-/// declare them.
-fn probe_schema(
-    family: FamilyKey,
-    kv: KvLayout,
-    hidden: Option<NonZeroUsize>,
-) -> Vec<(String, TensorType)> {
+/// hidden-state carry of `hidden` positions the carry itself, as the driver's entries declare them.
+fn probe_schema(family: FamilyKey, kv: KvLayout, hidden: Option<NonZeroUsize>) -> Vec<ProbedState> {
     let fixture = poot_models::test_support::family_fixtures::base(entry(family).family);
     let model = (entry(family).build)(&fixture.raw(), &fixture.store).unwrap();
     let graph = model
@@ -993,12 +1014,14 @@ fn probe_schema(
         .filter(|pair| pair.role == role)
         .map(|pair| {
             let meta = graph.meta(pair.input);
-            (
-                meta.name()
+            ProbedState {
+                name: meta
+                    .name()
                     .expect("a state input carries its name")
                     .into_owned(),
-                meta.aval.clone(),
-            )
+                aval: meta.aval.clone(),
+                role: pair.role,
+            }
         })
         .collect()
 }
@@ -1176,7 +1199,9 @@ fn assert_partial_accept_replays_the_kept_prefix(
         expected.len(),
         "every recurrent value is compared"
     );
-    for ((name, _), (got, want)) in speculating.schema.iter().zip(state.iter().zip(&expected)) {
+    for (ProbedState { name, .. }, (got, want)) in
+        speculating.schema.iter().zip(state.iter().zip(&expected))
+    {
         assert_eq!(got, want, "recurrent state {name} after restore and replay");
     }
 }
@@ -1351,7 +1376,7 @@ fn assert_a_partial_row_leaves_a_full_accept_row_alone(
         let alone = decode_rows(&mut solo.driver, &[solo_row0]);
         // What each step read is the state the round before left.
         let (together, apart) = (batch.read(), solo.read());
-        for ((name, _), (got, want)) in batch
+        for (ProbedState { name, .. }, (got, want)) in batch
             .schema
             .iter()
             .zip(first_slot(&together).into_iter().zip(first_slot(&apart)))
@@ -1382,7 +1407,7 @@ fn assert_a_partial_row_leaves_a_full_accept_row_alone(
     decode_rows(&mut batch.driver, &[batch_row0, batch_row1]);
     decode_rows(&mut solo.driver, &[solo_row0]);
     let (together, apart) = (batch.read(), solo.read());
-    for ((name, _), (got, want)) in batch
+    for (ProbedState { name, .. }, (got, want)) in batch
         .schema
         .iter()
         .zip(first_slot(&together).into_iter().zip(first_slot(&apart)))
@@ -1594,15 +1619,16 @@ fn assert_sampled_lookup_matches_the_host_replay(
         return;
     };
     let mut driver = driver.serve(Layout::Contiguous);
+    assert_runs_the_oracles_program(&driver);
     let (reference, restoring) = sampled_reference(family, &SAMPLED_PROMPT, NEW_TOKENS, SEED);
     assert!(
         restoring > 0,
         "the replay has no round that restores: the prompt proves nothing"
     );
     let mut sampler = Sampler::new(1.0, 0, 1.0, SEED);
-    let heads = [Head::Sample(
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
-    )];
+    let heads = [Head::Sample(poot_blocks::sampling::SampleSpec::draw(
+        poot_graph_ir::op::SampleRule::Gumbel,
+    ))];
     let served = serve(
         &mut driver,
         &SAMPLED_PROMPT,

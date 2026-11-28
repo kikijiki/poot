@@ -909,13 +909,11 @@ fn a_sharded_adapted_qwen2_with_alternating_rows_equals_the_full_adapted_graph()
     let with_lora = options().with_lora(lora);
 
     let program = compile(&graph, &mapped.map, &with_lora).expect("the adapted graph shards");
-    let single = compile_staged(
+    let single = poot_graph_plan::test_support::compile_on(
         &graph,
         &two_gpus(Backend::Nvptx),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        DeviceId(0),
+        ExpertPlacement::AllResident,
         &with_lora,
     )
     .expect("the adapted graph compiles whole");

@@ -1,10 +1,10 @@
 //! ArgTopK, top-k gate, MoE dense/sparse/grouped references.
 
 use crate::{EvalOptions, Value, eval};
+use poot_blocks::moe::top_k_gate;
 use poot_graph_ir::ValueId;
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::op::{BinOp, RedOp};
-use poot_graph_ir::ops::top_k_gate;
 use poot_graph_ir::types::TensorType;
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
@@ -228,7 +228,7 @@ fn top_k_gate_composition_matches_sort_reference() {
 fn moe_matches_reference() {
     // A tiny MoE (E=3, top_k=2, hidden=2, inter=2) on one token vs an independent reference. Tests the dense form directly
     // (`moe` dispatches L=1 to the sparse path, covered by moe_sparse_matches_dense).
-    use poot_graph_ir::ops::moe_dense;
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense};
     let (e, k, h, i, l) = (3usize, 2usize, 2usize, 2usize, 1usize);
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![1, l, h])).unwrap();
@@ -237,7 +237,21 @@ fn moe_matches_reference() {
         .constant("w_in", TensorType::f32(vec![e, h, 2 * i]))
         .unwrap();
     let w_out = b.constant("w_out", TensorType::f32(vec![e, i, h])).unwrap();
-    let out = moe_dense(&b, x, router, w_in, w_out, e, k, i).unwrap();
+    let out = moe_dense(
+        &b,
+        x,
+        MoeWeights {
+            router_w: router,
+            w_in,
+            w_out,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let (xi, ri, wii, woi) = (x.id(), router.id(), w_in.id(), w_out.id());
     let g = b.finish(out).unwrap();
 
@@ -302,7 +316,7 @@ fn moe_matches_reference() {
 fn moe_sparse_matches_dense() {
     // card 034 slice 2: the sparse decode MoE (only the k selected experts) must match the dense `moe` (all E experts,
     // zero outside the top-k) for one token. Distinct router logits; ties are covered by the deterministic table below.
-    use poot_graph_ir::ops::{moe_dense, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_sparse};
     let (e, k, h, i) = (5usize, 2usize, 4usize, 3usize);
     // shared weights, bound by const name into both graphs.
     let mut data: HashMap<String, Vec<f32>> = HashMap::new();
@@ -336,7 +350,21 @@ fn moe_sparse_matches_dense() {
     let wod = bd
         .constant("w_out", TensorType::f32(vec![e, i, h]))
         .unwrap();
-    let dense_out = moe_dense(&bd, xd, rd, wid, wod, e, k, i).unwrap();
+    let dense_out = moe_dense(
+        &bd,
+        xd,
+        MoeWeights {
+            router_w: rd,
+            w_in: wid,
+            w_out: wod,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let gd = bd.finish(dense_out).unwrap();
     let dense = eval(&gd, &bind_by_name(&gd), EvalOptions::default())
         .unwrap()
@@ -353,7 +381,21 @@ fn moe_sparse_matches_dense() {
     let wos = bs
         .constant("w_out", TensorType::f32(vec![e, i, h]))
         .unwrap();
-    let sparse_out = moe_sparse(&bs, xs, rs, wis, wos, e, k, i).unwrap();
+    let sparse_out = moe_sparse(
+        &bs,
+        xs,
+        MoeWeights {
+            router_w: rs,
+            w_in: wis,
+            w_out: wos,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let gs = bs.finish(sparse_out).unwrap();
     let sparse = eval(&gs, &bind_by_name(&gs), EvalOptions::default())
         .unwrap()
@@ -371,8 +413,8 @@ fn moe_grouped_matches_dense() {
     // the dense `moe` for L>1 tokens, as `moe_sparse_matches_dense` does for L=1. E=8, k=2, L=4 exercises the leading-dim
     // batching (rank[L,E], ArgTopK[L,k], gate-selection one-hot, flatten to M=L*k). Distinct router logits; the
     // deterministic table below covers tied routes.
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_grouped};
     use poot_graph_ir::op::OpKind;
-    use poot_graph_ir::ops::{moe_dense, moe_grouped};
     let (l, e, k, h, i) = (4usize, 8usize, 2usize, 4usize, 3usize);
 
     // shared weights, bound by const name into both graphs (same convention as moe_sparse_matches_dense).
@@ -407,7 +449,21 @@ fn moe_grouped_matches_dense() {
     let wod = bd
         .constant("w_out", TensorType::f32(vec![e, i, h]))
         .unwrap();
-    let dense_out = moe_dense(&bd, xd, rd, wid, wod, e, k, i).unwrap();
+    let dense_out = moe_dense(
+        &bd,
+        xd,
+        MoeWeights {
+            router_w: rd,
+            w_in: wid,
+            w_out: wod,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let gd = bd.finish(dense_out).unwrap();
     let dense = eval(&gd, &bind_by_name(&gd), EvalOptions::default())
         .unwrap()
@@ -424,7 +480,21 @@ fn moe_grouped_matches_dense() {
     let wog = bg
         .constant("w_out", TensorType::f32(vec![e, i, h]))
         .unwrap();
-    let grouped_out = moe_grouped(&bg, xg, rg, wig, wog, e, k, i).unwrap();
+    let grouped_out = moe_grouped(
+        &bg,
+        xg,
+        MoeWeights {
+            router_w: rg,
+            w_in: wig,
+            w_out: wog,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let gg = bg.finish(grouped_out).unwrap();
     let grouped = eval(&gg, &bind_by_name(&gg), EvalOptions::default())
         .unwrap()
@@ -463,7 +533,7 @@ enum RouteKind {
 }
 
 fn eval_tied_route(route: RouteKind, scores: &[f32], k: usize, w_in: &[f32], w_out: &[f32]) -> f32 {
-    use poot_graph_ir::ops::{moe_dense, moe_grouped, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_grouped, moe_sparse};
 
     let e = scores.len();
     let b = Builder::for_tests();
@@ -488,9 +558,51 @@ fn eval_tied_route(route: RouteKind, scores: &[f32], k: usize, w_in: &[f32], w_o
         HostTensor::f32(vec![e, 1, 1], w_out.to_vec()),
     );
     let out = match route {
-        RouteKind::Dense => moe_dense(&b, x, router, wi, wo, e, k, 1).unwrap(),
-        RouteKind::Sparse => moe_sparse(&b, x, router, wi, wo, e, k, 1).unwrap(),
-        RouteKind::Grouped => moe_grouped(&b, x, router, wi, wo, e, k, 1).unwrap(),
+        RouteKind::Dense => moe_dense(
+            &b,
+            x,
+            MoeWeights {
+                router_w: router,
+                w_in: wi,
+                w_out: wo,
+            },
+            MoeDims {
+                n_experts: e,
+                k,
+                inter: 1,
+            },
+        )
+        .unwrap(),
+        RouteKind::Sparse => moe_sparse(
+            &b,
+            x,
+            MoeWeights {
+                router_w: router,
+                w_in: wi,
+                w_out: wo,
+            },
+            MoeDims {
+                n_experts: e,
+                k,
+                inter: 1,
+            },
+        )
+        .unwrap(),
+        RouteKind::Grouped => moe_grouped(
+            &b,
+            x,
+            MoeWeights {
+                router_w: router,
+                w_in: wi,
+                w_out: wo,
+            },
+            MoeDims {
+                n_experts: e,
+                k,
+                inter: 1,
+            },
+        )
+        .unwrap(),
     };
     let graph = b.finish(out).unwrap();
     let inputs = graph
@@ -738,7 +850,7 @@ fn deterministic_moe_routes_match_stable_sort_table() {
         let xm = b.constant("x", TensorType::f32(vec![1, 1])).unwrap();
         let logits = b.constant("scores", TensorType::f32(vec![1, 5])).unwrap();
         let (_, ids, weights) =
-            poot_graph_ir::ops::moe_grouped_prep(&b, xm, logits, 5, case.k).unwrap();
+            poot_blocks::moe::moe_grouped_prep(&b, xm, logits, 5, case.k).unwrap();
         let route = b
             .concat(0, &[b.cast(ids, DType::F32).unwrap(), weights])
             .unwrap();

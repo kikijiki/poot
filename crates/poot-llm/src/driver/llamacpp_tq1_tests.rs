@@ -40,6 +40,11 @@
 //! every engine. Each gate holds the worst measurement with room: 30% on the mean KL of [`GATE`], a factor of
 //! four on [`F16_GATE`], which the control exceeds by four orders of magnitude.
 //!
+//! Configuration (POOT-1648): every device row here runs the production program, [`TeacherForced::new`]: the
+//! default `MatmulPrecision::Narrow` and f16 cache, as the `IQ1` rows do (`llamacpp_iq1_tests`). The f16-copy rows
+//! remove the reference's quantized activations; they do not claim exact arithmetic, and the reference they are held
+//! to rounds its activations and its cache to f16 as well.
+//!
 //! Mutation: move the second segment of `TQ1_0`'s codes in `blocks/lattice.rs` from element 160 to element 128; the
 //! f16 rows go red.
 

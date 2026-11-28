@@ -1,13 +1,14 @@
 //! The causal depthwise convolution over the token axis with a carried input window: the short
 //! conv in front of a Mamba2 mixer, and any other depthwise causal conv a family needs.
 //!
-//! The component is the graph op [`ops::causal_conv1d_windowed`] over a window `[rows,
+//! The component is the graph op [`causal_conv1d_windowed`] over a window `[rows,
 //! (K-1) * dilation, C]` that the step carries as recurrent state (the previous inputs, oldest
 //! first), so a chunk of tokens continues the previous chunk exactly and one token is a decode
 //! step: one body for every phase, and no zero pad after the first chunk. The kernel is stored as
 //! PyTorch stores a depthwise `nn.Conv1d`, `[C, 1, K]`, or as a GGUF stores it, `[C, K]`.
 
-use poot_graph_ir::{BinOp, Builder, Traced, ops};
+use poot_blocks::conv::causal_conv1d_windowed;
+use poot_graph_ir::{BinOp, Builder, Traced};
 use poot_tensor::DType;
 use poot_weights::{WeightId, WeightMap};
 
@@ -105,8 +106,7 @@ pub fn causal_conv(
         b.reshape(w.kernel.declare_f32(b)?, vec![p.channels, p.kernel])?,
         vec![1, 0],
     )?;
-    let (out, next) =
-        ops::causal_conv1d_windowed(b, x, taps, window.current(), p.kernel, p.dilation)?;
+    let (out, next) = causal_conv1d_windowed(b, x, taps, window.current(), p.kernel, p.dilation)?;
     step.carry_recurrent(b, window, next)?;
     match &w.bias {
         Some(bias) => {

@@ -20,11 +20,7 @@ use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{
     ForwardSlotMap, Graph, Slot, SlotKey, StateRole, Storage, ValueId, ValueTable,
 };
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_models::model::{KV_BLOCK, LogitRows, StepShape, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, paged_step, step};
 use poot_quant::StoredBytes;
@@ -36,13 +32,9 @@ use poot_wgpu_device::device::WgpuDevice;
 /// Compile `g` for `target` through the executor contract's one staged program.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
     let g = g.clone();
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
@@ -215,11 +207,9 @@ fn run_once_contract_v(
 /// A graph whose sole output IS one named state value, for reading a carried state buffer back through
 /// a real step output (same pattern as `wgpu_executor_contract.rs`'s `state_probe_graph` - no `read_state`
 /// accessor exists).
-fn state_probe_graph(name: &str, aval: poot_graph_ir::TensorType) -> Graph {
+fn state_probe_graph(name: &str, aval: poot_graph_ir::TensorType, role: StateRole) -> Graph {
     let b = poot_graph_ir::Builder::for_tests();
-    let state = b
-        .state_input(name, aval, poot_graph_ir::StateRole::Recurrent)
-        .unwrap();
+    let state = b.state_input(name, aval, role).unwrap();
     b.finish(poot_graph_ir::Outputs::new(state).with_state(&[(state, state)]))
         .unwrap()
 }
@@ -649,7 +639,8 @@ fn assert_paged_prefill_matches_contiguous(blocks: &[usize], n: usize, pool_bloc
     for (i, (si, so)) in pools(&g_paged).into_iter().enumerate() {
         let cpu = env_p[so].as_ref().unwrap();
         let name = g_paged.meta(si).name().expect("named state").into_owned();
-        let probe = state_probe_graph(&name, g_paged.aval(si).clone());
+        let role = g_paged.state_role(si).expect("a state input has a role");
+        let probe = state_probe_graph(&name, g_paged.aval(si).clone(), role);
         let probe_entry = exec.add_entry(exe, &staged(&probe, target)).unwrap();
         let got = f32_bytes(
             &exec

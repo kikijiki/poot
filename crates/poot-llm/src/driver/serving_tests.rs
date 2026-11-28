@@ -148,8 +148,7 @@ fn rows_and_heads_are_four_entries_that_serve_every_composition() {
         ..RigOptions::default()
     });
     let rows = [nz(1), nz(2)];
-    let greedy =
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy);
+    let greedy = poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy);
     let heads = [Head::GREEDY, Head::Sample(greedy.with_logprobs(0))];
     let mut rig = rig
         .prepare(&shapes(pool(8, 3), &rows, &heads, &[]))
@@ -2041,8 +2040,7 @@ fn beam_refuses_an_overflowing_max_new_and_an_out_of_vocab_id() {
 #[test]
 fn a_dropped_draw_makes_the_next_adjusted_step_seed_the_history_row_again() {
     let adjusted = Head::Sample(
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy)
-            .adjusted(),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy).adjusted(),
     );
     let mut rig = paged_rig(RigOptions::default())
         .prepare(&shapes(pool(8, 2), &[nz(1)], &[adjusted], &[]))
@@ -2074,10 +2072,9 @@ fn a_dropped_draw_makes_the_next_adjusted_step_seed_the_history_row_again() {
 
 /// The head specs the sampling rows below use: the argmax with the penalties, bias and mask applied on
 /// the device, and the same with two alternatives per token.
-fn adjusted_heads() -> (poot_graph_ir::ops::sampling::SampleSpec, [Head; 2]) {
+fn adjusted_heads() -> (poot_blocks::sampling::SampleSpec, [Head; 2]) {
     let adjusted =
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy)
-            .adjusted();
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy).adjusted();
     (
         adjusted,
         [
@@ -2190,8 +2187,7 @@ fn a_request_without_logprobs_or_full_logits_reads_no_full_logits_buffer() {
 #[test]
 fn a_guided_row_builds_its_mask_while_the_forward_pass_runs() {
     let guided = Head::Sample(
-        poot_graph_ir::ops::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy)
-            .guided(),
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy).guided(),
     );
     // The logits head is prepared too: the mutation needs somewhere to send the row.
     let mut rig = paged_rig(RigOptions::default())

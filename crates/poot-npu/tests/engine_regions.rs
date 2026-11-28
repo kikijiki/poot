@@ -3,10 +3,7 @@
 //! with an NPU target; there is no NPU in this process, so no row claims execution (the device lanes' rows do).
 //! Model-free.
 
-use poot_graph_plan::{
-    CompileOptions, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::TargetSet, staged::compile_staged,
-};
+use poot_graph_plan::CompileOptions;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::BufferRole;
 use poot_target::Queried;
@@ -225,13 +222,9 @@ mod aie_engine {
                 .unwrap();
         }
         let weights = weights.build();
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &g,
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &CompileOptions {
                 npu: Some(npu_lowering()),
                 ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
@@ -600,13 +593,9 @@ mod vpu_engine {
                 .unwrap();
         }
         let weights = weights.build();
-        let program = compile_staged(
+        let program = poot_graph_plan::test_support::compile_single(
             &g,
-            &TargetSet::single(DeviceId(0), engine.device().target()),
-            &Partition {
-                experts: ExpertPlacement::AllResident,
-                devices: DevicePlacement::Single(DeviceId(0)),
-            },
+            engine.device().target(),
             &CompileOptions {
                 npu: Some(npu_lowering()),
                 ..CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)

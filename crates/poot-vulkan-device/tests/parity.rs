@@ -108,7 +108,7 @@ fn narrowed_projections_match_the_declared_oracle_on_vulkan() {
 /// projection and a head over BF16 tables) at one row (the decode GEMV) and at 64 (the tiled schedules), compiled
 /// with the narrowing declared, match the CPU oracle of the declared graph: the weight the device stages is the one
 /// the oracle rounds, whichever schedule reads it.
-/// Mutation: in `Bf16Equation::WeightMatMul` (poot-eval) read the weight unrounded; the oracle skips the weight's
+/// Mutation: in `walk::evaluate_bf16_weight_matmul` (poot-eval) read the weight unrounded; the oracle skips the weight's
 /// rounding and the subnormal fixture goes red.
 #[test]
 fn a_narrowed_bf16_weight_matches_the_declared_oracle_on_vulkan() {
@@ -176,10 +176,10 @@ fn declared_attention_precision_matches_the_oracle_on_vulkan() {
 }
 
 /// Card 736: the ALiBi attention BLOOM and MPT trace (`alibi_mask_from_pos` over a
-/// `ComputedConst::AlibiSlopes` of 6 heads, decode at three positions and a 4-token prefill), compiled for
+/// the `AlibiSlopes` constant of 6 heads, decode at three positions and a 4-token prefill), compiled for
 /// raw Vulkan, matches `eval(g)` at every replayed step (ADR-0101 tier 1) AND an f64 reference that writes the
 /// published slopes out as literals (tier 2), so a slope formula both the oracle and the device read from
-/// the same constant cannot hide. Mutation: in `ComputedConst::tensor` return zero slopes (or drop the
+/// the same constant cannot hide. Mutation: in `AlibiSlopes`'s `values` (poot-blocks) return zero slopes (or drop the
 /// odd-index series of the second half); the reference comparison goes red.
 #[test]
 fn alibi_slopes_attention_matches_the_oracle_and_the_reference_on_vulkan() {
@@ -446,13 +446,13 @@ fn packed_decode_gemv_matches_llama_cpp_dequantisation_on_real_blocks_on_vulkan(
 /// The chunked Gated-DeltaNet prefill (many small chained dependent dispatches in one recorded program: a Hillis-Steele chunked decay scan, a tiled
 /// key-head repeat `hv -> hv % h_k`) over two calls that carry one recurrent state, so the second call
 /// starts from a nonzero state and both state-dependent cross terms are exercised. Each call equals
-/// the oracle of the chunked graph, and equals the sequential `gated_delta_net_decode` recurrence run
+/// the oracle of the chunked graph, and equals the sequential `delta_rule_step` recurrence run
 /// token by token on the CPU oracle (state threaded across the two calls), which the chunked algebra
 /// must reproduce.
 #[test]
 fn chunked_gdn_prefill_matches_the_sequential_recurrence_on_vulkan() {
+    use poot_blocks::recurrence::delta_rule_step;
     use poot_executor_parity::gdn::{D, GdnInputs, H_K, H_V, LEN};
-    use poot_graph_ir::ops::gated_delta_net_decode;
     use poot_graph_ir::{Builder, StateRole, TensorType};
 
     let Some((mut exec, target)) = vulkan() else {
@@ -478,7 +478,7 @@ fn chunked_gdn_prefill_matches_the_sequential_recurrence_on_vulkan() {
             StateRole::Recurrent,
         )
         .unwrap();
-    let (out, state_out) = gated_delta_net_decode(&b, q, k, v, g, beta, state).unwrap();
+    let (out, state_out) = delta_rule_step(&b, q, k, v, g, beta, state).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(state, state_out)]))
         .unwrap();

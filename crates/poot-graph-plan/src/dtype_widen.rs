@@ -139,8 +139,7 @@ fn packed_bf16_reader(op: &OpKind, position: usize) -> bool {
 ///
 /// Holding here is necessary but not sufficient for a narrow const to be safe: it is only safe on a
 /// lane that stores packed BF16, which is the typed value walk on each backend that has one - wgpu's,
-/// and ROCm's since card 450 ROCm. Every other wgpu entry point rejects a BF16 value through
-/// `crate::validate_wgpu_tensor_execution`.
+/// and ROCm's since card 450 ROCm.
 pub fn bf16_const_feeds_only_packed_readers(g: &Graph, views: &Views, id: ValueId) -> bool {
     if g.liveness_roots().any(|root| root == id) {
         return false;

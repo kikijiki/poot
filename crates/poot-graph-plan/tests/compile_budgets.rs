@@ -12,8 +12,9 @@ use poot_graph_ir::{
 };
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_graph_plan::{
-    Capability, CompileError, CompileLimits, CompileOptions, ExpansionError, GraphResource,
-    KernelChoice, LegalizeError, PlanError, Target, compile, legalize, plan_eqn_choice,
+    AdmissionError, Capability, CompileError, CompileLimits, CompileOptions, ExpansionError,
+    GraphResource, KernelChoice, LegalizeError, PlanError, Target, compile, legalize,
+    plan_eqn_choice,
 };
 use poot_kernelgen::{BodyLimits, BodyResource, BodyStage, KernelGenError, KernelRequest};
 use poot_target::Backend;
@@ -57,7 +58,10 @@ fn body_limits(instructions: usize, locals: usize) -> CompileLimits {
 
 fn expansion(result: Result<impl std::fmt::Debug, CompileError>, what: &str) -> ExpansionError {
     match result {
-        Err(CompileError::Expansion(error)) => *error,
+        Err(CompileError::Admission(error)) => match *error {
+            AdmissionError::Expansion(error) => error,
+            other => panic!("{what}: expected an expansion refusal, got {other:?}"),
+        },
         Err(CompileError::Legalize(error)) => match *error {
             LegalizeError::Expansion(error) => error,
             other => panic!("{what}: expected an expansion refusal, got {other:?}"),

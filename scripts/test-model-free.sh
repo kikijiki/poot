@@ -49,6 +49,7 @@ readonly test_targets=(--lib --bins --tests)
 
 readonly gate_policy=(
   "poot-bench-runner|isolated|host-only tests, run by just test-bench-runner: a binary with no library target, which the lane's --lib selection rejects"
+  "poot-blocks|host|"
   "poot-codegen|host|"
   "poot-eval|host|"
   "poot-executor|host|"
@@ -67,6 +68,7 @@ readonly gate_policy=(
   "poot-llm|reviewed|"
   "poot-load|reviewed|"
   "poot-models|reviewed|"
+  "poot-model-rows|host|"
   "poot-orchestrator|host|"
   "poot-build-identity|host|"
   "poot-profile|host|"

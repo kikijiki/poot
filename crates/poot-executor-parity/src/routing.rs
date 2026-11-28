@@ -5,6 +5,7 @@
 //! inverse of a rank permutation; a stable descending sort), so a row can assert the selection
 //! itself and not only agreement with `eval`.
 
+use poot_blocks::moe::top_k_gate;
 use poot_eval::test_support::StepFixture;
 use poot_graph_ir::{Builder, ExpertGrouping, Graph, TensorType, ops};
 use poot_tensor::HostTensor;
@@ -138,7 +139,7 @@ fn tie_case(name: &'static str, rows: &[[f32; 5]], k: usize) -> TieCase {
         .cast(b.arg_top_k(rank, k).unwrap(), poot_tensor::DType::F32)
         .unwrap();
     let mask = ops::top_k_keep_mask(&b, rank, k).unwrap();
-    let gate = ops::top_k_gate(&b, scores_in, k).unwrap();
+    let gate = top_k_gate(&b, scores_in, k).unwrap();
     let out = b.concat(1, &[ids, mask, gate]).unwrap();
     let graph = b.finish(out).unwrap();
     TieCase {

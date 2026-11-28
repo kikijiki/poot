@@ -7,10 +7,10 @@ use std::num::NonZeroU32;
 
 use poot_tensor::HostTensor;
 
+use crate::computed_table::TableConst;
 use crate::error::GraphValidationError;
 use crate::op::OpKind;
 use crate::range::{IndexRange, ValueBound};
-use crate::rope_table::{self, RopeSpec, RopeTable};
 use crate::types::{DType, Operands, Scalar, TensorType};
 use crate::weight_ref::WeightRef;
 
@@ -598,29 +598,8 @@ pub enum ComputedConst {
         /// The element dtype, F32 or I32.
         dtype: DType,
     },
-    /// One table of a RoPE pair, shape `[positions, spec.dim()]`, from
-    /// [`crate::rope_table::rope_tables`]. `positions` is the entry's capacity, not the model's
-    /// maximum context.
-    Rope {
-        /// Which of the pair this constant is.
-        table: RopeTable,
-        /// The number of rows: the highest position the table serves, plus one.
-        positions: u32,
-        /// The rotary width, base and scaling the table derives from.
-        spec: RopeSpec,
-    },
-    /// The ALiBi (Press et al.) per-head slopes of a model with `heads` attention heads, shape
-    /// `[heads]`: `2^(-8 (i + 1) / n)` for `n` the largest power of two not above `heads`, then the
-    /// odd-indexed slopes of the `2n` series for the remaining heads (BLOOM's and MPT's rule).
-    AlibiSlopes {
-        /// The model's attention head count.
-        heads: usize,
-    },
-}
-
-fn alibi_series(n: usize) -> impl Iterator<Item = f32> {
-    let start = 2f32.powf(-8.0 / n as f32);
-    (0..n).map(move |i| start.powi(i as i32 + 1))
+    /// A table the block that binds it defines ([`crate::ConstTable`]), F32.
+    Table(TableConst),
 }
 
 impl ComputedConst {
@@ -628,7 +607,7 @@ impl ComputedConst {
     pub fn dtype(self) -> DType {
         match self {
             ComputedConst::Iota { dtype, .. } => dtype,
-            ComputedConst::Rope { .. } | ComputedConst::AlibiSlopes { .. } => DType::F32,
+            ComputedConst::Table(_) => DType::F32,
         }
     }
 
@@ -663,44 +642,15 @@ impl ComputedConst {
     fn values_f32(self) -> Vec<f32> {
         match self {
             ComputedConst::Iota { len, .. } => (0..len).map(|i| i as f32).collect(),
-            ComputedConst::Rope {
-                table,
-                positions,
-                spec,
-            } => {
-                let tables = rope_table::rope_tables(
-                    spec.dim(),
-                    positions as usize,
-                    spec.theta(),
-                    &spec.flavor(),
-                    None,
-                );
-                match table {
-                    RopeTable::Cos => tables.cos,
-                    RopeTable::Sin => tables.sin,
-                }
-            }
-            ComputedConst::AlibiSlopes { heads } => {
-                if heads == 0 {
-                    return Vec::new();
-                }
-                let below = if heads.is_power_of_two() {
-                    heads
-                } else {
-                    heads.next_power_of_two() / 2
-                };
-                let mut slopes: Vec<f32> = alibi_series(below).collect();
-                slopes.extend(alibi_series(2 * below).step_by(2).take(heads - below));
-                slopes
-            }
+            ComputedConst::Table(table) => table.values(),
         }
     }
 
-    /// The rank of [`Self::shape`], known without allocating it.
+    /// The rank of [`Self::shape`].
     pub(crate) fn rank(self) -> usize {
         match self {
-            ComputedConst::Iota { .. } | ComputedConst::AlibiSlopes { .. } => 1,
-            ComputedConst::Rope { .. } => 2,
+            ComputedConst::Iota { .. } => 1,
+            ComputedConst::Table(table) => table.shape().len(),
         }
     }
 
@@ -708,10 +658,7 @@ impl ComputedConst {
     pub fn shape(self) -> Vec<usize> {
         match self {
             ComputedConst::Iota { len, .. } => vec![len],
-            ComputedConst::Rope {
-                positions, spec, ..
-            } => vec![positions as usize, spec.dim()],
-            ComputedConst::AlibiSlopes { heads } => vec![heads],
+            ComputedConst::Table(table) => table.shape(),
         }
     }
 }
@@ -2665,7 +2612,7 @@ mod tests {
     use crate::builder::Builder;
     use crate::op::{BinOp, OpKind};
     use crate::types::{Scalar, TensorType};
-    use crate::{BuilderError, ComputedConst, LayerIndex, LayerOrderError, SlotKey};
+    use crate::{BuilderError, ComputedConst, LayerIndex, LayerOrderError};
     use crate::{
         EditError, GraphEdit, GraphValidationError, Operand, OwnedSlot, Slot, StateRole, Storage,
         ValidationId, ValidationPacketError, ValidationPacketLayout, ValueId, ValueMeta,
@@ -2686,29 +2633,6 @@ mod tests {
             Err(EditError::Invalid(error)) => error,
             other => panic!("expected an invalid draft, got {other:?}"),
         }
-    }
-
-    /// The ALiBi slopes of a power-of-two head count are `2^(-8 (i + 1) / n)`; a head count between
-    /// powers takes the closest lower power's series, then every other slope of the doubled series
-    /// (BLOOM's published rule, checked against hand-computed values).
-    #[test]
-    fn alibi_slopes_follow_the_published_series() {
-        let slopes = |heads| super::ComputedConst::AlibiSlopes { heads }.values_f32();
-        let close = |got: Vec<f32>, want: Vec<f64>| {
-            assert_eq!(got.len(), want.len());
-            for (g, w) in got.iter().zip(&want) {
-                assert!((f64::from(*g) - w).abs() < 1e-7, "{got:?} vs {want:?}");
-            }
-        };
-        close(slopes(4), (1..=4).map(|i| 2f64.powi(-2 * i)).collect());
-        close(slopes(8), (1..=8).map(|i| 2f64.powi(-i)).collect());
-        let mut twelve: Vec<f64> = (1..=8).map(|i| 2f64.powi(-i)).collect();
-        twelve.extend([0.5, 1.5, 2.5, 3.5].map(|e| 2f64.powf(-e)));
-        close(slopes(12), twelve);
-        assert_eq!(
-            super::ComputedConst::AlibiSlopes { heads: 12 }.shape(),
-            vec![12]
-        );
     }
 
     #[derive(Clone, Copy)]
@@ -3602,7 +3526,7 @@ mod tests {
     #[test]
     fn a_slot_role_declared_at_a_type_it_cannot_bind_is_refused_by_the_builder_and_validate() {
         let i32s = |shape: &[usize]| TensorType::new(shape.to_vec(), DType::I32);
-        let rows: [(Slot, Option<&str>, TensorType, TensorType); 7] = [
+        let rows: [(Slot, Option<&str>, TensorType, TensorType); 5] = [
             (Slot::Token, None, i32s(&[4]), TensorType::f32(vec![4])),
             (Slot::MropePosition, None, i32s(&[3, 4]), i32s(&[2, 4])),
             (
@@ -3622,18 +3546,6 @@ mod tests {
                 None,
                 i32s(&[2]),
                 TensorType::f32(vec![2]),
-            ),
-            (
-                Slot::Owned(crate::ops::sampling::SAMPLER),
-                Some("seed"),
-                i32s(&[2]),
-                TensorType::f32(vec![2]),
-            ),
-            (
-                Slot::Owned(crate::ops::sampling::SAMPLER),
-                Some("params"),
-                TensorType::f32(vec![2, 3]),
-                i32s(&[2, 3]),
             ),
         ];
         for (slot, tag, good, bad) in rows {
@@ -3665,45 +3577,6 @@ mod tests {
                 "{slot:?} {tag:?}: {verdict:?}"
             );
         }
-    }
-
-    /// A sampler input is told apart by tag: an unknown tag is refused as "not a sampler input" at any dtype,
-    /// which is a different refusal from a known tag at the wrong dtype.
-    ///
-    /// Mutation: make the unknown-tag arm of `SlotKey::admits` accept (`None`); the unknown-tag rows go red.
-    #[test]
-    fn an_unknown_sampler_tag_is_refused_apart_from_a_wrong_dtype() {
-        let unknown = SlotKey::new(Slot::Owned(crate::ops::sampling::SAMPLER), Some("bogus"));
-        let wrong_dtype = SlotKey::new(Slot::Owned(crate::ops::sampling::SAMPLER), Some("seed"));
-        let untagged = SlotKey::new(Slot::Owned(crate::ops::sampling::SAMPLER), None);
-        for aval in [
-            TensorType::f32(vec![2]),
-            TensorType::new(vec![2], DType::I32),
-        ] {
-            for key in [&unknown, &untagged] {
-                let error = key.admits(&aval).expect_err("not a sampler input");
-                assert_eq!(
-                    error.expected, "one of the sampler inputs by tag",
-                    "{key} {aval}"
-                );
-                assert_eq!(error.actual, aval);
-            }
-        }
-        let error = wrong_dtype
-            .admits(&TensorType::f32(vec![2]))
-            .expect_err("seed is I32");
-        assert_eq!(error.expected, "an I32 tensor");
-        assert_eq!(error.tag.as_deref(), Some("seed"));
-        assert!(
-            wrong_dtype
-                .admits(&TensorType::new(vec![2], DType::I32))
-                .is_ok()
-        );
-        let b = Builder::for_tests();
-        assert!(matches!(
-            b.slot_named(Slot::Owned(crate::ops::sampling::SAMPLER), "bogus", TensorType::f32(vec![2])),
-            Err(BuilderError::SlotType(e)) if e.expected == "one of the sampler inputs by tag"
-        ));
     }
 
     /// The edits a pass makes to a finished graph's inputs return typed errors rather than panicking: pooling

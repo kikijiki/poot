@@ -33,9 +33,9 @@ fn weights(storage: BufferStorage, count: usize) -> Buffer {
     }
     let half = |value: f32| {
         if storage == BufferStorage::bf16_packed() {
-            u32::from(poot_quant::scalar::f32_to_bf16(value))
+            u32::from(poot_tensor::float::f32_to_bf16(value))
         } else {
-            u32::from(poot_quant::scalar::f32_to_f16(value))
+            u32::from(poot_tensor::float::f32_to_f16(value))
         }
     };
     let words: Vec<u32> = values

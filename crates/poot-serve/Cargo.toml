@@ -10,6 +10,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+poot-blocks.workspace = true
 poot-build-identity.workspace = true
 poot-llm.workspace = true
 # `ChatFormat` (the fallback chat format) lives with the model families.

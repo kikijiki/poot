@@ -15,7 +15,12 @@
 use poot_graph_ir::{Eqn, Graph, MatmulPrecision};
 use poot_target::{Backend, DeviceCaps};
 
-use crate::{Plan, PlanError, Target};
+use crate::multi_device::topology::DeviceId;
+use crate::staged::{
+    DevicePlacement, ExpertPlacement, Partition, StagedCompileError, StagedProgram, TargetSet,
+    compile_staged,
+};
+use crate::{CompileOptions, Plan, PlanError, Target};
 
 /// Kernel-body limits no fixture comes near, for a test that plans a kernel and is not about the limit.
 pub fn roomy_body_limits() -> poot_kernelgen::BodyLimits {
@@ -70,6 +75,48 @@ pub fn gpu_backend(target: &Target) -> Backend {
             panic!("{target:?} is an NPU target: it has no GPU backend")
         }
     }
+}
+
+// --- The staged pipeline ----------------------------------------------------------------------------------
+//
+// The one place a test assembles a `compile_staged` call on a single device: the executor contract rows, the
+// device lanes and the planner's own tests all compile through these, so none of them restates the partition.
+// It sits here, not in `poot-executor-parity`, because the executor's and this crate's tests rank below that
+// crate. A test that places a graph on several devices calls `compile_staged` with its own partition.
+
+/// `g` through the staged pipeline on `target` alone (device 0), every expert table resident.
+pub fn compile_single(
+    g: &Graph,
+    target: Target,
+    options: &CompileOptions,
+) -> Result<StagedProgram, StagedCompileError> {
+    compile_placed(g, target, ExpertPlacement::AllResident, options)
+}
+
+/// [`compile_single`] with the expert tables placed by `experts`.
+pub fn compile_placed(
+    g: &Graph,
+    target: Target,
+    experts: ExpertPlacement,
+    options: &CompileOptions,
+) -> Result<StagedProgram, StagedCompileError> {
+    let targets = TargetSet::single(DeviceId(0), target);
+    compile_on(g, &targets, DeviceId(0), experts, options)
+}
+
+/// `g` through the staged pipeline on the one device `device` of `targets`.
+pub fn compile_on(
+    g: &Graph,
+    targets: &TargetSet,
+    device: DeviceId,
+    experts: ExpertPlacement,
+    options: &CompileOptions,
+) -> Result<StagedProgram, StagedCompileError> {
+    let partition = Partition {
+        experts,
+        devices: DevicePlacement::Single(device),
+    };
+    compile_staged(g, targets, &partition, options)
 }
 
 /// The graph `compile` hands the planner for `g` on the GPU target `backend` with `caps`: the one preparation

@@ -885,10 +885,8 @@ fn step_of_width(width: usize) -> Fixture {
 #[test]
 fn a_step_of_a_width_the_operator_did_not_configure_is_refused_before_any_vendor_compile() {
     use poot_executor::Executor;
-    use poot_graph_plan::multi_device::topology::DeviceId;
-    use poot_graph_plan::staged::{
-        DevicePlacement, ExpertPlacement, Partition, StagedCompileError, TargetSet, compile_staged,
-    };
+
+    use poot_graph_plan::staged::StagedCompileError;
     use poot_graph_plan::{CompileError, CompileLimits, PlanError};
     let configured = poot_target::StepWidths::new([128]).unwrap();
     let Some(mut npu) = vpu_common::npu_with(poot_npu::VpuConfig {
@@ -900,13 +898,9 @@ fn a_step_of_a_width_the_operator_did_not_configure_is_refused_before_any_vendor
     let target = npu.engine.device().target();
     // The refused width first: no compile happened and none can have.
     let refused = step_of_width(64);
-    let error = compile_staged(
+    let error = poot_graph_plan::test_support::compile_single(
         &refused.graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &npu.engine.compile_options(CompileLimits::STANDARD),
     );
     match &error {

@@ -73,7 +73,7 @@ pub(crate) fn emit_lds_tree_blocks(
 /// case.
 #[expect(
     clippy::too_many_arguments,
-    reason = "a kernel-body emitter: the kernel name plus the shape, layout, epilogue, precision and conversion inputs are the emission's independent parameters"
+    reason = "the allocator and the block list being appended to, the lane local, the tree width, the array and operator, and the two block cursors; the cursors are positions in one block list, not independent configuration"
 )]
 pub(crate) fn emit_lds_tree_blocks_at(
     al: &mut Alloc,

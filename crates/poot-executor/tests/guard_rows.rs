@@ -21,11 +21,7 @@ use poot_executor::{
     RowFill, StepInputs, SyncReads, SyncWrites,
 };
 use poot_graph_ir::{BinOp, Builder, Graph, Slot, TensorType};
-use poot_graph_plan::{
-    CompileOptions, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::SyncPoint, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, staged::ExpertPlacement, staged::SyncPoint};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_runtime_common::{BufferRole, MemoryCounters};
@@ -173,7 +169,21 @@ fn routed_decode() -> Graph {
             TensorType::f32(vec![EXPERTS, INTER, WIDTH]),
         )
         .unwrap();
-    let y = poot_graph_ir::ops::moe(&b, x, router, gate_up, down, EXPERTS, 2, INTER).unwrap();
+    let y = poot_blocks::moe::moe(
+        &b,
+        x,
+        poot_blocks::moe::MoeWeights {
+            router_w: router,
+            w_in: gate_up,
+            w_out: down,
+        },
+        poot_blocks::moe::MoeDims {
+            n_experts: EXPERTS,
+            k: 2,
+            inter: INTER,
+        },
+    )
+    .unwrap();
     let out = b.binary(BinOp::Add, x, y).unwrap();
     b.finish(out).unwrap()
 }
@@ -222,14 +232,11 @@ impl HostSync for FixedHost {
 
 fn pooled_engine() -> (Engine<Recorder>, ExecutableId, EntryId) {
     let mut engine = Engine::new(Recorder::default());
-    let program = compile_staged(
+    let program = poot_graph_plan::test_support::compile_placed(
         &routed_decode(),
-        &TargetSet::single(DeviceId(0), engine.device().target()),
-        &Partition {
-            experts: ExpertPlacement::Pooled {
-                slots_per_layer: POOL,
-            },
-            devices: DevicePlacement::Single(DeviceId(0)),
+        engine.device().target(),
+        ExpertPlacement::Pooled {
+            slots_per_layer: POOL,
         },
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD),
     )

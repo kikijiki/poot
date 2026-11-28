@@ -90,7 +90,38 @@ fn run(cli: Cli) -> Result<()> {
         Command::Image(a) => cmd_image(&a),
         Command::Logs(a) => cmd_logs(&a),
         Command::Exec(a) => cmd_exec(&db, &state_db, a),
+        Command::Halt(a) => halt(&db, &a),
     }
+}
+
+/// `halt`: latch, or lift, the durable spend halt. `--now` also deletes every pod this state database owns, which
+/// needs the API key; the latch itself needs nothing but the state database.
+fn halt(db: &Db, args: &cli::HaltArgs) -> Result<()> {
+    use db::HaltKind;
+    if args.clear {
+        let was_latched = db.clear_halt()?;
+        log(if was_latched {
+            "halt cleared: creates are allowed again"
+        } else {
+            "no halt was latched"
+        });
+        return Ok(());
+    }
+    let (kind, why) = if args.now {
+        (HaltKind::Now, "`poot-orchestrator halt --now`")
+    } else {
+        (HaltKind::Drain, "`poot-orchestrator halt --drain`")
+    };
+    db.latch_halt(kind, why, clock::now_secs())?;
+    log(format!(
+        "halt latched ({kind}): every create is refused until `halt --clear`"
+    ));
+    if args.now {
+        let rp = RunPod::new(runpod_api_key()?)?;
+        let n = reap(db, &rp, true)?;
+        log(format!("deleted {n} pod(s)"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -110,6 +141,28 @@ mod tests {
 
     use crate::db::{ExecOwner, ReapProtection, Run};
     use crate::runpod::{CloudType, CreateSpec, Pod, PodSsh, PodStatus, SshEndpoint};
+
+    /// `halt --drain` latches in the state database with no network and no API key, a second latch does not
+    /// re-date the first, and `halt --clear` lifts it. Mutation: make `halt` skip `latch_halt` and the first
+    /// assertion is red.
+    #[test]
+    fn halt_latches_and_clears_in_the_state_database() {
+        let db = Db::open(":memory:").unwrap();
+        let args = |mode: &str| match Cli::try_parse_from(["poot-orchestrator", "halt", mode])
+            .unwrap()
+            .command
+        {
+            Command::Halt(args) => args,
+            _ => panic!("halt parses to Command::Halt"),
+        };
+        halt(&db, &args("--drain")).unwrap();
+        let latched = db.spend_halt().unwrap().expect("a halt is latched");
+        assert_eq!(latched.kind, db::HaltKind::Drain);
+        halt(&db, &args("--drain")).unwrap();
+        assert_eq!(db.spend_halt().unwrap().unwrap().at, latched.at);
+        halt(&db, &args("--clear")).unwrap();
+        assert!(db.spend_halt().unwrap().is_none());
+    }
 
     /// SC-001: the `verify-batch` subcommand no longer exists, so the parser refuses it as an unknown
     /// subcommand. Re-adding a `VerifyBatch` arm to `Command` makes the parse succeed and this red.

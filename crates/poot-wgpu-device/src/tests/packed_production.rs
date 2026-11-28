@@ -11,11 +11,7 @@ use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Graph, OpKind, Slot};
-use poot_graph_plan::{
-    CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
-    staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
-    staged::compile_staged,
-};
+use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::format::WeightFormat;
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
@@ -38,13 +34,9 @@ fn bytemuck_f32(bytes: &[u8]) -> Vec<f32> {
 
 /// Compile `g` for `target` through the contract's one staged program: single stage, single device.
 fn staged(g: &Graph, target: Target) -> StagedProgram {
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         g,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )

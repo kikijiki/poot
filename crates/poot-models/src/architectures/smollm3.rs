@@ -33,11 +33,7 @@ use poot_weights::WeightMap;
 use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::{GGUF_BASE, GGUF_PAIRED_QK};
-#[cfg(feature = "test-support")]
-use crate::names::hf_base_shapes;
 use crate::names::{FusedDims, HF_BASE, NameRow, family_weights_fused};
-#[cfg(feature = "test-support")]
-use crate::registry::Fixture;
 use crate::registry::{ConfigSource, FamilyEntry, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 use std::sync::Arc;
@@ -161,35 +157,6 @@ impl StandardFamily for Smollm3 {
     }
 }
 
-/// The fixture's config: a tiny untied smollm3 of four layers, every second one NoPE, whose
-/// projection widths are multiples of 32 (so a Q8_0 copy of its store is a valid checkpoint too).
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture_config() -> serde_json::Value {
-    serde_json::json!({
-        "model_type": "smollm3",
-        "vocab_size": 48,
-        "hidden_size": 64,
-        "intermediate_size": 96,
-        "num_hidden_layers": 4,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "rms_norm_eps": 1e-6,
-        "max_position_embeddings": 64,
-        "rope_theta": 10000.0,
-        "no_rope_layer_interval": 2,
-        "tie_word_embeddings": false,
-        "eos_token_id": 47,
-        "bos_token_id": 1,
-    })
-}
-
-#[cfg(feature = "test-support")]
-pub(crate) fn fixture() -> Fixture {
-    let config = fixture_config();
-    let shapes = hf_base_shapes(&config, false);
-    Fixture::bf16(config, shapes)
-}
-
 /// A SmolLM3 decoder config; field names/values match `HuggingFaceTB/SmolLM3-3B`'s `config.json`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Smollm3Config {
@@ -223,6 +190,7 @@ impl Smollm3Config {
 
 #[cfg(test)]
 mod family_tests {
+    use crate::test_support::families::smollm3::*;
     use poot_load::gguf::{GgufIndex, GgufValue, write_gguf};
     use poot_quant::StoredBytes;
     use serde_json::json;

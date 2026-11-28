@@ -2265,7 +2265,7 @@ impl Builder {
 
     /// Exact uniform noise from an integer seed (card 551a, R472-007): `seed` is any-shape I32; output
     /// is `seed`'s shape with one trailing `cols` axis appended. See [`OpKind::RandomUniform`] and
-    /// [`crate::ops::sampling`].
+    /// [`crate::op::random_uniform_at`].
     pub fn random_uniform(&self, seed: Traced, cols: usize) -> Result<Traced, BuilderError> {
         self.emit(OpKind::RandomUniform { cols }, vec![self.operand(seed)?])
     }
@@ -2274,7 +2274,7 @@ impl Builder {
     /// [`SampleRule`]) - `noise`/`params` are required for every rule but `Greedy`, `top_k` only for the
     /// two `TopK` rules. A caller that passes the wrong combination for `rule` gets
     /// [`BuilderError::Inference`] from [`OpKind::infer`], the same contract every other primitive emitter
-    /// gives. See [`crate::ops::sampling::sample_head`] for the composed suffix (noise generation included).
+    /// gives. `poot_blocks::sampling::sample_head` is the composed suffix (noise generation included).
     pub fn sample_token(
         &self,
         rule: SampleRule,

@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use poot_graph_ir::ops::sampling::{HISTORY_WRITE_TAG, SamplerInput};
+use poot_blocks::sampling::{HISTORY_WRITE_TAG, SamplerInput};
 use poot_graph_ir::{ForwardSlotMap, Graph, Slot, SlotKey};
 use poot_models::io::{
     Cadence, Fill, InputId, InputSet, InputValue, Layout, ModelSchema, PadValue, Per, Presence,

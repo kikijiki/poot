@@ -4,11 +4,7 @@
     dead_code,
     reason = "shared by two test binaries (plan_summary, supported_models); each uses part of it"
 )]
-use poot_graph_plan::multi_device::topology::DeviceId;
-use poot_graph_plan::staged::{
-    DevicePlacement, ExpertPlacement, Partition, StagedCompileError, StagedProgram, TargetSet,
-    compile_staged,
-};
+use poot_graph_plan::staged::{StagedCompileError, StagedProgram};
 use poot_graph_plan::{CompileError, CompileLimits, CompileOptions, Target};
 use poot_target::{AmdArch, Backend};
 
@@ -67,18 +63,11 @@ pub(crate) fn compile_production(
     target: &Target,
     options: &CompileOptions,
 ) -> Result<StagedProgram, CompileError> {
-    compile_staged(
-        graph,
-        &TargetSet::single(DeviceId(0), *target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
-        options,
-    )
-    .map_err(|error| match error {
-        StagedCompileError::Compile(error) => error,
-        other => panic!("the staged compile failed outside a stage compile: {other}"),
+    poot_graph_plan::test_support::compile_single(graph, *target, options).map_err(|error| {
+        match error {
+            StagedCompileError::Compile(error) => error,
+            other => panic!("the staged compile failed outside a stage compile: {other}"),
+        }
     })
 }
 

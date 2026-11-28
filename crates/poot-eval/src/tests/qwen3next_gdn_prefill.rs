@@ -1,9 +1,10 @@
 //! The chunked gated delta-net core against the sequential one on realistic inputs, and the Mamba2 core paths.
 
 use crate::{EvalError, EvalOptions, Value};
+use poot_blocks::recurrence::{delta_rule_step, ssd_step};
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::ops::{gated_delta_net_decode, gdn_prefill_chunked, mamba2_ssd_decode};
+use poot_graph_ir::ops::{DeltaRuleInputs, SsdInputs, delta_rule_chunked};
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{ValueId, ValueTable};
 use poot_tensor::HostTensor;
@@ -12,15 +13,16 @@ use std::collections::HashMap;
 use super::helpers::*;
 use poot_test_util::{assert_close_rel, max_abs_error};
 
-/// Diagnostic (card 158): feed the chunked core (`gdn_prefill_chunked`) and the sequential core
-/// (`gated_delta_net_decode`) the same core inputs a real GDN block produces (q/k = l2norm of conv(proj),
+/// Diagnostic (card 158): feed the chunked core (`delta_rule_chunked`) and the sequential core
+/// (`delta_rule_step`) the same core inputs a real GDN block produces (q/k = l2norm of conv(proj),
 /// v = silu(conv(proj)), g = softplus(proj)*ssm_a, beta = sigmoid(proj)) at real dims, and report per-head
 /// state error with each head's decay magnitude. Sweeps dt magnitude to test the cumulative-log-decay
 /// cancellation hypothesis. Prints, asserts nothing.
 #[test]
 fn gdn_core_on_realistic_frontend_inputs_per_head_real_dims() {
+    use poot_blocks::conv::causal_conv1d_prefill;
     use poot_graph_ir::op::{BinOp, RedOp, UnOp};
-    use poot_graph_ir::ops::{causal_conv1d_prefill, linear, sigmoid, softplus};
+    use poot_graph_ir::ops::{linear, sigmoid, softplus};
     use poot_graph_ir::types::Scalar;
 
     let (h, hk, hv, d, ck, l) = (2048usize, 16usize, 32usize, 128usize, 4usize, 115usize);
@@ -195,8 +197,7 @@ fn gdn_core_on_realistic_frontend_inputs_per_head_real_dims() {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let (_o, s_out) =
-            gated_delta_net_decode(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
+        let (_o, s_out) = delta_rule_step(&db, q_in, k_in, v_in, g_in, bt_in, ds_in).unwrap();
         let dg = db
             .finish(poot_graph_ir::Outputs::new(_o).with_state(&[(ds_in, s_out)]))
             .unwrap();
@@ -287,8 +288,21 @@ fn gdn_core_on_realistic_frontend_inputs_per_head_real_dims() {
             let cts = cb
                 .constant("ts", TensorType::f32(vec![1, 1, c, c]))
                 .unwrap();
-            let (co, cso) =
-                gdn_prefill_chunked(&cb, cq, ckk, cv, cg, cbeta, cs, cti, cts, c).unwrap();
+            let (co, cso) = delta_rule_chunked(
+                &cb,
+                DeltaRuleInputs {
+                    q: cq,
+                    k: ckk,
+                    v: cv,
+                    g: cg,
+                    beta: cbeta,
+                    s_in: cs,
+                },
+                cti,
+                cts,
+                c,
+            )
+            .unwrap();
             let cgraph = cb
                 .finish(poot_graph_ir::Outputs::new(co).with_state(&[(cs, cso)]))
                 .unwrap();
@@ -351,7 +365,9 @@ fn mamba_core_path_decode_loop_matches_reference() {
     // Mamba2 SSM core path: causal conv1d -> SiLU -> SSD with Delta = softplus(dt), run step by step with conv
     // cache and SSM state carried through the State mechanism, must equal a hand-rolled Mamba reference.
     // Hq=2 heads, P=4 head dim (conv channels = Hq*P = 8), N=3 state, K=4 conv.
-    use poot_graph_ir::ops::{causal_conv1d_decode, mamba2_ssd_decode, softplus};
+    use poot_blocks::conv::causal_conv1d_decode;
+    use poot_blocks::recurrence::ssd_step;
+    use poot_graph_ir::ops::{SsdInputs, softplus};
     let (l, hq, pdim, n, kk) = (4usize, 2usize, 4usize, 3usize, 4usize);
     let ch = hq * pdim; // conv channels = 8
     let xcv = |t: usize, c: usize| ((t * 3 + c) % 7) as f32 * 0.1 - 0.3; // conv input [L, ch]
@@ -393,7 +409,19 @@ fn mamba_core_path_decode_loop_matches_reference() {
     let xact = poot_graph_ir::ops::silu(&b, conv_out).unwrap();
     let xheads = b.reshape(xact, vec![1, hq, 1, pdim]).unwrap();
     let delta = softplus(&b, dt).unwrap(); // Delta = softplus(dt)
-    let (y, h_out) = mamba2_ssd_decode(&b, xheads, bb, cc, delta, ap, dsk, h_in).unwrap();
+    let (y, h_out) = ssd_step(
+        &b,
+        SsdInputs {
+            x: xheads,
+            b_in: bb,
+            c_in: cc,
+            delta,
+            a_param: ap,
+            d_skip: dsk,
+            h_in,
+        },
+    )
+    .unwrap();
     let g = b
         .finish(
             poot_graph_ir::Outputs::new(y)
@@ -541,7 +569,19 @@ fn mamba2_ssd_decode_matches_recurrence() {
             StateRole::Recurrent,
         )
         .unwrap();
-    let (y, h_out) = mamba2_ssd_decode(&b, x, bin, cin, delta, a_param, d_skip, h_in).unwrap();
+    let (y, h_out) = ssd_step(
+        &b,
+        SsdInputs {
+            x,
+            b_in: bin,
+            c_in: cin,
+            delta,
+            a_param,
+            d_skip,
+            h_in,
+        },
+    )
+    .unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(y).with_state(&[(h_in, h_out)]))
         .unwrap();

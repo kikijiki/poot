@@ -6,9 +6,8 @@
 //! this crate already dev-depends on poot-eval, so an integration test here can drive both.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use poot_eval::{EvalOptions, ExactI32TensorView, ExactValue, Value, eval};
+use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::test_support::graph_fixtures as helpers;
 use poot_graph_ir::{BinOp, Builder, StateRole, TensorType, UnOp, ValidationId, ValueId};
 use poot_tensor::DType;
@@ -17,14 +16,11 @@ use poot_tensor::HostTensor;
 use poot_graph_plan::passes_without_target;
 
 fn exact_i32(shape: Vec<usize>, words: Vec<i32>) -> Value {
-    Value::Exact(ExactValue::I32(
-        ExactI32TensorView::try_from_words(shape, Arc::from(words)).unwrap(),
-    ))
+    Value::Host(HostTensor::i32(shape, words))
 }
 
 fn words(value: &Value) -> Vec<i32> {
     match value {
-        Value::Exact(ExactValue::I32(view)) => view.i32_words().to_vec(),
         Value::Host(tensor) => tensor
             .as_i32()
             .expect("a dense I32 publication carries I32 words")

@@ -4,7 +4,7 @@ use super::*;
 fn moe_sparse_gpu_matches_dense() {
     // The sparse decode MoE (stable rank + ArgTopK + k expert FFNs) lowers on the GPU and matches the dense `moe`: stable rank,
     // rank inversion, gather-by-index and k FFNs are all GPU-native.
-    use poot_graph_ir::ops::{moe_dense, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_sparse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -44,7 +44,21 @@ fn moe_sparse_gpu_matches_dense() {
     let wod = bd
         .constant("w_out", TensorType::f32(vec![e, i, h]))
         .unwrap();
-    let dout = moe_dense(&bd, xd, rd, wid, wod, e, k, i).unwrap();
+    let dout = moe_dense(
+        &bd,
+        xd,
+        MoeWeights {
+            router_w: rd,
+            w_in: wid,
+            w_out: wod,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let gd = bd.finish(dout).unwrap();
     let dense = run_via_contract(&mut gpu, target, &gd, &bind(&gd));
 
@@ -59,7 +73,21 @@ fn moe_sparse_gpu_matches_dense() {
     let wos = bs
         .constant("w_out", TensorType::f32(vec![e, i, h]))
         .unwrap();
-    let sout = moe_sparse(&bs, xs, rs, wis, wos, e, k, i).unwrap();
+    let sout = moe_sparse(
+        &bs,
+        xs,
+        MoeWeights {
+            router_w: rs,
+            w_in: wis,
+            w_out: wos,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let gs = bs.finish(sout).unwrap();
     let sparse = run_via_contract(&mut gpu, target, &gs, &bind(&gs));
 
@@ -87,7 +115,7 @@ fn moe_sparse_gpu_matches_dense() {
 /// the first and the output goes red.
 #[test]
 fn moe_sparse_decode_with_separated_experts_matches_the_oracle() {
-    use poot_graph_ir::ops::moe_sparse;
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_sparse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -119,7 +147,21 @@ fn moe_sparse_decode_with_separated_experts_matches_the_oracle() {
         .constant("w_in", TensorType::f32(vec![e, h, 2 * i]))
         .unwrap();
     let w_out = b.constant("w_out", TensorType::f32(vec![e, i, h])).unwrap();
-    let out = moe_sparse(&b, x, router, w_in, w_out, e, k, i).unwrap();
+    let out = moe_sparse(
+        &b,
+        x,
+        MoeWeights {
+            router_w: router,
+            w_in,
+            w_out,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let g = b.finish(out).unwrap();
     let inputs: HashMap<_, HostTensor> = g
         .inputs()
@@ -171,8 +213,8 @@ fn moe_grouped_gpu_matches_cpu() {
     // CPU eval oracle for a real prefill batch (L=4, so routing is batched over tokens, unlike the L=1 form
     // `moe_sparse_gpu_matches_dense` covers). Executor equivalence; the CPU-only decomposition check is
     // `moe_grouped_matches_dense` in poot-eval.
+    use poot_blocks::moe::{MoeDims, MoeWeights, moe_grouped};
     use poot_graph_ir::op::OpKind;
-    use poot_graph_ir::ops::moe_grouped;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -208,7 +250,21 @@ fn moe_grouped_gpu_matches_cpu() {
         .constant("w_in", TensorType::f32(vec![e, h, 2 * i]))
         .unwrap();
     let w_out = b.constant("w_out", TensorType::f32(vec![e, i, h])).unwrap();
-    let out = moe_grouped(&b, x, router, w_in, w_out, e, k, i).unwrap();
+    let out = moe_grouped(
+        &b,
+        x,
+        MoeWeights {
+            router_w: router,
+            w_in,
+            w_out,
+        },
+        MoeDims {
+            n_experts: e,
+            k,
+            inter: i,
+        },
+    )
+    .unwrap();
     let g = b.finish(out).unwrap();
 
     // SC-004 (structural, on the graph run below): IndexedMatMul's M dim must be L*k, not L*E.
@@ -296,7 +352,7 @@ fn stable_moe_ties_gpu_match_independent_oracle() {
         let rank = poot_graph_ir::ops::stable_descending_rank(&b, scores).unwrap();
         let ids = b.arg_top_k(rank, k).unwrap();
         let mask = poot_graph_ir::ops::top_k_keep_mask(&b, rank, k).unwrap();
-        let gate = poot_graph_ir::ops::top_k_gate(&b, scores, k).unwrap();
+        let gate = poot_blocks::moe::top_k_gate(&b, scores, k).unwrap();
         // The ids are I32; the concatenated probe row is F32 (ids below 2^24 widen exactly).
         let ids = b.cast(ids, poot_tensor::DType::F32).unwrap();
         let out = b.concat(1, &[ids, mask, gate]).unwrap();

@@ -22,7 +22,9 @@ brand); its `TensorType` is read through `Builder::aval`. A handle from another 
 | Per-step inputs | `Builder::slot` / `slot_named` |
 | KV cache | `Builder::state_input` |
 
-Helpers in `poot_graph_ir::ops` append primitive eqns; none is an opcode:
+Helpers in `poot_graph_ir::ops` append primitive eqns; none is an opcode. They are the generic algebra. A block a model
+family composes from them lives in `poot_models::components`, or in `poot-blocks` (MoE, the sampler suffix, ALiBi slopes)
+when a crate below the models also uses it:
 
 ```rust
 let h = ops::rmsnorm(b, x, attn_norm, eps)?;
@@ -130,7 +132,7 @@ consts.
 
 ## Mixture-of-experts routing
 
-MoE layers (`ops::moe`, `moe_sparse`, `moe_grouped`) score experts, pick the top-k ids with `ArgTopK`, and contract each row
+MoE layers (`poot_blocks::moe`: `moe`, `moe_sparse`, `moe_grouped`) score experts, pick the top-k ids with `ArgTopK`, and contract each row
 against its own expert with `IndexedMatMul`. Expert ids are runtime values computed in-graph each token; the structure is fixed.
 
 - The tracer contracts the `(token, slot)` rows in row order. Grouping them is the compiler's: when the target tiles an

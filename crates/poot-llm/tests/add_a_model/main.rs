@@ -42,11 +42,11 @@ use poot_graph_plan::{
 use poot_llm::driver::error::{DriverError, InvalidOptions, Unsupported};
 use poot_llm::driver::{
     AdapterRef, Admission, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
-    Head, Layout, LoadOptions, ModelHandle, PoolShape, PreparedSetLimits, Release, RowWork,
-    SeqRequest, ServingShapes, StepRow, Warm, open_executor, program_retention,
+    Head, Layout, LoadOptions, MatmulPrecision, ModelHandle, PoolShape, PreparedSetLimits, Release,
+    RowWork, SeqRequest, ServingShapes, State, StepRow, Warm, open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
-use poot_models::model::{KV_BLOCK, KvLayout, Model, StepShape, StepSpec, TraceError};
+use poot_models::model::{KV_BLOCK, KvDtype, KvLayout, Model, StepShape, StepSpec, TraceError};
 use poot_models::registry::{ConfigSource, Fixture, Registry, RegistryError};
 use poot_quant::weights::WeightStore;
 use poot_runtime_common::{BufferRole, DeviceBackend};
@@ -595,10 +595,29 @@ impl Executor for Counting {
     }
 }
 
+/// A row that compares a device with the f32 CPU oracle measures the program the oracle evaluates: exact
+/// contraction and an f32 cache. `driver` holds both (the policy it resolved, not the options asked for), so a
+/// default that moves under the row (2022c8ad7 made Narrow and an f16 cache the engine's) fails here by name
+/// instead of as a token flip (POOT-1648).
+fn assert_runs_the_oracles_program<S: State>(driver: &Driver<S>) {
+    assert_eq!(
+        driver.matmul_precision(),
+        MatmulPrecision::Exact,
+        "the oracle evaluates f32 contractions"
+    );
+    assert_eq!(
+        driver.kv_dtype(),
+        KvDtype::F32,
+        "the oracle traces an f32 cache"
+    );
+}
+
 fn driver_options(chunk: usize, max_trace_tokens: usize) -> DriverOptions {
     let compile = CompileOptions::new(CompileLimits::STANDARD);
     DriverOptions {
-        kv_dtype: None,
+        // The CPU oracle traces the f32 cache; the engine default (f16) would put the device a cache rounding
+        // away from the oracle (POOT-1648).
+        kv_dtype: Some(KvDtype::F32),
         prefill: compile.clone(),
         decode: compile,
         capacity: nz(CAPACITY),
@@ -637,9 +656,7 @@ fn fake_driver(
 }
 
 const GREEDY: Head = Head::GREEDY;
-const SAMPLED: Head = Head::Sample(poot_graph_ir::ops::sampling::SampleSpec::draw(
-    SampleRule::Gumbel,
-));
+const SAMPLED: Head = Head::Sample(poot_blocks::sampling::SampleSpec::draw(SampleRule::Gumbel));
 
 fn admitted(heads: &[Head]) -> ServingShapes<'_> {
     ServingShapes {
@@ -816,6 +833,7 @@ fn assert_generate_matches_the_oracle(choice: BackendChoice, backend: DeviceBack
     let mut driver = Driver::new(handle, executor, driver_options(8, 64))
         .unwrap()
         .serve(Layout::Contiguous);
+    assert_runs_the_oracles_program(&driver);
     let generation = driver
         .generate(
             GenerateRequest {

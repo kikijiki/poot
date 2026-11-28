@@ -199,18 +199,10 @@ fn the_traced_qwen2_block_is_refused_op_class_by_op_class() {
 
 /// What `compile_staged` does with `graph` for `target`: the error it returns, in words.
 fn compile_outcome(graph: poot_graph_ir::Graph, target: Target) -> String {
-    use poot_graph_plan::multi_device::topology::DeviceId;
-    use poot_graph_plan::staged::{
-        DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged,
-    };
     use poot_graph_plan::{CompileLimits, CompileOptions};
-    match compile_staged(
+    match poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             npu: Some(poot_npu::npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)
@@ -372,18 +364,10 @@ fn compile_staged_for(
     graph: poot_graph_ir::Graph,
     target: Target,
 ) -> Result<poot_graph_plan::staged::StagedProgram, StagedCompileError> {
-    use poot_graph_plan::multi_device::topology::DeviceId;
-    use poot_graph_plan::staged::{
-        DevicePlacement, ExpertPlacement, Partition, TargetSet, compile_staged,
-    };
     use poot_graph_plan::{CompileLimits, CompileOptions};
-    compile_staged(
+    poot_graph_plan::test_support::compile_single(
         &graph,
-        &TargetSet::single(DeviceId(0), target),
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Single(DeviceId(0)),
-        },
+        target,
         &CompileOptions {
             npu: Some(poot_npu::npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)
