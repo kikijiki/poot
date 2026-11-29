@@ -5,17 +5,17 @@
 use std::path::PathBuf;
 
 use poot_codegen::CompiledKernel;
-use poot_codegen::{Target, compile_kernel, kernel_handle};
+use poot_codegen::{CodegenTarget, compile_kernel, kernel_handle};
 use poot_kernel_ir::fixtures;
 use poot_kernel_ir::test_support::{matmul_kernel, square_kernel};
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_wgpu_runtime::{Context, KernelBuffer};
+use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
 fn spv_for(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
     let dir: PathBuf = std::env::temp_dir().join("poot-wgpu-runtime-test");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, name, Target::SpirvVulkan);
+    let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
     let artifact =
         compile_kernel(body, poot_target::Backend::SpirvVulkan, &out).expect("compile spirv");
     kernel_handle(body, &artifact).unwrap()
@@ -23,7 +23,7 @@ fn spv_for(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
 
 #[test]
 fn add_runs_on_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let spv = spv_for(&fixtures::add_kernel(), "add");
@@ -41,7 +41,7 @@ fn add_runs_on_gpu() {
 
 #[test]
 fn square_runs_on_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let spv = spv_for(&square_kernel(), "square");
@@ -57,7 +57,7 @@ fn square_runs_on_gpu() {
 
 #[test]
 fn matmul_runs_on_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let (m, n, k) = (2usize, 3, 4);
@@ -93,12 +93,12 @@ fn matmul_runs_on_gpu() {
 }
 
 // `profiled_dispatch_records_stats` lives in `src/tests.rs` (`profiled_dispatch_tests`), not here: it
-// drives `Context::timestamps_available`, `pub(crate)` only, so an external `tests/` binary cannot call it.
+// drives `WgpuContext::timestamps_available`, `pub(crate)` only, so an external `tests/` binary cannot call it.
 
 #[test]
 fn add_device_resident() {
     use poot_kernel_ir::fixtures;
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let spv = spv_for(&fixtures::add_kernel(), "add");

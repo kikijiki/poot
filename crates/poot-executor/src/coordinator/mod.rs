@@ -2,7 +2,9 @@
 //!
 //! A [`Coordinator`] drives one [`Engine`] per device of its target set and runs the multi-device
 //! [`StagedProgram`] `compile_staged` produces: each device loads its own stages, a boundary value that
-//! crosses devices is a transfer row, and a step is the stages' recordings replayed in stage order.
+//! crosses devices is a [`Transfer`](poot_graph_plan::staged::Transfer), and a step is the stages'
+//! recordings replayed in stage order. A step runs the one step lifecycle (`crate::step`), so it
+//! publishes the same timing an engine's does, with each stage's device time on its own device's clock.
 //! Nothing here interprets a graph: binding, the exact export/import ABI, state commit and faults are
 //! the engine's shared stage walk, and the coordinator adds only what sits *between* stages.
 //!
@@ -20,34 +22,45 @@
 //! order, after every stage has been enqueued. There is no host sync between stages (a pooled program
 //! with sync points is refused; `compile_staged` already refuses to pool across devices).
 //!
-//! Admission is complete before any device work: the communication rows ([`schedule`]), the stage and
-//! device placement, the directed routes (a route that would need host staging is refused, there is no
-//! fallback), and a conservative bound of the support allocations against each device's free memory.
+//! Admission is complete before any device work: the stage and device placement, the directed routes (a
+//! route that would need host staging is refused, there is no fallback), and a conservative bound of the
+//! support allocations against each device's free memory.
+//!
+//! A stage's recording on one device may write a buffer, or wait for an event, that another device
+//! owns, so nothing is released before every device is proven finished. A step that fails part way
+//! through its enqueue waits for every device before it returns, and so does dropping the coordinator.
 
-mod schedule;
+mod group;
 
 use poot_runtime_common::BufferRole;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use poot_graph_plan::multi_device::{PlanNodeId, TopologyError};
+use poot_graph_ir::SlotKey;
+use poot_graph_plan::multi_device::TopologyError;
 use poot_graph_plan::{
     multi_device::topology::DeviceId, staged::StageId, staged::StagedProgram, staged::TargetSet,
-    staged::TensorParallel,
+    staged::TensorParallel, staged::TransferId,
 };
+use poot_profile::{HostTiming, StageTiming};
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
-use crate::device::{Collectives, Device, DeviceTime, NativeCounters};
+use crate::device::{
+    Collectives, Device, DeviceTime, DispatchDeviceTime, MeasuredDeviceTime, NativeCounters,
+};
 use crate::engine::{Engine, EntryPart, Outgoing, StageSeams, device_error};
-use crate::error::{BindError, ChainError, ExecError, LoadError};
+use crate::error::{BindError, ChainError, DeviceLoadError, ExecError};
+use crate::handle::Table;
+use crate::step::{StepLifecycle, StepMeasurement, StepTimer, coverage_of, run_step};
 use crate::{
     ChainFeed, ChainOutputs, ChainStep, DeviceMemory, EntryId, ExecutableId, Executor,
-    ExecutorStats, HostSync, LateInputs, OutputSource, StageStats, StateScope, StepInputs,
-    StepOutputs,
+    ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StageStats, StateScope, StepInputs,
+    StepOutputs, TimingOptions,
 };
 
-pub use schedule::ScheduleError;
+pub use group::{DeviceGroup, GroupSupport};
 
 /// Why a coordinator refused a program or a device. Every variant is raised before any device work
 /// of the refused operation.
@@ -66,34 +79,6 @@ pub enum CoordinatorError {
         stage: StageId,
         /// The device it names.
         device: DeviceId,
-    },
-    /// The program's communication rows were refused admission.
-    #[error(transparent)]
-    Schedule(#[from] ScheduleError),
-    /// A boundary transfer between stages does not match the communication row that describes it.
-    #[error(
-        "boundary transfer {row:?} from stage {from:?} to stage {to:?} disagrees with its \
-         communication row: {why}"
-    )]
-    RowMismatch {
-        /// The communication row.
-        row: PlanNodeId,
-        /// The producing stage of the transfer.
-        from: StageId,
-        /// The consuming stage of the transfer.
-        to: StageId,
-        /// Which property of the transfer disagrees with the row.
-        why: &'static str,
-    },
-    /// A boundary transfer is read by a stage that does not run after its producer.
-    #[error("boundary transfer {row:?} is read by stage {to:?}, which does not follow {from:?}")]
-    StageOrder {
-        /// The communication row.
-        row: PlanNodeId,
-        /// The producing stage.
-        from: StageId,
-        /// The consuming stage, which must come later in stage order.
-        to: StageId,
     },
     /// The program has host sync points, which a multi-device program cannot have; carries their count.
     #[error("the program has {0} host sync point(s); a multi-device program has none")]
@@ -153,18 +138,24 @@ pub struct DeviceCounters {
     pub dispatches: u64,
     /// Peer copies this device issued as the sender.
     pub transfers: u64,
+    /// Events the coordinator recorded on this device, over all steps.
+    pub event_records: u64,
+    /// Events the coordinator made this device wait for, over all steps.
+    pub event_waits: u64,
     #[cfg(any(test, feature = "test-support"))]
     /// The device runtime's own counters of what it created and launched.
     pub native: NativeCounters,
 }
 
-/// A coordinator's counters over all its devices: one [`DeviceCounters`] each, plus the steps it ran.
+/// A coordinator's launch and event counters over all its devices, one [`DeviceCounters`] each.
+/// With the steps and host time of the same window, which its timing snapshot counts
+/// ([`ExecutorStats::timing`]), they give the launch cost of a step: the host's launch overhead,
+/// which grows with the stages of a program (a tensor-parallel group has `world * collectives` of
+/// them).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoordinatorCounters {
     /// One entry per device, in rank order.
     pub devices: Vec<DeviceCounters>,
-    /// Steps completed.
-    pub steps: u64,
 }
 
 /// What preparing one entry on one device is planned to allocate beyond the engine's own buffers.
@@ -208,14 +199,14 @@ struct Placed {
     local: usize,
 }
 
-/// One boundary value crossing devices: the global stage indices it connects, its row, and the two
-/// events that order it. `ready` is the consumer device's: recorded at the start of each step, after
+/// One boundary value crossing devices: the global stage indices it connects, its transfer, and the
+/// two events that order it. `ready` is the consumer device's: recorded at the start of each step, after
 /// everything already enqueued for that device (input writes, an allocation's zeroing, the previous
 /// step), and waited for by the producer's device before it replays the stage whose copy writes the
 /// import buffer. `event` is the producer device's: recorded right after the producing stage replays,
 /// waited for by the consumer's device before it replays the consuming stage.
 struct Hop<D: Collectives> {
-    row: PlanNodeId,
+    transfer_id: TransferId,
     from_stage: usize,
     to_stage: usize,
     from_rank: usize,
@@ -239,18 +230,19 @@ struct Entry<D: Collectives> {
 struct Executable<D: Collectives> {
     /// The executable on each rank's engine.
     per_rank: Vec<ExecutableId>,
-    entries: Vec<Option<Entry<D>>>,
+    entries: Table<EntryId, Entry<D>>,
 }
 
 /// One [`Executor`] over several devices, each driven by its own [`Engine`].
 pub struct Coordinator<D: Device + Collectives> {
     // Field order is drop order: the entries (and the events they own) drop before the engines
     // that own the devices.
-    executables: Vec<Option<Executable<D>>>,
+    executables: Table<ExecutableId, Executable<D>>,
     engines: Vec<Engine<D>>,
     devices: Vec<DeviceId>,
     counters: Vec<DeviceCounters>,
-    steps: u64,
+    /// The timing of the coordinator's steps; its engines record none of their own.
+    timer: StepTimer,
 }
 
 impl<D: Device + Collectives> Coordinator<D> {
@@ -264,8 +256,17 @@ impl<D: Device + Collectives> Coordinator<D> {
         self
     }
 
-    /// A coordinator over `devices`, one engine each, in rank order.
+    /// A coordinator over `devices`, one engine each, in rank order, with counters-only timing.
     pub fn new(devices: Vec<(DeviceId, D)>) -> Result<Self, CoordinatorError> {
+        Self::with_timing(devices, TimingOptions::default())
+    }
+
+    /// [`Self::new`] retaining the step timing `timing` asks for ([`Engine::with_timing`] on one
+    /// device). Whether a device measures its own time is a property of how it was opened.
+    pub fn with_timing(
+        devices: Vec<(DeviceId, D)>,
+        timing: TimingOptions,
+    ) -> Result<Self, CoordinatorError> {
         if devices.is_empty() {
             return Err(CoordinatorError::NoDevices);
         }
@@ -285,20 +286,24 @@ impl<D: Device + Collectives> Coordinator<D> {
                 launches: 0,
                 dispatches: 0,
                 transfers: 0,
+                event_records: 0,
+                event_waits: 0,
                 #[cfg(any(test, feature = "test-support"))]
                 native: NativeCounters::default(),
             })
             .collect();
+        // The ranks of a group share a target, which labels the timing snapshot.
+        let target = devices[0].1.target().id();
         let engines = devices
             .into_iter()
             .map(|(id, device)| Engine::new(device).on_device(id))
             .collect();
         Ok(Self {
-            executables: Vec::new(),
+            executables: Table::new(),
             engines,
             devices: ids,
             counters,
-            steps: 0,
+            timer: StepTimer::new(target, timing),
         })
     }
 
@@ -316,7 +321,6 @@ impl<D: Device + Collectives> Coordinator<D> {
                     ..*counters
                 })
                 .collect(),
-            steps: self.steps,
         }
     }
 
@@ -350,40 +354,10 @@ impl<D: Device + Collectives> Coordinator<D> {
                 }
             }
         }
-        self.executables.push(Some(Executable {
+        Ok(self.executables.insert(Executable {
             per_rank,
-            entries: Vec::new(),
-        }));
-        Ok(ExecutableId::new(self.executables.len() - 1))
-    }
-
-    /// Load the weights of a tensor-parallel program: each device that is a rank of `tensor` binds
-    /// `weights` cut to its own share ([`WeightMap::rank_view`]), every other device the whole map.
-    /// Each share is uploaded once, by the first entry that reads it, and stays resident.
-    pub fn load_tensor_weights(
-        &mut self,
-        store: Arc<WeightStore>,
-        weights: Arc<WeightMap>,
-        tensor: &TensorParallel,
-    ) -> Result<ExecutableId, ExecError> {
-        let world = u32::try_from(tensor.devices.len())
-            .ok()
-            .and_then(std::num::NonZeroU32::new)
-            .ok_or(CoordinatorError::NoDevices)?;
-        let mut maps = Vec::with_capacity(self.engines.len());
-        for &device in &self.devices {
-            maps.push(
-                match tensor.devices.iter().position(|&rank| rank == device) {
-                    Some(rank) => Arc::new(
-                        weights
-                            .rank_view(&store, rank, world, &tensor.shares)
-                            .map_err(LoadError::from)?,
-                    ),
-                    None => Arc::clone(&weights),
-                },
-            );
-        }
-        self.load_ranked(store, maps)
+            entries: Table::new(),
+        }))
     }
 
     fn rank_of(&self, device: DeviceId) -> Option<usize> {
@@ -398,18 +372,11 @@ impl<D: Device + Collectives> Coordinator<D> {
     }
 
     fn executable(&self, exe: ExecutableId) -> Result<&Executable<D>, ExecError> {
-        self.executables
-            .get(exe.index())
-            .and_then(Option::as_ref)
-            .ok_or_else(|| LoadError::UnknownHandle.into())
+        Ok(self.executables.get(exe)?)
     }
 
     fn entry(&self, exe: ExecutableId, entry: EntryId) -> Result<&Entry<D>, ExecError> {
-        self.executable(exe)?
-            .entries
-            .get(entry.index())
-            .and_then(Option::as_ref)
-            .ok_or_else(|| LoadError::UnknownHandle.into())
+        Ok(self.executable(exe)?.entries.get(entry)?)
     }
 
     /// Wait for every device to finish everything it was handed. Nothing another device's graph may
@@ -458,10 +425,38 @@ impl<D: Device + Collectives> Coordinator<D> {
     }
 }
 
-/// One boundary transfer of a checked program: its row and the stage indices it joins.
+impl<D: Device + Collectives> DeviceGroup for Coordinator<D> {
+    fn load_tensor_weights(
+        &mut self,
+        store: Arc<WeightStore>,
+        weights: Arc<WeightMap>,
+        tensor: &TensorParallel,
+    ) -> Result<ExecutableId, ExecError> {
+        let world = u32::try_from(tensor.devices.len())
+            .ok()
+            .and_then(std::num::NonZeroU32::new)
+            .ok_or(CoordinatorError::NoDevices)?;
+        let mut maps = Vec::with_capacity(self.engines.len());
+        for &device in &self.devices {
+            maps.push(
+                match tensor.devices.iter().position(|&rank| rank == device) {
+                    Some(rank) => Arc::new(
+                        weights
+                            .rank_view(&store, rank, world, &tensor.shares)
+                            .map_err(DeviceLoadError::from)?,
+                    ),
+                    None => Arc::clone(&weights),
+                },
+            );
+        }
+        self.load_ranked(store, maps)
+    }
+}
+
+/// One boundary transfer of a checked program: its id and the stage indices it joins.
 #[derive(Clone, Copy)]
 struct PlannedTransfer {
-    row: PlanNodeId,
+    transfer_id: TransferId,
     from_stage: usize,
     to_stage: usize,
 }
@@ -490,41 +485,13 @@ impl<D: Device + Collectives> Coordinator<D> {
                 .ok_or(CoordinatorError::UnknownDevice { stage, device })?;
             ranks.push(rank);
         }
-        let schedule = schedule::admit(program.comm()).map_err(CoordinatorError::from)?;
         let mut transfers = Vec::with_capacity(program.transfers().len());
         let mut routes: Vec<(usize, usize)> = Vec::new();
         let mut support = vec![SupportPlan::default(); self.engines.len()];
+        // A transfer joins two stages of the program on distinct devices, the producer first: the
+        // one way a program is built makes it so.
         for transfer in program.transfers() {
-            let mismatch = |why| CoordinatorError::RowMismatch {
-                row: transfer.row,
-                from: transfer.from,
-                to: transfer.to,
-                why,
-            };
-            let row = schedule
-                .row(transfer.row)
-                .ok_or_else(|| mismatch("the plan has no such row"))?;
             let (from, to) = (transfer.from.0 as usize, transfer.to.0 as usize);
-            if from >= ranks.len() || to >= ranks.len() {
-                return Err(mismatch("a stage the program does not have").into());
-            }
-            if from >= to {
-                return Err(CoordinatorError::StageOrder {
-                    row: transfer.row,
-                    from: transfer.from,
-                    to: transfer.to,
-                }
-                .into());
-            }
-            if row.from != self.devices[ranks[from]] || row.to != self.devices[ranks[to]] {
-                return Err(mismatch("its participants are not its stages' devices").into());
-            }
-            if row.bytes as u64 != transfer.bytes {
-                return Err(mismatch("its byte length is not the value's planned bytes").into());
-            }
-            if ranks[from] == ranks[to] {
-                return Err(mismatch("both stages run on one device").into());
-            }
             let route = (ranks[from], ranks[to]);
             if !routes.contains(&route) {
                 routes.push(route);
@@ -533,7 +500,7 @@ impl<D: Device + Collectives> Coordinator<D> {
             support[ranks[from]].events += 1;
             support[ranks[to]].events += 1;
             transfers.push(PlannedTransfer {
-                row: transfer.row,
+                transfer_id: transfer.transfer_id,
                 from_stage: from,
                 to_stage: to,
             });
@@ -609,7 +576,7 @@ struct PeerSeams<'a, D: Collectives> {
 }
 
 struct Handoff<'a, D: Collectives> {
-    row: PlanNodeId,
+    transfer_id: TransferId,
     destination: &'a D::Buffer,
 }
 
@@ -618,7 +585,7 @@ impl<D: Collectives> StageSeams<D> for PeerSeams<'_, D> {
         for send in &self.sends {
             let source = outgoing
                 .iter()
-                .find(|out| out.row == send.row)
+                .find(|out| out.transfer_id == send.transfer_id)
                 .expect("the engine loaded an outgoing value for every transfer of the stage");
             device.peer_copy(source.buffer, send.destination, source.bytes)?;
         }
@@ -639,6 +606,8 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
                 .collect(),
         )
         .expect("the devices were checked distinct at construction")
+        // Every device here has collectives: the one source of a target set's peer copies.
+        .with_peer_copies()
     }
 
     fn device_options(
@@ -708,7 +677,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
             .collect();
         let mut hops = Vec::with_capacity(plan.transfers.len());
         for &PlannedTransfer {
-            row,
+            transfer_id,
             from_stage,
             to_stage,
         } in &plan.transfers
@@ -725,7 +694,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
             let event = create(from_rank)?;
             let ready = create(to_rank)?;
             hops.push(Hop::<D> {
-                row,
+                transfer_id,
                 from_stage,
                 to_stage,
                 from_rank,
@@ -784,9 +753,11 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         // into nothing.
         for hop in &hops {
             let entry = per_rank[hop.to_rank].expect("a transfer's consumer rank holds the entry");
-            if let Err(error) =
-                self.engines[hop.to_rank].import_buffer(per_rank_exe[hop.to_rank], entry, hop.row)
-            {
+            if let Err(error) = self.engines[hop.to_rank].import_buffer(
+                per_rank_exe[hop.to_rank],
+                entry,
+                hop.transfer_id,
+            ) {
                 for (engine, (exe, entry)) in self
                     .engines
                     .iter_mut()
@@ -818,10 +789,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
             })
             .collect();
         let output_rank = *plan.ranks.last().expect("a program has a stage");
-        let executable = self.executables[exe.index()]
-            .as_mut()
-            .expect("checked above");
-        executable.entries.push(Some(Entry {
+        Ok(self.executables.get_mut(exe)?.entries.insert(Entry {
             per_rank,
             stages,
             hops,
@@ -829,8 +797,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
             recorded: false,
             replays: 0,
             support,
-        }));
-        Ok(EntryId::new(executable.entries.len() - 1))
+        }))
     }
 
     /// A program spanning devices has no late point (`compile_staged` cuts one only in a program that is
@@ -869,58 +836,9 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         exe: ExecutableId,
         entry: EntryId,
         inputs: &StepInputs<'_>,
-        _sync: &mut dyn HostSync,
+        sync: &mut dyn HostSync,
     ) -> Result<StepOutputs<'_>, ExecError> {
-        self.check_usable()?;
-        let per_rank_exe = self.executable(exe)?.per_rank.clone();
-        let (per_rank, recorded) = {
-            let entry = self.entry(exe, entry)?;
-            (entry.per_rank.clone(), entry.recorded)
-        };
-        let ranks: Vec<usize> = (0..self.engines.len())
-            .filter(|&rank| per_rank[rank].is_some())
-            .collect();
-
-        // Bind: each device takes the inputs its own slots name; one no device names is unknown.
-        let mut split: Vec<StepInputs<'_>> = ranks.iter().map(|_| StepInputs::new()).collect();
-        for (key, value) in inputs.iter() {
-            let mut taken = false;
-            for (slot, &rank) in ranks.iter().enumerate() {
-                let entry = per_rank[rank].expect("a participating rank");
-                if self.engines[rank].takes_input(per_rank_exe[rank], entry, key)? {
-                    split[slot].push(key.clone(), value.shape, value.view);
-                    taken = true;
-                }
-            }
-            if !taken {
-                return Err(BindError::Unknown { key: key.clone() }.into());
-            }
-        }
-        // A checked write map goes to every device that names its slot, still as the checked type.
-        for (key, map) in inputs.write_maps() {
-            let mut taken = false;
-            for (slot, &rank) in ranks.iter().enumerate() {
-                let entry = per_rank[rank].expect("a participating rank");
-                if self.engines[rank].takes_input(per_rank_exe[rank], entry, key)? {
-                    split[slot].push_write_map(key.clone(), map);
-                    taken = true;
-                }
-            }
-            if !taken {
-                return Err(BindError::Unknown { key: key.clone() }.into());
-            }
-        }
-        for (slot, &rank) in ranks.iter().enumerate() {
-            let entry = per_rank[rank].expect("a participating rank");
-            self.engines[rank].bind_inputs(per_rank_exe[rank], entry, &split[slot])?;
-        }
-
-        if !recorded {
-            self.record(exe, entry)?;
-        }
-        self.replay(exe, entry, &ranks)?;
-        self.steps += 1;
-        Ok(StepOutputs::new(self, exe, entry, DeviceTime::Unknown))
+        run_step(self, exe, entry, inputs, &mut NoLate, sync)
     }
 
     fn reset_state(&mut self, exe: ExecutableId, scope: StateScope) -> Result<(), ExecError> {
@@ -972,10 +890,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
                 engine.remove_entry(per_rank_exe[rank], entry)?;
             }
         }
-        self.executables[exe.index()]
-            .as_mut()
-            .expect("checked above")
-            .entries[entry.index()] = None;
+        self.executables.get_mut(exe)?.entries.remove(entry)?;
         Ok(())
     }
 
@@ -983,14 +898,8 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         let mut memory: HashMap<BufferRole, crate::MemoryCounterSnapshot> = HashMap::new();
         let engine_stats: Vec<ExecutorStats> =
             self.engines.iter().map(|engine| engine.stats()).collect();
-        // A coordinator keeps no timing of its own: its snapshot is empty, over the target its ranks share
-        // (`new` refuses an empty group).
-        let mut stats = ExecutorStats::empty(poot_profile::TimingSnapshot::new(
-            self.engines[0].device().target().id(),
-            poot_profile::BuildIdentity::current(),
-            0,
-            0,
-        ));
+        // The engines run no step of their own, so the step timing is the coordinator's alone.
+        let mut stats = ExecutorStats::empty(self.timer.snapshot().clone());
         for device in &engine_stats {
             stats.host_write_bytes += device.host_write_bytes;
             stats.output_read_bytes += device.output_read_bytes;
@@ -1018,12 +927,8 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
                 stats.memory.push((role, snapshot));
             }
         }
-        for (exe_index, executable) in self.executables.iter().enumerate() {
-            let Some(executable) = executable else {
-                continue;
-            };
-            for (entry_index, entry) in executable.entries.iter().enumerate() {
-                let Some(entry) = entry else { continue };
+        for (exe, executable) in self.executables.iter() {
+            for (entry_id, entry) in executable.entries.iter() {
                 stats.replays += entry.replays;
                 let mut per_stage: Vec<(StageId, u64, u64)> = Vec::new();
                 for (rank, local) in entry.per_rank.iter().enumerate() {
@@ -1037,8 +942,8 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
                 per_stage.sort_by_key(|(stage, _, _)| stage.0);
                 for (stage, recordings, replays) in per_stage {
                     stats.stages.push(StageStats {
-                        exe: ExecutableId::new(exe_index),
-                        entry: EntryId::new(entry_index),
+                        exe,
+                        entry: entry_id,
                         stage,
                         recordings,
                         replays,
@@ -1059,7 +964,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         for (engine, exe) in self.engines.iter_mut().zip(per_rank) {
             engine.unload(exe)?;
         }
-        self.executables[exe.index()] = None;
+        self.executables.remove(exe)?;
         Ok(())
     }
 }
@@ -1075,16 +980,9 @@ impl<D: Device + Collectives> Coordinator<D> {
             devices,
             ..
         } = self;
-        let executable = executables
-            .get_mut(exe.index())
-            .and_then(Option::as_mut)
-            .ok_or(LoadError::UnknownHandle)?;
+        let executable = executables.get_mut(exe)?;
         let per_rank_exe = &executable.per_rank;
-        let entry_data = executable
-            .entries
-            .get_mut(entry.index())
-            .and_then(Option::as_mut)
-            .ok_or(LoadError::UnknownHandle)?;
+        let entry_data = executable.entries.get_mut(entry)?;
         let graphs_before: Vec<u64> = engines
             .iter()
             .map(|engine| engine.device().native_counters().graph_instantiations)
@@ -1101,11 +999,11 @@ impl<D: Device + Collectives> Coordinator<D> {
                 let consumer = entry_data.per_rank[hop.to_rank]
                     .expect("a transfer's consumer rank holds the entry");
                 sends.push(Handoff {
-                    row: hop.row,
+                    transfer_id: hop.transfer_id,
                     destination: peers.get(hop.to_rank).import_buffer(
                         per_rank_exe[hop.to_rank],
                         consumer,
-                        hop.row,
+                        hop.transfer_id,
                     )?,
                 });
             }
@@ -1145,8 +1043,31 @@ impl<D: Device + Collectives> Coordinator<D> {
         Ok(())
     }
 
-    /// Submit every stage's recording producer first, then wait once on every device.
-    fn replay(
+    /// The ranks that hold stages of `entry`, in rank order.
+    fn participants(&self, exe: ExecutableId, entry: EntryId) -> Result<Vec<usize>, ExecError> {
+        Ok(self
+            .entry(exe, entry)?
+            .per_rank
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, local)| local.map(|_| rank))
+            .collect())
+    }
+
+    /// Whatever fails after the first submission leaves some stages' state committed: every
+    /// participating device's executable needs a complete reset, not just the one that failed.
+    fn require_reset_everywhere(&mut self, exe: ExecutableId, ranks: &[usize]) {
+        let Ok(executable) = self.executables.get(exe) else {
+            return;
+        };
+        let per_rank = executable.per_rank.clone();
+        for &rank in ranks {
+            self.engines[rank].require_reset(per_rank[rank]);
+        }
+    }
+
+    /// Submit every stage's recording, producer first.
+    fn submit(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
@@ -1158,42 +1079,22 @@ impl<D: Device + Collectives> Coordinator<D> {
             counters,
             ..
         } = self;
-        let executable = executables
-            .get_mut(exe.index())
-            .and_then(Option::as_mut)
-            .ok_or(LoadError::UnknownHandle)?;
+        let executable = executables.get_mut(exe)?;
         let per_rank_exe = executable.per_rank.clone();
-        let entry_data = executable
-            .entries
-            .get_mut(entry.index())
-            .and_then(Option::as_mut)
-            .ok_or(LoadError::UnknownHandle)?;
+        let entry_data = executable.entries.get_mut(entry)?;
         let per_rank = entry_data.per_rank.clone();
         let local = |rank: usize| per_rank[rank].expect("a participating rank");
 
-        // Whatever fails after the first submission leaves some stages' state committed: every
-        // device's executable needs a complete reset, not just the one that failed.
-        let poison = |engines: &mut [Engine<D>]| {
-            for &rank in ranks {
-                engines[rank].require_reset(per_rank_exe[rank]);
-            }
-        };
         for &rank in ranks {
-            if let Err(error) = engines[rank].begin_replays(per_rank_exe[rank]) {
-                poison(engines.as_mut_slice());
-                return Err(error);
-            }
+            engines[rank].begin_replays(per_rank_exe[rank])?;
         }
         // Every consumer device marks the point its already-enqueued work (this step's input writes,
         // an import buffer's zeroing) ends at, before any producer copies into it.
         for hop in &entry_data.hops {
             let rank = hop.to_rank;
-            if let Err(error) = engines[rank]
-                .between_replays(per_rank_exe[rank], |device| device.record_event(&hop.ready))
-            {
-                poison(engines.as_mut_slice());
-                return Err(error);
-            }
+            engines[rank]
+                .between_replays(per_rank_exe[rank], |device| device.record_event(&hop.ready))?;
+            counters[rank].event_records += 1;
         }
         for (global, placed) in entry_data.stages.iter().enumerate() {
             let rank = placed.rank;
@@ -1214,23 +1115,18 @@ impl<D: Device + Collectives> Coordinator<D> {
                         .map(|hop| &hop.ready),
                 )
                 .collect();
-            let ordered = (|| -> Result<(), ExecError> {
-                for event in waits {
-                    engines[rank].between_replays(exe, |device| device.wait_event(event))?;
-                }
-                engines[rank].replay_stage(exe, local(rank), placed.local)?;
-                for hop in entry_data
-                    .hops
-                    .iter()
-                    .filter(|hop| hop.from_stage == global)
-                {
-                    engines[rank].between_replays(exe, |device| device.record_event(&hop.event))?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = ordered {
-                poison(engines.as_mut_slice());
-                return Err(error);
+            for event in waits {
+                engines[rank].between_replays(exe, |device| device.wait_event(event))?;
+                counters[rank].event_waits += 1;
+            }
+            engines[rank].replay_stage(exe, local(rank), placed.local)?;
+            for hop in entry_data
+                .hops
+                .iter()
+                .filter(|hop| hop.from_stage == global)
+            {
+                engines[rank].between_replays(exe, |device| device.record_event(&hop.event))?;
+                counters[rank].event_records += 1;
             }
             counters[rank].launches += 1;
             counters[rank].dispatches +=
@@ -1244,19 +1140,245 @@ impl<D: Device + Collectives> Coordinator<D> {
             engines[rank].count_replay(per_rank_exe[rank], local(rank))?;
         }
         entry_data.replays += 1;
+        Ok(())
+    }
+}
 
-        // The one completion wait of the step, per device, in rank order. Every device is waited
-        // for even when one fails, so nothing is left in flight behind the error.
+impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
+    /// Each device takes the inputs its own slots name; one no device names is unknown.
+    fn bind_step(
+        &mut self,
+        exe: ExecutableId,
+        entry: EntryId,
+        inputs: &StepInputs<'_>,
+        _late: &[SlotKey],
+    ) -> Result<(), ExecError> {
+        self.check_usable()?;
+        let per_rank_exe = self.executable(exe)?.per_rank.clone();
+        let per_rank = self.entry(exe, entry)?.per_rank.clone();
+        let ranks = self.participants(exe, entry)?;
+
+        let mut split: Vec<StepInputs<'_>> = ranks.iter().map(|_| StepInputs::new()).collect();
+        for (key, value) in inputs.iter() {
+            let mut taken = false;
+            for (slot, &rank) in ranks.iter().enumerate() {
+                let entry = per_rank[rank].expect("a participating rank");
+                if self.engines[rank].takes_input(per_rank_exe[rank], entry, key)? {
+                    split[slot].push(key.clone(), value.shape, value.view);
+                    taken = true;
+                }
+            }
+            if !taken {
+                return Err(BindError::Unknown { key: key.clone() }.into());
+            }
+        }
+        // A checked write map goes to every device that names its slot, still as the checked type.
+        for (key, map) in inputs.write_maps() {
+            let mut taken = false;
+            for (slot, &rank) in ranks.iter().enumerate() {
+                let entry = per_rank[rank].expect("a participating rank");
+                if self.engines[rank].takes_input(per_rank_exe[rank], entry, key)? {
+                    split[slot].push_write_map(key.clone(), map);
+                    taken = true;
+                }
+            }
+            if !taken {
+                return Err(BindError::Unknown { key: key.clone() }.into());
+            }
+        }
+        for (slot, &rank) in ranks.iter().enumerate() {
+            let entry = per_rank[rank].expect("a participating rank");
+            self.engines[rank].bind_inputs(per_rank_exe[rank], entry, &split[slot])?;
+        }
+        Ok(())
+    }
+
+    /// A multi-device program has no host sync point and no late point, so nothing is asked of
+    /// `_sync` or `_late` between stages.
+    fn enqueue_step(
+        &mut self,
+        exe: ExecutableId,
+        entry: EntryId,
+        _sync: &mut dyn HostSync,
+        _late: &mut dyn LateInputs,
+    ) -> Result<(), ExecError> {
+        if !self.entry(exe, entry)?.recorded {
+            self.record(exe, entry)?;
+        }
+        let ranks = self.participants(exe, entry)?;
+        let Err(error) = self.submit(exe, entry, &ranks) else {
+            return Ok(());
+        };
+        self.require_reset_everywhere(exe, &ranks);
+        // The stages already submitted may still be copying into a peer's buffers: no caller may
+        // release anything before every device has finished them.
+        if let Err(unproven) = self.quiesce_all() {
+            tracing::warn!(error = %unproven, "a device did not finish after a failed multi-device step");
+        }
+        Err(error)
+    }
+
+    /// The one completion wait of the step, per device, in rank order. Every device is waited for even
+    /// when one fails, so nothing is left in flight behind the error.
+    fn complete_step(&mut self, exe: ExecutableId, entry: EntryId) -> Result<Duration, ExecError> {
+        let ranks = self.participants(exe, entry)?;
+        let per_rank_exe = self.executable(exe)?.per_rank.clone();
+        let per_rank = self.entry(exe, entry)?.per_rank.clone();
+        let started = Instant::now();
         let mut first: Option<ExecError> = None;
-        for &rank in ranks {
-            if let Err(error) = engines[rank].complete_entry(per_rank_exe[rank], local(rank)) {
+        for &rank in &ranks {
+            let local = per_rank[rank].expect("a participating rank");
+            if let Err(error) = self.engines[rank].complete_entry(per_rank_exe[rank], local) {
                 first.get_or_insert(error);
             }
         }
-        let Some(error) = first else { return Ok(()) };
+        let waited = started.elapsed();
+        let Some(error) = first else {
+            return Ok(waited);
+        };
         // Every rank replayed its stages and committed state, whatever the failure was.
-        poison(engines.as_mut_slice());
+        self.require_reset_everywhere(exe, &ranks);
         Err(error)
+    }
+
+    /// Each device is asked once for what it measured of the step; its measurement numbers the
+    /// dispatches of its own stages in replay order, and each stage takes its window of them. A device
+    /// that ran one stage keeps its whole measurement, span included, for that stage.
+    fn measure_step(
+        &mut self,
+        exe: ExecutableId,
+        entry: EntryId,
+    ) -> Result<StepMeasurement, ExecError> {
+        let ranks = self.participants(exe, entry)?;
+        let per_rank_exe = self.executable(exe)?.per_rank.clone();
+        let entry_data = self.entry(exe, entry)?;
+        let mut measured: Vec<DeviceTime> = vec![DeviceTime::Unknown; self.engines.len()];
+        for &rank in &ranks {
+            measured[rank] = self.engines[rank].device().device_time();
+        }
+        let mut stage_counts = vec![0usize; self.engines.len()];
+        for placed in &entry_data.stages {
+            stage_counts[placed.rank] += 1;
+        }
+        let mut next_dispatch = vec![0usize; self.engines.len()];
+        let mut stage_times = Vec::with_capacity(entry_data.stages.len());
+        for placed in &entry_data.stages {
+            let rank = placed.rank;
+            let local = entry_data.per_rank[rank].expect("a participating rank");
+            let dispatches =
+                self.engines[rank].stage_dispatches(per_rank_exe[rank], local, placed.local)?;
+            let time = if stage_counts[rank] == 1 {
+                measured[rank].clone()
+            } else {
+                measured[rank].window(next_dispatch[rank], dispatches)
+            };
+            next_dispatch[rank] += dispatches;
+            stage_times.push((rank, dispatches, time));
+        }
+        let stages = stage_times
+            .iter()
+            .zip(0u32..)
+            .map(|((rank, _, time), stage)| StageTiming {
+                stage,
+                device: self.devices[*rank].0,
+                time: coverage_of(time),
+            })
+            .collect();
+        let span = match ranks.as_slice() {
+            [only] => match &measured[*only] {
+                DeviceTime::Measured(device) => device.device_span,
+                DeviceTime::Unknown => None,
+            },
+            _ => None,
+        };
+        Ok(StepMeasurement {
+            time: program_order(&stage_times, span),
+            stages,
+        })
+    }
+
+    fn record_step(
+        &mut self,
+        exe: ExecutableId,
+        entry: EntryId,
+        host: HostTiming,
+        measured: &StepMeasurement,
+    ) -> Result<(), ExecError> {
+        let Self {
+            executables,
+            engines,
+            timer,
+            ..
+        } = self;
+        let executable = executables.get(exe)?;
+        let entry_data = executable.entries.get(entry)?;
+        timer.record(entry.raw(), host, measured, || {
+            let mut names = Vec::new();
+            for placed in &entry_data.stages {
+                let local = entry_data.per_rank[placed.rank].expect("a participating rank");
+                names.extend(engines[placed.rank].stage_dispatch_names(
+                    executable.per_rank[placed.rank],
+                    local,
+                    placed.local,
+                )?);
+            }
+            Ok(names)
+        })
+    }
+}
+
+/// The step's device time over its stages (`(rank, dispatch count, time)` in program order): the
+/// dispatches renumbered in program order and their summed duration, when every stage was measured.
+/// `span` is the one device's, for a step on one device; clocks of two devices do not compare, so a
+/// step over several has none.
+fn program_order(stages: &[(usize, usize, DeviceTime)], span: Option<Duration>) -> DeviceTime {
+    let mut sum = Some(Duration::ZERO);
+    let mut dispatches = Vec::new();
+    let mut first = 0;
+    for (_, count, time) in stages {
+        let DeviceTime::Measured(measured) = time else {
+            return DeviceTime::Unknown;
+        };
+        sum = sum
+            .zip(measured.sum_of_dispatch_durations)
+            .map(|(total, one)| total + one);
+        dispatches.extend(measured.dispatches.iter().map(|d| DispatchDeviceTime {
+            index: first + d.index,
+            duration: d.duration,
+        }));
+        first += count;
+    }
+    DeviceTime::Measured(MeasuredDeviceTime {
+        sum_of_dispatch_durations: sum,
+        device_span: span,
+        dispatches,
+    })
+}
+
+impl<D: Device + Collectives> Drop for Coordinator<D> {
+    /// Every device is waited for before anything is freed: a recording on one device may still be
+    /// writing a buffer, or waiting on an event, that another device owns, and the fields' own drops
+    /// would free it without waiting for the writer.
+    fn drop(&mut self) {
+        let mut unproven = None;
+        for engine in &mut self.engines {
+            match engine.quiesce() {
+                // A kernel fault is raised by a wait that completed.
+                Ok(()) | Err(ExecError::Fault { .. }) => {}
+                Err(error) => {
+                    unproven.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(error) = unproven {
+            tracing::error!(
+                %error,
+                "a device could not be proven finished: the coordinator's devices, buffers and events \
+                 are leaked rather than freed under it"
+            );
+            std::mem::forget(std::mem::replace(&mut self.executables, Table::new()));
+            std::mem::forget(std::mem::take(&mut self.engines));
+        }
     }
 }
 

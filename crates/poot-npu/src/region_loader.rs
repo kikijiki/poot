@@ -10,7 +10,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use crate::{VpuEmitError, emit_vpu};
 use crate::{aie_kernel_handle, vpu_kernel_handle};
-use poot_codegen::{KernelCache, Target as CodegenTarget, Toolchain};
+use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_executor::{CompiledRegion, LaunchKind, RegionLoadError, RegionLoader};
 use poot_graph_plan::{
     AieAbiRefusal, NpuHandle, NpuRegionRefusal, NpuTarget, Program, Region, Target,

@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 
-use poot_graph_plan::multi_device::{DeviceSpec, Topology, TopologyError, validate_topology};
+use poot_graph_plan::multi_device::{DeviceSpec, TopologyError, validate_distinct_devices};
 use poot_graph_plan::{
     ShardRule, multi_device::topology::DeviceId, staged::DevicePlacement, staged::ExpertPlacement,
     staged::Partition, staged::TargetSet,
@@ -239,10 +239,7 @@ pub fn balance_layers(
             layers: n,
         });
     }
-    validate_topology(&Topology {
-        devices: devices.to_vec(),
-        links: Vec::new(),
-    })?;
+    validate_distinct_devices(devices)?;
     let mut prefix = vec![0u64; n + 1];
     for (index, &layer) in bytes.layers.iter().enumerate() {
         prefix[index + 1] = prefix[index]

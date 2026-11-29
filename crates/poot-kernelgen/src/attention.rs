@@ -47,6 +47,8 @@
 //! running state is routed around the subtraction. A row with no unmasked key at all divides zero by zero,
 //! which is the NaN the oracle's softmax gives.
 
+use poot_graph_ir::KeyLayout;
+use poot_kernel_ir::Statement;
 use poot_kernel_ir::{
     BinOp, Body, COLLECTIVE_LANES, Constant, IndexAxis, LocalDecl, MathOp, Operand, Place, Rvalue,
     Ty, WorkgroupLocalDecl,
@@ -55,7 +57,7 @@ use poot_kernel_ir::{
 use crate::KernelGenError;
 use crate::data_movement::Cfg;
 use crate::emit::{copy as copy_local, cu};
-use crate::fused::{FusedScalarOp, emit_scalar_op};
+use crate::fused::emit_tanh;
 use crate::helpers::{copy, elem, ld, slice_dtype, slice_f32};
 use crate::precision::require_exact;
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
@@ -82,7 +84,12 @@ pub struct AttentionSpec {
     pub dk: usize,
     /// The value and output head width. Independent of `dk` (MLA: `dk` 192, `dv` 128).
     pub dv: usize,
-    /// How the key operand is laid out.
+    /// How the key operand is laid out. A [`KeyLayout::Split`] key takes the shared part as the kernel's
+    /// `k_shared` parameter, after `mask`; a [`KeyLayout::Paged`] key and value are the `[S, Hkv, D]` pools and
+    /// the `I32 [B, Lk / block]` block table is the `read` parameter after `mask`: key `t` of batch row `b` and
+    /// key head `g` is row `(slot * Hkv + g)` of its pool, `slot = read[b * nblk + t / block] * block +
+    /// t % block`, `nblk` the table's width. Every word of `read` must be a block of the pool: the kernel does
+    /// not clamp it.
     pub key: KeyLayout,
     /// The transform from the raw dot product to a score.
     pub score: ScoreTransform,
@@ -347,28 +354,6 @@ pub enum MaskKind {
     },
 }
 
-/// How the key operand is laid out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeyLayout {
-    /// One dense `[B, Hkv, Lk, Dk]` tensor.
-    Single,
-    /// `[B, Hkv, Lk, Dk - shared_dim]` followed by a `[B, 1, Lk, shared_dim]` tensor shared by every key
-    /// head: the kernel's `k` parameter is the first part and `k_shared` follows `mask`.
-    Split {
-        /// Width `s` of the part shared by every key head; the first part is `Dk - s` wide.
-        shared_dim: usize,
-    },
-    /// The keys and values stay in their paged pools: `k` is a `[S, Hkv, Dk]` pool, `v` a `[S, Hkv, Dv]` pool,
-    /// and the `I32 [B, ceil(Lk / block)]` `read` parameter that follows `mask` is the block table: key `t` of
-    /// batch row `b` and key head `g` is row `(slot * Hkv + g)` of its pool, `slot = read[b * nblk + t /
-    /// block] * block + t % block`, `nblk` the table's width. Every word of `read` must be a block of the pool:
-    /// the kernel does not clamp it.
-    Paged {
-        /// The positions each table entry covers , and the slots of one pool block.
-        block: usize,
-    },
-}
-
 /// Which keys a row visits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KeyBound {
@@ -617,9 +602,7 @@ fn validate(spec: &AttentionSpec) -> Result<(), KernelGenError> {
     }
     // A paged key's block table covers `lk / block` whole blocks.
     if let KeyLayout::Paged { block } = spec.key {
-        if block == 0 {
-            return Err(bad("block", block, 1));
-        }
+        let block = block.get();
         if !spec.lk.is_multiple_of(block) {
             return Err(KernelGenError::NotDivisible {
                 generator: GENERATOR,
@@ -1008,15 +991,8 @@ fn emit_score(
     let unit = crate::emit::bin(e, Ty::F32, BinOp::Mul, local_op(scaled), f32c(1.0 / cap));
     let tanh = e.let_(Ty::F32, Rvalue::Use(f32c(0.0)));
     let (al, stmts) = e.parts();
-    // `Tanh` rounds nothing, so the conversions are moot.
-    emit_scalar_op(
-        tanh,
-        FusedScalarOp::Tanh,
-        &[local_op(unit)],
-        RoundingConversions::NONE,
-        al,
-        stmts,
-    );
+    let value = emit_tanh(local_op(unit), al, stmts);
+    stmts.push(Statement::Assign(Place::local(tanh), value));
     crate::emit::bin(e, Ty::F32, BinOp::Mul, local_op(tanh), f32c(cap))
 }
 

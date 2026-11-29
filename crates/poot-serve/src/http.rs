@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::admin::{LoraAdminPolicy, handle_lora_admin, respond_lora_admin_denial};
-use crate::api::{ChatReq, CompletionReq, classify_handler_error};
+use crate::api::{ChatReq, CompletionReq};
 use crate::engine_plan::{EngineHealth, EngineState};
 use crate::handlers::{
     handle_chat, handle_completion, handle_embeddings, handle_rerank, stream_chat,
@@ -903,10 +903,8 @@ fn serve_model<R: BufRead>(
     match result {
         Ok(json) => respond(stream, 200, &json),
         Err(e) => {
-            // A malformed guided_regex/guided_json/guided_choice/response_format is a 400, not a 500
-            // (see classify_handler_error).
-            let (status, type_) = classify_handler_error(&e);
-            respond_error(stream, status, format_args!("{e:#}"), type_)
+            let (status, type_) = e.status_and_type();
+            respond_error(stream, status, e, type_)
         }
     }
 }

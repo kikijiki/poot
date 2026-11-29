@@ -3,7 +3,7 @@
 //! SC-002 (a short value reusing a larger freed arena slot still matches the oracle through a real
 //! dispatch). `pootc`'s STABLE-MIR-compiled `Add`/`Reduce` kernels below have a statically known
 //! shape per equation and bake their own bound into the generated SPIR-V, so reverting `poot-wgpu-runtime`'s
-//! length-buffer wiring to `DeviceBuffer::elem_count()` left this fixture's own tests green (recorded,
+//! length-buffer wiring to `WgpuBuffer::elem_count()` left this fixture's own tests green (recorded,
 //! then reverted) - neither kernel class here ever reads the per-dispatch length buffer at runtime.
 //! This file is still real evidence: arena-slot reuse does not, by itself, corrupt a real GPU
 //! dispatch. The decoupled-length contract itself (review F1: a shape-generic kernel that actually
@@ -34,7 +34,7 @@
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use std::sync::Arc;
 
-use poot_executor::{Arg, Device, Dispatch, Engine, Executor, NoSync, StepInputs};
+use poot_executor::{Arg, Device, DeviceDispatch, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::op::RedOp;
 use poot_graph_ir::{Builder, TensorType};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
@@ -64,16 +64,16 @@ fn fixture() -> (Graph, Vec<f32>, Vec<f32>, f32) {
     let ta = builder.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = builder.constant("b", TensorType::f32(vec![K])).unwrap();
     let v1 = builder
-        .binary(poot_graph_ir::op::BinOp::Add, ta, tb)
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, ta, tb)
         .unwrap();
     let s1 = builder.reduce(RedOp::Sum, v1, 0, true).unwrap();
     let tc = builder.constant("c", TensorType::f32(vec![1])).unwrap();
     let v2 = builder
-        .binary(poot_graph_ir::op::BinOp::Add, tc, tc)
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, tc, tc)
         .unwrap();
     let s2 = builder.reduce(RedOp::Max, v2, 0, true).unwrap();
     let out = builder
-        .binary(poot_graph_ir::op::BinOp::Add, s1, s2)
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, s1, s2)
         .unwrap();
     (builder.finish(out).unwrap(), a, b, c)
 }
@@ -174,7 +174,7 @@ fn disjoint_lifetimes_reuse_one_slot_and_match_the_oracle() {
 /// `tests/buffer_plan_arena.rs`, model-free and backend-neutral): `pootc`'s STABLE-MIR-compiled
 /// `Add`/`Reduce` kernels here have a statically known shape per equation and bake their own bound
 /// into the generated SPIR-V, so they never read the per-dispatch length buffer at
-/// all - reverting `build_dispatch_objects` to `DeviceBuffer::elem_count()` (recorded once, by hand,
+/// all - reverting `build_dispatch_objects` to `WgpuBuffer::elem_count()` (recorded once, by hand,
 /// in this card's own history) left this test green, because nothing in these two kernels' bodies
 /// ever consults that buffer's contents. The length buffer's runtime value governs a shape-generic
 /// kernel body (an imported kernel such as batched decode GEMV, `Len(param)` read at kernel-build
@@ -228,8 +228,11 @@ fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity() {
     let body = poot_kernel_ir::test_support::len_probe_kernel();
     let dir = std::env::temp_dir().join("poot-wgpu-device-sc002-len-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out_path =
-        poot_codegen::artifact_path(&dir, "sc002_len_probe", poot_codegen::Target::SpirvVulkan);
+    let out_path = poot_codegen::artifact_path(
+        &dir,
+        "sc002_len_probe",
+        poot_codegen::CodegenTarget::SpirvVulkan,
+    );
     let artifact =
         poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
             .expect("len_probe must compile to SpirV");
@@ -254,7 +257,7 @@ fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity() {
 
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &len_src,
@@ -292,7 +295,7 @@ fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity() {
 /// POOT-1205 SC-002: the engine refuses a dispatch whose asserted length exceeds its buffer by one element
 /// with the shared `DispatchError::ArgExceedsBuffer`, before this device is handed the dispatch.
 ///
-/// Mutation: remove the `check_arg_lengths` call in `Engine::walk` (`crates/poot-executor/src/engine.rs`);
+/// Mutation: remove the `check_arg_lengths` call in `Execution::walk` (`crates/poot-executor/src/engine/execution/transaction.rs`);
 /// the device records the dispatch and the step no longer fails, so this row goes red.
 #[test]
 fn an_over_length_dispatch_is_refused_by_the_engine_on_wgpu() {
@@ -304,7 +307,7 @@ fn an_over_length_dispatch_is_refused_by_the_engine_on_wgpu() {
 
 /// POOT-1450: an untyped arena slot reaches a kernel only through a typed view its bytes admit, on real wgpu
 /// (`poot_executor_parity::view_probe`). Mutations: `BufferStorage::view_elems` admits any view of a typed buffer;
-/// drop its whole-elements check; `DeviceBuffer::view` keeps the allocation's storage.
+/// drop its whole-elements check; `WgpuBuffer::view` keeps the allocation's storage.
 #[test]
 fn an_arena_slot_is_bound_only_through_a_view_it_admits_on_wgpu() {
     let Some(mut device) = require_wgpu() else {
@@ -316,7 +319,7 @@ fn an_arena_slot_is_bound_only_through_a_view_it_admits_on_wgpu() {
     let out_path = poot_codegen::artifact_path(
         &dir,
         "poot1450_len_probe",
-        poot_codegen::Target::SpirvVulkan,
+        poot_codegen::CodegenTarget::SpirvVulkan,
     );
     let artifact =
         poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)

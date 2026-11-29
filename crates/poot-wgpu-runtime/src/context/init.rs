@@ -1,6 +1,7 @@
 use crate::timestamps::storage_entry;
 use crate::{
-    CachedPipeline, Context, ContextOptions, DeviceHealth, DeviceTimingAccumulator, RuntimeError,
+    CachedPipeline, DeviceHealth, DeviceTimingAccumulator, WgpuContext, WgpuContextOptions,
+    WgpuError,
 };
 use poot_codegen::CompiledKernel;
 use poot_target::ArgAccess;
@@ -9,32 +10,32 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 
-impl Context {
+impl WgpuContext {
     /// A context with device-timing off (the default; no per-dispatch overhead).
-    pub fn new() -> Result<Self, RuntimeError> {
-        Self::new_with_options(ContextOptions::default())
+    pub fn new() -> Result<Self, WgpuError> {
+        Self::new_with_options(WgpuContextOptions::default())
     }
 
-    /// [`Self::new`] with explicit [`ContextOptions`].
-    pub fn new_with_options(options: ContextOptions) -> Result<Self, RuntimeError> {
+    /// [`Self::new`] with explicit [`WgpuContextOptions`].
+    pub fn new_with_options(options: WgpuContextOptions) -> Result<Self, WgpuError> {
         pollster::block_on(Self::new_async(false, 0, options))
     }
 
     /// A context for the typed Card 552 timing path. `max_in_flight_queries` is the declared bound
     /// (review F3) on concurrently un-drained timestamp-readback resources - `0` means detailed
     /// collection is off entirely (the counters-only default: no query resources are ever created,
-    /// and [`Context::drain_device_timing`] always reports nothing); any positive value turns
+    /// and [`WgpuContext::drain_device_timing`] always reports nothing); any positive value turns
     /// collection on and bounds it.
-    pub fn new_with_device_timing(max_in_flight_queries: usize) -> Result<Self, RuntimeError> {
+    pub fn new_with_device_timing(max_in_flight_queries: usize) -> Result<Self, WgpuError> {
         pollster::block_on(Self::new_async(
             max_in_flight_queries > 0,
             max_in_flight_queries,
-            ContextOptions::default(),
+            WgpuContextOptions::default(),
         ))
     }
 
-    /// Whether this context was built with [`Context::new_with_device_timing`] at a positive bound
-    /// (Card 552): read by [`Context::submit_encoded`] (the one submit path, review F1) to decide
+    /// Whether this context was built with [`WgpuContext::new_with_device_timing`] at a positive bound
+    /// (Card 552): read by [`WgpuContext::submit_encoded`] (the one submit path, review F1) to decide
     /// whether to request per-dispatch timestamps on the replayed work at all.
     pub fn device_timing(&self) -> bool {
         self.device_timing.get()
@@ -127,7 +128,6 @@ impl Context {
             e4m3_storage: poot_target::E4m3Storage::PackedLanes,
             native_two_byte_floats: false,
             rounding_conversions: poot_target::RoundingConversions::NONE,
-            peer_transport: false,
             // The limit of the device as opened: wgpu-core raises every adapter's value to the WebGPU floor and
             // refuses a binding offset that is not a multiple of it.
             storage_offset_align: NonZeroU64::new(u64::from(
@@ -141,8 +141,8 @@ impl Context {
     pub(crate) async fn new_async(
         device_timing: bool,
         max_in_flight_queries: usize,
-        options: ContextOptions,
-    ) -> Result<Self, RuntimeError> {
+        options: WgpuContextOptions,
+    ) -> Result<Self, WgpuError> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
@@ -152,7 +152,7 @@ impl Context {
                 force_fallback_adapter: false,
             })
             .await
-            .map_err(|e| RuntimeError::NoAdapter(e.to_string()))?;
+            .map_err(|e| WgpuError::NoAdapter(e.to_string()))?;
 
         // PASSTHROUGH_SHADERS is required for raw SPIR-V; the rest are enabled only if available.
         // SHADER_I16 and SHADER_INT64 are required too: the codegen's SPIR-V may declare the Int16 and
@@ -210,7 +210,7 @@ impl Context {
                 trace: wgpu::Trace::Off,
             })
             .await
-            .map_err(|e| RuntimeError::DeviceInit(e.to_string()))?;
+            .map_err(|e| WgpuError::DeviceInit(e.to_string()))?;
         // The granted device limit (source of truth for dispatch folding), not a hardcoded 65535.
         let max_workgroups = device.limits().max_compute_workgroups_per_dimension;
         // Card 453 D1: raw largest single buffer this device accepts (queried, not hardcoded).
@@ -278,7 +278,7 @@ impl Context {
         // class (submission/creation-time errors routed through wgpu's error sink, which does consult this
         // callback, unlike the `Device::poll` fatal path that panics in `wgpu-core`'s formatter): it prints
         // the `Display` and `Debug` forms plus each link of the `source()` chain to stderr, then re-raises
-        // (card 537, SC-003). Gated behind `ContextOptions::uncaptured_error_diagnostics`: wgpu's own default uncaptured-error handler panics, so installing a custom one here
+        // (card 537, SC-003). Gated behind `WgpuContextOptions::uncaptured_error_diagnostics`: wgpu's own default uncaptured-error handler panics, so installing a custom one here
         // must never turn that into silent continuation - the option only adds detail to a fatal
         // error, it never decides whether one is fatal. Debugging-only: the extra diagnostics never change
         // whether or what panics, only what gets printed first.
@@ -301,7 +301,7 @@ impl Context {
         device.set_device_lost_callback(move |reason, message| {
             lost.lose(format!("{reason:?}: {message}"));
         });
-        let mut context = Context {
+        let mut context = WgpuContext {
             health,
             wait_timeout: options.wait_timeout,
             _instance: instance,
@@ -357,9 +357,9 @@ impl Context {
         &self,
         key: &str,
         kernel: &CompiledKernel,
-    ) -> Result<(wgpu::ComputePipeline, wgpu::BindGroupLayout), RuntimeError> {
+    ) -> Result<(wgpu::ComputePipeline, wgpu::BindGroupLayout), WgpuError> {
         let poot_codegen::KernelCode::SpirvWords(words) = kernel.code() else {
-            return Err(RuntimeError::WrongKernelTarget {
+            return Err(WgpuError::WrongKernelTarget {
                 actual: kernel.target(),
             });
         };
@@ -548,7 +548,7 @@ fn probe_amd_shader_core(
 }
 
 /// The launch-shape limits of a wgpu device, converted from what the device was granted and what its
-/// adapter reports (the seam [`Context::device_caps`] reads, so a test can feed sentinel values).
+/// adapter reports (the seam [`WgpuContext::device_caps`] reads, so a test can feed sentinel values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchCaps {
     pub(crate) max_workgroup_size: [u32; 3],
@@ -715,7 +715,7 @@ mod launch_caps_device_receipt {
     fn a_live_amd_device_reports_the_launch_limits_the_fixture_documents() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
@@ -749,7 +749,7 @@ mod launch_caps_device_receipt {
 mod card537_wgpu_debug_tests {
     use super::*;
 
-    /// SC-003: with `ContextOptions::uncaptured_error_diagnostics` set, an injected wgpu validation error is
+    /// SC-003: with `WgpuContextOptions::uncaptured_error_diagnostics` set, an injected wgpu validation error is
     /// still fatal - the custom `on_uncaptured_error` handler decorates it with diagnostics and re-panics, it
     /// never swallows it into silent continuation. Skips cleanly without a wgpu device.
     ///
@@ -761,9 +761,9 @@ mod card537_wgpu_debug_tests {
     fn wgpu_debug_never_downgrades_a_fatal_uncaptured_error() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new_with_options(ContextOptions {
+            WgpuContext::new_with_options(WgpuContextOptions {
                 uncaptured_error_diagnostics: true,
-                ..ContextOptions::default()
+                ..WgpuContextOptions::default()
             }),
         ) else {
             return;

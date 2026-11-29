@@ -58,6 +58,7 @@ mod discovery;
 mod error;
 mod host_memory;
 mod hsaco;
+mod in_flight;
 mod owner;
 mod queue;
 mod transfer;
@@ -68,6 +69,7 @@ pub use buffer::RocmBuffer;
 pub use context::{DispatchSpan, RocmContext, RocmContextOptions, UploadStrategy};
 pub use error::{DeviceFault, HsaStatus, RocmError};
 pub use hsaco::{BatchedDispatch, BoundKernarg, HsacoModule, KernargSlot, KernelHandle};
+pub use in_flight::{ChangedKernarg, FaultPageBinding, InFlightReport};
 
 #[cfg(test)]
 mod tests;

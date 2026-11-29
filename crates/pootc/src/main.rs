@@ -211,8 +211,12 @@ fn stage_artifact_set(
         files.push(json_name);
 
         for (backend, target, extension) in [
-            ("spirv-vulkan", poot_codegen::Target::SpirvVulkan, "spv"),
-            ("nvptx", poot_codegen::Target::Nvptx, "ptx"),
+            (
+                "spirv-vulkan",
+                poot_codegen::CodegenTarget::SpirvVulkan,
+                "spv",
+            ),
+            ("nvptx", poot_codegen::CodegenTarget::Nvptx, "ptx"),
         ] {
             let artifact_name = format!("{}.{}", kernel.source_name, extension);
             poot_codegen::compile(&kernel.body, target, &stage.path().join(&artifact_name))

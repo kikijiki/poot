@@ -17,7 +17,7 @@ use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Executor, NoSync, StepInputs};
 use poot_executor_parity::assert_within_class;
 use poot_graph_ir::analysis::Tier2Class;
-use poot_graph_ir::op::{FusedOp, FusedOperand, OpKind, UnOp};
+use poot_graph_ir::op::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
 use poot_graph_ir::{Graph, Slot, SlotKey, Storage, ValueId};
 use poot_graph_plan::{CompileOptions, KernelChoice, Target, cse, fuse, staged::StagedProgram};
 use poot_kernelgen::{KernelRequest, ScoreTransform};
@@ -336,8 +336,8 @@ fn gemma2_softcap_flash_prefill_gpu_matches_cpu() {
 
 /// Bind a decode graph's one-element slots (`Token`/`Pos`) and Const inputs with deterministic
 /// pseudo-random data, keyed by input index. `Storage::State` (the KV cache) is deliberately left
-/// unbound here: the resident executor reads carried state from its own `state_in: &[DeviceBuffer]`
-/// parameter, not the host `inputs` map (same convention as `poot-llm/tests/wgpu_qwen2.rs`'s
+/// unbound here: the executor reads carried state from its own state buffers, not
+/// from the host `inputs` map (same convention as `poot-llm/tests/wgpu_qwen2.rs`'s
 /// `qwen2_decode_kv_gpu_resident_matches_cpu`); the CPU oracle side inserts it separately as plain
 /// tensors for `eval_with_state`.
 fn bind_decode(g: &poot_graph_ir::Graph, pos: usize, token: u32) -> HashMap<ValueId, Value> {
@@ -454,7 +454,7 @@ fn carries_gelu(region: &poot_graph_ir::op::FusedRegion) -> bool {
     let has_exp = region
         .steps
         .iter()
-        .any(|s| matches!(s.op, FusedOp::Unary(UnOp::Exp)));
+        .any(|s| matches!(s.op, FusedOp::Unary(ElementwiseUnOp::Exp)));
     let has_coeff = region.steps.iter().any(|s| {
         s.inputs
             .contains(&FusedOperand::Lit(poot_graph_ir::Scalar::F32(0.044715)))

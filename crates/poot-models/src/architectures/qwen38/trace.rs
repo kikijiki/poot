@@ -13,7 +13,7 @@
 //! QSA mask ([`qsa_select`](super::qsa::qsa_select)), `components::moe` and `components::ple`; the
 //! gated residual around them is the family's own ([`gated_residual`](super::gated_residual)).
 
-use poot_graph_ir::{BinOp, Builder, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Traced};
 use poot_weights::{HyperSite, WeightId, WeightMap, WeightRole};
 
 use super::LayerKind;
@@ -126,7 +126,11 @@ pub(super) fn trace_step(
         let _scope = b.layer_scope(l);
         // The PLE reads the raw multi-stream state, before the layer's first gate.
         if let (Some(weights), Some(params)) = (&layer.ple, &p.ple[l]) {
-            x = b.binary(BinOp::Add, x, ple(b, step, l, x, weights, params)?)?;
+            x = b.binary(
+                ElementwiseBinOp::Add,
+                x,
+                ple(b, step, l, x, weights, params)?,
+            )?;
         }
         let (input, weights) = gated_residual::input(b, x, &layer.attn_gate, hyper)?;
         let mixed = match &layer.mixer {

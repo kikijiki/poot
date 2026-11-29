@@ -97,6 +97,9 @@ pub enum GroupingFault {
 /// One evaluator, one error type. Every walk refusal is one of these.
 #[derive(Debug, thiserror::Error)]
 pub enum EvalError {
+    /// An iota or computed constant of the graph has no exact value.
+    #[error("computed constant: {0}")]
+    ComputedConstant(#[from] poot_graph_ir::error::ShapeError),
     /// The execution-validation packet failed; the failure is carried through unchanged.
     #[error(transparent)]
     Validation(#[from] ExecutionValidationFailure),

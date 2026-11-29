@@ -1,7 +1,7 @@
 use poot_tensor::DType;
 use std::collections::HashMap;
 
-use poot_graph_ir::{BinOp, Builder, Scalar, StateRole, TensorType, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Scalar, StateRole, TensorType};
 
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::test_support::graph_fixtures;
@@ -21,10 +21,12 @@ fn exact_i32_binary_uses_authoritative_words_with_scalar_and_broadcast_forms() {
     let y = b
         .constant("y", TensorType::new(vec![1, 3], DType::I32))
         .unwrap();
-    let sum = b.binary(BinOp::Add, x, y).unwrap();
-    let shifted = b.binary_scalar(BinOp::Sub, sum, Scalar::I32(1)).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let shifted = b
+        .binary_scalar(ElementwiseBinOp::Sub, sum, Scalar::I32(1))
+        .unwrap();
     let out = b
-        .binary_scalar(BinOp::Mul, shifted, Scalar::I32(-1))
+        .binary_scalar(ElementwiseBinOp::Mul, shifted, Scalar::I32(-1))
         .unwrap();
     let g = b.finish(out).unwrap();
     let mut inputs = HashMap::new();
@@ -71,9 +73,9 @@ fn signed_and_unsigned_i32_comparisons_diverge_at_the_sign_bit() {
     let zero = b
         .constant("zero", TensorType::new(vec![4], DType::I32))
         .unwrap();
-    let max = b.binary(BinOp::Max, x, zero).unwrap();
-    let signed = b.binary(BinOp::Ge, x, zero).unwrap();
-    let unsigned = b.binary(BinOp::GeU, x, zero).unwrap();
+    let max = b.binary(ElementwiseBinOp::Max, x, zero).unwrap();
+    let signed = b.binary(ElementwiseBinOp::Ge, x, zero).unwrap();
+    let unsigned = b.binary(ElementwiseBinOp::GeU, x, zero).unwrap();
     let g = b.finish(unsigned).unwrap();
     let mut inputs = HashMap::new();
     inputs.insert(
@@ -132,7 +134,7 @@ fn unsigned_remainder_matches_u32_modulus_literals_above_the_sign_bit() {
     let m = b
         .constant("m", TensorType::new(vec![5], DType::I32))
         .unwrap();
-    let out = b.binary(BinOp::RemU, x, m).unwrap();
+    let out = b.binary(ElementwiseBinOp::RemU, x, m).unwrap();
     let g = b.finish(out).unwrap();
     let mut inputs = HashMap::new();
     inputs.insert(x.id(), Value::from(i32_tensor(vec![5], &dividends)));
@@ -164,7 +166,7 @@ fn unsigned_remainder_matches_u32_modulus_literals_above_the_sign_bit() {
     let m0 = b0
         .constant("m", TensorType::new(vec![1], DType::I32))
         .unwrap();
-    let out0 = b0.binary(BinOp::RemU, x0, m0).unwrap();
+    let out0 = b0.binary(ElementwiseBinOp::RemU, x0, m0).unwrap();
     let g0 = b0.finish(out0).unwrap();
     let err = eval(
         &g0,
@@ -252,7 +254,9 @@ fn i32_words_are_exact_and_a_non_i32_bind_is_refused() {
     let x = b
         .constant("x", TensorType::new(vec![1], DType::I32))
         .unwrap();
-    let out = b.binary_scalar(BinOp::Add, x, Scalar::I32(1)).unwrap();
+    let out = b
+        .binary_scalar(ElementwiseBinOp::Add, x, Scalar::I32(1))
+        .unwrap();
     let g = b.finish(out).unwrap();
     // 2^24 + 1 is not an f32: the sum is exact only because the words are never widened.
     let mut inputs = HashMap::from([(
@@ -292,7 +296,9 @@ fn exact_concat_combines_two_authoritative_i32_parts() {
         .constant("legacy", TensorType::new(vec![1], DType::I32))
         .unwrap();
     let joined = b.concat(0, &[exact, legacy]).unwrap();
-    let out = b.binary_scalar(BinOp::Add, joined, Scalar::I32(0)).unwrap();
+    let out = b
+        .binary_scalar(ElementwiseBinOp::Add, joined, Scalar::I32(0))
+        .unwrap();
     let g = b.finish(out).unwrap();
     let inputs = HashMap::from([
         (
@@ -326,7 +332,9 @@ fn exact_i32_scalar_empty_overflow_and_error_precedence_are_total() {
     let scalar = b
         .constant("scalar", TensorType::scalar(DType::I32))
         .unwrap();
-    let wrapped = b.binary_scalar(BinOp::Add, scalar, Scalar::I32(1)).unwrap();
+    let wrapped = b
+        .binary_scalar(ElementwiseBinOp::Add, scalar, Scalar::I32(1))
+        .unwrap();
     let scalar_graph = b.finish(wrapped).unwrap();
     assert_eq!(
         eval(
@@ -370,12 +378,14 @@ fn exact_i32_bit_and_select_match_wrapping_word_semantics() {
     let y = b
         .constant("y", TensorType::new(vec![4], DType::I32))
         .unwrap();
-    let and = b.binary(BinOp::And, x, y).unwrap();
-    let or = b.binary(BinOp::Or, x, y).unwrap();
-    let xor = b.binary(BinOp::Xor, x, y).unwrap();
-    let shl = b.binary_scalar(BinOp::Shl, x, Scalar::I32(33)).unwrap();
-    let shr = b.binary(BinOp::Shr, x, y).unwrap();
-    let not = b.unary(UnOp::Not, x).unwrap();
+    let and = b.binary(ElementwiseBinOp::And, x, y).unwrap();
+    let or = b.binary(ElementwiseBinOp::Or, x, y).unwrap();
+    let xor = b.binary(ElementwiseBinOp::Xor, x, y).unwrap();
+    let shl = b
+        .binary_scalar(ElementwiseBinOp::Shl, x, Scalar::I32(33))
+        .unwrap();
+    let shr = b.binary(ElementwiseBinOp::Shr, x, y).unwrap();
+    let not = b.unary(ElementwiseUnOp::Not, x).unwrap();
     let selected = b.select(and, or, xor).unwrap();
     let g = b.finish(selected).unwrap();
     let mut inputs = HashMap::new();
@@ -598,10 +608,10 @@ fn exact_i32_compare_sub_select_are_wordwise() {
     let builder = Builder::for_tests();
     let left = graph_fixtures::i32_constant(&builder, "left", vec![2]).unwrap();
     let right = graph_fixtures::i32_constant(&builder, "right", vec![2]).unwrap();
-    let signed = builder.binary(BinOp::Ge, left, right).unwrap();
-    let unsigned = builder.binary(BinOp::GeU, left, right).unwrap();
+    let signed = builder.binary(ElementwiseBinOp::Ge, left, right).unwrap();
+    let unsigned = builder.binary(ElementwiseBinOp::GeU, left, right).unwrap();
     let difference = builder
-        .binary_scalar(BinOp::Sub, left, Scalar::I32(-1))
+        .binary_scalar(ElementwiseBinOp::Sub, left, Scalar::I32(-1))
         .unwrap();
     let output = builder.select(difference, signed, unsigned).unwrap();
     let graph = builder.finish(output).unwrap();
@@ -621,7 +631,7 @@ fn exact_i32_compare_sub_select_are_wordwise() {
     let builder = Builder::for_tests();
     let left = graph_fixtures::i32_constant(&builder, "tie.left", vec![1]).unwrap();
     let right = graph_fixtures::i32_constant(&builder, "tie.right", vec![1]).unwrap();
-    let signed_tie = builder.binary(BinOp::Ge, left, right).unwrap();
+    let signed_tie = builder.binary(ElementwiseBinOp::Ge, left, right).unwrap();
     let graph = builder.finish(signed_tie).unwrap();
     let result = eval(
         &graph,
@@ -1022,9 +1032,11 @@ fn address_chain_graph(
     let slot_iota = graph_fixtures::i32_constant(&builder, "address.slots", vec![slots]).unwrap();
     let row_column = builder.reshape(row_ids, vec![rows, 1]).unwrap();
     let row_base = builder
-        .binary_scalar(BinOp::Mul, row_column, Scalar::I32(stride))
+        .binary_scalar(ElementwiseBinOp::Mul, row_column, Scalar::I32(stride))
         .unwrap();
-    let address = builder.binary(BinOp::Add, row_base, slot_iota).unwrap();
+    let address = builder
+        .binary(ElementwiseBinOp::Add, row_base, slot_iota)
+        .unwrap();
     let flat = builder.reshape(address, vec![rows * slots]).unwrap();
     let gathered = builder.gather(table, 0, flat).unwrap();
     (
@@ -1163,9 +1175,11 @@ fn computed_gather_addresses_are_bounds_checked() {
     let row_ids = graph_fixtures::i32_constant(&builder, "score.rows", vec![2]).unwrap();
     let expert_ids = graph_fixtures::i32_constant(&builder, "score.ids", vec![2]).unwrap();
     let row_base = builder
-        .binary_scalar(BinOp::Mul, row_ids, Scalar::I32(3))
+        .binary_scalar(ElementwiseBinOp::Mul, row_ids, Scalar::I32(3))
         .unwrap();
-    let address = builder.binary(BinOp::Add, row_base, expert_ids).unwrap();
+    let address = builder
+        .binary(ElementwiseBinOp::Add, row_base, expert_ids)
+        .unwrap();
     let gathered = builder.gather(scores, 0, address).unwrap();
     let graph = builder.finish(gathered).unwrap();
     let bind = |ids: [i32; 2]| {
@@ -1217,11 +1231,11 @@ fn state_carrying_graph() -> (
             StateRole::Recurrent,
         )
         .unwrap();
-    let cache_next = b.binary(BinOp::Add, cache, cache).unwrap();
+    let cache_next = b.binary(ElementwiseBinOp::Add, cache, cache).unwrap();
     let counter_next = b
-        .binary_scalar(BinOp::Sub, counter, Scalar::I32(-1))
+        .binary_scalar(ElementwiseBinOp::Sub, counter, Scalar::I32(-1))
         .unwrap();
-    let logits = b.binary(BinOp::Sub, cache_next, cache).unwrap();
+    let logits = b.binary(ElementwiseBinOp::Sub, cache_next, cache).unwrap();
     let graph = b
         .finish(
             poot_graph_ir::Outputs::new(logits)
@@ -1298,7 +1312,7 @@ fn exact_i32_with_state_publishes_shared_allocations() {
             StateRole::Recurrent,
         )
         .unwrap();
-    let logits = b.binary(BinOp::Add, cache, cache).unwrap();
+    let logits = b.binary(ElementwiseBinOp::Add, cache, cache).unwrap();
     let graph = b
         .finish(
             poot_graph_ir::Outputs::new(logits).with_state(&[(cache, cache), (counter, counter)]),
@@ -1434,7 +1448,7 @@ fn exact_i32_dynamic_update_slice_rejects_an_out_of_range_position() {
 // separate narrower "storage-aware value path" this test proved had its own named-op-list admission
 // (Binary/Select evaluate I32, Unary Not does not). The one unified walk has no such list: every I32
 // op dispatches on its own operands uniformly, and `ops::elementwise::unary_i32_word` does define
-// `UnOp::Not` (`!value`) - so under `eval`, an I32 Unary Not now evaluates successfully instead of
+// `ElementwiseUnOp::Not` (`!value`) - so under `eval`, an I32 Unary Not now evaluates successfully instead of
 // failing closed. There is no narrower path left to prove has a shorter admitted-op list than the
 // walk at large.
 
@@ -1455,7 +1469,7 @@ fn eval_i32_requires_an_i32_tensor() {
     let y = b
         .constant("y", TensorType::new(vec![2], DType::I32))
         .unwrap();
-    let out = b.binary(BinOp::Add, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let g = b.finish(out).unwrap();
     let f32_only = HostTensor::f32(vec![2], vec![1.0, 2.0]);
     let inputs = HashMap::from([

@@ -1,7 +1,7 @@
 //! The definition of `OpKind::BlockTopK`: the per-query block selection of a sparse-attention indexer.
 
 use super::{
-    BinOp, Builder, BuilderError, RedOp, Scalar, Traced, stable_descending_rank,
+    Builder, BuilderError, ElementwiseBinOp, RedOp, Scalar, Traced, stable_descending_rank,
     stable_descending_rank_masked, top_k_keep_mask,
 };
 use crate::types::DType;
@@ -36,16 +36,28 @@ pub fn block_top_k_packed(
     )?;
     let first = b.broadcast(
         b.reshape(
-            b.binary_scalar(BinOp::Mul, b.iota(blocks)?, Scalar::F32(ratio as f32))?,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                b.iota(blocks)?,
+                Scalar::F32(ratio as f32),
+            )?,
             vec![1, 1, 1, blocks],
         )?,
         wide,
     )?;
-    let last = b.binary_scalar(BinOp::Add, first, Scalar::F32((ratio - 1) as f32))?;
-    let eligible = b.binary(BinOp::Ge, pos, last)?;
+    let last = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        first,
+        Scalar::F32((ratio - 1) as f32),
+    )?;
+    let eligible = b.binary(ElementwiseBinOp::Ge, pos, last)?;
 
     let rank = stable_descending_rank_masked(b, scores, eligible)?;
-    let keep = b.binary(BinOp::Mul, top_k_keep_mask(b, rank, k)?, eligible)?;
+    let keep = b.binary(
+        ElementwiseBinOp::Mul,
+        top_k_keep_mask(b, rank, k)?,
+        eligible,
+    )?;
 
     // Kept blocks by id ascending, then the rest: rank the negated sort key `id + NB * (1 - keep)`.
     let id = b.broadcast(
@@ -53,15 +65,15 @@ pub fn block_top_k_packed(
         b.aval(keep)?.shape,
     )?;
     let dropped = b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, keep, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, keep, Scalar::F32(1.0))?,
         Scalar::F32(-(blocks as f32)),
     )?;
     let order = stable_descending_rank(
         b,
         b.binary_scalar(
-            BinOp::Mul,
-            b.binary(BinOp::Add, id, dropped)?,
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Add, id, dropped)?,
             Scalar::F32(-1.0),
         )?,
     )?;
@@ -75,9 +87,9 @@ pub fn block_top_k_packed(
     )?;
     let filled = b.cast(
         b.binary(
-            BinOp::Ge,
+            ElementwiseBinOp::Ge,
             b.broadcast(kept, vec![rows, one, tokens, k])?,
-            b.binary_scalar(BinOp::Add, slot, Scalar::F32(1.0))?,
+            b.binary_scalar(ElementwiseBinOp::Add, slot, Scalar::F32(1.0))?,
         )?,
         DType::I32,
     )?;
@@ -88,7 +100,7 @@ pub fn block_top_k_packed(
     let ids = b.select(
         filled,
         ids,
-        b.binary_scalar(BinOp::Add, none, Scalar::I32(-1))?,
+        b.binary_scalar(ElementwiseBinOp::Add, none, Scalar::I32(-1))?,
     )?;
     b.concat(3, &[ids, b.cast(keep, DType::I32)?])
 }

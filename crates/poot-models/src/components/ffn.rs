@@ -1,6 +1,6 @@
 //! The gated (SwiGLU) feed-forward block: `down(silu(gate(x)) * up(x))`.
 
-use poot_graph_ir::{BinOp, Builder, Scalar, Traced, UnOp, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Scalar, Traced, ops};
 use poot_weights::{FfnRole, WeightId, WeightMap, WeightRole};
 
 use super::linear::{Weight, WeightError, linear};
@@ -101,9 +101,9 @@ impl Glu {
 
 /// `min(x, limit)`: there is no Min or Clamp primitive, so `-max(-x, -limit)`.
 fn clamp_above(b: &Builder, x: Traced, limit: f32) -> Result<Traced, TraceError> {
-    let negated = b.unary(UnOp::Neg, x)?;
-    let capped = b.binary_scalar(BinOp::Max, negated, Scalar::F32(-limit))?;
-    Ok(b.unary(UnOp::Neg, capped)?)
+    let negated = b.unary(ElementwiseUnOp::Neg, x)?;
+    let capped = b.binary_scalar(ElementwiseBinOp::Max, negated, Scalar::F32(-limit))?;
+    Ok(b.unary(ElementwiseUnOp::Neg, capped)?)
 }
 
 /// `gate` and `up` (same shape) combined by `glu`.
@@ -115,7 +115,7 @@ pub fn glu(b: &Builder, gate: Traced, up: Traced, glu: &Glu) -> Result<Traced, T
             let gate = clamp_above(b, gate, limit)?;
             let up = clamp_above(
                 b,
-                b.binary_scalar(BinOp::Max, up, Scalar::F32(-limit))?,
+                b.binary_scalar(ElementwiseBinOp::Max, up, Scalar::F32(-limit))?,
                 limit,
             )?;
             Ok(ops::swiglu(b, gate, up)?)
@@ -124,17 +124,20 @@ pub fn glu(b: &Builder, gate: Traced, up: Traced, glu: &Glu) -> Result<Traced, T
             let gate = clamp_above(b, gate, limit)?;
             let up = clamp_above(
                 b,
-                b.binary_scalar(BinOp::Max, up, Scalar::F32(-limit))?,
+                b.binary_scalar(ElementwiseBinOp::Max, up, Scalar::F32(-limit))?,
                 limit,
             )?;
             let swish = b.binary(
-                BinOp::Mul,
+                ElementwiseBinOp::Mul,
                 gate,
-                ops::sigmoid(b, b.binary_scalar(BinOp::Mul, gate, Scalar::F32(alpha))?)?,
+                ops::sigmoid(
+                    b,
+                    b.binary_scalar(ElementwiseBinOp::Mul, gate, Scalar::F32(alpha))?,
+                )?,
             )?;
             Ok(b.binary(
-                BinOp::Mul,
-                b.binary_scalar(BinOp::Add, up, Scalar::F32(1.0))?,
+                ElementwiseBinOp::Mul,
+                b.binary_scalar(ElementwiseBinOp::Add, up, Scalar::F32(1.0))?,
                 swish,
             )?)
         }
@@ -197,7 +200,12 @@ impl PlainMlpWeights {
 pub fn relu2_mlp(b: &Builder, x: Traced, w: &PlainMlpWeights) -> Result<Traced, TraceError> {
     let bias = |i: usize| w.bias.as_ref().map(|biases| &biases[i]);
     let relu = ops::relu(b, linear(b, x, &w.up, bias(0))?)?;
-    linear(b, b.binary(BinOp::Mul, relu, relu)?, &w.down, bias(1))
+    linear(
+        b,
+        b.binary(ElementwiseBinOp::Mul, relu, relu)?,
+        &w.down,
+        bias(1),
+    )
 }
 
 /// The non-gated feed-forward block `down(gelu(up(x)))` over `[.., width]`.

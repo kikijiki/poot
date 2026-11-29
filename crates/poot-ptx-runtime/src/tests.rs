@@ -1117,11 +1117,11 @@ fn native_counters_count_instantiations_launches_and_events() {
     graph.launch().expect("launch");
     assert_eq!(
         context.native_counters(),
-        NativeCounters {
+        PtxNativeCounters {
             graph_instantiations: 1,
             graph_launches: 2,
             events: 1,
-            ..NativeCounters::default()
+            ..PtxNativeCounters::default()
         }
     );
 }
@@ -1598,7 +1598,7 @@ fn no_contract_fma_sensitive_rows(n: usize) -> Vec<(f32, f32, f32, f32)> {
     rows
 }
 
-/// Compile `poot_kernel_ir::test_support::no_contract_probe_kernel(marked)` for `Target::Nvptx` through the
+/// Compile `poot_kernel_ir::test_support::no_contract_probe_kernel(marked)` for `CodegenTarget::Nvptx` through the
 /// real production toolchain (the same `poot_codegen::compile_kernel`/`kernel_handle` pair every other backend's
 /// device test uses - `poot-wgpu-runtime`'s `no_contract_tests`, `poot-rocm-runtime`'s `no_contract_*`).
 fn no_contract_nvptx_kernel(marked: bool) -> poot_codegen::CompiledKernel {
@@ -1609,7 +1609,7 @@ fn no_contract_nvptx_kernel(marked: bool) -> poot_codegen::CompiledKernel {
     let out = poot_codegen::artifact_path(
         &dir,
         &format!("no_contract_{tag}"),
-        poot_codegen::Target::Nvptx,
+        poot_codegen::CodegenTarget::Nvptx,
     );
     let artifact = poot_codegen::compile_kernel(&body, poot_target::Backend::Nvptx, &out)
         .unwrap_or_else(|e| panic!("compile no_contract_{tag}: {e}"));
@@ -1833,7 +1833,7 @@ fn an_out_of_bounds_store_is_device_lost_and_poisons_the_context() {
     let body = poot_kernel_ir::fixtures::add_kernel();
     let dir = std::env::temp_dir().join("poot-ptx-runtime-device-lost-test");
     std::fs::create_dir_all(&dir).expect("create fixture artifact dir");
-    let out = poot_codegen::artifact_path(&dir, "add", poot_codegen::Target::Nvptx);
+    let out = poot_codegen::artifact_path(&dir, "add", poot_codegen::CodegenTarget::Nvptx);
     let artifact = poot_codegen::compile_kernel(&body, poot_target::Backend::Nvptx, &out)
         .expect("compile add");
     let kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();
@@ -1882,7 +1882,7 @@ fn u32x4_vector_load_matches_scalar_loads_on_ptx() {
     std::fs::create_dir_all(&dir).expect("create fixture artifact dir");
     for case in poot_kernel_ir::test_support::vector_load_cases() {
         let name = case.body.name.clone();
-        let out = poot_codegen::artifact_path(&dir, &name, poot_codegen::Target::Nvptx);
+        let out = poot_codegen::artifact_path(&dir, &name, poot_codegen::CodegenTarget::Nvptx);
         let artifact = poot_codegen::compile_kernel(&case.body, poot_target::Backend::Nvptx, &out)
             .unwrap_or_else(|e| panic!("compile {name}: {e}"));
         let kernel = poot_codegen::kernel_handle(&case.body, &artifact).unwrap();
@@ -1940,7 +1940,7 @@ fn subgroup_shuffle_xor_matches_the_interpreter_on_ptx() {
     for ty in [Ty::U32, Ty::F32] {
         let body = subgroup_shuffle_xor_kernel(ty.clone(), WORKGROUP);
         let name = body.name.clone();
-        let out = poot_codegen::artifact_path(&dir, &name, poot_codegen::Target::Nvptx);
+        let out = poot_codegen::artifact_path(&dir, &name, poot_codegen::CodegenTarget::Nvptx);
         let artifact = poot_codegen::compile_kernel(&body, poot_target::Backend::Nvptx, &out)
             .unwrap_or_else(|e| panic!("compile {name}: {e}"));
         let kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();

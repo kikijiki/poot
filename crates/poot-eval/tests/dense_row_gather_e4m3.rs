@@ -1,6 +1,6 @@
 //! Card 405: coverage for the E4M3 row `DenseRowGather` CPU-oracle evaluation (`poot-eval/src/fp8.rs`,
 //! `poot-eval/src/lib.rs`), where `DType::E4M3FN` is a `DenseRowGather` source beside the floats
-//! (`poot-graph-ir/src/op.rs`). See `specs/405-dense-row-gather-e4m3/spec.md`.
+//! (`poot-graph-ir/src/op/kind.rs`). See `specs/405-dense-row-gather-e4m3/spec.md`.
 //!
 //! Two hand-picked E4M3 byte values anchor the tests (hand-picked rather than generated so the data is
 //! known to be non-degenerate):
@@ -11,8 +11,8 @@
 use poot_eval::fp8::e4m3fn_tensor;
 use poot_eval::{EvalOptions, Value};
 use poot_graph_ir::{
-    BinOp, Eqn, Graph, GraphEdit, OpKind, Operand, Scalar, Slot, SlotKey, Storage, TensorType,
-    ValueId, ValueMeta,
+    Atom, ElementwiseBinOp, Eqn, Graph, GraphEdit, OpKind, Scalar, Slot, SlotKey, Storage,
+    TensorType, ValueId, ValueMeta,
 };
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
@@ -32,7 +32,7 @@ fn e4m3_table(shape: Vec<usize>, bytes: Vec<u8>) -> HostTensor {
 /// Build a graph with one `[rows, row_width]` E4M3 `Const` table, one `[index_len]` I32 `Slot::Token` index,
 /// and a `DenseRowGather { source: DType::E4M3FN }` reading it, plus, when `scale` is given, a downstream `Mul`
 /// by that literal (PLE's composition shape: applied after the gather, not fused into it). `Builder` cannot
-/// construct `DenseRowGather` (compiler-only, see `op.rs`), so this builds the `Graph` directly as
+/// construct `DenseRowGather` (compiler-only, see `poot-graph-ir` `op/kind.rs`), so this builds the `Graph` directly as
 /// `poot-graph-plan`'s `fold_dense_bf16_row_gathers` pass does.
 fn build_graph(
     rows: usize,
@@ -76,7 +76,7 @@ fn build_graph(
         .push(ValueMeta::new(gather_type.clone(), Storage::Device, None));
     g.eqns_mut().push(Eqn {
         op: gather_op,
-        inputs: vec![Operand::Value(table_id), Operand::Value(index_id)],
+        inputs: vec![Atom::Value(table_id), Atom::Value(index_id)],
         out: gather_id,
         layer: None,
     });
@@ -84,7 +84,7 @@ fn build_graph(
     let output_id = match scale {
         None => gather_id,
         Some(scale) => {
-            let mul_op = OpKind::Binary(BinOp::Mul);
+            let mul_op = OpKind::Binary(ElementwiseBinOp::Mul);
             let mul_type = mul_op
                 .infer(&[gather_type, Scalar::F32(scale).ty()])
                 .expect("F32 gather output times an F32 scalar literal broadcasts");
@@ -93,7 +93,7 @@ fn build_graph(
                 .push(ValueMeta::new(mul_type, Storage::Device, None));
             g.eqns_mut().push(Eqn {
                 op: mul_op,
-                inputs: vec![Operand::Value(gather_id), Operand::Lit(Scalar::F32(scale))],
+                inputs: vec![Atom::Value(gather_id), Atom::Lit(Scalar::F32(scale))],
                 out: mul_id,
                 layer: None,
             });

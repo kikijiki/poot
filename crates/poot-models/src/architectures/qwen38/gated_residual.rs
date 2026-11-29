@@ -16,7 +16,7 @@
 //! the head.
 
 use poot_graph_ir::ops::{sigmoid, silu};
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced};
 use poot_weights::{HyperRole, WeightId, WeightMap};
 
 use crate::components::linear::{Weight, WeightError, linear};
@@ -131,15 +131,19 @@ fn mixed(
 ) -> Result<(Traced, Traced), TraceError> {
     let normed = grouped_norm(b, x, &w.norm, p.streams, p.norm)?;
     let down = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         linear(b, normed, &w.down, None)?,
         Scalar::F32(1.0 / p.streams as f32),
     )?;
     let gate = sigmoid(b, linear(b, silu(b, down)?, &w.up, None)?)?;
-    let weighted = b.binary(BinOp::Mul, p.grouped(b, gate)?, p.grouped(b, normed)?)?;
+    let weighted = b.binary(
+        ElementwiseBinOp::Mul,
+        p.grouped(b, gate)?,
+        p.grouped(b, normed)?,
+    )?;
     let axis = b.aval(weighted)?.shape.len() - 2;
     let mean = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.reduce(RedOp::Sum, weighted, axis, false)?,
         Scalar::F32(1.0 / p.streams as f32),
     )?;
@@ -157,13 +161,13 @@ pub(super) fn input(
     let (normed, mean) = mixed(b, x, w, p)?;
     let inject = WiringError::require(&w.inject, ParamBlock::Injection)?;
     let logit = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         linear(b, normed, inject, None)?,
         Scalar::F32(1.0 / p.streams as f32),
     )?;
     Ok((
         mean,
-        b.binary_scalar(BinOp::Mul, sigmoid(b, logit)?, Scalar::F32(2.0))?,
+        b.binary_scalar(ElementwiseBinOp::Mul, sigmoid(b, logit)?, Scalar::F32(2.0))?,
     ))
 }
 
@@ -180,11 +184,15 @@ pub(super) fn inject(
     let mut column = b.aval(weights)?.shape;
     column.push(1); // [.., streams, 1]
     let injection = b.binary(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.reshape(block, row)?,
         b.reshape(weights, column)?,
     )?;
-    Ok(b.binary(BinOp::Add, x, b.reshape(injection, b.aval(x)?.shape)?)?)
+    Ok(b.binary(
+        ElementwiseBinOp::Add,
+        x,
+        b.reshape(injection, b.aval(x)?.shape)?,
+    )?)
 }
 
 /// The model-level mixer: the streams collapsed to one `[.., width]` before the head.

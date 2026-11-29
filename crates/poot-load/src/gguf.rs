@@ -9,7 +9,6 @@
 
 mod format;
 
-pub(crate) use format::gerr;
 #[cfg(any(test, feature = "test-support"))]
 pub use format::write_gguf;
 pub use format::{GgufIndex, GgufTensorInfo, GgufValue, weight_format_of};
@@ -22,8 +21,9 @@ use poot_quant::format::WeightFormat;
 use poot_quant::weights::{WeightKey, WeightStore};
 use poot_quant::{PackedWeight, SourceRole, StoredBytes};
 
+use crate::error::GgufFault;
 use crate::plan::{Container, JobKind, LoadPlan, TensorJob, build_store};
-use crate::{GgufSplitError, LoadError};
+use crate::{CheckpointLoadError, GgufSplitError};
 
 /// The [`DType`] of a dense (non-quantized) [`WeightFormat`]. Only called once
 /// [`poot_quant::format::FormatDescriptor::has_scale`] is known `false`, which holds only for the
@@ -43,15 +43,15 @@ fn tensor_range(
     data_start: usize,
     offset: u64,
     len: usize,
-) -> Result<Range<usize>, LoadError> {
+) -> Result<Range<usize>, CheckpointLoadError> {
     let start = data_start
-        .checked_add(usize::try_from(offset).map_err(|_| gerr("tensor offset overflows usize"))?)
-        .ok_or_else(|| gerr("tensor data offset overflows usize"))?;
+        .checked_add(usize::try_from(offset).map_err(|_| GgufFault::TensorOffsetOverflow)?)
+        .ok_or(GgufFault::TensorDataOffsetOverflow)?;
     let end = start
         .checked_add(len)
-        .ok_or_else(|| gerr("tensor range overflows usize"))?;
+        .ok_or(GgufFault::TensorRangeOverflow)?;
     if end > file.len() {
-        return Err(LoadError::GgufTensorTruncated {
+        return Err(CheckpointLoadError::GgufTensorTruncated {
             need: end,
             have: file.len(),
         });
@@ -67,14 +67,14 @@ fn tensor_range(
 /// tensor is a view of exactly its own bytes of its shard (a mapping, or an in-memory buffer); nothing
 /// here copies a tensor, and no byte is transcoded, widened or repacked (ADR-0103 decision 1). Every
 /// tensor of the file is planned, under its own GGUF name as its [`WeightKey`]; a quantized tensor of a
-/// type [`weight_format_of`] does not know is refused by name ([`LoadError::UnsupportedGgufType`]),
+/// type [`weight_format_of`] does not know is refused by name ([`CheckpointLoadError::UnsupportedGgufType`]),
 /// never loaded dense (ADR-0103 decision 2). The plan runs through [`build_store`], the one pipeline.
-pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, LoadError> {
+pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, CheckpointLoadError> {
     let files = index.files();
     if let Some(declared) = index.declared_tensors()
         && declared != index.tensors.len()
     {
-        return Err(LoadError::GgufSplit(GgufSplitError::Incomplete {
+        return Err(CheckpointLoadError::GgufSplit(GgufSplitError::Incomplete {
             declared,
             found: index.tensors.len(),
         }));
@@ -86,7 +86,7 @@ pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, LoadError> {
         let metadata_only =
             files.len() > 1 && index.tensors.values().all(|info| info.shard != shard);
         if !metadata_only && index.data_start(shard) > file.len() {
-            return Err(gerr("tensor data start past end of file"));
+            return Err(GgufFault::DataStartPastEnd.into());
         }
     }
     let mut plan = LoadPlan::new(Container::Gguf, files.clone());
@@ -104,9 +104,11 @@ pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, LoadError> {
         if !descriptor.has_scale() {
             let dtype = dense_stored_dtype(format);
             let numel: usize = shape.iter().product();
-            let byte_len = numel
-                .checked_mul(dtype.byte_size())
-                .ok_or_else(|| gerr(&format!("{name}: dense byte length overflows usize")))?;
+            let byte_len = numel.checked_mul(dtype.byte_size()).ok_or_else(|| {
+                GgufFault::DenseLengthOverflow {
+                    tensor: name.clone(),
+                }
+            })?;
             plan.push(TensorJob {
                 key,
                 file: info.shard,
@@ -145,7 +147,9 @@ pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, LoadError> {
                     let expert_offset = expert_len
                         .checked_mul(expert)
                         .and_then(|delta| info.offset.checked_add(delta as u64))
-                        .ok_or_else(|| gerr(&format!("{name}: expert offset overflows")))?;
+                        .ok_or_else(|| GgufFault::ExpertOffsetOverflow {
+                            tensor: name.clone(),
+                        })?;
                     plan.push(TensorJob {
                         key: WeightKey::from(format!("{key}.{expert}")),
                         file: info.shard,
@@ -160,7 +164,7 @@ pub fn gguf_plan(index: &GgufIndex) -> Result<LoadPlan, LoadError> {
                 }
             }
             rank => {
-                return Err(LoadError::UnsupportedGgufTensorRank {
+                return Err(CheckpointLoadError::UnsupportedGgufTensorRank {
                     tensor: name.clone(),
                     rank,
                 });
@@ -203,14 +207,14 @@ fn split_name(name: &str) -> Option<(&str, usize)> {
 /// [`gguf_plan`] then [`build_store`]: every entry's structure checked, the file checked unchanged
 /// (ADR-0103 amendment, boundary 1), then the store published. A packed tensor's content is checked when
 /// the upload reads it.
-pub fn read_gguf(index: &GgufIndex) -> Result<WeightStore, LoadError> {
+pub fn read_gguf(index: &GgufIndex) -> Result<WeightStore, CheckpointLoadError> {
     build_store(gguf_plan(index)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poot_quant::format::Storage;
+    use poot_quant::format::OperandStorage;
     use poot_quant::weights::WeightEntry;
     use poot_tensor::float::f32_to_f16;
     use poot_tensor::float::{bf16_to_f32, f16_to_f32};
@@ -226,8 +230,12 @@ mod tests {
 
     /// Test oracle: the first `numel` values of `raw` in `format`'s blocks, decoded through
     /// poot-quant's one scalar decoder.
-    fn dequant(format: WeightFormat, raw: &[u8], numel: usize) -> Result<Vec<f32>, LoadError> {
-        let Storage::Blocks(layout) = format.descriptor().storage else {
+    fn dequant(
+        format: WeightFormat,
+        raw: &[u8],
+        numel: usize,
+    ) -> Result<Vec<f32>, CheckpointLoadError> {
+        let OperandStorage::Blocks(layout) = format.descriptor().storage else {
             unreachable!("every GGUF format is a block format")
         };
         assert!(
@@ -240,15 +248,15 @@ mod tests {
         format
             .descriptor()
             .decode_blocks(&raw[..need], &mut out)
-            .map_err(|error| gerr(&error.to_string()))?;
+            .expect("the fixture's blocks decode");
         Ok(out)
     }
 
     /// Test-only now: production GGUF reads bound-check through `poot_quant`'s block decoder, not this
     /// helper. Kept for the test-oracle `dequant` (in `gguf.rs`) and its own truncation-guard test below.
-    fn bytes_ok(raw: &[u8], need: usize) -> Result<(), LoadError> {
+    fn bytes_ok(raw: &[u8], need: usize) -> Result<(), CheckpointLoadError> {
         if raw.len() < need {
-            return Err(LoadError::GgufTensorTruncated {
+            return Err(CheckpointLoadError::GgufTensorTruncated {
                 need,
                 have: raw.len(),
             });
@@ -272,11 +280,11 @@ mod tests {
     }
 
     impl WholeGguf {
-        fn load(path: impl AsRef<std::path::Path>) -> Result<Self, LoadError> {
+        fn load(path: impl AsRef<std::path::Path>) -> Result<Self, CheckpointLoadError> {
             Self::from_bytes(std::fs::read(path)?)
         }
 
-        fn from_bytes(bytes: Vec<u8>) -> Result<Self, LoadError> {
+        fn from_bytes(bytes: Vec<u8>) -> Result<Self, CheckpointLoadError> {
             Ok(Self {
                 index: GgufIndex::parse(&StoredBytes::from(bytes.to_vec()))?,
                 bytes,
@@ -284,18 +292,18 @@ mod tests {
         }
 
         /// Tensor `name` decoded to f32, in logical row-major order.
-        fn dequant(&self, name: &str) -> Result<poot_tensor::HostTensor, LoadError> {
+        fn dequant(&self, name: &str) -> Result<poot_tensor::HostTensor, CheckpointLoadError> {
             let info = self
                 .index
                 .tensors
                 .get(name)
-                .ok_or_else(|| gerr(&format!("missing tensor {name}")))?;
+                .ok_or_else(|| crate::tensor_fault(name, crate::error::TensorFault::Missing))?;
             let shape: Vec<usize> = info.dims.iter().rev().map(|&d| d as usize).collect();
             let numel: usize = shape.iter().product();
             let start = self.index.data_start(info.shard) + info.offset as usize;
             let raw = &self.bytes[start..];
             let format = weight_format_of(info.ggml_type)
-                .ok_or_else(|| gerr(&format!("unsupported ggml type {}", info.ggml_type)))?;
+                .ok_or_else(|| format::refusal_of(name, info.ggml_type))?;
             let data: Vec<f32> = match format {
                 WeightFormat::F32 => raw[..numel * 4]
                     .as_chunks::<4>()
@@ -341,7 +349,7 @@ mod tests {
 
     /// Mutant M5 (mutants-m4.md): `bytes_ok -> Ok(())` lets a tensor one byte short of its blocks
     /// reach a `raw[..need]` slice and panic. `bytes_ok` must refuse it with the typed
-    /// `GgufTensorTruncated` error (card 545a: no longer a `SafeTensors(String)`), and accept a
+    /// `GgufTensorTruncated` error, and accept a
     /// buffer of exactly (or more than) the needed length.
     #[test]
     fn truncated_tensor_data_is_a_typed_error() {
@@ -352,7 +360,7 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(LoadError::GgufTensorTruncated { need: n, have }) if n == need && have == need - 1
+                Err(CheckpointLoadError::GgufTensorTruncated { need: n, have }) if n == need && have == need - 1
             ),
             "{result:?}"
         );
@@ -973,7 +981,7 @@ mod tests {
     /// that length off `format`'s own descriptor rather than a restated literal, per format.rs's
     /// module docs ("the layout of a format is written once, here, and nowhere else").
     fn block_bytes_and_values(format: WeightFormat) -> (usize, usize) {
-        let poot_quant::format::Storage::Blocks(layout) = format.descriptor().storage else {
+        let poot_quant::format::OperandStorage::Blocks(layout) = format.descriptor().storage else {
             panic!("{format:?} is not a block format");
         };
         (layout.bytes, layout.values)
@@ -1078,7 +1086,7 @@ mod tests {
         let index = GgufIndex::parse(&file).expect("parse index");
         let error = read_gguf(&index).expect_err("must refuse Q4_0_4_4");
         match error {
-            LoadError::UnsupportedGgufType { tensor, ggml_type } => {
+            CheckpointLoadError::UnsupportedGgufType { tensor, ggml_type } => {
                 assert_eq!(tensor, "blk.0.attn_v.weight");
                 assert_eq!(ggml_type, GGML_Q4_0_4_4);
             }
@@ -1110,7 +1118,7 @@ mod tests {
             let index = GgufIndex::parse(&file).expect("parse index");
             let error = read_gguf(&index).expect_err(&format!("must refuse {name}"));
             match &error {
-                LoadError::ActivationGgufType {
+                CheckpointLoadError::ActivationGgufType {
                     tensor,
                     ggml_type: refused,
                     name: refused_name,

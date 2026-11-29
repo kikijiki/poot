@@ -15,10 +15,10 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::analysis::{NumericalRewriteDecline, NumericalRewriteReason};
-use poot_graph_ir::graph::{EditError, Eqn, Graph, Operand, Storage, ValueId, ValueMeta};
+use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId, ValueMeta};
 use poot_graph_ir::op::{
-    BinOp, ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, OpKind, RedOp,
-    RowRegion, RowStep, UnOp,
+    ContractionHead, ElementwiseBinOp, ElementwiseUnOp, FusedOp, FusedOperand, FusedRegion,
+    FusedStep, OpKind, RedOp, RowRegion, RowStep,
 };
 use poot_graph_ir::types::{Scalar, TensorType};
 use poot_tensor::DType;
@@ -61,7 +61,7 @@ pub(crate) use legalize::refuse_oversized_constants;
 pub(crate) use legalize::{KvExtent, kv_extents};
 pub use legalize::{LegalizeError, legalize};
 pub(crate) use lora::apply_lora;
-pub use lora::{LORA_IDX, LoraError, LoraPlan};
+pub use lora::{LORA_IDX, LoraPassError, LoraPlan};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use attention_match::canonicalize;

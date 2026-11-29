@@ -3,7 +3,7 @@
 //! the stage once. Driven through the production `begin`/`dispatch`/`finish`/`replay`, counting the context's
 //! own compute submits. Rows run serially under `/tmp/poot-gpu.lock`.
 
-use poot_executor::{Arg, Device, Dispatch};
+use poot_executor::{Arg, Device, DeviceDispatch};
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::{BufferStorage, DeviceCaps};
@@ -24,7 +24,7 @@ fn replay_chain(device: &mut WgpuDevice, dispatches: usize, work: u64) -> Replay
     let body = poot_kernel_ir::fixtures::add_kernel();
     let dir = std::env::temp_dir().join("poot-wgpu-device-flush-policy");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, "add", poot_codegen::Target::SpirvVulkan);
+    let out = poot_codegen::artifact_path(&dir, "add", poot_codegen::CodegenTarget::SpirvVulkan);
     let artifact =
         poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out).unwrap();
     let kernel = device
@@ -51,7 +51,7 @@ fn replay_chain(device: &mut WgpuDevice, dispatches: usize, work: u64) -> Replay
             (&pong, &ping)
         };
         device
-            .dispatch(Dispatch {
+            .dispatch(DeviceDispatch {
                 kernel: &kernel,
                 inputs: &[
                     Arg {

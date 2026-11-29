@@ -8,7 +8,7 @@
 //! PyTorch stores a depthwise `nn.Conv1d`, `[C, 1, K]`, or as a GGUF stores it, `[C, K]`.
 
 use poot_blocks::conv::causal_conv1d_windowed;
-use poot_graph_ir::{BinOp, Builder, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Traced};
 use poot_tensor::DType;
 use poot_weights::{WeightId, WeightMap};
 
@@ -111,7 +111,11 @@ pub fn causal_conv(
     match &w.bias {
         Some(bias) => {
             let shape = b.aval(out)?.shape;
-            Ok(b.binary(BinOp::Add, out, b.broadcast(bias.declare_f32(b)?, shape)?)?)
+            Ok(b.binary(
+                ElementwiseBinOp::Add,
+                out,
+                b.broadcast(bias.declare_f32(b)?, shape)?,
+            )?)
         }
         None => Ok(out),
     }

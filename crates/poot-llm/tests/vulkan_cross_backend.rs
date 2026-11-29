@@ -19,7 +19,7 @@ fn vulkan() -> Option<VulkanDevice> {
 /// The Weight and State roles charge the same live bytes on raw Vulkan and wgpu for the same decode
 /// entry (the device's own counters, not the engine's tally).
 ///
-/// Mutation: charge every allocation as `Activation` in `Context::alloc_storage`'s caller
+/// Mutation: charge every allocation as `Activation` in `VulkanContext::alloc_storage`'s caller
 /// (`VulkanDevice::allocate` passes a fixed role); the Weight row reads 0 on Vulkan and goes red.
 #[test]
 fn memory_counters_charge_the_roles_a_decode_entry_allocates_as_wgpu_does() {

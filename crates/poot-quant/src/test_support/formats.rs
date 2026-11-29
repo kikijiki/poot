@@ -10,7 +10,7 @@
 
 use std::num::NonZeroUsize;
 
-use crate::format::{GroupMap, ScaleEncoding, Storage, WeightFormat};
+use crate::format::{GroupMap, OperandStorage, ScaleEncoding, WeightFormat};
 
 /// Every format a GGUF file stores and poot reads, in ggml type order (`ggml.h` `ggml_type`).
 pub const GGUF_FORMATS: [WeightFormat; 25] = [
@@ -84,7 +84,7 @@ pub fn packed_formats() -> Vec<WeightFormat> {
     GGUF_FORMATS
         .into_iter()
         .chain(SAFETENSORS_FORMATS)
-        .filter(|format| !matches!(format.descriptor().storage, Storage::Blocks(layout) if layout.values == 1))
+        .filter(|format| !matches!(format.descriptor().storage, OperandStorage::Blocks(layout) if layout.values == 1))
         .collect()
 }
 
@@ -92,7 +92,7 @@ pub fn packed_formats() -> Vec<WeightFormat> {
 pub fn packed_block_formats() -> Vec<WeightFormat> {
     GGUF_FORMATS
         .into_iter()
-        .filter(|format| matches!(format.descriptor().storage, Storage::Blocks(layout) if layout.values > 1))
+        .filter(|format| matches!(format.descriptor().storage, OperandStorage::Blocks(layout) if layout.values > 1))
         .collect()
 }
 
@@ -100,7 +100,7 @@ pub fn packed_block_formats() -> Vec<WeightFormat> {
 pub fn two_source_formats() -> Vec<WeightFormat> {
     SAFETENSORS_FORMATS
         .into_iter()
-        .filter(|format| matches!(format.descriptor().storage, Storage::Planar(layout) if layout.operands.len() == 2))
+        .filter(|format| matches!(format.descriptor().storage, OperandStorage::Planar(layout) if layout.operands.len() == 2))
         .collect()
 }
 

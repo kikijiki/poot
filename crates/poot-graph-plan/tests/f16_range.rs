@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::BinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
 use poot_graph_ir::ops::{rmsnorm, silu};
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision, TensorType, Traced,
@@ -76,10 +76,16 @@ fn block(norm_scale: f32) -> (Graph, HashMap<ValueId, Value>) {
     let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
     let q = matmul(h, wq);
     let gate = silu(&b, matmul(h, wg)).unwrap();
-    let act = b.binary(BinOp::Mul, gate, matmul(h, wu)).unwrap();
+    let act = b
+        .binary(ElementwiseBinOp::Mul, gate, matmul(h, wu))
+        .unwrap();
     let down = matmul(act, wd);
     let out = b
-        .binary(BinOp::Add, b.binary(BinOp::Add, x, q).unwrap(), down)
+        .binary(
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, x, q).unwrap(),
+            down,
+        )
         .unwrap();
     (b.finish(out).unwrap(), inputs)
 }

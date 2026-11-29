@@ -1,0 +1,563 @@
+//! The one generator dispatch from a request to a body and its launch.
+
+use super::{
+    AttentionCombineSpec, AttentionSpec, BlockTopKSpec, Body, BodyBudget, BodyLimits, BodySize,
+    BodyStage, CastSpec, ContractionSpec, DenseTiledContraction, DeviceCaps, ENTRY, Generated,
+    IndexedContraction, KernelGenError, KernelLaunch, KernelRequest, Layout, MovementSpec,
+    PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowSpec, ScanSpec, Schedule,
+    StableRankSpec, StagedWeight, TiledExtents, TiledRead, ViewOperand, Workgroup, arg_top_k_dt,
+    attention_body, attention_combine_body, attn_scores_v_gemv_lds, block_top_k_body,
+    cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, cast_i32_to_f32,
+    dense_contraction, dense_tiled_contraction, e4m3fn_packed_to_f32, expert_group,
+    expert_group_lanes, f32_to_e4m3fn_packed, fold_groups, fused_i32_views_grid,
+    fused_i32_views_grid_pack, fused_row_parallel_views, fused_views, indexed_contraction,
+    matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,
+    movement_body, packed_contraction, packed_kernel, pointwise_size, reduce_last_dt, rope_dt,
+    row_size, scan_body, stable_rank_body,
+};
+
+pub(super) fn leaf_shapes(leaves: &[ViewOperand]) -> Vec<&[usize]> {
+    leaves.iter().map(|leaf| leaf.shape.as_slice()).collect()
+}
+
+pub(super) fn leaf_layouts(leaves: &[ViewOperand]) -> Vec<Layout> {
+    leaves.iter().map(|leaf| leaf.layout.clone()).collect()
+}
+
+pub(super) fn unsupported(request: &'static str, reason: &'static str) -> KernelGenError {
+    KernelGenError::Unsupported { request, reason }
+}
+
+pub(super) fn with(body: Body, launch: KernelLaunch) -> Result<Generated, KernelGenError> {
+    Ok(Generated { body, launch })
+}
+
+/// The bound every [`poot_kernel_ir::Ty::Usize`] value of `req`'s generated body stays under, as a function of the
+/// longest element count bound to any of its params (POOT-1405), or `None` for a body that forms an index from a
+/// value it reads out of a buffer, or whose index structure no generator here vouches for. The planner narrows a
+/// dispatch's index math to 32 bits only under such a bound ([`poot_kernel_ir::IndexWidth::U32`]).
+///
+/// The decode Gemv over a dense weight or a block-format packed one (`PackedRows::Blocks`) forms every index from
+/// its launch, its metadata (`K`, the outputs per block) and its buffers' lengths: an element of the activation,
+/// the output or an epilogue leaf, a weight element (`per_word` of them in a dense weight's word) or a packed word's
+/// bit (32 per word). Past `scale * n` it overshoots by at most a run that starts beyond `K` (`k0 + unroll` with
+/// `k0` below `K + width * unroll`), the last workgroup's columns past the output (below `width`) and a 32-bit
+/// window read past the last word's bit (64). A planar packed format (GPTQ act-order reads its group ids from a
+/// buffer) and a row-selected (`PackedRows::Indexed`) contraction (it reads expert ids) make no claim.
+pub fn index_bound(req: &KernelRequest) -> Option<poot_kernel_ir::IndexBound> {
+    let gemv_slack = |width: u32, unroll: u32| {
+        width
+            .checked_mul(unroll)?
+            .checked_add(unroll)?
+            .checked_add(width)?
+            .checked_add(64)
+    };
+    match req {
+        KernelRequest::Contraction(ContractionSpec::DenseGemv {
+            weight,
+            schedule: Schedule::Gemv { width, unroll, .. },
+            ..
+        }) => Some(poot_kernel_ir::IndexBound {
+            scale: crate::helpers::WeightLane::of("index_bound", *weight)
+                .ok()?
+                .per_word() as u32,
+            slack: gemv_slack(*width, *unroll)?,
+        }),
+        KernelRequest::Contraction(ContractionSpec::Packed(PackedContraction {
+            format,
+            rows: PackedRows::Blocks,
+            schedule: Schedule::Gemv { width, unroll, .. },
+            ..
+        })) if matches!(
+            format.descriptor().storage,
+            poot_quant::format::OperandStorage::Blocks(_)
+        ) =>
+        {
+            Some(poot_kernel_ir::IndexBound {
+                scale: 32,
+                slack: gemv_slack(*width, *unroll)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Generate the kernel `req` names.
+///
+/// A pure function of its arguments. A request the target cannot state returns
+/// [`KernelGenError::Unsupported`]; a request that violates a generator's own precondition returns that
+/// generator's error. Neither panics.
+///
+/// `limits` caps the body (instructions and locals). A request whose size follows from its recipe (a
+/// fused pointwise or row region, where one graph can ask for any number of steps) is refused from its
+/// checked conservative size before a generator builds anything; every other body is measured once built
+/// and refused rather than returned. Either way the refusal is [`KernelGenError::BodyLimit`].
+pub fn generate(
+    req: &KernelRequest,
+    caps: &DeviceCaps,
+    limits: &BodyLimits,
+) -> Result<Generated, KernelGenError> {
+    if let Some(size) = recipe_size(req) {
+        BodyBudget::new(*limits).reserve(req.family(), BodyStage::Sizing, size)?;
+    }
+    let generated = build(req, caps)?;
+    BodyBudget::new(*limits).reserve(
+        req.family(),
+        BodyStage::Finished,
+        BodySize::of(&generated.body),
+    )?;
+    Ok(generated)
+}
+
+/// The checked size bound of a request whose body grows with its recipe, before it is generated.
+pub(super) fn recipe_size(req: &KernelRequest) -> Option<BodySize> {
+    match req {
+        KernelRequest::Pointwise(spec) => {
+            let pack_lanes = match &spec.form {
+                PointwiseForm::ExactI32Packed { pack, .. } => pack.len(),
+                PointwiseForm::Float { .. } | PointwiseForm::ExactI32 { .. } => 0,
+            };
+            Some(pointwise_size(
+                &spec.kernel,
+                spec.out_shape.len(),
+                pack_lanes,
+            ))
+        }
+        KernelRequest::Row(RowSpec::Fused {
+            row_shape,
+            kernel,
+            width,
+            ..
+        }) => Some(row_size(kernel, row_shape.len(), *width)),
+        _ => None,
+    }
+}
+
+pub(super) fn build(req: &KernelRequest, caps: &DeviceCaps) -> Result<Generated, KernelGenError> {
+    match req {
+        KernelRequest::Cast(spec, workgroup) => cast(spec, *workgroup),
+        KernelRequest::Pointwise(spec) => pointwise(spec, caps),
+        KernelRequest::Row(spec) => row(spec, caps),
+        KernelRequest::Contraction(spec) => contraction(spec, caps),
+        KernelRequest::Attention(spec) => attention(spec, 0..spec.workgroups(), caps),
+        KernelRequest::AttentionRows(run) => attention(
+            &run.spec,
+            run.first..run.first.saturating_add(run.count),
+            caps,
+        ),
+        KernelRequest::AttentionCombine(spec) => attention_combine(spec, caps),
+        KernelRequest::Scan(spec) => scan(spec, caps),
+        KernelRequest::BlockTopK(spec) => block_top_k(spec, caps),
+        KernelRequest::StableRank(spec) => stable_rank(spec, caps),
+        KernelRequest::Movement(spec) => movement(spec, caps),
+        KernelRequest::Packed(spec) => {
+            let body = packed_kernel(spec.name, spec.spec)?;
+            Ok(Generated {
+                body,
+                launch: KernelLaunch {
+                    grid: spec.grid,
+                    meta: Some(spec.meta.clone()),
+                },
+            })
+        }
+        KernelRequest::Rope(spec) => {
+            let body = rope_dt(
+                ENTRY,
+                spec.dt.clone(),
+                &spec.x_shape,
+                &spec.cos_shape,
+                spec.rot,
+            )?;
+            with(spec.workgroup.shape(body), KernelLaunch::flat(spec.numel))
+        }
+        KernelRequest::TopK(spec) => with(
+            spec.workgroup.shape(arg_top_k_dt(ENTRY, spec.e, spec.k)),
+            KernelLaunch::flat(spec.numel),
+        ),
+        KernelRequest::ExpertGroup(spec) => with(
+            expert_group(ENTRY, spec.experts, spec.block),
+            KernelLaunch::flat(expert_group_lanes()),
+        ),
+    }
+}
+
+pub(super) fn cast(spec: &CastSpec, workgroup: Workgroup) -> Result<Generated, KernelGenError> {
+    let body = match spec {
+        CastSpec::F32ToBf16 { .. } => cast_f32_to_bf16(ENTRY),
+        CastSpec::F32ToF16 { .. } => cast_f32_to_f16(ENTRY),
+        CastSpec::F16ToF32 { .. } => cast_f16_to_f32(ENTRY),
+        CastSpec::Bf16ToF32 { .. } => cast_bf16_to_f32(ENTRY),
+        CastSpec::I32ToF32 { .. } => cast_i32_to_f32(ENTRY),
+        CastSpec::F32ToE4m3 { row_len, .. } => f32_to_e4m3fn_packed(ENTRY, *row_len)?,
+        CastSpec::E4m3ToF32 { row_len, .. } => e4m3fn_packed_to_f32(ENTRY, *row_len)?,
+    };
+    with(workgroup.shape(body), KernelLaunch::flat(spec.threads()))
+}
+
+pub(super) fn pointwise(
+    spec: &PointwiseSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    let shapes = leaf_shapes(&spec.leaves);
+    let layouts = leaf_layouts(&spec.leaves);
+    match &spec.form {
+        PointwiseForm::Float { fold } => with(
+            fold.shape(fused_views(
+                ENTRY,
+                &spec.out_shape,
+                &shapes,
+                &layouts,
+                &spec.kernel,
+                fold.x_groups(caps),
+                caps.rounding_conversions,
+            )?),
+            fold.launch(caps),
+        ),
+        PointwiseForm::ExactI32 { fold } => with(
+            fold.shape(fused_i32_views_grid(
+                ENTRY,
+                &spec.out_shape,
+                &shapes,
+                &layouts,
+                &spec.kernel,
+                fold.x_groups(caps),
+            )?),
+            fold.launch(caps),
+        ),
+        PointwiseForm::ExactI32Packed { pack, workgroup } => {
+            let body = fused_i32_views_grid_pack(
+                ENTRY,
+                &spec.out_shape,
+                &shapes,
+                &layouts,
+                &spec.kernel,
+                None,
+                pack,
+            )?;
+            let threads = packed_threads(spec.numel, pack.len());
+            with(workgroup.shape(body), KernelLaunch::flat(threads))
+        }
+    }
+}
+
+/// The threads of an exact-I32 region over `numel` outputs whose row-folded pack builds each word from `lanes`
+/// outputs: one per packed word, not one per output element. An unpacked region (`lanes == 0`) launches one
+/// per element.
+pub fn packed_threads(numel: usize, lanes: usize) -> usize {
+    numel.checked_div(lanes).map_or(numel, |words| words.max(1))
+}
+
+pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, KernelGenError> {
+    match spec {
+        RowSpec::Fused {
+            row_shape,
+            numel,
+            leaves,
+            kernel,
+            width,
+        } => {
+            // One workgroup of `width` lanes per row, the rows folded onto a 2-D grid past the X cap.
+            let rows = (numel / kernel.n_cols.max(1)).max(1);
+            let (x, y) = fold_groups(rows, caps.max_grid[0]);
+            let body = fused_row_parallel_views(
+                ENTRY,
+                row_shape,
+                &leaf_shapes(leaves),
+                &leaf_layouts(leaves),
+                kernel,
+                *width,
+                x,
+                caps.rounding_conversions,
+            )?;
+            with(body, KernelLaunch::grid([(x * width) as u32, y as u32, 1]))
+        }
+        RowSpec::ReduceLast {
+            dt,
+            op,
+            cols,
+            init_bits,
+            numel,
+            workgroup,
+        } => with(
+            workgroup.shape(reduce_last_dt(
+                ENTRY,
+                dt.clone(),
+                *op,
+                *cols,
+                f32::from_bits(*init_bits),
+            )),
+            KernelLaunch::flat(*numel),
+        ),
+    }
+}
+
+pub(super) fn contraction(
+    spec: &ContractionSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    match spec {
+        ContractionSpec::Serial {
+            dt,
+            epilogue,
+            shapes,
+            fold,
+        } => {
+            let body = match epilogue {
+                Some(epilogue) => matmul_batched_epilogue_dt_grid(
+                    ENTRY,
+                    dt.clone(),
+                    &shapes.out_shape,
+                    &shapes.a_shape,
+                    &shapes.b_shape,
+                    epilogue,
+                    fold.x_groups(caps),
+                    caps.rounding_conversions,
+                )?,
+                None => matmul_batched_dt_grid(
+                    ENTRY,
+                    dt.clone(),
+                    &shapes.out_shape,
+                    &shapes.a_shape,
+                    &shapes.b_shape,
+                    fold.x_groups(caps),
+                    caps.rounding_conversions,
+                ),
+            };
+            fold.contraction(body, caps)
+        }
+        ContractionSpec::Accumulate { shapes, fold } => fold.contraction(
+            matmul_batched_accumulate_grid(
+                ENTRY,
+                &shapes.out_shape,
+                &shapes.a_shape,
+                &shapes.b_shape,
+                fold.x_groups(caps),
+            ),
+            caps,
+        ),
+        ContractionSpec::DenseGemv {
+            weight,
+            schedule,
+            k,
+            n,
+            epilogue,
+        } => {
+            schedule.require_gemv_registers(
+                StagedWeight::Dense {
+                    bits: crate::dense_value_bits(*weight),
+                },
+                caps,
+                ENTRY,
+            )?;
+            let body = dense_contraction(
+                ENTRY,
+                *weight,
+                *schedule,
+                *k,
+                epilogue.as_ref(),
+                caps.rounding_conversions,
+            )?;
+            let threads = schedule.grid_threads(1, 1, *n);
+            with(
+                body,
+                KernelLaunch {
+                    grid: [threads as u32, 1, 1],
+                    meta: Some(vec![*k as u32, *n as u32]),
+                },
+            )
+        }
+        ContractionSpec::Packed(PackedContraction {
+            format,
+            rows,
+            schedule,
+            epilogue,
+            grid,
+            meta,
+            precision,
+        }) => {
+            schedule.require_gemv_registers(
+                StagedWeight::Packed(*format),
+                caps,
+                "packed_contraction",
+            )?;
+            let body = packed_contraction(
+                "packed_contraction",
+                *format,
+                *schedule,
+                meta,
+                epilogue.as_ref(),
+                *rows,
+                *precision,
+                caps.rounding_conversions,
+            )?;
+            with(
+                body,
+                KernelLaunch {
+                    grid: *grid,
+                    meta: Some(meta.clone()),
+                },
+            )
+        }
+        ContractionSpec::AttnScoresVGemv {
+            cap,
+            d,
+            width,
+            numel,
+        } => {
+            let (x, y) = fold_groups(*numel, caps.max_grid[0]);
+            with(
+                attn_scores_v_gemv_lds(ENTRY, *cap, *d, *width, x),
+                KernelLaunch::grid([(x * width) as u32, y as u32, 1]),
+            )
+        }
+        ContractionSpec::DenseTiled(DenseTiledContraction {
+            weight,
+            schedule,
+            epilogue,
+            grid,
+            meta,
+            precision,
+            activation_stored,
+        }) => {
+            let extents = TiledExtents::of_meta("dense_tiled_contraction", meta)?;
+            with(
+                dense_tiled_contraction(
+                    "dense_tiled",
+                    *weight,
+                    *schedule,
+                    extents,
+                    epilogue.as_ref(),
+                    TiledRead {
+                        precision: *precision,
+                        activation_stored: *activation_stored,
+                        conversions: caps.rounding_conversions,
+                    },
+                )?,
+                KernelLaunch {
+                    grid: *grid,
+                    meta: Some(meta.clone()),
+                },
+            )
+        }
+        ContractionSpec::Indexed(IndexedContraction {
+            schedule,
+            layout,
+            weight,
+            epilogue,
+            grid,
+            meta,
+            precision,
+        }) => {
+            schedule.require_gemv_registers(
+                StagedWeight::Dense {
+                    bits: crate::dense_value_bits(*weight),
+                },
+                caps,
+                ENTRY,
+            )?;
+            with(
+                indexed_contraction(
+                    ENTRY,
+                    *schedule,
+                    *layout,
+                    *weight,
+                    meta,
+                    epilogue.as_ref(),
+                    *precision,
+                    caps.rounding_conversions,
+                )?,
+                KernelLaunch {
+                    grid: *grid,
+                    meta: Some(meta.clone()),
+                },
+            )
+        }
+    }
+}
+
+/// The 2-D workgroup fold of `workgroups` onto `caps`' grid, refused when the Y extent it needs is past
+/// the device's Y cap (a launch the device cannot make is not a launch).
+pub(super) fn fold_within_grid(
+    generator: &'static str,
+    workgroups: usize,
+    caps: &DeviceCaps,
+) -> Result<(usize, usize), KernelGenError> {
+    let (x, y) = fold_groups(workgroups, caps.max_grid[0]);
+    if y > caps.max_grid[1] as usize {
+        return Err(KernelGenError::ExceedsBound {
+            generator,
+            what: "workgroup rows".to_string(),
+            value: y,
+            bound: caps.max_grid[1] as usize,
+        });
+    }
+    Ok((x, y))
+}
+
+pub(super) fn attention(
+    spec: &AttentionSpec,
+    rows: std::ops::Range<usize>,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    let lanes = spec.schedule.lanes();
+    // One workgroup of `lanes` threads per (batch, head, row[, split]) of the run, folded onto a 2-D grid past
+    // the X cap.
+    let (x, y) = fold_within_grid("attention_body", rows.len(), caps)?;
+    with(
+        attention_body(ENTRY, spec, rows, x, caps.rounding_conversions)?,
+        KernelLaunch::grid([(x * lanes) as u32, y as u32, 1]),
+    )
+}
+
+pub(super) fn attention_combine(
+    spec: &AttentionCombineSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    let (x, y) = fold_within_grid("attention_combine_body", spec.rows, caps)?;
+    with(
+        attention_combine_body(ENTRY, spec, x)?,
+        KernelLaunch::grid([(x * spec.lanes) as u32, y as u32, 1]),
+    )
+}
+
+pub(super) fn scan(spec: &ScanSpec, caps: &DeviceCaps) -> Result<Generated, KernelGenError> {
+    let (x, y) = fold_groups(spec.workgroups(), caps.max_grid[0]);
+    with(
+        scan_body(ENTRY, spec, x)?,
+        KernelLaunch::grid([(x * spec.cols) as u32, y as u32, 1]),
+    )
+}
+
+pub(super) fn block_top_k(
+    spec: &BlockTopKSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    let (x, y) = fold_groups(spec.queries, caps.max_grid[0]);
+    let lanes = crate::block_top_k::LANES;
+    with(
+        block_top_k_body(ENTRY, spec, x)?,
+        KernelLaunch::grid([(x * lanes) as u32, y as u32, 1]),
+    )
+}
+
+pub(super) fn stable_rank(
+    spec: &StableRankSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    let (x, y) = fold_groups(spec.rows, caps.max_grid[0]);
+    with(
+        stable_rank_body(ENTRY, spec, x)?,
+        KernelLaunch::grid([(x * spec.lanes()) as u32, y as u32, 1]),
+    )
+}
+
+pub(super) fn movement(
+    spec: &MovementSpec,
+    caps: &DeviceCaps,
+) -> Result<Generated, KernelGenError> {
+    with(
+        spec.fold
+            .shape(movement_body(ENTRY, spec, spec.fold.x_groups(caps))?),
+        spec.fold.launch(caps),
+    )
+}

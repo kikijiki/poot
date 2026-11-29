@@ -19,7 +19,12 @@ const NAMED_EDGES: &[&str] = &[
     "benchmarks/runners/poot/src/bin/score.rs",
 ];
 
-const OPENERS: &[&str] = &["open_executor(", "open_timed_executor(", "open_group("];
+const OPENERS: &[&str] = &[
+    "open_executor(",
+    "open_timed_executor(",
+    "open_group(",
+    "open_timed_group(",
+];
 
 fn root() -> PathBuf {
     PathBuf::from(

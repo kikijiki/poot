@@ -3,12 +3,12 @@
 //! ternary cells and add a one-bit shift; `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`
 //! and `IQ3_S` read points of four or eight byte lanes and a sign pattern per eight values.
 //!
-//! The grids are ggml's own tables (`grids.rs`); a lattice's cells are those tables' words, with no
+//! The grids are ggml's own tables (`grids/`); a lattice's cells are those tables' words, with no
 //! per-format expansion.
 
 use super::{HALF, HALVES_32, QK_K, UNSIGNED, WHOLE_32, WHOLE_QK_K, blocks, digit, segment};
 use crate::families::lattice::{
-    CellTable, LaneMap, Lattice, SignRule, f32_words, ternary_words, trit_words, u64_words,
+    CellTable, Lattice, LatticeLaneMap, SignRule, f32_words, ternary_words, trit_words, u64_words,
 };
 use crate::format::{FieldEncoding, FloatFormat, FormatDescriptor, ValueMap, WeightFormat};
 use crate::grids::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
@@ -34,7 +34,7 @@ const IQ4NL_LATTICE: Lattice = Lattice {
         encoding: FieldEncoding::Float(FloatFormat::F32),
     },
     lanes: 1,
-    lane: LaneMap::cyclic::<1>(),
+    lane: LatticeLaneMap::cyclic::<1>(),
     signs: None,
 };
 
@@ -47,7 +47,7 @@ pub(crate) const IQ1S_LATTICE: Lattice = Lattice {
         encoding: FieldEncoding::Unsigned { offset: -1 },
     },
     lanes: 8,
-    lane: LaneMap::cyclic::<8>(),
+    lane: LatticeLaneMap::cyclic::<8>(),
     signs: None,
 };
 
@@ -64,7 +64,7 @@ const TQ1_LATTICE: Lattice = Lattice {
         encoding: FieldEncoding::Unsigned { offset: -1 },
     },
     lanes: 8,
-    lane: LaneMap {
+    lane: LatticeLaneMap {
         segments: &[
             segment(0, 0, &[digit(5, 1), digit(32, 0)]),
             segment(160, 0, &[digit(5, 1), digit(16, 0)]),
@@ -82,7 +82,7 @@ pub(crate) const IQ2XXS_LATTICE: Lattice = Lattice {
         encoding: UNSIGNED,
     },
     lanes: 8,
-    lane: LaneMap::cyclic::<8>(),
+    lane: LatticeLaneMap::cyclic::<8>(),
     signs: Some(SignRule::ParityOfSeven),
 };
 
@@ -94,7 +94,7 @@ pub(crate) const IQ2XS_LATTICE: Lattice = Lattice {
         encoding: UNSIGNED,
     },
     lanes: 8,
-    lane: LaneMap::cyclic::<8>(),
+    lane: LatticeLaneMap::cyclic::<8>(),
     signs: Some(SignRule::ParityOfSeven),
 };
 
@@ -107,7 +107,7 @@ pub(crate) const IQ2S_LATTICE: Lattice = Lattice {
         encoding: UNSIGNED,
     },
     lanes: 8,
-    lane: LaneMap::cyclic::<8>(),
+    lane: LatticeLaneMap::cyclic::<8>(),
     signs: Some(SignRule::Direct),
 };
 
@@ -119,7 +119,7 @@ pub(crate) const IQ3XXS_LATTICE: Lattice = Lattice {
         encoding: UNSIGNED,
     },
     lanes: 4,
-    lane: LaneMap::cyclic::<4>(),
+    lane: LatticeLaneMap::cyclic::<4>(),
     signs: Some(SignRule::ParityOfSeven),
 };
 
@@ -132,7 +132,7 @@ pub(crate) const IQ3S_LATTICE: Lattice = Lattice {
         encoding: UNSIGNED,
     },
     lanes: 4,
-    lane: LaneMap::cyclic::<4>(),
+    lane: LatticeLaneMap::cyclic::<4>(),
     signs: Some(SignRule::Direct),
 };
 

@@ -18,7 +18,7 @@
 //! tensors, `k_b` `[heads, rank, nope]` and `v_b` `[heads, v, rank]`, which the graph contracts in
 //! their stored orientation (ADR-0103: nothing is rebuilt into a derived buffer).
 //!
-//! A family may narrow which cached positions a query attends to ([`Selection`]): DeepSeek sparse
+//! A family may narrow which cached positions a query attends to ([`SelectorView`]): DeepSeek sparse
 //! attention hands the causal mask and the low-rank query to a selector and attends under the mask
 //! it returns.
 
@@ -209,12 +209,12 @@ impl MlaWeights {
     }
 }
 
-/// Replaces the causal mask of the attention with the one a selector builds from [`Selection`].
-pub type Selector<'a> = &'a dyn Fn(&Builder, Selection) -> Result<Traced, TraceError>;
+/// Replaces the causal mask of the attention with the one a selector builds from [`SelectorView`].
+pub type Selector<'a> = &'a dyn Fn(&Builder, SelectorView) -> Result<Traced, TraceError>;
 
 /// What a selector sees of the attention it narrows.
 #[derive(Clone, Copy, Debug)]
-pub struct Selection {
+pub struct SelectorView {
     /// The normalized low-rank query `[rows, tokens, q_rank]`.
     pub qr: Traced,
     /// The causal-over-cache additive mask `[rows, 1, tokens, capacity]`.
@@ -288,7 +288,7 @@ pub fn mla(
 
     let mask = ops::causal_mask_from_pos(b, step.pos(), cap, None)?;
     let mask = match (select, qr) {
-        (Some(select), Some(qr)) => select(b, Selection { qr, mask })?,
+        (Some(select), Some(qr)) => select(b, SelectorView { qr, mask })?,
         (Some(_), None) => {
             return Err(WiringError::SelectorWithoutLowRankQuery.into());
         }

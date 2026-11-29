@@ -13,7 +13,7 @@
 //! the (finite) garbage of an unwritten window never reaches the output.
 
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_weights::{CompressRole, WeightId, WeightMap, WeightRole};
 
 use super::config::{DeepseekV4Config, LayerKind};
@@ -153,7 +153,7 @@ pub(super) fn entries(
         Ok::<_, TraceError>(b.reshape(b.slice(x, 2, 0, n * rate)?, vec![r, n, rate, raw])?)
     };
     let bias = b.reshape(w.bias.declare_f32(b)?, vec![1, 1, rate, raw])?;
-    let gate = b.binary(BinOp::Add, windowed(gate)?, bias)?;
+    let gate = b.binary(ElementwiseBinOp::Add, windowed(gate)?, bias)?;
     let pooled = match pooling {
         Pooling::Disjoint => softmax_pool(b, windowed(kv)?, gate)?,
         Pooling::Overlapping => overlap_pool(b, windowed(kv)?, gate, entry)?,
@@ -174,7 +174,12 @@ pub(super) fn entries(
 pub(super) fn softmax_pool(b: &Builder, kv: Traced, gate: Traced) -> Result<Traced, TraceError> {
     let by_channel = b.transpose(gate, vec![0, 1, 3, 2])?;
     let weights = b.transpose(ops::softmax(b, by_channel)?, vec![0, 1, 3, 2])?;
-    Ok(b.reduce(RedOp::Sum, b.binary(BinOp::Mul, kv, weights)?, 2, false)?)
+    Ok(b.reduce(
+        RedOp::Sum,
+        b.binary(ElementwiseBinOp::Mul, kv, weights)?,
+        2,
+        false,
+    )?)
 }
 
 /// The additive mask of which of `windows` windows each query token may read:
@@ -193,14 +198,22 @@ pub(super) fn complete_windows(
         vec![r, 1, t, 1],
     )?;
     let last = b.binary_scalar(
-        BinOp::Add,
-        b.binary_scalar(BinOp::Mul, b.iota(windows)?, Scalar::F32(rate as f32))?,
+        ElementwiseBinOp::Add,
+        b.binary_scalar(
+            ElementwiseBinOp::Mul,
+            b.iota(windows)?,
+            Scalar::F32(rate as f32),
+        )?,
         Scalar::F32((rate - 1) as f32),
     )?;
-    let visible = b.binary(BinOp::Ge, pos, b.reshape(last, vec![1, 1, 1, windows])?)?;
+    let visible = b.binary(
+        ElementwiseBinOp::Ge,
+        pos,
+        b.reshape(last, vec![1, 1, 1, windows])?,
+    )?;
     Ok(b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, visible, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, visible, Scalar::F32(1.0))?,
         Scalar::F32(-MASK_HIDDEN),
     )?)
 }

@@ -1,4 +1,4 @@
-use crate::RuntimeError;
+use crate::WgpuError;
 use poot_codegen::CompiledKernel;
 use poot_target::{BufferStorage, ElementKind, LogicalDType, StorageLayout};
 
@@ -18,29 +18,29 @@ pub(crate) fn raw_groups(threads: [u32; 3], wg: [u32; 3]) -> [u32; 3] {
 }
 
 /// Fold a 1-D grid over the device cap and validate every axis. On success returns the launch grid;
-/// on a grid that cannot be folded within the cap returns [`RuntimeError::GridCap`] carrying both
+/// on a grid that cannot be folded within the cap returns [`WgpuError::GridCap`] carrying both
 /// the raw grid and the device limit.
 pub(crate) fn resolve_groups(
     threads: [u32; 3],
     wg: [u32; 3],
     max_workgroups: u32,
-) -> Result<[u32; 3], RuntimeError> {
+) -> Result<[u32; 3], WgpuError> {
     let raw = raw_groups(threads, wg);
     let folded = poot_runtime_common::fold_grid(raw, max_workgroups, max_workgroups)
-        .ok_or(RuntimeError::GridCap(raw, max_workgroups))?;
+        .ok_or(WgpuError::GridCap(raw, max_workgroups))?;
     if folded.iter().any(|&g| g == 0 || g > max_workgroups) {
-        return Err(RuntimeError::GridCap(folded, max_workgroups));
+        return Err(WgpuError::GridCap(folded, max_workgroups));
     }
     Ok(folded)
 }
 
 /// The `u32` lengths the WGSL kernel ABI passes for `lens` element counts: a count past `u32::MAX` is a
-/// typed [`RuntimeError::KernelLengthTooLarge`], never a truncated length (a kernel trusts it as a bound).
-pub(crate) fn kernel_lens(lens: impl IntoIterator<Item = usize>) -> Result<Vec<u32>, RuntimeError> {
+/// typed [`WgpuError::KernelLengthTooLarge`], never a truncated length (a kernel trusts it as a bound).
+pub(crate) fn kernel_lens(lens: impl IntoIterator<Item = usize>) -> Result<Vec<u32>, WgpuError> {
     lens.into_iter()
         .map(|elems| {
             poot_runtime_common::kernel_len_u32(elems)
-                .map_err(|_| RuntimeError::KernelLengthTooLarge { elems })
+                .map_err(|_| WgpuError::KernelLengthTooLarge { elems })
         })
         .collect()
 }
@@ -56,18 +56,18 @@ pub(crate) fn x_extent(groups: [u32; 3], wg: [u32; 3]) -> u32 {
 /// native elements of the plan's own count (never the buffer's capacity: an arena slot's buffer is sized to its
 /// largest occupant). The offset is fixed when the dispatch is recorded.
 #[derive(Clone, Copy)]
-pub struct Binding<'a> {
+pub struct WgpuKernelArg<'a> {
     /// The buffer the kernel reads or writes.
-    pub buffer: &'a DeviceBuffer,
+    pub buffer: &'a WgpuBuffer,
     /// Byte offset of the window in `buffer`: a multiple of the device's storage binding alignment.
     pub offset: u64,
     /// Native element count of the window.
     pub elems: usize,
 }
 
-impl<'a> Binding<'a> {
+impl<'a> WgpuKernelArg<'a> {
     /// A window from the buffer's base holding `elems` elements.
-    pub fn at_base(buffer: &'a DeviceBuffer, elems: usize) -> Self {
+    pub fn at_base(buffer: &'a WgpuBuffer, elems: usize) -> Self {
         Self {
             buffer,
             offset: 0,
@@ -79,7 +79,7 @@ impl<'a> Binding<'a> {
 /// A persistent device buffer (stays on the GPU across dispatches). Cloning shares the GPU buffer
 /// (`wgpu::Buffer` is Arc-backed); reshape uses this to alias its input.
 #[derive(Clone)]
-pub struct DeviceBuffer {
+pub struct WgpuBuffer {
     pub(crate) buf: wgpu::Buffer,
     pub(crate) elem_count: usize,
     /// A cheap identity tag distinct on every allocation (see [`next_buffer_id`]) and shared across
@@ -97,15 +97,15 @@ pub struct DeviceBuffer {
     pub(crate) _guard: Arc<poot_runtime_common::AllocGuard>,
 }
 
-impl DeviceBuffer {
-    /// This buffer's identity tag (see the `id` field doc). Clones of one `DeviceBuffer` (sharing the
+impl WgpuBuffer {
+    /// This buffer's identity tag (see the `id` field doc). Clones of one `WgpuBuffer` (sharing the
     /// `wgpu::Buffer`) compare equal; independently allocated buffers of identical size never do.
     pub fn id(&self) -> u64 {
         self.id
     }
 
     /// The number of native elements this buffer holds (card 608: private field, no setter, mirroring
-    /// `poot-vulkan-runtime`'s `DeviceBuffer::elem_count`).
+    /// `poot-vulkan-runtime`'s `VulkanBuffer::elem_count`).
     pub fn elem_count(&self) -> usize {
         self.elem_count
     }
@@ -141,8 +141,8 @@ impl DeviceBuffer {
     ///
     /// # Errors
     ///
-    /// [`RuntimeError::View`] when [`BufferStorage::view_elems`] refuses the view.
-    pub fn view(&self, storage: BufferStorage) -> Result<Self, RuntimeError> {
+    /// [`WgpuError::View`] when [`BufferStorage::view_elems`] refuses the view.
+    pub fn view(&self, storage: BufferStorage) -> Result<Self, WgpuError> {
         Ok(Self {
             buf: self.buf.clone(),
             elem_count: self.storage.view_elems(self.elem_count, storage)?,
@@ -158,9 +158,9 @@ impl DeviceBuffer {
 /// and each buffer's native element kind, before any submission.
 pub(crate) fn check_device_args(
     kernel: &CompiledKernel,
-    ins: &[&DeviceBuffer],
-    out: &DeviceBuffer,
-) -> Result<(), RuntimeError> {
+    ins: &[&WgpuBuffer],
+    out: &WgpuBuffer,
+) -> Result<(), WgpuError> {
     let elements: Vec<ElementKind> = ins
         .iter()
         .map(|b| b.element())
@@ -170,7 +170,7 @@ pub(crate) fn check_device_args(
     Ok(())
 }
 
-impl poot_runtime_common::CopyErrors for RuntimeError {
+impl poot_runtime_common::CopyErrors for WgpuError {
     fn byte_size_overflow(op: &'static str, elements: usize, element_bytes: usize) -> Self {
         Self::ByteSizeOverflow {
             op,
@@ -218,8 +218,8 @@ impl poot_runtime_common::CopyErrors for RuntimeError {
     }
 }
 
-impl poot_runtime_common::CopyTarget for DeviceBuffer {
-    type Error = RuntimeError;
+impl poot_runtime_common::CopyTarget for WgpuBuffer {
+    type Error = WgpuError;
 
     fn storage(&self) -> BufferStorage {
         self.storage
@@ -238,12 +238,12 @@ impl poot_runtime_common::CopyTarget for DeviceBuffer {
 pub(crate) mod test_only {
     use super::*;
 
-    /// One source of `Context::download_segments_u32`: the first `words` 4-byte lanes of `buffer`.
+    /// One source of `WgpuContext::download_segments_u32`: the first `words` 4-byte lanes of `buffer`.
     /// `pub(crate)`/test-only: no production caller survives Card 546b's `GpuExecutor` deletion; kept
     /// for the runtime-level memory-accounting test (`src/tests.rs`).
     #[derive(Clone, Copy)]
     pub(crate) struct BufferSegment<'a> {
-        pub buffer: &'a DeviceBuffer,
+        pub buffer: &'a WgpuBuffer,
         pub words: usize,
     }
 
@@ -252,12 +252,12 @@ pub(crate) mod test_only {
     /// source holds. `pub(crate)`/test-only alongside [`BufferSegment`]/`download_segments_u32`.
     pub(crate) fn segment_byte_layout(
         segments: impl IntoIterator<Item = (usize, usize)>,
-    ) -> Result<(Vec<u64>, u64), RuntimeError> {
+    ) -> Result<(Vec<u64>, u64), WgpuError> {
         let mut offsets = Vec::new();
         let mut total = 0u64;
         for (segment, (requested, available)) in segments.into_iter().enumerate() {
             if requested > available {
-                return Err(RuntimeError::SegmentLength {
+                return Err(WgpuError::SegmentLength {
                     segment,
                     requested,
                     available,
@@ -266,18 +266,18 @@ pub(crate) mod test_only {
             let bytes = u64::try_from(requested)
                 .ok()
                 .and_then(|words| words.checked_mul(4))
-                .ok_or(RuntimeError::SegmentOverflow { segment })?;
+                .ok_or(WgpuError::SegmentOverflow { segment })?;
             offsets.push(total);
             total = total
                 .checked_add(bytes)
-                .ok_or(RuntimeError::SegmentOverflow { segment })?;
+                .ok_or(WgpuError::SegmentOverflow { segment })?;
         }
         Ok((offsets, total))
     }
 
-    impl DeviceBuffer {
+    impl WgpuBuffer {
         /// Replace this buffer's recorded storage with `storage` (card 527). The low-level
-        /// `Context::upload_*`/`alloc_*` methods tag a buffer by which method was called, which is right for
+        /// `WgpuContext::upload_*`/`alloc_*` methods tag a buffer by which method was called, which is right for
         /// the common case but wrong when one generic method (e.g. `upload_u32`) serves several distinct
         /// logical payloads (a packed-BF16 const, an E4M3FN packed row, plain dims metadata): the caller,
         /// which knows the plan's real decision for this value, retags the freshly uploaded buffer before

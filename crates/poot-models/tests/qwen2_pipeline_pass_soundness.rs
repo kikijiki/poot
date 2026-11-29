@@ -60,7 +60,7 @@ fn bind_decode(g: &Graph, token: i32, pos: i32) -> HashMap<ValueId, HostTensor> 
             Storage::Slot(Slot::Token) => HostTensor::i32(aval.shape, vec![token]),
             Storage::Slot(Slot::Pos) => HostTensor::i32(aval.shape, vec![pos]),
             Storage::Slot(other) => unreachable!("unexpected slot {other:?}"),
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::Const | Storage::State => {
                 let data: Vec<f32> = fill(aval.numel(), 100 + i as u64)
                     .iter()

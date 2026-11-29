@@ -33,7 +33,7 @@ enum SlotState {
     Empty,
     Ready(StagingBuffer),
     Busy(StagingBuffer, InFlight),
-    /// A timed-out copy owns the staging buffer now ([`TimeoutLeaks`]); the context is poisoned.
+    /// A copy not proven complete owns the staging buffer now ([`TimeoutLeaks`]); the context is poisoned.
     Abandoned,
 }
 
@@ -135,7 +135,8 @@ impl RocmContext {
                     .staging
                     .expect("a completed wait hands back the staging buffer it was given"))
             }
-            SlotState::Abandoned => Err(RocmError::ContextPoisoned { op: tag }),
+            // Only a poisoned context leaves a slot abandoned.
+            SlotState::Abandoned => Err(self.refusal(tag)),
         }
     }
 

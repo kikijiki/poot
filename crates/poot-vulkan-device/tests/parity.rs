@@ -224,7 +224,7 @@ fn f16_checkpoint_orientation_projection_matches_the_oracle_on_vulkan() {
 /// and the oracle's, bit for bit: a NaN or an infinity in the unselected branch stays out, and a NaN payload,
 /// an infinity or `-0.0` in the selected one passes through.
 /// Mutation: emit the arithmetic form `if_false + cond * (if_true - if_false)` in `emit_select`
-/// (`poot-kernelgen`'s `fused.rs`), with a fresh `POOT_KERNEL_CACHE_DIR`; every row goes red.
+/// (`poot-kernelgen`'s `fused/integer.rs`), with a fresh `POOT_KERNEL_CACHE_DIR`; every row goes red.
 #[test]
 fn select_is_bitwise_on_vulkan() {
     let Some(device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {

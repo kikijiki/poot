@@ -8,6 +8,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::time::Duration;
 
+use crate::coordinator::GroupSupport;
 use poot_codegen::CompiledKernel;
 use poot_graph_plan::{ImportedKernel, NpuHandle, Program, Region, Target};
 use poot_kernel_ir::Body;
@@ -137,7 +138,7 @@ pub trait CopyKernelSink<E> {
 /// One kernel-dispatch argument: the buffer, and this value's own native device-element count (Card
 /// 546a F8, Card 547b; review F5: not a logical tensor `numel` - a packed source
 /// publishes its lane-encoded word count, e.g. two BF16 elements per `u32`, exactly what
-/// `BufferStorage::device_elems` computed for it). `Dispatch` carries each argument's own element
+/// `BufferStorage::device_elems` computed for it). `DeviceDispatch` carries each argument's own element
 /// count from the plan, and every runtime reads it instead of the bound buffer's own capacity - an
 /// arena slot's buffer (Card 547b) is sized to its largest occupant, so a smaller value sharing it
 /// would otherwise let a kernel read or write past its own operand.
@@ -214,7 +215,7 @@ pub struct CompiledRegion {
 /// buffer), `output` its written operand. `launch` is how the kernel runs (a thread grid, or an AIE
 /// instruction stream). `work` is the planner-owned watchdog weight: the device uses it to decide when a
 /// long run of dispatches must flush to a new submit before the driver's TDR fires.
-pub struct Dispatch<'a, D: Device + ?Sized> {
+pub struct DeviceDispatch<'a, D: Device + ?Sized> {
     /// The loaded kernel to run.
     pub kernel: &'a D::Kernel,
     /// Read operands in the kernel's parameter order, including any metadata buffer.
@@ -231,7 +232,7 @@ pub struct Dispatch<'a, D: Device + ?Sized> {
 ///
 /// A device with no watchdog budget ([`poot_target::DeviceCaps::watchdog_budget`] is `None`) has no policy: a
 /// stage is one submit. A device with a budget cuts a run once either bound below is reached. The bounds are
-/// one constant set, next to the [`Dispatch::work`] weight they count, and are a production default rather than
+/// one constant set, next to the [`DeviceDispatch::work`] weight they count, and are a production default rather than
 /// environment-tunable (ADR-0104 decision 5's precedent).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FlushPolicy {
@@ -241,7 +242,7 @@ pub struct FlushPolicy {
 
 impl FlushPolicy {
     /// The bounds one submit may cover on a device with a watchdog: dispatches, and the summed
-    /// [`Dispatch::work`] of the run. Measured against the Strix Halo display watchdog (cards 163, 258, 546a).
+    /// [`DeviceDispatch::work`] of the run. Measured against the Strix Halo display watchdog (cards 163, 258, 546a).
     const WATCHDOG: Self = Self {
         max_dispatches: 1024,
         max_work: poot_target::SUBMIT_WORK,
@@ -297,6 +298,18 @@ pub trait Device {
 
     /// The compile target this device executes.
     fn target(&self) -> Target;
+
+    /// How devices of this kind take part in a multi-device program: the one capability a group is
+    /// admitted by. `Some` for a kind with [`Collectives`] (a [`GroupSupport`] cannot be built for any
+    /// other); `None`, the default, for one whose devices copy nothing to one another, which a group
+    /// opens none of and refuses with [`poot_graph_plan::Capability::PeerCopy`]. It is asked of the kind,
+    /// not of an open device, so a refusal opens nothing.
+    fn group_support() -> Option<GroupSupport<Self>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
     /// Which memory this device allocates from and how it shares it (POOT-1273): the domain its runtime reads
     /// from the memory it allocates, the mechanisms it can share through and what staging costs. Required: a
@@ -413,7 +426,7 @@ pub trait Device {
     /// later submits.
     fn begin(&mut self) -> Result<(), Self::Error>;
     /// Record one kernel launch into the open recording, ordered after every earlier call of this step.
-    fn dispatch(&mut self, dispatch: Dispatch<'_, Self>) -> Result<(), Self::Error>;
+    fn dispatch(&mut self, dispatch: DeviceDispatch<'_, Self>) -> Result<(), Self::Error>;
     /// Copy every byte of `dst` from `src`, starting `src_offset` bytes into it, ordered after every earlier call
     /// of this step: bytes of any length, whatever the element kind of either buffer. `src` holds at least
     /// `src_offset` plus `dst`'s byte length, and `src_offset` is a multiple of four; anything else is a device
@@ -525,7 +538,8 @@ pub struct SupportBound {
 
 /// What a device adds to take part in a multi-device program: peer copies recorded into the same
 /// recording as its dispatches, and ordering events between devices. Only a backend that can do both
-/// implements it; a coordinator over a device without it does not compile.
+/// implements it; a coordinator over a device without it does not compile. A kind that implements it
+/// states so from [`Device::group_support`].
 ///
 /// There is one recording model: a stage is one `begin`, its dispatches, any peer copy of its exported
 /// values, and one `finish`; its recording is replayed with [`Device::replay`] like any other. Ordering

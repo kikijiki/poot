@@ -5,12 +5,15 @@
 //! is the two KV caches, the conv window and the recurrent matrix.
 
 use poot_blocks::conv::causal_conv1d_decode;
-use poot_blocks::moe::{MoeDims, MoeWeights, moe_grouped};
+use poot_blocks::moe::{MoeDims, MoeTensors, moe_grouped};
 use poot_blocks::recurrence::delta_rule_step;
 use poot_graph_ir::ops::{
-    attention_masked_softcap, causal_mask_from_pos, linear, rmsnorm, rope, sigmoid, silu, softplus,
+    MaskedAttention, causal_mask_from_pos, linear, masked_attention, rmsnorm, rope, sigmoid, silu,
+    softplus,
 };
-use poot_graph_ir::{BinOp, Builder, IndexRange, Slot, StateRole, TensorType, UnOp};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, IndexRange, Slot, StateRole, TensorType,
+};
 use poot_tensor::{DType, HostTensor};
 
 use poot_eval::test_support::StepFixture;
@@ -100,10 +103,15 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
     let kc_out = b.dynamic_update_slice_dyn(kc, k, pos, 2).unwrap();
     let vc_out = b.dynamic_update_slice_dyn(vc, v, pos, 2).unwrap();
     let scale = 1.0 / (H as f32).sqrt();
-    let attn = attention_masked_softcap(&b, q, kc_out, vc_out, 1, scale, mask4, None).unwrap();
+    let attn =
+        masked_attention(&b, MaskedAttention::new(q, kc_out, vc_out, 1, scale, mask4)).unwrap();
     let attn = b.reshape(attn, vec![1, 1, H]).unwrap();
     x = b
-        .binary(BinOp::Add, x, linear(&b, attn, wo, None).unwrap())
+        .binary(
+            ElementwiseBinOp::Add,
+            x,
+            linear(&b, attn, wo, None).unwrap(),
+        )
         .unwrap();
 
     // One Gated-DeltaNet layer: causal conv1d, then the delta-rule recurrence.
@@ -136,7 +144,7 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
     );
     let g = b
         .unary(
-            UnOp::Neg,
+            ElementwiseUnOp::Neg,
             softplus(&b, head_rows(3 * H, 3 * H + HV, 1)).unwrap(),
         )
         .unwrap();
@@ -154,7 +162,11 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
         .unwrap();
     let gdn_o = b.reshape(gdn_o, vec![1, 1, H]).unwrap();
     x = b
-        .binary(BinOp::Add, x, linear(&b, gdn_o, w_gdn_out, None).unwrap())
+        .binary(
+            ElementwiseBinOp::Add,
+            x,
+            linear(&b, gdn_o, w_gdn_out, None).unwrap(),
+        )
         .unwrap();
 
     // One MoE layer: the `ArgTopK` router feeding indexed expert matmuls.
@@ -172,7 +184,7 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
     let moe = moe_grouped(
         &b,
         xn3,
-        MoeWeights {
+        MoeTensors {
             router_w: router,
             w_in,
             w_out,
@@ -185,7 +197,11 @@ fn toy_fixture(name: &'static str, bias: bool) -> Fixture {
     )
     .unwrap();
     x = b
-        .binary(BinOp::Add, x, b.reshape(moe, vec![1, 1, H]).unwrap())
+        .binary(
+            ElementwiseBinOp::Add,
+            x,
+            b.reshape(moe, vec![1, 1, H]).unwrap(),
+        )
         .unwrap();
 
     // Final norm and unembedding.

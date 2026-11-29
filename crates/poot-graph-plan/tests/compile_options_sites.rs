@@ -22,7 +22,7 @@ const DEVICE_FREE: &[(&str, &str, &str)] = &[
         "copies the caller's options, the devices' facts included; `for_device` gives each stage its own",
     ),
     (
-        "crates/poot-llm/src/driver/mod.rs",
+        "crates/poot-llm/src/driver/generation.rs",
         "let compile = CompileOptions::new(CompileLimits::STANDARD);",
         "`DriverOptions::generation`, the caller's policy only: `Driver::compile` attaches the executor's facts to \
          every program it compiles",

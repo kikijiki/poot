@@ -44,9 +44,6 @@
 //! declarations whose value it binds or produces, so a stage graph is still CPU-checkable on its own
 //! witnesses.
 //!
-//! `byte_len` comes from the value's [`TensorType`] (`numel * dtype.byte_size()`, checked) - never a
-//! literal size.
-//!
 //! # Which transforms keep the tags
 //!
 //! A transform that rewrites or relocates an equation - `cse`,
@@ -61,7 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
-use poot_graph_ir::Operand;
+use poot_graph_ir::Atom;
 use poot_graph_ir::ValueTable;
 use poot_graph_ir::graph::{BoundaryId, Eqn, Export, Graph, LayerTagError, Slot, ValueMeta};
 use poot_graph_ir::graph::{EditError, GraphEdit, ValueId, WitnessLedger};
@@ -223,8 +220,6 @@ pub struct BoundaryDescriptor {
     pub id: BoundaryId,
     /// The value's dtype and shape, cloned from the producing graph.
     pub aval: TensorType,
-    /// `aval.numel() * aval.dtype.byte_size()`, checked - the transfer size of this value.
-    pub byte_len: usize,
     /// Index of the stage that defines the value.
     pub producing_stage: usize,
     /// Ascending, deduplicated stages that read the value.
@@ -276,7 +271,7 @@ pub(crate) fn split_stages(
         let stage = assignment.stage_of(equation);
         producer[eqn.out] = Some(stage);
         for operand in &eqn.inputs {
-            if let Operand::Value(value) = operand {
+            if let Atom::Value(value) = operand {
                 readers[*value].insert(stage);
             }
         }
@@ -308,11 +303,9 @@ pub(crate) fn split_stages(
             continue;
         }
         let aval = g.aval(eqn.out).clone();
-        let byte_len = tensor_byte_len(&aval, eqn.out)?;
         boundaries.push(BoundaryDescriptor {
             id: BoundaryId(eqn.out),
             aval,
-            byte_len,
             // A boundary value is by construction defined by an equation.
             producing_stage: producer[eqn.out].expect("a boundary value has a producing equation"),
             consuming_stages: consuming_stages
@@ -353,7 +346,7 @@ pub(crate) fn split_stages(
         let mut bound: BTreeSet<ValueId> = BTreeSet::new();
         for eqn in eqns {
             for operand in &eqn.inputs {
-                if let Operand::Value(value) = operand
+                if let Atom::Value(value) = operand
                     && input_binder[*value]
                 {
                     bound.insert(*value);
@@ -401,8 +394,8 @@ pub(crate) fn split_stages(
         let mut used: BTreeSet<ValueId> = defined;
         for eqn in eqns {
             used.extend(eqn.inputs.iter().filter_map(|operand| match operand {
-                Operand::Value(value) => Some(*value),
-                Operand::Lit(_) => None,
+                Atom::Value(value) => Some(*value),
+                Atom::Lit(_) => None,
             }));
         }
         for &pair in &stage_state_pairs[stage] {
@@ -458,8 +451,8 @@ pub(crate) fn split_stages(
                     .inputs
                     .iter()
                     .map(|operand| match operand {
-                        Operand::Value(value) => Operand::Value(new(*value)),
-                        Operand::Lit(scalar) => Operand::Lit(*scalar),
+                        Atom::Value(value) => Atom::Value(new(*value)),
+                        Atom::Lit(scalar) => Atom::Lit(*scalar),
                     })
                     .collect(),
                 out: new(eqn.out),
@@ -541,17 +534,6 @@ fn state_pair_stages(
     Ok(owners)
 }
 
-fn tensor_byte_len(aval: &TensorType, value: ValueId) -> Result<usize, StageSplitError> {
-    let numel = aval
-        .shape
-        .iter()
-        .try_fold(1usize, |count, &extent| count.checked_mul(extent))
-        .ok_or(StageSplitError::ByteLenOverflow { value })?;
-    numel
-        .checked_mul(aval.dtype.byte_size())
-        .ok_or(StageSplitError::ByteLenOverflow { value })
-}
-
 /// Typed failure of [`split_stages`]. Value ids and stage indices are kept as fields so a caller can
 /// classify a bad split without parsing diagnostics.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -613,12 +595,6 @@ pub enum StageSplitError {
         cut: usize,
         /// Number of layers the graph tags.
         layers: usize,
-    },
-    /// A boundary value's byte length does not fit `usize`.
-    #[error("byte length of {value} overflows usize")]
-    ByteLenOverflow {
-        /// The value whose byte length overflowed.
-        value: ValueId,
     },
     /// A carried state pair would be split across two stages.
     #[error(

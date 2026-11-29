@@ -32,7 +32,7 @@ pub use epilogue::{Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep};
 #[cfg(any(test, feature = "test-support"))]
 pub use fit::{CostFit, fit_cost_ratios};
 pub(crate) use gemv::{GemvLaunch, Phased, RunAt, gemv_body};
-pub use gemv_cost::{GemvBodyCost, LaneMap};
+pub use gemv_cost::{GemvBodyCost, WarpLaneMap};
 pub(crate) use indexed::{
     META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, emit_poison, emit_row_expert,
     indexed_contraction,
@@ -61,7 +61,7 @@ pub enum GemvActivation {
     Scalar,
     /// One 4-lane [`poot_kernel_ir::Rvalue::VectorLoad`] per four values of a full run; the element-by-element tail
     /// past the last full run stays scalar, so the activation param is read both ways. The planner picks it only for
-    /// a target whose codegen lowers that (`poot_codegen::Capability::mixed_vector_reads`) and only when every full
+    /// a target whose codegen lowers that (`poot_codegen::CodegenSupport::mixed_vector_reads`) and only when every full
     /// run starts on a 4-element boundary of a 16-byte-aligned buffer: `K % 4 == 0` and `unroll % 4 == 0`, with the
     /// executor's binding alignment (`poot_executor`'s binding contract). [`Schedule::Gemv`] refuses it for an
     /// `unroll` that is not a multiple of four.
@@ -448,7 +448,7 @@ impl StagedWeight {
             Self::Packed(format)
                 if matches!(
                     format.descriptor().storage,
-                    poot_quant::format::Storage::Planar(_)
+                    poot_quant::format::OperandStorage::Planar(_)
                 ) && !matches!(
                     crate::packed_run_sharing(format),
                     Ok(crate::PackedRunSharing::Elementwise) | Err(_)

@@ -4,7 +4,7 @@
 //! ([`ValueBound::FiniteIn`]) for the binder to check. Every row drives the production `compile`.
 
 use poot_graph_ir::{
-    Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, Operand, OperandPrecision, Slot,
+    Atom, Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision, Slot,
     TensorType, ValueBound, ValueId,
 };
 use poot_graph_plan::{CompileLimits, CompileOptions, Program, Target, compile};
@@ -109,7 +109,7 @@ fn reader_precision(program: &Program, name: &str) -> OperandPrecision {
         .planned()
         .find(|(eqn, _)| {
             eqn.op.dense_weight().is_some()
-                && matches!(eqn.inputs.get(1), Some(Operand::Value(read)) if *read == id)
+                && matches!(eqn.inputs.get(1), Some(Atom::Value(read)) if *read == id)
         })
         .and_then(|(eqn, _)| eqn.op.operand_precision())
         .unwrap_or_else(|| panic!("no dense contraction reads {name}"))

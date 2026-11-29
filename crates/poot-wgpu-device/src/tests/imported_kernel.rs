@@ -25,7 +25,8 @@ fn load(
 ) -> <WgpuDevice as Device>::Kernel {
     let dir = std::env::temp_dir().join("poot-wgpu-device-imported-kernel-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out_path = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+    let out_path =
+        poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
     let artifact = poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &out_path)
         .unwrap_or_else(|e| panic!("{name} must compile to SPIR-V: {e}"));
     let compiled = poot_codegen::kernel_handle(body, &artifact).unwrap();
@@ -59,7 +60,7 @@ fn rowsum_for_asset_matches_cpu_on_wgpu() {
 
     device.begin().unwrap();
     device
-        .dispatch(poot_executor::Dispatch {
+        .dispatch(poot_executor::DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &x_buf,
@@ -144,7 +145,7 @@ fn rmsnorm_dyn_asset_matches_cpu_on_wgpu() {
 
     device.begin().unwrap();
     device
-        .dispatch(poot_executor::Dispatch {
+        .dispatch(poot_executor::DeviceDispatch {
             kernel: &kernel,
             inputs: &[
                 Arg {
@@ -208,7 +209,7 @@ fn float_ne_is_ieee_on_nan_on_wgpu() {
 }
 
 /// POOT-1566 W1 on wgpu: an argument bound 256 bytes into its buffer reads from there (SC-e), and a binding off the
-/// device's `min_storage_buffer_offset_alignment` is refused as `RuntimeError::MisalignedBinding` (SC-f). Mutation:
+/// device's `min_storage_buffer_offset_alignment` is refused as `WgpuError::MisalignedBinding` (SC-f). Mutation:
 /// bind `offset: 0` in `build_dispatch_objects` (the first row reads from the base and goes red); drop the alignment
 /// check (the second row panics in wgpu validation).
 #[test]
@@ -228,7 +229,7 @@ fn an_offset_binding_is_read_from_its_offset_and_a_misaligned_one_is_refused_on_
     assert!(
         matches!(
             refused,
-            poot_wgpu_runtime::RuntimeError::MisalignedBinding { .. }
+            poot_wgpu_runtime::WgpuError::MisalignedBinding { .. }
         ),
         "got {refused:?}"
     );

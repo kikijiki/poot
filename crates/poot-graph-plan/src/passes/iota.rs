@@ -56,8 +56,8 @@ pub fn fold_iota(g: &Graph) -> Result<Graph, EditError> {
 mod tests {
     use super::*;
     use poot_graph_ir::Builder;
-    use poot_graph_ir::graph::Operand;
-    use poot_graph_ir::op::BinOp;
+    use poot_graph_ir::graph::Atom;
+    use poot_graph_ir::op::ElementwiseBinOp;
 
     fn iota_count(g: &Graph, len: usize) -> usize {
         g.eqns()
@@ -80,7 +80,7 @@ mod tests {
         let b = Builder::for_tests();
         let a = b.iota(4).unwrap();
         let c = b.iota(4).unwrap();
-        let out = b.binary(BinOp::Add, a, c).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
         let graph = b.finish(out).unwrap();
 
         let merged = crate::passes::cse(&graph).unwrap();
@@ -88,10 +88,10 @@ mod tests {
         let add = merged
             .eqns()
             .iter()
-            .find(|eqn| matches!(eqn.op, OpKind::Binary(BinOp::Add)))
+            .find(|eqn| matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Add)))
             .expect("the Add survives");
         assert!(
-            matches!(add.inputs.as_slice(), [Operand::Value(l), Operand::Value(r)] if l == r),
+            matches!(add.inputs.as_slice(), [Atom::Value(l), Atom::Value(r)] if l == r),
             "the merged Add must read one iota value twice"
         );
         assert_eq!(

@@ -3,7 +3,7 @@
 //! f32->usize, the index-math kernels). Run inside `nix develop` (needs llc). Asserts only that llc accepts the
 //! output; the check is the on-GPU run.
 
-use poot_codegen::{Target, compile};
+use poot_codegen::{CodegenTarget, compile};
 use poot_kernel_ir::test_support::{matmul_kernel, square_kernel, wg_sum};
 use poot_kernel_ir::{BinOp, Ty, fixtures};
 use poot_kernelgen as kg;
@@ -17,7 +17,11 @@ use gather::gather_axis0_dt;
 fn movement(name: &str, out_shape: Vec<usize>, op: kg::MovementOp) -> poot_kernel_ir::Body {
     kg::movement_body(
         name,
-        &kg::MovementSpec::new(kg::Storage::Elements { carrier: Ty::F32 }, out_shape, op),
+        &kg::MovementSpec::new(
+            kg::LaneStorage::Elements { carrier: Ty::F32 },
+            out_shape,
+            op,
+        ),
         None,
     )
     .expect("a valid movement request")
@@ -34,7 +38,7 @@ fn attention_decode_body() -> poot_kernel_ir::Body {
         lk: 6,
         dk: 8,
         dv: 8,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         score: kg::ScoreTransform::Scale {
             scale_bits: 0.35355338f32.to_bits(),
         },
@@ -85,7 +89,7 @@ fn emit_nvptx_kernel_set() {
         &[&[4], &[4]],
         &kg::FusedKernel {
             leaf_tys: vec![kg::LeafTy::F32; 2],
-            steps: vec![kg::FusedStep {
+            steps: vec![kg::ScalarStep {
                 op: kg::FusedScalarOp::Binary(BinOp::Add),
                 inputs: vec![
                     kg::FusedInput::Leaf(kg::LeafId::new(0)),
@@ -107,7 +111,7 @@ fn emit_nvptx_kernel_set() {
             &[&[4]],
             &kg::FusedKernel {
                 leaf_tys: vec![kg::LeafTy::F32; 1],
-                steps: vec![kg::FusedStep {
+                steps: vec![kg::ScalarStep {
                     op,
                     inputs: vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
                 }],
@@ -151,7 +155,7 @@ fn emit_nvptx_kernel_set() {
     ];
     for body in &bodies {
         let out = dir.join(format!("{}.ptx", body.name));
-        compile(body, Target::Nvptx, &out).unwrap_or_else(|e| panic!("{}: {e}", body.name));
+        compile(body, CodegenTarget::Nvptx, &out).unwrap_or_else(|e| panic!("{}: {e}", body.name));
         assert!(std::fs::metadata(&out).unwrap().len() > 0);
     }
     eprintln!("emitted NVPTX kernels to {}", dir.display());

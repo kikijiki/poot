@@ -15,8 +15,8 @@ use poot_graph_ir::test_support::packed_graphs::{
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_quant::StoredBytes;
 use poot_quant::format::{
-    FieldEncoding, FloatFormat, GroupMap, OperandRole, PlanarRole, ScaleEncoding,
-    Storage as FormatStorage, WeightFormat,
+    FieldEncoding, FloatFormat, GroupMap, OperandRole, OperandStorage, PlanarRole, ScaleEncoding,
+    WeightFormat,
 };
 use poot_quant::test_support::formats::{GGUF_FORMATS, SAFETENSORS_FORMATS};
 use poot_quant::test_support::packed::prescribed_scale_payload;
@@ -205,7 +205,7 @@ fn real_magnitude_payload(
             let seed = seed.wrapping_add(0x9e37_79b9 * (index as u64 + 1));
             let mut bytes = random_bytes(weight.source_bytes(role), seed);
             match (descriptor.storage, role) {
-                (FormatStorage::Blocks(layout), SourceRole::Blocks) => {
+                (OperandStorage::Blocks(layout), SourceRole::Blocks) => {
                     for (block, bytes) in bytes.chunks_mut(layout.bytes).enumerate() {
                         let field = layout
                             .field(OperandRole::Scale)
@@ -223,7 +223,7 @@ fn real_magnitude_payload(
                         );
                     }
                 }
-                (FormatStorage::Planar(_), SourceRole::Planar(PlanarRole::GroupIndex)) => {
+                (OperandStorage::Planar(_), SourceRole::Planar(PlanarRole::GroupIndex)) => {
                     let GroupMap::Indexed { groups } = (match format {
                         WeightFormat::Gptq { groups } => groups,
                         _ => unreachable!("only GPTQ has a group index"),
@@ -234,7 +234,7 @@ fn real_magnitude_payload(
                         .flat_map(|k| (((k * 7) % groups) as i32).to_le_bytes())
                         .collect();
                 }
-                (FormatStorage::Planar(_), SourceRole::Planar(operand_role)) => {
+                (OperandStorage::Planar(_), SourceRole::Planar(operand_role)) => {
                     let operand = descriptor.planar_operand(operand_role).unwrap();
                     if let FieldEncoding::Float(float) = operand.encoding {
                         for (element, value) in

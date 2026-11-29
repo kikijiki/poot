@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use poot_llm::driver::{
-    BackendChoice, Driver, DriverOptions, GenerateRequest, Layout, ModelHandle, open_executor,
+    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, ModelHandle,
+    open_executor,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::registry::Registry;
@@ -47,7 +48,7 @@ fn main() -> anyhow::Result<()> {
         open_executor(BackendChoice::Auto)?,
         options,
     )?
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
 
     print!("{prompt}");
     let _ = std::io::stdout().flush();

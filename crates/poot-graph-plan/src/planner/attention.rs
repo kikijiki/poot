@@ -18,7 +18,7 @@ use poot_graph_ir::{
 };
 use poot_kernelgen::{
     AttentionCombineSpec, AttentionRows, AttentionSchedule, AttentionSink, AttentionSpec, KeyBound,
-    KeyLayout as KernelKeyLayout, KvLane, MaskKind, ScoreTransform,
+    KvLane, MaskKind, ScoreTransform,
 };
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 use poot_tensor::DType;
@@ -114,13 +114,7 @@ pub(super) fn plan(
         lk,
         dk,
         dv,
-        key: match key {
-            KeyLayout::Single => KernelKeyLayout::Single,
-            KeyLayout::Split { shared_dim } => KernelKeyLayout::Split {
-                shared_dim: *shared_dim,
-            },
-            KeyLayout::Paged { block } => KernelKeyLayout::Paged { block: block.get() },
-        },
+        key: *key,
         score,
         mask: mask_kind,
         bound: match bound {
@@ -209,7 +203,7 @@ fn plan_selected(
         lk: layout.lk,
         dk: layout.dk,
         dv: layout.dv,
-        key: KernelKeyLayout::Single,
+        key: KeyLayout::Single,
         score,
         mask: MaskKind::Blocks {
             ratio: attrs.ratio,

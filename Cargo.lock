@@ -1876,6 +1876,8 @@ dependencies = [
  "poot-test-util",
  "poot-weights",
  "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2337,7 +2339,9 @@ dependencies = [
  "anyhow",
  "libc",
  "poot-target",
+ "proc-macro2",
  "serde_json",
+ "syn",
 ]
 
 [[package]]

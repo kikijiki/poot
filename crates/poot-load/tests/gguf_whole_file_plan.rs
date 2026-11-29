@@ -20,7 +20,7 @@
 
 use std::path::{Path, PathBuf};
 
-use poot_load::LoadError;
+use poot_load::CheckpointLoadError;
 use poot_load::gguf::{GgufIndex, gguf_plan, shard_paths};
 use poot_load::plan::build_store;
 use poot_quant::StoredBytes;
@@ -91,7 +91,7 @@ fn every_tensor_of_every_local_qwen38_gguf_maps_to_a_format() {
     for file in &files {
         let index = open(file);
         let plan = gguf_plan(&index).unwrap_or_else(|e| match e {
-            LoadError::UnsupportedGgufType { tensor, ggml_type } => panic!(
+            CheckpointLoadError::UnsupportedGgufType { tensor, ggml_type } => panic!(
                 "{}: tensor {tensor} has ggml type {ggml_type}, which has no format",
                 file.display()
             ),

@@ -91,7 +91,7 @@ pub(crate) fn kill_process_group(pgid: i32, sig: i32) {
 /// Spawn `cmd` with piped output and wait with **no deadline** (the plain-wrapper
 /// path used by [`Endpoint::ssh`] / [`Endpoint::scp_up`]).
 ///
-/// R4/N1: long exec payloads (workflow.rs main suite, setup, HF download, GGUF
+/// R4/N1: long exec payloads (the `workflow` modules' main suite, setup, HF download, GGUF
 /// conversion) must not be killed by a budget they never opted into. Deadlines belong
 /// only on [`output_until`] / the `*_until` variants.
 pub(crate) fn output_plain(cmd: &mut Command) -> Result<std::process::Output, DeadlineError> {

@@ -13,6 +13,9 @@ pub enum TextError {
     /// A chat template given in place of the checkpoint's own is unusable.
     #[error(transparent)]
     ChatTemplate(#[from] ChatTemplateError),
+    /// A `guided_grammar` source is refused.
+    #[error("guided_grammar: {0}")]
+    Grammar(#[from] crate::grammar::GrammarError),
     /// A tokenizer, template or constraint the services refuse, with the reason: a validation
     /// failure, or an external error that is not a `std::error::Error` (`tokenizers`,
     /// `regex-automata`) formatted through [`err!`].

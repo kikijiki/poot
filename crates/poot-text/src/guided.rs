@@ -143,7 +143,7 @@ impl TextCodec {
     /// the grammar, so unlike the regex path it can express balanced/recursive structure. Parsing is cheap
     /// and not cached. See [`grammar::Grammar`].
     pub fn build_grammar_constraint(&self, gbnf: &str) -> Result<Constraint> {
-        let g = grammar::Grammar::parse(gbnf).map_err(|e| err!("guided_grammar: {e}"))?;
+        let g = grammar::Grammar::parse(gbnf)?;
         Ok(Constraint::grammar(
             std::sync::Arc::new(g),
             self.token_byte_table(),

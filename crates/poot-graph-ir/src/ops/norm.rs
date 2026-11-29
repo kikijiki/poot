@@ -1,9 +1,9 @@
-use super::{BinOp, Builder, BuilderError, RedOp, Scalar, Traced, UnOp};
+use super::{Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, RedOp, Scalar, Traced};
 
 /// RMSNorm over the last axis: x * rsqrt(mean(x^2) + eps) * w. (Plain RMSNorm, no `(1+w)` Gemma offset.)
 pub fn rmsnorm(b: &Builder, x: Traced, w: Traced, eps: f32) -> Result<Traced, BuilderError> {
     let xn = rmsnorm_core(b, x, eps)?;
-    b.binary(BinOp::Mul, xn, w)
+    b.binary(ElementwiseBinOp::Mul, xn, w)
 }
 
 /// RMSNorm over the last axis with no learned scale: `x * rsqrt(mean(x^2) + eps)`. Gemma4's V-norm
@@ -19,12 +19,12 @@ pub(crate) fn rmsnorm_core(b: &Builder, x: Traced, eps: f32) -> Result<Traced, B
     let shape = b.aval(x)?.shape;
     let axis = shape.len() - 1;
     let n = shape[axis] as f32;
-    let sq = b.binary(BinOp::Mul, x, x)?;
+    let sq = b.binary(ElementwiseBinOp::Mul, x, x)?;
     let ss = b.reduce(RedOp::Sum, sq, axis, true)?;
-    let ms = b.binary_scalar(BinOp::Mul, ss, Scalar::F32(1.0 / n))?;
-    let mse = b.binary_scalar(BinOp::Add, ms, Scalar::F32(eps))?;
-    let den = b.unary(UnOp::Sqrt, mse)?;
-    b.binary(BinOp::Div, x, den)
+    let ms = b.binary_scalar(ElementwiseBinOp::Mul, ss, Scalar::F32(1.0 / n))?;
+    let mse = b.binary_scalar(ElementwiseBinOp::Add, ms, Scalar::F32(eps))?;
+    let den = b.unary(ElementwiseUnOp::Sqrt, mse)?;
+    b.binary(ElementwiseBinOp::Div, x, den)
 }
 
 /// LayerNorm over the last axis (SigLIP vision encoder): `(x - mean) / sqrt(var + eps) * w + b`,
@@ -37,7 +37,7 @@ pub fn layernorm(
     eps: f32,
 ) -> Result<Traced, BuilderError> {
     let scaled = layernorm_core(b, x, w, eps)?;
-    b.binary(BinOp::Add, scaled, bias)
+    b.binary(ElementwiseBinOp::Add, scaled, bias)
 }
 
 /// LayerNorm over the last axis with no learned bias: `(x - mean) / sqrt(var + eps) * w`. MPT uses
@@ -63,13 +63,13 @@ pub(crate) fn layernorm_core(
     let axis = shape.len() - 1;
     let n = shape[axis] as f32;
     let sum = b.reduce(RedOp::Sum, x, axis, true)?;
-    let mean = b.binary_scalar(BinOp::Mul, sum, Scalar::F32(1.0 / n))?; // [.., 1]
-    let centered = b.binary(BinOp::Sub, x, mean)?;
-    let sq = b.binary(BinOp::Mul, centered, centered)?;
+    let mean = b.binary_scalar(ElementwiseBinOp::Mul, sum, Scalar::F32(1.0 / n))?; // [.., 1]
+    let centered = b.binary(ElementwiseBinOp::Sub, x, mean)?;
+    let sq = b.binary(ElementwiseBinOp::Mul, centered, centered)?;
     let var_sum = b.reduce(RedOp::Sum, sq, axis, true)?;
-    let var = b.binary_scalar(BinOp::Mul, var_sum, Scalar::F32(1.0 / n))?;
-    let var_eps = b.binary_scalar(BinOp::Add, var, Scalar::F32(eps))?;
-    let den = b.unary(UnOp::Sqrt, var_eps)?;
-    let normed = b.binary(BinOp::Div, centered, den)?;
-    b.binary(BinOp::Mul, normed, w)
+    let var = b.binary_scalar(ElementwiseBinOp::Mul, var_sum, Scalar::F32(1.0 / n))?;
+    let var_eps = b.binary_scalar(ElementwiseBinOp::Add, var, Scalar::F32(eps))?;
+    let den = b.unary(ElementwiseUnOp::Sqrt, var_eps)?;
+    let normed = b.binary(ElementwiseBinOp::Div, centered, den)?;
+    b.binary(ElementwiseBinOp::Mul, normed, w)
 }

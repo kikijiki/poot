@@ -31,7 +31,7 @@ pub fn require_tools(tools: &[&str]) {
     );
 }
 
-/// The AMD-flavored clang named by `POOT_AMD_CLANG`, which `compile()` for `Target::AmdGcn` needs.
+/// The AMD-flavored clang named by `POOT_AMD_CLANG`, which `compile()` for `CodegenTarget::AmdGcn` needs.
 ///
 /// # Panics
 ///

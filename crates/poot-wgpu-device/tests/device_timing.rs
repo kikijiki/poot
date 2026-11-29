@@ -66,7 +66,7 @@ fn counters_only_wgpu_device_reports_unknown_device_time() {
 
 /// POOT-1571: a step whose recording holds a state commit between two stages' dispatches times each dispatch under
 /// its own plan label: the device gives no copy a dispatch index, so no row of the step reads `unknown`.
-/// Mutation: in `Context::copy_words_into` advance `next_dispatch_index`; the commit takes a dispatch index, the second
+/// Mutation: in `WgpuContext::copy_words_into` advance `next_dispatch_index`; the commit takes a dispatch index, the second
 /// stage's labels shift and the trailing rows read `unknown` (observed: red).
 #[test]
 fn wgpu_dispatch_times_keep_their_plan_labels_across_a_stage_commit() {

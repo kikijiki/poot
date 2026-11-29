@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
-use poot_executor_parity::token_step::Step;
+use poot_executor_parity::token_step::TokenStep;
 use poot_graph_ir::{Builder, Graph};
 use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileLimits, WeightFormats, bind_packed_weights, staged::StagedProgram};
@@ -209,8 +209,8 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
         .map(|i| 1000 + (i as i32 * 37) % 4000)
         .collect();
     let steps = [
-        Step::new(&prompt[..WIDTH], 0),
-        Step::new(&prompt[WIDTH..], WIDTH),
+        TokenStep::new(&prompt[..WIDTH], 0),
+        TokenStep::new(&prompt[WIDTH..], WIDTH),
     ];
     let state_names: Vec<String> = narrowed
         .state()

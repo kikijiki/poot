@@ -1,4 +1,4 @@
-use crate::{DeviceOwner, RuntimeError};
+use crate::{DeviceOwner, VulkanError};
 use ash::vk;
 
 pub(crate) struct BufferResources {
@@ -7,7 +7,7 @@ pub(crate) struct BufferResources {
     pub(crate) ptr: *mut u8,
 }
 
-/// Owns each buffer resource as soon as it is acquired, so an early return runs the same cleanup as a completed `DeviceBuffer`; `finish` transfers all handles.
+/// Owns each buffer resource as soon as it is acquired, so an early return runs the same cleanup as a completed `VulkanBuffer`; `finish` transfers all handles.
 pub(crate) struct PendingBuffer<'a> {
     pub(crate) owner: &'a DeviceOwner,
     pub(crate) buffer: Option<vk::Buffer>,
@@ -52,17 +52,17 @@ impl Drop for PendingBuffer<'_> {
 /// Create, back, bind and map one storage buffer of exactly `byte_len` bytes: the only path to
 /// `vkCreateBuffer`. A zero size is refused before the driver call (it violates
 /// VUID-VkBufferCreateInfo-size-00912), and so is a size whose 4-byte element count does not fit the
-/// `u32` the length buffer carries ([`DeviceBuffer::elem_count`]).
+/// `u32` the length buffer carries ([`VulkanBuffer::elem_count`]).
 pub(crate) fn allocate_buffer_resources(
     owner: &DeviceOwner,
     byte_len: usize,
     choose_memory_type: impl FnOnce(vk::MemoryRequirements) -> Option<u32>,
-) -> Result<BufferResources, RuntimeError> {
+) -> Result<BufferResources, VulkanError> {
     if byte_len == 0 {
-        return Err(RuntimeError::ZeroSizeBuffer);
+        return Err(VulkanError::ZeroSizeBuffer);
     }
     if u32::try_from(byte_len / 4).is_err() {
-        return Err(RuntimeError::BufferTooLarge { bytes: byte_len });
+        return Err(VulkanError::BufferTooLarge { bytes: byte_len });
     }
     let mut pending = PendingBuffer {
         owner,
@@ -88,7 +88,7 @@ pub(crate) fn allocate_buffer_resources(
             .get_buffer_memory_requirements(&owner.device, buffer)
     };
     let memory_type_index =
-        choose_memory_type(reqs).ok_or(RuntimeError::NoMappableDeviceLocalMemory)?;
+        choose_memory_type(reqs).ok_or(VulkanError::NoMappableDeviceLocalMemory)?;
     let alloc_info = vk::MemoryAllocateInfo::default()
         .allocation_size(reqs.size)
         .memory_type_index(memory_type_index);

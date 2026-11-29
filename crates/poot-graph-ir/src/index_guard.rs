@@ -32,8 +32,8 @@
 
 use crate::builder::{Builder, Traced};
 use crate::error::BuilderError;
-use crate::graph::{Operand, ValueId};
-use crate::op::{BinOp, OpKind, RedOp};
+use crate::graph::{Atom, ValueId};
+use crate::op::{ElementwiseBinOp, OpKind, RedOp};
 use crate::types::{DType, Scalar, TensorType};
 
 /// Why a guard cannot be emitted for the requested selector and bound.
@@ -103,7 +103,7 @@ pub fn emit_index_guard<E: std::error::Error + 'static>(
     raw: ValueId,
     raw_type: &TensorType,
     upper_exclusive: usize,
-    mut emit: impl FnMut(OpKind, Vec<Operand>) -> Result<ValueId, E>,
+    mut emit: impl FnMut(OpKind, Vec<Atom>) -> Result<ValueId, E>,
 ) -> Result<GuardValues, IndexGuardEmitError<E>> {
     if raw_type.dtype != DType::I32 {
         return Err(IndexGuardEmitError::Guard(IndexGuardError::RawNotI32 {
@@ -119,15 +119,15 @@ pub fn emit_index_guard<E: std::error::Error + 'static>(
     let bound = i32::try_from(upper_exclusive).map_err(|_| {
         IndexGuardEmitError::Guard(IndexGuardError::BoundNotRepresentable { upper_exclusive })
     })?;
-    let value = Operand::Value;
+    let value = Atom::Value;
     let mut step = |op, inputs| emit(op, inputs).map_err(IndexGuardEmitError::Emit);
     let invalid = step(
-        OpKind::Binary(BinOp::GeU),
-        vec![value(raw), Operand::Lit(Scalar::I32(bound))],
+        OpKind::Binary(ElementwiseBinOp::GeU),
+        vec![value(raw), Atom::Lit(Scalar::I32(bound))],
     )?;
     let guarded = step(
         OpKind::Select,
-        vec![value(invalid), Operand::Lit(Scalar::I32(0)), value(raw)],
+        vec![value(invalid), Atom::Lit(Scalar::I32(0)), value(raw)],
     )?;
     let invalid_f32 = step(OpKind::Cast { to: DType::F32 }, vec![value(invalid)])?;
     let witness = step(

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use super::{
-    EmitError, Emitter, IndexAxis, Rvalue, Statement, Target, Terminator, Ty, axis_index,
+    CodegenTarget, EmitError, Emitter, IndexAxis, Rvalue, Statement, Terminator, Ty, axis_index,
     spirv_index_intrinsic,
 };
 
@@ -16,11 +16,11 @@ impl<'a> Emitter<'a> {
             // The AIE-core target runs one core, so there is no SPMD dispatch id. A kernel for it must be a sequential
             // loop (the matmul/elementwise loop forms), not one-thread-per-element. Reject by name (FR-004)
             // instead of inventing an index.
-            Target::AieCore => Err(EmitError::Unsupported(
+            CodegenTarget::AieCore => Err(EmitError::Unsupported(
                 "thread_index on AIE-core: a single AIE core has no SPMD dispatch id; author the kernel \
                  as a sequential loop over the tile (the IRON harness handles tiling + data movement)".into(),
             )),
-            Target::SpirvVulkan => {
+            CodegenTarget::SpirvVulkan => {
                 // Shared 2-D fold reconstruction: the host may launch `[x, y, 1]` workgroups after
                 // folding a 1-D grid over the device cap (`poot_runtime_common::fold_grid`). The linear
                 // thread id is `group_y * x_extent + global_id.x`, where `x_extent = x * workgroup_size[0]`
@@ -62,7 +62,7 @@ impl<'a> Emitter<'a> {
                 let _ = writeln!(w, "  {v} = tail call i32 @{intrin}(i32 {axis})");
                 Ok(v) // i32 == usize on spirv
             }
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 let r = self.emit_nvptx_index(dim, w)?;
                 if self.narrowed() {
                     return Ok(r); // i32 == usize in a narrowed body
@@ -78,7 +78,7 @@ impl<'a> Emitter<'a> {
             // The workgroup id comes from `@llvm.amdgcn.workgroup.id`, lowered to s_getreg with no SGPR preload needed;
             // both are preloaded for `amdgpu_kernel` CC (`SIMachineFunctionInfo` sets `WorkItemIDX` and `WorkGroupIDX`),
             // and the kd's `kernel_code_properties = 0x0408` covers both reads.
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 let r = self.emit_amdgcn_index(dim, w)?;
                 // zext i32 -> i64 (usize on amdgcn, same as nvptx).
                 let z = self.fresh();
@@ -241,7 +241,7 @@ impl<'a> Emitter<'a> {
         if self.body_uses_len() {
             return true;
         }
-        self.target == Target::SpirvVulkan
+        self.target == CodegenTarget::SpirvVulkan
             && self.body.blocks.iter().any(|b| {
                 matches!(
                     b.terminator,
@@ -262,7 +262,7 @@ impl<'a> Emitter<'a> {
             self.out.push_str(&d);
         }
         self.out.push('\n');
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             let [x, y, z] = self.body.workgroup_size;
             let _ = writeln!(
                 self.out,

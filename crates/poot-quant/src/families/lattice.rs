@@ -82,12 +82,12 @@ impl SignRule {
 /// Most lattices cycle through their lanes ([`Self::cyclic`]); `TQ1_0`'s lane is the digit of the trit within
 /// its byte, which ggml lays out differently over three stretches of the block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LaneMap {
+pub struct LatticeLaneMap {
     /// The segments in element order; the first starts at element 0.
     pub segments: &'static [Segment],
 }
 
-impl LaneMap {
+impl LatticeLaneMap {
     /// Element `i` reads lane `i % LANES`.
     pub const fn cyclic<const LANES: u32>() -> Self {
         Self {
@@ -138,7 +138,7 @@ impl LaneMap {
 /// A table of points, each a run of `lanes` cells, and the sign rule that applies to them.
 ///
 /// Element `i` of a block decodes to `sign(i) * cells[code * lanes + lane(i)]`, where `code` is the
-/// `Codes` operand at `i` and `lane` is the [`LaneMap`]. When [`Self::signs`] is set the sign comes from the `Signs` operand at `i`:
+/// `Codes` operand at `i` and `lane` is the [`LatticeLaneMap`]. When [`Self::signs`] is set the sign comes from the `Signs` operand at `i`:
 /// the signs of the group of eight values `i / 8 * 8 ..` (bit `j` set means value `j` of the group is
 /// negative), whatever [`Self::lanes`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +150,7 @@ pub struct Lattice {
     /// without crossing a word.
     pub lanes: usize,
     /// The lane each element of a block reads.
-    pub lane: LaneMap,
+    pub lane: LatticeLaneMap,
     /// The sign rule, or `None` for a lattice without a `Signs` operand.
     pub signs: Option<SignRule>,
 }

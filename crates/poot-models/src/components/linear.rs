@@ -9,7 +9,7 @@
 //! (`poot_graph_plan::bind_packed_weights` over `WeightFormats::from_weight_map`). There is no packed
 //! arm here.
 
-use poot_graph_ir::{BinOp, Builder, TensorType, Traced, WeightRef};
+use poot_graph_ir::{Builder, ElementwiseBinOp, TensorType, Traced, WeightRef};
 use poot_tensor::DType;
 use poot_weights::{HandleFormat, WeightHandle, WeightId, WeightMap, WeightMapError};
 
@@ -193,7 +193,7 @@ pub fn linear(
         Some(bias) => {
             let shape = b.aval(y)?.shape;
             let bias = b.broadcast(bias.declare_f32(b)?, shape)?;
-            Ok(b.binary(BinOp::Add, y, bias)?)
+            Ok(b.binary(ElementwiseBinOp::Add, y, bias)?)
         }
         None => Ok(y),
     }

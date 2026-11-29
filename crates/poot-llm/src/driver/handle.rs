@@ -17,7 +17,7 @@ use poot_models::registry::{FamilyEntry, ModelParts, RawConfig, Registry};
 use poot_quant::StoredBytes;
 use poot_quant::weights::WeightStore;
 
-use crate::driver::error::{DriverError, LoadError, Unsupported};
+use crate::driver::error::{DriverError, ModelLoadError, Unsupported};
 use crate::driver::gguf_vocab::gguf_vocab;
 use poot_text::{ChatTemplateOverride, CheckedChatTemplate, HfTextFiles, TextCodec, TextError};
 
@@ -67,19 +67,19 @@ fn digest_from_hex<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u8; 32], D
 /// Every file the load reads is pinned when a manifest is given: the weight files are checked over the
 /// mappings the store views ([`Self::check_weights`]), and every other file is read once into held bytes
 /// that are hashed and then parsed ([`Self::read`]), so the digest and the parse come from the same
-/// bytes. A file the manifest does not list is [`LoadError::Unpinned`], never admitted unchecked.
+/// bytes. A file the manifest does not list is [`ModelLoadError::Unpinned`], never admitted unchecked.
 pub(super) struct Pins {
     files: Option<BTreeMap<String, FilePin>>,
 }
 
 impl Pins {
-    pub(super) fn load(options: &LoadOptions) -> Result<Self, LoadError> {
+    pub(super) fn load(options: &LoadOptions) -> Result<Self, ModelLoadError> {
         let Some(manifest_path) = &options.integrity else {
             return Ok(Self { files: None });
         };
         let text = std::fs::read(manifest_path).map_err(io_error(manifest_path))?;
         let manifest: Manifest =
-            serde_json::from_slice(&text).map_err(|source| LoadError::Json {
+            serde_json::from_slice(&text).map_err(|source| ModelLoadError::Json {
                 path: manifest_path.clone(),
                 source,
             })?;
@@ -98,11 +98,11 @@ impl Pins {
     }
 
     /// The bytes of `dir/name`, read once and checked against the file's pin when there is a manifest.
-    pub(super) fn read(&self, dir: &Path, name: &str) -> Result<Vec<u8>, LoadError> {
+    pub(super) fn read(&self, dir: &Path, name: &str) -> Result<Vec<u8>, ModelLoadError> {
         let path = dir.join(name);
         let bytes = std::fs::read(&path).map_err(io_error(&path))?;
         if let Some(files) = &self.files {
-            let pin = files.get(name).ok_or_else(|| LoadError::Unpinned {
+            let pin = files.get(name).ok_or_else(|| ModelLoadError::Unpinned {
                 file: name.to_string(),
             })?;
             check_pin_reader(bytes.as_slice(), *pin, name)?;
@@ -115,7 +115,7 @@ impl Pins {
         &self,
         dir: &Path,
         name: &str,
-    ) -> Result<Option<Vec<u8>>, LoadError> {
+    ) -> Result<Option<Vec<u8>>, ModelLoadError> {
         dir.join(name)
             .exists()
             .then(|| self.read(dir, name))
@@ -135,7 +135,7 @@ impl Pins {
         dir: &Path,
         only: Option<&str>,
         mapped: &[(String, StoredBytes)],
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), ModelLoadError> {
         let Some(files) = &self.files else {
             return Ok(());
         };
@@ -157,7 +157,7 @@ impl Pins {
         for name in &required {
             let pin = *files
                 .get(name)
-                .ok_or_else(|| LoadError::Unpinned { file: name.clone() })?;
+                .ok_or_else(|| ModelLoadError::Unpinned { file: name.clone() })?;
             match mapped.iter().find(|(file, _)| file == name) {
                 Some((_, bytes)) => check_pin_reader(bytes.reader(), pin, name)?,
                 None => {
@@ -189,18 +189,20 @@ fn constraint_eos(config: &ModelConfig) -> u32 {
     config.eos.first().copied().unwrap_or(u32::MAX)
 }
 
-fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> LoadError + '_ {
-    move |source| LoadError::Io {
+fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> ModelLoadError + '_ {
+    move |source| ModelLoadError::Io {
         path: path.to_path_buf(),
         source,
     }
 }
 
 /// `bytes` of the file `path` as JSON with unique keys.
-fn parse_json(path: &Path, bytes: &[u8]) -> Result<serde_json::Value, LoadError> {
-    poot_load::packed_safetensors::parse_json_unique_keys(bytes).map_err(|source| LoadError::Json {
-        path: path.to_path_buf(),
-        source,
+fn parse_json(path: &Path, bytes: &[u8]) -> Result<serde_json::Value, ModelLoadError> {
+    poot_load::packed_safetensors::parse_json_unique_keys(bytes).map_err(|source| {
+        ModelLoadError::Json {
+            path: path.to_path_buf(),
+            source,
+        }
     })
 }
 
@@ -209,7 +211,7 @@ fn read_optional_json(
     pins: &Pins,
     dir: &Path,
     name: &str,
-) -> Result<Option<serde_json::Value>, LoadError> {
+) -> Result<Option<serde_json::Value>, ModelLoadError> {
     pins.read_optional(dir, name)?
         .map(|bytes| parse_json(&dir.join(name), &bytes))
         .transpose()
@@ -241,7 +243,7 @@ impl ModelHandle {
             .as_ref()
             .map(ChatTemplateOverride::check)
             .transpose()
-            .map_err(LoadError::from)?;
+            .map_err(ModelLoadError::from)?;
         if path.is_dir() {
             Self::load_hf(path, registry, options, template)
         } else {
@@ -269,12 +271,12 @@ impl ModelHandle {
         pins.check_weights(dir, None, &files)?;
         // A GPTQ, AWQ or FP8 checkpoint's quantized linears are packed straight from their stored
         // bytes, never decoded: the family maps the packed entries like any other weight.
-        let scheme = poot_load::config::quant_scheme(&config).map_err(LoadError::from)?;
-        let store =
-            poot_load::safetensors::load_mapped_weight_store(&files).map_err(LoadError::from)?;
+        let scheme = poot_load::config::quant_scheme(&config).map_err(ModelLoadError::from)?;
+        let store = poot_load::safetensors::load_mapped_weight_store(&files)
+            .map_err(ModelLoadError::from)?;
         let store = match scheme {
             Some(scheme) => poot_load::safetensors::pack_quantized_linears(&store, scheme)
-                .map_err(LoadError::from)?,
+                .map_err(ModelLoadError::from)?,
             None => store,
         };
         let text_files = HfTextFiles {
@@ -285,7 +287,7 @@ impl ModelHandle {
                 .map(String::from_utf8)
                 .transpose()
                 .map_err(|e| {
-                    LoadError::Text(Box::new(TextError::Msg(format!(
+                    ModelLoadError::Text(Box::new(TextError::Msg(format!(
                         "chat_template.jinja: {e}"
                     ))))
                 })?,
@@ -297,7 +299,7 @@ impl ModelHandle {
                 config.prompt_bos,
                 config.chat,
             )
-            .map_err(|e| LoadError::Text(Box::new(e)))?
+            .map_err(|e| ModelLoadError::Text(Box::new(e)))?
             .with_tool_codec(config.tool_codec.clone());
             Ok(match template {
                 Some(template) => text.with_chat_template(template),
@@ -319,8 +321,8 @@ impl ModelHandle {
         for shard in shard_paths(path) {
             let file = File::open(&shard).map_err(io_error(&shard))?;
             let file = StoredBytes::map(file)
-                .map_err(poot_load::LoadError::from)
-                .map_err(LoadError::from)?;
+                .map_err(poot_load::CheckpointLoadError::from)
+                .map_err(ModelLoadError::from)?;
             if let Some(name) = shard.file_name().and_then(|n| n.to_str()) {
                 pins.check_weights(
                     shard.parent().unwrap_or(Path::new("")),
@@ -330,14 +332,14 @@ impl ModelHandle {
             }
             files.push(file);
         }
-        let index = GgufIndex::parse_shards(&files).map_err(LoadError::from)?;
+        let index = GgufIndex::parse_shards(&files).map_err(ModelLoadError::from)?;
         let raw = RawConfig::Gguf(&index);
         let family = resolve(&raw, registry)?;
-        let store = read_gguf(&index).map_err(LoadError::from)?;
+        let store = read_gguf(&index).map_err(ModelLoadError::from)?;
         Self::build(family, &raw, Arc::new(store), |config| {
-            let vocab = gguf_vocab(&index).map_err(|e| LoadError::Text(Box::new(e)))?;
+            let vocab = gguf_vocab(&index).map_err(|e| ModelLoadError::Text(Box::new(e)))?;
             let text = TextCodec::from_gguf(&vocab, constraint_eos(config), config.chat)
-                .map_err(|e| LoadError::Text(Box::new(e)))?
+                .map_err(|e| ModelLoadError::Text(Box::new(e)))?
                 .with_tool_codec(config.tool_codec.clone());
             Ok(match template {
                 Some(template) => text.with_chat_template(template),
@@ -353,7 +355,7 @@ impl ModelHandle {
         family: &FamilyEntry,
         raw: &RawConfig<'_>,
         store: Arc<WeightStore>,
-        text: impl FnOnce(&ModelConfig) -> Result<TextCodec, LoadError>,
+        text: impl FnOnce(&ModelConfig) -> Result<TextCodec, ModelLoadError>,
     ) -> Result<Self, DriverError> {
         let ModelParts {
             model,
@@ -459,7 +461,7 @@ pub(crate) mod test_only {
             raw: &RawConfig<'_>,
             store: WeightStore,
             registry: &Registry,
-            text: impl FnOnce(&ModelConfig) -> Result<TextCodec, LoadError>,
+            text: impl FnOnce(&ModelConfig) -> Result<TextCodec, ModelLoadError>,
         ) -> Result<Self, DriverError> {
             Self::build(resolve(raw, registry)?, raw, Arc::new(store), text)
         }

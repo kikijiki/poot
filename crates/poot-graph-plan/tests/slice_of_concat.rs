@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::{BinOp, Builder, Graph, OpKind, Operand, TensorType, ValueId};
+use poot_graph_ir::{Atom, Builder, ElementwiseBinOp, Graph, OpKind, TensorType, ValueId};
 use poot_graph_plan::{dce, slice_of_concat};
 use poot_tensor::HostTensor;
 
@@ -21,7 +21,7 @@ fn windowed(start: usize, end: usize) -> Graph {
     let x = b.constant("x", TensorType::f32(vec![2, 1, 4])).unwrap();
     let extended = b.concat(1, &[window, x]).unwrap();
     let tap = b.slice(extended, 1, start, end).unwrap();
-    let out = b.binary(BinOp::Add, tap, tap).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, tap, tap).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -97,7 +97,7 @@ fn a_pinned_whole_part_slice_keeps_its_equation() {
         .find(|eqn| matches!(eqn.op, OpKind::Slice { .. }))
         .expect("the pinned slice keeps its equation");
     assert!(
-        matches!(slice.inputs.as_slice(), [Operand::Value(source)] if *source == extended.id()),
+        matches!(slice.inputs.as_slice(), [Atom::Value(source)] if *source == extended.id()),
         "the pinned slice still reads the concat"
     );
 }

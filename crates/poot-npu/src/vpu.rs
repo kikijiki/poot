@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use poot_codegen::{CompiledKernel, KernelCode};
-use poot_executor::{Arg, Device, DeviceTime, Dispatch, LaunchKind, RegionLoader};
+use poot_executor::{Arg, Device, DeviceDispatch, DeviceTime, LaunchKind, RegionLoader};
 use poot_graph_plan::{NpuTarget, Target};
 use poot_l0_runtime::{
     GraphDirection, GraphIr, GraphPrecision, L0Context, L0Error, L0Graph, L0HostBuffer,
@@ -759,7 +759,7 @@ impl Device for VpuDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, dispatch: Dispatch<'_, Self>) -> Result<(), VpuError> {
+    fn dispatch(&mut self, dispatch: DeviceDispatch<'_, Self>) -> Result<(), VpuError> {
         self.healthy()?;
         let invocation = match dispatch.launch {
             LaunchKind::VpuGraph(invocation) => invocation,

@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashSet};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use poot_executor::{Device, Dispatch, Engine};
-use poot_graph_ir::{BinOp, Graph, StateRole, TensorType};
+use poot_executor::{Device, DeviceDispatch, Engine};
+use poot_graph_ir::{ElementwiseBinOp, Graph, StateRole, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target};
 use poot_models::components::standard::{HIDDEN_CARRY_STATE, Step};
 use poot_models::io::{ModelSchema, ProgramId, ProgramSpec, StateSpec};
@@ -30,8 +30,8 @@ use super::caps::PrepareRefused;
 use super::error::{DriverError, Unsupported};
 use super::tests::tiny_text;
 use super::{
-    DraftPolicy, Driver, DriverOptions, Head, Layout, ModelHandle, ModelRole, PreparedSetLimits,
-    Program, Serving, ServingShapes, StateResidency, Warm, snapshot,
+    AdmittedKvLayout, DraftPolicy, Driver, DriverOptions, EntrySuffix, ModelHandle, ModelRole,
+    PreparedSetLimits, ProgramRole, Serving, ServingShapes, StateResidency, Warm, snapshot,
 };
 
 const VOCAB: usize = 12;
@@ -110,7 +110,7 @@ impl Model for Carrier {
             DType::F32,
         )?;
         let pos = b.cast(step.pos(), DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         // The state a position would hand on: its seed, at every position and width.
         let hidden = b.broadcast(b.reshape(seed, vec![rows, n, 1])?, vec![rows, n, WIDTH])?;
         match self.kind {
@@ -119,7 +119,7 @@ impl Model for Carrier {
                 let state = step.recurrent_state(&b, "toy.state", DType::F32, &[WIDTH])?;
                 let last = b.slice(seed, 1, n - 1, n)?;
                 let folded = b.binary(
-                    BinOp::Add,
+                    ElementwiseBinOp::Add,
                     state.current(),
                     b.broadcast(last, vec![rows, WIDTH])?,
                 )?;
@@ -262,7 +262,7 @@ impl Device for FakeDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -334,9 +334,9 @@ fn prepare(
     windows: &[NonZeroUsize],
 ) -> Result<Driver<Serving>, Box<PrepareRefused>> {
     driver.prepare(&ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Admitted,
         windows,
         adapters: &[],
@@ -452,7 +452,9 @@ fn the_rollback_copies_recurrent_state_and_leaves_the_carry_untouched() {
         .entries
         .keys()
         .find(|key| {
-            key.role == ModelRole::Target && key.program == Program::Step && key.shape.is_decode()
+            key.role == ModelRole::Target
+                && key.program == ProgramRole::Step
+                && key.shape.is_decode()
         })
         .copied()
         .expect("a decode program");

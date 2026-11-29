@@ -8,10 +8,14 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 
 use poot_executor::{
-    Coordinator, DetailedTiming, DeviceError, Engine, ExecError, Executor, TimingOptions,
+    DetailedTiming, Device, DeviceError, DeviceGroup, Engine, ExecError, Executor, TimingOptions,
 };
+use poot_graph_plan::Capability;
 use poot_graph_plan::multi_device::topology::DeviceId;
 use poot_ptx_device::device::PtxDevice;
+use poot_rocm_device::device::RocmDevice;
+use poot_vulkan_device::VulkanDevice;
+use poot_wgpu_device::device::WgpuDevice;
 
 use crate::driver::error::{DriverError, InvalidOptions, Unsupported};
 
@@ -241,29 +245,71 @@ pub fn open_timed_executor(
     open(choice, Timing::Detailed(detail))
 }
 
-/// Open GPU `ordinals[i]` as rank `i` of one coordinator (`DeviceId(i)`), for a multi-device
-/// [`Placement`](crate::driver::Placement). Only a backend whose devices copy to one another can: today
-/// that is PTX, which `Auto` resolves to here without trying another, since a group is never split
-/// across backends. A GPU that fails to open is the error; nothing is opened on a backend that cannot
-/// group.
+/// Open GPU `ordinals[i]` as rank `i` of one group (`DeviceId(i)`), for a multi-device
+/// [`Placement`](crate::driver::Placement), with cumulative counters only. A backend is admitted by what
+/// its kind of device reports ([`Device::group_support`]), never by its name; one that reports no
+/// collectives is refused with [`Capability::PeerCopy`] before any GPU opens. `Auto` is PTX here, the
+/// first of [`BackendChoice::Auto`]'s order, without trying another: a group is never split across
+/// backends. A GPU that fails to open is the error.
 pub fn open_group(
     choice: BackendChoice,
     ordinals: &[usize],
-) -> Result<Coordinator<PtxDevice>, DriverError> {
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    group(choice, ordinals, TimingOptions::CountersOnly)
+}
+
+/// [`open_group`] with the bounded step timing [`open_timed_executor`] gives one device: each rank is
+/// opened with device timing where its backend can, and the group publishes each stage's own device time.
+pub fn open_timed_group(
+    choice: BackendChoice,
+    ordinals: &[usize],
+    detail: DetailedTiming,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    check_bounds(&detail)?;
+    group(choice, ordinals, TimingOptions::Detailed(detail))
+}
+
+/// The one backend `match` of a group: it names each choice's kind of device and asks nothing else.
+fn group(
+    choice: BackendChoice,
+    ordinals: &[usize],
+    timing: TimingOptions,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
     match choice {
-        BackendChoice::Ptx | BackendChoice::Auto => {}
-        BackendChoice::Wgpu => return Err(Unsupported::MultiDevice { backend: "wgpu" }.into()),
-        BackendChoice::Rocm => return Err(Unsupported::MultiDevice { backend: "rocm" }.into()),
-        BackendChoice::Vulkan => {
-            return Err(Unsupported::MultiDevice { backend: "vulkan" }.into());
+        BackendChoice::Ptx | BackendChoice::Auto => group_of::<PtxDevice>("ptx", ordinals, timing),
+        BackendChoice::Wgpu => group_of::<WgpuDevice>(choice.name(), ordinals, timing),
+        BackendChoice::Rocm => group_of::<RocmDevice>(choice.name(), ordinals, timing),
+        BackendChoice::Vulkan => group_of::<VulkanDevice>(choice.name(), ordinals, timing),
+    }
+}
+
+/// A group over `ordinals` of devices of kind `D`, admitted by `D`'s own capability. `backend` only
+/// labels a refusal or an open failure.
+pub(crate) fn group_of<D: Device>(
+    backend: &'static str,
+    ordinals: &[usize],
+    timing: TimingOptions,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    let Some(support) = D::group_support() else {
+        return Err(Unsupported::MultiDevice {
+            backend,
+            missing: Capability::PeerCopy,
         }
-    }
-    let mut devices = Vec::with_capacity(ordinals.len());
-    for (rank, &ordinal) in ordinals.iter().enumerate() {
-        let device = PtxDevice::open(ordinal).map_err(|e| open_failed("ptx", e))?;
-        devices.push((DeviceId(rank as u32), device));
-    }
-    Coordinator::new(devices).map_err(|e| DriverError::Device(ExecError::from(e)))
+        .into());
+    };
+    let devices = ordinals
+        .iter()
+        .zip(0u32..)
+        .map(|(&ordinal, rank)| {
+            let device = support
+                .open(ordinal, &timing)
+                .map_err(|e| open_failed(backend, e))?;
+            Ok((DeviceId(rank), device))
+        })
+        .collect::<Result<Vec<_>, DriverError>>()?;
+    support
+        .form(devices, timing)
+        .map_err(|e| DriverError::Device(ExecError::from(e)))
 }
 
 #[cfg(test)]

@@ -94,7 +94,7 @@ fn step_inputs(binds: &[SlotBind]) -> StepInputs<'_> {
 /// `Storage::Const` becomes a named [`WeightStore`] entry, and every `Storage::Slot` becomes a
 /// [`StepInputs`] row. `Value::Packed` carriers are deduplicated by linear id into one
 /// `WeightEntry::Packed` each; the contract binds one payload per linear id and reads each operand's
-/// role from the graph's own declared name (`Engine::weight_buffer`), never a per-value
+/// role from the graph's own declared name (`WeightResidency::upload`), never a per-value
 /// caller-supplied role the way the deleted `GpuExecutor::bind_resident` did. `Value::Host` tensors become a
 /// `WeightEntry::Dense`. `Storage::State`/`Storage::Computed` are left out for the contract to seed
 /// itself.
@@ -464,10 +464,10 @@ fn packed_prefill_through_serving_paths_is_bit_exact() {
 // for that `ValueId` - a per-value, caller-supplied role the old `HashMap<ValueId, Value>` bind API
 // could misuse by construction (this test did so by swapping which component value two neighboring
 // ids held). The contract's `WeightStore` binds one `WeightEntry::Packed` payload per LINEAR ID (never
-// a per-role caller value) and `Engine::weight_buffer` derives each operand's role purely from the
+// a per-role caller value) and `WeightResidency::upload` derives each operand's role purely from the
 // GRAPH's own declared name at that `ValueId` (`PackedSourceName::parse(name).role()`), so there is no
 // longer a caller-supplied role to get wrong - W11a's invariant moved from a runtime refusal to a
-// structural one (verified by reading `Engine::weight_buffer`, `crates/poot-executor/src/engine.rs`).
+// structural one (verified by reading `WeightResidency::upload`, `crates/poot-executor/src/engine/residency.rs`).
 
 const EXPERTS: usize = 3;
 const ROWS: usize = 5;
@@ -1410,7 +1410,7 @@ fn a_packed_tiled_contraction_over_the_watchdog_budget_matches_the_oracle_on_wgp
 /// ordinal, as card 628 first did; the Q4_K row goes red on wgpu while the other formats stay green.
 #[test]
 fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_wgpu() {
-    use poot_graph_ir::op::{BinOp, ContractionHead};
+    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp};
     use poot_test_util::assert_close_scaled;
     let Some(device) =
         poot_runtime_common::device_skip::open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new())
@@ -1448,7 +1448,7 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_wgpu() {
                 return (b.finish(head).unwrap(), x.id(), None);
             }
             let bias = b.constant("bias", TensorType::f32(vec![OUT])).unwrap();
-            let out = b.binary(BinOp::Add, head, bias).unwrap();
+            let out = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
             (b.finish(out).unwrap(), x.id(), Some(bias.id()))
         };
 
@@ -1512,7 +1512,7 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_wgpu() {
 /// oracle row go red.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_wgpu() {
-    use poot_graph_ir::op::{BinOp, ContractionHead, UnOp};
+    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
     use poot_graph_ir::types::Scalar;
     use poot_test_util::assert_close_scaled;
     let Some(device) =
@@ -1555,12 +1555,12 @@ fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_wgpu() {
             let residual = b
                 .constant("residual", TensorType::f32(vec![1, OUT]))
                 .unwrap();
-            let biased = b.binary(BinOp::Add, head, bias).unwrap();
-            let activated = b.unary(UnOp::Tanh, biased).unwrap();
+            let biased = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
+            let activated = b.unary(ElementwiseUnOp::Tanh, biased).unwrap();
             let scaled = b
-                .binary_scalar(BinOp::Mul, activated, Scalar::F32(0.5))
+                .binary_scalar(ElementwiseBinOp::Mul, activated, Scalar::F32(0.5))
                 .unwrap();
-            let out = b.binary(BinOp::Add, scaled, residual).unwrap();
+            let out = b.binary(ElementwiseBinOp::Add, scaled, residual).unwrap();
             (
                 b.finish(out).unwrap(),
                 x.id(),

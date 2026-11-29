@@ -3,16 +3,16 @@
 //! `FOrdNotEqual`. The ordered comparisons keep their ordered predicates (`NaN == x` and `NaN < x` are false).
 //! These tests read the emitted IR, so they need no toolchain.
 
-use poot_codegen::{Target, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, emit_llvm_ir};
 use poot_kernel_ir::BinOp;
 use poot_kernel_ir::test_support::float_ne_kernel;
 use poot_kernel_ir::{Rvalue, Statement};
 
-fn targets() -> [Target; 3] {
+fn targets() -> [CodegenTarget; 3] {
     [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(poot_target::AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
     ]
 }
 

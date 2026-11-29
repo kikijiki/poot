@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use poot_load::gguf::{GgufIndex, GgufValue, read_gguf, shard_paths, write_gguf};
-use poot_load::{GgufSplitError, LoadError};
+use poot_load::{CheckpointLoadError, GgufSplitError};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{WeightEntry, WeightStore};
 
@@ -77,9 +77,9 @@ fn sh1_each_tensor_reads_its_own_shards_bytes() {
     assert_eq!(values(&store, "c"), [100.0, 101.0, 102.0, 103.0]);
 }
 
-fn split_error(result: Result<GgufIndex, LoadError>) -> GgufSplitError {
+fn split_error(result: Result<GgufIndex, CheckpointLoadError>) -> GgufSplitError {
     match result {
-        Err(LoadError::GgufSplit(error)) => error,
+        Err(CheckpointLoadError::GgufSplit(error)) => error,
         Err(other) => panic!("expected a split error, got {other}"),
         Ok(_) => panic!("expected a split error, got an index"),
     }
@@ -140,7 +140,7 @@ fn sh5_a_set_missing_tensors_is_not_loadable() {
     assert!(
         matches!(
             error,
-            LoadError::GgufSplit(GgufSplitError::Incomplete {
+            CheckpointLoadError::GgufSplit(GgufSplitError::Incomplete {
                 declared: 3,
                 found: 2
             })
@@ -217,7 +217,9 @@ fn sh9_a_metadata_only_first_shard_ends_at_its_header() {
         .expect("the whole shard parses");
     assert!(matches!(
         parse(&with_tensor[..header_end - 1]),
-        Err(LoadError::SafeTensors(message)) if message.contains("tensor data start past end of file")
+        Err(CheckpointLoadError::Gguf(
+            poot_load::error::GgufFault::DataStartPastEnd
+        ))
     ));
 }
 

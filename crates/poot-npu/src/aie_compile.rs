@@ -64,8 +64,8 @@ use std::sync::{LazyLock, Mutex};
 use crate::aie_bundle::{decode_bundle, encode_bundle};
 use crate::aie_recipe::{AieLinkRecipe, canonical_field};
 use poot_codegen::{
-    AIE_CORE_PROLOGUE, ArtifactTooLarge, CODEGEN_SRC_HASH, CompileError, EmitError, KernelCache,
-    KernelId, KernelKey, Target, Toolchain, compile_with, try_arg_schema,
+    AIE_CORE_PROLOGUE, ArtifactTooLarge, CODEGEN_SRC_HASH, CodegenError, CodegenTarget, EmitError,
+    KernelCache, KernelId, KernelKey, Toolchain, compile_with, try_arg_schema,
 };
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError, AieLinkedArtifact};
@@ -402,7 +402,11 @@ impl AieIdentity {
         canonical_field(&mut core, "core-abi", &core_abi.revision.to_string());
         canonical_field(&mut core, "prologue", core_abi.prologue);
         canonical_field(&mut core, "codegen", CODEGEN_SRC_HASH);
-        canonical_field(&mut core, "flags", &Target::AieCore.llc_args().join(" "));
+        canonical_field(
+            &mut core,
+            "flags",
+            &CodegenTarget::AieCore.llc_args().join(" "),
+        );
         canonical_field(&mut core, "peano", &tools.peano.canonical());
         let mut link = String::from("poot-aie-link-v3\n");
         canonical_field(
@@ -534,21 +538,21 @@ fn core_object(
     let out = scratch.join(&file);
     let mut core = body.clone();
     core.name = symbol.clone();
-    compile_with(&core, Target::AieCore, &out, toolchain).map_err(|error| match error {
-        CompileError::Emit(error) => AieCompileError::Emit(error),
-        CompileError::Io(error) => AieCompileError::Io(error),
-        CompileError::ToolchainMissing { variable, .. } => AieCompileError::ToolchainMissing {
+    compile_with(&core, CodegenTarget::AieCore, &out, toolchain).map_err(|error| match error {
+        CodegenError::Emit(error) => AieCompileError::Emit(error),
+        CodegenError::Io(error) => AieCompileError::Io(error),
+        CodegenError::ToolchainMissing { variable, .. } => AieCompileError::ToolchainMissing {
             stage: AieStage::Peano,
             variable,
         },
-        CompileError::Llc { status, stderr, .. } => AieCompileError::Tool {
+        CodegenError::Llc { status, stderr, .. } => AieCompileError::Tool {
             stage: AieStage::Peano,
             status,
             stderr,
         },
-        CompileError::NoContraction(_)
-        | CompileError::ArtifactTooLarge(_)
-        | CompileError::NotAByteTarget(_) => {
+        CodegenError::NoContraction(_)
+        | CodegenError::ArtifactTooLarge(_)
+        | CodegenError::NotAByteTarget(_) => {
             unreachable!("only SPIR-V post-processing and the byte-kernel cache raise this")
         }
     })?;

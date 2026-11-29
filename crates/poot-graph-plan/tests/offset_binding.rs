@@ -5,7 +5,7 @@
 use std::num::NonZeroU64;
 
 use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::op::UnOp;
+use poot_graph_ir::op::ElementwiseUnOp;
 use poot_graph_ir::{Builder, Graph, Outputs, Slot, TensorType, ValueId};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Plan, Target, compile, compute_views, plan_eqn_views,
@@ -142,13 +142,13 @@ fn aligned_views_share_one_kernel() {
     let mut readers = Vec::new();
     for row in 0..3 {
         let part = b.slice(qkv, 0, row, row + 1).unwrap();
-        readers.push(b.unary(UnOp::Neg, part).unwrap());
+        readers.push(b.unary(ElementwiseUnOp::Neg, part).unwrap());
     }
     let pair = b
-        .binary(poot_graph_ir::BinOp::Add, readers[0], readers[1])
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, readers[0], readers[1])
         .unwrap();
     let sum = b
-        .binary(poot_graph_ir::BinOp::Add, pair, readers[2])
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, pair, readers[2])
         .unwrap();
     let g = b.finish(sum).unwrap();
     let readers: Vec<ValueId> = readers.iter().map(|reader| reader.id()).collect();
@@ -179,7 +179,7 @@ fn conv_window(window: bool) -> (Graph, ValueId, ValueId) {
         .unwrap();
     let ext = b.concat(0, &[state, x]).unwrap();
     let next = b.slice(ext, 0, 4, 8).unwrap();
-    let out = b.unary(UnOp::Neg, ext).unwrap();
+    let out = b.unary(ElementwiseUnOp::Neg, ext).unwrap();
     let outputs = if window {
         Outputs::new(out).with_state(&[(state, next)])
     } else {
@@ -266,8 +266,8 @@ fn a_state_window_the_commit_cannot_read_in_place_keeps_its_copy() {
         .unwrap();
     let flat = b.reshape(other, vec![4, 32]).unwrap();
     let from_other = b.slice(flat, 0, 2, 4).unwrap();
-    let cleared = b.unary(UnOp::Neg, other).unwrap();
-    let out = b.unary(UnOp::Neg, window).unwrap();
+    let cleared = b.unary(ElementwiseUnOp::Neg, other).unwrap();
+    let out = b.unary(ElementwiseUnOp::Neg, window).unwrap();
     let g = b
         .finish(Outputs::new(out).with_state(&[(window, from_other), (other, cleared)]))
         .unwrap();

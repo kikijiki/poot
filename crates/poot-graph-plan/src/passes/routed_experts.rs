@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::graph::{Graph, Operand, ValueId};
+use poot_graph_ir::graph::{Atom, Graph, ValueId};
 use poot_graph_ir::op::{ContractionRows, OpKind};
 
 /// One routed-expert site, as equation indices into the graph's `eqns`.
@@ -33,10 +33,10 @@ pub struct RoutedExpertSite {
     pub experts: Vec<usize>,
 }
 
-fn value_inputs(inputs: &[Operand]) -> impl Iterator<Item = ValueId> + '_ {
+fn value_inputs(inputs: &[Atom]) -> impl Iterator<Item = ValueId> + '_ {
     inputs.iter().filter_map(|operand| match operand {
-        Operand::Value(id) => Some(*id),
-        Operand::Lit(_) => None,
+        Atom::Value(id) => Some(*id),
+        Atom::Lit(_) => None,
     })
 }
 
@@ -128,7 +128,7 @@ fn downstream_indexed(
         for &i in consumers.get(&value).into_iter().flatten() {
             let eqn = &g.eqns()[i];
             if let Some(position) = expert_index_position(&eqn.op) {
-                if matches!(eqn.inputs.get(position), Some(Operand::Value(idx)) if *idx == value)
+                if matches!(eqn.inputs.get(position), Some(Atom::Value(idx)) if *idx == value)
                     && !found.contains(&i)
                 {
                     found.push(i);

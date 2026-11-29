@@ -1,6 +1,8 @@
 use std::num::NonZeroUsize;
 
-use super::{BinOp, Builder, BuilderError, DType, RedOp, Scalar, Traced, UnOp, softcap};
+use super::{
+    Builder, BuilderError, DType, ElementwiseBinOp, ElementwiseUnOp, RedOp, Scalar, Traced, softcap,
+};
 use crate::error::Requirement;
 use crate::precision::OperandPrecision;
 
@@ -33,44 +35,6 @@ pub fn repeat_kv_tiled(b: &Builder, k: Traced, n_rep: usize) -> Result<Traced, B
     b.reshape(r, vec![bsz, n_rep * h_kv, seq, d])
 }
 
-/// Attention with a per-head sink over the full fixed-capacity cache and an additive mask (gpt-oss, promoted
-/// for DeepSeek-V4 reuse; derivation in `crates/poot-models/src/architectures/gpt_oss.rs`'s module doc):
-/// [`attention_masked`], but each query row's softmax also includes one extra position-independent learned
-/// logit (`sinks[h]`) that contributes to the row maximum and the normalizer but never to the weighted V
-/// sum. `sinks` is `[Hq]`. Implemented without a concat op: folding the sink into the max and the sum over
-/// the real columns equals concatenating a sink column. `OpKind::Attention` with [`crate::SinkOperand::PerHead`]
-/// is the fusion of this chain.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the attention tracer vocabulary: q, k, v and the additive mask in the op's own order, then `n_rep` (usize), `scale` (f32) and the sinks; no two adjacent arguments share a type except the graph values, which the shape rule checks, and a parameter struct would only rename the same eight names at every model call site (the keyed composite they all share is `KeyedAttention`)"
-)]
-pub fn attention_masked_sinks(
-    b: &Builder,
-    q: Traced,
-    k: Traced,
-    v: Traced,
-    n_rep: usize,
-    scale: f32,
-    mask: Traced,
-    sinks: Traced,
-) -> Result<Traced, BuilderError> {
-    attention_over_keys(
-        b,
-        KeyedAttention {
-            q,
-            keys: AttentionKeys::Single(k),
-            v,
-            n_rep,
-            scale,
-            mask,
-            attn_logit_softcap: None,
-            live_len: None,
-            sinks: Some(sinks),
-            precision: OperandPrecision::Exact,
-        },
-    )
-}
-
 /// Decode attention (single query token), GQA, no mask (l=1 attends all cached keys). `q[1,Hq,1,D]`,
 /// `k`/`v[1,Hkv,S,D]`. Returns `[1,Hq,1,D]`.
 pub fn attention(
@@ -100,17 +64,17 @@ pub fn attention_softcap(
     let v = repeat_kv(b, v, n_rep)?;
     let kt = b.transpose(k, vec![0, 1, 3, 2])?; // [1,Hq,D,S]
     let scores = b.matmul(q, kt)?; // [1,Hq,1,S]
-    let scores = b.binary_scalar(BinOp::Mul, scores, Scalar::F32(scale))?;
+    let scores = b.binary_scalar(ElementwiseBinOp::Mul, scores, Scalar::F32(scale))?;
     let scores = match attn_logit_softcap {
         Some(c) => softcap(b, scores, c)?,
         None => scores,
     };
     let last = b.aval(scores)?.rank() - 1;
     let m = b.reduce(RedOp::Max, scores, last, true)?;
-    let shifted = b.binary(BinOp::Sub, scores, m)?;
-    let e = b.unary(UnOp::Exp, shifted)?;
+    let shifted = b.binary(ElementwiseBinOp::Sub, scores, m)?;
+    let e = b.unary(ElementwiseUnOp::Exp, shifted)?;
     let denom = b.reduce(RedOp::Sum, e, last, true)?;
-    let p = b.binary(BinOp::Div, e, denom)?;
+    let p = b.binary(ElementwiseBinOp::Div, e, denom)?;
     b.matmul(p, v) // [1,Hq,1,D]
 }
 
@@ -133,42 +97,60 @@ pub fn attention_masked(
     scale: f32,
     mask: Traced,
 ) -> Result<Traced, BuilderError> {
-    attention_masked_softcap(b, q, k, v, n_rep, scale, mask, None)
+    masked_attention(b, MaskedAttention::new(q, k, v, n_rep, scale, mask))
 }
 
-/// [`attention_masked`] with optional Gemma2/Grok attention-logit softcapping. `Some(c)` applies
-/// `c * tanh(scores / c)` ([`softcap`]) to the scaled `Q K^T` scores BEFORE the additive mask and softmax
-/// (the Gemma2 order); `None` is byte-identical to [`attention_masked`] (no extra eqns). One definition
-/// across tracing, the oracle and every lowering.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the attention tracer vocabulary: q, k, v and the additive mask in the op's own order, then `n_rep` (usize), `scale` (f32) and the optional softcap (Option<f32>); the scalars are of distinct types, and a parameter struct would only rename the same eight names at every model, test and parity call site (the keyed composite they all share is `KeyedAttention`)"
-)]
-pub fn attention_masked_softcap(
-    b: &Builder,
-    q: Traced,
-    k: Traced,
-    v: Traced,
-    n_rep: usize,
-    scale: f32,
-    mask: Traced,
-    attn_logit_softcap: Option<f32>,
-) -> Result<Traced, BuilderError> {
-    attention_over_keys(
-        b,
-        KeyedAttention {
+/// The operands and attributes of a masked attention composite, named, so a call cannot swap two of them: the
+/// scalars are both numbers, the optional operands are both graph values.
+#[derive(Clone, Copy, Debug)]
+pub struct MaskedAttention {
+    /// `[B,Hq,Lq,D]`.
+    pub q: Traced,
+    /// The key operand.
+    pub keys: AttentionKeys,
+    /// `[B,Hkv,Lk,Dv]`.
+    pub v: Traced,
+    /// The additive mask, broadcast over `[B,Hq,Lq,Lk]`: 0 where a key counts, large and negative where it
+    /// must not. `[B,1,1,Lk]` shared by every head, or `[B,Hq,1,Lk]` with one row per head, which is how ALiBi's
+    /// per-head bias is wired in (spec 254): the visibility term and `-slope[h] * (query_pos - key_pos)` are
+    /// summed host-side into one mask input.
+    pub mask: Traced,
+    /// Query heads per key/value head (`Hq / Hkv`).
+    pub n_rep: usize,
+    /// Multiplier on the `Q K^T` scores.
+    pub scale: f32,
+    /// Gemma2/Grok attention-logit softcapping: `Some(c)` applies `c * tanh(scores / c)` ([`softcap`]) to the
+    /// scaled scores before the mask and the softmax (the Gemma2 order); `None` adds no equation.
+    pub attn_logit_softcap: Option<f32>,
+    /// Per-head sink logits `[Hq]` (gpt-oss, DeepSeek-V4; derivation in
+    /// `crates/poot-models/src/architectures/gpt_oss.rs`'s module doc): each query row's softmax includes one
+    /// more position-independent learned logit that contributes to the row maximum and the normalizer but never
+    /// to the weighted V sum. No concat op is needed: folding the sink into the max and the sum over the real
+    /// columns equals concatenating a sink column. `OpKind::Attention` with [`crate::SinkOperand::PerHead`] is the
+    /// fusion of this chain.
+    pub sinks: Option<Traced>,
+}
+
+impl MaskedAttention {
+    /// Dense-key masked attention with neither a softcap nor sinks.
+    pub fn new(q: Traced, k: Traced, v: Traced, n_rep: usize, scale: f32, mask: Traced) -> Self {
+        Self {
             q,
             keys: AttentionKeys::Single(k),
             v,
+            mask,
             n_rep,
             scale,
-            mask,
-            attn_logit_softcap,
-            live_len: None,
+            attn_logit_softcap: None,
             sinks: None,
-            precision: OperandPrecision::Exact,
-        },
-    )
+        }
+    }
+}
+
+/// `attention` over every key position, which the mask restricts. One definition across tracing, the oracle
+/// and every lowering.
+pub fn masked_attention(b: &Builder, attention: MaskedAttention) -> Result<Traced, BuilderError> {
+    attention_over_keys(b, attention, None, OperandPrecision::Exact)
 }
 
 /// The `[B,Hkv,Lk,D]` view of the `[S,Hkv,D]` KV `pool` through the I32 block table `table [B,Lk/block]`:
@@ -201,7 +183,7 @@ pub fn paged_view(
     let cap = blocks * block;
     // `[B, blocks, 1] * block + [1, 1, block]`: the slot of each position, in exact I32.
     let first = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.reshape(table, vec![rows, blocks, 1])?,
         Scalar::I32(i32::try_from(block).map_err(|_| BuilderError::Requirement {
             operation: "paged view",
@@ -210,7 +192,7 @@ pub fn paged_view(
     )?;
     let within = b.reshape(b.iota_i32(block)?, vec![1, 1, block])?;
     let slots = b.binary(
-        BinOp::Add,
+        ElementwiseBinOp::Add,
         b.broadcast(first, vec![rows, blocks, block])?,
         b.broadcast(within, vec![rows, blocks, block])?,
     )?;
@@ -245,71 +227,27 @@ pub struct LiveAttention {
     pub witness: Traced,
 }
 
-/// Live-capacity attention: the attention composite over the first `len[b]` of the `Lk` key positions of batch
-/// row `b`, with `len` a raw I32 `[B]` that must lie in `1..=Lk`. The range is checked by the canonical
-/// index-bounds guard ([`Builder::guard_index_bounds`] on `len - 1`), so an out-of-range length publishes
-/// nothing through the validation channel and the graph reads a valid in-range fallback.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "`attention_masked_softcap`'s arguments with the key layout and the live-length operand; the same tracer vocabulary, the only graph-value positions that could swap (`mask`, `len`) differ in rank and dtype and the shape rule rejects a swap; the keyed composite they feed is `KeyedAttention`"
-)]
+/// Live-capacity attention: `attention` over the first `len[b]` of the `Lk` key positions of batch row `b`,
+/// with `len` a raw I32 `[B]` that must lie in `1..=Lk`. The range is checked by the canonical index-bounds
+/// guard ([`Builder::guard_index_bounds`] on `len - 1`), so an out-of-range length publishes nothing through
+/// the validation channel and the graph reads a valid in-range fallback.
 pub fn attention_live(
     b: &Builder,
-    q: Traced,
-    keys: AttentionKeys,
-    v: Traced,
-    n_rep: usize,
-    scale: f32,
-    mask: Traced,
-    attn_logit_softcap: Option<f32>,
+    attention: MaskedAttention,
     len: Traced,
 ) -> Result<LiveAttention, crate::index_guard::IndexGuardError> {
-    let lk = b.aval(v)?.shape[2];
-    let last = b.binary_scalar(BinOp::Sub, len, Scalar::I32(1))?;
+    let lk = b.aval(attention.v)?.shape[2];
+    let last = b.binary_scalar(ElementwiseBinOp::Sub, len, Scalar::I32(1))?;
     let guard = b.guard_index_bounds(last, lk)?;
-    let live_len = b.binary_scalar(BinOp::Add, guard.guarded, Scalar::I32(1))?;
-    let out = attention_over_keys(
-        b,
-        KeyedAttention {
-            q,
-            keys,
-            v,
-            n_rep,
-            scale,
-            mask,
-            attn_logit_softcap,
-            live_len: Some(live_len),
-            sinks: None,
-            precision: OperandPrecision::Exact,
-        },
-    )?;
+    let live_len = b.binary_scalar(ElementwiseBinOp::Add, guard.guarded, Scalar::I32(1))?;
+    let out = attention_over_keys(b, attention, Some(live_len), OperandPrecision::Exact)?;
     Ok(LiveAttention {
         out,
         witness: guard.witness,
     })
 }
 
-/// The operands and attributes of one [`attention_over_keys`] composite, named: `live_len` and `sinks` are both
-/// optional graph values, so a positional call cannot tell them apart.
-pub(crate) struct KeyedAttention {
-    pub(crate) q: Traced,
-    pub(crate) keys: AttentionKeys,
-    pub(crate) v: Traced,
-    /// Query heads per key/value head (`Hq / Hkv`).
-    pub(crate) n_rep: usize,
-    /// Multiplier on the `Q K^T` scores.
-    pub(crate) scale: f32,
-    pub(crate) mask: Traced,
-    /// `Some(c)` applies `c * tanh(scores / c)` to the scaled scores before the mask.
-    pub(crate) attn_logit_softcap: Option<f32>,
-    /// `Some(len [B])` bounds the keys each batch row reads; `None` visits every key.
-    pub(crate) live_len: Option<Traced>,
-    /// The per-head sink logits `[Hq]`, when the softmax carries them.
-    pub(crate) sinks: Option<Traced>,
-    pub(crate) precision: OperandPrecision,
-}
-
-/// The one attention definition behind [`attention_masked_softcap`] and [`attention_live`], and the
+/// The one attention definition behind [`masked_attention`] and [`attention_live`], and the
 /// decomposition of `OpKind::Attention` over every key layout and bound.
 ///
 /// With `live_len == None` every key position counts and the mask removes the ones that must not. With
@@ -319,9 +257,11 @@ pub(crate) struct KeyedAttention {
 /// added, so inactive positions weigh exactly zero. Both parts of a split key are guarded.
 pub(crate) fn attention_over_keys(
     b: &Builder,
-    attention: KeyedAttention,
+    attention: MaskedAttention,
+    live_len: Option<Traced>,
+    precision: OperandPrecision,
 ) -> Result<Traced, BuilderError> {
-    let KeyedAttention {
+    let MaskedAttention {
         q,
         keys,
         v,
@@ -329,9 +269,7 @@ pub(crate) fn attention_over_keys(
         scale,
         mask,
         attn_logit_softcap,
-        live_len,
         sinks,
-        precision,
     } = attention;
     let live = match live_len {
         Some(len) => {
@@ -360,12 +298,12 @@ pub(crate) fn attention_over_keys(
     let v = repeat_kv(b, v, n_rep)?;
     let kt = b.transpose(k, vec![0, 1, 3, 2])?; // [B,Hq,D,Lk]
     let scores = b.matmul_as(q, kt, precision)?; // [B,Hq,Lq,Lk]
-    let scores = b.binary_scalar(BinOp::Mul, scores, Scalar::F32(scale))?;
+    let scores = b.binary_scalar(ElementwiseBinOp::Mul, scores, Scalar::F32(scale))?;
     let scores = match attn_logit_softcap {
         Some(c) => softcap(b, scores, c)?,
         None => scores,
     };
-    let scores = b.binary(BinOp::Add, scores, mask)?; // additive mask, broadcast over Hq
+    let scores = b.binary(ElementwiseBinOp::Add, scores, mask)?; // additive mask, broadcast over Hq
     let scores = match &live {
         Some(live) => b.select(live.columns, scores, live.neg_inf_columns)?,
         None => scores,
@@ -382,21 +320,21 @@ pub(crate) fn attention_over_keys(
         None => None,
     };
     let m = match sinks {
-        Some(sinks) => b.binary(BinOp::Max, m, sinks)?, // row max INCLUDES the sink logit
+        Some(sinks) => b.binary(ElementwiseBinOp::Max, m, sinks)?, // row max INCLUDES the sink logit
         None => m,
     };
-    let shifted = b.binary(BinOp::Sub, scores, m)?;
-    let e = b.unary(UnOp::Exp, shifted)?;
+    let shifted = b.binary(ElementwiseBinOp::Sub, scores, m)?;
+    let e = b.unary(ElementwiseUnOp::Exp, shifted)?;
     let denom = b.reduce(RedOp::Sum, e, last, true)?;
     let denom = match sinks {
         Some(sinks) => {
-            let sink_shifted = b.binary(BinOp::Sub, sinks, m)?;
-            let e_sink = b.unary(UnOp::Exp, sink_shifted)?;
-            b.binary(BinOp::Add, denom, e_sink)? // the sink's mass, never gathered into V
+            let sink_shifted = b.binary(ElementwiseBinOp::Sub, sinks, m)?;
+            let e_sink = b.unary(ElementwiseUnOp::Exp, sink_shifted)?;
+            b.binary(ElementwiseBinOp::Add, denom, e_sink)? // the sink's mass, never gathered into V
         }
         None => denom,
     };
-    let p = b.binary(BinOp::Div, e, denom)?;
+    let p = b.binary(ElementwiseBinOp::Div, e, denom)?;
     b.matmul_as(p, v, precision) // [B,Hq,Lq,Dv]
 }
 
@@ -417,11 +355,12 @@ impl LiveKeys {
         let batch = b.aval(len)?.shape[0];
         let len = b.reshape(len, vec![batch, 1, 1, 1])?;
         // `j < len` is `len >= j + 1`; the key ends `1..=Lk` are built exactly in I32, with no float round trip.
-        let ends = b.binary_scalar(BinOp::Add, b.iota_i32(lk)?, Scalar::I32(1))?; // [Lk] i32
+        let ends = b.binary_scalar(ElementwiseBinOp::Add, b.iota_i32(lk)?, Scalar::I32(1))?; // [Lk] i32
         // The select fallbacks come from the F32 range scaled by zero, so they are finite zeros whatever the
         // scalar, and `-inf` is added to a zero rather than multiplied into a possible `0 * inf`.
-        let zero = b.binary_scalar(BinOp::Mul, b.iota(lk)?, Scalar::F32(0.0))?;
-        let neg_inf = b.binary_scalar(BinOp::Add, zero, Scalar::F32(f32::NEG_INFINITY))?;
+        let zero = b.binary_scalar(ElementwiseBinOp::Mul, b.iota(lk)?, Scalar::F32(0.0))?;
+        let neg_inf =
+            b.binary_scalar(ElementwiseBinOp::Add, zero, Scalar::F32(f32::NEG_INFINITY))?;
         // A select's branches share one dtype: zero and `-inf` are exact in every float dtype.
         let (zero, neg_inf) = if dtype == DType::F32 {
             (zero, neg_inf)
@@ -429,8 +368,16 @@ impl LiveKeys {
             (b.cast(zero, dtype)?, b.cast(neg_inf, dtype)?)
         };
         Ok(Self {
-            rows: b.binary(BinOp::Ge, len, b.reshape(ends, vec![1, 1, lk, 1])?)?,
-            columns: b.binary(BinOp::Ge, len, b.reshape(ends, vec![1, 1, 1, lk])?)?,
+            rows: b.binary(
+                ElementwiseBinOp::Ge,
+                len,
+                b.reshape(ends, vec![1, 1, lk, 1])?,
+            )?,
+            columns: b.binary(
+                ElementwiseBinOp::Ge,
+                len,
+                b.reshape(ends, vec![1, 1, 1, lk])?,
+            )?,
             zero_rows: b.reshape(zero, vec![1, 1, lk, 1])?,
             neg_inf_columns: b.reshape(neg_inf, vec![1, 1, 1, lk])?,
         })

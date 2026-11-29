@@ -1,12 +1,12 @@
 //! poot-vulkan-runtime: dispatch a compiled SPIR-V kernel via raw Vulkan (`ash`), no wgpu.
 //!
-//! Spec 133 P1: device, pipeline, and single dispatch from poot's existing `Target::SpirvVulkan` `.spv`
+//! Spec 133 P1: device, pipeline, and single dispatch from poot's existing `CodegenTarget::SpirvVulkan` `.spv`
 //! output (no naga, no re-emission). The binding ABI matches `poot-wgpu-runtime`'s (wgpu) exactly, so the same
 //! `.spv` dispatches unmodified on either backend:
 //!
 //! - Descriptor set 0. Storage buffers at bindings `0..N-1` are the kernel's data buffers in the order
 //!   the caller passes them: inputs first, then the single output last (as in
-//!   `poot_wgpu_runtime::Context::dispatch`; [`Context::dispatch`] takes the same shape).
+//!   `poot_wgpu_runtime::WgpuContext::dispatch`; [`VulkanContext::dispatch`] takes the same shape).
 //! - Binding `N` is a `[u32; N]` length buffer, one element per data buffer in the same order. Poot
 //!   kernels bounds-check `i < len` against it, and `poot-wgpu-runtime` builds the same buffer.
 //! - Every binding is `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER`, stage `COMPUTE` only (as `poot-wgpu-runtime`'s
@@ -24,34 +24,34 @@
 //! submission's fence is signaled). FR-003's device-local + staging path for a discrete GPU without a
 //! unified heap is out of scope for P1 (see `specs/133-raw-vulkan-backend/spec.md`, "Open questions").
 //!
-//! Pipelines (spec 133 P2 slice 1, card 139): [`Context::pipeline`] builds a pipeline/module once per
+//! Pipelines (spec 133 P2 slice 1, card 139): [`VulkanContext::pipeline`] builds a pipeline/module once per
 //! caller-supplied kernel key (like `poot-wgpu-runtime`'s `CachedPipeline`, and the `Plan::Dispatches`
 //! `key` the executor loads kernels under) and returns a shared [`Pipeline`]. A later call with the same
-//! key returns the same pipeline, and is refused ([`RuntimeError::PipelineKeyConflict`]) if the kernel's
+//! key returns the same pipeline, and is refused ([`VulkanError::PipelineKeyConflict`]) if the kernel's
 //! code, argument schema or trap shape differs, so a key can never dispatch another body's pipeline.
-//! [`Context::dispatch`] records one dispatch over a pipeline of its own and replays it once.
+//! [`VulkanContext::dispatch`] records one dispatch over a pipeline of its own and replays it once.
 //!
 //! Record and replay (spec 133 P2 slice 2a, card 139; Card 553, ADR-0043): [`VulkanGraph`] is the
 //! record-once/replay-many primitive, the Vulkan analogue of CUDA graphs / ROCm AQL replay (see
-//! [`Context::begin_graph`], [`Context::record_dispatch`], [`Context::record_copy`] and
-//! [`Context::end_graph`]). `VkCommandBuffer`s are recorded once (each command's pipeline bind, descriptor
+//! [`VulkanContext::begin_graph`], [`VulkanContext::record_dispatch`], [`VulkanContext::record_copy`] and
+//! [`VulkanContext::end_graph`]). `VkCommandBuffer`s are recorded once (each command's pipeline bind, descriptor
 //! bind, and a conservative full memory barrier between consecutive commands) and re-`vkQueueSubmit`-ted
-//! verbatim per replay, one fence wait after each. [`Context::cut_graph`] splits a long recording into
+//! verbatim per replay, one fence wait after each. [`VulkanContext::cut_graph`] splits a long recording into
 //! several command buffers so no single submission outlives the display watchdog. Each dispatch's length
 //! block (and error word, for a kernel that can trap) lives in a few large host-visible buffers the graph
 //! owns, so a graph of thousands of dispatches costs a handful of allocations. The graph retains every
 //! buffer it binds and every pipeline it references (a freed buffer a captured dispatch references would
 //! be a use-after-free, card 126). Descriptor sets are baked at record time and never updated afterward;
-//! per-replay input data overwrites the same bound buffers in place via [`DeviceBuffer::write_with`]
+//! per-replay input data overwrites the same bound buffers in place via [`VulkanBuffer::write_with`]
 //! (FR-009's persistently-mapped host-visible slot buffers). A dispatch is told each buffer's own element
-//! count ([`Binding::elems`]), never the allocation's capacity.
+//! count ([`VulkanKernelArg::elems`]), never the allocation's capacity.
 //!
 //! A replay reports a kernel assert that fired and, for a [`GraphTiming::PerDispatch`] graph, the device
 //! time of each dispatch ([`Replay`]); it never waits for either beyond the fence its submissions already
 //! wait on.
 //!
 //! Threads: buffers, pipelines and graphs are `Send + Sync` (the shared device owner is atomic and its
-//! queue sits behind a lock), so a buffer moves to another thread whole (R471-010); a [`Context`] stays on
+//! queue sits behind a lock), so a buffer moves to another thread whole (R471-010); a [`VulkanContext`] stays on
 //! the thread that owns it.
 //!
 //! Safety: no safe public item can cause undefined behavior. A kernel reaches the device only as a
@@ -79,10 +79,10 @@ mod validation;
 
 use crate::owner::DeviceOwner;
 use ash::vk;
-pub use buffer::DeviceBuffer;
-pub use context::graph::Binding;
-pub use context::init::ContextOptions;
-pub use error::RuntimeError;
+pub use buffer::VulkanBuffer;
+pub use context::graph::VulkanKernelArg;
+pub use context::init::VulkanContextOptions;
+pub use error::VulkanError;
 pub use graph::{
     DispatchTime, GraphDeviceTime, GraphTiming, KernelFault, RecordingGraph, Replay, VulkanGraph,
 };
@@ -92,7 +92,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 /// A Vulkan instance + compute-capable device + queue. Reusable across dispatches.
-pub struct Context {
+pub struct VulkanContext {
     /// Function-table clones for context-bound operations. The shared owner retains the underlying native
     /// objects and loader; these clones never destroy handles themselves.
     instance: ash::Instance,
@@ -109,20 +109,20 @@ pub struct Context {
     /// shuffles and can create full-subgroup pipelines (`None`: a kernel that shuffles is refused).
     shuffle_subgroup_size: Option<u32>,
     /// Per-axis `maxComputeWorkGroupCount` from the physical device (queried, not hardcoded).
-    /// A dispatch whose grid exceeds these is refused ([`RuntimeError::GridCap`]), never folded.
+    /// A dispatch whose grid exceeds these is refused ([`VulkanError::GridCap`]), never folded.
     max_workgroup_count: [u32; 3],
     /// The device-capability descriptor, measured once at construction (card 522 review M1) - including
-    /// matrix (tensor-core) hardware from the `VK_KHR_cooperative_matrix` query: [`Context::device_caps`]
+    /// matrix (tensor-core) hardware from the `VK_KHR_cooperative_matrix` query: [`VulkanContext::device_caps`]
     /// returns this stored value, never re-queries the driver.
     device_caps: poot_target::DeviceCaps,
-    /// `VK_EXT_memory_budget` is enabled on the device: [`Context::free_memory_bytes`] can read the live
+    /// `VK_EXT_memory_budget` is enabled on the device: [`VulkanContext::free_memory_bytes`] can read the live
     /// heap budget. Without it the runtime cannot say, and reports no budget.
     memory_budget: bool,
-    /// Pipeline/module cache keyed by the caller's kernel key (see the module doc), used by `Context::pipeline`.
+    /// Pipeline/module cache keyed by the caller's kernel key (see the module doc), used by `VulkanContext::pipeline`.
     pipeline_cache: HashMap<String, Arc<Pipeline>>,
-    /// Count of pipeline builds (cache misses) via `Context::pipeline`, like `poot-wgpu-runtime`'s `pipeline_builds()`.
+    /// Count of pipeline builds (cache misses) via `VulkanContext::pipeline`, like `poot-wgpu-runtime`'s `pipeline_builds()`.
     pipeline_builds: usize,
-    /// Count of `Context::end_graph` calls (command buffers finished recording); a graph captured once and replayed N times leaves this at 1.
+    /// Count of `VulkanContext::end_graph` calls (command buffers finished recording); a graph captured once and replayed N times leaves this at 1.
     graphs_recorded: AtomicUsize,
     /// Last so the cache releases its pipeline children before this context releases its owner reference.
     owner: Arc<DeviceOwner>,

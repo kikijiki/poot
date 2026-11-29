@@ -17,11 +17,11 @@ use crate::npu::NpuLowering;
 use crate::{Capability, KernelChoice, Plan, PlanError, Source, value_ids};
 use poot_graph_ir::Eqn;
 use poot_graph_ir::Scalar;
-use poot_graph_ir::op::BinOp as GBinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::op::ElementwiseUnOp;
 use poot_graph_ir::op::FusedOp;
 use poot_graph_ir::op::FusedOperand;
 use poot_graph_ir::op::LocalId;
-use poot_graph_ir::op::UnOp as GUnOp;
 use poot_kernel_ir::BinOp;
 use poot_kernel_ir::MathOp;
 use poot_kernel_ir::UnOp;
@@ -94,13 +94,13 @@ pub(crate) fn map_mixed_input_i32(
 pub(crate) fn map_fused_op(site: Site<'_>, op: FusedOp) -> Result<kg::FusedScalarOp, PlanError> {
     Ok(match op {
         FusedOp::Binary(b) => kg::FusedScalarOp::Binary(map_binop(b)),
-        FusedOp::Unary(GUnOp::Neg) => kg::FusedScalarOp::Unary(UnOp::Neg),
-        FusedOp::Unary(GUnOp::Recip) => kg::FusedScalarOp::Recip,
-        FusedOp::Unary(GUnOp::Exp) => kg::FusedScalarOp::Math(MathOp::Exp),
-        FusedOp::Unary(GUnOp::Log) => kg::FusedScalarOp::Math(MathOp::Log),
-        FusedOp::Unary(GUnOp::Sqrt) => kg::FusedScalarOp::Math(MathOp::Sqrt),
-        FusedOp::Unary(GUnOp::Tanh) => kg::FusedScalarOp::Tanh,
-        FusedOp::Unary(GUnOp::Erf) => kg::FusedScalarOp::Erf,
+        FusedOp::Unary(ElementwiseUnOp::Neg) => kg::FusedScalarOp::Unary(UnOp::Neg),
+        FusedOp::Unary(ElementwiseUnOp::Recip) => kg::FusedScalarOp::Recip,
+        FusedOp::Unary(ElementwiseUnOp::Exp) => kg::FusedScalarOp::Math(MathOp::Exp),
+        FusedOp::Unary(ElementwiseUnOp::Log) => kg::FusedScalarOp::Math(MathOp::Log),
+        FusedOp::Unary(ElementwiseUnOp::Sqrt) => kg::FusedScalarOp::Math(MathOp::Sqrt),
+        FusedOp::Unary(ElementwiseUnOp::Tanh) => kg::FusedScalarOp::Tanh,
+        FusedOp::Unary(ElementwiseUnOp::Erf) => kg::FusedScalarOp::Erf,
         // The widening itself is the leaf's lane decode: see `FusedScalarOp::Widen`.
         FusedOp::Cast { to: DType::F32 } => kg::FusedScalarOp::Widen,
         FusedOp::Unary(_) | FusedOp::Select | FusedOp::Cast { .. } => {
@@ -163,10 +163,10 @@ pub(crate) fn map_fused_op_i32(
     op: FusedOp,
 ) -> Result<kg::FusedScalarOp, PlanError> {
     Ok(match op {
-        FusedOp::Binary(GBinOp::GeU) => kg::FusedScalarOp::GeU,
-        FusedOp::Binary(GBinOp::RemU) => kg::FusedScalarOp::RemU,
+        FusedOp::Binary(ElementwiseBinOp::GeU) => kg::FusedScalarOp::GeU,
+        FusedOp::Binary(ElementwiseBinOp::RemU) => kg::FusedScalarOp::RemU,
         FusedOp::Binary(b) => kg::FusedScalarOp::Binary(map_binop(b)),
-        FusedOp::Unary(GUnOp::Not) => kg::FusedScalarOp::Unary(UnOp::Not),
+        FusedOp::Unary(ElementwiseUnOp::Not) => kg::FusedScalarOp::Unary(UnOp::Not),
         FusedOp::Select => kg::FusedScalarOp::Select,
         FusedOp::Unary(_) | FusedOp::Cast { .. } => {
             return Err(site.refuse(Capability::FusedStep(FusedStepGap::OpInExactRegion(op))));
@@ -207,29 +207,36 @@ pub(crate) fn float_region_leaf_storage(
     }
 }
 
-pub(crate) fn map_binop(op: GBinOp) -> BinOp {
+pub(crate) fn map_binop(op: ElementwiseBinOp) -> BinOp {
     match op {
-        GBinOp::Add => BinOp::Add,
-        GBinOp::Sub => BinOp::Sub,
-        GBinOp::Mul => BinOp::Mul,
-        GBinOp::Div => BinOp::Div,
-        GBinOp::Max => BinOp::Max,
-        GBinOp::Ge => BinOp::Ge,
-        GBinOp::And => BinOp::BitAnd,
-        GBinOp::Or => BinOp::BitOr,
-        GBinOp::Xor => BinOp::BitXor,
-        GBinOp::Shl => BinOp::Shl,
-        GBinOp::Shr => BinOp::Shr,
-        GBinOp::GeU => unreachable!("GeU lowers through the typed unsigned-I32 kernel path"),
-        GBinOp::RemU => unreachable!("RemU lowers through the typed unsigned-I32 kernel path"),
+        ElementwiseBinOp::Add => BinOp::Add,
+        ElementwiseBinOp::Sub => BinOp::Sub,
+        ElementwiseBinOp::Mul => BinOp::Mul,
+        ElementwiseBinOp::Div => BinOp::Div,
+        ElementwiseBinOp::Max => BinOp::Max,
+        ElementwiseBinOp::Ge => BinOp::Ge,
+        ElementwiseBinOp::And => BinOp::BitAnd,
+        ElementwiseBinOp::Or => BinOp::BitOr,
+        ElementwiseBinOp::Xor => BinOp::BitXor,
+        ElementwiseBinOp::Shl => BinOp::Shl,
+        ElementwiseBinOp::Shr => BinOp::Shr,
+        ElementwiseBinOp::GeU => {
+            unreachable!("GeU lowers through the typed unsigned-I32 kernel path")
+        }
+        ElementwiseBinOp::RemU => {
+            unreachable!("RemU lowers through the typed unsigned-I32 kernel path")
+        }
     }
 }
 
 /// The kernelgen step of a float (or two-byte float) unary op. `Not` is an I32-only primitive: it
 /// lowers through the exact-integer step ([`map_fused_op_i32`]), never here.
-pub(crate) fn map_unary(site: Site<'_>, op: GUnOp) -> Result<kg::FusedScalarOp, PlanError> {
+pub(crate) fn map_unary(
+    site: Site<'_>,
+    op: ElementwiseUnOp,
+) -> Result<kg::FusedScalarOp, PlanError> {
     match op {
-        GUnOp::Not => Err(site.refuse(Capability::DtypeLowering)),
+        ElementwiseUnOp::Not => Err(site.refuse(Capability::DtypeLowering)),
         op => map_fused_op(site, FusedOp::Unary(op)),
     }
 }
@@ -462,7 +469,7 @@ fn check_e4m3_dispatch_ceiling(
 mod tests {
     use crate::fuse;
     use crate::fuse::FUSABLE_FLOAT_UNARY_OPS;
-    use poot_graph_ir::{Builder, Eqn, Graph, OpKind, TensorType, UnOp};
+    use poot_graph_ir::{Builder, ElementwiseUnOp, Eqn, Graph, OpKind, TensorType};
     use poot_target::{AieCaps, AieTargetId, AmdArch, Backend};
     use poot_test_util::device_caps::default_caps_for;
 
@@ -490,7 +497,7 @@ mod tests {
             let x = b
                 .constant("x", poot_graph_ir::TensorType::f32(vec![4]))
                 .unwrap();
-            let n = b.unary(UnOp::Neg, x).unwrap();
+            let n = b.unary(ElementwiseUnOp::Neg, x).unwrap();
             let y = b.unary(op, n).unwrap();
             let graph = b.finish(y).unwrap();
             let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
@@ -588,7 +595,9 @@ mod tests {
         let b = Builder::for_tests();
         let x = b.constant("a", TensorType::f32(vec![2, 3])).unwrap();
         let y = b.constant("b", TensorType::f32(vec![2, 3])).unwrap();
-        let sum = b.binary(poot_graph_ir::BinOp::Add, x, y).unwrap();
+        let sum = b
+            .binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+            .unwrap();
         let add = b.finish(sum).unwrap();
         let eqn = add.eqns().last().unwrap();
         let gpu = crate::Target::Gpu {

@@ -17,6 +17,9 @@ poot-target.workspace = true
 [dev-dependencies]
 # The dependency-direction check parses `cargo metadata`.
 serde_json.workspace = true
+# The string-error check reads the types in the source of serve, the loader and the text services.
+syn = { workspace = true, features = ["visit"] }
+proc-macro2 = { workspace = true, features = ["span-locations"] }
 
 [lints]
 workspace = true

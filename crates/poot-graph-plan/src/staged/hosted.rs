@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use poot_graph_ir::graph::{BoundaryId, Export, Graph, Operand};
+use poot_graph_ir::graph::{Atom, BoundaryId, Export, Graph};
 
 use super::StagedCompileError;
 use crate::passes::{HostedSite, host_gather_tables};
@@ -55,6 +55,6 @@ pub(super) fn cut_before_first_reader(graph: &Graph, site: &HostedSite) -> Optio
     graph.eqns().iter().position(|eqn| {
         eqn.inputs
             .iter()
-            .any(|operand| matches!(operand, Operand::Value(value) if site.values.contains(value)))
+            .any(|operand| matches!(operand, Atom::Value(value) if site.values.contains(value)))
     })
 }

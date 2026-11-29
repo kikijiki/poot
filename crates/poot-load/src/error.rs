@@ -1,9 +1,9 @@
-//! The loader's one error type, [`LoadError`]: every refusal names the file, tensor or config field that
+//! The loader's one error type, [`CheckpointLoadError`]: every refusal names the file, tensor or config field that
 //! produced it.
 
 /// Why loading a checkpoint failed: reading or mapping a file, parsing its container or config, or a tensor that cannot become a weight.
 #[derive(Debug, thiserror::Error)]
-pub enum LoadError {
+pub enum CheckpointLoadError {
     /// Reading a checkpoint file or directory failed.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -17,9 +17,26 @@ pub enum LoadError {
     /// A JSON document (`config.json`, a safetensors header, an index) did not parse.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
-    /// The safetensors container or a tensor's metadata is malformed; the message names the defect.
+    /// A safetensors file or shard index is not the container it claims to be.
     #[error("safetensors: {0}")]
-    SafeTensors(String),
+    SafeTensorsContainer(#[from] ContainerFault),
+    /// One tensor's header entry or stored bytes cannot be read as the file declares them.
+    #[error("tensor {tensor:?}: {reason}")]
+    Tensor {
+        /// The tensor's name.
+        tensor: String,
+        /// What is wrong with it.
+        reason: TensorFault,
+    },
+    /// A GGUF header or tensor directory is malformed.
+    #[error("gguf: {0}")]
+    Gguf(#[from] GgufFault),
+    /// A LoRA adapter's tensors do not form an adapter poot can apply.
+    #[error("lora adapter: {0}")]
+    LoraAdapter(#[from] LoraFault),
+    /// A `quantization_config` block names a variant or shape poot has no decoder for.
+    #[error("quantization_config: {0}")]
+    QuantConfig(#[from] QuantConfigFault),
     /// A safetensors header names a dtype this loader has no `DType` for.
     #[error("unrecognized checkpoint dtype {name:?}")]
     UnknownCheckpointDtype {
@@ -50,8 +67,8 @@ pub enum LoadError {
     DuplicateTensorName {
         /// The repeated tensor name.
         name: String,
-        /// Where the repeat was found (`"within one header"`, `"across model shards"` or `"within one GGUF directory"`).
-        scope: String,
+        /// Where the repeat was found.
+        scope: DuplicateScope,
     },
     /// A GGUF header lists one metadata key twice, so which value is meant is ambiguous.
     #[error("duplicate gguf metadata key {key:?}")]
@@ -158,7 +175,7 @@ pub enum LoadError {
         /// The linear's tensor name or prefix.
         tensor: String,
         /// What is missing, mistyped or mis-shaped.
-        reason: String,
+        reason: LayoutFault,
     },
     /// A `QuantScheme` config field (from the checkpoint's `quantization_config`, not any one
     /// tensor) fails its own precondition (card 545b): `field` names the config
@@ -222,4 +239,380 @@ pub enum GgufSplitError {
         /// Tensors the given shards list.
         found: usize,
     },
+}
+
+/// Where a repeated tensor name was found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateScope {
+    /// Twice in one safetensors header.
+    Header,
+    /// In two safetensors shards.
+    Shards,
+    /// Twice in one GGUF tensor directory.
+    GgufDirectory,
+}
+
+impl std::fmt::Display for DuplicateScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Header => "within one header",
+            Self::Shards => "across model shards",
+            Self::GgufDirectory => "within one GGUF directory",
+        })
+    }
+}
+
+/// Why a safetensors file or shard index is not the container it claims to be.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ContainerFault {
+    /// The file is shorter than the 8-byte header length prefix.
+    #[error("file too small")]
+    FileTooSmall,
+    /// The declared header length does not fit the file.
+    #[error("header length out of range")]
+    HeaderLength,
+    /// The shard index has no `weight_map` object.
+    #[error("index has no weight_map")]
+    NoWeightMap,
+    /// A `weight_map` value is not a file name string.
+    #[error("index weight_map shard is not a string")]
+    ShardNotString,
+    /// The model directory holds neither a single file nor a shard index.
+    #[error("no model.safetensors or model.safetensors.index.json in model dir")]
+    NoWeightFiles,
+}
+
+/// A field a safetensors header entry must carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderField {
+    /// The element type.
+    Dtype,
+    /// The extents.
+    Shape,
+    /// The byte range in the data section.
+    DataOffsets,
+}
+
+impl std::fmt::Display for HeaderField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dtype => "dtype",
+            Self::Shape => "shape",
+            Self::DataOffsets => "data_offsets",
+        })
+    }
+}
+
+/// Why one tensor cannot be read ([`CheckpointLoadError::Tensor`]).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TensorFault {
+    /// The header entry lacks a field.
+    #[error("missing {0}")]
+    MissingField(HeaderField),
+    /// An extent is not a non-negative integer.
+    #[error("shape[{index}] is not a non-negative integer")]
+    DimNotInteger {
+        /// The dimension's position.
+        index: usize,
+    },
+    /// An extent does not fit `usize`.
+    #[error("shape[{index}] does not fit usize")]
+    DimTooLarge {
+        /// The dimension's position.
+        index: usize,
+    },
+    /// `data_offsets` is not a two-element array.
+    #[error("data_offsets must be [start, end]")]
+    OffsetsNotPair,
+    /// A data offset is not a non-negative integer.
+    #[error("data_offsets[{index}] not a u64")]
+    OffsetNotU64 {
+        /// 0 for the start, 1 for the end.
+        index: usize,
+    },
+    /// A data offset does not fit `usize`.
+    #[error("data_offsets[{index}] does not fit usize")]
+    OffsetTooLarge {
+        /// 0 for the start, 1 for the end.
+        index: usize,
+    },
+    /// The byte range is reversed or ends past the data section.
+    #[error("data_offsets [{start}, {end}] out of range for {data_len} data bytes")]
+    OffsetsOutOfRange {
+        /// The declared start.
+        start: usize,
+        /// The declared end.
+        end: usize,
+        /// Bytes the data section holds.
+        data_len: usize,
+    },
+    /// The extents' product does not fit `usize`.
+    #[error("shape element count overflows usize")]
+    ElementCountOverflow,
+    /// The element count times the element width does not fit `usize`.
+    #[error("byte count for {dtype:?} shape {shape:?} overflows usize")]
+    ByteCountOverflow {
+        /// The declared dtype.
+        dtype: poot_tensor::DType,
+        /// The declared extents.
+        shape: Vec<usize>,
+    },
+    /// The byte range's length is not what the dtype and shape take.
+    #[error("{actual} bytes for {dtype:?} shape {shape:?}, expected {expected}")]
+    ByteCountMismatch {
+        /// Bytes the range holds.
+        actual: usize,
+        /// Bytes the dtype and shape take.
+        expected: usize,
+        /// The declared dtype.
+        dtype: poot_tensor::DType,
+        /// The declared extents.
+        shape: Vec<usize>,
+    },
+    /// The bytes were refused as a dense weight.
+    #[error(transparent)]
+    Dense(poot_quant::weights::DenseWeightError),
+    /// The store has no tensor of this name.
+    #[error("missing tensor")]
+    Missing,
+    /// A dense stored tensor was expected and the entry is packed.
+    #[error("expected a dense stored tensor, found a packed entry")]
+    NotDense,
+}
+
+/// Why a GGUF header or tensor directory is malformed ([`CheckpointLoadError::Gguf`]).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum GgufFault {
+    /// The file does not start with `GGUF`.
+    #[error("bad magic (not a GGUF file)")]
+    BadMagic,
+    /// A format version other than 2 or 3.
+    #[error("unsupported GGUF version {0}")]
+    UnsupportedVersion(u32),
+    /// The header ends in the middle of a value.
+    #[error("unexpected end of file")]
+    UnexpectedEnd,
+    /// A read position does not fit `usize`.
+    #[error("offset overflow")]
+    OffsetOverflow,
+    /// A string is not UTF-8.
+    #[error("non-utf8 string")]
+    NonUtf8String,
+    /// An array of arrays.
+    #[error("nested GGUF arrays are not supported")]
+    NestedArray,
+    /// An array length does not fit `usize`.
+    #[error("array length overflows usize")]
+    ArrayLengthOverflow,
+    /// An array declares more elements than the remaining bytes hold.
+    #[error("array length exceeds the bytes remaining")]
+    ArrayPastEnd,
+    /// A string length does not fit `usize`.
+    #[error("string length overflows usize")]
+    StringLengthOverflow,
+    /// A value type id GGUF does not define.
+    #[error("unknown GGUF value type {0}")]
+    UnknownValueType(u32),
+    /// An array value read where a scalar is read.
+    #[error("an array is read through Cursor::array or skip_array")]
+    ArrayAsScalar,
+    /// A stored tokenizer table has an element type its reader does not take.
+    #[error("{key} has array element type {found}, expected one of {allowed:?}")]
+    ArrayElementType {
+        /// The metadata key.
+        key: String,
+        /// The declared element type id.
+        found: u32,
+        /// The element type ids the reader takes.
+        allowed: &'static [u32],
+    },
+    /// A stored tokenizer table longer than any tokenizer's.
+    #[error("{key} has {elements} elements, more than the {max} a tokenizer table holds")]
+    StoredArrayTooLong {
+        /// The metadata key.
+        key: String,
+        /// Elements declared.
+        elements: usize,
+        /// The most a table holds.
+        max: usize,
+    },
+    /// The arrays outside the tokenizer tables declare more elements together than the cap.
+    #[error("{key}: metadata arrays outside the tokenizer tables declare more than {max} elements")]
+    ArrayBudget {
+        /// The key that passed the cap.
+        key: String,
+        /// The cap.
+        max: usize,
+    },
+    /// A tensor declares more dimensions than any model.
+    #[error("tensor rank exceeds maximum (malformed GGUF)")]
+    TensorRank,
+    /// A tensor's element count does not fit `usize`.
+    #[error("tensor element count overflows usize (malformed GGUF)")]
+    ElementCountOverflow,
+    /// A tensor's element count is past the cap.
+    #[error("tensor element count exceeds maximum (malformed GGUF)")]
+    ElementCountTooLarge,
+    /// The aligned start of the data section does not fit `usize`.
+    #[error("tensor data start overflows usize")]
+    DataStartOverflow,
+    /// The data section starts past the end of the file.
+    #[error("tensor data start past end of file")]
+    DataStartPastEnd,
+    /// A tensor's offset does not fit `usize`.
+    #[error("tensor offset overflows usize")]
+    TensorOffsetOverflow,
+    /// A tensor's offset from the start of the file does not fit `usize`.
+    #[error("tensor data offset overflows usize")]
+    TensorDataOffsetOverflow,
+    /// A tensor's end does not fit `usize`.
+    #[error("tensor range overflows usize")]
+    TensorRangeOverflow,
+    /// A dense tensor's byte length does not fit `usize`.
+    #[error("{tensor}: dense byte length overflows usize")]
+    DenseLengthOverflow {
+        /// The tensor's name.
+        tensor: String,
+    },
+    /// One expert's offset in a stacked tensor does not fit.
+    #[error("{tensor}: expert offset overflows")]
+    ExpertOffsetOverflow {
+        /// The tensor's name.
+        tensor: String,
+    },
+}
+
+/// Why a LoRA adapter's tensors are refused ([`CheckpointLoadError::LoraAdapter`]).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LoraFault {
+    /// A DoRA magnitude vector: its renormalization would be silently dropped.
+    #[error(
+        "{key} is a DoRA magnitude-vector tensor - DoRA adapters are not supported (the magnitude renormalization would be silently dropped) - see poot_load::lora module docs"
+    )]
+    Dora {
+        /// The tensor's name.
+        key: String,
+    },
+    /// No `lora_A` factor at all.
+    #[error(
+        "no lora_A.*.weight tensors found (embedding-only or DoRA adapters are not supported - see poot_load::lora module docs)"
+    )]
+    NoFactors,
+    /// A module with an A factor and no B factor.
+    #[error("{module} has lora_A but no lora_B")]
+    MissingB {
+        /// The module's path.
+        module: String,
+    },
+    /// A factor that is not a matrix.
+    #[error("{module} lora_A/lora_B must be 2-D linear weights, got {a:?}/{b:?}")]
+    NotMatrices {
+        /// The module's path.
+        module: String,
+        /// The A factor's extents.
+        a: Vec<usize>,
+        /// The B factor's extents.
+        b: Vec<usize>,
+    },
+    /// Factors whose rank is not the config's `r`.
+    #[error("{module} lora_A shape {a:?} / lora_B shape {b:?} don't match config r={r}")]
+    RankMismatch {
+        /// The module's path.
+        module: String,
+        /// The A factor's extents.
+        a: Vec<usize>,
+        /// The B factor's extents.
+        b: Vec<usize>,
+        /// The config's rank.
+        r: usize,
+    },
+}
+
+/// Why a `quantization_config` block is refused ([`CheckpointLoadError::QuantConfig`]).
+#[derive(Debug, thiserror::Error)]
+pub enum QuantConfigFault {
+    /// The block does not parse.
+    #[error("{0}")]
+    Parse(#[source] serde_json::Error),
+    /// A GPTQ variant other than 4-bit symmetric without act-order.
+    #[error(
+        "unsupported GPTQ variant (bits={bits:?} desc_act={desc_act:?} sym={sym:?}); only 4-bit sym no-act-order"
+    )]
+    Gptq {
+        /// The block's `bits`.
+        bits: Option<u32>,
+        /// The block's `desc_act`.
+        desc_act: Option<bool>,
+        /// The block's `sym`.
+        sym: Option<bool>,
+    },
+    /// An AWQ variant other than 4-bit GEMM.
+    #[error("unsupported AWQ variant (bits={bits:?} version={version:?}); only 4-bit gemm")]
+    Awq {
+        /// The block's `bits`.
+        bits: Option<u32>,
+        /// The block's `version`.
+        version: Option<String>,
+    },
+    /// A compressed-tensors format other than float-quantized.
+    #[error("unsupported compressed-tensors format {0:?}; only float-quantized (FP8)")]
+    CompressedTensorsFormat(Option<String>),
+    /// An FP8 block other than 128 by 128.
+    #[error("unsupported fp8 weight_block_size {0:?}; only [128, 128]")]
+    Fp8BlockSize(Option<[usize; 2]>),
+    /// A `quant_method` poot has no decoder for.
+    #[error("unsupported quant_method {0:?} (gptq, awq, compressed-tensors, fp8, mxfp4 today)")]
+    Method(String),
+}
+
+/// Why a quantized linear's tensors do not form its packed weight
+/// ([`CheckpointLoadError::QuantizedLinearLayout`]).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LayoutFault {
+    /// A tensor the scheme needs is not there.
+    #[error("missing")]
+    Missing,
+    /// A tensor stored in a dtype the scheme does not read.
+    #[error("stored {found:?}, expected {expected:?}")]
+    Dtype {
+        /// The stored dtype.
+        found: poot_tensor::DType,
+        /// The dtypes the scheme reads.
+        expected: &'static [poot_tensor::DType],
+    },
+    /// A tensor whose rank or extents are not the scheme's, described by its axes.
+    #[error("shape {found:?}, expected {axes}")]
+    Axes {
+        /// The stored extents.
+        found: Vec<usize>,
+        /// The axes the scheme reads, such as `[K/8, out]`.
+        axes: &'static str,
+    },
+    /// A tensor whose extents are not the ones its siblings fix.
+    #[error("shape {found:?}, expected {expected:?}")]
+    Shape {
+        /// The stored extents.
+        found: Vec<usize>,
+        /// The extents required.
+        expected: Vec<usize>,
+    },
+    /// A packed extent whose unpacked size does not fit `usize`.
+    #[error("{axis} extent {extent} times {factor} overflows usize")]
+    ExtentOverflow {
+        /// The packed axis, such as `K/8`.
+        axis: &'static str,
+        /// The stored extent.
+        extent: usize,
+        /// Values per stored element.
+        factor: usize,
+    },
+    /// A group count of zero.
+    #[error("the group count is 0")]
+    NoGroups,
+    /// An FP8 weight with neither scale tensor.
+    #[error("F8_E4M3 weight has no .weight_scale or .weight_scale_inv sibling")]
+    UnscaledFp8,
+    /// The stored bytes do not hold the slice the layout names.
+    #[error(transparent)]
+    Slice(poot_quant::SliceError),
 }

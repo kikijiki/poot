@@ -17,7 +17,7 @@
 //! A weight keeps its checkpoint dtype in every program (POOT-1535): a narrowed contraction rounds the staged weight
 //! in its fragment staging, a priced term of the same argmin that chose the schedule.
 
-use poot_graph_ir::graph::{EditError, Eqn, Graph, Operand, Storage, ValueId};
+use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId};
 use poot_graph_ir::op::{ContractionHead, OpKind};
 use poot_graph_ir::{FragmentDtype, KeyLayout, MatmulPrecision, OperandPrecision, ValueBound};
 use poot_target::{DeviceCaps, FragmentShape, MatrixUnits};
@@ -179,7 +179,7 @@ fn weight_to_bound(g: &Graph, eqn: &Eqn, fragment: FragmentDtype) -> Option<Valu
         return None;
     };
     match eqn.inputs.get(1)? {
-        Operand::Value(weight) if g.meta(*weight).storage == Storage::Const => Some(*weight),
+        Atom::Value(weight) if g.meta(*weight).storage == Storage::Const => Some(*weight),
         _ => None,
     }
 }
@@ -279,7 +279,7 @@ fn head_of(op: &OpKind) -> Option<ContractionHead> {
 
 fn value_dtype(g: &Graph, eqn: &Eqn, position: usize) -> Option<DType> {
     match eqn.inputs.get(position)? {
-        Operand::Value(value) => Some(g.aval(*value).dtype),
-        Operand::Lit(_) => None,
+        Atom::Value(value) => Some(g.aval(*value).dtype),
+        Atom::Lit(_) => None,
     }
 }

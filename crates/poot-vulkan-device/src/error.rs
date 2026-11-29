@@ -1,6 +1,6 @@
 //! Error type for [`crate::device::VulkanDevice`].
 
-use poot_vulkan_runtime::RuntimeError;
+use poot_vulkan_runtime::VulkanError;
 use thiserror::Error;
 
 /// Errors from the raw-Vulkan executor [`Device`](poot_executor::Device) implementation.
@@ -8,7 +8,7 @@ use thiserror::Error;
 pub enum VulkanGpuError {
     /// The runtime refused or failed a call: a Vulkan failure, a lost submission, a bad binding.
     #[error("vulkan runtime: {0}")]
-    Runtime(#[source] Box<RuntimeError>),
+    Runtime(#[source] Box<VulkanError>),
     /// A kernel's `Assert`/`Unreachable` fired during the last replay: a program result, raised at
     /// `synchronize` (the contract's fault point), not a device failure.
     #[error("kernel {kernel:?} asserted (code {code})")]
@@ -29,8 +29,8 @@ pub enum VulkanGpuError {
     },
 }
 
-impl From<RuntimeError> for VulkanGpuError {
-    fn from(error: RuntimeError) -> Self {
+impl From<VulkanError> for VulkanGpuError {
+    fn from(error: VulkanError) -> Self {
         VulkanGpuError::Runtime(Box::new(error))
     }
 }

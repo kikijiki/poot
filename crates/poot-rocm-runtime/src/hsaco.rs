@@ -1,6 +1,6 @@
 use crate::aql::{AqlRingWriter, DispatchGeometry, LiveAqlChunkSink};
 use crate::context::{
-    Abandoned, DevicePoison, DeviceTiming, Held, PendingSubmission, ticks_to_duration,
+    Abandoned, DevicePoison, DeviceTiming, Held, PendingSubmission, WaitFailure, ticks_to_duration,
 };
 use crate::error::check;
 use crate::owner::ResourceOwner;
@@ -519,19 +519,28 @@ impl RocmContext {
     /// the blocked wait, so a long replay does not hold a core.
     ///
     /// The signal is released only on proven completion: on success (signal value below 1) it is
-    /// destroyed and `held` is handed back, so the caller may read and then drop it. On timeout the
-    /// signal and `held` move to the context's leak list, because the packet or copy may still use
-    /// them, and the runtime is poisoned, so no allocation or code object of it is released (see
-    /// [`DevicePoison`]). Returns `Err(RocmError::QueueWaitTimeout(effective_timeout, tag))`. The
-    /// bound is the typed [`RocmContextOptions::wait_timeout`] this context was constructed with
-    /// (Card 548).
+    /// destroyed and `held` is handed back, so the caller may read and then drop it. When the wait
+    /// gives up, the signal and `held` move to the context's leak list, because the packet or copy
+    /// may still use them, and the runtime is poisoned, so no allocation or code object of it is
+    /// released (see [`DevicePoison`]). The error is [`RocmContext::give_up`]'s: a lost device, or
+    /// `Err(RocmError::QueueWaitTimeout(effective_timeout, tag))`. The bound is the typed
+    /// [`RocmContextOptions::wait_timeout`] this context was constructed with (Card 548).
     pub(crate) fn wait_completion_bounded(
         &self,
         completion: bindings::hsa_signal_t,
         tag: &'static str,
         held: Held,
     ) -> Result<Held, RocmError> {
-        let held = self.wait_completion_unreleased(completion, tag, held)?;
+        if let Err(failure) = self.await_signal(completion) {
+            return Err(self.give_up(
+                failure,
+                tag,
+                [Abandoned {
+                    signal: completion,
+                    held,
+                }],
+            ));
+        }
         // SAFETY: the packet or copy has completed, so nothing uses `completion` any more; it is
         // destroyed once.
         unsafe {
@@ -540,15 +549,9 @@ impl RocmContext {
         Ok(held)
     }
 
-    /// [`Self::wait_completion_bounded`] without releasing the signal on success, for a caller that
-    /// still reads it (a timed batch's final packet) and then destroys it. The timeout path is
-    /// identical: the signal and `held` are leaked and the context poisoned.
-    fn wait_completion_unreleased(
-        &self,
-        completion: bindings::hsa_signal_t,
-        tag: &'static str,
-        held: Held,
-    ) -> Result<Held, RocmError> {
+    /// Wait for `completion` to drop below 1, under the context's bound. The signal is left as it
+    /// is: the caller destroys it on success, or abandons it with what it covers.
+    fn await_signal(&self, completion: bindings::hsa_signal_t) -> Result<(), WaitFailure> {
         let awaited = await_below_one(
             self.wait_timeout,
             COMPLETION_SPIN_WINDOW,
@@ -568,17 +571,14 @@ impl RocmContext {
             },
             || self.timeouts.fault().is_some(),
         );
-        if awaited == Awaited::Completed {
-            return Ok(held);
+        match awaited {
+            Awaited::Completed => Ok(()),
+            Awaited::TimedOut => Err(WaitFailure::TimedOut),
+            Awaited::DeviceLost => Err(self
+                .timeouts
+                .fault()
+                .map_or(WaitFailure::TimedOut, WaitFailure::Lost)),
         }
-        self.timeouts.abandon(Abandoned {
-            signal: completion,
-            held,
-        });
-        Err(match self.timeouts.fault() {
-            Some(fault) if awaited == Awaited::DeviceLost => RocmError::DeviceLost(fault),
-            _ => RocmError::QueueWaitTimeout(self.wait_timeout.as_secs(), tag),
-        })
     }
 
     /// Dispatch a single kernel and wait on its completion signal. `kernarg` was built by
@@ -730,40 +730,31 @@ impl RocmContext {
                 header,
             },
         };
-        let physical_submissions =
-            match publication::publish_chunks(dispatches.len(), queue_size, &mut publisher) {
-                Ok(submissions) => submissions,
-                Err(error) => {
-                    self.timeouts.abandon(Abandoned {
-                        signal: completion,
-                        held: Held {
-                            dispatch_signals,
-                            ..Held::default()
-                        },
-                    });
-                    return Err(error);
-                }
-            };
-
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(PendingSubmission {
-                signal: completion,
-                held: Held {
-                    staging: None,
-                    kernels: dispatches
-                        .iter()
-                        .map(|(kernel, _, _, _)| kernel.clone())
-                        .collect(),
-                    kernargs: dispatches
-                        .iter()
-                        .map(|(_, kernarg, _, _)| kernarg.clone())
-                        .collect(),
-                    dispatch_signals,
-                },
-            });
-        Ok(physical_submissions)
+        let published = publication::publish_chunks(dispatches.len(), queue_size, &mut publisher);
+        let batch = PendingSubmission {
+            signal: completion,
+            held: Held {
+                staging: None,
+                kernels: dispatches
+                    .iter()
+                    .map(|(kernel, _, _, _)| kernel.clone())
+                    .collect(),
+                kernargs: dispatches
+                    .iter()
+                    .map(|(_, kernarg, _, _)| kernarg.clone())
+                    .collect(),
+                dispatch_signals,
+            },
+        };
+        match published {
+            Ok(physical_submissions) => {
+                self.lock_pending().push(batch);
+                Ok(physical_submissions)
+            }
+            // Earlier chunks may be running and read what the whole batch holds, so all of it is
+            // abandoned, and a loss reports all of it.
+            Err(failure) => Err(self.give_up(failure, "upload back-pressure", [batch.into()])),
+        }
     }
 
     /// Wait for every enqueued batch (the replays since the last completion) with one bounded wait
@@ -772,46 +763,28 @@ impl RocmContext {
     /// and the earlier batches' signals need no wait of their own. `tag` names the caller in a
     /// timeout.
     ///
-    /// On a timeout every pending batch moves to the leak list with the poison, like a lone timed-out
-    /// batch ([`Self::wait_completion_bounded`]).
+    /// When the wait gives up, every pending batch moves to the leak list with the poison, like a lone
+    /// batch of [`Self::wait_completion_bounded`], and only then is the error built.
     pub(crate) fn complete_pending(&self, tag: &'static str) -> Result<(), RocmError> {
-        let mut batches = std::mem::take(
-            &mut *self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let mut batches = std::mem::take(&mut *self.lock_pending());
         let Some(newest) = batches.pop() else {
             return Ok(());
         };
         self.batch_waits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let newest_signal = newest.signal;
-        match self.wait_completion_unreleased(newest_signal, tag, newest.held) {
-            Ok(newest_held) => {
-                // The newest batch completed behind a barrier, so every earlier packet completed and
-                // nothing uses any of these signals once their times are read.
-                let mut result = Ok(());
-                for (signal, held) in batches
-                    .into_iter()
-                    .map(|batch| (batch.signal, batch.held))
-                    .chain([(newest_signal, newest_held)])
-                {
-                    let released = self.release_completed_batch(signal, &held);
-                    result = result.and(released);
-                }
-                result
-            }
-            Err(error) => {
-                for earlier in batches {
-                    self.timeouts.abandon(Abandoned {
-                        signal: earlier.signal,
-                        held: earlier.held,
-                    });
-                }
-                Err(error)
-            }
+        let waited = self.await_signal(newest.signal);
+        let batches = batches.into_iter().chain([newest]);
+        if let Err(failure) = waited {
+            return Err(self.give_up(failure, tag, batches.map(Abandoned::from)));
         }
+        // The newest batch completed behind a barrier, so every earlier packet completed and
+        // nothing uses any of these signals once their times are read.
+        let mut result = Ok(());
+        for batch in batches {
+            let released = self.release_completed_batch(batch.signal, &batch.held);
+            result = result.and(released);
+        }
+        result
     }
 
     fn create_signal(&self) -> Result<bindings::hsa_signal_t, RocmError> {
@@ -957,6 +930,11 @@ impl KernelHandle {
         self.module.kernel_object
     }
 
+    /// The kernel symbol the module was loaded for.
+    pub(crate) fn symbol(&self) -> &str {
+        &self.module.kernel_symbol
+    }
+
     /// The kernarg buffer's required byte capacity.
     pub fn kernarg_size(&self) -> u32 {
         self.module.kernarg_size
@@ -986,14 +964,17 @@ impl KernelHandle {
 ///
 /// ```compile_fail,E0451
 /// fn forge(kernarg: poot_rocm_runtime::RocmBuffer) -> poot_rocm_runtime::BoundKernarg {
-///     poot_rocm_runtime::BoundKernarg { kernarg, buffers: Vec::new().into() }
+///     poot_rocm_runtime::BoundKernarg { kernarg, buffers: Vec::new().into(), written: Vec::new().into() }
 /// }
 /// ```
 #[derive(Clone)]
 pub struct BoundKernarg {
     kernarg: RocmBuffer,
-    /// Held, never read: keeps each bound allocation alive for the kernarg's lifetime.
+    /// Keeps each bound allocation alive for the kernarg's lifetime; read only to report a lost device
+    /// ([`crate::InFlightReport`]).
     buffers: Arc<[RocmBuffer]>,
+    /// The bytes written into the head of `kernarg`, which a lost device's report compares it with.
+    written: Arc<[u8]>,
 }
 
 impl std::fmt::Debug for BoundKernarg {
@@ -1011,6 +992,14 @@ impl std::fmt::Debug for BoundKernarg {
 impl BoundKernarg {
     pub(crate) fn kernarg(&self) -> &RocmBuffer {
         &self.kernarg
+    }
+
+    pub(crate) fn buffers(&self) -> &[RocmBuffer] {
+        &self.buffers
+    }
+
+    pub(crate) fn written(&self) -> &[u8] {
+        &self.written
     }
 }
 
@@ -1112,6 +1101,7 @@ impl RocmContext {
         Ok(BoundKernarg {
             kernarg,
             buffers: buffers.iter().map(|bound| bound.buffer.clone()).collect(),
+            written: bytes.into(),
         })
     }
 }

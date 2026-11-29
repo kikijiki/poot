@@ -14,7 +14,7 @@ use poot_graph_plan::staged::{
     DeviceId, DevicePlacement, ExpertPlacement, Partition, StagedProgram, TargetSet, compile_staged,
 };
 use poot_graph_plan::test_support::compile_single;
-use poot_graph_plan::{CollectiveKind, CompileLimits, CompileOptions, LoraPlan, Target};
+use poot_graph_plan::{CompileLimits, CompileOptions, LoraPlan, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
 use poot_target::Backend;
@@ -239,7 +239,9 @@ fn a_qwen2_pipeline_on_two_ptx_devices_places_each_layers_weights_on_its_stage()
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         )
     };
-    let targets = TargetSet::new(vec![ptx(0), ptx(1)]).expect("distinct devices");
+    let targets = TargetSet::new(vec![ptx(0), ptx(1)])
+        .expect("distinct devices")
+        .with_peer_copies();
     let graph = qwen2_decode(LAYERS);
     let program = compile_staged(
         &graph,
@@ -296,13 +298,8 @@ fn a_qwen2_pipeline_on_two_ptx_devices_places_each_layers_weights_on_its_stage()
 
     assert!(program.links().is_empty(), "no hop stays on one device");
     assert!(!program.transfers().is_empty(), "the cut crosses values");
-    assert_eq!(program.comm().rows.len(), program.transfers().len());
     for transfer in program.transfers() {
         assert_eq!((transfer.from, transfer.to), (stages[0].0, stages[1].0));
-    }
-    for row in &program.comm().rows {
-        assert_eq!(row.kind, CollectiveKind::PointToPoint);
-        assert_eq!(row.participants, [DeviceId(0), DeviceId(1)]);
     }
 }
 
@@ -332,7 +329,9 @@ fn adapted_input(
                 (0..numel).map(|row| i32::from(row == 0)).collect(),
             ))
         }
-        poot_graph_ir::Storage::Computed(payload) => Value::from(payload.tensor()),
+        poot_graph_ir::Storage::Computed(payload) => {
+            Value::from(payload.tensor().expect("a typed constant is exact"))
+        }
         poot_graph_ir::Storage::Const => {
             let name = meta.name().unwrap();
             let seed = name

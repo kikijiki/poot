@@ -4,7 +4,9 @@
 //!
 //! Every row drives the production `compile`.
 
-use poot_graph_ir::{BinOp, BoundaryId, Builder, Graph, Outputs, Slot, StateRole, TensorType};
+use poot_graph_ir::{
+    BoundaryId, Builder, ElementwiseBinOp, Graph, Outputs, Slot, StateRole, TensorType,
+};
 use poot_graph_plan::{
     CompileError, CompileLimits, CompileOptions, PlanError, Program, StorageGap, Target, compile,
 };
@@ -101,7 +103,7 @@ fn a_dense_i8_slot_is_refused_by_compile() {
             TensorType::new(vec![4], DType::I8),
         )
         .unwrap();
-    let out = b.binary(BinOp::Add, x, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let codes = codes.id();
     let g = b.finish(out).unwrap();
     for target in targets() {
@@ -159,7 +161,7 @@ fn a_storage_only_dtype_is_a_typed_refusal_not_a_panic() {
             let b = Builder::for_tests();
             let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
             let u = b.constant("u", TensorType::new(vec![4], dtype)).unwrap();
-            let y = b.binary(BinOp::Add, x, x).unwrap();
+            let y = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
             let u = u.id();
             (b.finish(y).unwrap(), u)
         };

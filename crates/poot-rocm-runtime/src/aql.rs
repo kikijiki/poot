@@ -1,4 +1,5 @@
-use crate::{BoundKernarg, KernelHandle, RocmContext, RocmError, bindings, publication};
+use crate::context::WaitFailure;
+use crate::{BoundKernarg, KernelHandle, RocmContext, bindings, publication};
 use std::ffi::c_void;
 
 /// Header value a body write leaves in the slot until the reverse header-publication step
@@ -149,7 +150,9 @@ pub(crate) struct LiveAqlChunkSink<'a> {
 }
 
 impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
-    type Error = RocmError;
+    /// Only the queue-space wait can fail: it says why, and the caller, which holds the batch,
+    /// abandons it before building the error.
+    type Error = WaitFailure;
 
     fn reserve(&mut self, packet_count: usize) -> Result<u64, Self::Error> {
         // SAFETY: `context.queue` is the context's live queue (a `RocmContext` invariant).
@@ -179,11 +182,11 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
                 return Ok(());
             }
             if let Some(fault) = self.context.timeouts.fault() {
-                return Err(RocmError::DeviceLost(fault));
+                return Err(WaitFailure::Lost(fault));
             }
             spins = spins.wrapping_add(1);
             if spins & 0xFFFF == 0 && start.elapsed().as_secs() >= timeout {
-                return Err(RocmError::QueueWaitTimeout(timeout, "upload back-pressure"));
+                return Err(WaitFailure::TimedOut);
             }
             std::thread::yield_now();
         }

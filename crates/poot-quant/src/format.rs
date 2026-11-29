@@ -34,10 +34,10 @@
 //!
 //! ## Two storage shapes
 //!
-//! - [`Storage::Blocks`] (GGUF): one byte buffer of self-contained blocks along K. A block holds
+//! - [`OperandStorage::Blocks`] (GGUF): one byte buffer of self-contained blocks along K. A block holds
 //!   [`BlockLayout::values`] consecutive K values in [`BlockLayout::bytes`] bytes; every operand is a
 //!   [`Field`] inside the block.
-//! - [`Storage::Planar`] (safetensors): one source tensor per operand role ([`PlanarOperand`]).
+//! - [`OperandStorage::Planar`] (safetensors): one source tensor per operand role ([`PlanarOperand`]).
 //!
 //! ## Fields inside a block: bit layouts
 //!
@@ -56,7 +56,7 @@
 //! `first` to where the next begins, so a block whose elements are not one mixed-radix walk through its bits
 //! is stated as the stretches that each are. `TQ1_0` packs 160 of its 256 trits five to a byte over 32 bytes
 //! of `qs`, 80 five to a byte over the next 16, and the last 16 four to a byte over `qh`: three segments, each
-//! with its own digits. The lattice's lane map ([`crate::families::lattice::LaneMap`]) is the same kind of map
+//! with its own digits. The lattice's lane map ([`crate::families::lattice::LatticeLaneMap`]) is the same kind of map
 //! from an element to the trit of its byte.
 //!
 //! ## Super-blocks with packed 6-bit sub-scales and mins
@@ -115,7 +115,7 @@
 //!
 //! ## GPTQ and AWQ
 //!
-//! Both are [`Storage::Planar`]: `qweight`, `qzeros` and `scales` are three source tensors with the
+//! Both are [`OperandStorage::Planar`]: `qweight`, `qzeros` and `scales` are three source tensors with the
 //! roles `Codes`, `Zero` and `Scale`. A [`PlanarOperand`] states the element grid (how many logical
 //! values share one stored element along `[out, K]`), the sub-byte [`Packing`] (values per word, the
 //! packed axis and the lane order, [`LaneOrder::Awq`] for AWQ's `[0, 4, 1, 5, 2, 6, 3, 7]`) and the
@@ -772,7 +772,7 @@ pub struct PlanarLayout {
 
 /// Where a format's operands are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Storage {
+pub enum OperandStorage {
     /// One GGUF buffer holding every block, each carrying all of its operand fields.
     Blocks(BlockLayout),
     /// One safetensors tensor per operand role.
@@ -785,7 +785,7 @@ pub struct FormatDescriptor {
     /// The format this descriptor describes.
     pub format: WeightFormat,
     /// Where the format's operands are stored.
-    pub storage: Storage,
+    pub storage: OperandStorage,
     /// How the `Codes` operand becomes the value the scale multiplies.
     pub value: ValueMap,
     /// Whether the min term is added or subtracted; `None` when the format has no `Min` operand.
@@ -797,8 +797,8 @@ impl FormatDescriptor {
     /// (F32, F16, BF16): derived from the layout, never a restated list of formats.
     pub fn has_scale(&self) -> bool {
         match self.storage {
-            Storage::Blocks(layout) => layout.field(OperandRole::Scale).is_some(),
-            Storage::Planar(layout) => layout
+            OperandStorage::Blocks(layout) => layout.field(OperandRole::Scale).is_some(),
+            OperandStorage::Planar(layout) => layout
                 .operands
                 .iter()
                 .any(|operand| operand.role == PlanarRole::Scale),

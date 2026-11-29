@@ -6,7 +6,7 @@ use super::*;
 
 use poot_executor::StepInputs;
 use poot_graph_ir::analysis::{Tier2Class, dispatch_count};
-use poot_graph_ir::op::{BinOp, ContractionHead, UnOp};
+use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_ir::types::Scalar;
 use poot_graph_plan::{CompileOptions, compile};
 use poot_quant::StoredBytes;
@@ -21,12 +21,12 @@ fn epilogue_chain(
     bias: poot_graph_ir::Traced,
     residual: poot_graph_ir::Traced,
 ) -> poot_graph_ir::Traced {
-    let biased = b.binary(BinOp::Add, head, bias).unwrap();
-    let activated = b.unary(UnOp::Tanh, biased).unwrap();
+    let biased = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
+    let activated = b.unary(ElementwiseUnOp::Tanh, biased).unwrap();
     let scaled = b
-        .binary_scalar(BinOp::Mul, activated, Scalar::F32(0.5))
+        .binary_scalar(ElementwiseBinOp::Mul, activated, Scalar::F32(0.5))
         .unwrap();
-    b.binary(BinOp::Add, scaled, residual).unwrap()
+    b.binary(ElementwiseBinOp::Add, scaled, residual).unwrap()
 }
 
 /// A deterministic fill in `[-0.5, 0.5)` with no zero element, so a dropped input changes every output.
@@ -388,7 +388,7 @@ fn a_narrow_head_is_refused_by_name_on_wgpu() {
         .constant("residual", TensorType::new(vec![1, 1], DType::BF16))
         .unwrap();
     let out = b
-        .binary(BinOp::Add, b.matmul(a, w).unwrap(), residual)
+        .binary(ElementwiseBinOp::Add, b.matmul(a, w).unwrap(), residual)
         .unwrap();
     let g = b.finish(out).unwrap();
     let Err(error) = poot_graph_plan::compile(

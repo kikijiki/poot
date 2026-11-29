@@ -31,7 +31,9 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use poot_graph_ir::op::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
-use poot_graph_ir::{BinOp, Builder, OpKind, Operand, RedOp, StateRole, TensorType, UnOp};
+use poot_graph_ir::{
+    Atom, Builder, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp, StateRole, TensorType,
+};
 
 use crate::observer::EvalObserver;
 use crate::ops;
@@ -207,7 +209,7 @@ fn unary_admits_f32_and_i32_word_forms() {
     // F32 arithmetic unary (Neg): admitted for every arithmetic dtype, not just F32.
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![3])).unwrap();
-    let y = b.unary(UnOp::Neg, x).unwrap();
+    let y = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     let g = b.finish(y).unwrap();
     let inputs = dense_inputs([(x.id(), HostTensor::f32(vec![3], vec![1.0, -2.0, 0.0]))]);
     let out = eval_every_combination("unary f32 neg", &g, &inputs).unwrap();
@@ -220,7 +222,7 @@ fn unary_admits_f32_and_i32_word_forms() {
     // I32 word unary (Not): admitted only for I32, and only Not.
     let b = Builder::for_tests();
     let x = graph_fixtures::i32_constant(&b, "x", vec![2]).unwrap();
-    let y = b.unary(UnOp::Not, x).unwrap();
+    let y = b.unary(ElementwiseUnOp::Not, x).unwrap();
     let g = b.finish(y).unwrap();
     let inputs = dense_inputs([(x.id(), HostTensor::i32(vec![2], vec![0, -1]))]);
     let out = eval_every_combination("unary i32 not", &g, &inputs).unwrap();
@@ -236,7 +238,7 @@ fn binary_admits_f32_arithmetic_and_i32_word_forms() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![2])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![2])).unwrap();
-    let z = b.binary(BinOp::Add, x, y).unwrap();
+    let z = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let g = b.finish(z).unwrap();
     let inputs = dense_inputs([
         (x.id(), HostTensor::f32(vec![2], vec![1.0, 2.0])),
@@ -250,9 +252,9 @@ fn binary_admits_f32_arithmetic_and_i32_word_forms() {
 
     // I32 word binary, including the unsigned-only forms `infer` admits exclusively for I32.
     for (op, a, bb, want) in [
-        (BinOp::Add, [1, -1], [1, 1], [2, 0]),
-        (BinOp::GeU, [-1, 1], [1, -1], [1, 0]),
-        (BinOp::RemU, [7, -7], [3, 3], [1, 0]),
+        (ElementwiseBinOp::Add, [1, -1], [1, 1], [2, 0]),
+        (ElementwiseBinOp::GeU, [-1, 1], [1, -1], [1, 0]),
+        (ElementwiseBinOp::RemU, [7, -7], [3, 3], [1, 0]),
     ] {
         let b = Builder::for_tests();
         let x = graph_fixtures::i32_constant(&b, "x", vec![2]).unwrap();
@@ -444,7 +446,7 @@ fn matmul_contraction_epilogue_indexed_matmul_evaluate() {
                 region: FusedRegion {
                     n_inputs: 2,
                     steps: vec![FusedStep {
-                        op: FusedOp::Binary(BinOp::Add),
+                        op: FusedOp::Binary(ElementwiseBinOp::Add),
                         inputs: vec![
                             FusedOperand::Local(LocalId::new(0)),
                             FusedOperand::Local(LocalId::new(1)),
@@ -455,9 +457,9 @@ fn matmul_contraction_epilogue_indexed_matmul_evaluate() {
                 },
             },
             vec![
-                Operand::Value(a.id()),
-                Operand::Value(w.id()),
-                Operand::Value(bias.id()),
+                Atom::Value(a.id()),
+                Atom::Value(w.id()),
+                Atom::Value(bias.id()),
             ],
         )
         .expect("stage ContractionEpilogue");

@@ -820,7 +820,7 @@ fn check_columns(
             id,
             key: key.clone(),
         };
-        let poot_quant::format::Storage::Blocks(layout) =
+        let poot_quant::format::OperandStorage::Blocks(layout) =
             payload.weight().format().descriptor().storage
         else {
             return Err(planar());
@@ -866,8 +866,8 @@ fn column_cut(
     let shape = entry.shape();
     let layout = match entry {
         WeightEntry::Packed(payload) => match payload.weight().format().descriptor().storage {
-            poot_quant::format::Storage::Blocks(layout) => Some(layout),
-            poot_quant::format::Storage::Planar(_) => None,
+            poot_quant::format::OperandStorage::Blocks(layout) => Some(layout),
+            poot_quant::format::OperandStorage::Planar(_) => None,
         },
         WeightEntry::Dense(_) => None,
     };

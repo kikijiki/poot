@@ -2,7 +2,7 @@
 //! targets, plus AMDGPU and AIE core (the `AieCore` branches are live: `poot-npu` compiles every
 //! tile body of an XDNA2 region through them, POOT-641). One target-branched walk: the block/statement/operand/binop logic is
 //! shared; the leaves that differ (usize width, buffer access, thread-id intrinsics, the length source, the
-//! signature, the footer) branch on `Target`. Alloca-form + plain branches throughout (llc's mem2reg/SROA does
+//! signature, the footer) branch on `CodegenTarget`. Alloca-form + plain branches throughout (llc's mem2reg/SROA does
 //! SSA construction and phi insertion); only SPIR-V resource handles stay SSA-direct in the entry block,
 //! because Vulkan's Logical addressing cannot store opaque handle types.
 
@@ -13,18 +13,18 @@ use poot_kernel_ir::{
     MemoryScope, Operand, Place, ProjectionElem, Rvalue, Statement, Terminator, Ty,
 };
 
-use crate::{EmitError, Target};
+use crate::{CodegenTarget, EmitError};
 
 /// Body -> target-shaped textual LLVM IR. A `Rvalue::BinaryOpNoContract` is marked in the IR itself, per
 /// target (see `Emitter::emit_binop_no_contract`), so the text alone carries every marker `compile_with`'s
 /// post-processing needs.
-pub fn emit_llvm_ir(body: &Body, target: Target) -> Result<String, EmitError> {
+pub fn emit_llvm_ir(body: &Body, target: CodegenTarget) -> Result<String, EmitError> {
     // Every stage below indexes locals, blocks and workgroup arrays directly; a malformed body must be rejected
     // as a typed error first, not panic or reach llc.
     body.verify()?;
     // A planner-narrowed body (POOT-1405) lowers its `usize` as i32 on NVPTX, where the native index is i64;
     // SPIR-V and the AIE core already index in 32 bits. AMDGPU has no narrowed lowering
-    // (`Capability::narrow_index`).
+    // (`CodegenSupport::narrow_index`).
     if matches!(body.index_width, poot_kernel_ir::IndexWidth::U32(_))
         && self::core::usize_llty_of(target) == "i64"
         && !crate::capability(target).narrow_index
@@ -44,7 +44,7 @@ pub fn emit_llvm_ir(body: &Body, target: Target) -> Result<String, EmitError> {
     // nested-selection RADV landmine). NVPTX and AIE-core tolerate arbitrary CFG and keep a real device
     // trap, so neither pass runs for them.
     let mut error_accum = None;
-    if target == Target::SpirvVulkan {
+    if target == CodegenTarget::SpirvVulkan {
         error_accum = crate::debranch::debranch_traps_for_spirv(&mut structured);
         crate::structurize::structurize(&mut structured).map_err(EmitError::Structurize)?;
     }
@@ -55,7 +55,7 @@ pub fn emit_llvm_ir(body: &Body, target: Target) -> Result<String, EmitError> {
 
 struct Emitter<'a> {
     body: &'a Body,
-    target: Target,
+    target: CodegenTarget,
     out: String,
     tmp: usize,
     /// declare lines to emit in the footer (deduplicated, sorted).
@@ -85,7 +85,7 @@ mod targets;
 mod value;
 mod wmma;
 
-/// The first instruction of every [`Target::AieCore`] body: set the core's rounding mode, the control
+/// The first instruction of every [`CodegenTarget::AieCore`] body: set the core's rounding mode, the control
 /// register `crRnd` (1), to round to nearest, ties to even (`rnd_conv_even`, 12). Every float-to-BF16
 /// conversion on the core, vector or scalar (`fptrunc`), rounds as that register says, and LLVM's `fptrunc`
 /// means nearest even. The register is not the body's to rely on: it is `floor` on a fresh hardware context

@@ -15,7 +15,7 @@ pub(crate) mod gguf;
 
 /// Where a role's tensor sits in the checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
+pub enum TensorSource {
     /// A model-level tensor, by its checkpoint name.
     Tensor(&'static str),
     /// A model-level linear projection with stem `s`: stored dense as `{s}.weight`, or packed under
@@ -29,7 +29,7 @@ pub enum Source {
         suffix: &'static str,
     },
     /// A per-layer linear projection with stem `{prefix}{layer}{stem}`, dense or packed as
-    /// [`Source::Linear`].
+    /// [`TensorSource::Linear`].
     LayerLinear {
         /// The text before the layer index.
         prefix: &'static str,
@@ -50,7 +50,7 @@ pub enum Source {
     /// back in the half-split order (all first halves, then all second halves): llama.cpp's Q/K layout for
     /// its interleaved RoPE, which the model traces as the half-split rotation. Needs
     /// [`FusedDims::head_dim`].
-    PairedHeads(&'static Source),
+    PairedHeads(&'static TensorSource),
 }
 
 /// Which rows of a fused projection a role reads, in the fused tensor's row order.
@@ -77,7 +77,7 @@ pub struct FusedDims {
     pub kv: usize,
     /// Rows of the gate (and of the up) projection.
     pub inter: usize,
-    /// Rows per attention head, for the rows a [`Source::PairedHeads`] reads.
+    /// Rows per attention head, for the rows a [`TensorSource::PairedHeads`] reads.
     pub head_dim: usize,
 }
 
@@ -121,7 +121,7 @@ pub struct NameRow {
     /// The typed role this row maps.
     pub role: WeightRole,
     /// Where the role's tensor sits in the checkpoint.
-    pub source: Source,
+    pub source: TensorSource,
     /// Whether the checkpoint must carry it.
     pub presence: Presence,
 }
@@ -129,15 +129,15 @@ pub struct NameRow {
 impl NameRow {
     fn is_per_layer(&self) -> bool {
         match self.source {
-            Source::LayerTensor { .. } | Source::LayerLinear { .. } | Source::LayerFused { .. } => {
-                true
-            }
-            Source::PairedHeads(inner) => NameRow {
+            TensorSource::LayerTensor { .. }
+            | TensorSource::LayerLinear { .. }
+            | TensorSource::LayerFused { .. } => true,
+            TensorSource::PairedHeads(inner) => NameRow {
                 source: *inner,
                 ..*self
             }
             .is_per_layer(),
-            Source::Tensor(_) | Source::Linear(_) => false,
+            TensorSource::Tensor(_) | TensorSource::Linear(_) => false,
         }
     }
 
@@ -145,15 +145,16 @@ impl NameRow {
     fn candidates(&self, layer: Option<usize>) -> Vec<String> {
         let l = layer.map(|l| l.to_string()).unwrap_or_default();
         match self.source {
-            Source::PairedHeads(inner) => NameRow {
+            TensorSource::PairedHeads(inner) => NameRow {
                 source: *inner,
                 ..*self
             }
             .candidates(layer),
-            Source::Tensor(name) => vec![name.to_string()],
-            Source::Linear(stem) => vec![format!("{stem}.weight"), stem.to_string()],
-            Source::LayerTensor { prefix, suffix } => vec![format!("{prefix}{l}{suffix}")],
-            Source::LayerLinear { prefix, stem } | Source::LayerFused { prefix, stem, .. } => {
+            TensorSource::Tensor(name) => vec![name.to_string()],
+            TensorSource::Linear(stem) => vec![format!("{stem}.weight"), stem.to_string()],
+            TensorSource::LayerTensor { prefix, suffix } => vec![format!("{prefix}{l}{suffix}")],
+            TensorSource::LayerLinear { prefix, stem }
+            | TensorSource::LayerFused { prefix, stem, .. } => {
                 vec![
                     format!("{prefix}{l}{stem}.weight"),
                     format!("{prefix}{l}{stem}"),
@@ -168,7 +169,7 @@ const LAYERS: &str = "model.layers.";
 pub(crate) const fn layer_linear(role: WeightRole, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: LAYERS,
             stem,
         },
@@ -183,7 +184,7 @@ pub(crate) const fn layer_tensor(
 ) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor {
+        source: TensorSource::LayerTensor {
             prefix: LAYERS,
             suffix,
         },
@@ -197,17 +198,17 @@ pub(crate) const fn layer_tensor(
 pub(crate) const HF_BASE: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("model.embed_tokens.weight"),
+        source: TensorSource::Tensor("model.embed_tokens.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("model.norm.weight"),
+        source: TensorSource::Tensor("model.norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("lm_head"),
+        source: TensorSource::Linear("lm_head"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     layer_linear(WeightRole::Attn(AttnRole::Q), ".self_attn.q_proj"),
@@ -268,7 +269,7 @@ pub(crate) const HF_SANDWICH_NORMS: &[NameRow] = &[
 const fn layer_fused(role: WeightRole, stem: &'static str, part: FusedPart) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerFused {
+        source: TensorSource::LayerFused {
             prefix: LAYERS,
             stem,
             part,
@@ -720,11 +721,11 @@ fn build_map(
                 }
             };
             let view = match row.source {
-                Source::LayerFused { part, .. } => WeightView::RowRange {
+                TensorSource::LayerFused { part, .. } => WeightView::RowRange {
                     key,
                     rows: fused.rows(part),
                 },
-                Source::PairedHeads(_) => {
+                TensorSource::PairedHeads(_) => {
                     let rows = store.get(key.as_str()).map_or(0, |entry| entry.shape()[0]);
                     let order =
                         half_split_order(rows, fused.head_dim).ok_or(WeightMapError::HeadRows {

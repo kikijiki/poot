@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{BinOp, FusedOp, LocalId, OpKind, RowStep, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, FusedOp, LocalId, OpKind, RowStep};
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, Graph, ValueId};
@@ -96,7 +96,7 @@ fn a_norm_scale_cast_folds_into_the_row_region_and_evaluates_identically() {
     assert!(
         row.inputs
             .iter()
-            .any(|input| matches!(input, poot_graph_ir::Operand::Value(v) if og.aval(*v).dtype == DType::BF16)),
+            .any(|input| matches!(input, poot_graph_ir::Atom::Value(v) if og.aval(*v).dtype == DType::BF16)),
         "the region reads the BF16 weight itself"
     );
     assert!(
@@ -135,7 +135,7 @@ fn a_bias_cast_folds_into_the_contraction_epilogue_and_evaluates_identically() {
     let bias = b
         .broadcast(b.cast(bias, DType::F32).unwrap(), vec![1, 1, n])
         .unwrap();
-    let out = b.binary(BinOp::Add, y, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, y, bias).unwrap();
     let (xi, wi) = (x.id(), w.id());
     let g = b.finish(out).unwrap();
     let bias_const = g
@@ -155,7 +155,7 @@ fn a_bias_cast_folds_into_the_contraction_epilogue_and_evaluates_identically() {
         epilogue
             .inputs
             .iter()
-            .any(|input| matches!(input, poot_graph_ir::Operand::Value(v) if *v == bias_const)),
+            .any(|input| matches!(input, poot_graph_ir::Atom::Value(v) if *v == bias_const)),
         "the epilogue reads the BF16 bias itself"
     );
     assert!((1..region.n_inputs).any(|input| region.widens_input(LocalId::new(input))));
@@ -189,7 +189,7 @@ fn a_cast_nothing_else_may_see_stays_a_cast() {
     let other = b
         .cast(b.reshape(w, vec![1, 1, n]).unwrap(), DType::F32)
         .unwrap();
-    let out = b.binary(BinOp::Add, normed, other).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, normed, other).unwrap();
     let g = b.finish(out).unwrap();
     let og = compiled(&g).unwrap();
     assert_eq!(casts(&og), 2, "a const with a second reader folds nothing");
@@ -203,7 +203,11 @@ fn a_cast_nothing_else_may_see_stays_a_cast() {
     let scale = b.cast(w, DType::F32).unwrap();
     let normed = rmsnorm(&b, x, scale, 1e-6).unwrap();
     let out = b
-        .binary(BinOp::Add, normed, b.reshape(scale, vec![1, 1, n]).unwrap())
+        .binary(
+            ElementwiseBinOp::Add,
+            normed,
+            b.reshape(scale, vec![1, 1, n]).unwrap(),
+        )
         .unwrap();
     let g = b.finish(out).unwrap();
     let og = compiled(&g).unwrap();
@@ -219,7 +223,11 @@ fn a_cast_nothing_else_may_see_stays_a_cast() {
         .broadcast(b.cast(w, DType::F32).unwrap(), vec![1, 1, n])
         .unwrap();
     let out = b
-        .binary(BinOp::Add, b.unary(UnOp::Neg, x).unwrap(), widened)
+        .binary(
+            ElementwiseBinOp::Add,
+            b.unary(ElementwiseUnOp::Neg, x).unwrap(),
+            widened,
+        )
         .unwrap();
     let g = b.finish(out).unwrap();
     let og = compiled(&g).unwrap();

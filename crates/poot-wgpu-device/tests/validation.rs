@@ -11,8 +11,8 @@ use poot_eval::{EvalError, EvalOptions, Value};
 use poot_executor::{Device, ExecError, Executor, NoSync, StepInputs};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{
-    BinOp, Builder, ExecutionValidationFailure, Graph, Scalar, Slot, SlotKey, StateRole,
-    TensorType, Traced, UnOp, ValidationId, ValidationPacketError, ValueId,
+    Builder, ElementwiseBinOp, ElementwiseUnOp, ExecutionValidationFailure, Graph, Scalar, Slot,
+    SlotKey, StateRole, TensorType, Traced, ValidationId, ValidationPacketError, ValueId,
 };
 use poot_graph_plan::{
     CompileError, CompileOptions, PlanError, Target, device_validation::DeviceWitnessRejection,
@@ -152,17 +152,19 @@ fn contract_failure<T>(result: Result<T, ExecError>) -> ExecutionValidationFailu
 /// `1 - Ge(v, -MAX) * Ge(-v, -MAX)` per lane: 1 for NaN and both infinities, else 0.
 fn nonfinite_flags(b: &Builder, v: Traced) -> Traced {
     let not_below = b
-        .binary_scalar(BinOp::Ge, v, Scalar::F32(-f32::MAX))
+        .binary_scalar(ElementwiseBinOp::Ge, v, Scalar::F32(-f32::MAX))
         .unwrap();
-    let negated = b.unary(UnOp::Neg, v).unwrap();
+    let negated = b.unary(ElementwiseUnOp::Neg, v).unwrap();
     let not_above = b
-        .binary_scalar(BinOp::Ge, negated, Scalar::F32(-f32::MAX))
+        .binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(-f32::MAX))
         .unwrap();
-    let finite = b.binary(BinOp::Mul, not_below, not_above).unwrap();
+    let finite = b
+        .binary(ElementwiseBinOp::Mul, not_below, not_above)
+        .unwrap();
     let flipped = b
-        .binary_scalar(BinOp::Mul, finite, Scalar::F32(-1.0))
+        .binary_scalar(ElementwiseBinOp::Mul, finite, Scalar::F32(-1.0))
         .unwrap();
-    b.binary_scalar(BinOp::Add, flipped, Scalar::F32(1.0))
+    b.binary_scalar(ElementwiseBinOp::Add, flipped, Scalar::F32(1.0))
         .unwrap()
 }
 
@@ -206,17 +208,19 @@ fn wgpu_validation_ge_ieee_edges_match_cpu() {
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![8]))
         .unwrap();
     let flags = nonfinite_flags(&b, x);
-    let ordered = b.binary(BinOp::Ge, x, x).unwrap();
+    let ordered = b.binary(ElementwiseBinOp::Ge, x, x).unwrap();
     let unordered = b
-        .binary_scalar(BinOp::Mul, ordered, Scalar::F32(-1.0))
+        .binary_scalar(ElementwiseBinOp::Mul, ordered, Scalar::F32(-1.0))
         .unwrap();
     let unordered = b
-        .binary_scalar(BinOp::Add, unordered, Scalar::F32(1.0))
+        .binary_scalar(ElementwiseBinOp::Add, unordered, Scalar::F32(1.0))
         .unwrap();
     let both = b.concat(0, &[flags, unordered]).unwrap();
     // The first witness always passes and exposes nothing; the primary output carries every flag lane so
     // the device comparison results are checked bit for bit against the CPU oracle.
-    let silent = b.binary_scalar(BinOp::Mul, both, Scalar::F32(0.0)).unwrap();
+    let silent = b
+        .binary_scalar(ElementwiseBinOp::Mul, both, Scalar::F32(0.0))
+        .unwrap();
     let passing = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         both,
@@ -258,12 +262,12 @@ fn wgpu_validation_ge_ieee_edges_match_cpu() {
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![8]))
         .unwrap();
-    let ordered = b.binary(BinOp::Ge, x, x).unwrap();
+    let ordered = b.binary(ElementwiseBinOp::Ge, x, x).unwrap();
     let unordered = b
-        .binary_scalar(BinOp::Mul, ordered, Scalar::F32(-1.0))
+        .binary_scalar(ElementwiseBinOp::Mul, ordered, Scalar::F32(-1.0))
         .unwrap();
     let unordered = b
-        .binary_scalar(BinOp::Add, unordered, Scalar::F32(1.0))
+        .binary_scalar(ElementwiseBinOp::Add, unordered, Scalar::F32(1.0))
         .unwrap();
     let failing = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
@@ -297,12 +301,14 @@ fn wgpu_validation_view_source_is_materialized() {
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![2, 4]))
         .unwrap();
-    let y = b.binary(BinOp::Mul, x, x).unwrap();
+    let y = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
     let flags = nonfinite_flags(&b, y);
     // Without a witness this transpose would be a strided view of `flags`: its only consumer is a
     // two-value Binary.
     let transposed = b.transpose(flags, vec![1, 0]).unwrap();
-    let output = b.binary(BinOp::Add, transposed, transposed).unwrap();
+    let output = b
+        .binary(ElementwiseBinOp::Add, transposed, transposed)
+        .unwrap();
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         output,
@@ -353,11 +359,13 @@ fn wgpu_validation_prefill_refuses_noncanonical_witness_at_compile_staged() {
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![4]))
         .unwrap();
-    let state_out = b.binary(BinOp::Add, state_in, x).unwrap();
+    let state_out = b.binary(ElementwiseBinOp::Add, state_in, x).unwrap();
     let output = b
-        .binary_scalar(BinOp::Mul, state_out, Scalar::F32(2.0))
+        .binary_scalar(ElementwiseBinOp::Mul, state_out, Scalar::F32(2.0))
         .unwrap();
-    let noncanonical = b.binary(BinOp::Sub, state_out, state_out).unwrap();
+    let noncanonical = b
+        .binary(ElementwiseBinOp::Sub, state_out, state_out)
+        .unwrap();
     let rejected = poot_graph_ir::test_support::graph_fixtures::finish_with_state_and_validations(
         b,
         output,
@@ -436,9 +444,9 @@ fn wgpu_validation_prefill_rejects_a_failing_witness() {
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![4]))
         .unwrap();
-    let state_out = b.binary(BinOp::Add, state_in, x).unwrap();
+    let state_out = b.binary(ElementwiseBinOp::Add, state_in, x).unwrap();
     let output = b
-        .binary_scalar(BinOp::Mul, state_out, Scalar::F32(2.0))
+        .binary_scalar(ElementwiseBinOp::Mul, state_out, Scalar::F32(2.0))
         .unwrap();
     let witness = nonfinite_flags(&b, state_out);
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_state_and_validations(
@@ -518,7 +526,7 @@ fn wgpu_validation_plan_uses_prepared_graph_ids() {
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![8]))
         .unwrap();
-    let y = b.binary(BinOp::Mul, x, x).unwrap();
+    let y = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
     let primary = nonfinite_flags(&b, y);
     // A structurally identical witness: CSE remaps it onto the primary flags, so its original producer
     // equations do not exist in the graph the executor runs.

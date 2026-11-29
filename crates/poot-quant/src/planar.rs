@@ -2,7 +2,7 @@
 
 use crate::format::{
     Axis, Extent, FieldEncoding, FloatFormat, FormatDescriptor, GroupMap, LaneOrder, Major,
-    Packing, PlanarLayout, PlanarOperand, PlanarRole, ScaleEncoding, Storage, ValueMap,
+    OperandStorage, Packing, PlanarLayout, PlanarOperand, PlanarRole, ScaleEncoding, ValueMap,
     WeightFormat,
 };
 
@@ -37,7 +37,7 @@ macro_rules! e4m3 {
     ($format:expr, $scale:expr, $grid:expr) => {
         FormatDescriptor {
             format: $format,
-            storage: Storage::Planar(PlanarLayout {
+            storage: OperandStorage::Planar(PlanarLayout {
                 operands: &[
                     E4M3_CODES,
                     float_operand(PlanarRole::Scale, scale_float($scale), $grid),
@@ -116,7 +116,7 @@ pub(crate) const fn e4m3_block128(scale: ScaleEncoding) -> FormatDescriptor {
 /// `[out, ceil(K/2)]`, and an E8M0 scale `[out, ceil(K/32)]`: `w = e2m1(q) * 2^(e - 127)`.
 pub(crate) const E2M1_ROW32: FormatDescriptor = FormatDescriptor {
     format: WeightFormat::E2m1Row32,
-    storage: Storage::Planar(PlanarLayout {
+    storage: OperandStorage::Planar(PlanarLayout {
         operands: &[
             PlanarOperand {
                 role: PlanarRole::Codes,
@@ -199,7 +199,7 @@ pub(crate) const fn gptq(groups: GroupMap) -> FormatDescriptor {
     };
     FormatDescriptor {
         format: WeightFormat::Gptq { groups },
-        storage: Storage::Planar(PlanarLayout { operands }),
+        storage: OperandStorage::Planar(PlanarLayout { operands }),
         value: ValueMap::Integer,
         min_sign: None,
     }
@@ -230,7 +230,7 @@ const AWQ_OPERANDS: &[PlanarOperand] = &[
 pub(crate) const fn awq(group_size: std::num::NonZeroUsize) -> FormatDescriptor {
     FormatDescriptor {
         format: WeightFormat::Awq { group_size },
-        storage: Storage::Planar(PlanarLayout {
+        storage: OperandStorage::Planar(PlanarLayout {
             operands: AWQ_OPERANDS,
         }),
         value: ValueMap::Integer,

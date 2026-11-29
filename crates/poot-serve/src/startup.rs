@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use clap::Parser;
 use poot_build_identity::BuildIdentity;
+use poot_executor::DeviceGroup;
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::identity::RunIdentity;
 use poot_llm::driver::{
-    DraftPolicy, LoadOptions, ModelHandle, open_executor, open_group, open_timed_executor,
+    BackendChoice, DraftPolicy, LoadOptions, ModelHandle, open_executor, open_group,
+    open_timed_executor, open_timed_group,
 };
 use poot_llm::encoders::Pooling;
 use poot_models::registry::Registry;
@@ -21,8 +23,7 @@ use crate::admin::LoraAdminPolicyMode;
 use crate::batch::engine::{DriverEngine, run_engine_thread};
 use crate::config::{PlacementSpec, ServeConfig, TelemetryConfig};
 use crate::engine_plan::{
-    Coordinated, EngineArgs, EngineHealth, EnginePlan, EngineState, Opened, Started, StartupError,
-    device_budget,
+    EngineArgs, EngineHealth, EnginePlan, EngineState, Opened, Started, StartupError, device_budget,
 };
 use crate::http::{
     BodyCaps, ConnGuard, HostPolicy, Limits, RateLimiter, RequestQueue, configure_response_writes,
@@ -79,20 +80,28 @@ impl Transport {
 }
 
 /// What the operator asked of the engine plan: the backend, the placement, the draft policy, the expert
-/// pool and the KV cache dtype. A device group records no device timing, so asking for both is refused here, before
-/// anything loads.
-pub(crate) fn engine_args(config: &ServeConfig, draft: DraftPolicy) -> Result<EngineArgs> {
-    anyhow::ensure!(
-        config.placement == PlacementSpec::Single || !config.device_timing,
-        "--device-timing is not recorded over a device group: use it with --placement single"
-    );
-    Ok(EngineArgs::new(config.backend, draft)
+/// pool and the KV cache dtype.
+pub(crate) fn engine_args(config: &ServeConfig, draft: DraftPolicy) -> EngineArgs {
+    EngineArgs::new(config.backend, draft)
         .with_shape(config.rows, config.max_seq)
         .with_placement(config.placement.clone())
         .with_expert_pool(config.expert_pool)
         .with_kv_dtype(config.kv_dtype)
         .with_matmul_precision(config.matmul_precision)
-        .with_check_ranges(config.check_ranges))
+        .with_check_ranges(config.check_ranges)
+}
+
+/// The group over GPUs `ordinals`, rank by rank, with the timing `telemetry` asks for: under
+/// `--device-timing` a group is opened timed, as a single device is.
+pub(crate) fn open_ranks(
+    backend: BackendChoice,
+    ordinals: &[usize],
+    telemetry: TelemetryConfig,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    match telemetry {
+        TelemetryConfig::CountersOnly => open_group(backend, ordinals),
+        TelemetryConfig::Detailed(detail) => open_timed_group(backend, ordinals, detail),
+    }
 }
 
 /// The draft policy the flags name: `Off` with none of the three. A `--draft-model` checkpoint is loaded
@@ -260,12 +269,16 @@ fn spawn_engine(
                         }?;
                         Ok(Opened::One(executor))
                     }
-                    PlacementSpec::Pipeline { ordinals } => Ok(Opened::Pipeline(Box::new(
-                        Coordinated(open_group(args.backend, ordinals)?),
-                    ))),
-                    PlacementSpec::Tensor { ordinals } => Ok(Opened::Tensor(Box::new(
-                        Coordinated(open_group(args.backend, ordinals)?),
-                    ))),
+                    PlacementSpec::Pipeline { ordinals } => Ok(Opened::Pipeline(open_ranks(
+                        args.backend,
+                        ordinals,
+                        telemetry,
+                    )?)),
+                    PlacementSpec::Tensor { ordinals } => Ok(Opened::Tensor(open_ranks(
+                        args.backend,
+                        ordinals,
+                        telemetry,
+                    )?)),
                 }
             };
             let started = EnginePlan::build(&args, &model, open, device_budget, &health);
@@ -400,7 +413,7 @@ pub(crate) fn run() -> Result<()> {
         .front_end()
         .map(|_| spawn_image_front_end(&mut workers, &health, Arc::clone(&model), config.backend))
         .transpose()?;
-    let args = engine_args(&config, draft)?;
+    let args = engine_args(&config, draft);
     let StartedEngine {
         metrics,
         view,

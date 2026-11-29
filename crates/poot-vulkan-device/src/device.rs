@@ -10,7 +10,7 @@
 //! (`synchronize` only raises the replay's staged kernel fault).
 //!
 //! On a device with a watchdog budget a long recording is cut into several command buffers by the planner's
-//! `Dispatch::work` weight ([`FlushPolicy`], the bounds `WgpuDevice` flushes on), so a replay is several
+//! `DeviceDispatch::work` weight ([`FlushPolicy`], the bounds `WgpuDevice` flushes on), so a replay is several
 //! submissions, never one past-watchdog submission, with the next already queued behind the one running. A
 //! device with no budget records a stage as one command buffer.
 //!
@@ -18,15 +18,15 @@
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, Device, DeviceTime, Dispatch, DispatchDeviceTime, FlushPolicy, LaunchKind,
+    Arg, Device, DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, LaunchKind,
     MeasuredDeviceTime,
 };
 use poot_graph_plan::Target;
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
 use poot_target::{Backend, BufferStorage, TargetId};
 use poot_vulkan_runtime::{
-    Binding, Context, ContextOptions, DeviceBuffer, GraphDeviceTime, GraphTiming, KernelFault,
-    Pipeline, RecordingGraph, RuntimeError, VulkanGraph,
+    GraphDeviceTime, GraphTiming, KernelFault, Pipeline, RecordingGraph, VulkanBuffer,
+    VulkanContext, VulkanContextOptions, VulkanError, VulkanGraph, VulkanKernelArg,
 };
 use std::sync::Arc;
 
@@ -84,11 +84,11 @@ impl OpenStep {
     }
 }
 
-/// The raw-Vulkan [`Device`]: owns one [`Context`], records each step as a [`VulkanGraph`] of command
+/// The raw-Vulkan [`Device`]: owns one [`VulkanContext`], records each step as a [`VulkanGraph`] of command
 /// buffers and replays it with a bounded window of submissions in flight. Single-threaded like the contract;
 /// see the module docs for how a recording is cut into submissions.
 pub struct VulkanDevice {
-    ctx: Context,
+    ctx: VulkanContext,
     /// How a long recording is cut into command buffers; `None` on a device with no watchdog budget. Derived
     /// from the context's caps once, at open.
     flush: Option<FlushPolicy>,
@@ -105,24 +105,27 @@ impl VulkanDevice {
     /// A device in counters-only mode: replays write no timestamps and [`Device::device_time`] is
     /// `Unknown` (Card 552: the counters-only path asks nothing extra of the device).
     pub fn new() -> Result<Self, VulkanGpuError> {
-        Self::new_with_options(ContextOptions::default())
+        Self::new_with_options(VulkanContextOptions::default())
     }
 
-    /// [`Self::new`] with explicit runtime [`ContextOptions`]: the bound on every fence wait.
-    pub fn new_with_options(options: ContextOptions) -> Result<Self, VulkanGpuError> {
+    /// [`Self::new`] with explicit runtime [`VulkanContextOptions`]: the bound on every fence wait.
+    pub fn new_with_options(options: VulkanContextOptions) -> Result<Self, VulkanGpuError> {
         Self::with_timing(GraphTiming::Off, options)
     }
 
     /// Like [`Self::new`], but every replay writes per-dispatch timestamps, so [`Device::device_time`] is
     /// `Measured`; fails with `TimestampsUnavailable` on a queue that cannot timestamp.
     pub fn new_with_device_timing() -> Result<Self, VulkanGpuError> {
-        Self::with_timing(GraphTiming::PerDispatch, ContextOptions::default())
+        Self::with_timing(GraphTiming::PerDispatch, VulkanContextOptions::default())
     }
 
-    fn with_timing(timing: GraphTiming, options: ContextOptions) -> Result<Self, VulkanGpuError> {
-        let ctx = Context::new_with_options(options)?;
+    fn with_timing(
+        timing: GraphTiming,
+        options: VulkanContextOptions,
+    ) -> Result<Self, VulkanGpuError> {
+        let ctx = VulkanContext::new_with_options(options)?;
         if timing == GraphTiming::PerDispatch && !ctx.timestamps_supported() {
-            return Err(poot_vulkan_runtime::RuntimeError::TimestampsUnavailable.into());
+            return Err(poot_vulkan_runtime::VulkanError::TimestampsUnavailable.into());
         }
         let flush = FlushPolicy::of(&ctx.device_caps());
         Ok(Self {
@@ -136,7 +139,7 @@ impl VulkanDevice {
     }
 
     /// Borrow the underlying context (diagnostic probes: device name, recording counters).
-    pub fn context(&self) -> &Context {
+    pub fn context(&self) -> &VulkanContext {
         &self.ctx
     }
 
@@ -156,7 +159,7 @@ impl VulkanDevice {
 }
 
 impl Device for VulkanDevice {
-    type Buffer = DeviceBuffer;
+    type Buffer = VulkanBuffer;
     type Kernel = VulkanKernel;
     type Recording = VulkanGraph;
     type Error = VulkanGpuError;
@@ -196,16 +199,16 @@ impl Device for VulkanDevice {
         role: BufferRole,
         storage: BufferStorage,
         elems: usize,
-    ) -> Result<DeviceBuffer, VulkanGpuError> {
+    ) -> Result<VulkanBuffer, VulkanGpuError> {
         // A zero-element value still owns one element: a Vulkan buffer holds at least one byte.
         Ok(self.ctx.alloc_storage(role, storage, elems.max(1))?)
     }
 
     fn view(
         &self,
-        buffer: &DeviceBuffer,
+        buffer: &VulkanBuffer,
         storage: BufferStorage,
-    ) -> Result<DeviceBuffer, VulkanGpuError> {
+    ) -> Result<VulkanBuffer, VulkanGpuError> {
         Ok(buffer.view(storage)?)
     }
 
@@ -239,18 +242,18 @@ impl Device for VulkanDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), VulkanGpuError> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), VulkanGpuError> {
         // A thread-grid device: an AIE or NPU invocation has no grid to run, and its kernel was never loadable here.
         let (threads, workgroup) = match d.launch {
             LaunchKind::Grid { threads, workgroup } => (threads, workgroup),
             LaunchKind::Aie(invocation) => {
-                return Err(RuntimeError::WrongKernelTarget {
+                return Err(VulkanError::WrongKernelTarget {
                     actual: TargetId::Aie(invocation.target()),
                 }
                 .into());
             }
             LaunchKind::VpuGraph(invocation) => {
-                return Err(RuntimeError::WrongKernelTarget {
+                return Err(VulkanError::WrongKernelTarget {
                     actual: TargetId::Vpu(invocation.target()),
                 }
                 .into());
@@ -259,11 +262,11 @@ impl Device for VulkanDevice {
         self.make_room("dispatch", d.work)?;
         // Each argument's own element count from the plan, never the bound buffer's capacity (an arena
         // slot's buffer is sized to its largest occupant; Card 547b). The output is last.
-        let args: Vec<Binding<'_>> = d
+        let args: Vec<VulkanKernelArg<'_>> = d
             .inputs
             .iter()
             .chain(std::iter::once(&d.output))
-            .map(|a: &Arg<'_, Self>| Binding {
+            .map(|a: &Arg<'_, Self>| VulkanKernelArg {
                 buffer: a.buffer,
                 offset: a.offset,
                 elems: a.elems,
@@ -288,9 +291,9 @@ impl Device for VulkanDevice {
 
     fn copy(
         &mut self,
-        src: &DeviceBuffer,
+        src: &VulkanBuffer,
         src_offset: u64,
-        dst: &DeviceBuffer,
+        dst: &VulkanBuffer,
     ) -> Result<(), VulkanGpuError> {
         self.make_room("copy", 0)?;
         let step = self
@@ -332,7 +335,7 @@ impl Device for VulkanDevice {
 
     fn write_with(
         &mut self,
-        dst: &DeviceBuffer,
+        dst: &VulkanBuffer,
         offset: usize,
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
@@ -340,7 +343,7 @@ impl Device for VulkanDevice {
         Ok(dst.write_with(offset, len, fill)?)
     }
 
-    fn read(&mut self, src: &DeviceBuffer, out: &mut [u8]) -> Result<(), VulkanGpuError> {
+    fn read(&mut self, src: &VulkanBuffer, out: &mut [u8]) -> Result<(), VulkanGpuError> {
         Ok(src.read_bytes(out)?)
     }
 
@@ -368,7 +371,7 @@ impl Device for VulkanDevice {
         // that here is what lets `Engine` set its own `poisoned` flag instead of re-attempting (and
         // re-failing) every later call.
         if self.ctx.is_poisoned() {
-            return Err(poot_vulkan_runtime::RuntimeError::Poisoned { op: "abort" }.into());
+            return Err(poot_vulkan_runtime::VulkanError::Poisoned { op: "abort" }.into());
         }
         Ok(())
     }

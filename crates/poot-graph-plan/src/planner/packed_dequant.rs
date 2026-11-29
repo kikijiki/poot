@@ -4,7 +4,7 @@
 //! is refused by name with `Capability::PackedLowering`, naming the format and the op.
 //!
 //! `OpKind::PackedRowGather`/`PackedContraction` carry their carrier operands in
-//! `descriptor.sources()`'s role order (`op.rs`'s shape inference proves this at graph-build time), so
+//! `descriptor.sources()`'s role order (`op/infer.rs`'s shape inference proves this at graph-build time), so
 //! the ordinary metadata-launch consumer (`value_ids(eqn)` bound to kernel params 1..=n, in every
 //! executor's typed-value walk and its own `run()`) already binds every source in role order: D9's
 //! "role-ordered source binding" is this convention, not new per-executor code. The one place role
@@ -1464,7 +1464,7 @@ mod tests {
     /// hazard fires at - the fold-success/refusal rows above use a `max_grid: [4, 4, 4]` fixture four
     /// orders of magnitude below it, so a widened launch left them green.
     ///
-    /// Mutation: make `KernelRequest::launch` (poot-kernelgen `request.rs`) declare
+    /// Mutation: make `KernelRequest::launch` (poot-kernelgen `request/spec.rs`) declare
     /// `Elementwise { workgroup_x: 1 }` for `Contraction` requests. Red: planning refuses with
     /// `WorkgroupNotDeclared { declared: 1, actual: 256 }` - the declared launch does not match the
     /// tiled body's baked 256 lanes. Restored; green.

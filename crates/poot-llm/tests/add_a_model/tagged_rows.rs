@@ -20,8 +20,9 @@ use poot_executor::Engine;
 use poot_graph_ir::{Slot, SlotKey};
 use poot_llm::driver::error::{DriverError, InvalidRequest};
 use poot_llm::driver::{
-    AdapterRef, BackendChoice, Driver, DriverOptions, GenerateRequest, Head, Layout, LoadOptions,
-    ModelHandle, SeqRequest, Serving, ServingShapes, Warm, open_executor,
+    AdapterRef, AdmittedKvLayout, BackendChoice, Driver, DriverOptions, EntrySuffix,
+    GenerateRequest, LoadOptions, ModelHandle, SeqRequest, Serving, ServingShapes, Warm,
+    open_executor,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::io::{InputError, InputValue, RequestInputs};
@@ -156,7 +157,7 @@ fn fake_driver(
 #[test]
 fn a_family_with_a_new_input_kind_is_prepared_and_served_with_no_driver_edit() {
     let (driver, _dir, device) = fake_driver(driver_options(4, 64));
-    let mut driver = driver.unwrap().serve(Layout::Contiguous);
+    let mut driver = driver.unwrap().serve(AdmittedKvLayout::Contiguous);
     let mut sink = |_: u32, _: &str| GenerationControl::Continue(());
     let generation = driver
         .generate_with_inputs(request(), tag_inputs(&PROMPT_TAGS), &mut sink)
@@ -193,9 +194,9 @@ fn a_request_without_the_required_tag_is_refused_before_it_holds_a_slot() {
     let driver = driver.unwrap();
     let mut driver = driver
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Prompts(&[PROMPT.len()]),
             windows: &[],
             adapters: &[],
@@ -231,9 +232,9 @@ fn a_tag_column_that_does_not_fit_the_prompt_is_refused_with_a_typed_defect() {
     let driver = driver.unwrap();
     let mut driver = driver
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Prompts(&[PROMPT.len()]),
             windows: &[],
             adapters: &[],
@@ -310,7 +311,7 @@ fn assert_generate_matches_the_oracle(choice: BackendChoice, backend: DeviceBack
     let model = tagged_model(&fixture);
     let mut driver = Driver::new(Arc::new(load(&dir)), executor, driver_options(8, 64))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     assert_runs_the_oracles_program(&driver);
     for (tags, pinned) in [(&PROMPT_TAGS, PINNED), (&OTHER_TAGS, PINNED_OTHER)] {
         assert_eq!(oracle_tokens(&*model, &fixture.store, tags), pinned);

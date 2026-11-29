@@ -24,10 +24,9 @@
 /// Card 375b device witness admission: the structural classifier behind `plan_device_validation`.
 pub mod device_validation;
 
-/// Card 360: packed multi-device topology and communication planner (planner half only - see
-/// `specs/360-packed-multi-device-topology-capture/spec.md`). Model-neutral device topology, placement,
-/// communication and accounting, proved against a model-free virtual topology. The captured coordinator in
-/// `poot-executor` runs the rows `compile_staged` plans from it.
+/// Card 360: what the multi-device planner knows about devices: their identity, compile target and
+/// usable bytes, and the admission of each device's own share. The values that cross devices are the
+/// [`staged::Transfer`]s `compile_staged` plans, which the captured coordinator in `poot-executor` runs.
 pub mod multi_device;
 
 /// Pure Card 356 contracts for table-driven block-float planning. Kernel import, graph recognition, and
@@ -49,7 +48,7 @@ mod imported;
 /// math (`is_tileable_matmul_in`, `dense_decode_gemv_in`, and friends) that `plan_eqn_views` and its callers share.
 mod predicates;
 
-/// The small pub types every caller matches on: [`Backend`], [`Plan`], [`PlanError`], [`CollectiveKind`],
+/// The small pub types every caller matches on: [`Backend`], [`Plan`], [`PlanError`] and
 /// [`Dispatch`].
 mod types;
 
@@ -74,7 +73,7 @@ mod storage_analysis;
 pub use buffer_plan::{ArenaSlotId, BufferPlan};
 pub use compile::{
     AdmissionError, ArtifactGranularity, CastRangeError, CompileError, CompileLimits,
-    CompileOptions, ExpansionError, ExpertIdsError, ExpertIdsGap, GraphResource, LoraError,
+    CompileOptions, ExpansionError, ExpertIdsError, ExpertIdsGap, GraphResource, LoraPassError,
     LoraPlan, PassRevert, Program, Region, SlotSchema, Target, compile,
 };
 pub use entry_arena::EntryArena;
@@ -117,8 +116,8 @@ pub use register_feedback::{
 #[cfg(any(test, feature = "test-support"))]
 pub use register_feedback::{FakeCompiledRegisters, FakeVerdict};
 pub use types::{
-    Binding, CollectiveKind, Dispatch, DispatchPlan, DispatchPlanError, GraphStorage, Launch, Plan,
-    PlanError, PlanKind, ScratchDecl, ScratchId, Sink, Source, ValueStorage,
+    Binding, Dispatch, DispatchPlan, DispatchPlanError, GraphStorage, Launch, Plan, PlanError,
+    PlanKind, ScratchDecl, ScratchId, Sink, Source, ValueStorage,
 };
 
 #[cfg(test)]

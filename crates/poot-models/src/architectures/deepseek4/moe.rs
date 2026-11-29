@@ -7,7 +7,9 @@
 //!
 //! [`components::moe`]: crate::components::moe
 
-use poot_graph_ir::{BinOp, Builder, IndexRange, RedOp, Scalar, TensorType, Traced, ops};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, IndexRange, RedOp, Scalar, TensorType, Traced, ops,
+};
 use poot_tensor::DType;
 use poot_weights::{HandleFormat, MoeRole, WeightId, WeightMap, WeightRole};
 
@@ -186,9 +188,9 @@ fn hash_routes(
     let ids_grid = b.broadcast(b.reshape(ids, vec![count, k, 1])?, vec![count, k, experts])?;
     let one_hot = b.cast(
         b.binary(
-            BinOp::Mul,
-            b.binary(BinOp::Ge, ids_grid, experts_row)?,
-            b.binary(BinOp::Ge, experts_row, ids_grid)?,
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Ge, ids_grid, experts_row)?,
+            b.binary(ElementwiseBinOp::Ge, experts_row, ids_grid)?,
         )?,
         DType::F32,
     )?;
@@ -196,7 +198,12 @@ fn hash_routes(
         b.reshape(scores, vec![count, 1, experts])?,
         vec![count, k, experts],
     )?;
-    let selected = b.reduce(RedOp::Sum, b.binary(BinOp::Mul, one_hot, scores)?, 2, false)?;
+    let selected = b.reduce(
+        RedOp::Sum,
+        b.binary(ElementwiseBinOp::Mul, one_hot, scores)?,
+        2,
+        false,
+    )?;
     let sum = b.reduce(RedOp::Sum, selected, 1, true)?;
     witness::declare(
         step,
@@ -207,8 +214,8 @@ fn hash_routes(
     Ok(Routes {
         ids,
         weights: b.binary_scalar(
-            BinOp::Mul,
-            b.binary(BinOp::Div, selected, sum)?,
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Div, selected, sum)?,
             Scalar::F32(cfg.route_scale),
         )?,
     })

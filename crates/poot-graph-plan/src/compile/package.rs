@@ -203,7 +203,7 @@ pub(crate) fn package(
 
 #[cfg(test)]
 mod tests {
-    use poot_graph_ir::{BinOp, Builder, Slot, TensorType};
+    use poot_graph_ir::{Builder, ElementwiseBinOp, Slot, TensorType};
     use poot_target::Backend;
 
     use super::*;
@@ -220,7 +220,11 @@ mod tests {
         let c = b.constant("c", TensorType::f32(shape)).unwrap();
         let mut acc = x;
         for i in 0..3 {
-            let op = if i % 2 == 0 { BinOp::Add } else { BinOp::Mul };
+            let op = if i % 2 == 0 {
+                ElementwiseBinOp::Add
+            } else {
+                ElementwiseBinOp::Mul
+            };
             acc = b.binary(op, acc, c).unwrap();
         }
         let g = b.finish(acc).unwrap();

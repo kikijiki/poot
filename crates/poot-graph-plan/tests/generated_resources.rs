@@ -309,7 +309,9 @@ fn add_graph(n: usize) -> poot_graph_ir::Graph {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(poot_graph_ir::BinOp::Add, x, y).unwrap();
+    let out = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+        .unwrap();
     b.finish(out).unwrap()
 }
 
@@ -318,7 +320,7 @@ fn add_graph(n: usize) -> poot_graph_ir::Graph {
 /// bodies for the same equation and must never share a key (a kernel cache keyed by it would serve one device
 /// the other's body).
 ///
-/// Mutation: replace `Fold`'s derived `Hash` (poot-kernelgen `request.rs`) with one that omits `width`. The
+/// Mutation: replace `Fold`'s derived `Hash` (poot-kernelgen `request/spec.rs`) with one that omits `width`. The
 /// widened request then digests to the unwidened one's key, and the last assertion fails with equal keys beside
 /// different workgroup shapes.
 #[test]

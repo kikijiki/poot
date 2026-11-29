@@ -19,12 +19,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use poot_executor::{Collectives, Coordinator};
+use poot_executor::DeviceGroup;
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::Sampler;
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Generation, Layout,
-    LoadOptions, ModelHandle, PreparedSetLimits, open_executor, open_group, program_retention,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
+    Generation, LoadOptions, ModelHandle, PreparedSetLimits, open_executor, open_group,
+    program_retention,
 };
 use poot_load::gguf::{GgufValue, write_gguf};
 use poot_models::registry::Registry;
@@ -170,7 +171,7 @@ impl Drop for Checkpoint {
 
 /// A coordinator over NVIDIA GPUs 0 and 1, or a skip: `None` without two devices, and a panic when the
 /// second device is required (`POOT_REQUIRE_PTX_2GPU`).
-fn open_pair() -> Option<Coordinator<impl Collectives + 'static>> {
+fn open_pair() -> Option<Box<dyn DeviceGroup>> {
     match open_group(BackendChoice::Ptx, &[0, 1]) {
         Ok(coordinator) => Some(coordinator),
         Err(error) => {
@@ -203,7 +204,7 @@ fn driver_generation(
         driver_options(handle, nz(tokens.len() + MAX_NEW)),
     )
     .expect("the driver builds")
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     let mut text = String::new();
     let generation = driver
         .generate(

@@ -14,10 +14,10 @@ mod aie_engine {
     use std::sync::Arc;
 
     use super::*;
-    use poot_codegen::{KernelCache, Target as CodegenTarget};
+    use poot_codegen::{CodegenTarget, KernelCache};
     use poot_executor::{
-        CopyMechanism, Device, DeviceTime, Dispatch, Engine, EntryId, ExecError, ExecutableId,
-        Executor, LaunchKind, LoadError, NoSync, RegionLoader, StepInputs,
+        CopyMechanism, Device, DeviceDispatch, DeviceLoadError, DeviceTime, Engine, EntryId,
+        ExecError, ExecutableId, Executor, LaunchKind, NoSync, RegionLoader, StepInputs,
     };
     use poot_graph_ir::Builder;
     use poot_graph_ir::TensorType;
@@ -116,7 +116,7 @@ mod aie_engine {
         fn begin(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
-        fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Self::Error> {
+        fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
             let mut elems: Vec<usize> = d.inputs.iter().map(|arg| arg.elems).collect();
             elems.push(d.output.elems);
             self.seen.dispatches.push((d.launch, elems, d.work as u32));
@@ -185,7 +185,8 @@ mod aie_engine {
     /// `a + b` over two F32 `[2, 3]` weights, compiled for the recorder's AIE target and added as an entry.
     fn load_add(engine: &mut Engine<AieRecorder>) -> Result<(ExecutableId, EntryId), ExecError> {
         load_graph(engine, &[A, B], |b, w| {
-            b.binary(poot_graph_ir::BinOp::Add, w[0], w[1]).unwrap()
+            b.binary(poot_graph_ir::ElementwiseBinOp::Add, w[0], w[1])
+                .unwrap()
         })
     }
 
@@ -257,16 +258,16 @@ mod aie_engine {
     /// The loader's own typed cause behind a refused region. The executor seam boxes the cause
     /// (`RegionLoadError`), so the executor cannot name the vendor's variants; this downcast is where the
     /// typed cause is asserted, and it panics when a loader boxes anything else.
-    fn region_cause(error: &LoadError) -> &AieLoadError {
+    fn region_cause(error: &DeviceLoadError) -> &AieLoadError {
         match error {
-            LoadError::Region { source, .. } => source
+            DeviceLoadError::Region { source, .. } => source
                 .downcast_ref::<AieLoadError>()
                 .unwrap_or_else(|| panic!("not an AMD loader cause: {source}")),
             other => panic!("expected a region refusal, got {other:?}"),
         }
     }
 
-    fn load_error(error: ExecError) -> LoadError {
+    fn load_error(error: ExecError) -> DeviceLoadError {
         match error {
             ExecError::Load(load) => *load,
             other => panic!("expected a load error, got {other:?}"),
@@ -321,9 +322,14 @@ mod aie_engine {
         std::fs::create_dir_all(&*dir).unwrap();
         let mut engine = engine(caps(), true, &dir);
         let (exe, entry) = load_graph(&mut engine, &[A, B, C], |b, w| {
-            let first = b.binary(poot_graph_ir::BinOp::Add, w[0], w[1]).unwrap();
-            let second = b.binary(poot_graph_ir::BinOp::Mul, first, w[2]).unwrap();
-            b.binary(poot_graph_ir::BinOp::Add, second, w[0]).unwrap()
+            let first = b
+                .binary(poot_graph_ir::ElementwiseBinOp::Add, w[0], w[1])
+                .unwrap();
+            let second = b
+                .binary(poot_graph_ir::ElementwiseBinOp::Mul, first, w[2])
+                .unwrap();
+            b.binary(poot_graph_ir::ElementwiseBinOp::Add, second, w[0])
+                .unwrap()
         })
         .expect("the chain loads through compile_aie");
         engine
@@ -378,7 +384,7 @@ mod aie_engine {
     }
 
     /// A missing IRON driver is the compiler's typed `ToolchainMissing`, carried as the engine's
-    /// `LoadError::Region`; nothing is loaded. Mutation: swallow a failed `compile_aie` and claim a
+    /// `DeviceLoadError::Region`; nothing is loaded. Mutation: swallow a failed `compile_aie` and claim a
     /// loaded kernel index anyway; `add_entry` succeeds and this row goes red.
     #[test]
     fn a_missing_link_driver_is_a_typed_load_error_and_loads_nothing() {
@@ -411,8 +417,8 @@ mod vpu_engine {
     use super::*;
     use poot_codegen::KernelCode;
     use poot_executor::{
-        CopyMechanism, Device, DeviceTime, Dispatch, Engine, EntryId, ExecError, ExecutableId,
-        Executor, LaunchKind, NoSync, RegionLoader, StepInputs,
+        CopyMechanism, Device, DeviceDispatch, DeviceTime, Engine, EntryId, ExecError,
+        ExecutableId, Executor, LaunchKind, NoSync, RegionLoader, StepInputs,
     };
     use poot_graph_ir::Builder;
     use poot_graph_ir::TensorType;
@@ -517,7 +523,7 @@ mod vpu_engine {
         fn begin(&mut self) -> Result<(), Self::Error> {
             Ok(())
         }
-        fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Self::Error> {
+        fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
             let mut elems: Vec<usize> = d.inputs.iter().map(|arg| arg.elems).collect();
             elems.push(d.output.elems);
             self.seen.dispatches.push((d.launch, elems));
@@ -632,9 +638,14 @@ mod vpu_engine {
     fn a_chain_is_one_graph_artifact_dispatched_once_with_no_buffer_for_its_intermediates() {
         let mut engine = engine();
         let (exe, entry) = load_graph(&mut engine, &[A, B, C], |b, w| {
-            let first = b.binary(poot_graph_ir::BinOp::Add, w[0], w[1]).unwrap();
-            let second = b.binary(poot_graph_ir::BinOp::Mul, first, w[2]).unwrap();
-            b.binary(poot_graph_ir::BinOp::Add, second, w[0]).unwrap()
+            let first = b
+                .binary(poot_graph_ir::ElementwiseBinOp::Add, w[0], w[1])
+                .unwrap();
+            let second = b
+                .binary(poot_graph_ir::ElementwiseBinOp::Mul, first, w[2])
+                .unwrap();
+            b.binary(poot_graph_ir::ElementwiseBinOp::Add, second, w[0])
+                .unwrap()
         })
         .expect("the chain loads");
         engine
@@ -669,13 +680,14 @@ mod vpu_engine {
 
     /// Two entries over the same graph load the artifact once: the engine keys it by its digest.
     ///
-    /// Mutation: drop the `region_kernels` lookup in `Engine::region_kernel`; the device loads the artifact twice.
+    /// Mutation: drop the `regions` lookup in `KernelTable::region_kernel`; the device loads the artifact twice.
     #[test]
     fn the_same_graph_added_twice_is_loaded_once() {
         let mut engine = engine();
         for _ in 0..2 {
             load_graph(&mut engine, &[A, B], |b, w| {
-                b.binary(poot_graph_ir::BinOp::Add, w[0], w[1]).unwrap()
+                b.binary(poot_graph_ir::ElementwiseBinOp::Add, w[0], w[1])
+                    .unwrap()
             })
             .expect("the add loads");
         }

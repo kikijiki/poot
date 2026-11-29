@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{
-    BindError, Executor, ExecutorStats, LoadError, NoSync, StateScope, StepInputs,
+    BindError, DeviceLoadError, Executor, ExecutorStats, NoSync, StateScope, StepInputs,
 };
 use poot_executor_parity::assert_within_class;
 use poot_graph_ir::{
@@ -228,7 +228,7 @@ fn oracle_step(
                     })
                     .clone(),
             ),
-            Storage::Computed(c) => Value::from(c.tensor()),
+            Storage::Computed(c) => Value::from(c.tensor().expect("a typed constant is exact")),
             Storage::Slot(_) => {
                 let key = meta.slot_key().unwrap();
                 let v = values.iter().find(|v| &v.key == key).unwrap();
@@ -287,7 +287,7 @@ fn require_wgpu() -> Option<WgpuDevice> {
 /// POOT-1100 LP-3 (wgpu): `Device::write_with` puts every byte at its address across staging chunks. A
 /// buffer of two `WRITE_CHUNK_BYTES` and an odd tail is written whole and again from an unaligned offset,
 /// then read back.
-/// Mutation: in `Context::write_with` queue chunk `k` at `offset + done - 4` (one word early); the
+/// Mutation: in `WgpuContext::write_with` queue chunk `k` at `offset + done - 4` (one word early); the
 /// read-back differs and this row goes red.
 #[test]
 fn lp3_wgpu_write_with_is_exact_across_staging_chunks() {
@@ -531,7 +531,7 @@ fn remove_entry_frees_its_arena_and_leaves_the_other_entry_unaffected() {
 /// not an engine-side tally, so this is a real release, not a bookkeeping no-op).
 ///
 /// Mutation (recorded here, applied by hand against real hardware, never left in the tree): in
-/// `Context::tag_alloc` (`crates/poot-wgpu-runtime/src/context/counters.rs`), made every `BufferRole::Weight`
+/// `WgpuContext::tag_alloc` (`crates/poot-wgpu-runtime/src/context/counters.rs`), made every `BufferRole::Weight`
 /// allocation also record (and immediately `std::mem::forget`) a second, never-released guard for the
 /// same bytes, so that role's live bytes never return to zero. Result: RED -
 /// `role Weight must read zero live bytes after unload, got 23616` (`left: 23616, right: 0`), the
@@ -633,7 +633,9 @@ fn mid_load_refusal_rolls_back_a_newly_allocated_state_and_leaves_the_existing_e
     let b1_state = b1
         .state_input("b", TensorType::f32(vec![2]), StateRole::Recurrent)
         .unwrap();
-    let out1 = b1.binary(poot_graph_ir::BinOp::Add, a1, b1_state).unwrap();
+    let out1 = b1
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, a1, b1_state)
+        .unwrap();
     let g1 = b1
         .finish(poot_graph_ir::Outputs::new(out1).with_state(&[(a1, a1), (b1_state, b1_state)]))
         .unwrap();
@@ -771,8 +773,8 @@ fn binder_and_target_refusals_are_typed() {
     // count) must be refused by dtype lane, a typed `BindError::Lane`, rather than silently converted by the
     // binder: there is no f32 lane an index could ride.
     //
-    // Mutation: encode an I32 slot's words as f32 values in `lanes::encode_host` and drop the dtype check in
-    // `binder::check_and_encode`; the f32 `Pos` binds and this row goes red.
+    // Mutation: let `lanes::lane_holds_host` accept any view for an I32 lane and drop the dtype check in
+    // `binder::check_input`; the f32 `Pos` binds and this row goes red.
     let i32_slot = values
         .iter()
         .find(|v| v.dtype == DType::I32 && v.key.role() == Slot::Pos)
@@ -805,7 +807,7 @@ fn binder_and_target_refusals_are_typed() {
     // position at the capacity is refused at bind, a typed `BindError::Range` naming the word, before
     // any dispatch (the engine's replay counter does not move). The in-range position binds.
     //
-    // Mutation: skip the `slot.range` check in `binder::check_and_encode`; the step runs and this row
+    // Mutation: skip the `slot.range` check in `binder::check_input`; the step runs and this row
     // goes red.
     let replays_before = engine.stats().replays;
     let mut out_of_range = StepInputs::new();
@@ -865,7 +867,7 @@ fn binder_and_target_refusals_are_typed() {
         .add_entry(exe, &staged(&named[0], other))
         .unwrap_err();
     assert!(
-        matches!(&err, poot_executor::ExecError::Load(l) if matches!(**l, LoadError::TargetMismatch(poot_executor::TargetMismatch::Program { .. }))),
+        matches!(&err, poot_executor::ExecError::Load(l) if matches!(**l, DeviceLoadError::TargetMismatch(poot_executor::TargetMismatch::Program { .. }))),
         "{err}"
     );
 }
@@ -898,9 +900,15 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps() {
         .state_input("s", TensorType::f32(vec![4]), StateRole::Recurrent)
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![4])).unwrap();
-    let output = b.binary(poot_graph_ir::BinOp::Add, a, s).unwrap();
-    let new_a = b.binary(poot_graph_ir::BinOp::Add, s, bias).unwrap();
-    let new_s = b.binary(poot_graph_ir::BinOp::Add, a, bias).unwrap();
+    let output = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, a, s)
+        .unwrap();
+    let new_a = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, s, bias)
+        .unwrap();
+    let new_s = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, a, bias)
+        .unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, new_a), (s, new_s)]))
         .unwrap();
@@ -963,7 +971,7 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps() {
 /// every GDN layer) plans as a view, and the commit copies it from the window's byte offset: the state evolves as the
 /// oracle says over four steps. `ext = concat(s, s + bias)` is `[8, 16]`, the next state is its rows 3 to 7 (192 bytes
 /// in, straddling both parts so no pass folds it), and the result reads `ext` whole. Mutation: commit from byte 0
-/// (`Commit::src_offset` is `0` in `Engine::load_entry`): the state never moves off its first value, and the third
+/// (`Commit::src_offset` is `0` in `EntryLoader::load_entry`): the state never moves off its first value, and the third
 /// row of the result stays equal to the first.
 #[test]
 fn a_state_window_commits_from_its_offset_on_wgpu() {
@@ -978,10 +986,12 @@ fn a_state_window_commits_from_its_offset_on_wgpu() {
         .state_input("s", TensorType::f32(vec![4, 16]), StateRole::Recurrent)
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![4, 16])).unwrap();
-    let x = b.binary(poot_graph_ir::BinOp::Add, s, bias).unwrap();
+    let x = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, s, bias)
+        .unwrap();
     let ext = b.concat(0, &[s, x]).unwrap();
     let next = b.slice(ext, 0, 3, 7).unwrap();
-    let output = b.unary(poot_graph_ir::UnOp::Neg, ext).unwrap();
+    let output = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, ext).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(s, next)]))
         .unwrap();
@@ -1143,7 +1153,7 @@ fn single_decode_step_crosses_flush_work_by_summed_work_and_matches_the_oracle()
 /// (`poot_eval::eval` fed the identical `Value::Packed`s) within float tolerance (the
 /// matmul's reduction order differs from the CPU walk's, ADR-0101 tier 2).
 ///
-/// Mutation (run by hand, see the done-report): in `Engine::weight_buffer`, bind the store by the
+/// Mutation (run by hand, see the done-report): in `WeightResidency::upload`, bind the store by the
 /// const's full flat name instead of `PackedSourceName::parsed.linear_id()`; the store (keyed
 /// "linear0") has no entry under any of "linear0.packed_*_source", so `add_entry` fails with
 /// `Unbound` and every one of these rows goes red together.
@@ -1289,12 +1299,12 @@ fn packed_awq_linear_binds_by_store_key_and_source_role_and_matches_the_oracle()
 /// `poot_wgpu_runtime`'s own `pending_fault_tests` module.
 ///
 /// Mutation: `WgpuDevice::classify_fault` always returns `None` (never matches
-/// `RuntimeError::KernelAssertFailed`); `classify_fault`'s `Some` branch never fires and the row goes
+/// `WgpuError::KernelAssertFailed`); `classify_fault`'s `Some` branch never fires and the row goes
 /// red, matching exactly `Engine::step`'s own fallback to the generic device-error wrap instead of
 /// `ExecError::Fault`.
 #[test]
 fn wgpu_device_classifies_a_kernel_assert_fault_from_synchronize() {
-    use poot_executor::{Arg, Device, Dispatch};
+    use poot_executor::{Arg, Device, DeviceDispatch};
     use poot_runtime_common::BufferRole;
     use poot_target::BufferStorage;
 
@@ -1304,8 +1314,11 @@ fn wgpu_device_classifies_a_kernel_assert_fault_from_synchronize() {
     let body: poot_kernel_ir::Body = poot_graph_plan::ProbeKernel::AssertTrap.body().clone();
     let dir = std::env::temp_dir().join("poot-wgpu-device-sc015-fault-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out_path =
-        poot_codegen::artifact_path(&dir, "sc015_assert_trap", poot_codegen::Target::SpirvVulkan);
+    let out_path = poot_codegen::artifact_path(
+        &dir,
+        "sc015_assert_trap",
+        poot_codegen::CodegenTarget::SpirvVulkan,
+    );
     let artifact =
         poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
             .expect("assert_trap must compile to SpirV");
@@ -1337,7 +1350,7 @@ fn wgpu_device_classifies_a_kernel_assert_fault_from_synchronize() {
 
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[
                 Arg {
@@ -1371,7 +1384,7 @@ fn wgpu_device_classifies_a_kernel_assert_fault_from_synchronize() {
         .synchronize()
         .expect_err("idx[2] == 4 is out of range for a 4-element data buffer");
     let (kernel_name, code) = device.classify_fault(&err).expect(
-        "a kernel-assert RuntimeError must classify as a fault, not fall through to the generic \
+        "a kernel-assert WgpuError must classify as a fault, not fall through to the generic \
          device-error wrap",
     );
     assert_eq!(kernel_name, "sc015_assert_trap");
@@ -1382,12 +1395,12 @@ fn wgpu_device_classifies_a_kernel_assert_fault_from_synchronize() {
 }
 
 /// POOT-1117: a `LaunchKind::Aie` dispatch handed to the wgpu device is the typed refusal
-/// `RuntimeError::WrongKernelTarget` naming the AIE target; nothing is recorded, and the open step still
+/// `WgpuError::WrongKernelTarget` naming the AIE target; nothing is recorded, and the open step still
 /// finishes empty. Mutation: let `WgpuDevice::dispatch` accept `LaunchKind::Aie` (bind its arm to a fixture grid,
 /// as a silent dead arm would); `dispatch` returns `Ok` and the row goes red.
 #[test]
 fn wgpu_device_refuses_an_aie_launch_as_a_typed_error() {
-    use poot_executor::{Arg, Device, Dispatch, LaunchKind};
+    use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
     use poot_npu_artifacts::AieInvocation;
     use poot_runtime_common::BufferRole;
     use poot_target::{AieTargetId, BufferStorage, TargetId};
@@ -1399,8 +1412,11 @@ fn wgpu_device_refuses_an_aie_launch_as_a_typed_error() {
     let body = poot_kernel_ir::test_support::len_probe_kernel();
     let dir = std::env::temp_dir().join("poot-wgpu-device-aie-launch-refusal");
     std::fs::create_dir_all(&dir).unwrap();
-    let out_path =
-        poot_codegen::artifact_path(&dir, "aie_launch_probe", poot_codegen::Target::SpirvVulkan);
+    let out_path = poot_codegen::artifact_path(
+        &dir,
+        "aie_launch_probe",
+        poot_codegen::CodegenTarget::SpirvVulkan,
+    );
     let artifact =
         poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
             .expect("len_probe must compile to SPIR-V");
@@ -1419,7 +1435,7 @@ fn wgpu_device_refuses_an_aie_launch_as_a_typed_error() {
 
     device.begin().unwrap();
     let error = device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &input,
@@ -1441,7 +1457,7 @@ fn wgpu_device_refuses_an_aie_launch_as_a_typed_error() {
     assert!(
         matches!(
             error,
-            poot_wgpu_runtime::RuntimeError::WrongKernelTarget {
+            poot_wgpu_runtime::WgpuError::WrongKernelTarget {
                 actual: TargetId::Aie(AieTargetId::Xdna2)
             }
         ),
@@ -1473,7 +1489,7 @@ fn planted_bad_validation_packet_fails_before_any_output_readback() {
     // 673's witness admission refuses it at `compile_staged`.
     let witness = b
         .binary_scalar(
-            poot_graph_ir::BinOp::Ge,
+            poot_graph_ir::ElementwiseBinOp::Ge,
             planted,
             poot_graph_ir::Scalar::F32(0.0),
         )
@@ -1533,7 +1549,7 @@ fn planted_bad_validation_packet_fails_before_any_output_readback() {
 /// `BufferStorage`): `stats().memory`'s `Weight` total is exactly `rows*cols*2` bytes (native BF16),
 /// never `rows*cols*4` (a host f32 copy), and the step equals the oracle.
 ///
-/// Mutation (run by hand, see the done-report): in `Engine::weight_buffer`'s dense arm, encode
+/// Mutation (run by hand, see the done-report): in `WeightResidency::upload`'s dense arm, encode
 /// through `BufferStorage::f32()` unconditionally instead of the program's own planned `storage`;
 /// the weight-byte total doubles to 32 and the row goes red.
 #[test]
@@ -1562,7 +1578,7 @@ fn bf16_embed_weight_feeds_gather_and_decode_gemv_with_no_host_f32_copy() {
     let w_t = b.transpose(w, vec![1, 0]).unwrap();
     let gemv = b.matmul(x, w_t).unwrap();
     let y = b
-        .binary(poot_graph_ir::BinOp::Add, gathered_f32, gemv)
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, gathered_f32, gemv)
         .unwrap();
     let g = b.finish(y).unwrap();
 

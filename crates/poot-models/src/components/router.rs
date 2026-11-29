@@ -8,7 +8,7 @@
 //! reads it as an ordering accident) and reported by the [`WitnessKind::RouterLogitsFinite`]
 //! witness, which stops the step.
 
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, UnOp, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, RedOp, Scalar, Traced, ops};
 use poot_weights::{MoeRole, WeightId, WeightMap, WeightRole};
 
 use super::linear::{Weight, WeightError, linear};
@@ -362,7 +362,7 @@ pub fn route(
                 (Some(bias), Some(RouterBias::SelectionOnly)) => {
                     let shape = b.aval(scores)?.shape;
                     b.binary(
-                        BinOp::Add,
+                        ElementwiseBinOp::Add,
                         scores,
                         b.broadcast(bias.declare_f32(b)?, shape)?,
                     )?
@@ -408,7 +408,7 @@ pub fn route(
             let shape = b.aval(gate.weights)?.shape;
             let scale =
                 b.broadcast(b.reshape(scale.declare_f32(b)?, vec![1, p.experts])?, shape)?;
-            b.binary(BinOp::Mul, gate.weights, scale)?
+            b.binary(ElementwiseBinOp::Mul, gate.weights, scale)?
         }
         None => gate.weights,
     };
@@ -416,7 +416,7 @@ pub fn route(
     Ok(Routes {
         ids,
         weights: match p.scale {
-            Some(scale) => b.binary_scalar(BinOp::Mul, weights, Scalar::F32(scale))?,
+            Some(scale) => b.binary_scalar(ElementwiseBinOp::Mul, weights, Scalar::F32(scale))?,
             None => weights,
         },
     })
@@ -430,9 +430,9 @@ fn scaled_input(b: &Builder, x: Traced, w: &RouterWeights) -> Result<Traced, Tra
     let shape = b.aval(x)?.shape;
     let width = shape[shape.len() - 1];
     let normed = ops::rmsnorm_no_weight(b, x, norm.eps())?;
-    let scaled = b.binary(BinOp::Mul, normed, scale.declare_f32(b)?)?;
+    let scaled = b.binary(ElementwiseBinOp::Mul, normed, scale.declare_f32(b)?)?;
     Ok(b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         scaled,
         Builder::f32(1.0 / (width as f32).sqrt()),
     )?)
@@ -459,7 +459,7 @@ fn group_eligible(
             let two_best = ops::top_k_keep_mask(b, rank, 2)?;
             b.reduce(
                 RedOp::Sum,
-                b.binary(BinOp::Mul, grouped, two_best)?,
+                b.binary(ElementwiseBinOp::Mul, grouped, two_best)?,
                 2,
                 false,
             )?
@@ -504,15 +504,18 @@ fn softmax_top_k(
     // The best expert is selected for every `top_k >= 1`, so the maximum is shared by the
     // selection and the full sum, and every denominator holds at least `exp(0) = 1`.
     let max = b.reduce(RedOp::Max, scores, last, true)?;
-    let exp = b.unary(UnOp::Exp, b.binary(BinOp::Sub, scores, max)?)?;
-    let selected = b.binary(BinOp::Mul, exp, keep)?;
+    let exp = b.unary(
+        ElementwiseUnOp::Exp,
+        b.binary(ElementwiseBinOp::Sub, scores, max)?,
+    )?;
+    let selected = b.binary(ElementwiseBinOp::Mul, exp, keep)?;
     let denominator = if renormalize {
         b.reduce(RedOp::Sum, selected, last, true)?
     } else {
         b.reduce(RedOp::Sum, exp, last, true)?
     };
     Ok(Gate {
-        weights: b.binary(BinOp::Div, selected, denominator)?,
+        weights: b.binary(ElementwiseBinOp::Div, selected, denominator)?,
         denominator,
     })
 }
@@ -523,7 +526,9 @@ fn softmax_top_k(
 pub fn scores(b: &Builder, logits: Traced, kind: RouterKind) -> Result<Traced, TraceError> {
     match kind {
         RouterKind::SigmoidBiasedTopK(_) => Ok(ops::sigmoid(b, logits)?),
-        RouterKind::SqrtSoftplusBiasedTopK => Ok(b.unary(UnOp::Sqrt, ops::softplus(b, logits)?)?),
+        RouterKind::SqrtSoftplusBiasedTopK => {
+            Ok(b.unary(ElementwiseUnOp::Sqrt, ops::softplus(b, logits)?)?)
+        }
         RouterKind::SoftmaxTopK { .. } | RouterKind::TopKSoftmax => {
             Err(WiringError::ScoresOfSoftmaxRouter.into())
         }
@@ -544,11 +549,11 @@ fn biased_top_k(
     let last = b.aval(logits)?.shape.len() - 1;
     let scores = ops::canonical_router_scores(b, scores(b, logits, kind)?)?;
     let keep = ops::top_k_keep_mask(b, rank, top_k)?;
-    let selected = b.binary(BinOp::Mul, scores, keep)?;
+    let selected = b.binary(ElementwiseBinOp::Mul, scores, keep)?;
     let denominator = b.reduce(RedOp::Sum, selected, last, true)?;
     Ok(Gate {
         weights: if renormalize {
-            b.binary(BinOp::Div, selected, denominator)?
+            b.binary(ElementwiseBinOp::Div, selected, denominator)?
         } else {
             selected
         },
@@ -564,11 +569,16 @@ fn by_slot(b: &Builder, rank: Traced, gate: Traced, top_k: usize) -> Result<Trac
     let slots = b.slice(b.iota(e)?, 0, 0, top_k)?;
     let rank = b.broadcast(b.reshape(rank, vec![t, 1, e])?, vec![t, top_k, e])?;
     let slots = b.broadcast(b.reshape(slots, vec![1, top_k, 1])?, vec![t, top_k, e])?;
-    let at_least = b.binary(BinOp::Ge, rank, slots)?;
-    let at_most = b.binary(BinOp::Ge, slots, rank)?;
-    let is_slot = b.binary(BinOp::Mul, at_least, at_most)?;
+    let at_least = b.binary(ElementwiseBinOp::Ge, rank, slots)?;
+    let at_most = b.binary(ElementwiseBinOp::Ge, slots, rank)?;
+    let is_slot = b.binary(ElementwiseBinOp::Mul, at_least, at_most)?;
     let gate = b.broadcast(b.reshape(gate, vec![t, 1, e])?, vec![t, top_k, e])?;
-    Ok(b.reduce(RedOp::Sum, b.binary(BinOp::Mul, is_slot, gate)?, 2, false)?)
+    Ok(b.reduce(
+        RedOp::Sum,
+        b.binary(ElementwiseBinOp::Mul, is_slot, gate)?,
+        2,
+        false,
+    )?)
 }
 
 #[cfg(test)]

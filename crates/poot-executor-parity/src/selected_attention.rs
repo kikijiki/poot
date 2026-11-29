@@ -249,15 +249,16 @@ pub fn deep_decode_pair(lk: usize) -> (Fixture, Fixture) {
     let mask_in = b
         .constant("mask", TensorType::f32(vec![1, 1, 1, lk]))
         .unwrap();
-    let out = poot_graph_ir::ops::attention_masked_softcap(
+    let out = poot_graph_ir::ops::masked_attention(
         &b,
-        q_in,
-        k_in,
-        v_in,
-        case.n_rep,
-        case.scale(),
-        mask_in,
-        None,
+        poot_graph_ir::ops::MaskedAttention::new(
+            q_in,
+            k_in,
+            v_in,
+            case.n_rep,
+            case.scale(),
+            mask_in,
+        ),
     )
     .unwrap();
     let dense = Fixture {

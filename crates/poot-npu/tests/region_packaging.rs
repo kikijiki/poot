@@ -9,7 +9,7 @@ use std::ops::Range;
 use poot_codegen::KernelCode;
 use poot_executor::RegionLoader;
 
-use poot_graph_ir::{BinOp, Builder, Graph, Outputs, Slot, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Outputs, Slot, StateRole, TensorType};
 use poot_graph_plan::{
     Capability, CompileLimits, CompileOptions, NpuTarget, PlanError, Program, Refusal, Region,
     Target, compile,
@@ -68,7 +68,11 @@ fn chain(len: usize) -> Graph {
     let c = b.constant("c", TensorType::f32(shape)).unwrap();
     let mut acc = x;
     for i in 0..len {
-        let op = if i % 2 == 0 { BinOp::Add } else { BinOp::Mul };
+        let op = if i % 2 == 0 {
+            ElementwiseBinOp::Add
+        } else {
+            ElementwiseBinOp::Mul
+        };
         acc = b.binary(op, acc, c).unwrap();
     }
     b.finish(acc).unwrap()
@@ -88,7 +92,7 @@ fn independent(n: usize) -> Graph {
         let x = b
             .slot_named(Slot::Activation, &format!("x{i}"), ty())
             .unwrap();
-        let next = b.binary(BinOp::Add, state, x).unwrap();
+        let next = b.binary(ElementwiseBinOp::Add, state, x).unwrap();
         result.get_or_insert(next);
         states.push((state, next));
     }
@@ -282,8 +286,8 @@ fn a_published_value_is_returned_and_still_feeds_the_next_equation_on_chip() {
     let state = b
         .state_input("s", TensorType::f32(shape), StateRole::Recurrent)
         .unwrap();
-    let first = b.binary(BinOp::Add, x, state).unwrap();
-    let second = b.binary(BinOp::Mul, first, x).unwrap();
+    let first = b.binary(ElementwiseBinOp::Add, x, state).unwrap();
+    let second = b.binary(ElementwiseBinOp::Mul, first, x).unwrap();
     let g = b
         .finish(Outputs::new(second).with_state(&[(state, first)]))
         .unwrap();
@@ -322,7 +326,11 @@ fn an_intel_npu_target_packages_the_whole_graph_as_one_region() {
     let c = b.constant("c", TensorType::new(shape, DType::F16)).unwrap();
     let mut acc = x;
     for i in 0..6 {
-        let op = if i % 2 == 0 { BinOp::Add } else { BinOp::Mul };
+        let op = if i % 2 == 0 {
+            ElementwiseBinOp::Add
+        } else {
+            ElementwiseBinOp::Mul
+        };
         acc = b.binary(op, acc, c).unwrap();
     }
     let g = b.finish(acc).unwrap();
@@ -371,26 +379,35 @@ fn an_intel_npu_target_packages_the_whole_graph_as_one_region() {
 /// literal arithmetic has no AIE schedule, so the compile fails.
 #[test]
 fn an_aie_target_fuses_its_row_regions_without_side_outputs() {
-    use poot_graph_ir::{OpKind, RedOp, Scalar, UnOp};
+    use poot_graph_ir::{ElementwiseUnOp, OpKind, RedOp, Scalar};
     let b = Builder::for_tests();
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![4, 8]))
         .unwrap();
     let c = b.constant("c", TensorType::f32(vec![4, 8])).unwrap();
-    let r = b.binary(BinOp::Mul, x, c).unwrap();
+    let r = b.binary(ElementwiseBinOp::Mul, x, c).unwrap();
     let ss = b
-        .reduce(RedOp::Sum, b.binary(BinOp::Mul, r, r).unwrap(), 1, true)
+        .reduce(
+            RedOp::Sum,
+            b.binary(ElementwiseBinOp::Mul, r, r).unwrap(),
+            1,
+            true,
+        )
         .unwrap();
     let mean = b
         .binary_scalar(
-            BinOp::Add,
-            b.binary_scalar(BinOp::Mul, ss, Scalar::F32(1.0 / 8.0))
+            ElementwiseBinOp::Add,
+            b.binary_scalar(ElementwiseBinOp::Mul, ss, Scalar::F32(1.0 / 8.0))
                 .unwrap(),
             Scalar::F32(1e-6),
         )
         .unwrap();
     let normed = b
-        .binary(BinOp::Div, r, b.unary(UnOp::Sqrt, mean).unwrap())
+        .binary(
+            ElementwiseBinOp::Div,
+            r,
+            b.unary(ElementwiseUnOp::Sqrt, mean).unwrap(),
+        )
         .unwrap();
     // Gathers read `r` and the normed rows after the norm: no row region takes a gather in.
     let ids = b
@@ -398,7 +415,7 @@ fn an_aie_target_fuses_its_row_regions_without_side_outputs() {
         .unwrap();
     let out = b
         .binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             b.gather(normed, 0, ids).unwrap(),
             b.gather(r, 0, ids).unwrap(),
         )

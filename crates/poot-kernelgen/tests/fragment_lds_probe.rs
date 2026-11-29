@@ -10,7 +10,7 @@
 //! The compile rows need only the toolchain; the `_on_*` rows dispatch on the device and skip (loudly) without
 //! one. PTX rows run on a pod.
 
-use poot_codegen::{Target, artifact_path, compile, compile_kernel, kernel_handle};
+use poot_codegen::{CodegenTarget, artifact_path, compile, compile_kernel, kernel_handle};
 use poot_kernel_ir::test_support::{AccInit, FragmentProbe, Readout};
 use poot_kernel_ir::{FragmentMajor, WmmaDtype};
 use poot_runtime_common::BufferRole;
@@ -204,9 +204,13 @@ fn spirv_probes_validate() {
     }
     let dir = work_dir("poot-fragment-probe-spirv");
     for (i, spec) in portable_probes(WmmaDtype::F16).iter().enumerate() {
-        let out = artifact_path(&dir, &kernel_name(i), Target::SpirvVulkan);
-        compile(&spec.body(&kernel_name(i)), Target::SpirvVulkan, &out)
-            .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
+        let out = artifact_path(&dir, &kernel_name(i), CodegenTarget::SpirvVulkan);
+        compile(
+            &spec.body(&kernel_name(i)),
+            CodegenTarget::SpirvVulkan,
+            &out,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
         let v = std::process::Command::new("spirv-val")
             .args(["--target-env", "vulkan1.3"])
             .arg(&out)
@@ -225,14 +229,14 @@ fn spirv_probes_validate() {
 #[test]
 fn spirv_refuses_bf16_and_declared_element_access() {
     let dir = work_dir("poot-fragment-probe-spirv-refusals");
-    let out = artifact_path(&dir, "refused", Target::SpirvVulkan);
+    let out = artifact_path(&dir, "refused", CodegenTarget::SpirvVulkan);
     let bf16 = portable_probes(WmmaDtype::Bf16).remove(0).body("refused");
-    let error = compile(&bf16, Target::SpirvVulkan, &out)
+    let error = compile(&bf16, CodegenTarget::SpirvVulkan, &out)
         .unwrap_err()
         .to_string();
     assert!(error.to_lowercase().contains("bf16"), "{error}");
     let element = declared_probes(WmmaDtype::F16).remove(0).body("refused");
-    let error = compile(&element, Target::SpirvVulkan, &out)
+    let error = compile(&element, CodegenTarget::SpirvVulkan, &out)
         .unwrap_err()
         .to_string();
     assert!(
@@ -251,7 +255,7 @@ fn nvptx_probes_lower_layouts_and_refuse_element_access() {
     }
     let dir = work_dir("poot-fragment-probe-nvptx");
     let element = declared_probes(WmmaDtype::F16).remove(0).body("refused");
-    let error = compile(&element, Target::Nvptx, &dir.join("refused.ptx"))
+    let error = compile(&element, CodegenTarget::Nvptx, &dir.join("refused.ptx"))
         .unwrap_err()
         .to_string();
     assert!(
@@ -260,8 +264,8 @@ fn nvptx_probes_lower_layouts_and_refuse_element_access() {
     );
     for dtype in [WmmaDtype::F16, WmmaDtype::Bf16] {
         for (i, spec) in portable_probes(dtype).iter().enumerate() {
-            let out = artifact_path(&dir, &kernel_name(i), Target::Nvptx);
-            compile(&spec.body(&kernel_name(i)), Target::Nvptx, &out)
+            let out = artifact_path(&dir, &kernel_name(i), CodegenTarget::Nvptx);
+            compile(&spec.body(&kernel_name(i)), CodegenTarget::Nvptx, &out)
                 .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
             let ptx = std::fs::read_to_string(&out).unwrap();
             let layout = |m: FragmentMajor| if m == Col { "col" } else { "row" };
@@ -316,7 +320,7 @@ fn amdgcn_probes_compile() {
         return;
     }
     let dir = work_dir("poot-fragment-probe-amdgcn");
-    let target = Target::AmdGcn(arch);
+    let target = CodegenTarget::AmdGcn(arch);
     for dtype in [WmmaDtype::F16, WmmaDtype::Bf16] {
         for (i, spec) in portable_probes(dtype)
             .iter()
@@ -355,10 +359,10 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
 /// Dispatch every portable f16 probe on the wgpu cooperative matrix (RADV).
 #[test]
 fn fragment_probes_match_the_host_reference_on_wgpu() {
-    use poot_wgpu_runtime::{Context, DeviceBuffer};
+    use poot_wgpu_runtime::{WgpuBuffer, WgpuContext};
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        WgpuContext::new(),
     ) else {
         return;
     };
@@ -366,7 +370,7 @@ fn fragment_probes_match_the_host_reference_on_wgpu() {
         poot_test_util::skip_report("poot-kernelgen", &"llc not on PATH");
         return;
     }
-    let upload = |role, storage, bytes: &[u8]| -> DeviceBuffer {
+    let upload = |role, storage, bytes: &[u8]| -> WgpuBuffer {
         let buf = ctx
             .alloc_storage(role, storage, bytes.len() / storage.element().byte_width())
             .expect("alloc");
@@ -380,7 +384,7 @@ fn fragment_probes_match_the_host_reference_on_wgpu() {
     for (i, spec) in portable_probes(WmmaDtype::F16).iter().enumerate() {
         let case = Case::new(spec);
         let body = spec.body(&kernel_name(i));
-        let out = artifact_path(&dir, &kernel_name(i), Target::SpirvVulkan);
+        let out = artifact_path(&dir, &kernel_name(i), CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out)
             .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
         let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -413,10 +417,10 @@ fn fragment_probes_match_the_host_reference_on_wgpu() {
 /// The same probes through the raw Vulkan runtime.
 #[test]
 fn fragment_probes_match_the_host_reference_on_vulkan() {
-    use poot_vulkan_runtime::{Context, DeviceBuffer};
+    use poot_vulkan_runtime::{VulkanBuffer, VulkanContext};
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        VulkanContext::new(),
     ) else {
         return;
     };
@@ -424,7 +428,7 @@ fn fragment_probes_match_the_host_reference_on_vulkan() {
         poot_test_util::skip_report("poot-kernelgen", &"llc not on PATH");
         return;
     }
-    let upload = |role, storage, bytes: &[u8]| -> DeviceBuffer {
+    let upload = |role, storage, bytes: &[u8]| -> VulkanBuffer {
         let buf = ctx
             .alloc_storage(role, storage, bytes.len() / storage.element().byte_width())
             .expect("alloc");
@@ -438,7 +442,7 @@ fn fragment_probes_match_the_host_reference_on_vulkan() {
     for (i, spec) in portable_probes(WmmaDtype::F16).iter().enumerate() {
         let case = Case::new(spec);
         let body = spec.body(&kernel_name(i));
-        let out = artifact_path(&dir, &kernel_name(i), Target::SpirvVulkan);
+        let out = artifact_path(&dir, &kernel_name(i), CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out)
             .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
         let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -483,7 +487,7 @@ fn fragment_probes_match_the_host_reference_on_rocm() {
     };
     let arch = poot_target::AmdArch::from_isa_name(ctx.isa_name(), ctx.wavefront())
         .expect("classify the device arch");
-    let target = Target::AmdGcn(arch);
+    let target = CodegenTarget::AmdGcn(arch);
     let upload = |storage: BufferStorage, bytes: &[u8]| {
         let buf = ctx
             .allocate(
@@ -572,7 +576,7 @@ fn fragment_probes_match_the_host_reference_on_ptx() {
             let name = kernel_name(index);
             let case = Case::new(spec);
             let body = spec.body(&name);
-            let out = artifact_path(&dir, &name, Target::Nvptx);
+            let out = artifact_path(&dir, &name, CodegenTarget::Nvptx);
             let artifact = compile_kernel(&body, poot_target::Backend::Nvptx, &out)
                 .unwrap_or_else(|e| panic!("{}: {e}", label(spec)));
             let kernel = kernel_handle(&body, &artifact).unwrap();

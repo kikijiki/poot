@@ -20,12 +20,17 @@ fn trace_kinds(f: fn(&Builder, Traced) -> Result<Traced, BuilderError>) -> Vec<O
 /// `Erf` primitive. Mutation: emit `silu` as `x * sigmoid(x)`; the `Div` is gone and the row goes red.
 #[test]
 fn activations_are_compositions_over_the_transcendental_primitives() {
-    use BinOp::{Add, Div, Mul};
+    use ElementwiseBinOp::{Add, Div, Mul};
     let un = OpKind::Unary;
     let bin = OpKind::Binary;
     assert_eq!(
         trace_kinds(silu),
-        [un(UnOp::Neg), un(UnOp::Exp), bin(Add), bin(Div)]
+        [
+            un(ElementwiseUnOp::Neg),
+            un(ElementwiseUnOp::Exp),
+            bin(Add),
+            bin(Div)
+        ]
     );
     assert_eq!(
         trace_kinds(gelu),
@@ -36,16 +41,22 @@ fn activations_are_compositions_over_the_transcendental_primitives() {
             bin(Add),
             bin(Mul),
             bin(Mul),
-            un(UnOp::Exp),
+            un(ElementwiseUnOp::Exp),
             bin(Add),
             bin(Div),
         ]
     );
     assert_eq!(
         trace_kinds(gelu_erf),
-        [bin(Mul), un(UnOp::Erf), bin(Add), bin(Mul), bin(Mul)]
+        [
+            bin(Mul),
+            un(ElementwiseUnOp::Erf),
+            bin(Add),
+            bin(Mul),
+            bin(Mul)
+        ]
     );
-    assert_eq!(trace_kinds(tanh), [un(UnOp::Tanh)]);
+    assert_eq!(trace_kinds(tanh), [un(ElementwiseUnOp::Tanh)]);
 }
 
 /// `swiglu`/`geglu` are the gate's activation equations plus one trailing `Mul` by `up`.
@@ -71,7 +82,7 @@ fn swiglu_and_geglu_emit_activation_then_mul() {
             .map(|e| e.op.clone())
             .collect();
         let mut want = trace_kinds(act);
-        want.push(OpKind::Binary(BinOp::Mul));
+        want.push(OpKind::Binary(ElementwiseBinOp::Mul));
         assert_eq!(kinds, want);
     }
 }
@@ -81,8 +92,10 @@ fn swiglu_and_geglu_emit_activation_then_mul() {
 /// Neumann-doubling implementation.
 fn ut_inverse_block_recursive(b: &Builder, attn: Traced, c: usize, rank: usize) -> Traced {
     if c == 1 {
-        let zero = b.binary(BinOp::Sub, attn, attn).unwrap();
-        return b.binary_scalar(BinOp::Add, zero, Scalar::F32(1.0)).unwrap();
+        let zero = b.binary(ElementwiseBinOp::Sub, attn, attn).unwrap();
+        return b
+            .binary_scalar(ElementwiseBinOp::Add, zero, Scalar::F32(1.0))
+            .unwrap();
     }
     assert_eq!(
         c % 2,
@@ -105,8 +118,8 @@ fn ut_inverse_block_recursive(b: &Builder, attn: Traced, c: usize, rank: usize) 
     let d_inv = ut_inverse_block_recursive(b, d_attn, half, rank);
     let ba = b.matmul(b_block, a_inv).unwrap();
     let dba = b.matmul(d_inv, ba).unwrap();
-    let neg_dba = b.unary(UnOp::Neg, dba).unwrap();
-    let zeros = b.binary(BinOp::Sub, a_inv, a_inv).unwrap();
+    let neg_dba = b.unary(ElementwiseUnOp::Neg, dba).unwrap();
+    let zeros = b.binary(ElementwiseBinOp::Sub, a_inv, a_inv).unwrap();
 
     let top = b.concat(ax1, &[a_inv, zeros]).unwrap();
     let bottom = b.concat(ax1, &[neg_dba, d_inv]).unwrap();

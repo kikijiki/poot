@@ -11,7 +11,7 @@ use crate::budget::TraceLimits;
 use crate::builder::append::BuilderAppendPlan;
 use crate::builder::{Builder, Traced};
 use crate::error::BuilderError;
-use crate::graph::{Graph, Operand, ValueId};
+use crate::graph::{Atom, Graph, ValueId};
 use crate::op::{
     ContractionHead, ContractionRows, FusedOperand, FusedRegion, KeyLayout, KvBound, MaskOperand,
     OpKind, RowRegion, RowStep, ScanFamily, SinkOperand,
@@ -40,7 +40,7 @@ pub struct Decomposition {
 /// primitive equations exactly as the tracer's `ops::` function bakes them:
 ///
 /// - `Attention(attrs)`: the one attention composite, `ops::attention_over_keys` (the body of
-///   [`ops::attention_masked_softcap`] and [`ops::attention_live`]), for every phase, key layout and bound.
+///   [`ops::masked_attention`] and [`ops::attention_live`]), for every phase, key layout and bound.
 /// - `Rope { rot }`: [`ops::rope_partial`] over `x`'s last axis.
 /// - `ContractionEpilogue { head, region }`: the head op over its two operands, then the region's steps with
 ///   local 0 the head's result (the dtype the head declares: a narrow head has already rounded).
@@ -140,18 +140,18 @@ pub fn decompose(
             };
             ops::attention_over_keys(
                 &b,
-                ops::KeyedAttention {
+                ops::MaskedAttention {
                     q,
                     keys,
                     v,
+                    mask,
                     n_rep: attrs.n_rep,
                     scale: attrs.scale,
-                    mask,
                     attn_logit_softcap: attrs.softcap,
-                    live_len: len,
                     sinks,
-                    precision: attrs.precision,
                 },
+                len,
+                attrs.precision,
             )?
         }
         OpKind::Rope { rot } => {
@@ -393,15 +393,15 @@ fn region_operand(
     plan: &mut BuilderAppendPlan,
     locals: &[Traced],
     operand: &FusedOperand,
-) -> Result<Option<Operand>, BuilderError> {
+) -> Result<Option<Atom>, BuilderError> {
     Ok(Some(match operand {
         FusedOperand::Local(local) => {
             let Some(value) = locals.get(local.index()) else {
                 return Ok(None);
             };
-            Operand::Value(value.id())
+            Atom::Value(value.id())
         }
-        FusedOperand::Lit(scalar) => Operand::Lit(*scalar),
+        FusedOperand::Lit(scalar) => Atom::Lit(*scalar),
         FusedOperand::PackLane { input, lane } => {
             let Some(packed) = locals.get(input.index()).map(|value| value.id()) else {
                 return Ok(None);
@@ -417,7 +417,7 @@ fn region_operand(
                 start: lane.index(),
                 end: lane.index() + 1,
             };
-            Operand::Value(plan.equation(slice, vec![Operand::Value(packed)])?.id())
+            Atom::Value(plan.equation(slice, vec![Atom::Value(packed)])?.id())
         }
     }))
 }
@@ -467,7 +467,7 @@ fn stage_region(
         let Some(part) = locals.get(local.index()) else {
             return Ok(None);
         };
-        parts.push(Operand::Value(part.id()));
+        parts.push(Atom::Value(part.id()));
     }
     let Some(axis) = plan
         .type_of(locals[region.pack[0].index()].id())
@@ -500,7 +500,7 @@ fn contraction_epilogue(
     let mut plan = b.append_plan(0)?;
     let operands = head_operands
         .iter()
-        .map(|operand| Operand::Value(operand.id()))
+        .map(|operand| Atom::Value(operand.id()))
         .collect();
     let mut locals = vec![plan.equation(head.op(), operands)?];
     locals.extend_from_slice(extras);
@@ -549,8 +549,8 @@ fn fused_row(
 pub(crate) mod tests {
     use super::*;
     use crate::op::{
-        AttentionAttrs, BinOp, FusedOp, FusedStep, LaneId, LocalId, OpClass, RedOp, SampleRule,
-        UnOp,
+        AttentionAttrs, ElementwiseBinOp, ElementwiseUnOp, FusedOp, FusedStep, LaneId, LocalId,
+        OpClass, RedOp, SampleRule,
     };
     use crate::types::{DType, Scalar};
     use poot_quant::PackedWeight;
@@ -617,14 +617,14 @@ pub(crate) mod tests {
             n_inputs: 3,
             steps: vec![
                 FusedStep {
-                    op: FusedOp::Binary(BinOp::Add),
+                    op: FusedOp::Binary(ElementwiseBinOp::Add),
                     inputs: vec![
                         FusedOperand::Local(LocalId::new(0)),
                         FusedOperand::Local(LocalId::new(1)),
                     ],
                 },
                 FusedStep {
-                    op: FusedOp::Binary(BinOp::Add),
+                    op: FusedOp::Binary(ElementwiseBinOp::Add),
                     inputs: vec![
                         FusedOperand::Local(LocalId::new(3)),
                         FusedOperand::Local(LocalId::new(2)),
@@ -659,12 +659,15 @@ pub(crate) mod tests {
         let f32_region = FusedRegion {
             n_inputs: 2,
             steps: vec![
-                step(FusedOp::Unary(UnOp::Exp), vec![local(0)]),
+                step(FusedOp::Unary(ElementwiseUnOp::Exp), vec![local(0)]),
                 step(
-                    FusedOp::Binary(BinOp::Add),
+                    FusedOp::Binary(ElementwiseBinOp::Add),
                     vec![local(2), FusedOperand::Lit(Scalar::F32(1.0))],
                 ),
-                step(FusedOp::Binary(BinOp::Div), vec![local(1), local(3)]),
+                step(
+                    FusedOp::Binary(ElementwiseBinOp::Div),
+                    vec![local(1), local(3)],
+                ),
             ],
             output: LocalId::new(4),
             pack: Vec::new(),
@@ -676,8 +679,11 @@ pub(crate) mod tests {
         let i32_region = FusedRegion {
             n_inputs: 1,
             steps: vec![
-                step(FusedOp::Binary(BinOp::Add), vec![lane(0), lane(1)]),
-                step(FusedOp::Unary(UnOp::Not), vec![local(1)]),
+                step(
+                    FusedOp::Binary(ElementwiseBinOp::Add),
+                    vec![lane(0), lane(1)],
+                ),
+                step(FusedOp::Unary(ElementwiseUnOp::Not), vec![local(1)]),
             ],
             output: LocalId::new(2),
             pack: vec![LocalId::new(1), LocalId::new(2)],
@@ -691,11 +697,11 @@ pub(crate) mod tests {
                     input: local(0),
                 },
                 RowStep::Pointwise {
-                    op: FusedOp::Binary(BinOp::Sub),
+                    op: FusedOp::Binary(ElementwiseBinOp::Sub),
                     inputs: vec![local(0), local(1)],
                 },
                 RowStep::Pointwise {
-                    op: FusedOp::Unary(UnOp::Exp),
+                    op: FusedOp::Unary(ElementwiseUnOp::Exp),
                     inputs: vec![local(2)],
                 },
                 RowStep::Reduce {
@@ -703,7 +709,7 @@ pub(crate) mod tests {
                     input: local(3),
                 },
                 RowStep::Pointwise {
-                    op: FusedOp::Binary(BinOp::Div),
+                    op: FusedOp::Binary(ElementwiseBinOp::Div),
                     inputs: vec![local(3), local(4)],
                 },
             ],
@@ -724,8 +730,11 @@ pub(crate) mod tests {
             f32(&[1, 4, 5, 5]),
         ];
         vec![
-            (OpKind::Unary(UnOp::Neg), vec![f32(&[2, 3])]),
-            (OpKind::Binary(BinOp::Add), vec![f32(&[2, 3]), f32(&[3])]),
+            (OpKind::Unary(ElementwiseUnOp::Neg), vec![f32(&[2, 3])]),
+            (
+                OpKind::Binary(ElementwiseBinOp::Add),
+                vec![f32(&[2, 3]), f32(&[3])],
+            ),
             (
                 OpKind::Select,
                 vec![typed(&[2], i32), typed(&[2], i32), typed(&[2], i32)],

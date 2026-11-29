@@ -25,7 +25,7 @@ const ALLOWED_FILES: &[(&str, &str)] = &[
     (
         "crates/poot-vulkan-runtime/src/validation.rs",
         "`POOT_VULKAN_VALIDATION` is the raw Vulkan lane's switch for the Khronos validation layer; moving it \
-         into `ContextOptions` needs the option plumbed through the driver so the llm and serve rows of that \
+         into `VulkanContextOptions` needs the option plumbed through the driver so the llm and serve rows of that \
          lane keep running under the layer (owed, POOT-1252 report)",
     ),
 ];

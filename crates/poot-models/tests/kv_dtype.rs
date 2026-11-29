@@ -3,7 +3,7 @@
 //! the cache exists); f32 stays the exact reference and traces no narrowing at all; a backend that cannot
 //! hold the dtype refuses it by name; and the oracle evaluates the narrowed state the device stores.
 
-use poot_executor_parity::token_step::Step;
+use poot_executor_parity::token_step::TokenStep;
 use poot_graph_ir::{Graph, OpKind, StateRole};
 use poot_graph_plan::{CompileError, KernelChoice, PlanError, Program, Target, compile};
 use poot_kernelgen::{KernelRequest, KvLane};
@@ -121,10 +121,10 @@ fn an_f16_cache_is_read_by_the_fused_attention_through_the_f16_lane() {
             let widened = program.graph().eqns().iter().any(|eqn| {
                 matches!(eqn.op, OpKind::Cast { to: DType::F32 })
                     && eqn.inputs.iter().any(|operand| match operand {
-                        poot_graph_ir::Operand::Value(v) => {
+                        poot_graph_ir::Atom::Value(v) => {
                             program.graph().aval(*v).dtype == DType::F16
                         }
-                        poot_graph_ir::Operand::Lit(_) => false,
+                        poot_graph_ir::Atom::Lit(_) => false,
                     })
             });
             assert!(
@@ -188,10 +188,10 @@ fn an_f32_cache_traces_no_narrowing() {
         let cache_casts = graph.eqns().iter().filter(|eqn| {
             matches!(eqn.op, OpKind::Cast { .. })
                 && eqn.inputs.iter().any(|operand| match operand {
-                    poot_graph_ir::Operand::Value(v) => {
+                    poot_graph_ir::Atom::Value(v) => {
                         graph.aval(*v).dtype == graph.aval(eqn.out).dtype
                     }
-                    poot_graph_ir::Operand::Lit(_) => false,
+                    poot_graph_ir::Atom::Lit(_) => false,
                 })
         });
         assert_eq!(cache_casts.count(), 0, "{shape:?}: no identity cast");
@@ -217,7 +217,7 @@ fn an_f32_cache_traces_no_narrowing() {
 #[test]
 fn the_oracle_evaluates_the_cache_the_device_stores() {
     let m = model();
-    let prefill = Step::new(&PROMPT, 0);
+    let prefill = TokenStep::new(&PROMPT, 0);
     let run = |kv: KvDtype| {
         let graph = trace(
             &m,

@@ -6,13 +6,13 @@
 //! lane stays a small integer, so reduction order, parallel sums, and FMA contraction cannot change the
 //! packet bits.
 //!
-//! The admission is a structural classifier. `witness_op` maps every `OpKind`, `BinOp`, `RedOp`, and
+//! The admission is a structural classifier. `witness_op` maps every `OpKind`, `ElementwiseBinOp`, `RedOp`, and
 //! `DType` with an exhaustive `match` and no wildcard arm, so a new operation does not compile until it is
 //! classified.
 
 use crate::graph_validation::{ValidationPacketPlan, ValidationPacketSource};
-use poot_graph_ir::op::{BinOp, OpKind, RedOp};
-use poot_graph_ir::{Eqn, Graph, Operand, Scalar, ValidationPacketLayout, ValueId, ValueTable};
+use poot_graph_ir::op::{ElementwiseBinOp, OpKind, RedOp};
+use poot_graph_ir::{Atom, Eqn, Graph, Scalar, ValidationPacketLayout, ValueId, ValueTable};
 use poot_kernel_ir::{Body, COLLECTIVE_LANES, WmmaDtype};
 use poot_kernelgen::{BodyUse, FragmentUse, KernelRequirements, UnmeasurableLds};
 use poot_target::{
@@ -116,21 +116,21 @@ enum WitnessOp {
     Unsupported,
 }
 
-fn witness_bin_op(op: BinOp) -> WitnessOp {
+fn witness_bin_op(op: ElementwiseBinOp) -> WitnessOp {
     match op {
-        BinOp::Ge | BinOp::GeU => WitnessOp::Observation,
-        BinOp::Add => WitnessOp::Add,
-        BinOp::Sub => WitnessOp::Sub,
-        BinOp::Mul => WitnessOp::Mul,
-        BinOp::Max => WitnessOp::Max,
+        ElementwiseBinOp::Ge | ElementwiseBinOp::GeU => WitnessOp::Observation,
+        ElementwiseBinOp::Add => WitnessOp::Add,
+        ElementwiseBinOp::Sub => WitnessOp::Sub,
+        ElementwiseBinOp::Mul => WitnessOp::Mul,
+        ElementwiseBinOp::Max => WitnessOp::Max,
         // Division/remainder and bitwise operations do not preserve the count domain.
-        BinOp::Div
-        | BinOp::RemU
-        | BinOp::And
-        | BinOp::Or
-        | BinOp::Xor
-        | BinOp::Shl
-        | BinOp::Shr => WitnessOp::Unsupported,
+        ElementwiseBinOp::Div
+        | ElementwiseBinOp::RemU
+        | ElementwiseBinOp::And
+        | ElementwiseBinOp::Or
+        | ElementwiseBinOp::Xor
+        | ElementwiseBinOp::Shl
+        | ElementwiseBinOp::Shr => WitnessOp::Unsupported,
     }
 }
 
@@ -231,14 +231,10 @@ impl<'g> WitnessWalk<'g> {
         }
     }
 
-    fn operand(
-        &mut self,
-        value: ValueId,
-        operand: &Operand,
-    ) -> Result<u64, DeviceWitnessRejection> {
+    fn operand(&mut self, value: ValueId, operand: &Atom) -> Result<u64, DeviceWitnessRejection> {
         match *operand {
-            Operand::Value(input) => self.bound(input),
-            Operand::Lit(literal) => {
+            Atom::Value(input) => self.bound(input),
+            Atom::Lit(literal) => {
                 let magnitude = match literal {
                     Scalar::I32(v) => Some(u64::from(v.unsigned_abs())),
                     Scalar::F32(v) if v.is_finite() && v.fract() == 0.0 => Some(v.abs() as u64),
@@ -304,7 +300,7 @@ impl<'g> WitnessWalk<'g> {
             WitnessOp::ReduceSum { axis } => {
                 let bounds = self.operands(eqn)?;
                 let extent = match eqn.inputs.first() {
-                    Some(Operand::Value(input)) => self
+                    Some(Atom::Value(input)) => self
                         .graph
                         .aval(*input)
                         .shape
@@ -323,8 +319,8 @@ impl<'g> WitnessWalk<'g> {
             }
             WitnessOp::Cast { to } => {
                 let from = match eqn.inputs.first() {
-                    Some(Operand::Value(input)) => self.graph.aval(*input).dtype,
-                    Some(Operand::Lit(literal)) => literal.dtype(),
+                    Some(Atom::Value(input)) => self.graph.aval(*input).dtype,
+                    Some(Atom::Lit(literal)) => literal.dtype(),
                     None => to,
                 };
                 if !count_dtype(from) || !count_dtype(to) {

@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::graph::{
-    BoundaryId, EditError, Eqn, Graph, Operand, Slot, SlotKey, Storage, ValueId, ValueMeta,
+    Atom, BoundaryId, EditError, Eqn, Graph, Slot, SlotKey, Storage, ValueId, ValueMeta,
 };
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::types::{DTypeClass, DTypeClassExt, TensorType};
@@ -130,7 +130,7 @@ enum IndexKind {
 
 /// The whole weight whose source carriers are exactly `sources`: every carrier is an unchunked source
 /// constant of one weight.
-fn packed_table_weight(g: &Graph, sources: &[Operand]) -> Option<WeightRef> {
+fn packed_table_weight(g: &Graph, sources: &[Atom]) -> Option<WeightRef> {
     let mut whole = None;
     for &operand in sources {
         let id = operand_value(operand)?;
@@ -358,9 +358,8 @@ pub(crate) fn host_gather_tables(
                     None,
                 ));
                 let gather = &g.eqns()[candidate.eqn];
-                let mut inputs: Vec<Operand> =
-                    carriers.iter().map(|&c| Operand::Value(c)).collect();
-                inputs.push(Operand::Value(iota));
+                let mut inputs: Vec<Atom> = carriers.iter().map(|&c| Atom::Value(c)).collect();
+                inputs.push(Atom::Value(iota));
                 replaced.insert(
                     candidate.eqn,
                     vec![
@@ -376,7 +375,7 @@ pub(crate) fn host_gather_tables(
                             op: OpKind::Reshape {
                                 shape: g.aval(candidate.out).shape.clone(),
                             },
-                            inputs: vec![Operand::Value(decoded)],
+                            inputs: vec![Atom::Value(decoded)],
                             out: candidate.out,
                             layer: gather.layer,
                         },
@@ -444,7 +443,7 @@ fn drop_unread_inputs(
 mod tests {
     use super::*;
 
-    use poot_graph_ir::{BinOp, Builder, Scalar, Traced};
+    use poot_graph_ir::{Builder, ElementwiseBinOp, Scalar, Traced};
     use poot_quant::format::WeightFormat;
     use poot_weights::{WeightId, WeightRole};
 
@@ -479,7 +478,7 @@ mod tests {
         let mut ids = token_ids(&b, 2);
         if let Some(offset) = offset {
             ids = b
-                .binary_scalar(BinOp::Add, ids, Scalar::I32(offset))
+                .binary_scalar(ElementwiseBinOp::Add, ids, Scalar::I32(offset))
                 .unwrap();
         }
         let sources: Vec<Traced> = descriptor
@@ -496,7 +495,7 @@ mod tests {
         let table = b.packed_dequant(&sources, descriptor).unwrap();
         // A model reads the gathered rows: a device-indexed site is cut right before that reader.
         let rows = b.gather(table, 0, ids).unwrap();
-        let mut out = b.unary(poot_graph_ir::UnOp::Neg, rows).unwrap();
+        let mut out = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, rows).unwrap();
         if tied_head {
             let x = b.reshape(out, vec![2, 160]).unwrap();
             out = b
@@ -638,7 +637,8 @@ mod tests {
                 .graph
                 .eqns()
                 .iter()
-                .any(|e| e.out == boundary.0 && matches!(e.op, OpKind::Binary(BinOp::Add))),
+                .any(|e| e.out == boundary.0
+                    && matches!(e.op, OpKind::Binary(ElementwiseBinOp::Add))),
             "the index producer stays in the graph"
         );
     }
@@ -737,7 +737,7 @@ mod tests {
         let second = b
             .reduce(poot_graph_ir::RedOp::Sum, second, 0, false)
             .unwrap();
-        let out = b.binary(BinOp::Add, first, second).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, first, second).unwrap();
         let g = b.finish(out).unwrap();
         let hosted = host_gather_tables(&g, &poot_weights::WeightAliases::none()).unwrap();
         assert!(hosted.sites.is_empty(), "{:?}", hosted.sites.len());

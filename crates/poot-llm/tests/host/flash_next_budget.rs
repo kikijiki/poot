@@ -20,7 +20,8 @@ use poot_llm::driver::capacity::{
 };
 use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
-    DriverOptions, Head, Layout, LoadOptions, ModelHandle, PreparedSetLimits, ServingShapes, Warm,
+    AdmittedKvLayout, DriverOptions, EntrySuffix, LoadOptions, ModelHandle, PreparedSetLimits,
+    ServingShapes, Warm,
 };
 use poot_models::registry::Registry;
 use poot_models::test_support::flash_next::SparseSet;
@@ -74,9 +75,9 @@ fn cell(isl: usize, osl: usize, chunk: usize) -> (DriverOptions, [usize; 1]) {
 
 fn shapes(prompts: &[usize]) -> ServingShapes<'_> {
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Prompts(prompts),
         windows: &[],
         adapters: &[],
@@ -379,7 +380,7 @@ fn the_score_window_chunk_is_fitted_to_the_turn_set() {
     let (handle, _set) = handle();
     let targets = rtx_pro_6000();
     let scored = poot_llm::Sampler::greedy().with_logprobs(20);
-    let heads = [Head::serving(&scored), Head::GREEDY];
+    let heads = [EntrySuffix::serving(&scored), EntrySuffix::GREEDY];
     let capacity = NonZeroUsize::new(2112).unwrap();
     let wanted = NonZeroUsize::new(2048).unwrap();
     let options = DriverOptions {
@@ -394,7 +395,7 @@ fn the_score_window_chunk_is_fitted_to_the_turn_set() {
             poot_graph_plan::DeviceOptions::none_for(&targets),
             || observe(free),
             &options,
-            &ServingShapes::turn(Layout::Contiguous, &heads),
+            &ServingShapes::turn(AdmittedKvLayout::Contiguous, &heads),
             candidates,
         )
     };

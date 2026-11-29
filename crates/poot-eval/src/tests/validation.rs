@@ -8,8 +8,8 @@ use poot_tensor::DType;
 use std::collections::HashMap;
 
 use poot_graph_ir::{
-    BinOp, Builder, ExecutionValidationFailure, Graph, Scalar, StateRole, TensorType, ValidationId,
-    ValueId,
+    Builder, ElementwiseBinOp, ExecutionValidationFailure, Graph, Scalar, StateRole, TensorType,
+    ValidationId, ValueId,
 };
 
 use crate::fp8::encode_e4m3fn_tensor;
@@ -45,8 +45,8 @@ fn stateful_fixture(value: f32) -> (Graph, HashMap<ValueId, Value>) {
         .unwrap();
     let x = b.constant("x", TensorType::f32([2])).unwrap();
     let witness = b.constant("witness", TensorType::f32([2])).unwrap();
-    let primary = b.binary(BinOp::Mul, x, state).unwrap();
-    let next = b.binary(BinOp::Add, x, state).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Mul, x, state).unwrap();
+    let next = b.binary(ElementwiseBinOp::Add, x, state).unwrap();
     let graph = graph_fixtures::finish_with_state_and_validations(
         b,
         primary,
@@ -93,7 +93,7 @@ fn storage_aware_stateful_fixture(value: f32) -> (Graph, HashMap<ValueId, Value>
         .state_input("state", TensorType::f32([2]), StateRole::Recurrent)
         .unwrap();
     let witness = b.constant("witness", TensorType::f32([2])).unwrap();
-    let next = b.binary(BinOp::Add, state, state).unwrap();
+    let next = b.binary(ElementwiseBinOp::Add, state, state).unwrap();
     let graph = graph_fixtures::finish_with_state_and_validations(
         b,
         raw,
@@ -122,9 +122,9 @@ fn exact_i32_stateful_fixture(value: f32) -> (Graph, HashMap<ValueId, Value>) {
         .unwrap();
     let x = b.constant("x", TensorType::f32([2])).unwrap();
     let witness = b.constant("witness", TensorType::f32([2])).unwrap();
-    let primary = b.binary(BinOp::Add, x, x).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let next = b
-        .binary_scalar(BinOp::Sub, counter, Scalar::I32(-1))
+        .binary_scalar(ElementwiseBinOp::Sub, counter, Scalar::I32(-1))
         .unwrap();
     let graph = graph_fixtures::finish_with_state_and_validations(
         b,
@@ -213,8 +213,8 @@ fn empty_validation_graph_is_compatible() {
             .state_input("state", TensorType::f32([1]), StateRole::Recurrent)
             .unwrap();
         let x = b.constant("x", TensorType::f32([1])).unwrap();
-        let primary = b.binary(BinOp::Mul, x, state).unwrap();
-        let next = b.binary(BinOp::Add, x, state).unwrap();
+        let primary = b.binary(ElementwiseBinOp::Mul, x, state).unwrap();
+        let next = b.binary(ElementwiseBinOp::Add, x, state).unwrap();
         let inputs = HashMap::from([
             (state.id(), dense_value(vec![3.0])),
             (x.id(), dense_value(vec![5.0])),

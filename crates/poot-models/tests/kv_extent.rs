@@ -201,7 +201,7 @@ fn step_logits(graph: &Graph, logical_cap: usize, tokens: usize, pos: i32, pad: 
                 HostTensor::i32(aval.shape, (pos..pos + tokens as i32).collect())
             }
             Storage::Slot(other) => unreachable!("unexpected slot {other:?}"),
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::Const | Storage::State => {
                 let name = meta.name().expect("a bound input is named").into_owned();
                 let stored =

@@ -15,7 +15,7 @@ use crate::Views;
 use poot_graph_ir::graph::{Storage, ValueMeta};
 use poot_graph_ir::op::{ContractionHead, LocalId, OpKind};
 use poot_graph_ir::types::{DTypeClass, DTypeClassExt, TensorType};
-use poot_graph_ir::{EditError, Eqn, Graph, Operand, ValueId, ValueTable};
+use poot_graph_ir::{Atom, EditError, Eqn, Graph, ValueId, ValueTable};
 use poot_tensor::DType;
 
 use std::collections::{HashMap, HashSet};
@@ -43,7 +43,7 @@ impl ConstLanes {
             eqn.inputs
                 .iter()
                 .map(|operand| match operand {
-                    Operand::Value(src)
+                    Atom::Value(src)
                         if g.meta(*src).storage.holds_weight_bytes()
                             && g.aval(*src).dtype == DType::BF16 =>
                     {
@@ -147,7 +147,7 @@ pub(crate) fn bf16_const_feeds_only_packed_readers(g: &Graph, views: &Views, id:
     let mut consumed = false;
     for eqn in g.eqns() {
         for (position, operand) in eqn.inputs.iter().enumerate() {
-            if !matches!(operand, Operand::Value(value) if *value == id) {
+            if !matches!(operand, Atom::Value(value) if *value == id) {
                 continue;
             }
             consumed = true;
@@ -173,7 +173,7 @@ fn packed_consumer_map(g: &Graph) -> ValueTable<Vec<usize>> {
     let mut consumers = ValueTable::filled(g.values().len(), Vec::new());
     for (equation, eqn) in g.eqns().iter().enumerate() {
         for operand in &eqn.inputs {
-            if let Operand::Value(value) = operand {
+            if let Atom::Value(value) = operand {
                 consumers[*value].push(equation);
             }
         }
@@ -187,7 +187,7 @@ fn is_graph_escape(g: &Graph, value: ValueId) -> bool {
 
 fn value_input(eqn: &Eqn, position: usize) -> Option<ValueId> {
     match eqn.inputs.get(position) {
-        Some(Operand::Value(value)) => Some(*value),
+        Some(Atom::Value(value)) => Some(*value),
         _ => None,
     }
 }
@@ -321,7 +321,7 @@ pub(crate) fn fold_dense_contractions(g: &Graph) -> Result<Graph, EditError> {
             matmul_index,
             Eqn {
                 op: candidate,
-                inputs: vec![Operand::Value(activation), Operand::Value(weight)],
+                inputs: vec![Atom::Value(activation), Atom::Value(weight)],
                 out: matmul.out,
                 layer: matmul.layer,
             },
@@ -472,7 +472,7 @@ pub(crate) fn fold_dense_bf16_row_gathers(g: &Graph) -> Result<Graph, EditError>
         // value id. A fresh value is appended for every intermediate the chain still needs.
         let values_before = out.values().len();
         let mut rebuilt = Vec::with_capacity(links.len() + 1);
-        let mut inputs = vec![Operand::Value(table), Operand::Value(index)];
+        let mut inputs = vec![Atom::Value(table), Atom::Value(index)];
         let mut current_op = op;
         let mut current_type = gathered;
         let mut agreed = true;
@@ -495,7 +495,7 @@ pub(crate) fn fold_dense_bf16_row_gathers(g: &Graph) -> Result<Graph, EditError>
                 out: value,
                 layer: cast.layer,
             });
-            inputs = vec![Operand::Value(value)];
+            inputs = vec![Atom::Value(value)];
             current_op = link_op;
             current_type = next_type;
         }
@@ -577,7 +577,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
         let OpKind::Reduce { op, axis, keepdim } = eqn.op else {
             continue;
         };
-        let Some(Operand::Value(input)) = eqn.inputs.first().copied() else {
+        let Some(Atom::Value(input)) = eqn.inputs.first().copied() else {
             continue;
         };
         let input_aval = g.aval(input);
@@ -614,7 +614,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
         let mut rebuilt = Vec::with_capacity(3);
         rebuilt.push(Eqn {
             op: OpKind::Transpose { perm },
-            inputs: vec![Operand::Value(input)],
+            inputs: vec![Atom::Value(input)],
             out: transposed_id,
             layer: eqn.layer,
         });
@@ -628,7 +628,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
                     axis: rank - 1,
                     keepdim,
                 },
-                inputs: vec![Operand::Value(transposed_id)],
+                inputs: vec![Atom::Value(transposed_id)],
                 out: eqn.out,
                 layer: eqn.layer,
             });
@@ -644,7 +644,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
                     axis: rank - 1,
                     keepdim,
                 },
-                inputs: vec![Operand::Value(transposed_id)],
+                inputs: vec![Atom::Value(transposed_id)],
                 out: reduced_id,
                 layer: eqn.layer,
             });
@@ -652,7 +652,7 @@ pub(crate) fn lower_nonlast_reduces(g: &Graph) -> Result<Graph, EditError> {
                 op: OpKind::Reshape {
                     shape: out_aval.shape.clone(),
                 },
-                inputs: vec![Operand::Value(reduced_id)],
+                inputs: vec![Atom::Value(reduced_id)],
                 out: eqn.out,
                 layer: eqn.layer,
             });
@@ -839,7 +839,7 @@ mod compile_preparation_tests {
 /// (`poot-graph-ir` can no longer see them either).
 #[cfg(test)]
 mod fold_dense_bf16_tests {
-    use poot_graph_ir::graph::{Eqn, Operand, Storage, ValueMeta};
+    use poot_graph_ir::graph::{Atom, Eqn, Storage, ValueMeta};
     use poot_graph_ir::test_support::graph_fixtures::derive;
     use poot_graph_ir::{Builder, Graph, OpKind, Slot, TensorType, ValueId};
     use poot_tensor::DType;
@@ -870,7 +870,7 @@ mod fold_dense_bf16_tests {
             .expect("named constant")
     }
 
-    /// `Eqn` and `Operand` carry no `PartialEq`, so compare equation lists structurally: the op's name,
+    /// `Eqn` and `Atom` carry no `PartialEq`, so compare equation lists structurally: the op's name,
     /// its value operands in order, and its output.
     fn eqn_summary(g: &Graph) -> Vec<(String, Vec<ValueId>, ValueId)> {
         g.eqns()
@@ -880,8 +880,8 @@ mod fold_dense_bf16_tests {
                     .inputs
                     .iter()
                     .filter_map(|operand| match operand {
-                        Operand::Value(value) => Some(*value),
-                        Operand::Lit(_) => None,
+                        Atom::Value(value) => Some(*value),
+                        Atom::Lit(_) => None,
                     })
                     .collect();
                 (eqn.op.name(), inputs, eqn.out)
@@ -1117,7 +1117,7 @@ mod fold_dense_bf16_tests {
             ));
             draft.eqns_mut().push(Eqn {
                 op: OpKind::Cast { to: DType::F32 },
-                inputs: vec![Operand::Value(transposed)],
+                inputs: vec![Atom::Value(transposed)],
                 out: widened,
                 layer: None,
             });
@@ -1261,7 +1261,7 @@ mod fold_dense_bf16_tests {
             ));
             draft.eqns_mut().push(Eqn {
                 op: OpKind::Cast { to: DType::F32 },
-                inputs: vec![Operand::Value(rows)],
+                inputs: vec![Atom::Value(rows)],
                 out: second,
                 layer: None,
             });
@@ -1319,7 +1319,7 @@ mod fold_dense_bf16_tests {
 /// `pub(crate)` here now, so its own unit test moved with it.
 #[cfg(test)]
 mod lower_nonlast_reduces_tests {
-    use poot_graph_ir::graph::Operand;
+    use poot_graph_ir::graph::Atom;
     use poot_graph_ir::{Builder, OpKind, RedOp, TensorType};
 
     use super::lower_nonlast_reduces;
@@ -1354,7 +1354,7 @@ mod lower_nonlast_reduces_tests {
         };
         assert_eq!((*op, *axis, *keepdim), (RedOp::Sum, 1, false));
         assert!(
-            matches!(&lowered.eqns()[1].inputs[..], [Operand::Value(id)] if *id == lowered.eqns()[0].out),
+            matches!(&lowered.eqns()[1].inputs[..], [Atom::Value(id)] if *id == lowered.eqns()[0].out),
             "the reduce reads the transposed value"
         );
         assert_eq!(
@@ -1425,7 +1425,7 @@ mod lower_nonlast_reduces_tests {
     /// dev-depends on `poot-eval` for exactly this).
     #[test]
     fn lower_nonlast_reduces_is_bit_identical_to_the_original_reduce() {
-        use poot_graph_ir::BinOp;
+        use poot_graph_ir::ElementwiseBinOp;
         use std::collections::HashMap;
 
         /// One non-trivial `[3, 4]` payload: strictly decreasing, no ties, so Sum and Max both depend
@@ -1448,7 +1448,7 @@ mod lower_nonlast_reduces_tests {
                 let OpKind::Reduce { axis, .. } = eqn.op else {
                     return true;
                 };
-                let Some(Operand::Value(id)) = eqn.inputs.first() else {
+                let Some(Atom::Value(id)) = eqn.inputs.first() else {
                     return true;
                 };
                 axis + 1 == g.aval(*id).shape.len()
@@ -1471,7 +1471,7 @@ mod lower_nonlast_reduces_tests {
             let b = Builder::for_tests();
             let x = b.constant("x", TensorType::f32(vec![3, 4])).unwrap();
             let reduced = b.reduce(op, x, 0, keepdim).unwrap();
-            let consumed = b.binary(BinOp::Add, reduced, reduced).unwrap();
+            let consumed = b.binary(ElementwiseBinOp::Add, reduced, reduced).unwrap();
             let graph = b.finish(consumed).unwrap();
 
             for original in [bare, graph] {

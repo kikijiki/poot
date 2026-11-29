@@ -1,7 +1,7 @@
 use super::{
-    ContractionHead, DType, EditError, Eqn, FusedOp, FusedOperand, FusedRegion, FusedStep, Graph,
-    HashMap, HashSet, OpKind, Operand, RowRegion, RowStep, TensorType, UnOp, ValueId,
-    collapse_reshape_chains, elide_noop_transposes, with_eqns,
+    Atom, ContractionHead, DType, EditError, ElementwiseUnOp, Eqn, FusedOp, FusedOperand,
+    FusedRegion, FusedStep, Graph, HashMap, HashSet, OpKind, RowRegion, RowStep, TensorType,
+    ValueId, collapse_reshape_chains, elide_noop_transposes, with_eqns,
 };
 use poot_graph_ir::{ContractionRows, LaneId, LocalId, ValueTable};
 /// The `f32` unaries the pointwise-fusion phase admits into a region. [`kernel_mapping::map_fused_op`]
@@ -9,14 +9,14 @@ use poot_graph_ir::{ContractionRows, LaneId, LocalId, ValueTable};
 /// kernel table are one contract (card 536b, R481-007), checked by
 /// `kernel_mapping::tests::fused_region_kernel_table_covers_every_fusable_unary` against this same
 /// list rather than a second hand-copied one.
-pub(crate) const FUSABLE_FLOAT_UNARY_OPS: &[UnOp] = &[
-    UnOp::Neg,
-    UnOp::Exp,
-    UnOp::Log,
-    UnOp::Sqrt,
-    UnOp::Recip,
-    UnOp::Tanh,
-    UnOp::Erf,
+pub(crate) const FUSABLE_FLOAT_UNARY_OPS: &[ElementwiseUnOp] = &[
+    ElementwiseUnOp::Neg,
+    ElementwiseUnOp::Exp,
+    ElementwiseUnOp::Log,
+    ElementwiseUnOp::Sqrt,
+    ElementwiseUnOp::Recip,
+    ElementwiseUnOp::Tanh,
+    ElementwiseUnOp::Erf,
 ];
 
 /// Is this op a pointwise step the fusion pass fuses? Binary and the float unaries `poot-kernelgen`
@@ -26,7 +26,7 @@ pub(crate) const FUSABLE_FLOAT_UNARY_OPS: &[UnOp] = &[
 fn is_fusable(g: &Graph, eqn: &Eqn) -> bool {
     match &eqn.op {
         OpKind::Binary(_) => true,
-        OpKind::Unary(u) if g.aval(eqn.out).dtype == DType::I32 => *u == UnOp::Not,
+        OpKind::Unary(u) if g.aval(eqn.out).dtype == DType::I32 => *u == ElementwiseUnOp::Not,
         OpKind::Unary(u) => FUSABLE_FLOAT_UNARY_OPS.contains(u),
         OpKind::Select => true,
         _ => false,
@@ -58,7 +58,7 @@ pub(super) fn lone_pointwise_region(g: &Graph, eqn: &Eqn) -> Option<(FusedRegion
         .inputs
         .iter()
         .map(|operand| match operand {
-            Operand::Value(value) => {
+            Atom::Value(value) => {
                 let local = leaves
                     .iter()
                     .position(|leaf| leaf == value)
@@ -68,7 +68,7 @@ pub(super) fn lone_pointwise_region(g: &Graph, eqn: &Eqn) -> Option<(FusedRegion
                     });
                 FusedOperand::Local(LocalId::new(local))
             }
-            Operand::Lit(scalar) => FusedOperand::Lit(*scalar),
+            Atom::Lit(scalar) => FusedOperand::Lit(*scalar),
         })
         .collect();
     let step = FusedStep {
@@ -117,7 +117,7 @@ impl DisjointSet {
 fn row_reduce_op(g: &Graph, eqn: &Eqn) -> Option<poot_graph_ir::op::RedOp> {
     if let OpKind::Reduce { op, axis, keepdim } = &eqn.op {
         let in_rank = match eqn.inputs.first() {
-            Some(Operand::Value(v)) => g.aval(*v).rank(),
+            Some(Atom::Value(v)) => g.aval(*v).rank(),
             _ => return None,
         };
         if *keepdim && *axis + 1 == in_rank {
@@ -169,7 +169,7 @@ fn pointwise_root(g: &Graph, members: &[usize]) -> usize {
             g.eqns()[m]
                 .inputs
                 .iter()
-                .any(|o| matches!(o, Operand::Value(v) if *v == out))
+                .any(|o| matches!(o, Atom::Value(v) if *v == out))
         })
     };
     *members
@@ -232,7 +232,7 @@ fn row_groups_of(
     for (e, eqn) in g.eqns().iter().enumerate() {
         if within(e)
             && row_reduce_op(g, eqn).is_some()
-            && let Some(Operand::Value(v)) = eqn.inputs.first()
+            && let Some(Atom::Value(v)) = eqn.inputs.first()
         {
             let s = &g.aval(*v).shape;
             let k = s.len();
@@ -247,7 +247,7 @@ fn row_groups_of(
                 continue;
             }
             for o in &eqn.inputs {
-                let Operand::Value(v) = o else { continue };
+                let Atom::Value(v) = o else { continue };
                 if !joins(*v) {
                     continue;
                 }
@@ -313,7 +313,7 @@ fn region_layout(
     let mut leaves: Vec<ValueId> = Vec::new();
     for &m in members {
         for o in &g.eqns()[m].inputs {
-            if let Operand::Value(v) = o {
+            if let Atom::Value(v) = o {
                 let internal = producer[*v].is_some_and(|p| member_set.contains(&p));
                 if !internal && !local_of.contains_key(v) {
                     local_of.insert(*v, LocalId::new(leaves.len()));
@@ -330,10 +330,10 @@ fn region_layout(
 }
 
 /// Map an outer operand to a region operand, given the local map.
-fn to_region_operand(o: &Operand, local_of: &HashMap<ValueId, LocalId>) -> FusedOperand {
+fn to_region_operand(o: &Atom, local_of: &HashMap<ValueId, LocalId>) -> FusedOperand {
     match o {
-        Operand::Value(v) => FusedOperand::Local(local_of[v]),
-        Operand::Lit(s) => FusedOperand::Lit(*s),
+        Atom::Value(v) => FusedOperand::Local(local_of[v]),
+        Atom::Lit(s) => FusedOperand::Lit(*s),
     }
 }
 
@@ -353,7 +353,7 @@ fn i32_unit_last_slice(
     if out_shape.last() != Some(&1) || axis + 1 != out_shape.len() {
         return None;
     }
-    let Operand::Value(parent) = g.eqns()[eqn_idx].inputs.first()? else {
+    let Atom::Value(parent) = g.eqns()[eqn_idx].inputs.first()? else {
         return None;
     };
     let parent_ty = g.aval(*parent);
@@ -380,7 +380,7 @@ fn i32_region_leaves(
     let mut slice_eqns: Vec<usize> = Vec::new();
     for &member in members {
         for operand in &g.eqns()[member].inputs {
-            let Operand::Value(value) = operand else {
+            let Atom::Value(value) = operand else {
                 continue;
             };
             let internal = producer[*value].is_some_and(|p| member_set.contains(&p));
@@ -433,10 +433,10 @@ fn i32_region_leaves(
     (leaves, operand_of, absorbed_slices)
 }
 
-fn to_i32_region_operand(o: &Operand, operand_of: &HashMap<ValueId, FusedOperand>) -> FusedOperand {
+fn to_i32_region_operand(o: &Atom, operand_of: &HashMap<ValueId, FusedOperand>) -> FusedOperand {
     match o {
-        Operand::Value(v) => operand_of[v],
-        Operand::Lit(s) => FusedOperand::Lit(*s),
+        Atom::Value(v) => operand_of[v],
+        Atom::Lit(s) => FusedOperand::Lit(*s),
     }
 }
 
@@ -482,7 +482,7 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     for (e, eqn) in g.eqns().iter().enumerate() {
         producer[eqn.out] = Some(e);
         for o in &eqn.inputs {
-            if let Operand::Value(v) = o {
+            if let Atom::Value(v) = o {
                 uses[*v] += 1;
             }
         }
@@ -500,7 +500,7 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
     let mut readers: ValueTable<Vec<usize>> = ValueTable::filled(n_vals, Vec::new());
     for (e, eqn) in g.eqns().iter().enumerate() {
         for o in &eqn.inputs {
-            if let Operand::Value(v) = o {
+            if let Atom::Value(v) = o {
                 readers[*v].push(e);
             }
         }
@@ -591,7 +591,7 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
             root,
             Eqn {
                 op: OpKind::FusedRow(region),
-                inputs: leaves.into_iter().map(Operand::Value).collect(),
+                inputs: leaves.into_iter().map(Atom::Value).collect(),
                 out: result,
                 layer: g.eqns()[root].layer,
             },
@@ -608,7 +608,7 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
                         index,
                         ty: g.aval(g.eqns()[m].out).clone(),
                     },
-                    inputs: vec![Operand::Value(result)],
+                    inputs: vec![Atom::Value(result)],
                     out: g.eqns()[m].out,
                     layer: g.eqns()[root].layer,
                 })
@@ -635,7 +635,7 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
         }
         let e_shape = &g.aval(eqn.out).shape;
         for o in &eqn.inputs {
-            let Operand::Value(v) = o else { continue };
+            let Atom::Value(v) = o else { continue };
             let Some(pe) = producer[*v] else { continue };
             if is_fusable(g, &g.eqns()[pe])
                 && g.aval(g.eqns()[pe].out).dtype != DType::I32
@@ -706,7 +706,7 @@ pub fn fuse(g: &Graph, rows: RowOutputs) -> Result<Graph, EditError> {
             root,
             Eqn {
                 op: OpKind::Fused(region),
-                inputs: leaves.into_iter().map(Operand::Value).collect(),
+                inputs: leaves.into_iter().map(Atom::Value).collect(),
                 out: g.eqns()[root].out,
                 layer: g.eqns()[root].layer,
             },
@@ -763,7 +763,7 @@ pub(crate) fn fuse_contraction_epilogues(
     for (e, eqn) in g.eqns().iter().enumerate() {
         producer[eqn.out] = Some(e);
         for operand in &eqn.inputs {
-            if let Operand::Value(v) = operand {
+            if let Atom::Value(v) = operand {
                 uses[*v] += 1;
                 consumer[*v].get_or_insert(e);
             }
@@ -813,7 +813,7 @@ pub(crate) fn fuse_contraction_epilogues(
         let mut folded: Vec<usize> = Vec::new();
         for &c in &chain {
             for operand in &g.eqns()[c].inputs {
-                let Operand::Value(v) = operand else {
+                let Atom::Value(v) = operand else {
                     continue;
                 };
                 if *v == head.out || chain_values.contains(v) || leaf_of.contains_key(v) {
@@ -826,10 +826,10 @@ pub(crate) fn fuse_contraction_epilogues(
                             && !absorbed.contains(&b)
                             && matches!(
                                 broadcast.inputs.as_slice(),
-                                [Operand::Value(s)] if g.aval(*s).dtype == g.aval(*v).dtype
+                                [Atom::Value(s)] if g.aval(*s).dtype == g.aval(*v).dtype
                             ) =>
                     {
-                        let [Operand::Value(s)] = broadcast.inputs.as_slice() else {
+                        let [Atom::Value(s)] = broadcast.inputs.as_slice() else {
                             unreachable!("matched a one-operand broadcast above");
                         };
                         folded.push(b);
@@ -862,8 +862,8 @@ pub(crate) fn fuse_contraction_epilogues(
                     .inputs
                     .iter()
                     .map(|operand| match operand {
-                        Operand::Value(v) => FusedOperand::Local(local_of(*v)),
-                        Operand::Lit(scalar) => FusedOperand::Lit(*scalar),
+                        Atom::Value(v) => FusedOperand::Local(local_of(*v)),
+                        Atom::Lit(scalar) => FusedOperand::Lit(*scalar),
                     })
                     .collect(),
             })
@@ -878,12 +878,12 @@ pub(crate) fn fuse_contraction_epilogues(
             },
         };
         let mut inputs = head.inputs.clone();
-        inputs.extend(extras.into_iter().map(Operand::Value));
+        inputs.extend(extras.into_iter().map(Atom::Value));
         let operand_types: Vec<_> = inputs
             .iter()
             .map(|operand| match operand {
-                Operand::Value(v) => g.aval(*v).clone(),
-                Operand::Lit(scalar) => scalar.ty(),
+                Atom::Value(v) => g.aval(*v).clone(),
+                Atom::Lit(scalar) => scalar.ty(),
             })
             .collect();
         // The fused equation must type exactly as the chain's last equation did.
@@ -935,8 +935,7 @@ fn epilogue_head(g: &Graph, eqn: &Eqn) -> Option<ContractionHead> {
             precision: *precision,
         }),
         OpKind::IndexedMatMul { rows, precision } => {
-            let [Operand::Value(x), Operand::Value(w), Operand::Value(_)] = eqn.inputs.as_slice()
-            else {
+            let [Atom::Value(x), Atom::Value(w), Atom::Value(_)] = eqn.inputs.as_slice() else {
                 return None;
             };
             let dtype = g.aval(eqn.out).dtype;
@@ -951,7 +950,7 @@ fn epilogue_head(g: &Graph, eqn: &Eqn) -> Option<ContractionHead> {
             )
         }
         OpKind::MatMul { precision, .. } => {
-            let [Operand::Value(a), Operand::Value(b)] = eqn.inputs.as_slice() else {
+            let [Atom::Value(a), Atom::Value(b)] = eqn.inputs.as_slice() else {
                 return None;
             };
             let dtype = g.aval(eqn.out).dtype;
@@ -972,8 +971,8 @@ fn is_epilogue_step(g: &Graph, step: &Eqn, head_ty: &TensorType) -> bool {
     is_fusable(g, step)
         && out == head_ty
         && step.inputs.iter().all(|operand| match operand {
-            Operand::Value(v) => g.aval(*v).dtype == out.dtype,
-            Operand::Lit(_) => true,
+            Atom::Value(v) => g.aval(*v).dtype == out.dtype,
+            Atom::Lit(_) => true,
         })
 }
 
@@ -992,7 +991,7 @@ fn fuse_i32_pack_concat(
     let mut consumers: ValueTable<Vec<usize>> = ValueTable::filled(g.values().len(), Vec::new());
     for (index, eqn) in g.eqns().iter().enumerate() {
         for input in &eqn.inputs {
-            if let Operand::Value(value) = input {
+            if let Atom::Value(value) = input {
                 consumers[*value].push(index);
             }
         }
@@ -1018,7 +1017,7 @@ fn fuse_i32_pack_concat(
         let mut part_eqns: Vec<usize> = Vec::new();
         let mut valid = true;
         for input in &g.eqns()[concat_idx].inputs {
-            let Operand::Value(value) = input else {
+            let Atom::Value(value) = input else {
                 valid = false;
                 break;
             };
@@ -1056,7 +1055,7 @@ fn fuse_i32_pack_concat(
         }
         while let Some(current) = pending.pop() {
             for input in &g.eqns()[current].inputs {
-                let Operand::Value(value) = input else {
+                let Atom::Value(value) = input else {
                     continue;
                 };
                 let Some(producer_eqn) = producer[*value] else {
@@ -1130,7 +1129,7 @@ fn fuse_i32_pack_concat(
                     output: pack[0],
                     pack,
                 }),
-                inputs: leaves.into_iter().map(Operand::Value).collect(),
+                inputs: leaves.into_iter().map(Atom::Value).collect(),
                 out: g.eqns()[concat_idx].out,
                 layer: g.eqns()[concat_idx].layer,
             },
@@ -1158,7 +1157,7 @@ fn fuse_closed_i32_pointwise(
     let mut consumers: ValueTable<Vec<usize>> = ValueTable::filled(g.values().len(), Vec::new());
     for (index, eqn) in g.eqns().iter().enumerate() {
         for input in &eqn.inputs {
-            if let Operand::Value(value) = input {
+            if let Atom::Value(value) = input {
                 consumers[*value].push(index);
             }
         }
@@ -1197,7 +1196,7 @@ fn fuse_closed_i32_pointwise(
         ancestors[root] = true;
         while let Some(current) = pending.pop() {
             for input in &g.eqns()[current].inputs {
-                let Operand::Value(value) = input else {
+                let Atom::Value(value) = input else {
                     continue;
                 };
                 let Some(producer_eqn) = producer[*value] else {
@@ -1245,7 +1244,7 @@ fn fuse_closed_i32_pointwise(
             .find(|&index| {
                 !members.iter().any(|&member| {
                     g.eqns()[member].inputs.iter().any(|operand| {
-                        matches!(operand, Operand::Value(value) if *value == g.eqns()[index].out)
+                        matches!(operand, Atom::Value(value) if *value == g.eqns()[index].out)
                     })
                 })
             })
@@ -1275,7 +1274,7 @@ fn fuse_closed_i32_pointwise(
                     output,
                     pack: Vec::new(),
                 }),
-                inputs: leaves.into_iter().map(Operand::Value).collect(),
+                inputs: leaves.into_iter().map(Atom::Value).collect(),
                 out: g.eqns()[region_root].out,
                 layer: g.eqns()[region_root].layer,
             },
@@ -1318,9 +1317,9 @@ mod tests {
     fn recip_tanh_erf_fuse_into_one_region() {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
-        let g = b.unary(UnOp::Tanh, x).unwrap();
-        let e = b.unary(UnOp::Erf, g).unwrap();
-        let r = b.unary(UnOp::Recip, e).unwrap();
+        let g = b.unary(ElementwiseUnOp::Tanh, x).unwrap();
+        let e = b.unary(ElementwiseUnOp::Erf, g).unwrap();
+        let r = b.unary(ElementwiseUnOp::Recip, e).unwrap();
         let graph = b.finish(r).unwrap();
 
         let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
@@ -1334,21 +1333,21 @@ mod tests {
             region
                 .steps
                 .iter()
-                .any(|s| matches!(s.op, FusedOp::Unary(UnOp::Tanh))),
+                .any(|s| matches!(s.op, FusedOp::Unary(ElementwiseUnOp::Tanh))),
             "missing Tanh step: {region:?}"
         );
         assert!(
             region
                 .steps
                 .iter()
-                .any(|s| matches!(s.op, FusedOp::Unary(UnOp::Erf))),
+                .any(|s| matches!(s.op, FusedOp::Unary(ElementwiseUnOp::Erf))),
             "missing Erf step: {region:?}"
         );
         assert!(
             region
                 .steps
                 .iter()
-                .any(|s| matches!(s.op, FusedOp::Unary(UnOp::Recip))),
+                .any(|s| matches!(s.op, FusedOp::Unary(ElementwiseUnOp::Recip))),
             "missing Recip step: {region:?}"
         );
     }
@@ -1361,7 +1360,9 @@ mod tests {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
         let y = b.constant("y", TensorType::f32(vec![4, 8])).unwrap();
-        let sum = b.binary(poot_graph_ir::BinOp::Add, x, y).unwrap();
+        let sum = b
+            .binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+            .unwrap();
         let out = poot_graph_ir::ops::silu(&b, sum).unwrap();
         let graph = b.finish(out).unwrap();
 
@@ -1382,13 +1383,15 @@ mod tests {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
         let y = b.constant("y", TensorType::f32(vec![4, 8])).unwrap();
-        let sum = b.binary(poot_graph_ir::BinOp::Add, x, y).unwrap();
+        let sum = b
+            .binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+            .unwrap();
         let act = b
             .reshape(poot_graph_ir::ops::silu(&b, sum).unwrap(), vec![32])
             .unwrap();
         let out = b
             .binary(
-                poot_graph_ir::BinOp::Mul,
+                poot_graph_ir::ElementwiseBinOp::Mul,
                 act,
                 b.reshape(sum, vec![32]).unwrap(),
             )
@@ -1399,7 +1402,7 @@ mod tests {
         let plain_adds = fused
             .eqns()
             .iter()
-            .filter(|e| matches!(e.op, OpKind::Binary(poot_graph_ir::BinOp::Add)))
+            .filter(|e| matches!(e.op, OpKind::Binary(poot_graph_ir::ElementwiseBinOp::Add)))
             .count();
         assert_eq!(plain_adds, 1, "the escaping add stays outside: {fused:?}");
     }

@@ -6,8 +6,8 @@
 //! The choice reads the equation's operand precision, the target's matrix units and the shapes, and nothing else.
 
 use poot_graph_ir::{
-    AttentionAttrs, Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, Operand,
-    OperandPrecision, TensorType,
+    Atom, AttentionAttrs, Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision,
+    TensorType,
 };
 use poot_graph_plan::{
     Capability, CompileError, CompileLimits, CompileOptions, KernelChoice, PlanError, Program,
@@ -96,7 +96,7 @@ fn attention_of(precision: OperandPrecision, hq: usize, d: usize) -> Graph {
                 precision,
                 ..AttentionAttrs::new(hq / HKV, 0.25, None)
             }),
-            [q, k, v, mask].map(|t| Operand::Value(t.id())).to_vec(),
+            [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
         )
         .expect("the attention types");
     plan.declare_result(out).unwrap();
@@ -484,7 +484,7 @@ fn a_prefill_that_fills_the_device_narrows_its_attention_on_every_nvidia_part() 
     let out = plan
         .equation(
             OpKind::Attention(AttentionAttrs::new(hq / hkv, 0.25, None)),
-            [q, k, v, mask].map(|t| Operand::Value(t.id())).to_vec(),
+            [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
         )
         .unwrap();
     plan.declare_result(out).unwrap();

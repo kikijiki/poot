@@ -9,7 +9,7 @@ use crate::model::{LogitRows, Model, StepShape, StepSpec};
 use crate::registry::{RawConfig, Registry};
 use poot_graph_ir::Graph;
 use poot_graph_plan::{WeightFormats, bind_packed_weights};
-use poot_quant::format::{Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_quant::{PackedPayload, PackedWeight, SourceRole, StoredBytes};
 use poot_tensor::DType;
@@ -219,7 +219,7 @@ fn stacked(parts: &[&WeightEntry]) -> WeightEntry {
 fn stacked_payload(parts: &[&PackedPayload]) -> PackedPayload {
     let first = parts[0].weight();
     let rows: usize = parts.iter().map(|part| part.weight().shape()[0]).sum();
-    let Storage::Planar(layout) = first.format().descriptor().storage else {
+    let OperandStorage::Planar(layout) = first.format().descriptor().storage else {
         return PackedPayload::gather_rows(parts, &(0..rows).collect::<Vec<_>>()).unwrap();
     };
     let weight = PackedWeight::try_new(first.format(), [rows, first.shape()[1]]).unwrap();

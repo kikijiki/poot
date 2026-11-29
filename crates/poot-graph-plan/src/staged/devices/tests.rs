@@ -5,12 +5,12 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::{BinOp, Builder, Graph, RedOp, Slot, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, RedOp, Slot, StateRole, TensorType};
 use poot_target::{AmdArch, Backend, TargetId};
 use poot_tensor::DType;
 use poot_test_util::device_caps::default_caps_for;
 
-use crate::multi_device::{AccountingError, PlacementError};
+use crate::multi_device::AccountingError;
 use crate::planner::test_only::per_eqn_plans_inside_compile;
 use crate::staged::{
     DeviceId, DevicePlacement, DomainKey, ExpertPlacement, Partition, StageId, StagedCompileError,
@@ -18,7 +18,7 @@ use crate::staged::{
 };
 use crate::test_support::gpu_caps;
 use crate::unit_helpers::{LAYERS, layered_decode};
-use crate::{Capability, CollectiveKind, CompileLimits, CompileOptions, Target};
+use crate::{Capability, CompileLimits, CompileOptions, Target};
 
 const GIB: u64 = 1 << 30;
 
@@ -43,8 +43,13 @@ fn pipeline(stages: usize) -> Partition {
     }
 }
 
-/// One device per stage, each with `backend` and its own budget.
+/// One device per stage, each with `backend` and its own budget, copying values to one another.
 fn targets(backend: Backend, budgets: &[u64]) -> TargetSet {
+    unconnected(backend, budgets).with_peer_copies()
+}
+
+/// [`targets`] that state no peer copies.
+fn unconnected(backend: Backend, budgets: &[u64]) -> TargetSet {
     TargetSet::new(
         budgets
             .iter()
@@ -71,7 +76,7 @@ fn three_device_fixture() -> Graph {
     {
         let _layer = b.layer_scope(0);
         let w0 = b.constant("w0", TensorType::f32(vec![4])).unwrap();
-        t0 = b.binary(BinOp::Mul, x, w0).unwrap();
+        t0 = b.binary(ElementwiseBinOp::Mul, x, w0).unwrap();
     }
     {
         let _layer = b.layer_scope(1);
@@ -84,8 +89,8 @@ fn three_device_fixture() -> Graph {
         let _layer = b.layer_scope(2);
         let w2 = b.constant("w2", TensorType::f32(vec![1, 32])).unwrap();
         let total = b.reduce(RedOp::Sum, t0, 0, true).unwrap();
-        let shifted = b.binary(BinOp::Add, t1, w2).unwrap();
-        out = b.binary(BinOp::Mul, shifted, total).unwrap();
+        let shifted = b.binary(ElementwiseBinOp::Add, t1, w2).unwrap();
+        out = b.binary(ElementwiseBinOp::Mul, shifted, total).unwrap();
     }
     b.finish(out).unwrap()
 }
@@ -99,13 +104,13 @@ fn compile_on(
 }
 
 /// SC-001: a layered decode step cut after layer 0 on two PTX devices, compiled with no device, has two
-/// stages, one `PointToPoint` row per crossing value and no link: every stage input a boundary names is
-/// bound by exactly one transfer, whose row is in the plan.
+/// stages, one transfer per crossing value and no link: every stage input a boundary names is bound by
+/// exactly one transfer, and each transfer has its own id.
 ///
-/// Mutation: make `plan_stage_communication` skip its second row. The boundary that row carried is
-/// bound by neither a link nor a row, and `compile_staged` names it (`UnboundBoundary`).
+/// Mutation: in `compile_staged` skip the transfer of the second boundary. That boundary is bound by
+/// neither a link nor a transfer and the count and import assertions go red.
 #[test]
-fn a_layered_pipeline_on_two_ptx_devices_binds_every_boundary_by_a_row() {
+fn a_layered_pipeline_on_two_ptx_devices_binds_every_boundary_by_a_transfer() {
     let graph = layered_decode(LAYERS);
     let program = compile_on(&graph, &targets(Backend::Nvptx, &[GIB, GIB]), &pipeline(2))
         .unwrap_or_else(|error| panic!("a 2-device PTX pipeline compiles host-only: {error}"));
@@ -121,14 +126,11 @@ fn a_layered_pipeline_on_two_ptx_devices_binds_every_boundary_by_a_row() {
     assert!(!boundaries.is_empty(), "the cut crosses values");
     assert!(program.links().is_empty(), "no hop stays on one device");
     assert_eq!(program.transfers().len(), boundaries.len());
-    let rows = &program.comm().rows;
-    assert_eq!(rows.len(), boundaries.len(), "one row per boundary");
-    for row in rows {
-        assert_eq!(row.kind, CollectiveKind::PointToPoint);
-        assert_eq!(row.participants, [DeviceId(0), DeviceId(1)]);
+    for transfer in program.transfers() {
+        assert_eq!((transfer.from, transfer.to), (stages[0].0, stages[1].0));
     }
 
-    // Every boundary input of the consuming stage is some transfer's import, and no row is shared.
+    // Every boundary input of the consuming stage is some transfer's import, and no id is shared.
     let consumer = stages[1].2;
     let imported: Vec<_> = program.transfers().iter().map(|t| t.import).collect();
     for boundary in &boundaries {
@@ -141,42 +143,47 @@ fn a_layered_pipeline_on_two_ptx_devices_binds_every_boundary_by_a_row() {
             boundary.id
         );
     }
-    let mut row_ids: Vec<_> = program.transfers().iter().map(|t| t.row).collect();
-    row_ids.sort();
-    row_ids.dedup();
-    assert_eq!(row_ids.len(), rows.len(), "each transfer owns its row");
+    let mut transfer_ids: Vec<_> = program.transfers().iter().map(|t| t.transfer_id).collect();
+    transfer_ids.sort();
+    transfer_ids.dedup();
+    assert_eq!(
+        transfer_ids.len(),
+        boundaries.len(),
+        "each transfer owns its id"
+    );
 }
 
-/// SC-004: a 2-device pipeline on wgpu or on ROCm is refused with `Collective(PointToPoint)` naming the
-/// value that would cross, and no stage is compiled: the planner's compile counter does not move. The
-/// same graph on PTX moves it, so the counter is live.
+/// SC-004: a 2-device pipeline over devices that state no peer copies is refused with `PeerCopy` naming
+/// the value that would cross, and no stage is compiled: the planner's compile counter does not move.
+/// Whether the devices copy to one another is the only question: the same sets that state it compile,
+/// whatever their backend, and move the counter, so the counter is live.
 ///
-/// Mutation: move `admit_links` after the stage compile loop in `compile_staged`; the counter moves for
-/// wgpu and ROCm and the zero-work assertion goes red.
+/// Mutation: move `admit_peer_copies` after the stage compile loop in `compile_staged`; the counter
+/// moves for the unconnected sets and the zero-work assertion goes red.
 #[test]
-fn a_two_device_pipeline_on_wgpu_or_rocm_is_refused_before_any_stage_is_compiled() {
+fn a_two_device_pipeline_without_peer_copies_is_refused_before_any_stage_is_compiled() {
     let graph = layered_decode(LAYERS);
-    let before = per_eqn_plans_inside_compile();
-    compile_on(&graph, &targets(Backend::Nvptx, &[GIB, GIB]), &pipeline(2))
-        .expect("PTX carries the boundary");
-    assert!(
-        per_eqn_plans_inside_compile() > before,
-        "a PTX compile plans equations, so the counter is live"
-    );
-
-    for backend in [Backend::SpirvVulkan, Backend::AmdGcn(AmdArch::gfx1151())] {
+    for backend in [
+        Backend::Nvptx,
+        Backend::SpirvVulkan,
+        Backend::AmdGcn(AmdArch::gfx1151()),
+    ] {
         let before = per_eqn_plans_inside_compile();
-        let error = compile_on(&graph, &targets(backend, &[GIB, GIB]), &pipeline(2))
+        compile_on(&graph, &targets(backend, &[GIB, GIB]), &pipeline(2))
+            .unwrap_or_else(|error| panic!("{backend:?} with peer copies: {error}"));
+        assert!(
+            per_eqn_plans_inside_compile() > before,
+            "{backend:?}: an admitted compile plans equations, so the counter is live"
+        );
+
+        let before = per_eqn_plans_inside_compile();
+        let error = compile_on(&graph, &unconnected(backend, &[GIB, GIB]), &pipeline(2))
             .map(|_| ())
-            .expect_err("no link carries the boundary");
+            .expect_err("nothing carries the boundary");
         let StagedCompileError::Refused(refusal) = error else {
             panic!("{backend:?}: expected a refusal, got {error:?}");
         };
-        assert_eq!(
-            refusal.missing,
-            Capability::Collective(CollectiveKind::PointToPoint),
-            "{backend:?}"
-        );
+        assert_eq!(refusal.missing, Capability::PeerCopy, "{backend:?}");
         assert_eq!(refusal.target, TargetId::Gpu(backend));
         assert!(
             graph.eqns().iter().any(|eqn| eqn.out == refusal.eqn),
@@ -204,7 +211,6 @@ fn the_same_cut_on_one_wgpu_device_compiles() {
     };
     let program = compile_on(&graph, &targets(Backend::SpirvVulkan, &[GIB]), &partition)
         .expect("one device carries its own boundary");
-    assert!(program.comm().rows.is_empty());
     assert!(program.transfers().is_empty());
     assert!(!program.links().is_empty());
 }
@@ -213,8 +219,9 @@ fn the_same_cut_on_one_wgpu_device_compiles() {
 /// Every hop has its export and import and the bytes its storage plans; each device's footprint is the
 /// weights it holds, the arena its stages retain and the boundary buffers delivered to it.
 ///
-/// Mutations: omit the second consumer's transfer (`devices::communication`'s row for `t0` to stage 2)
-/// and the map is incomplete; omit device 2's arena from `footprints` and its footprint is short.
+/// Mutations: stop `compile_staged`'s transfer loop after a boundary's first consumer (`t0` to stage 2
+/// is dropped) and the map is incomplete; omit device 2's arena from `footprints` and its footprint is
+/// short.
 #[test]
 fn a_multi_consumer_boundary_has_a_complete_map_and_an_exact_per_device_footprint() {
     let graph = three_device_fixture();
@@ -227,10 +234,9 @@ fn a_multi_consumer_boundary_has_a_complete_map_and_an_exact_per_device_footprin
     let stages: Vec<_> = program.stages().collect();
     assert_eq!(stages.len(), 3);
 
-    // t0 is read by stage 1 and stage 2, t1 by stage 2: three hops, three rows.
+    // t0 is read by stage 1 and stage 2, t1 by stage 2: three hops, three transfers.
     let transfers = program.transfers();
     assert_eq!(transfers.len(), 3, "t0 -> 1, t0 -> 2, t1 -> 2");
-    assert_eq!(program.comm().rows.len(), 3);
     let t0_hops: Vec<_> = transfers
         .iter()
         .filter(|t| t.from == StageId(0))
@@ -259,13 +265,6 @@ fn a_multi_consumer_boundary_has_a_complete_map_and_an_exact_per_device_footprin
             consumer.storage().storage(transfer.import).buffer_storage(),
             transfer.storage
         );
-        let row = program
-            .comm()
-            .rows
-            .iter()
-            .find(|row| row.id == transfer.row)
-            .expect("the transfer's row exists");
-        assert_eq!(row.byte_len as u64, transfer.bytes);
     }
     // t0 is 4 f32 (16 bytes), t1 is [1, 32] f32 (128 bytes).
     let bytes: Vec<u64> = transfers.iter().map(|t| t.bytes).collect();
@@ -307,7 +306,7 @@ fn an_i32_boundary_read_only_as_an_index_crosses_devices() {
     let (ids, rows);
     {
         let _layer = b.layer_scope(0);
-        ids = b.binary(BinOp::Add, token, token).unwrap();
+        ids = b.binary(ElementwiseBinOp::Add, token, token).unwrap();
         rows = b.gather(table, 0, ids).unwrap();
     }
     let k_in = b
@@ -316,7 +315,7 @@ fn an_i32_boundary_read_only_as_an_index_crosses_devices() {
     let (k_out, out);
     {
         let _layer = b.layer_scope(1);
-        k_out = b.binary(BinOp::Add, k_in, rows).unwrap();
+        k_out = b.binary(ElementwiseBinOp::Add, k_in, rows).unwrap();
         out = b.gather(table, 0, ids).unwrap();
     }
     let graph = b
@@ -406,20 +405,21 @@ fn a_device_with_an_unknown_budget_is_refused() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     match compile_on(&graph, &devices, &pipeline(3)) {
         Err(StagedCompileError::UnknownBudget(DeviceId(1))) => {}
         other => panic!("expected UnknownBudget(1), got {:?}", other.map(|_| ())),
     }
 }
 
-/// SC-003: one store key bound to two different tensors in two stages is a duplicate owner, refused with
-/// the owner and both rows; the same key and type in two stages is one replicated owner and compiles.
+/// SC-003: one store key bound to two different tensors in two stages is refused with the key and both
+/// types; the same key and type in two stages is one weight on both devices and compiles.
 ///
-/// Mutation: remove the `DuplicateOwner` check from `validate_placement_set`; the conflicting graph
-/// compiles and this goes red.
+/// Mutation: drop the conflict arm of `check_shared_weights`; the conflicting graph compiles and this
+/// goes red.
 #[test]
-fn one_store_key_naming_two_different_tensors_is_a_duplicate_owner() {
+fn one_store_key_naming_two_different_tensors_is_refused() {
     let build = |second: Vec<usize>| {
         let b = Builder::for_tests();
         let x = b.slot(Slot::Activation, TensorType::f32(vec![4])).unwrap();
@@ -427,13 +427,13 @@ fn one_store_key_naming_two_different_tensors_is_a_duplicate_owner() {
         {
             let _layer = b.layer_scope(0);
             let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
-            hidden = b.binary(BinOp::Mul, x, w).unwrap();
+            hidden = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
         }
         let out;
         {
             let _layer = b.layer_scope(1);
             let w = b.constant("w", TensorType::f32(second)).unwrap();
-            out = b.binary(BinOp::Add, hidden, w).unwrap();
+            out = b.binary(ElementwiseBinOp::Add, hidden, w).unwrap();
         }
         b.finish(out).unwrap()
     };
@@ -441,26 +441,129 @@ fn one_store_key_naming_two_different_tensors_is_a_duplicate_owner() {
 
     let tied =
         compile_on(&build(vec![4]), &devices, &pipeline(2)).expect("a tied weight is shared");
-    // One owner, replicated on both devices: both account its 16 bytes.
+    // One weight, replicated on both devices: both account its 16 bytes.
     let footprint: HashMap<DeviceId, _> = tied.footprints().iter().copied().collect();
     assert_eq!(footprint[&DeviceId(0)].dense_constants, 16);
     assert_eq!(footprint[&DeviceId(1)].dense_constants, 16);
 
     match compile_on(&build(vec![1]), &devices, &pipeline(2)) {
-        Err(StagedCompileError::Placement(PlacementError::DuplicateOwner { indices, .. })) => {
-            assert_eq!(indices.len(), 2)
+        Err(StagedCompileError::WeightTypeConflict { key, first, second }) => {
+            assert_eq!(key, "w");
+            assert_eq!((first.shape, second.shape), (vec![4], vec![1]));
         }
-        other => panic!("expected DuplicateOwner, got {:?}", other.map(|_| ())),
+        other => panic!("expected WeightTypeConflict, got {:?}", other.map(|_| ())),
     }
 }
 
-/// The derivation builds no `MissingOwner` or `OffStage` placement: every weight of a layered decode graph, cut
-/// over three devices, is placed by `place_weights` and admitted, and each device's footprint holds the
-/// weights its own stages read. These two variants are structural invariants of that derivation, not
-/// `compile_staged` refusals; they are checked, with placements the derivation would never build, at
-/// `validate_stage_placement` (`multi_device_stage_placement_rejects_an_owner_placed_off_its_stage`).
+/// Four layers over `[2, 3]` F32 activations; layer 2 hands its result over as BF16, so the value
+/// crossing a cut after layer 2 is 12 bytes and one crossing a cut after layer 0 or 1 is 24: the
+/// transfer's size tells which layer annotation the cut followed. `weight_name` names each layer's
+/// weight and is the only thing the callers vary between namings.
+fn four_layer_graph(weight_name: impl Fn(usize) -> String) -> Graph {
+    let b = Builder::for_tests();
+    let mut h = b
+        .slot(Slot::Activation, TensorType::f32(vec![2, 3]))
+        .unwrap();
+    for layer in 0..4 {
+        let _scope = b.layer_scope(layer);
+        let weight = b
+            .constant(&weight_name(layer), TensorType::f32(vec![2, 3]))
+            .unwrap();
+        h = match layer {
+            0 => b.binary(ElementwiseBinOp::Add, h, weight).unwrap(),
+            1 => b.binary(ElementwiseBinOp::Mul, h, weight).unwrap(),
+            2 => {
+                let sum = b.binary(ElementwiseBinOp::Add, h, weight).unwrap();
+                b.cast(sum, DType::BF16).unwrap()
+            }
+            _ => {
+                let wide = b.cast(h, DType::F32).unwrap();
+                b.binary(ElementwiseBinOp::Add, wide, weight).unwrap()
+            }
+        };
+    }
+    b.finish(h).unwrap()
+}
+
+/// Each transfer of `graph` cut after `after_layers`, stage `i` on `devices[i]`, as
+/// `(from device, to device, bytes)`.
+fn crossings(graph: &Graph, after_layers: &[usize], devices: &[u32]) -> Vec<(u32, u32, u64)> {
+    let set = TargetSet::new(
+        devices
+            .iter()
+            .map(|&device| {
+                (
+                    DeviceId(device),
+                    target(Backend::Nvptx, GIB),
+                    poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
+                )
+            })
+            .collect(),
+    )
+    .expect("distinct devices")
+    .with_peer_copies();
+    let partition = Partition {
+        experts: ExpertPlacement::AllResident,
+        devices: DevicePlacement::Pipeline {
+            after_layers: after_layers.to_vec(),
+            devices: devices.iter().copied().map(DeviceId).collect(),
+        },
+    };
+    let program = compile_on(graph, &set, &partition).expect("the layer cuts are legal");
+    let device_of: Vec<DeviceId> = program.stages().map(|(_, device, _)| device).collect();
+    program
+        .transfers()
+        .iter()
+        .map(|transfer| {
+            (
+                device_of[transfer.from.0 as usize].0,
+                device_of[transfer.to.0 as usize].0,
+                transfer.bytes,
+            )
+        })
+        .collect()
+}
+
+/// Card 360 "Model neutrality": the caller supplies every partition axis. The cuts follow the caller's
+/// layers and the participants the caller's devices, which here are neither the stage indices nor
+/// sorted nor dense; no name of the graph's changes them.
+///
+/// Mutations: place a stage on `DeviceId(stage index)` in `devices::resolve`; branch the cut on a
+/// weight's name.
 #[test]
-fn the_weight_derivation_of_a_layered_decode_places_every_owner_on_its_stages() {
+fn a_pipeline_splits_and_places_by_the_callers_axes_and_no_name() {
+    let graph = four_layer_graph(|layer| format!("w{layer}"));
+    let expected = crossings(&graph, &[0, 2], &[7, 2, 9]);
+    assert_eq!(expected, [(7, 2, 24), (2, 9, 12)]);
+    assert_eq!(crossings(&graph, &[1], &[7, 2]), [(7, 2, 24)]);
+    assert_eq!(crossings(&graph, &[2], &[7, 2]), [(7, 2, 12)]);
+    assert_eq!(
+        crossings(&graph, &[0, 2], &[9, 7, 2]),
+        [(9, 7, 24), (7, 2, 12)]
+    );
+
+    type Naming = (&'static str, fn(usize) -> String);
+    let namings: [Naming; 4] = [
+        ("qwen", |layer| format!("qwen2.layers.{layer}.mlp.weight")),
+        ("deepseek", |layer| {
+            format!("deepseek.blocks.{layer}.expert_{layer}.w")
+        }),
+        ("glm", |layer| format!("glm.layer_idx.{layer}.tensor_name")),
+        ("minimax", |layer| format!("minimax.expert_role.{layer}")),
+    ];
+    for (family, weight_name) in namings {
+        assert_eq!(
+            crossings(&four_layer_graph(weight_name), &[0, 2], &[7, 2, 9]),
+            expected,
+            "a graph named for {family} must split and plan exactly like the plainly named one"
+        );
+    }
+}
+
+/// Every weight of a layered decode graph, cut over three devices, is admitted, and each device's
+/// footprint holds the weights its own stages read.
+#[test]
+fn a_layered_decode_accounts_every_devices_own_weights() {
     let graph = layered_decode(LAYERS);
     let program = compile_on(
         &graph,

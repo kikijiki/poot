@@ -79,13 +79,13 @@ gate-check:
 fmt-check:
     cargo fmt --all --check
 
-# the test half of the gate: dead-pub and unused-dependency checks, every self-test, the model-free lane (the lanes
+# the test half of the gate: source-layout, dead-pub and unused-dependency checks, every self-test, the model-free lane (the lanes
 # listed at `gate` are separate recipes)
 test: test-model-free
 
-# the model-free gate: dead-pub and unused-dependency checks, docs-path references, the inventory and lane self-tests, device-probe
+# the model-free gate: source layout, dead-pub and unused-dependency checks, docs-path references, the inventory and lane self-tests, device-probe
 # self-test, then every model-free test and doctest
-test-model-free: gate-check dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
+test-model-free: gate-check source-layout dead-pub machete docs-paths receipts-guard home-paths-guard variant-coverage mutation-sample-report diagrams-check aie-link-driver npu-build vpu-build crates-stale-names merge-lost-lines-check cargo-freshness wgpu-hal-patch crates-standalone test-model-free-inventory test-lane-coverage test-bench-runner test-bench-harness
     scripts/with-required-backend.sh --self-test
     scripts/test-model-free.sh run
 
@@ -208,6 +208,12 @@ wgpu-hal-patch:
 # rustc's dead_code lint skips every item reachable from a library crate root, so an unused `pub` item passes
 # `just check` and `just clippy`. This scan reports it (name based; scripts/dead-pub/dead_pub.py explains the
 # rule). There is no allow-list and no exemption: every dead `pub` item fails.
+
+# fail on a production file over 2000 lines outside its test items, and on a `pub` type name that two crates declare
+# (scripts/check-source-layout.py states both rules; neither has an allow-list)
+source-layout:
+    python3 scripts/check-source-layout.py --self-test
+    python3 scripts/check-source-layout.py
 
 # fail on a `pub` item that nothing uses
 dead-pub:

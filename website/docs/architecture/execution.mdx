@@ -115,7 +115,14 @@ A device fault is a typed error on every backend and never aborts the process.
 | Vulkan | Failed submission or fence wait; the device is poisoned |
 
 - The call that sees a fault returns a device-lost error and poisons the context; later calls are refused without touching the
-  device. If a device cannot clean up after a failed step, the engine is poisoned too.
+  device.
+- If a device cannot clean up after a failed step, the engine is poisoned too. The failed step still reports its own error,
+  and the cleanup error is logged.
+- On ROCm every call that the context refuses after a reported fault returns the device-lost error again. A poisoned
+  engine refuses with its own error and does not call the device. The device-lost error lists the kernels of the
+  dispatches not proven complete. For a fault with an address, it lists the buffers they bound on that page. It also lists
+  their kernel argument segments that differ from what was written, among those the host can read, and counts the ones it
+  cannot read. It cuts a long segment or buffer list short with a count. These are observations, not a cause.
 - Waits on ROCm, wgpu and raw Vulkan time out (600 s by default) with a typed error and poison the context.
 - ROCm and PTX execute a device trap for a failed kernel check. SPIR-V has none, so Vulkan and wgpu set a fault bit and
   continue under robust buffer access; `synchronize` then raises a typed fault naming the kernel and trap code.

@@ -2,7 +2,7 @@
 //! The Card 552 typed device-timing path's forced per-dispatch attribution is the control, never a
 //! timing baseline.
 
-use crate::{CachedDispatch, Context, DeviceBuffer, RuntimeError};
+use crate::{CachedDispatch, WgpuBuffer, WgpuContext, WgpuError};
 use poot_codegen::CompiledKernel;
 use poot_kernel_ir::test_support::square_kernel;
 use poot_kernel_ir::{Body, fixtures};
@@ -13,19 +13,19 @@ use poot_target::BufferStorage;
 fn kernel(body: &Body, name: &str) -> CompiledKernel {
     let dir = std::env::temp_dir().join("poot-wgpu-runtime-cached-pass-packing");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+    let path = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
     let artifact =
         poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &path).unwrap();
     poot_codegen::kernel_handle(body, &artifact).unwrap()
 }
 
 fn cached(
-    ctx: &Context,
+    ctx: &WgpuContext,
     label: &str,
     key: &str,
     kernel: &CompiledKernel,
-    inputs: &[&DeviceBuffer],
-    output: &DeviceBuffer,
+    inputs: &[&WgpuBuffer],
+    output: &WgpuBuffer,
     threads: u32,
 ) -> CachedDispatch {
     let input_lens: Vec<usize> = inputs.iter().map(|b| b.elem_count()).collect();
@@ -38,9 +38,9 @@ fn cached(
         &inputs
             .iter()
             .zip(&input_lens)
-            .map(|(buffer, &len)| crate::Binding::at_base(buffer, len))
+            .map(|(buffer, &len)| crate::WgpuKernelArg::at_base(buffer, len))
             .collect::<Vec<_>>(),
-        crate::Binding::at_base(output, output.elem_count()),
+        crate::WgpuKernelArg::at_base(output, output.elem_count()),
     )
     .unwrap()
 }
@@ -56,7 +56,7 @@ fn arrays_equal(actual: &[Vec<f32>], expected: &[Vec<f32>], stage: &str) {
     }
 }
 
-fn dependency_chain(ctx: &Context, passes: usize) -> Vec<Vec<f32>> {
+fn dependency_chain(ctx: &WgpuContext, passes: usize) -> Vec<Vec<f32>> {
     let add = kernel(&fixtures::add_kernel(), "packing-add");
     let square = kernel(&square_kernel(), "packing-square");
     let inputs: Vec<_> = (0..4)
@@ -208,11 +208,11 @@ fn dependency_chain(ctx: &Context, passes: usize) -> Vec<Vec<f32>> {
 
 #[test]
 fn grouped_cached_dependencies_bindings_grids_and_lifetime_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let grouped = dependency_chain(&ctx, 1);
-    let Some(control) = open_or_skip(DeviceBackend::Wgpu, Context::new_with_device_timing(64))
+    let Some(control) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(64))
     else {
         return;
     };
@@ -226,14 +226,14 @@ fn grouped_cached_dependencies_bindings_grids_and_lifetime_gpu() {
 }
 
 /// POOT-1317: the WGSL kernel ABI passes `u32` lengths, so a dispatch argument asserting more than
-/// `u32::MAX` elements is a typed [`RuntimeError::KernelLengthTooLarge`] naming the count, never a
+/// `u32::MAX` elements is a typed [`WgpuError::KernelLengthTooLarge`] naming the count, never a
 /// truncated length the kernel would trust as its bound; the same dispatch at the limit builds.
 ///
 /// Mutation: make `kernel_lens` cast with `as u32`; the oversize length wraps to 0, the dispatch builds
 /// and the first assertion goes red.
 #[test]
 fn a_dispatch_length_past_u32_is_a_typed_refusal_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let add = kernel(&fixtures::add_kernel(), "packing-length-add");
@@ -254,17 +254,17 @@ fn a_dispatch_length_past_u32_is_a_typed_refusal_gpu() {
             [64, 1, 1],
             [8, 1, 1],
             &[
-                crate::Binding::at_base(&a, 8),
-                crate::Binding::at_base(&b, 8),
+                crate::WgpuKernelArg::at_base(&a, 8),
+                crate::WgpuKernelArg::at_base(&b, 8),
             ],
-            crate::Binding::at_base(&out, out_len),
+            crate::WgpuKernelArg::at_base(&out, out_len),
         )
     };
     let past = u32::MAX as usize + 1;
     assert!(
         matches!(
             build(past),
-            Err(RuntimeError::KernelLengthTooLarge { elems }) if elems == past
+            Err(WgpuError::KernelLengthTooLarge { elems }) if elems == past
         ),
         "a length past u32 must be refused, not truncated"
     );
@@ -273,7 +273,7 @@ fn a_dispatch_length_past_u32_is_a_typed_refusal_gpu() {
 
 #[test]
 fn grouped_cached_fault_order_reset_and_repeated_delivery_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let body: Body = serde_json::from_str(include_str!(
@@ -341,7 +341,7 @@ fn grouped_cached_fault_order_reset_and_repeated_delivery_gpu() {
         assert!(ctx.pending_faults.borrow().is_empty());
         if let Some(first) = faults.iter().position(|bad| *bad) {
             let err = result.expect_err("a fault must arrive before a successful result");
-            let RuntimeError::KernelAssertFailed { kernel, code } = err else {
+            let WgpuError::KernelAssertFailed { kernel, code } = err else {
                 panic!("{err:?}");
             };
             assert_eq!(kernel, labels[first]);
@@ -366,9 +366,9 @@ fn grouped_cached_profile_empty_and_singleton_contract_gpu() {
     let square = kernel(&square_kernel(), "packing-profile-square");
     for mode in 0..3 {
         let opened = if mode == 0 {
-            Context::new()
+            WgpuContext::new()
         } else {
-            Context::new_with_device_timing(64)
+            WgpuContext::new_with_device_timing(64)
         };
         let Some(mut ctx) = open_or_skip(DeviceBackend::Wgpu, opened) else {
             return;
@@ -455,7 +455,7 @@ fn grouped_cached_profile_empty_and_singleton_contract_gpu() {
 
 #[test]
 fn grouped_cached_invalid_late_grid_prevents_successful_return_gpu() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let add = kernel(&fixtures::add_kernel(), "packing-invalid-add");

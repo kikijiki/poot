@@ -13,7 +13,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
 use crate::components::attention::AttentionParams;
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::{GGUF_BASE, GGUF_FUSED_QKV_GATE_UP};
 use crate::names::{FusedDims, HF_BASE, HF_FUSED_QKV_GATE_UP, family_weights_fused};
@@ -37,7 +37,7 @@ const SPEC: DenseSpec = DenseSpec {
     eos: Some(32_000),
 };
 
-const ROTARY_FACTOR: Field = Field::hf("partial_rotary_factor");
+const ROTARY_FACTOR: ConfigField = ConfigField::hf("partial_rotary_factor");
 const GGUF_ROTARY_DIM: &str = "phi3.rope.dimension_count";
 
 /// Tensors a LongRoPE GGUF carries: per-frequency factors the config-computed tables cannot read.
@@ -61,7 +61,9 @@ fn rotary_dim(fields: &Fields<'_>, dims: &DenseDims) -> Result<usize, ModelError
                 Ok(r - r % 2)
             }
         },
-        RawConfig::Gguf(_) => fields.count(Field::new("", GGUF_ROTARY_DIM), Some(dims.head_dim)),
+        RawConfig::Gguf(_) => {
+            fields.count(ConfigField::new("", GGUF_ROTARY_DIM), Some(dims.head_dim))
+        }
     }
 }
 
@@ -78,7 +80,7 @@ impl StandardFamily for Phi3 {
         let fields = Fields::new(raw, FAMILY);
         let dims = DenseDims::read(&fields, &SPEC)?;
         for unsupported in ["attention_bias", "mlp_bias"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
@@ -86,7 +88,7 @@ impl StandardFamily for Phi3 {
         let mut attention =
             AttentionParams::new(dims.heads, dims.kv_heads, dims.head_dim, false, rope)
                 .map_err(|e| e.for_family(FAMILY))?;
-        if let Some(window) = fields.opt_u64(Field::hf("sliding_window"))? {
+        if let Some(window) = fields.opt_u64(ConfigField::hf("sliding_window"))? {
             let window = usize::try_from(window)
                 .map_err(|_| fields.error("sliding_window", ConfigReason::WrongType))?;
             attention = attention

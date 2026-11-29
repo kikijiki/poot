@@ -1,11 +1,11 @@
 //! Golden-IR tests for `poot_codegen::emit` (moved from `src/emit.rs`'s own `#[cfg(test)]` module, card
 //! 671): the golden-IR tests need `poot-kernelgen`'s generators, and building them as part of poot-codegen's
-//! own lib-test unit would compile two instances of `poot-codegen` into one binary (`Target`/`EmitError`
+//! own lib-test unit would compile two instances of `poot-codegen` into one binary (`CodegenTarget`/`EmitError`
 //! each becoming two distinct, mismatched types). An integration test under `tests/` treats its own crate
 //! as an ordinary external dependency, which has no such cycle.
 
 use poot_codegen::emit_llvm_ir;
-use poot_codegen::{CompileError, EmitError, Target, artifact_path, compile};
+use poot_codegen::{CodegenError, CodegenTarget, EmitError, artifact_path, compile};
 use poot_kernel_ir::fixtures;
 use poot_kernel_ir::test_support::{
     e4m3fn_encode_kernel, gemv_loop_kernel, vadd_loop_kernel, wmma_tile,
@@ -14,7 +14,7 @@ use poot_target::AmdArch;
 
 #[test]
 fn add_nvptx_shape() {
-    let ir = emit_llvm_ir(&fixtures::add_kernel(), Target::Nvptx).unwrap();
+    let ir = emit_llvm_ir(&fixtures::add_kernel(), CodegenTarget::Nvptx).unwrap();
     assert!(ir.contains("define ptx_kernel void @add("));
     assert!(ir.contains("ptr addrspace(1) %p1, i64 %n1"));
     assert!(ir.contains("llvm.nvvm.read.ptx.sreg.tid.x"));
@@ -25,7 +25,7 @@ fn add_nvptx_shape() {
 
 #[test]
 fn add_spirv_shape() {
-    let ir = emit_llvm_ir(&fixtures::add_kernel(), Target::SpirvVulkan).unwrap();
+    let ir = emit_llvm_ir(&fixtures::add_kernel(), CodegenTarget::SpirvVulkan).unwrap();
     assert!(ir.contains("define void @main() #0"));
     assert!(ir.contains("spirv.VulkanBuffer"));
     assert!(ir.contains("llvm.spv.thread.id.i32"));
@@ -59,7 +59,7 @@ fn exact_i32_step(
         &layouts,
         &poot_kernelgen::FusedKernel {
             leaf_tys: vec![poot_kernelgen::LeafTy::I32; leaf_shapes.len()],
-            steps: vec![poot_kernelgen::FusedStep { op, inputs }],
+            steps: vec![poot_kernelgen::ScalarStep { op, inputs }],
             output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(0)),
         },
         None,
@@ -98,9 +98,9 @@ fn exact_i32_pointwise_emits_integer_arithmetic_and_unsigned_comparison() {
         None,
     );
     for target in [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
     ] {
         for (op, opcode) in signed {
             let body = exact_i32_step(
@@ -147,9 +147,9 @@ fn exact_i32_pointwise_emits_integer_arithmetic_and_unsigned_comparison() {
 #[test]
 fn e4m3fn_software_encode_is_target_neutral_ir() {
     for target in [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
     ] {
         let encode = emit_llvm_ir(&e4m3fn_encode_kernel(), target).unwrap();
         assert!(encode.contains("fcmp uno float"), "{target:?}");
@@ -165,7 +165,11 @@ fn add_amdgcn_shape() {
     // IR as `workgroup_id * workgroup_size + workitem_id`; without that, every thread in a workgroup writes
     // c[0..workgroup_size-1] and the rest of `c` is left untouched. This is the regression test for that
     // landmine.
-    let ir = emit_llvm_ir(&fixtures::add_kernel(), Target::AmdGcn(AmdArch::gfx1151())).unwrap();
+    let ir = emit_llvm_ir(
+        &fixtures::add_kernel(),
+        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
+    )
+    .unwrap();
     // kernel signature + datalayout
     assert!(ir.contains("define amdgpu_kernel void @add("));
     assert!(ir.contains("ptr addrspace(1) %p1, i64 %n1"));
@@ -194,7 +198,7 @@ fn add_amdgcn_shape() {
 
 #[test]
 fn vadd_loop_aie_shape() {
-    let ir = emit_llvm_ir(&vadd_loop_kernel(), Target::AieCore).unwrap();
+    let ir = emit_llvm_ir(&vadd_loop_kernel(), CodegenTarget::AieCore).unwrap();
     // a plain extern-C-shape function, flat `ptr` args, i32 lengths - no ptx_kernel, no addrspace(1).
     assert!(
         ir.contains("define void @vadd_loop(ptr %p1, i32 %n1, ptr %p2, i32 %n2, ptr %p3, i32 %n3)")
@@ -217,7 +221,7 @@ fn vadd_loop_aie_shape() {
 fn gemv_loop_aie_shape() {
     // The harder nested-loop + accumulator kernel emits cleanly for AIE-core (no thread-index / barrier
     // / LDS), with the f32 accumulate (fmul + fadd) and flat `i*K+j` indexing the matvec needs.
-    let ir = emit_llvm_ir(&gemv_loop_kernel(8, 16), Target::AieCore).unwrap();
+    let ir = emit_llvm_ir(&gemv_loop_kernel(8, 16), CodegenTarget::AieCore).unwrap();
     assert!(ir.contains("define void @gemv_loop(ptr %p1, i32 %n1"));
     assert!(ir.contains("fmul float"));
     assert!(ir.contains("fadd float"));
@@ -228,7 +232,7 @@ fn gemv_loop_aie_shape() {
 #[test]
 fn aie_rejects_thread_index_by_name() {
     // The SPMD elementwise kernel uses thread_index, which a single AIE core cannot provide.
-    let err = emit_llvm_ir(&fixtures::add_kernel(), Target::AieCore).unwrap_err();
+    let err = emit_llvm_ir(&fixtures::add_kernel(), CodegenTarget::AieCore).unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("thread_index on AIE-core"),
@@ -329,7 +333,7 @@ fn exp_amdgcn_emits_llvm_exp() {
             },
         ],
     );
-    let ir = emit_llvm_ir(&body, Target::AmdGcn(AmdArch::gfx1151())).unwrap();
+    let ir = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151())).unwrap();
     assert!(
         ir.contains("llvm.exp.f32"),
         "AmdGcn exp must emit llvm.exp.f32 (ocml resolves it): {ir}"
@@ -461,7 +465,7 @@ fn exp_aie_emits_software_exp() {
             },
         ],
     );
-    let ir = emit_llvm_ir(&body, Target::AieCore).unwrap();
+    let ir = emit_llvm_ir(&body, CodegenTarget::AieCore).unwrap();
     // Software exp uses: clamping (fcmp + select), magic rounding (fadd/fsub),
     // Horner poly (fmul + fadd), and 2^n scaling (add i32 / shl i32 / bitcast i32 %.. to float).
     assert!(
@@ -497,12 +501,15 @@ fn exp_aie_emits_software_exp() {
 fn wmma_tile_is_one_body_lowered_on_every_target() {
     let body = wmma_tile("wmma_tile_neutral");
     for (target, marker) in [
-        (Target::SpirvVulkan, "__spirv_CooperativeMatrixMulAddKHR"),
         (
-            Target::AmdGcn(AmdArch::gfx1151()),
+            CodegenTarget::SpirvVulkan,
+            "__spirv_CooperativeMatrixMulAddKHR",
+        ),
+        (
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             "llvm.amdgcn.wmma.f32.16x16x16.f16",
         ),
-        (Target::Nvptx, "llvm.nvvm.wmma.m16n16k16.mma.row.row"),
+        (CodegenTarget::Nvptx, "llvm.nvvm.wmma.m16n16k16.mma.row.row"),
     ] {
         let ir = emit_llvm_ir(&body, target)
             .unwrap_or_else(|e| panic!("wmma_tile must lower on {target:?}: {e}"));
@@ -519,7 +526,7 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
     //
     // SPIR-V: the coopmat type's Use operand (0 = MatrixA, 1 = MatrixB, spec 154) is baked into the
     // A load's and the B load's result type text, distinct from each other.
-    let spirv_ir = emit_llvm_ir(&body, Target::SpirvVulkan).unwrap();
+    let spirv_ir = emit_llvm_ir(&body, CodegenTarget::SpirvVulkan).unwrap();
     assert!(
         spirv_ir.contains("target(\"spirv.CooperativeMatrixKHR\", half, 3, 16, 16, 0)"),
         "SPIR-V A fragment must be Use=0 (MatrixA): {spirv_ir}"
@@ -531,7 +538,7 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
 
     // NVPTX: the `load.a`/`load.b` intrinsic names are which the NVVM WMMA fragment table keys A vs
     // B on, both with the F16 dtype token.
-    let nvptx_ir = emit_llvm_ir(&body, Target::Nvptx).unwrap();
+    let nvptx_ir = emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
     assert!(
         nvptx_ir.contains("llvm.nvvm.wmma.m16n16k16.load.a.row.stride.f16.p0"),
         "NVPTX A fragment must load via load.a: {nvptx_ir}"
@@ -550,7 +557,7 @@ fn wmma_tile_is_one_body_lowered_on_every_target() {
     // exchange. `emit_wmma_store_amdgcn` (the store epilogue) calls `workitem.id.x()` once for its own lane
     // addressing, so the function has 3 such calls total (A load, B load, store); split into 4 parts and stop
     // at the 3rd so `b_block` holds only the B load's own code, not the unrelated store tail.
-    let amdgcn_ir = emit_llvm_ir(&body, Target::AmdGcn(AmdArch::gfx1151())).unwrap();
+    let amdgcn_ir = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151())).unwrap();
     let lane_call = "call i32 @llvm.amdgcn.workitem.id.x()";
     let mut parts = amdgcn_ir.splitn(4, lane_call);
     let _before = parts.next().expect("text before the first lane call");
@@ -596,7 +603,7 @@ fn wmma_amdgcn_emits_wmma_intrinsic() {
     // intrinsic (gfx1151 wave32: v16f16 A/B, v8f32 C). The Bf16 shape (v16i16 A/B, the same register
     // packing, different element bits) is `tests/llc.rs`'s `amd_wmma_bf16_tile_lowers_to_the_bf16_intrinsic`.
     let body = wmma_tile("wmma_amdgcn_test");
-    let ir = emit_llvm_ir(&body, Target::AmdGcn(AmdArch::gfx1151())).unwrap();
+    let ir = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151())).unwrap();
     // Must emit the typed AMDGPU WMMA MMA intrinsic (gfx1151 wave32: v16f16 A/B, v8f32 C).
     assert!(
         ir.contains("llvm.amdgcn.wmma.f32.16x16x16.f16.v8f32.v16f16"),
@@ -636,7 +643,7 @@ fn wmma_amdgcn_emits_wmma_intrinsic() {
 fn wmma_unsupported_amd_family_is_typed_error() {
     for gfx in ["gfx942", "gfx1201", "gfx906"] {
         let body = wmma_tile("wmma_unsupported_test");
-        let target = Target::AmdGcn(AmdArch::new(gfx, 64));
+        let target = CodegenTarget::AmdGcn(AmdArch::new(gfx, 64));
         let err = emit_llvm_ir(&body, target)
             .expect_err(&format!("WMMA on {gfx} must be a typed error, not IR"));
         let EmitError::Unsupported(msg) = err else {
@@ -655,7 +662,7 @@ fn wmma_unsupported_amd_family_is_typed_error() {
 #[test]
 fn coopmat_tile_emits_real_builtin_calls() {
     let body = wmma_tile("wmma_coopmat_test");
-    let ir = emit_llvm_ir(&body, Target::SpirvVulkan).unwrap();
+    let ir = emit_llvm_ir(&body, CodegenTarget::SpirvVulkan).unwrap();
     assert!(
         ir.contains("@_Z32__spirv_CooperativeMatrixLoadKHR_1"),
         "missing coopmat A load: {ir}"
@@ -699,7 +706,7 @@ fn wmma_dtype_target_mismatch_is_typed_error() {
         "wmma_bf16_wrong_target",
         poot_kernel_ir::WmmaDtype::Bf16,
     );
-    let err = emit_llvm_ir(&bf16_body, Target::SpirvVulkan)
+    let err = emit_llvm_ir(&bf16_body, CodegenTarget::SpirvVulkan)
         .expect_err("Bf16 fragments on SpirvVulkan must be a typed error");
     let EmitError::Unsupported(msg) = err else {
         panic!("expected EmitError::Unsupported, got {err:?}")
@@ -770,7 +777,7 @@ fn wmma_dtype_tile_mismatch_is_typed_error() {
         terminator: Terminator::Return,
     };
     let body = Body::new("wmma_dtype_tile_mismatch", 1, locals, vec![block]);
-    let err = emit_llvm_ir(&body, Target::AmdGcn(AmdArch::gfx1151()))
+    let err = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151()))
         .expect_err("a dtype/tile-element mismatch must be a typed error");
     let EmitError::Unsupported(msg) = err else {
         panic!("expected EmitError::Unsupported, got {err:?}")
@@ -830,12 +837,12 @@ fn malformed_bodies() -> [(
     ]
 }
 
-fn every_target() -> [Target; 4] {
+fn every_target() -> [CodegenTarget; 4] {
     [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AieCore,
-        Target::AmdGcn(AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AieCore,
+        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
     ]
 }
 
@@ -859,11 +866,11 @@ fn compile_rejects_a_malformed_body_before_running_a_tool() {
     let dir = std::env::temp_dir().join(format!("poot-verify-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, body, expected) in malformed_bodies() {
-        for target in [Target::SpirvVulkan, Target::Nvptx] {
+        for target in [CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx] {
             let out = artifact_path(&dir, "malformed", target);
             let err = compile(&body, target, &out)
                 .expect_err(&format!("{name} on {target:?} must be rejected"));
-            let CompileError::Emit(EmitError::InvalidBody(invalid)) = err else {
+            let CodegenError::Emit(EmitError::InvalidBody(invalid)) = err else {
                 panic!("{name} on {target:?}: expected an invalid-body error, got {err:?}")
             };
             assert_eq!(invalid.kind, expected, "{name} on {target:?}");
@@ -899,7 +906,7 @@ fn a_two_byte_select_is_one_llvm_select_over_the_stored_type() {
             ],
             &kg::FusedKernel {
                 leaf_tys: vec![kg::LeafTy::I32, leaf, leaf],
-                steps: vec![kg::FusedStep {
+                steps: vec![kg::ScalarStep {
                     op: kg::FusedScalarOp::Select,
                     inputs: vec![
                         kg::FusedInput::Leaf(kg::LeafId::new(0)),
@@ -913,7 +920,10 @@ fn a_two_byte_select_is_one_llvm_select_over_the_stored_type() {
             poot_target::RoundingConversions::NONE,
         )
         .expect("a narrow select region generates");
-        for target in [Target::Nvptx, Target::AmdGcn(AmdArch::gfx1151())] {
+        for target in [
+            CodegenTarget::Nvptx,
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
+        ] {
             let ir = emit_llvm_ir(&body, target).unwrap();
             assert!(
                 ir.contains("select i1 %")

@@ -12,11 +12,11 @@ use poot_models::model::{ModelError, StepShape, TraceError};
 use poot_models::registry::RegistryError;
 
 use crate::core::sampler::SamplerFault;
-use crate::driver::Program;
+use crate::driver::ProgramRole;
 use crate::driver::features::Incompatible;
 use crate::driver::lora::{AdapterError, GenerationId, LoraError};
 use crate::driver::step::SeqId;
-use crate::driver::suffix::Head;
+use crate::driver::suffix::EntrySuffix;
 use poot_text::{ChatTemplateError, TextError};
 
 /// Why the driver cannot serve something: the model, the registry or the planner has no way to.
@@ -54,14 +54,14 @@ pub enum Unsupported {
         /// The slot key the traced program declares, which nothing binds.
         key: String,
     },
-    /// The backend's devices cannot exchange values with one another, so no multi-device placement
-    /// runs on it.
-    #[error(
-        "backend {backend} has no peer copies between its devices: a multi-device placement needs ptx"
-    )]
+    /// The backend's devices lack a capability a group of them needs, so no multi-device placement runs
+    /// on it.
+    #[error("backend {backend} cannot run a multi-device placement: {missing}")]
     MultiDevice {
         /// The backend's name, as `--backend` spells it.
         backend: &'static str,
+        /// The capability its devices do not report ([`poot_executor::Device::group_support`]).
+        missing: poot_graph_plan::Capability,
     },
     /// The draft policy cannot be served on this model or with this draft.
     #[error(transparent)]
@@ -220,7 +220,7 @@ pub enum InvalidRequest {
     #[error("a chained step cannot run on {head:?}")]
     ChainHead {
         /// The head the rows' samplers need.
-        head: Option<Head>,
+        head: Option<EntrySuffix>,
     },
     /// The rows of a step ask more of the sampler than any prepared sampling head serves: a draw rule,
     /// an adjustment or logprobs that no head in the prepared set covers. Every sampling rule runs on
@@ -454,11 +454,11 @@ pub enum PreparedSetRefusal {
     #[error("no prepared entry for {program:?} {shape:?} {head:?} (adapters {adapters:?})")]
     NotAdmitted {
         /// The driver service the step runs.
-        program: Program,
+        program: ProgramRole,
         /// The step's shape.
         shape: StepShape,
         /// The sampling head the step needs.
-        head: Head,
+        head: EntrySuffix,
         /// The adapter generation the entry belongs to; `None` for the base weights.
         adapters: Option<GenerationId>,
     },
@@ -466,7 +466,7 @@ pub enum PreparedSetRefusal {
 
 /// A checkpoint could not be read.
 #[derive(Debug, thiserror::Error)]
-pub enum LoadError {
+pub enum ModelLoadError {
     /// Reading a file of the checkpoint failed.
     #[error("{path}: {source}")]
     Io {
@@ -487,7 +487,7 @@ pub enum LoadError {
     },
     /// The weight loader refused the checkpoint's tensors.
     #[error(transparent)]
-    Weights(#[from] poot_load::LoadError),
+    Weights(#[from] poot_load::CheckpointLoadError),
     /// A checkpoint file does not match the pin its integrity manifest gives it.
     #[error(transparent)]
     Integrity(#[from] poot_load::packed_safetensors::PackedSafetensorsError),
@@ -536,7 +536,7 @@ pub enum DriverError {
     Sampler(SamplerFault),
     /// The checkpoint could not be read.
     #[error(transparent)]
-    Load(LoadError),
+    Load(ModelLoadError),
     /// The text codec could not decode the generated tokens.
     #[error("detokenization: {0}")]
     Text(#[source] Box<TextError>),
@@ -641,8 +641,8 @@ impl From<SamplerFault> for DriverError {
     }
 }
 
-impl From<LoadError> for DriverError {
-    fn from(error: LoadError) -> Self {
+impl From<ModelLoadError> for DriverError {
+    fn from(error: ModelLoadError) -> Self {
         DriverError::Load(error)
     }
 }

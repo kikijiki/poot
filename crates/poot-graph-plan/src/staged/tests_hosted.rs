@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use poot_eval::test_support::stage_chain::{bits, chain};
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::{
-    BinOp, Builder, Graph, Scalar, Slot, SlotKey, Storage, TensorType, Traced, ValueId,
+    Builder, ElementwiseBinOp, Graph, Scalar, Slot, SlotKey, Storage, TensorType, Traced, ValueId,
     packed_source_type,
 };
 use poot_quant::PackedWeight;
@@ -58,7 +58,8 @@ fn ple_like(rows: usize, device_index: bool) -> Graph {
         .slot(Slot::Token, TensorType::new(vec![4], DType::I32))
         .unwrap();
     let ids = if device_index {
-        b.binary_scalar(BinOp::Add, token, Scalar::I32(3)).unwrap()
+        b.binary_scalar(ElementwiseBinOp::Add, token, Scalar::I32(3))
+            .unwrap()
     } else {
         token
     };
@@ -77,7 +78,7 @@ fn ple_like(rows: usize, device_index: bool) -> Graph {
     let rows = b.gather(table, 0, ids).unwrap();
     let scale = b.constant("scale", TensorType::f32(vec![160])).unwrap();
     let scale = b.broadcast(scale, vec![4, 160]).unwrap();
-    let out = b.binary(BinOp::Mul, rows, scale).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, rows, scale).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -159,7 +160,7 @@ fn a_program_with_no_hosted_site_is_not_host_fed() {
     let b = Builder::for_tests();
     let x = b.slot(Slot::Activation, TensorType::f32(vec![4])).unwrap();
     let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
-    let out = b.binary(BinOp::Mul, x, w).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
     let program = compile_for(&b.finish(out).unwrap(), Backend::SpirvVulkan).unwrap();
     assert!(!program.host_fed());
     assert!(program.hosted().is_empty());
@@ -182,7 +183,8 @@ fn a_device_indexed_site_across_devices_is_refused() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let error = compile_staged(
         &g,
         &targets,
@@ -199,7 +201,7 @@ fn a_device_indexed_site_across_devices_is_refused() {
     assert!(
         matches!(
             error,
-            StagedCompileError::Unsupported(Unsupported::HostedIndexAcrossDevices)
+            StagedCompileError::Unsupported(UnsupportedPartition::HostedIndexAcrossDevices)
         ),
         "{error}"
     );
@@ -211,14 +213,16 @@ fn dense_device_indexed(vocab: usize, width: usize, tokens: usize) -> Graph {
     let token = b
         .slot(Slot::Token, TensorType::new(vec![tokens], DType::I32))
         .unwrap();
-    let ids = b.binary_scalar(BinOp::Add, token, Scalar::I32(3)).unwrap();
+    let ids = b
+        .binary_scalar(ElementwiseBinOp::Add, token, Scalar::I32(3))
+        .unwrap();
     let table = b
         .weight(WeightRef::whole(EMBED), TensorType::f32(vec![vocab, width]))
         .unwrap();
     let rows = b.gather(table, 0, ids).unwrap();
     let scale = b.constant("scale", TensorType::f32(vec![width])).unwrap();
     let scale = b.broadcast(scale, vec![tokens, width]).unwrap();
-    let out = b.binary(BinOp::Mul, rows, scale).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, rows, scale).unwrap();
     b.finish(out).unwrap()
 }
 

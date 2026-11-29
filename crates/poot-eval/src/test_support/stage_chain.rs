@@ -89,7 +89,10 @@ pub fn chain(
                 // A computed constant is its own payload; a compile pass may have introduced
                 // one the uncut graph never declared.
                 if let Storage::Computed(payload) = g.meta(id).storage {
-                    return (id, Value::from(payload.tensor()));
+                    return (
+                        id,
+                        Value::from(payload.tensor().expect("a typed constant is exact")),
+                    );
                 }
                 let identity = identity(g.meta(id));
                 let value = match (by_identity.get(&identity), &identity) {
@@ -169,7 +172,7 @@ pub fn bind_decode(g: &Graph) -> HashMap<ValueId, Value> {
                 let data = fill(numel, seed).iter().map(|v| v * 0.1).collect();
                 HostTensor::f32(shape, data)
             }
-            Storage::Computed(computed) => computed.tensor(),
+            Storage::Computed(computed) => computed.tensor().expect("a typed constant is exact"),
             Storage::State => continue,
             Storage::Device => unreachable!("an input binder is never a device value"),
         };

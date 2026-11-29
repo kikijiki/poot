@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::{Graph, GraphEdit, KvBound, OpKind, Operand, Slot, ValueId};
+use poot_graph_ir::{Atom, Graph, GraphEdit, KvBound, OpKind, Slot, ValueId};
 use poot_graph_plan::{CompileLimits, CompileOptions, Program, Target, compile};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
@@ -59,8 +59,8 @@ fn live_length(g: &Graph, len: ValueId) -> i32 {
     for eqn in g.eqns().iter().rev() {
         if needed.contains(&eqn.out) {
             needed.extend(eqn.inputs.iter().filter_map(|operand| match operand {
-                Operand::Value(id) => Some(*id),
-                Operand::Lit(_) => None,
+                Atom::Value(id) => Some(*id),
+                Atom::Lit(_) => None,
             }));
             keep.push(eqn.clone());
         }
@@ -121,14 +121,14 @@ fn attention_kv_bytes(program: &Program) -> (usize, usize) {
             continue;
         };
         let operand = |i: usize| match eqn.inputs[i] {
-            Operand::Value(id) => g.aval(id),
-            Operand::Lit(_) => unreachable!("attention operands are values"),
+            Atom::Value(id) => g.aval(id),
+            Atom::Lit(_) => unreachable!("attention operands are values"),
         };
         let (k, v) = (operand(1), operand(2));
         let positions = match attrs.bound {
             KvBound::Capacity => k.shape[2],
             KvBound::Live => {
-                let Some(Operand::Value(len)) = eqn.inputs.last() else {
+                let Some(Atom::Value(len)) = eqn.inputs.last() else {
                     unreachable!("a live bound reads its length operand")
                 };
                 live_length(g, *len) as usize

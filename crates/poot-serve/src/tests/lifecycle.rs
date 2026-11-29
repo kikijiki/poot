@@ -7,7 +7,7 @@
 use std::net::IpAddr;
 
 use poot_llm::driver::Encoded;
-use poot_llm::driver::error::FailureClass;
+use poot_llm::driver::error::{DriverError, FailureClass, InvalidRequest, PreparedSetRefusal};
 
 use super::*;
 use crate::batch::engine::Exit;
@@ -78,7 +78,7 @@ fn counting_engine(rows: usize) -> RecordingEngine {
 fn faulting_third_step(engine: RecordingEngine) -> RecordingEngine {
     engine.on_step(|step, _| {
         if step == 3 {
-            return Err(EngineError::Fault("device lost".into()));
+            return Err(faulted("device lost"));
         }
         Ok(())
     })
@@ -173,7 +173,7 @@ fn a_failed_encode_step_is_an_error_response_for_embeddings_and_rerank() {
     ] {
         let metrics = Arc::new(test_metrics("encode-failure"));
         let mut fake = counting_engine(8);
-        fake.on_encode = Box::new(|_| Err(EngineError::Fault("device lost".into())));
+        fake.on_encode = Box::new(|_| Err(faulted("device lost")));
         let (served, engine) = serve_with_fake(fake, Arc::clone(&model), &metrics);
         let response = roundtrip(&served, &metrics, "POST", path, body);
         engine.finish(served);
@@ -627,17 +627,19 @@ fn typed_engine_errors_are_answered_by_class() {
             "server_error",
         ),
     ] {
-        let failing_step = |engine: RecordingEngine| {
-            engine.on_step(move |_, _| {
-                Err(match class {
-                    FailureClass::Fault => EngineError::Fault("device lost".into()),
-                    class => EngineError::Refused {
-                        class,
-                        reason: format!("{class:?} refusal"),
-                    },
+        let failing_step =
+            |engine: RecordingEngine| {
+                engine.on_step(move |_, _| {
+                    Err(match class {
+                        FailureClass::Request => refused(),
+                        FailureClass::Unsupported => EngineError::from(DriverError::PreparedSet(
+                            PreparedSetRefusal::Entries { held: 1, limit: 1 },
+                        )),
+                        FailureClass::Step => step_failed("the step"),
+                        FailureClass::Fault => faulted("device lost"),
+                    })
                 })
-            })
-        };
+            };
         let metrics = Arc::new(test_metrics("class-status"));
         let (served, engine) = serve_with_fake(
             failing_step(counting_engine(1)),
@@ -835,7 +837,10 @@ fn an_encode_job_runs_with_no_sequence_open_and_after_the_running_ones() {
     });
     engine.slots = 2;
     let metrics = test_metrics("encode-order");
-    assert_eq!(run_engine(&mut engine, &rx, &metrics), Exit::Shutdown);
+    assert!(matches!(
+        run_engine(&mut engine, &rx, &metrics),
+        Exit::Shutdown
+    ));
     assert!(
         encoded
             .try_recv()
@@ -1025,21 +1030,19 @@ fn administration_errors_are_answered_by_their_kind() {
             "HTTP/1.1 404 Not Found",
         ),
         (
-            AdminError::Busy("held by 2 live sequences".into()),
+            AdminError::Busy(Arc::new(DriverError::InvalidRequest(
+                InvalidRequest::SlotsBusy,
+            ))),
             "HTTP/1.1 409 Conflict",
         ),
         (
-            AdminError::Refused {
-                class: FailureClass::Request,
-                reason: "no adapter at that path".into(),
-            },
+            AdminError::AlreadyLoaded("style".into()),
             "HTTP/1.1 400 Bad Request",
         ),
         (
-            AdminError::Refused {
-                class: FailureClass::Unsupported,
-                reason: "the retention limit".into(),
-            },
+            AdminError::Driver(Arc::new(DriverError::PreparedSet(
+                PreparedSetRefusal::Entries { held: 1, limit: 1 },
+            ))),
             "HTTP/1.1 503 Service Unavailable",
         ),
     ] {
@@ -1452,7 +1455,10 @@ fn a_job_for_a_gone_engine_is_engine_unavailable() {
         |_, _| std::ops::ControlFlow::Continue(()),
     )
     .expect_err("a closed engine queue accepts no job");
-    assert_eq!(error, GenerationError::EngineUnavailable);
+    assert!(
+        matches!(error, GenerationError::EngineUnavailable),
+        "{error:?}"
+    );
     assert_eq!(error.stream_status(), 503);
     assert!(error.needs_response_error_metric());
     let error = crate::lifecycle::submit_encode(
@@ -1465,10 +1471,16 @@ fn a_job_for_a_gone_engine_is_engine_unavailable() {
         &|| false,
     )
     .expect_err("a closed engine queue accepts no encode job");
-    assert_eq!(error, GenerationError::EngineUnavailable);
+    assert!(
+        matches!(error, GenerationError::EngineUnavailable),
+        "{error:?}"
+    );
     let error = crate::lifecycle::submit_admin(&tx, AdminRequest::List)
         .expect_err("a closed engine queue accepts no administration job");
-    assert_eq!(error, crate::types::AdminError::EngineUnavailable);
+    assert!(
+        matches!(error, crate::types::AdminError::EngineUnavailable),
+        "{error:?}"
+    );
     assert_eq!(error.status(), 503);
 }
 
@@ -1670,7 +1682,7 @@ mod device {
                 };
                 let mut driver = Driver::new(Arc::clone(&handle), executor, options(8, 64))
                     .expect("driver")
-                    .serve(Layout::Contiguous);
+                    .serve(AdmittedKvLayout::Contiguous);
                 let mut sink = |_: u32, _: &str| GenerationControl::Continue(());
                 let request = |prompt: &[u32]| GenerateRequest {
                     prompt: prompt.to_vec(),
@@ -2118,10 +2130,10 @@ mod device {
             view.caps().lora.is_none(),
             "no adapter before the first load"
         );
-        assert_eq!(
+        assert!(matches!(
             submit_admin(tx, AdminRequest::List),
-            Ok(AdminReply::Adapters(Vec::new()))
-        );
+            Ok(AdminReply::Adapters(adapters)) if adapters.is_empty()
+        ));
 
         let loaded = load("style", &style).expect("the adapter loads");
         assert_eq!(
@@ -2154,10 +2166,7 @@ mod device {
         assert!(
             matches!(
                 load("style", &style),
-                Err(AdminError::Refused {
-                    class: FailureClass::Request,
-                    ..
-                })
+                Err(AdminError::AlreadyLoaded(name)) if name == "style"
             ),
             "a name loads once"
         );
@@ -2187,11 +2196,12 @@ mod device {
                 AdminRequest::Unload {
                     name: "style".into()
                 }
-            ),
-            Ok(AdminReply::Unloaded(AdapterInfo {
+            )
+            .expect("a loaded adapter unloads"),
+            AdminReply::Unloaded(AdapterInfo {
                 name: "style".into(),
                 index: 1
-            }))
+            })
         );
         assert!(view.adapter("style").is_none());
         assert!(matches!(
@@ -2203,15 +2213,15 @@ mod device {
             others,
             "the survivor keeps its run at its new index"
         );
-        assert_eq!(
+        assert!(matches!(
             submit_admin(
                 tx,
                 AdminRequest::Unload {
                     name: "style".into()
                 }
             ),
-            Err(AdminError::NotFound("style".into()))
-        );
+            Err(AdminError::NotFound(name)) if name == "style"
+        ));
 
         // A request that holds the unloaded generation is refused, not served the base weights.
         let refused = submit_one(

@@ -32,8 +32,8 @@ use serde_json::json;
 use poot_llm::driver::capacity::{chunk_candidates, fit_prefill_chunk, Observation};
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::{
-    open_executor, BackendChoice, Conversation, Driver, DriverOptions, GenerateRequest, Head,
-    Layout, LoadOptions, ModelHandle, PreparedSetLimits, ServingShapes,
+    open_executor, AdmittedKvLayout, BackendChoice, Conversation, Driver, DriverOptions,
+    EntrySuffix, GenerateRequest, LoadOptions, ModelHandle, PreparedSetLimits, ServingShapes,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::KvDtype;
@@ -196,8 +196,8 @@ fn main() -> anyhow::Result<()> {
     };
     // The turns extend the prepared set to the admitted pieces of both heads: the chunk is fitted to that set,
     // so the first turn allocates nothing the fit did not count (POOT-1347).
-    let heads = [Head::serving(&scored()), Head::GREEDY];
-    let shapes = ServingShapes::turn(Layout::Contiguous, &heads);
+    let heads = [EntrySuffix::serving(&scored()), EntrySuffix::GREEDY];
+    let shapes = ServingShapes::turn(AdmittedKvLayout::Contiguous, &heads);
     let fitted = fit_prefill_chunk(
         &handle,
         &executor.target_set(),

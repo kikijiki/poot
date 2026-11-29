@@ -14,9 +14,9 @@ use std::sync::Arc;
 use poot_executor::DetailedTiming;
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Head, Layout, LoadOptions,
-    ModelHandle, PreparedSetLimits, ServingShapes, Warm, open_executor, open_timed_executor,
-    program_retention,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions, EntrySuffix,
+    GenerateRequest, LoadOptions, ModelHandle, PreparedSetLimits, ServingShapes, Warm,
+    open_executor, open_timed_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::registry::{Fixture, Registry};
@@ -95,9 +95,9 @@ fn profiled_generation(executor: Box<dyn poot_executor::Executor>) -> (Vec<u32>,
     let prompt = vec![1, 2, 3, 4];
     let mut driver = driver
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Prompts(&[prompt.len()]),
             windows: &[],
             adapters: &[],

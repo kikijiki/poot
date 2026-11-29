@@ -9,8 +9,8 @@
 //! `alibi_decode_flash_fusion.rs`); the flash-op tests here stage the op directly ([`stage_flash`]).
 
 use crate::{EvalOptions, Value, eval};
+use poot_graph_ir::Atom;
 use poot_graph_ir::AttentionAttrs;
-use poot_graph_ir::Operand;
 use poot_graph_ir::builder::{Builder, Traced};
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::ops::attention_masked;
@@ -32,7 +32,7 @@ fn stage_flash(b: &Builder, op: OpKind, [q, k, v, mask]: [Traced; 4]) -> Traced 
             op,
             [q, k, v, mask]
                 .iter()
-                .map(|t| Operand::Value(t.id()))
+                .map(|t| Atom::Value(t.id()))
                 .collect(),
         )
         .expect("stage the flash op");

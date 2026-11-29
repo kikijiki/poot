@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::builder::{Builder, Traced};
-use crate::graph::{Operand, ValidationId};
+use crate::graph::{Atom, ValidationId};
 use crate::op::OpKind;
 use crate::types::{DType, Scalar, TensorType};
 
@@ -41,9 +41,9 @@ fn guard_helper_emits_the_documented_chain() {
     let select = producer(&graph, guarded);
     assert_eq!(select.op, OpKind::Select);
     let [
-        Operand::Value(invalid),
-        Operand::Lit(Scalar::I32(0)),
-        Operand::Value(fallback),
+        Atom::Value(invalid),
+        Atom::Lit(Scalar::I32(0)),
+        Atom::Value(fallback),
     ] = select.inputs.as_slice()
     else {
         panic!(
@@ -55,10 +55,10 @@ fn guard_helper_emits_the_documented_chain() {
 
     // One unsigned comparison against the bound decides both limits.
     let condition = producer(&graph, *invalid);
-    assert_eq!(condition.op, OpKind::Binary(BinOp::GeU));
+    assert_eq!(condition.op, OpKind::Binary(ElementwiseBinOp::GeU));
     assert!(matches!(
         condition.inputs.as_slice(),
-        [Operand::Value(value), Operand::Lit(Scalar::I32(bound))]
+        [Atom::Value(value), Atom::Lit(Scalar::I32(bound))]
             if *value == raw && *bound == UPPER as i32
     ));
 
@@ -72,12 +72,12 @@ fn guard_helper_emits_the_documented_chain() {
             keepdim: true
         }
     ));
-    let [Operand::Value(flag)] = reduce.inputs.as_slice() else {
+    let [Atom::Value(flag)] = reduce.inputs.as_slice() else {
         panic!("the witness reduces one value")
     };
     let cast = producer(&graph, *flag);
     assert_eq!(cast.op, OpKind::Cast { to: DType::F32 });
-    assert!(matches!(cast.inputs.as_slice(), [Operand::Value(value)] if value == invalid));
+    assert!(matches!(cast.inputs.as_slice(), [Atom::Value(value)] if value == invalid));
 
     // The declared validation value is the witness, and it is a single F32 lane.
     let witnesses: Vec<_> = graph.witnesses().collect();
@@ -123,7 +123,7 @@ fn guard_helper_rejects_a_selector_it_cannot_guard() {
 fn the_declared_witness_is_proven_to_observe_the_invalid_flag_and_only_that_one() {
     let (graph, raw, guarded, witness) = guarded_graph();
     let facts = crate::value_ranges(&graph);
-    let Operand::Value(invalid) = producer(&graph, guarded).inputs[0] else {
+    let Atom::Value(invalid) = producer(&graph, guarded).inputs[0] else {
         panic!("the Select reads its condition as a value")
     };
     assert_eq!(facts.observes(witness), &[invalid]);
@@ -141,7 +141,7 @@ fn a_reduction_over_arithmetic_on_flags_observes_nothing() {
     let guard = builder.guard_index_bounds(raw, UPPER).unwrap();
     let other = builder.guard_index_bounds(raw, UPPER + 1).unwrap();
     let difference = builder
-        .binary(BinOp::Sub, guard.witness, other.witness)
+        .binary(ElementwiseBinOp::Sub, guard.witness, other.witness)
         .unwrap();
     let graph = crate::test_support::graph_fixtures::finish_with_validations(
         builder,
@@ -174,7 +174,7 @@ fn the_emitter_orders_its_equations_and_surfaces_a_refusing_sink() {
     assert!(matches!(
         ops.as_slice(),
         [
-            OpKind::Binary(BinOp::GeU),
+            OpKind::Binary(ElementwiseBinOp::GeU),
             OpKind::Select,
             OpKind::Cast { to: DType::F32 },
             OpKind::Reduce {

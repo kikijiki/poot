@@ -17,9 +17,10 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use poot_load::error::{ContainerFault, DuplicateScope};
 use poot_load::gguf::{GgufIndex, GgufValue, read_gguf, write_gguf};
 use poot_load::safetensors::load_mapped_weight_store;
-use poot_load::{GgufSplitError, LoadError};
+use poot_load::{CheckpointLoadError, GgufSplitError};
 use poot_quant::StoredBytes;
 
 const GGML_F32: u32 = 0;
@@ -78,7 +79,7 @@ fn valid_gguf() -> Vec<u8> {
 const VALID_GGUF_DATA_LEN: usize = 96 + 288;
 
 /// `parse` then `read_gguf` over `bytes`, the loader's two production steps.
-fn load_gguf(bytes: Vec<u8>) -> Result<(), LoadError> {
+fn load_gguf(bytes: Vec<u8>) -> Result<(), CheckpointLoadError> {
     let index = GgufIndex::parse(&StoredBytes::from(bytes))?;
     read_gguf(&index).map(drop)
 }
@@ -143,14 +144,14 @@ impl RawGguf {
     }
 }
 
-fn refusal(result: Result<(), LoadError>, what: &str) -> LoadError {
+fn refusal(result: Result<(), CheckpointLoadError>, what: &str) -> CheckpointLoadError {
     result.expect_err(what)
 }
 
-fn assert_gguf_message(result: Result<(), LoadError>, needle: &str, what: &str) {
+fn assert_gguf_message(result: Result<(), CheckpointLoadError>, needle: &str, what: &str) {
     let error = refusal(result, what);
     assert!(
-        matches!(&error, LoadError::SafeTensors(message) if message.contains(needle)),
+        matches!(&error, CheckpointLoadError::Gguf(fault) if fault.to_string().contains(needle)),
         "{what}: expected a gguf refusal naming {needle:?}, got: {error}"
     );
 }
@@ -321,7 +322,7 @@ fn a_ggml_type_poot_cannot_read_is_refused_by_tensor_name() {
         assert!(
             matches!(
                 &error,
-                LoadError::UnsupportedGgufType { tensor, ggml_type: t }
+                CheckpointLoadError::UnsupportedGgufType { tensor, ggml_type: t }
                     if tensor == "odd.weight" && *t == ggml_type
             ),
             "ggml type {ggml_type}: {error}"
@@ -344,7 +345,7 @@ fn a_tensor_range_one_byte_past_the_file_is_refused() {
     assert!(
         matches!(
             error,
-            LoadError::GgufTensorTruncated { need, have } if need == have + 1 && have == one_short.len()
+            CheckpointLoadError::GgufTensorTruncated { need, have } if need == have + 1 && have == one_short.len()
         ),
         "one byte past the file: {error}"
     );
@@ -360,7 +361,7 @@ fn a_tensor_offset_that_wraps_the_address_space_is_refused() {
         assert!(
             matches!(
                 &error,
-                LoadError::GgufTensorTruncated { .. } | LoadError::SafeTensors(_)
+                CheckpointLoadError::GgufTensorTruncated { .. } | CheckpointLoadError::Gguf(_)
             ),
             "offset {offset:#x}: {error}"
         );
@@ -375,7 +376,7 @@ fn a_rank_three_expert_count_the_file_cannot_hold_is_refused() {
         .finish(&[0u8; 288]);
     let error = refusal(load_gguf(bytes), "a billion experts");
     assert!(
-        matches!(error, LoadError::GgufTensorTruncated { .. }),
+        matches!(error, CheckpointLoadError::GgufTensorTruncated { .. }),
         "{error}"
     );
 }
@@ -393,7 +394,7 @@ fn a_quantized_tensor_of_another_rank_is_refused() {
         assert!(
             matches!(
                 &error,
-                LoadError::UnsupportedGgufTensorRank { tensor, rank: r }
+                CheckpointLoadError::UnsupportedGgufTensorRank { tensor, rank: r }
                     if tensor == "q.weight" && *r == rank
             ),
             "rank {rank}: {error}"
@@ -408,7 +409,10 @@ fn an_empty_shard_list_is_refused() {
         .err()
         .expect("an empty list of shards");
     assert!(
-        matches!(error, LoadError::GgufSplit(GgufSplitError::NoShards)),
+        matches!(
+            error,
+            CheckpointLoadError::GgufSplit(GgufSplitError::NoShards)
+        ),
         "{error}"
     );
 }
@@ -573,7 +577,7 @@ fn a_tensor_of_exactly_the_element_cap_is_refused_for_its_bytes_not_its_count() 
         .finish(&[0u8; 4]);
     let error = refusal(load_gguf(bytes), "2^40 elements in a tiny file");
     assert!(
-        matches!(error, LoadError::GgufTensorTruncated { .. }),
+        matches!(error, CheckpointLoadError::GgufTensorTruncated { .. }),
         "{error}"
     );
 }
@@ -588,7 +592,7 @@ fn two_files_without_split_keys_are_refused_with_the_missing_count() {
     assert!(
         matches!(
             error,
-            LoadError::GgufSplit(GgufSplitError::Count {
+            CheckpointLoadError::GgufSplit(GgufSplitError::Count {
                 declared: None,
                 given: 2
             })
@@ -618,7 +622,7 @@ fn an_eight_byte_safetensors_file_has_a_prefix_and_no_header() {
         load_safetensors(vec![0u64.to_le_bytes().to_vec()]),
         "a zero-length header",
     );
-    assert!(matches!(error, LoadError::Json(_)), "{error}");
+    assert!(matches!(error, CheckpointLoadError::Json(_)), "{error}");
 }
 
 #[test]
@@ -652,7 +656,7 @@ fn valid_safetensors() -> Vec<u8> {
     )
 }
 
-fn load_safetensors(files: Vec<Vec<u8>>) -> Result<(), LoadError> {
+fn load_safetensors(files: Vec<Vec<u8>>) -> Result<(), CheckpointLoadError> {
     let files: Vec<(String, StoredBytes)> = files
         .into_iter()
         .enumerate()
@@ -661,14 +665,17 @@ fn load_safetensors(files: Vec<Vec<u8>>) -> Result<(), LoadError> {
     load_mapped_weight_store(&files).map(drop)
 }
 
-fn one(header: &str, data: &[u8]) -> Result<(), LoadError> {
+fn one(header: &str, data: &[u8]) -> Result<(), CheckpointLoadError> {
     load_safetensors(vec![safetensors(header, data)])
 }
 
-fn assert_safetensors_message(result: Result<(), LoadError>, needle: &str, what: &str) {
+fn assert_safetensors_message(result: Result<(), CheckpointLoadError>, needle: &str, what: &str) {
     let error = refusal(result, what);
     assert!(
-        matches!(&error, LoadError::SafeTensors(message) if message.contains(needle)),
+        matches!(
+            &error,
+            CheckpointLoadError::Tensor { .. } | CheckpointLoadError::SafeTensorsContainer(_)
+        ) && error.to_string().contains(needle),
         "{what}: expected a safetensors refusal naming {needle:?}, got: {error}"
     );
 }
@@ -750,17 +757,20 @@ fn a_header_length_past_the_file_is_refused() {
 
 #[test]
 fn a_file_too_small_for_the_length_prefix_is_refused() {
-    assert_safetensors_message(
-        load_safetensors(vec![vec![0u8; 7]]),
-        "file too small",
-        "7 bytes",
+    let error = refusal(load_safetensors(vec![vec![0u8; 7]]), "7 bytes");
+    assert!(
+        matches!(
+            error,
+            CheckpointLoadError::SafeTensorsContainer(ContainerFault::FileTooSmall)
+        ),
+        "{error}"
     );
 }
 
 #[test]
 fn a_header_that_is_not_json_is_a_json_error() {
     let error = refusal(one("not json", &[]), "not json");
-    assert!(matches!(error, LoadError::Json(_)), "{error}");
+    assert!(matches!(error, CheckpointLoadError::Json(_)), "{error}");
 }
 
 #[test]
@@ -784,7 +794,7 @@ fn an_unknown_dtype_is_refused() {
         "dtype F7",
     );
     assert!(
-        matches!(&error, LoadError::UnknownCheckpointDtype { name } if name == "F7"),
+        matches!(&error, CheckpointLoadError::UnknownCheckpointDtype { name } if name == "F7"),
         "{error}"
     );
 }
@@ -876,8 +886,8 @@ fn a_tensor_name_repeated_in_one_header_is_refused() {
     let header = r#"{"t":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"t":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#;
     let error = refusal(one(header, &[0u8; 8]), "twice in one header");
     assert!(
-        matches!(&error, LoadError::DuplicateTensorName { name, scope }
-            if name == "t" && scope == "within one header"),
+        matches!(&error, CheckpointLoadError::DuplicateTensorName { name, scope }
+            if name == "t" && *scope == DuplicateScope::Header),
         "{error}"
     );
 }
@@ -889,8 +899,8 @@ fn two_shards_declaring_one_name_are_refused() {
     let b = shard(r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#);
     let error = refusal(load_safetensors(vec![a, b]), "w in both shards");
     assert!(
-        matches!(&error, LoadError::DuplicateTensorName { name, scope }
-            if name == "w" && scope == "across model shards"),
+        matches!(&error, CheckpointLoadError::DuplicateTensorName { name, scope }
+            if name == "w" && *scope == DuplicateScope::Shards),
         "{error}"
     );
 }

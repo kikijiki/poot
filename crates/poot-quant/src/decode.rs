@@ -4,8 +4,8 @@
 use std::fmt;
 
 use crate::format::{
-    Axis, Extent, FormatDescriptor, GroupMap, Major, OperandRole, PlanarLayout, PlanarOperand,
-    PlanarRole, Storage, WeightFormat,
+    Axis, Extent, FormatDescriptor, GroupMap, Major, OperandRole, OperandStorage, PlanarLayout,
+    PlanarOperand, PlanarRole, WeightFormat,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -76,8 +76,8 @@ fn read_bits(bytes: &[u8], bit: usize, width: u32) -> u32 {
 impl FormatDescriptor {
     fn planar(&self) -> Result<PlanarLayout, DecodeError> {
         match self.storage {
-            Storage::Planar(layout) => Ok(layout),
-            Storage::Blocks(_) => Err(DecodeError::WrongStorage {
+            OperandStorage::Planar(layout) => Ok(layout),
+            OperandStorage::Blocks(_) => Err(DecodeError::WrongStorage {
                 format: self.format,
             }),
         }

@@ -5,7 +5,7 @@
 //! block or the routed experts. This is the family's own topology; everything a block computes is a
 //! component.
 
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced};
 use poot_weights::{NormRole, WeightId, WeightMap, WeightRole};
 
 use super::config::{DenseDims, Ffn, Glm53Config, Mixer};
@@ -255,7 +255,7 @@ impl Tower {
         }
         let streams = cfg.mhc.streams();
         let mean = b.binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             b.reduce(RedOp::Sum, x, 2, false)?,
             Scalar::F32(1.0 / streams as f32),
         )?;

@@ -188,7 +188,7 @@ fn run(g: &Graph, overrides: &HashMap<String, Vec<f32>>, tokens: &[i32], lora: &
                 HostTensor::i32(aval.shape, lora.to_vec())
             }
             Storage::Slot(other) => panic!("unexpected slot {other:?}"),
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::State => HostTensor::f32(aval.shape.clone(), vec![0.0; aval.numel()]),
             Storage::Const => {
                 let name = meta.name().expect("a const has a name");

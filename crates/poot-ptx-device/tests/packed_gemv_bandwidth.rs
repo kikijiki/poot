@@ -27,7 +27,7 @@ use poot_graph_ir::{
 use poot_graph_plan::test_support::gpu_caps;
 use poot_graph_plan::{CompileOptions, Target, compile};
 use poot_ptx_device::PtxDevice;
-use poot_quant::format::{Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::{PackedComponentRef, PackedPayload, PackedStack, PackedStackComponentRef};
 use poot_runtime_common::DeviceBackend;
 use poot_target::Backend;
@@ -144,7 +144,7 @@ fn assert_claims_one_packed_contraction(gpu: &PtxDevice, graph: &Graph, indexed:
 
 /// Bytes of packed weight one row of the contraction reads: `out * k` elements at the format's block rate.
 fn row_bytes(format: WeightFormat, [out, k]: [usize; 2]) -> usize {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         panic!("{format:?}: this bench covers the block formats");
     };
     out * k.div_ceil(layout.values) * layout.bytes

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, Scalar, TensorType, Traced, ValueId,
@@ -68,19 +68,23 @@ fn block(projections: usize, norm_scale: f32, scaled: bool) -> (Graph, HashMap<V
     let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
     let row_scale = scaled.then(|| {
         let magnitude = b
-            .binary(BinOp::Max, h, b.unary(UnOp::Neg, h).unwrap())
+            .binary(
+                ElementwiseBinOp::Max,
+                h,
+                b.unary(ElementwiseUnOp::Neg, h).unwrap(),
+            )
             .unwrap();
         let ratio = b
             .binary_scalar(
-                BinOp::Div,
+                ElementwiseBinOp::Div,
                 b.reduce(RedOp::Max, magnitude, 1, true).unwrap(),
                 Scalar::F32(65504.0),
             )
             .unwrap();
         let s = b
-            .binary_scalar(BinOp::Max, ratio, Scalar::F32(1.0))
+            .binary_scalar(ElementwiseBinOp::Max, ratio, Scalar::F32(1.0))
             .unwrap();
-        (s, b.binary(BinOp::Div, h, s).unwrap())
+        (s, b.binary(ElementwiseBinOp::Div, h, s).unwrap())
     });
     let mut out: Option<Traced> = None;
     for p in 0..projections {
@@ -96,12 +100,12 @@ fn block(projections: usize, norm_scale: f32, scaled: bool) -> (Graph, HashMap<V
         let w = b.transpose(w, vec![1, 0]).unwrap();
         let y = match row_scale {
             Some((s, h_scaled)) => b
-                .binary(BinOp::Mul, b.matmul(h_scaled, w).unwrap(), s)
+                .binary(ElementwiseBinOp::Mul, b.matmul(h_scaled, w).unwrap(), s)
                 .unwrap(),
             None => b.matmul(h, w).unwrap(),
         };
         out = Some(match out {
-            Some(sum) => b.binary(BinOp::Add, sum, y).unwrap(),
+            Some(sum) => b.binary(ElementwiseBinOp::Add, sum, y).unwrap(),
             None => y,
         });
     }
@@ -256,20 +260,24 @@ fn the_kv_quant_scale_and_its_divide_are_one_row_region() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 32])).unwrap();
     let magnitude = b
-        .binary(BinOp::Max, x, b.unary(UnOp::Neg, x).unwrap())
+        .binary(
+            ElementwiseBinOp::Max,
+            x,
+            b.unary(ElementwiseUnOp::Neg, x).unwrap(),
+        )
         .unwrap();
     let scale = b
         .binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             b.reduce(RedOp::Max, magnitude, 1, true).unwrap(),
             Scalar::F32(1.0 / 127.0),
         )
         .unwrap();
-    let quantized = b.binary(BinOp::Div, x, scale).unwrap();
+    let quantized = b.binary(ElementwiseBinOp::Div, x, scale).unwrap();
     // The scale is read past the region too, as the cache stores it next to the quantized row.
     let out = b
         .binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             b.reduce(RedOp::Sum, quantized, 1, true).unwrap(),
             scale,
         )
@@ -291,18 +299,26 @@ fn the_kv_quant_scale_and_its_divide_are_one_row_region() {
     let x = b.constant("x", TensorType::f32(vec![4, 32])).unwrap();
     let w = b.constant("w", TensorType::f32(vec![32, 8])).unwrap();
     let magnitude = b
-        .binary(BinOp::Max, x, b.unary(UnOp::Neg, x).unwrap())
+        .binary(
+            ElementwiseBinOp::Max,
+            x,
+            b.unary(ElementwiseUnOp::Neg, x).unwrap(),
+        )
         .unwrap();
     let scale = b
         .binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             b.reduce(RedOp::Max, magnitude, 1, true).unwrap(),
             Scalar::F32(1.0 / 127.0),
         )
         .unwrap();
-    let quantized = b.binary(BinOp::Div, x, scale).unwrap();
+    let quantized = b.binary(ElementwiseBinOp::Div, x, scale).unwrap();
     let out = b
-        .binary(BinOp::Mul, b.matmul(quantized, w).unwrap(), scale)
+        .binary(
+            ElementwiseBinOp::Mul,
+            b.matmul(quantized, w).unwrap(),
+            scale,
+        )
         .unwrap();
     let g = b.finish(out).unwrap();
     let fused = fuse(&g, poot_graph_plan::RowOutputs::Multiple).unwrap();
@@ -326,7 +342,7 @@ fn a_side_output_read_before_the_region_ends_falls_back_to_single_use_fusion() {
         let x = b.constant("x", TensorType::f32(vec![4, 16])).unwrap();
         let y = b.constant("y", TensorType::f32(vec![4, 16])).unwrap();
         let norm = b.constant("norm", TensorType::f32(vec![16])).unwrap();
-        let residual = b.binary(BinOp::Add, x, y).unwrap();
+        let residual = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
         let early = reader_first.then(|| b.transpose(residual, vec![1, 0]).unwrap());
         let h = rmsnorm(&b, residual, norm, 1e-6).unwrap();
         let moved = early.unwrap_or_else(|| b.transpose(residual, vec![1, 0]).unwrap());
@@ -367,9 +383,9 @@ fn a_pinned_member_is_never_a_side_output() {
     let norm = b.constant("norm", TensorType::f32(vec![16])).unwrap();
     // The residual feeds the norm and a doubled copy the graph publishes as a witness: the copy would join the
     // norm's region through the shared residual, ahead of the norm's last member.
-    let residual = b.binary(BinOp::Add, x, y).unwrap();
+    let residual = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let doubled = b
-        .binary_scalar(BinOp::Mul, residual, Scalar::F32(2.0))
+        .binary_scalar(ElementwiseBinOp::Mul, residual, Scalar::F32(2.0))
         .unwrap();
     let h = rmsnorm(&b, residual, norm, 1e-6).unwrap();
     let g = b
@@ -402,7 +418,7 @@ fn a_refused_row_region_is_reverted_with_its_side_outputs() {
     let x = b.constant("x", bf16(vec![4, 16])).unwrap();
     let y = b.constant("y", bf16(vec![4, 16])).unwrap();
     let norm = b.constant("norm", bf16(vec![16])).unwrap();
-    let residual = b.binary(BinOp::Add, x, y).unwrap();
+    let residual = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let h = rmsnorm(&b, residual, norm, 1e-6).unwrap();
     let moved = b.transpose(residual, vec![1, 0]).unwrap();
     let out = b

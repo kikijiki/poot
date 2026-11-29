@@ -9,7 +9,9 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::test_support::graph_fixtures as helpers;
-use poot_graph_ir::{BinOp, Builder, StateRole, TensorType, UnOp, ValidationId, ValueId};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, StateRole, TensorType, ValidationId, ValueId,
+};
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 
@@ -51,7 +53,7 @@ fn i32_inputs(entries: &[(ValueId, Vec<usize>, Vec<i32>)]) -> HashMap<ValueId, V
 /// and the optimized graph carries an I32 fused region.
 ///
 /// Mutation: make `fuse` form an I32 region the evaluator does not support (for example rewrite a
-/// step to `FusedOp::Binary(BinOp::Le)`); the I32 fused arm refuses it with "unsupported" and this
+/// step to `FusedOp::Binary(ElementwiseBinOp::Le)`); the I32 fused arm refuses it with "unsupported" and this
 /// test goes red.
 #[test]
 fn optimized_exact_i32_region_matches_the_unoptimized_graph() {
@@ -65,8 +67,8 @@ fn optimized_exact_i32_region_matches_the_unoptimized_graph() {
         .unwrap();
     let zero = helpers::i32_constant(&b, "zero", vec![4]).unwrap();
     let ones = helpers::i32_constant(&b, "ones", vec![4]).unwrap();
-    let decremented = b.binary(BinOp::Sub, history, ones).unwrap();
-    let nonnegative = b.binary(BinOp::Ge, history, zero).unwrap();
+    let decremented = b.binary(ElementwiseBinOp::Sub, history, ones).unwrap();
+    let nonnegative = b.binary(ElementwiseBinOp::Ge, history, zero).unwrap();
     let selected = b.select(nonnegative, decremented, history).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(selected).with_state(&[(history, selected)]))
@@ -139,8 +141,8 @@ fn exact_i32_pack_region_replays_its_concat() {
         .unwrap();
     let lane0 = b.slice(packed_source, 1, 0, 1).unwrap();
     let lane1 = b.slice(packed_source, 1, 1, 2).unwrap();
-    let not0 = b.unary(UnOp::Not, lane0).unwrap();
-    let not1 = b.unary(UnOp::Not, lane1).unwrap();
+    let not0 = b.unary(ElementwiseUnOp::Not, lane0).unwrap();
+    let not1 = b.unary(ElementwiseUnOp::Not, lane1).unwrap();
     let concatenated = b.concat(1, &[not0, not1]).unwrap();
     let graph = b.finish(concatenated).unwrap();
     let optimized = compiled(&graph).unwrap();
@@ -316,12 +318,12 @@ fn pipeline_witness_output_survives_every_pass() {
     // A validation witness is an error flag, and `compile` admits one shape of it: the index-bounds guard.
     let selector = helpers::i32_constant(&b, "selector", vec![4]).unwrap();
     let witness = b.guard_index_bounds(selector, 4).unwrap().witness;
-    let neighbouring = b.binary(BinOp::Mul, y, y).unwrap();
+    let neighbouring = b.binary(ElementwiseBinOp::Mul, y, y).unwrap();
     let primary = b
         .binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             b.broadcast(witness, vec![4]).unwrap(),
-            b.binary(BinOp::Add, x, neighbouring).unwrap(),
+            b.binary(ElementwiseBinOp::Add, x, neighbouring).unwrap(),
         )
         .unwrap();
     let graph =

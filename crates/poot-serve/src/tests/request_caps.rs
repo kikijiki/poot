@@ -9,11 +9,11 @@ use std::io::Cursor;
 use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Prepared};
 
 use super::*;
-use crate::api::{MAX_LOGIT_BIAS_ENTRIES, MAX_STOP_BYTES, MAX_TOTAL_STOP_BYTES, RefusedRequest};
+use crate::api::{MAX_LOGIT_BIAS_ENTRIES, MAX_STOP_BYTES, MAX_TOTAL_STOP_BYTES};
 use crate::engine_plan::{Death, EngineState};
 use crate::handlers::handle_completion;
 use crate::vision::{
-    ImageError, ImageLowering, MAX_IMAGE_PIXELS_PER_REQUEST, MAX_IMAGES_PER_REQUEST, admit_images,
+    ImageLowering, MAX_IMAGE_PIXELS_PER_REQUEST, MAX_IMAGES_PER_REQUEST, admit_images,
     spawn_vision_thread,
 };
 
@@ -147,11 +147,11 @@ fn chat_with_images(urls: &[String]) -> ChatReq {
     .expect("a chat request")
 }
 
-fn refusal(error: &anyhow::Error) -> &str {
-    &error
-        .downcast_ref::<RefusedRequest>()
-        .unwrap_or_else(|| panic!("a refusal, got: {error:#}"))
-        .0
+fn refusal(error: &ApiError) -> &str {
+    match error {
+        ApiError::Refused(refused) => &refused.reason,
+        other => panic!("a refusal, got: {other:?}"),
+    }
 }
 
 /// SC-001. Three hundred 1x1 PNGs with the cap at 16 are refused before any payload is base64-decoded:
@@ -167,7 +167,7 @@ fn the_image_count_cap_is_checked_before_any_base64_decode() {
         Ok(tiny_png())
     })
     .expect_err("300 images are over the cap of 16");
-    assert!(error.0.contains("limit is 16"), "{}", error.0);
+    assert!(error.reason.contains("limit is 16"), "{error}");
     assert_eq!(MAX_IMAGES_PER_REQUEST, 16);
     assert_eq!(
         decoded.get(),
@@ -191,7 +191,7 @@ fn a_chat_with_too_many_images_is_refused_before_the_vision_thread() {
     )
     .expect_err("300 images are refused");
     assert!(refusal(&error).contains("limit is 16"), "{error:#}");
-    assert_eq!(classify_handler_error(&error).0, 400);
+    assert_eq!(error.status_and_type().0, 400);
     assert_eq!(rig.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -213,7 +213,7 @@ fn images_whose_headers_sum_past_the_pixel_cap_are_refused_from_headers_alone() 
     )
     .expect_err("the pixels are over the cap");
     assert!(refusal(&error).contains("pixels"), "{error:#}");
-    assert_eq!(classify_handler_error(&error).0, 400);
+    assert_eq!(error.status_and_type().0, 400);
     assert_eq!(rig.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -254,7 +254,7 @@ fn a_logit_bias_over_the_entry_cap_is_a_400() {
     )
     .expect_err("10,001 entries are refused");
     assert!(refusal(&error).contains("logit_bias"), "{error:#}");
-    assert_eq!(classify_handler_error(&error).0, 400);
+    assert_eq!(error.status_and_type().0, 400);
     assert_nothing_reached(&queue);
 }
 
@@ -276,7 +276,7 @@ fn stop_strings_over_the_byte_caps_are_a_400() {
         )
         .expect_err("the stop strings are refused");
         assert!(refusal(&error).contains("stop"), "{what}: {error:#}");
-        assert_eq!(classify_handler_error(&error).0, 400, "{what}");
+        assert_eq!(error.status_and_type().0, 400, "{what}");
         assert_nothing_reached(&queue);
     }
 }
@@ -314,17 +314,8 @@ fn a_panicking_vision_thread_turns_health_dead_and_fails_the_request() {
         &gives_up_after_half_a_minute(),
     )
     .expect_err("the front end panicked");
-    assert!(
-        matches!(
-            error.downcast_ref::<ImageError>(),
-            Some(ImageError::Failed(_))
-        ),
-        "{error:#}"
-    );
-    assert_eq!(
-        classify_handler_error(&error),
-        (500, "image_front_end_error")
-    );
+    assert!(matches!(error, ApiError::ImageFrontEnd(_)), "{error:?}");
+    assert_eq!(error.status_and_type(), (500, "image_front_end_error"));
     // Failed at once, not at the 30 s deadline: the wait was given a client that gives up after 30 s, so a
     // wait that ran on would end as `ClientCancelled`, not as the front end's typed failure asserted above.
     match rig.health.state() {
@@ -340,7 +331,7 @@ fn a_panicking_vision_thread_turns_health_dead_and_fails_the_request() {
         &|| false,
     )
     .expect_err("the thread is gone");
-    assert_eq!(classify_handler_error(&after).0, 500);
+    assert_eq!(after.status_and_type().0, 500);
 }
 
 /// A front end that never answers fails the request at the deadline with the same typed error.
@@ -357,10 +348,7 @@ fn a_hung_vision_thread_fails_the_request_at_the_deadline() {
         &gives_up_after_half_a_minute(),
     )
     .expect_err("the front end hangs");
-    assert_eq!(
-        classify_handler_error(&error),
-        (500, "image_front_end_error")
-    );
+    assert_eq!(error.status_and_type(), (500, "image_front_end_error"));
     drop(gate_tx);
 }
 
@@ -378,9 +366,12 @@ fn the_wait_for_the_vision_thread_ends_when_the_client_hangs_up() {
         &|| true,
     )
     .expect_err("the client is gone");
-    assert_eq!(
-        error.downcast_ref::<GenerationError>(),
-        Some(&GenerationError::ClientCancelled)
+    assert!(
+        matches!(
+            error,
+            ApiError::Generation(GenerationError::ClientCancelled)
+        ),
+        "{error:?}"
     );
     drop(gate_tx);
 }

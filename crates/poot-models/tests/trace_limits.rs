@@ -12,8 +12,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use poot_graph_ir::{
-    AllocationSite, Attempted, BinOp, BudgetResource, Builder, Graph, TensorType,
-    TraceBudgetExceeded, TraceLimits, UnOp,
+    AllocationSite, Attempted, BudgetResource, Builder, ElementwiseBinOp, ElementwiseUnOp, Graph,
+    TensorType, TraceBudgetExceeded, TraceLimits,
 };
 use poot_models::components::embed::Embedding;
 use poot_models::components::ffn::{GatedFfnWeights, gated_ffn};
@@ -121,10 +121,10 @@ impl Model for Scripted {
         }
         let mut x = first;
         for _ in 0..self.unaries {
-            x = b.unary(UnOp::Neg, x)?;
+            x = b.unary(ElementwiseUnOp::Neg, x)?;
         }
         for _ in 0..self.literals {
-            x = b.binary_scalar(BinOp::Add, x, poot_graph_ir::Scalar::F32(1.0))?;
+            x = b.binary_scalar(ElementwiseBinOp::Add, x, poot_graph_ir::Scalar::F32(1.0))?;
         }
         Ok(b.finish(x)?)
     }

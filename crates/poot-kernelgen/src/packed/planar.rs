@@ -13,8 +13,8 @@
 
 use poot_kernel_ir::{BinOp, Local, Rvalue, Ty};
 use poot_quant::format::{
-    Axis, Extent, FieldEncoding, FormatDescriptor, GroupMap, LaneOrder, Major, PlanarOperand,
-    PlanarRole, Storage, ValueMap, WeightFormat,
+    Axis, Extent, FieldEncoding, FormatDescriptor, GroupMap, LaneOrder, Major, OperandStorage,
+    PlanarOperand, PlanarRole, ValueMap, WeightFormat,
 };
 
 use super::decode_plan::Factors;
@@ -69,7 +69,7 @@ pub(crate) struct PlanarPlan {
 impl PlanarPlan {
     pub(crate) fn of(descriptor: &FormatDescriptor) -> Result<Self, KernelGenError> {
         let format = descriptor.format;
-        let Storage::Planar(layout) = descriptor.storage else {
+        let OperandStorage::Planar(layout) = descriptor.storage else {
             return Err(reject(format, "block storage (card 542a/542b's front end)"));
         };
         let operands = layout.operands.to_vec();

@@ -23,7 +23,7 @@ use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
 use poot_executor_parity::Fixture;
-use poot_graph_ir::{BinOp, Builder, Outputs, Slot, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Outputs, Slot, StateRole, TensorType};
 use poot_npu::{XdnaConfig, XdnaDevice};
 use poot_quant::weights::WeightStore;
 use poot_runtime_common::BufferRole;
@@ -53,7 +53,11 @@ fn updates(n: usize, result: usize, steps: usize) -> Fixture {
             .slot_named(Slot::Activation, &format!("x{i}"), ty())
             .unwrap();
         slots.push((format!("x{i}"), vec![i + 1, 3]));
-        let op = if i % 2 == 0 { BinOp::Add } else { BinOp::Sub };
+        let op = if i % 2 == 0 {
+            ElementwiseBinOp::Add
+        } else {
+            ElementwiseBinOp::Sub
+        };
         let next = b.binary(op, state, x).unwrap();
         if i == result {
             published = Some(next);
@@ -95,9 +99,9 @@ fn chain(len: usize, steps: usize) -> Fixture {
     let mut acc = x;
     for i in 0..len {
         acc = if i % 2 == 0 {
-            b.binary(BinOp::Add, acc, c).unwrap()
+            b.binary(ElementwiseBinOp::Add, acc, c).unwrap()
         } else {
-            b.binary(BinOp::Mul, acc, d).unwrap()
+            b.binary(ElementwiseBinOp::Mul, acc, d).unwrap()
         };
     }
     let graph = b.finish(acc).unwrap();
@@ -243,8 +247,8 @@ fn a_value_that_is_returned_and_read_on_chip_is_right_on_both_paths() {
     let state = b
         .state_input("s", TensorType::f32(shape.clone()), StateRole::Recurrent)
         .unwrap();
-    let first = b.binary(BinOp::Add, x, state).unwrap();
-    let second = b.binary(BinOp::Mul, first, x).unwrap();
+    let first = b.binary(ElementwiseBinOp::Add, x, state).unwrap();
+    let second = b.binary(ElementwiseBinOp::Mul, first, x).unwrap();
     let graph = b
         .finish(Outputs::new(second).with_state(&[(state, first)]))
         .unwrap();
@@ -269,7 +273,7 @@ fn single_add() -> Fixture {
         .slot_named(Slot::Activation, "x", TensorType::f32(shape.clone()))
         .unwrap();
     let c = b.constant("c", TensorType::f32(shape.clone())).unwrap();
-    let out = b.binary(BinOp::Add, x, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, c).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[constant("c", &shape, |i| (i % 3) as f32 - 1.0)]);
     Fixture {
@@ -509,7 +513,7 @@ fn link(
         &programs,
         &region.recipe,
         &poot_codegen::Toolchain::from_env(),
-        &poot_codegen::KernelCache::at(dir.join("cache"), poot_codegen::Target::AieCore),
+        &poot_codegen::KernelCache::at(dir.join("cache"), poot_codegen::CodegenTarget::AieCore),
         std::num::NonZeroU64::new(1 << 26).unwrap(),
     )
     .map(|compiled| compiled.artifact)
@@ -620,7 +624,7 @@ fn packaging_splits_at_the_declared_bounds_and_each_split_program_runs() {
 /// assertion fails.
 #[test]
 fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
-    use poot_executor::{Arg, Dispatch, LaunchKind};
+    use poot_executor::{Arg, DeviceDispatch, LaunchKind};
     use poot_kernel_ir::BinOp::{Add, Sub};
     use poot_npu::{AieFifo, AieLinkRecipe, AieTile, FifoEnd};
     use poot_npu_artifacts::AieInvocation;
@@ -632,7 +636,8 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
     };
     let dir = poot_test_util::unique_temp_path("npu-reorder");
     std::fs::create_dir_all(&*dir).unwrap();
-    let cache = poot_codegen::KernelCache::at(dir.join("cache"), poot_codegen::Target::AieCore);
+    let cache =
+        poot_codegen::KernelCache::at(dir.join("cache"), poot_codegen::CodegenTarget::AieCore);
     let toolchain = poot_codegen::Toolchain::from_env();
 
     // `out = (a op0 b) op1 c`: tile 0 reads host a and b, tile 1 reads tile 0's value and host c.
@@ -707,7 +712,7 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
             .collect();
         device.begin().unwrap();
         device
-            .dispatch(Dispatch {
+            .dispatch(DeviceDispatch {
                 kernel: &kernel,
                 inputs: &args[..3],
                 output: Arg {

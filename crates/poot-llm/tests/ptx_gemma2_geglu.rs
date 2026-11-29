@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::Device;
-use poot_graph_ir::op::{FusedOp, FusedOperand, OpKind, UnOp};
+use poot_graph_ir::op::{ElementwiseUnOp, FusedOp, FusedOperand, OpKind};
 use poot_graph_ir::{Slot, Storage, ValueId};
 use poot_graph_plan::test_support::gpu_caps;
 use poot_graph_plan::{CompileOptions, Target, compile};
@@ -55,7 +55,7 @@ fn carries_gelu(region: &poot_graph_ir::op::FusedRegion) -> bool {
     let has_exp = region
         .steps
         .iter()
-        .any(|s| matches!(s.op, FusedOp::Unary(UnOp::Exp)));
+        .any(|s| matches!(s.op, FusedOp::Unary(ElementwiseUnOp::Exp)));
     let has_coeff = region.steps.iter().any(|s| {
         s.inputs
             .contains(&FusedOperand::Lit(poot_graph_ir::Scalar::F32(0.044715)))
@@ -178,7 +178,10 @@ fn gemma2_geglu_fused_decode_matches_the_cpu_oracle_ptx() {
     let mut cpu_inputs = inputs.clone();
     for &id in g.inputs() {
         if let Storage::Computed(computed) = g.meta(id).storage {
-            cpu_inputs.insert(id, computed.tensor().into());
+            cpu_inputs.insert(
+                id,
+                computed.tensor().expect("a typed constant is exact").into(),
+            );
         }
     }
     for (i, (si, _)) in g.state().enumerate() {

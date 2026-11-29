@@ -26,7 +26,9 @@
 //! group per key head, `A_log` (the decay is `-exp(A_log)`) and value heads grouped by key head
 //! ([`GdnHeadOrder::Grouped`]). [`GdnParams`] names which, and the same graph follows.
 
-use poot_graph_ir::{BinOp, Builder, ScanAttrs, ScanFamily, ScanResult, Traced, UnOp, ops};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, ScanAttrs, ScanFamily, ScanResult, Traced, ops,
+};
 use poot_tensor::DType;
 use poot_weights::{GdnRole, WeightId, WeightMap, WeightRole};
 
@@ -367,8 +369,8 @@ pub(crate) fn gdn_gates(
     decay: Traced,
 ) -> Result<(Traced, Traced), TraceError> {
     let beta = ops::sigmoid(b, beta_raw)?;
-    let alpha = ops::softplus(b, b.binary(BinOp::Add, alpha_raw, dt_bias)?)?;
-    Ok((beta, b.binary(BinOp::Mul, alpha, decay)?))
+    let alpha = ops::softplus(b, b.binary(ElementwiseBinOp::Add, alpha_raw, dt_bias)?)?;
+    Ok((beta, b.binary(ElementwiseBinOp::Mul, alpha, decay)?))
 }
 
 /// `x / sqrt(sum(x^2) + eps)` over the last axis: ggml's `l2_norm`, which differs from an RMSNorm
@@ -377,15 +379,15 @@ fn l2_norm_last(b: &Builder, x: Traced, eps: f32) -> Result<Traced, TraceError> 
     let last = b.aval(x)?.shape.len() - 1;
     let squares = b.reduce(
         poot_graph_ir::RedOp::Sum,
-        b.binary(BinOp::Mul, x, x)?,
+        b.binary(ElementwiseBinOp::Mul, x, x)?,
         last,
         true,
     )?;
     let norm = b.unary(
-        UnOp::Sqrt,
-        b.binary_scalar(BinOp::Add, squares, Builder::f32(eps))?,
+        ElementwiseUnOp::Sqrt,
+        b.binary_scalar(ElementwiseBinOp::Add, squares, Builder::f32(eps))?,
     )?;
-    Ok(b.binary(BinOp::Div, x, norm)?)
+    Ok(b.binary(ElementwiseBinOp::Div, x, norm)?)
 }
 
 /// `[rows, tokens, heads * d]` as `[rows, heads, tokens, d]`.
@@ -511,7 +513,7 @@ fn gdn_scan(
 
     let normed = ops::rmsnorm(b, o, norm_scale, eps)?;
     let gate = output_gate.apply(b, heads_first(b, z, hv, hd)?)?;
-    let gated = b.binary(BinOp::Mul, normed, gate)?;
+    let gated = b.binary(ElementwiseBinOp::Mul, normed, gate)?;
     let flat = b.reshape(
         b.transpose(gated, vec![0, 2, 1, 3])?,
         vec![rows, t, value_dim],
@@ -534,7 +536,7 @@ pub fn gdn(
     let projected = project(b, x, w, d)?;
     let decay = w.decay.declare_f32(b)?;
     let decay = if p.log_decay {
-        b.unary(UnOp::Neg, b.unary(UnOp::Exp, decay)?)? // decay = -exp(A_log)
+        b.unary(ElementwiseUnOp::Neg, b.unary(ElementwiseUnOp::Exp, decay)?)? // decay = -exp(A_log)
     } else {
         decay
     };

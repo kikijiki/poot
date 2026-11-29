@@ -4,7 +4,7 @@
 //! on poot-eval, so an integration test here can drive both.
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{BinOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_ir::ops::rope;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, Slot, ValueId};
@@ -68,10 +68,10 @@ fn fused_pointwise_chain_is_bit_identical_to_unfused() {
         b.constant("b", TensorType::f32(vec![1, 1, n])).unwrap(),
         b.constant("c", TensorType::f32(vec![1, 1, n])).unwrap(),
     );
-    let t1 = b.binary(BinOp::Sub, a, bb).unwrap();
-    let t2 = b.unary(UnOp::Exp, t1).unwrap();
-    let t3 = b.binary(BinOp::Mul, t2, c).unwrap();
-    let out = b.binary(BinOp::Add, t3, a).unwrap();
+    let t1 = b.binary(ElementwiseBinOp::Sub, a, bb).unwrap();
+    let t2 = b.unary(ElementwiseUnOp::Exp, t1).unwrap();
+    let t3 = b.binary(ElementwiseBinOp::Mul, t2, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, t3, a).unwrap();
     let (ai, bi, ci) = (a.id(), bb.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -128,19 +128,33 @@ fn fused_equals_unfused_over_random_pointwise_graphs() {
         for _ in 0..steps {
             match rng() % 3 {
                 0 => {
-                    let op = [UnOp::Neg, UnOp::Tanh, UnOp::Erf][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseUnOp::Neg,
+                        ElementwiseUnOp::Tanh,
+                        ElementwiseUnOp::Erf,
+                    ][(rng() as usize) % 3];
                     acc = b.unary(op, acc).unwrap();
                 }
                 1 => {
                     let other = pool[(rng() as usize) % pool.len()];
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Max][(rng() as usize) % 4];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                        ElementwiseBinOp::Max,
+                    ][(rng() as usize) % 4];
                     acc = b.binary(op, acc, other).unwrap();
                 }
                 _ => {
                     // grow the pool with a reused intermediate (creates multi-use values for cse/fusion).
                     let a = pool[(rng() as usize) % pool.len()];
                     let c = pool[(rng() as usize) % pool.len()];
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Max][(rng() as usize) % 4];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                        ElementwiseBinOp::Max,
+                    ][(rng() as usize) % 4];
                     pool.push(b.binary(op, a, c).unwrap());
                 }
             }
@@ -241,17 +255,29 @@ fn fused_equals_unfused_over_random_reduction_graphs() {
         for _ in 0..steps {
             match rng() % 5 {
                 0 => {
-                    let op = [UnOp::Neg, UnOp::Tanh, UnOp::Erf][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseUnOp::Neg,
+                        ElementwiseUnOp::Tanh,
+                        ElementwiseUnOp::Erf,
+                    ][(rng() as usize) % 3];
                     acc = b.unary(op, acc).unwrap();
                 }
                 1 | 2 => {
                     let other = full[(rng() as usize) % 3];
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][(rng() as usize) % 3];
                     acc = b.binary(op, acc, other).unwrap();
                 }
                 3 => {
                     // binary against the row-broadcast leaf (broadcasts to the full row).
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][(rng() as usize) % 3];
                     acc = b.binary(op, acc, bcast).unwrap();
                 }
                 _ => {

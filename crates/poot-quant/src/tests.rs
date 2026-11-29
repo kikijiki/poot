@@ -191,7 +191,7 @@ fn adjacent_e2m1_is_not_gguf_mxfp4() {
 /// The byte offset of `format`'s `Scale` field, asserted byte-aligned (every block-32 scale is a
 /// whole f16 or E8M0 byte, never a sub-byte piece).
 fn scale_byte_offset(format: WeightFormat) -> usize {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("block-32 formats only")
     };
     let field = layout
@@ -212,9 +212,9 @@ fn scale_byte_offset(format: WeightFormat) -> usize {
 #[test]
 fn block32_formats_refuse_non_finite_fields_and_accept_everything_else() {
     for format in GGUF_FORMATS.into_iter().filter(|format| {
-        matches!(format.descriptor().storage, Storage::Blocks(layout) if layout.values == 32)
+        matches!(format.descriptor().storage, OperandStorage::Blocks(layout) if layout.values == 32)
     }) {
-        let Storage::Blocks(layout) = format.descriptor().storage else {
+        let OperandStorage::Blocks(layout) = format.descriptor().storage else {
             unreachable!()
         };
         let weight = PackedWeight::try_new(format, [1, layout.values]).unwrap();
@@ -346,7 +346,7 @@ fn gptq_act_order_refuses_negative_and_out_of_range_group_index() {
 /// and `block_q4_K` both start with the f16 `d`; `block_q4_K`'s f16 `dmin` follows it. Every other
 /// byte is xorshift noise: 8-bit and 4-bit codes and 6-bit sub-scales are finite at every value.
 fn distinct_block_rows(format: WeightFormat, rows: usize, row_values: usize) -> Vec<u8> {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("block formats only")
     };
     let blocks_per_row = row_values / layout.values;

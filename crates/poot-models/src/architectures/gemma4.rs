@@ -9,7 +9,7 @@
 
 use std::num::NonZeroUsize;
 
-use poot_graph_ir::{BinOp, Builder, Graph};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph};
 use poot_quant::weights::{WeightKey, WeightStore};
 use poot_weights::{
     AttnRole, ExpertProj, FfnRole, MoeRole, NormRole, WeightId, WeightMap, WeightMapError,
@@ -29,7 +29,7 @@ use crate::model::{FamilyKey, Model, ModelConfig, ModelError, StepSpec, TraceErr
 use crate::names::gguf::{
     GGUF_BASE, GGUF_GEMMA4, GGUF_GEMMA4_MOE, GGUF_QK_NORM, GGUF_SANDWICH_NORMS,
 };
-use crate::names::{NameRow, Presence, Source, family_weights};
+use crate::names::{NameRow, Presence, TensorSource, family_weights};
 use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
 use poot_text::ChatFormat;
 
@@ -57,7 +57,7 @@ pub(crate) const LAYERS: &str = "model.language_model.layers.";
 const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::Tensor(name),
+        source: TensorSource::Tensor(name),
         presence: Presence::Required,
     }
 }
@@ -65,7 +65,7 @@ const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
 const fn layer_linear(role: WeightRole, stem: &'static str, presence: Presence) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: LAYERS,
             stem,
         },
@@ -76,7 +76,7 @@ const fn layer_linear(role: WeightRole, stem: &'static str, presence: Presence) 
 const fn layer_tensor(role: WeightRole, suffix: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor {
+        source: TensorSource::LayerTensor {
             prefix: LAYERS,
             suffix,
         },
@@ -102,7 +102,7 @@ const HF_ROWS: &[NameRow] = &[
     tensor(WeightRole::FinalNorm, "model.language_model.norm.weight"),
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("lm_head"),
+        source: TensorSource::Linear("lm_head"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     layer_linear(
@@ -363,7 +363,7 @@ impl Model for Gemma4 {
                         moe_params,
                     )?;
                     Ok::<_, TraceError>(b.binary(
-                        BinOp::Add,
+                        ElementwiseBinOp::Add,
                         norm(dense, &routed.post_dense)?,
                         norm(experts, &routed.post_routed)?,
                     )?)

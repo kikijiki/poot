@@ -1,4 +1,4 @@
-use super::{BinOp, Builder, BuilderError, Requirement, Traced, UnOp};
+use super::{Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, Requirement, Traced};
 
 /// RoPE (non-interleaved half-split) on a per-head tensor `x[.., D]`. cos/sin are `[max_pos, D]`
 /// constants; the row at `pos` is gathered (the only per-token input here).
@@ -44,11 +44,11 @@ pub fn rope_partial(
     };
     let x1 = b.slice(xr, last, 0, half)?;
     let x2 = b.slice(xr, last, half, rot)?;
-    let neg_x2 = b.unary(UnOp::Neg, x2)?;
+    let neg_x2 = b.unary(ElementwiseUnOp::Neg, x2)?;
     let rh = b.concat(last, &[neg_x2, x1])?; // rotate_half
-    let xc = b.binary(BinOp::Mul, xr, cos)?;
-    let rs = b.binary(BinOp::Mul, rh, sin)?;
-    let out = b.binary(BinOp::Add, xc, rs)?;
+    let xc = b.binary(ElementwiseBinOp::Mul, xr, cos)?;
+    let rs = b.binary(ElementwiseBinOp::Mul, rh, sin)?;
+    let out = b.binary(ElementwiseBinOp::Add, xc, rs)?;
     if rot < d {
         let xp = b.slice(x, last, rot, d)?; // pass-through dims
         b.concat(last, &[out, xp])

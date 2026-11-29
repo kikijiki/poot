@@ -27,7 +27,7 @@
 
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_quant::StoredBytes;
-use poot_quant::format::Storage;
+use poot_quant::format::OperandStorage;
 use poot_quant::weights::WeightEntry;
 
 use poot_load::gguf::weight_format_of;
@@ -79,7 +79,7 @@ fn samples(text: &str) -> Vec<Sample> {
 fn decode(sample: &Sample) -> Vec<f32> {
     let format = weight_format_of(sample.ggml_type).expect("a supported type");
     let values = match format.descriptor().storage {
-        Storage::Blocks(layout) => sample.data.len() / layout.bytes * layout.values,
+        OperandStorage::Blocks(layout) => sample.data.len() / layout.bytes * layout.values,
         _ => sample.data.len() / sample.ggml_type_bytes(),
     };
     let bytes = write_gguf(

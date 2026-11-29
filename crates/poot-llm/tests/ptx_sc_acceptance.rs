@@ -19,10 +19,11 @@ use std::sync::Arc;
 use poot_blocks::sampling::{SampleSpec, sample_head};
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{
-    Device, Dispatch, Engine, EntryId, ExecutableId, Executor, ExecutorStats, NoSync, StepInputs,
+    Device, DeviceDispatch, Engine, EntryId, ExecutableId, Executor, ExecutorStats, NoSync,
+    StepInputs,
 };
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, SampleRule};
+use poot_graph_ir::op::{ElementwiseBinOp, RedOp, SampleRule};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Graph, Slot, SlotKey, Storage, TensorType, ValueId};
 use poot_graph_plan::{CompileOptions, Target};
@@ -215,7 +216,7 @@ fn oracle_step(
                     })
                     .clone(),
             ),
-            Storage::Computed(c) => Value::from(c.tensor()),
+            Storage::Computed(c) => Value::from(c.tensor().expect("a typed constant is exact")),
             Storage::Slot(_) => {
                 let key = meta.slot_key().unwrap();
                 let v = values.iter().find(|v| &v.key == key).unwrap();
@@ -283,10 +284,10 @@ mod ptx_common;
 /// exactly once (`ExecutorStats::recordings == 2`) - capture is the default, and an entry never
 /// replays a recording it did not itself capture.
 ///
-/// MUTATION (recorded here, never left in the tree): in `poot-executor/src/engine.rs`'s `step`, change
-/// the replay lookup `loaded.entries.get(entry.index())` (around line 1222, the one feeding
-/// `device.replay(recording)`) to `loaded.entries.get(0)` unconditionally. Decode (entry index 1) then
-/// replays prefill's (index 0) recording, captured against prefill's own shapes/bindings. Result: RED -
+/// MUTATION (recorded here, never left in the tree): in `Execution::replay_stage`
+/// (`poot-executor/src/engine/execution/replay.rs`), take the entry whose recording feeds `device.replay`
+/// from the executable's first entry, whatever `entry` names. Decode (the second entry) then
+/// replays prefill's (the first's) recording, captured against prefill's own shapes/bindings. Result: RED -
 /// decode's output diverges from the CPU oracle (or the dispatch ABI mismatches outright). Reverted:
 /// GREEN.
 #[test]
@@ -363,7 +364,7 @@ fn sc002_parity_suite_has_real_per_op_bite_ptx() {
         let b = Builder::for_tests();
         let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
         let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-        let out = b.binary(BinOp::Add, a, c).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
         let (ai, ci) = (a.id(), c.id());
         let g = b.finish(out).unwrap();
         let inputs = make_inputs(&[(ai, vec![n], fill(n, 701)), (ci, vec![n], fill(n, 702))]);
@@ -542,7 +543,7 @@ impl Device for FaultyOnceDevice {
     fn begin(&mut self) -> Result<(), Self::Error> {
         self.inner.begin()
     }
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Self::Error> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
         if self.armed {
             self.armed = false;
             return Err(poot_ptx_runtime::PtxError::CudaUnavailable(
@@ -550,7 +551,7 @@ impl Device for FaultyOnceDevice {
             )
             .into());
         }
-        self.inner.dispatch(Dispatch {
+        self.inner.dispatch(DeviceDispatch {
             kernel: d.kernel,
             // SAFETY: the wrapper's `Buffer` and `Kernel` are `PtxDevice`'s own associated types, so
             // `Arg<'_, Self>` and `Arg<'_, PtxDevice>` are the same type and the slice keeps its layout and
@@ -730,8 +731,8 @@ impl Device for FaultyOnceSyncDevice {
     fn begin(&mut self) -> Result<(), Self::Error> {
         self.inner.begin()
     }
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Self::Error> {
-        self.inner.dispatch(Dispatch {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
+        self.inner.dispatch(DeviceDispatch {
             kernel: d.kernel,
             // SAFETY: the wrapper's `Buffer` and `Kernel` are `PtxDevice`'s own associated types, so
             // `Arg<'_, Self>` and `Arg<'_, PtxDevice>` are the same type and the slice keeps its layout and
@@ -877,9 +878,9 @@ fn sc010_sc011_fixture() -> Option<(
 /// F4) - driven through `Engine::unload` and the 547a memory counters, not
 /// `PtxContext` directly.
 ///
-/// MUTATION (recorded here, never left in the tree): in `poot-executor/src/engine.rs`'s `unload`,
-/// delete the `if loaded.needs_reset { self.pending_release.push(loaded); }` branch (back to an
-/// unconditional `slot.take()` with nothing retaining it). Result: RED - `after_unload` drops to 0
+/// MUTATION (recorded here, never left in the tree): in `Executables::unload`
+/// (`poot-executor/src/engine/executables.rs`), delete the `if loaded.needs_reset` branch that retires the
+/// executable, so it drops with nothing retaining it. Result: RED - `after_unload` drops to 0
 /// immediately instead of staying at `before_unload`'s level. Reverted: GREEN.
 #[test]
 fn sc010_engine_unload_retains_a_needs_reset_executables_buffers_ptx() {

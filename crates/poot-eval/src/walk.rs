@@ -13,8 +13,8 @@ use std::sync::Arc;
 use poot_graph_ir::TraceLimits;
 use poot_graph_ir::decompose::{Decomposition, decompose};
 use poot_graph_ir::{
-    ComputedConst, Eqn, Graph, OpClass, OpKind, Operand as IrOperand, OperandPrecision, ScanAttrs,
-    TensorType, ValueId, ValueTable,
+    Atom, ComputedConst, Eqn, Graph, OpClass, OpKind, OperandPrecision, ScanAttrs, TensorType,
+    ValueId, ValueTable,
 };
 
 use crate::observer::{EvalObserver, Publication};
@@ -150,7 +150,7 @@ pub(crate) fn releases_after_each_equation(g: &Graph) -> Vec<Vec<ValueId>> {
             .iter()
             .chain(definition.iter().flat_map(|definition| &definition.inputs))
         {
-            if let IrOperand::Value(value) = operand {
+            if let Atom::Value(value) = operand {
                 last_read.insert(*value, idx);
             }
         }
@@ -178,7 +178,7 @@ fn side_output_definition(g: &Graph, eqn: &Eqn) -> Option<Eqn> {
     let OpKind::SideOutput { index, .. } = eqn.op else {
         return None;
     };
-    let [IrOperand::Value(result)] = eqn.inputs.as_slice() else {
+    let [Atom::Value(result)] = eqn.inputs.as_slice() else {
         return None;
     };
     let producer = g.eqns().iter().find(|candidate| candidate.out == *result)?;
@@ -401,7 +401,7 @@ fn bind_inputs(
 ) -> Result<(), EvalError> {
     for &id in g.inputs() {
         if let poot_graph_ir::Storage::Computed(computed) = g.meta(id).storage {
-            env[id] = Some(Value::Host(computed.tensor()));
+            env[id] = Some(Value::Host(computed.tensor()?));
             continue;
         }
         env[id] = Some(inputs.get(&id).ok_or(EvalError::MissingInput(id))?.clone());
@@ -416,8 +416,8 @@ fn bind_inputs(
 fn touches_e4m3(g: &Graph, eqn: &Eqn) -> bool {
     g.aval(eqn.out).dtype == DType::E4M3FN
         || eqn.inputs.iter().any(|operand| match operand {
-            IrOperand::Value(id) => g.aval(*id).dtype == DType::E4M3FN,
-            IrOperand::Lit(_) => false,
+            Atom::Value(id) => g.aval(*id).dtype == DType::E4M3FN,
+            Atom::Lit(_) => false,
         })
 }
 
@@ -455,8 +455,8 @@ fn evaluate_equation(
             precision,
         } => {
             let [x, ids] = [&eqn.inputs[0], &eqn.inputs[1]].map(|operand| match operand {
-                IrOperand::Value(id) => *id,
-                IrOperand::Lit(_) => unreachable!("infer admits value operands only"),
+                Atom::Value(id) => *id,
+                Atom::Lit(_) => unreachable!("infer admits value operands only"),
             });
             let (x, ids) = (
                 env_tensor(env, x, DType::F32)?,
@@ -567,8 +567,8 @@ fn evaluate_composite(
         .inputs
         .iter()
         .map(|operand| match operand {
-            IrOperand::Value(id) => g.aval(*id).clone(),
-            IrOperand::Lit(scalar) => scalar.ty(),
+            Atom::Value(id) => g.aval(*id).clone(),
+            Atom::Lit(scalar) => scalar.ty(),
         })
         .collect();
     let bound = eqn
@@ -576,11 +576,9 @@ fn evaluate_composite(
         .iter()
         .map(|operand| {
             Ok(match operand {
-                IrOperand::Value(id) => env_value(env, *id)?.clone(),
-                IrOperand::Lit(poot_graph_ir::Scalar::F32(v)) => {
-                    Value::Host(HostTensor::scalar(*v))
-                }
-                IrOperand::Lit(poot_graph_ir::Scalar::I32(v)) => {
+                Atom::Value(id) => env_value(env, *id)?.clone(),
+                Atom::Lit(poot_graph_ir::Scalar::F32(v)) => Value::Host(HostTensor::scalar(*v)),
+                Atom::Lit(poot_graph_ir::Scalar::I32(v)) => {
                     Value::Host(HostTensor::i32(Vec::new(), vec![*v]))
                 }
             })
@@ -816,7 +814,7 @@ fn evaluate_cast(
     opts: &mut EvalOptions<'_>,
 ) -> Result<Value, EvalError> {
     let input_id = match eqn.inputs.first() {
-        Some(IrOperand::Value(id)) => *id,
+        Some(Atom::Value(id)) => *id,
         _ => {
             return Err(EvalError::Unsupported {
                 eqn: eqn.out,
@@ -982,7 +980,7 @@ fn evaluate_gather(
     env: &ValueTable<Option<Value>>,
 ) -> Result<Value, EvalError> {
     let (data_id, index_id) = match eqn.inputs.as_slice() {
-        [IrOperand::Value(data), IrOperand::Value(index)] => (*data, *index),
+        [Atom::Value(data), Atom::Value(index)] => (*data, *index),
         _ => {
             return Err(EvalError::Unsupported {
                 eqn: eqn.out,
@@ -1020,7 +1018,7 @@ fn evaluate_gather(
 
 fn reads_bf16_weight(g: &Graph, eqn: &Eqn) -> bool {
     let dtype = |position: usize| match eqn.inputs.get(position) {
-        Some(IrOperand::Value(value)) => Some(g.aval(*value).dtype),
+        Some(Atom::Value(value)) => Some(g.aval(*value).dtype),
         _ => None,
     };
     (dtype(0), dtype(1)) == (Some(DType::F32), Some(DType::BF16))
@@ -1092,8 +1090,8 @@ fn evaluate_e4m3(
                 .inputs
                 .iter()
                 .filter_map(|input| match input {
-                    IrOperand::Value(id) => Some(*id),
-                    IrOperand::Lit(_) => None,
+                    Atom::Value(id) => Some(*id),
+                    Atom::Lit(_) => None,
                 })
                 .map(|id| env_value(env, id))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1102,14 +1100,14 @@ fn evaluate_e4m3(
         OpKind::DynamicUpdateSlice { axis } => {
             let (operand_id, update_id, index) = match eqn.inputs.as_slice() {
                 [
-                    IrOperand::Value(operand),
-                    IrOperand::Value(update),
-                    IrOperand::Lit(poot_graph_ir::Scalar::I32(index)),
+                    Atom::Value(operand),
+                    Atom::Value(update),
+                    Atom::Lit(poot_graph_ir::Scalar::I32(index)),
                 ] if *index >= 0 => (*operand, *update, *index as usize),
                 [
-                    IrOperand::Value(operand),
-                    IrOperand::Value(update),
-                    IrOperand::Value(index_id),
+                    Atom::Value(operand),
+                    Atom::Value(update),
+                    Atom::Value(index_id),
                 ] => {
                     let (words, _) = value_i32_words(*index_id, env)?;
                     let Some(&runtime_index) = words.first() else {
@@ -1143,9 +1141,9 @@ fn evaluate_e4m3(
         }
         OpKind::ScatterUpdate => {
             let [
-                IrOperand::Value(base_id),
-                IrOperand::Value(src_id),
-                IrOperand::Value(slots_id),
+                Atom::Value(base_id),
+                Atom::Value(src_id),
+                Atom::Value(slots_id),
             ] = eqn.inputs.as_slice()
             else {
                 return Err(EvalError::Unsupported {
@@ -1180,13 +1178,11 @@ fn evaluate_dense(
     let out_dtype = g.aval(eqn.out).dtype;
     // Every operand keeps its stored dtype and words: an arithmetic op widens what it reads, and a
     // site that only moves elements moves the words, so a NaN payload reaches the output unchanged.
-    let get = |operand: &IrOperand| -> Result<HostTensor, EvalError> {
+    let get = |operand: &Atom| -> Result<HostTensor, EvalError> {
         match operand {
-            IrOperand::Value(id) => env_tensor(env, *id, g.aval(*id).dtype),
-            IrOperand::Lit(poot_graph_ir::Scalar::F32(v)) => Ok(HostTensor::scalar(*v)),
-            IrOperand::Lit(poot_graph_ir::Scalar::I32(v)) => {
-                Ok(HostTensor::i32(Vec::new(), vec![*v]))
-            }
+            Atom::Value(id) => env_tensor(env, *id, g.aval(*id).dtype),
+            Atom::Lit(poot_graph_ir::Scalar::F32(v)) => Ok(HostTensor::scalar(*v)),
+            Atom::Lit(poot_graph_ir::Scalar::I32(v)) => Ok(HostTensor::i32(Vec::new(), vec![*v])),
         }
     };
     let result = match &eqn.op {
@@ -1302,7 +1298,7 @@ fn evaluate_dense(
             len: *len,
             dtype: *dtype,
         }
-        .tensor(),
+        .tensor()?,
         OpKind::MatMul { precision, .. } => {
             let a = get(&eqn.inputs[0])?;
             let b = get(&eqn.inputs[1])?;

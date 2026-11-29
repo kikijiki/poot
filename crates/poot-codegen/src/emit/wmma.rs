@@ -4,7 +4,7 @@ use poot_kernel_ir::{
     FragmentMajor, FragmentRole, FragmentTy, Operand, Ty, WmmaMat, WmmaShape, accumulator_map,
 };
 
-use super::{EmitError, Emitter, Local, Place, ProjectionElem, Target};
+use super::{CodegenTarget, EmitError, Emitter, Local, Place, ProjectionElem};
 
 impl<'a> Emitter<'a> {
     // ---- WMMA tensor-core intrinsics (spec 025, NVPTX + AMDGPU) ------------------------------------
@@ -25,14 +25,17 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         use poot_kernel_ir::WmmaDtype;
         match (self.target, dtype) {
-            (Target::Nvptx | Target::AmdGcn(_) | Target::SpirvVulkan, WmmaDtype::F16) => Ok(()),
-            (Target::Nvptx | Target::AmdGcn(_), WmmaDtype::Bf16) => Ok(()),
-            (Target::SpirvVulkan, WmmaDtype::Bf16) => Err(EmitError::Unsupported(
+            (
+                CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::SpirvVulkan,
+                WmmaDtype::F16,
+            ) => Ok(()),
+            (CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_), WmmaDtype::Bf16) => Ok(()),
+            (CodegenTarget::SpirvVulkan, WmmaDtype::Bf16) => Err(EmitError::Unsupported(
                 "SPIR-V/Vulkan cooperative-matrix has no BF16 fragment support (RADV has no \
                  VK_KHR_shader_bfloat16 - config 13 is f16xf16->f32); use F16 operands"
                     .into(),
             )),
-            (Target::AieCore, _) => Err(EmitError::Unsupported(
+            (CodegenTarget::AieCore, _) => Err(EmitError::Unsupported(
                 "WMMA/cooperative-matrix tensor-core ops require NVPTX, AMDGPU, or SpirvVulkan \
                  (no AIE-core equivalent)"
                     .into(),
@@ -131,7 +134,7 @@ impl<'a> Emitter<'a> {
     /// intrinsic on the detected capability family (spec 120).
     pub(super) fn amd_arch(&self) -> Option<crate::AmdArch> {
         match self.target {
-            Target::AmdGcn(arch) => Some(arch),
+            CodegenTarget::AmdGcn(arch) => Some(arch),
             _ => None,
         }
     }
@@ -176,22 +179,22 @@ impl<'a> Emitter<'a> {
         self.wmma_check_shape(fragment.shape)?;
         let is_acc = fragment.role == FragmentRole::Accumulator;
         match self.target {
-            Target::AmdGcn(_) => Ok(if is_acc {
+            CodegenTarget::AmdGcn(_) => Ok(if is_acc {
                 "<8 x float>".into()
             } else {
                 "<8 x i32>".into()
             }),
-            Target::Nvptx => Ok(if is_acc {
+            CodegenTarget::Nvptx => Ok(if is_acc {
                 Self::NVPTX_ACC_STRUCT_TY.into()
             } else {
                 Self::nvptx_ab_struct_ty(fragment.dtype)
             }),
-            Target::SpirvVulkan => Ok(match fragment.role {
+            CodegenTarget::SpirvVulkan => Ok(match fragment.role {
                 FragmentRole::Matrix(WmmaMat::A) => self.coopmat_ty("half", 0),
                 FragmentRole::Matrix(WmmaMat::B) => self.coopmat_ty("half", 1),
                 FragmentRole::Accumulator => self.coopmat_ty("float", 2),
             }),
-            Target::AieCore => Err(EmitError::Unsupported(format!(
+            CodegenTarget::AieCore => Err(EmitError::Unsupported(format!(
                 "matrix fragments have no {:?} representation",
                 self.target
             ))),
@@ -479,7 +482,7 @@ impl<'a> Emitter<'a> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
         self.check_wmma_load_dtype(tile, dtype)?;
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_load_coopmat(which, tile, stride, dst, w);
         }
         if self.amd_arch().is_some() {
@@ -535,7 +538,7 @@ impl<'a> Emitter<'a> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
         self.check_wmma_load_lds_dtype(array, role, dtype)?;
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_load_lds_coopmat(role, array, base, major, stride, dst, w);
         }
         let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
@@ -897,7 +900,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_mma_coopmat(a, b, c, dst, w);
         }
         if self.amd_arch().is_some() {
@@ -1043,7 +1046,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_store_coopmat(tile, stride, src, w);
         }
         if self.amd_arch().is_some() {
@@ -1175,7 +1178,7 @@ impl<'a> Emitter<'a> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
         self.check_wmma_lds_accumulator_array(array)?;
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_store_lds_coopmat(array, base, major, stride, src, w);
         }
         let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
@@ -1206,7 +1209,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_zero_coopmat(dst, w);
         }
         let llty = if self.amd_arch().is_some() {

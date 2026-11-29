@@ -15,7 +15,7 @@
 //! transform (`poot_graph_plan::bind_packed_weights`) into one indexed packed contraction over the stored
 //! blocks, so there is no packed arm here.
 
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_weights::{ExpertProj, MoeRole, WeightId, WeightMap, WeightRole, WeightView};
 
 use super::ffn::{Glu, glu};
@@ -286,7 +286,11 @@ impl ExpertProjection {
         };
         let y = b.indexed_matmul(x, w, ids)?;
         match &self.bias {
-            Some(bias) => Ok(b.binary(BinOp::Add, y, expert_rows(b, bias, ids, self.out)?)?),
+            Some(bias) => Ok(b.binary(
+                ElementwiseBinOp::Add,
+                y,
+                expert_rows(b, bias, ids, self.out)?,
+            )?),
             None => Ok(y),
         }
     }
@@ -298,8 +302,8 @@ fn expert_rows(b: &Builder, bias: &Weight, ids: Traced, out: usize) -> Result<Tr
     let m = b.aval(ids)?.shape[0];
     let experts = bias.shape()[0];
     let one = b.binary_scalar(
-        BinOp::Add,
-        b.binary_scalar(BinOp::Mul, b.iota(1)?, Scalar::F32(0.0))?,
+        ElementwiseBinOp::Add,
+        b.binary_scalar(ElementwiseBinOp::Mul, b.iota(1)?, Scalar::F32(0.0))?,
         Scalar::F32(1.0),
     )?;
     let ones = b.broadcast(b.reshape(one, vec![1, 1])?, vec![m, 1])?;
@@ -495,7 +499,11 @@ fn experts_of(
     let out = w.down.project(b, hidden, ids)?;
 
     // Weight each row, then sum each token's `k` rows (the executors reduce the last axis only).
-    let weighted = b.binary(BinOp::Mul, out, b.reshape(routes.weights, vec![rows, 1])?)?;
+    let weighted = b.binary(
+        ElementwiseBinOp::Mul,
+        out,
+        b.reshape(routes.weights, vec![rows, 1])?,
+    )?;
     let per_token = b.transpose(b.reshape(weighted, vec![tokens, k, width])?, vec![0, 2, 1])?;
     let y = b.reshape(b.reduce(RedOp::Sum, per_token, 2, false)?, shape.clone())?;
     match &w.shared {
@@ -507,11 +515,11 @@ fn experts_of(
                 Some(scalar) => {
                     let row = b.reshape(scalar.declare_f32(b)?, vec![1, width])?;
                     let logit = b.matmul(x, b.transpose(row, vec![1, 0])?)?; // [tokens, 1]
-                    b.binary(BinOp::Mul, out, ops::sigmoid(b, logit)?)?
+                    b.binary(ElementwiseBinOp::Mul, out, ops::sigmoid(b, logit)?)?
                 }
                 None => out,
             };
-            Ok(b.binary(BinOp::Add, y, b.reshape(out, shape)?)?)
+            Ok(b.binary(ElementwiseBinOp::Add, y, b.reshape(out, shape)?)?)
         }
         None => Ok(y),
     }
@@ -645,7 +653,7 @@ mod tests {
     /// prefill row finds a grouping where it expects none.
     #[test]
     fn the_block_traces_indexed_contractions_over_the_routed_rows_in_row_order() {
-        use poot_graph_ir::graph::Operand;
+        use poot_graph_ir::graph::Atom;
         use poot_graph_ir::op::OpKind;
         let fx = fixture(Storage::Stack3);
         for tokens in [1, TOKENS] {
@@ -661,8 +669,8 @@ mod tests {
                 .iter()
                 .filter(|e| matches!(e.op, OpKind::IndexedMatMul { .. }))
                 .map(|e| match e.inputs[2] {
-                    Operand::Value(id) => Some(id),
-                    Operand::Lit(_) => None,
+                    Atom::Value(id) => Some(id),
+                    Atom::Lit(_) => None,
                 })
                 .collect();
             assert_eq!(ids.len(), 3, "gate, up and down");

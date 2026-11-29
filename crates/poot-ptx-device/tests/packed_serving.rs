@@ -15,7 +15,7 @@
 //! Card 549: `a_swapped_packed_role_is_refused_before_upload_on_ptx` (W11a) is not ported. The pre-549
 //! `PtxGraphExecutor::bind` matched each bound `Value::Packed`'s own role tag against what the
 //! graph's const name expected, so a caller could swap two components between value-ids and trigger a
-//! role mismatch. The executor contract's packed binding (`Engine::weight_buffer`, Z8/S46-4) is
+//! role mismatch. The executor contract's packed binding (`WeightResidency::upload`, Z8/S46-4) is
 //! name-driven instead: the graph's own const name carries the expected `(linear_id, role)`, and the
 //! engine reads that role straight from the `WeightStore`'s one owner payload for that `linear_id` -
 //! there is no caller-supplied "this value's role" to swap any more, so this bug class cannot occur
@@ -30,7 +30,8 @@ use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::op::ContractionHead;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{
-    BinOp, Builder, Graph, OpKind, PackedSourceName, Slot, StateRole, TensorType, ValueId,
+    Builder, ElementwiseBinOp, Graph, OpKind, PackedSourceName, Slot, StateRole, TensorType,
+    ValueId,
 };
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_graph_plan::{CompileOptions, IndexedRows, Target, compile};
@@ -978,7 +979,7 @@ fn packed_loaders_match_the_oracle_on_every_output_on_ptx() {
 /// ordinal, as card 628 first did; the Q4_K row goes red on wgpu while the other formats stay green.
 #[test]
 fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_ptx() {
-    use poot_graph_ir::op::BinOp;
+    use poot_graph_ir::op::ElementwiseBinOp;
     use poot_test_util::assert_close_scaled;
     let Some(mut ptx) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
         return;
@@ -1012,7 +1013,7 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_ptx() {
                 return (b.finish(head).unwrap(), x.id(), None);
             }
             let bias = b.constant("bias", TensorType::f32(vec![OUT])).unwrap();
-            let out = b.binary(BinOp::Add, head, bias).unwrap();
+            let out = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
             (b.finish(out).unwrap(), x.id(), Some(bias.id()))
         };
 
@@ -1074,7 +1075,7 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_ptx() {
 /// oracle row go red. Runs on the PTX pod.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_ptx() {
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     use poot_graph_ir::types::Scalar;
     use poot_test_util::assert_close_scaled;
     let Some(mut ptx) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
@@ -1113,12 +1114,12 @@ fn a_packed_gemv_epilogue_agrees_with_the_oracle_on_ptx() {
             let residual = b
                 .constant("residual", TensorType::f32(vec![1, OUT]))
                 .unwrap();
-            let biased = b.binary(BinOp::Add, head, bias).unwrap();
-            let activated = b.unary(UnOp::Tanh, biased).unwrap();
+            let biased = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
+            let activated = b.unary(ElementwiseUnOp::Tanh, biased).unwrap();
             let scaled = b
-                .binary_scalar(BinOp::Mul, activated, Scalar::F32(0.5))
+                .binary_scalar(ElementwiseBinOp::Mul, activated, Scalar::F32(0.5))
                 .unwrap();
-            let out = b.binary(BinOp::Add, scaled, residual).unwrap();
+            let out = b.binary(ElementwiseBinOp::Add, scaled, residual).unwrap();
             (
                 b.finish(out).unwrap(),
                 x.id(),

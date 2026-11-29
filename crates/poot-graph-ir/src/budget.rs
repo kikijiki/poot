@@ -30,7 +30,7 @@ pub enum BudgetResource {
     Values,
     /// Equations of one graph.
     Equations,
-    /// Bytes of inline scalar literals (`Operand::Lit`).
+    /// Bytes of inline scalar literals (`Atom::Lit`).
     LiteralBytes,
     /// Requested owned storage of the construction paths.
     OwnedBytes,

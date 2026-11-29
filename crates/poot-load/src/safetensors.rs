@@ -10,10 +10,17 @@ use std::sync::Arc;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 
-use super::{LoadError, QuantKind, QuantScheme, checked_header_end, miss, parse_dtype};
+use super::{
+    CheckpointLoadError, QuantKind, QuantScheme, checked_header_end, parse_dtype, tensor_fault,
+};
+use crate::error::{ContainerFault, DuplicateScope, HeaderField, LayoutFault, TensorFault};
 use crate::plan::{Container, JobKind, LoadPlan, TensorJob, build_store};
 
-struct UniqueSafetensorsHeader(serde_json::Map<String, serde_json::Value>);
+/// A header's entries, and the first tensor name it lists twice.
+struct UniqueSafetensorsHeader {
+    entries: serde_json::Map<String, serde_json::Value>,
+    duplicate: Option<String>,
+}
 
 impl<'de> serde::Deserialize<'de> for UniqueSafetensorsHeader {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -26,22 +33,21 @@ impl<'de> serde::Deserialize<'de> for UniqueSafetensorsHeader {
             type Value = UniqueSafetensorsHeader;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a safetensors JSON object with unique tensor names")
+                formatter.write_str("a safetensors JSON object")
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
             where
                 A: serde::de::MapAccess<'de>,
             {
-                let mut values = serde_json::Map::new();
+                let mut entries = serde_json::Map::new();
+                let mut duplicate = None;
                 while let Some((name, value)) = map.next_entry::<String, serde_json::Value>()? {
-                    if values.insert(name.clone(), value).is_some() {
-                        return Err(<A::Error as serde::de::Error>::custom(format!(
-                            "duplicate safetensors tensor name {name:?} within one header"
-                        )));
+                    if entries.insert(name.clone(), value).is_some() {
+                        duplicate.get_or_insert(name);
                     }
                 }
-                Ok(UniqueSafetensorsHeader(values))
+                Ok(UniqueSafetensorsHeader { entries, duplicate })
             }
         }
 
@@ -51,26 +57,15 @@ impl<'de> serde::Deserialize<'de> for UniqueSafetensorsHeader {
 
 fn parse_safetensors_header(
     header_bytes: &[u8],
-) -> Result<serde_json::Map<String, serde_json::Value>, LoadError> {
-    serde_json::from_slice::<UniqueSafetensorsHeader>(header_bytes)
-        .map(|header| header.0)
-        .map_err(|error| {
-            let text = error.to_string();
-            if let Some(rest) = text.strip_prefix("duplicate safetensors tensor name ") {
-                let name = rest
-                    .split(" within one header")
-                    .next()
-                    .unwrap_or(rest)
-                    .trim_matches('"')
-                    .to_string();
-                LoadError::DuplicateTensorName {
-                    name,
-                    scope: "within one header".to_string(),
-                }
-            } else {
-                LoadError::Json(error)
-            }
-        })
+) -> Result<serde_json::Map<String, serde_json::Value>, CheckpointLoadError> {
+    let header: UniqueSafetensorsHeader = serde_json::from_slice(header_bytes)?;
+    match header.duplicate {
+        Some(name) => Err(CheckpointLoadError::DuplicateTensorName {
+            name,
+            scope: DuplicateScope::Header,
+        }),
+        None => Ok(header.entries),
+    }
 }
 
 /// One safetensors header entry, parsed and validated against `data_len` (ADR-0103's
@@ -87,51 +82,46 @@ fn parse_tensor_header_entry(
     name: &str,
     meta: &serde_json::Value,
     data_len: usize,
-) -> Result<ParsedTensorHeaderEntry, LoadError> {
-    let dtype_str = meta["dtype"].as_str().ok_or_else(|| miss(name, "dtype"))?;
+) -> Result<ParsedTensorHeaderEntry, CheckpointLoadError> {
+    let refuse = |reason: TensorFault| tensor_fault(name, reason);
+    let missing = |field: HeaderField| refuse(TensorFault::MissingField(field));
+    let dtype_str = meta["dtype"]
+        .as_str()
+        .ok_or_else(|| missing(HeaderField::Dtype))?;
     let shape: Vec<usize> = meta["shape"]
         .as_array()
-        .ok_or_else(|| miss(name, "shape"))?
+        .ok_or_else(|| missing(HeaderField::Shape))?
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            let dim = value.as_u64().ok_or_else(|| {
-                LoadError::SafeTensors(format!(
-                    "{name}: shape[{index}] is not a non-negative integer"
-                ))
-            })?;
-            usize::try_from(dim).map_err(|_| {
-                LoadError::SafeTensors(format!("{name}: shape[{index}] does not fit usize"))
-            })
+            let dim = value
+                .as_u64()
+                .ok_or_else(|| refuse(TensorFault::DimNotInteger { index }))?;
+            usize::try_from(dim).map_err(|_| refuse(TensorFault::DimTooLarge { index }))
         })
         .collect::<Result<_, _>>()?;
     let offs = meta["data_offsets"]
         .as_array()
-        .ok_or_else(|| miss(name, "data_offsets"))?;
+        .ok_or_else(|| missing(HeaderField::DataOffsets))?;
     // Untrusted header: `data_offsets` must be exactly [start, end], both integers, within
     // the data section. Otherwise a malformed file panics on `offs[1]`, the `.as_u64()`
-    // unwrap, or the `data[start..end]` slice; each is a `LoadError` instead.
+    // unwrap, or the `data[start..end]` slice; each is a `CheckpointLoadError` instead.
     if offs.len() != 2 {
-        return Err(LoadError::SafeTensors(format!(
-            "{name}: data_offsets must be [start, end]"
-        )));
+        return Err(refuse(TensorFault::OffsetsNotPair));
     }
-    let start_u64 = offs[0]
-        .as_u64()
-        .ok_or_else(|| LoadError::SafeTensors(format!("{name}: data_offsets[0] not a u64")))?;
-    let end_u64 = offs[1]
-        .as_u64()
-        .ok_or_else(|| LoadError::SafeTensors(format!("{name}: data_offsets[1] not a u64")))?;
-    let start = usize::try_from(start_u64).map_err(|_| {
-        LoadError::SafeTensors(format!("{name}: data_offsets[0] does not fit usize"))
-    })?;
-    let end = usize::try_from(end_u64).map_err(|_| {
-        LoadError::SafeTensors(format!("{name}: data_offsets[1] does not fit usize"))
-    })?;
+    let offset = |index: usize| {
+        let value = offs[index]
+            .as_u64()
+            .ok_or_else(|| refuse(TensorFault::OffsetNotU64 { index }))?;
+        usize::try_from(value).map_err(|_| refuse(TensorFault::OffsetTooLarge { index }))
+    };
+    let (start, end) = (offset(0)?, offset(1)?);
     if start > end || end > data_len {
-        return Err(LoadError::SafeTensors(format!(
-            "{name}: data_offsets [{start}, {end}] out of range for {data_len} data bytes"
-        )));
+        return Err(refuse(TensorFault::OffsetsOutOfRange {
+            start,
+            end,
+            data_len,
+        }));
     }
     // Reject a shape whose element count overflows usize: the count only feeds the checks
     // below, but a wrap could coincidentally match and admit a wrong-shaped tensor. `raw`
@@ -139,20 +129,22 @@ fn parse_tensor_header_entry(
     let numel: usize = shape
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-        .ok_or_else(|| {
-            LoadError::SafeTensors(format!("{name}: shape element count overflows usize"))
-        })?;
+        .ok_or_else(|| refuse(TensorFault::ElementCountOverflow))?;
     let dtype = parse_dtype(dtype_str)?;
     let expected_bytes = numel.checked_mul(dtype.byte_size()).ok_or_else(|| {
-        LoadError::SafeTensors(format!(
-            "{name}: byte count for {dtype_str} shape {shape:?} overflows usize"
-        ))
+        refuse(TensorFault::ByteCountOverflow {
+            dtype,
+            shape: shape.clone(),
+        })
     })?;
     let actual_bytes = end - start;
     if actual_bytes != expected_bytes {
-        return Err(LoadError::SafeTensors(format!(
-            "{name}: {actual_bytes} bytes for {dtype_str} shape {shape:?}, expected {expected_bytes}"
-        )));
+        return Err(refuse(TensorFault::ByteCountMismatch {
+            actual: actual_bytes,
+            expected: expected_bytes,
+            dtype,
+            shape,
+        }));
     }
     Ok(ParsedTensorHeaderEntry {
         dtype,
@@ -175,16 +167,16 @@ fn plan_header_entries(
     data_start: usize,
     data_len: usize,
     seen_names: &mut HashSet<String>,
-) -> Result<(), LoadError> {
+) -> Result<(), CheckpointLoadError> {
     let obj = parse_safetensors_header(header_bytes)?;
     for (name, meta) in &obj {
         if name == "__metadata__" {
             continue;
         }
         if !seen_names.insert(name.clone()) {
-            return Err(LoadError::DuplicateTensorName {
+            return Err(CheckpointLoadError::DuplicateTensorName {
                 name: name.clone(),
-                scope: "across model shards".to_string(),
+                scope: DuplicateScope::Shards,
             });
         }
         let ParsedTensorHeaderEntry {
@@ -209,10 +201,10 @@ fn plan_file(
     file: usize,
     stored: &StoredBytes,
     seen_names: &mut HashSet<String>,
-) -> Result<(), LoadError> {
+) -> Result<(), CheckpointLoadError> {
     let bytes = stored.as_slice();
     if bytes.len() < 8 {
-        return Err(LoadError::SafeTensors("file too small".into()));
+        return Err(ContainerFault::FileTooSmall.into());
     }
     let header_end = checked_header_end(
         u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
@@ -229,7 +221,7 @@ fn plan_file(
 }
 
 /// The plan for `files` (mapped safetensors files, [`map_weight_files`]) in the order given.
-fn safetensors_plan(files: &[(String, StoredBytes)]) -> Result<LoadPlan, LoadError> {
+fn safetensors_plan(files: &[(String, StoredBytes)]) -> Result<LoadPlan, CheckpointLoadError> {
     let mut plan = LoadPlan::new(
         Container::Safetensors,
         files.iter().map(|(_, file)| file.clone()).collect(),
@@ -242,7 +234,7 @@ fn safetensors_plan(files: &[(String, StoredBytes)]) -> Result<LoadPlan, LoadErr
 }
 
 /// Map one safetensors file for [`load_mapped_weight_store`].
-fn map_file(path: &Path) -> Result<(String, StoredBytes), LoadError> {
+fn map_file(path: &Path) -> Result<(String, StoredBytes), CheckpointLoadError> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -262,21 +254,22 @@ fn is_plain_file_name(name: &str) -> bool {
 /// Unique shard file names a `model.safetensors.index.json`'s `weight_map` names, sorted so shards
 /// are read in a deterministic order (each shard is read exactly once regardless of how many
 /// tensors it contributes).
-fn shard_files(index: &serde_json::Value) -> Result<Vec<String>, LoadError> {
+fn shard_files(index: &serde_json::Value) -> Result<Vec<String>, CheckpointLoadError> {
     let weight_map = index["weight_map"]
         .as_object()
-        .ok_or_else(|| LoadError::SafeTensors("index has no weight_map".into()))?;
+        .ok_or(ContainerFault::NoWeightMap)?;
     let mut shards: Vec<String> = weight_map
         .values()
         .map(|value| {
-            value.as_str().map(str::to_string).ok_or_else(|| {
-                LoadError::SafeTensors("index weight_map shard is not a string".into())
-            })
+            value
+                .as_str()
+                .map(str::to_string)
+                .ok_or(ContainerFault::ShardNotString)
         })
         .collect::<Result<_, _>>()?;
     // The index is untrusted: a shard is a plain file name in the model directory, never a path.
     if let Some(unsafe_name) = shards.iter().find(|name| !is_plain_file_name(name)) {
-        return Err(LoadError::UnsafeShardName {
+        return Err(CheckpointLoadError::UnsafeShardName {
             name: unsafe_name.clone(),
         });
     }
@@ -292,7 +285,7 @@ fn shard_files(index: &serde_json::Value) -> Result<Vec<String>, LoadError> {
 /// (ADR-0103 amendment). Nothing is read from a mapping here. The shard index's bytes come from
 /// `read_index` (called with the index file's name) so a caller that pins files reads and checks them
 /// itself.
-pub fn map_weight_files<E: From<LoadError>>(
+pub fn map_weight_files<E: From<CheckpointLoadError>>(
     dir: impl AsRef<Path>,
     read_index: impl FnOnce(&str) -> Result<Vec<u8>, E>,
 ) -> Result<Vec<(String, StoredBytes)>, E> {
@@ -303,17 +296,14 @@ pub fn map_weight_files<E: From<LoadError>>(
     }
     const INDEX: &str = "model.safetensors.index.json";
     if !dir.join(INDEX).exists() {
-        return Err(LoadError::SafeTensors(
-            "no model.safetensors or model.safetensors.index.json in model dir".into(),
-        )
-        .into());
+        return Err(CheckpointLoadError::from(ContainerFault::NoWeightFiles).into());
     }
     let index: serde_json::Value =
-        serde_json::from_slice(&read_index(INDEX)?).map_err(LoadError::from)?;
+        serde_json::from_slice(&read_index(INDEX)?).map_err(CheckpointLoadError::from)?;
     Ok(shard_files(&index)?
         .into_iter()
         .map(|shard| map_file(&dir.join(shard)))
-        .collect::<Result<_, LoadError>>()?)
+        .collect::<Result<_, CheckpointLoadError>>()?)
 }
 
 /// Build a [`WeightStore`] from mapped safetensors files ([`map_weight_files`]): every tensor's bytes a
@@ -321,18 +311,20 @@ pub fn map_weight_files<E: From<LoadError>>(
 /// decisions 1 and 3, card 540b). No f32 widening happens here; a consumer that needs f32 (the CPU
 /// oracle, or a GPU backend with no native upload lane for the stored dtype) decodes on demand from the
 /// returned entries. Once the last file is read, every file must still be the one that was mapped
-/// (ADR-0103 amendment, boundary 1) or the load is [`LoadError::SourceChanged`]. The entries are
+/// (ADR-0103 amendment, boundary 1) or the load is [`CheckpointLoadError::SourceChanged`]. The entries are
 /// built by [`build_store`]: structure only, the content is checked when the upload reads it.
-pub fn load_mapped_weight_store(files: &[(String, StoredBytes)]) -> Result<WeightStore, LoadError> {
+pub fn load_mapped_weight_store(
+    files: &[(String, StoredBytes)],
+) -> Result<WeightStore, CheckpointLoadError> {
     build_store(safetensors_plan(files)?)
 }
 
 /// [`map_weight_files`] then [`load_mapped_weight_store`], for a test with no files to pin.
 #[cfg(any(test, feature = "test-support"))]
-pub fn load_weight_store(dir: impl AsRef<Path>) -> Result<WeightStore, LoadError> {
+pub fn load_weight_store(dir: impl AsRef<Path>) -> Result<WeightStore, CheckpointLoadError> {
     let dir = dir.as_ref();
     let files = map_weight_files(dir, |name| {
-        std::fs::read(dir.join(name)).map_err(LoadError::from)
+        std::fs::read(dir.join(name)).map_err(CheckpointLoadError::from)
     })?;
     load_mapped_weight_store(&files)
 }
@@ -371,36 +363,45 @@ fn is_ple_table_shard(store: &WeightStore, prefix: &str) -> bool {
 pub fn pack_quantized_linears(
     store: &WeightStore,
     scheme: QuantScheme,
-) -> Result<WeightStore, LoadError> {
+) -> Result<WeightStore, CheckpointLoadError> {
     use poot_quant::format::{GroupMap, PlanarRole, ScaleEncoding, WeightFormat};
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 
     // Every layout refusal names the checkpoint tensor it is about (SC-008).
-    let layout =
-        |tensor: String, reason: String| LoadError::QuantizedLinearLayout { tensor, reason };
-    let part = |prefix: &str, suffix: &str, dtype: DType| -> Result<DenseWeight, LoadError> {
+    let layout = |tensor: String, reason: LayoutFault| CheckpointLoadError::QuantizedLinearLayout {
+        tensor,
+        reason,
+    };
+    let part = |prefix: &str,
+                suffix: &str,
+                expected: &'static [DType; 1]|
+     -> Result<DenseWeight, CheckpointLoadError> {
         let name = format!("{prefix}{suffix}");
         match store.get(&name) {
-            Some(WeightEntry::Dense(dense)) if dense.dtype() == dtype => Ok(dense.clone()),
+            Some(WeightEntry::Dense(dense)) if dense.dtype() == expected[0] => Ok(dense.clone()),
             Some(WeightEntry::Dense(dense)) => Err(layout(
                 name,
-                format!("stored {:?}, expected {dtype:?}", dense.dtype()),
+                LayoutFault::Dtype {
+                    found: dense.dtype(),
+                    expected,
+                },
             )),
-            _ => Err(layout(name, "missing".to_string())),
+            _ => Err(layout(name, LayoutFault::Missing)),
         }
     };
     // A header's extent times the 8 codes a packed i32 word holds: refused, not wrapped, when it
     // overflows `usize` (the header is untrusted).
-    let pack_extent = |tensor: String, words: usize, what: &str| {
-        words.checked_mul(8).ok_or_else(|| {
+    let pack_extent = |tensor: String, extent: usize, axis: &'static str| {
+        extent.checked_mul(8).ok_or_else(|| {
             layout(
                 tensor,
-                format!("{what} extent {words} times 8 overflows usize"),
+                LayoutFault::ExtentOverflow {
+                    axis,
+                    extent,
+                    factor: 8,
+                },
             )
         })
-    };
-    let nonzero = |tensor: String, n: usize, what: &str| {
-        std::num::NonZeroUsize::new(n).ok_or_else(|| layout(tensor, format!("{what} is 0")))
     };
     // The checkpoint's `quantization_config.group_size` is one value for the whole checkpoint, not
     // per tensor (card 545b): validated once here, not once per prefix inside the
@@ -418,10 +419,12 @@ pub fn pack_quantized_linears(
         Fp8,
     }
     let nonzero_group_size = || {
-        std::num::NonZeroUsize::new(scheme.group_size).ok_or(LoadError::InvalidQuantConfig {
-            field: "group_size",
-            value: scheme.group_size,
-        })
+        std::num::NonZeroUsize::new(scheme.group_size).ok_or(
+            CheckpointLoadError::InvalidQuantConfig {
+                field: "group_size",
+                value: scheme.group_size,
+            },
+        )
     };
     let validated_scheme = match scheme.kind {
         QuantKind::Gptq => ValidatedScheme::Gptq(nonzero_group_size()?),
@@ -459,10 +462,7 @@ pub fn pack_quantized_linears(
             && !is_ple_table_shard(store, prefix))
         .then(|| key.as_str().to_string())
     }) {
-        return Err(layout(
-            unscaled,
-            "F8_E4M3 weight has no .weight_scale or .weight_scale_inv sibling".to_string(),
-        ));
+        return Err(layout(unscaled, LayoutFault::UnscaledFp8));
     }
     let mut consumed: HashSet<String> = HashSet::new();
     let mut packed: Vec<(String, PackedPayload)> = Vec::with_capacity(prefixes.len());
@@ -477,27 +477,36 @@ pub fn pack_quantized_linears(
         );
         let (format, shape, sources, parts): Linear = match validated_scheme {
             ValidatedScheme::Gptq(group_size) => {
-                let qweight = part(prefix, ".qweight", DType::I32)?;
-                let qzeros = part(prefix, ".qzeros", DType::I32)?;
-                let scales = part(prefix, ".scales", DType::F16)?;
-                let g_idx = part(prefix, ".g_idx", DType::I32)?;
+                let qweight = part(prefix, ".qweight", &[DType::I32])?;
+                let qzeros = part(prefix, ".qzeros", &[DType::I32])?;
+                let scales = part(prefix, ".scales", &[DType::F16])?;
+                let g_idx = part(prefix, ".g_idx", &[DType::I32])?;
                 let [k8, out] = qweight.shape()[..] else {
                     return Err(layout(
                         format!("{prefix}.qweight"),
-                        format!("shape {:?}, expected [K/8, out]", qweight.shape()),
+                        LayoutFault::Axes {
+                            found: qweight.shape().to_vec(),
+                            axes: "[K/8, out]",
+                        },
                     ));
                 };
                 let k = pack_extent(format!("{prefix}.qweight"), k8, "K/8")?;
                 let [groups, _] = scales.shape()[..] else {
                     return Err(layout(
                         format!("{prefix}.scales"),
-                        format!("shape {:?}, expected [groups, out]", scales.shape()),
+                        LayoutFault::Axes {
+                            found: scales.shape().to_vec(),
+                            axes: "[groups, out]",
+                        },
                     ));
                 };
                 if g_idx.shape() != [k] {
                     return Err(layout(
                         format!("{prefix}.g_idx"),
-                        format!("shape {:?}, expected [{k}]", g_idx.shape()),
+                        LayoutFault::Shape {
+                            found: g_idx.shape().to_vec(),
+                            expected: vec![k],
+                        },
                     ));
                 }
                 // A g_idx that is exactly `k / group_size` (no act-order) is the contiguous
@@ -529,7 +538,9 @@ pub fn pack_quantized_linears(
                         g_idx.bytes().clone(),
                     ));
                     GroupMap::Indexed {
-                        groups: nonzero(format!("{prefix}.scales"), groups, "the group count")?,
+                        groups: std::num::NonZeroUsize::new(groups).ok_or_else(|| {
+                            layout(format!("{prefix}.scales"), LayoutFault::NoGroups)
+                        })?,
                     }
                 };
                 (
@@ -540,13 +551,16 @@ pub fn pack_quantized_linears(
                 )
             }
             ValidatedScheme::Awq(group_size) => {
-                let qweight = part(prefix, ".qweight", DType::I32)?;
-                let qzeros = part(prefix, ".qzeros", DType::I32)?;
-                let scales = part(prefix, ".scales", DType::F16)?;
+                let qweight = part(prefix, ".qweight", &[DType::I32])?;
+                let qzeros = part(prefix, ".qzeros", &[DType::I32])?;
+                let scales = part(prefix, ".scales", &[DType::F16])?;
                 let [k, out8] = qweight.shape()[..] else {
                     return Err(layout(
                         format!("{prefix}.qweight"),
-                        format!("shape {:?}, expected [K, out/8]", qweight.shape()),
+                        LayoutFault::Axes {
+                            found: qweight.shape().to_vec(),
+                            axes: "[K, out/8]",
+                        },
                     ));
                 };
                 (
@@ -567,11 +581,14 @@ pub fn pack_quantized_linears(
                 )
             }
             ValidatedScheme::Fp8 => {
-                let weight = part(prefix, ".weight", DType::E4M3FN)?;
+                let weight = part(prefix, ".weight", &[DType::E4M3FN])?;
                 let [out, k] = weight.shape()[..] else {
                     return Err(layout(
                         format!("{prefix}.weight"),
-                        format!("shape {:?}, expected [out, K]", weight.shape()),
+                        LayoutFault::Axes {
+                            found: weight.shape().to_vec(),
+                            axes: "[out, K]",
+                        },
                     ));
                 };
                 // compressed-tensors per-channel (`weight_scale [out, 1]`) or DeepSeek-style block
@@ -582,7 +599,7 @@ pub fn pack_quantized_linears(
                 );
                 let (suffix, block) = match (store.contains(&per_row), store.contains(&per_block)) {
                     (true, true) => {
-                        return Err(LoadError::Fp8AmbiguousScale {
+                        return Err(CheckpointLoadError::Fp8AmbiguousScale {
                             prefix: prefix.to_string(),
                             first: per_row,
                             second: per_block,
@@ -600,11 +617,14 @@ pub fn pack_quantized_linears(
                         other => {
                             return Err(layout(
                                 scale_name,
-                                format!("stored {other:?}, expected F32, BF16 or E8M0"),
+                                LayoutFault::Dtype {
+                                    found: other,
+                                    expected: &[DType::F32, DType::BF16, DType::E8M0],
+                                },
                             ));
                         }
                     },
-                    _ => return Err(layout(scale_name, "missing".to_string())),
+                    _ => return Err(layout(scale_name, LayoutFault::Missing)),
                 };
                 let (format, expected) = if block {
                     (
@@ -620,7 +640,10 @@ pub fn pack_quantized_linears(
                 if scale.shape() != expected.as_slice() {
                     return Err(layout(
                         scale_name,
-                        format!("shape {:?}, expected {expected:?}", scale.shape()),
+                        LayoutFault::Shape {
+                            found: scale.shape().to_vec(),
+                            expected,
+                        },
                     ));
                 }
                 (
@@ -639,7 +662,7 @@ pub fn pack_quantized_linears(
         };
         let payload = PackedWeight::try_new(format, shape)
             .and_then(|weight| PackedPayload::try_new_deferred(weight, sources))
-            .map_err(|source| LoadError::QuantizedLinearPayload {
+            .map_err(|source| CheckpointLoadError::QuantizedLinearPayload {
                 linear: format!("{prefix}.weight"),
                 source,
             })?;
@@ -666,7 +689,7 @@ pub fn pack_quantized_linears(
 /// `WeightFormat::E2m1Row32` describes: expert `e` becomes the packed owner `{stem}.{e}` over zero-copy
 /// slices of the checkpoint tensors, the per-expert keys a packed expert stack is read from. Nothing is
 /// decoded here. Every other entry passes through unchanged.
-fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, LoadError> {
+fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, CheckpointLoadError> {
     use poot_quant::format::{PlanarRole, WeightFormat};
     use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 
@@ -677,18 +700,21 @@ fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, LoadError> {
     /// Values one E8M0 scale covers.
     const BLOCK_VALUES: usize = 32;
 
-    let layout = |tensor: &str, reason: String| LoadError::QuantizedLinearLayout {
+    let layout = |tensor: &str, reason: LayoutFault| CheckpointLoadError::QuantizedLinearLayout {
         tensor: tensor.to_string(),
         reason,
     };
-    let u8_tensor = |name: &str| -> Result<&DenseWeight, LoadError> {
+    let u8_tensor = |name: &str| -> Result<&DenseWeight, CheckpointLoadError> {
         match store.get(name) {
             Some(WeightEntry::Dense(dense)) if dense.dtype() == DType::U8 => Ok(dense),
             Some(WeightEntry::Dense(dense)) => Err(layout(
                 name,
-                format!("stored {:?}, expected U8", dense.dtype()),
+                LayoutFault::Dtype {
+                    found: dense.dtype(),
+                    expected: &[DType::U8],
+                },
             )),
-            _ => Err(layout(name, "missing".to_string())),
+            _ => Err(layout(name, LayoutFault::Missing)),
         }
     };
     // A stack is named by either of its two tensors; naming one without the other is refused.
@@ -709,36 +735,40 @@ fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, LoadError> {
         let [experts, out, groups, BLOCK_BYTES] = blocks.shape()[..] else {
             return Err(layout(
                 &blocks_name,
-                format!(
-                    "shape {:?}, expected [experts, out, K/32, {BLOCK_BYTES}]",
-                    blocks.shape()
-                ),
+                LayoutFault::Axes {
+                    found: blocks.shape().to_vec(),
+                    axes: "[experts, out, K/32, 16]",
+                },
             ));
         };
         if scales.shape() != [experts, out, groups] {
             return Err(layout(
                 &scales_name,
-                format!(
-                    "shape {:?}, expected [{experts}, {out}, {groups}]",
-                    scales.shape()
-                ),
+                LayoutFault::Shape {
+                    found: scales.shape().to_vec(),
+                    expected: vec![experts, out, groups],
+                },
             ));
         }
         let k = groups.checked_mul(BLOCK_VALUES).ok_or_else(|| {
             layout(
                 &blocks_name,
-                format!("K/32 extent {groups} times 32 overflows usize"),
+                LayoutFault::ExtentOverflow {
+                    axis: "K/32",
+                    extent: groups,
+                    factor: BLOCK_VALUES,
+                },
             )
         })?;
         // The extents multiplied to the stored lengths already (the header was checked against the
         // data), so per-expert sizes divide them exactly.
         let codes_bytes = blocks.bytes().len() / experts.max(1);
         let scale_bytes = scales.bytes().len() / experts.max(1);
-        let payload = |e: usize| -> Result<PackedPayload, LoadError> {
+        let payload = |e: usize| -> Result<PackedPayload, CheckpointLoadError> {
             let slice_of = |tensor: &str, bytes: &StoredBytes, each: usize| {
                 bytes
                     .slice(e * each..(e + 1) * each)
-                    .map_err(|error| layout(tensor, error.to_string()))
+                    .map_err(|error| layout(tensor, LayoutFault::Slice(error)))
             };
             let sources = vec![
                 (
@@ -752,7 +782,7 @@ fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, LoadError> {
             ];
             PackedWeight::try_new(WeightFormat::E2m1Row32, [out, k])
                 .and_then(|weight| PackedPayload::try_new_deferred(weight, sources))
-                .map_err(|source| LoadError::QuantizedLinearPayload {
+                .map_err(|source| CheckpointLoadError::QuantizedLinearPayload {
                     linear: format!("{stem}.{e}"),
                     source,
                 })
@@ -777,7 +807,7 @@ fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, LoadError> {
 /// Load one safetensors file (not a model directory: no sharding, no fixed `model.safetensors`
 /// name) into a [`WeightStore`]. Used by loaders whose single archive has its own name (the LoRA
 /// adapter loader's `adapter_model.safetensors`, e.g.). See [`load_weight_store`].
-pub fn load_weight_store_file(path: impl AsRef<Path>) -> Result<WeightStore, LoadError> {
+pub fn load_weight_store_file(path: impl AsRef<Path>) -> Result<WeightStore, CheckpointLoadError> {
     load_mapped_weight_store(&[map_file(path.as_ref())?])
 }
 
@@ -785,13 +815,14 @@ pub fn load_weight_store_file(path: impl AsRef<Path>) -> Result<WeightStore, Loa
 /// module (not `pub(crate)`) so `poot_load::lora` and `poot_eval`'s dense-materialization helpers
 /// (card 543: `poot-eval` owns `Tensor`, so the WeightStore->Tensor step lives there, not here) can
 /// reuse the same lookup instead of duplicating it.
-pub fn dense_bytes<'a>(store: &'a WeightStore, name: &str) -> Result<&'a DenseWeight, LoadError> {
+pub fn dense_bytes<'a>(
+    store: &'a WeightStore,
+    name: &str,
+) -> Result<&'a DenseWeight, CheckpointLoadError> {
     match store.get(name) {
         Some(WeightEntry::Dense(dense)) => Ok(dense),
-        Some(WeightEntry::Packed(_)) => Err(LoadError::SafeTensors(format!(
-            "{name}: expected a dense stored tensor, found a packed entry"
-        ))),
-        None => Err(LoadError::SafeTensors(format!("missing tensor {name}"))),
+        Some(WeightEntry::Packed(_)) => Err(tensor_fault(name, TensorFault::NotDense)),
+        None => Err(tensor_fault(name, TensorFault::Missing)),
     }
 }
 
@@ -801,7 +832,9 @@ pub(crate) mod test_only {
 
     /// Parse a SafeTensors archive from bytes in memory (same format as a file) into a [`WeightStore`]. See
     /// [`load_weight_store`]. Only this crate's tests build an archive in memory.
-    pub(crate) fn load_weight_store_bytes(bytes: &[u8]) -> Result<WeightStore, LoadError> {
+    pub(crate) fn load_weight_store_bytes(
+        bytes: &[u8],
+    ) -> Result<WeightStore, CheckpointLoadError> {
         let files = [(String::new(), StoredBytes::from(bytes.to_vec()))];
         build_store(safetensors_plan(&files)?)
     }
@@ -812,13 +845,13 @@ mod tests {
     use super::*;
 
     /// A model directory whose `model.safetensors.index.json` maps one tensor to `shard`.
-    fn map_dir_with_shard_named(label: &str, shard: &str) -> Result<usize, LoadError> {
+    fn map_dir_with_shard_named(label: &str, shard: &str) -> Result<usize, CheckpointLoadError> {
         let dir = poot_test_util::unique_temp_path(label);
         std::fs::create_dir_all(&*dir).unwrap();
         let index = serde_json::json!({"weight_map": {"w": shard}});
         std::fs::write(dir.join("model.safetensors.index.json"), index.to_string()).unwrap();
         map_weight_files(&*dir, |name| {
-            std::fs::read(dir.join(name)).map_err(LoadError::from)
+            std::fs::read(dir.join(name)).map_err(CheckpointLoadError::from)
         })
         .map(|files| files.len())
     }
@@ -835,12 +868,12 @@ mod tests {
         ] {
             let error = map_dir_with_shard_named("shard_name", name).unwrap_err();
             assert!(
-                matches!(&error, LoadError::UnsafeShardName { name: n } if n == name),
+                matches!(&error, CheckpointLoadError::UnsafeShardName { name: n } if n == name),
                 "{name}: {error}"
             );
         }
         let error = map_dir_with_shard_named("shard_name_plain", "x.safetensors").unwrap_err();
-        assert!(matches!(error, LoadError::Io(_)), "{error}");
+        assert!(matches!(error, CheckpointLoadError::Io(_)), "{error}");
     }
 
     /// An archive of the given `(name, dtype, shape)` entries, all zero bytes sized by the shape.
@@ -866,7 +899,7 @@ mod tests {
     fn pack(
         kind: QuantKind,
         entries: &[(&str, &str, Vec<usize>)],
-    ) -> Result<WeightStore, LoadError> {
+    ) -> Result<WeightStore, CheckpointLoadError> {
         let store = test_only::load_weight_store_bytes(&archive(entries))?;
         pack_quantized_linears(
             &store,
@@ -907,9 +940,12 @@ mod tests {
         };
         for (what, result) in [("gptq", gptq(huge)), ("awq", awq(huge))] {
             match result {
-                Err(LoadError::QuantizedLinearLayout { tensor, reason }) => {
+                Err(CheckpointLoadError::QuantizedLinearLayout { tensor, reason }) => {
                     assert_eq!(tensor, "l.qweight", "{what}");
-                    assert!(reason.contains("overflows"), "{what}: {reason}");
+                    assert!(
+                        matches!(reason, LayoutFault::ExtentOverflow { factor: 8, .. }),
+                        "{what}: {reason}"
+                    );
                 }
                 other => panic!("{what}: expected a layout refusal, got {other:?}"),
             }
@@ -917,7 +953,7 @@ mod tests {
         // A zero extent is the packed weight's own typed refusal, naming the linear's `.weight` key.
         for (what, result) in [("gptq", gptq(0)), ("awq", awq(0))] {
             match result {
-                Err(LoadError::QuantizedLinearPayload { linear, source }) => {
+                Err(CheckpointLoadError::QuantizedLinearPayload { linear, source }) => {
                     assert_eq!(linear, "l.weight", "{what}");
                     assert_eq!(
                         source,

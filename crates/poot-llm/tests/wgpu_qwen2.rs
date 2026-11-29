@@ -331,7 +331,7 @@ fn bind(g: &Graph, feed: &Feed, seed_state: bool) -> HashMap<ValueId, Value> {
                 assert_eq!(meta.aval.dtype, DType::F32, "an F32 model's const");
                 weight(&meta.name().expect("a named const"), &shape)
             }
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             // The host's block table is bound whatever the state: the device is written it, the oracle reads it.
             Storage::State if g.state_role(id) == Some(StateRole::BlockTable) => {
                 HostTensor::i32(shape, feed.table.clone())
@@ -767,7 +767,7 @@ fn fused_decode_matches_unfused_on_gpu() {
 
 // `const_cache_warms_after_first_run` deleted (Card 546b): it tested GpuExecutor's own
 // per-name const-cache warmth counter (`const_uploads()`). The contract loads an executable's weights
-// exactly once at `add_entry` (`Engine::weight_buffer`'s residency map), never re-checked per `step`,
+// exactly once at `add_entry` (`WeightResidency::upload`'s residency map), never re-checked per `step`,
 // so there is no "does the second run re-upload" decision left to observe - it is structurally true by
 // construction, not a runtime cache-hit outcome - and no equivalent counter exists on `Executor`/
 // `ExecutorStats`. This is the "decode-cache warmth" case the contract excludes.

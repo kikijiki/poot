@@ -16,7 +16,7 @@ fn float_ne_is_ieee_on_nan_on_ptx() {
         return;
     };
     let body = poot_kernel_ir::test_support::float_ne_kernel();
-    let artifact = poot_codegen::KernelCache::open(poot_codegen::Target::Nvptx)
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::Nvptx)
         .load_or_compile(
             &body,
             poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,
@@ -41,7 +41,7 @@ fn an_offset_binding_is_read_from_its_offset_and_a_misaligned_one_is_refused_on_
         return;
     };
     let body = poot_kernel_ir::test_support::float_ne_kernel();
-    let artifact = poot_codegen::KernelCache::open(poot_codegen::Target::Nvptx)
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::Nvptx)
         .load_or_compile(
             &body,
             poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,

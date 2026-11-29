@@ -35,7 +35,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightMap, WeightRole};
 
 use crate::components::attention::{AttentionParams, AttentionWeights, QkNorm, attention};
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::ffn::{GatedFfnWeights, gated_ffn};
 use crate::components::gdn::{GdnParams, GdnWeights, gdn};
 use crate::components::gdn_names::{GdnTable, nextn_field, trunk_layers};
@@ -77,17 +77,20 @@ const SPEC: DenseSpec = DenseSpec {
     eos: None,
 };
 
-const KEY_HEADS: Field = Field::new("linear_num_key_heads", "qwen35.ssm.group_count");
-const VALUE_HEADS: Field = Field::new("linear_num_value_heads", "qwen35.ssm.time_step_rank");
-const KEY_HEAD_DIM: Field = Field::new("linear_key_head_dim", "qwen35.ssm.state_size");
-const VALUE_HEAD_DIM: Field = Field::hf("linear_value_head_dim");
-const CONV_KERNEL: Field = Field::new("linear_conv_kernel_dim", "qwen35.ssm.conv_kernel");
-const INNER_SIZE: Field = Field::new("", "qwen35.ssm.inner_size");
-const INTERVAL: Field = Field::new("full_attention_interval", "qwen35.full_attention_interval");
-const ROTARY_DIM: Field = Field::new("", "qwen35.rope.dimension_count");
+const KEY_HEADS: ConfigField = ConfigField::new("linear_num_key_heads", "qwen35.ssm.group_count");
+const VALUE_HEADS: ConfigField =
+    ConfigField::new("linear_num_value_heads", "qwen35.ssm.time_step_rank");
+const KEY_HEAD_DIM: ConfigField = ConfigField::new("linear_key_head_dim", "qwen35.ssm.state_size");
+const VALUE_HEAD_DIM: ConfigField = ConfigField::hf("linear_value_head_dim");
+const CONV_KERNEL: ConfigField =
+    ConfigField::new("linear_conv_kernel_dim", "qwen35.ssm.conv_kernel");
+const INNER_SIZE: ConfigField = ConfigField::new("", "qwen35.ssm.inner_size");
+const INTERVAL: ConfigField =
+    ConfigField::new("full_attention_interval", "qwen35.full_attention_interval");
+const ROTARY_DIM: ConfigField = ConfigField::new("", "qwen35.rope.dimension_count");
 /// Layers a GGUF appends after the stack for multi-token prediction: they count in `block_count`
 /// and have their own tensors, and the stack does not run them.
-const NEXTN_LAYERS: Field = nextn_field!("qwen35");
+const NEXTN_LAYERS: ConfigField = nextn_field!("qwen35");
 
 /// One layer's mixer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,13 +307,13 @@ impl Qwen35Params {
         let fields = Fields::new(&raw, FAMILY);
         let dims = DenseDims::read(&fields, &SPEC)?;
         for unsupported in ["attention_bias", "use_sliding_window"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
         // The full-attention layers' output gate is the architecture: a config without it is another
         // model.
-        if !fields.flag(Field::hf("attn_output_gate"), true)? {
+        if !fields.flag(ConfigField::hf("attn_output_gate"), true)? {
             return Err(fields.error("attn_output_gate", ConfigReason::Unsupported));
         }
         let layers = trunk_layers(&fields, NEXTN_LAYERS, dims.layers)?;

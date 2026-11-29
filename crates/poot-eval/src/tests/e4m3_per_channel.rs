@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use poot_graph_ir::{Builder, OpKind, Operand, Slot, TensorType, packed_source_constants};
+use poot_graph_ir::{Atom, Builder, OpKind, Slot, TensorType, packed_source_constants};
 use poot_quant::format::{ScaleEncoding, WeightFormat};
 use poot_quant::{PackedComponentRef, PackedPayload, PackedWeight, PlanarRole, SourceRole};
 
@@ -73,7 +73,7 @@ fn run_case(x_shape: Vec<usize>, x_data: Vec<f32>, bytes: Vec<Vec<u8>>, scales: 
         .slot_named(Slot::Activation, "x", TensorType::f32(x_shape.clone()))
         .unwrap();
     let mut plan = b.append_plan(0).unwrap();
-    let mut operands = vec![Operand::Value(x.id())];
+    let mut operands = vec![Atom::Value(x.id())];
     let mut source_ids = Vec::new();
     for (name, ty) in packed_source_constants("layer", descriptor) {
         let role = name.role();
@@ -81,7 +81,7 @@ fn run_case(x_shape: Vec<usize>, x_data: Vec<f32>, bytes: Vec<Vec<u8>>, scales: 
             .input(name, ty, poot_graph_ir::Storage::Const)
             .expect("stage packed source");
         source_ids.push((input.id(), role));
-        operands.push(Operand::Value(input.id()));
+        operands.push(Atom::Value(input.id()));
     }
     let output = plan
         .equation(

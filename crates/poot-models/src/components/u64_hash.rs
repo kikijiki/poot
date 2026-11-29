@@ -8,7 +8,7 @@
 //! modulus under 2^28 therefore never overflows a u32 lane (checked by `u64_rem_u32`).
 
 use poot_graph_ir::error::Requirement;
-use poot_graph_ir::{BinOp, Builder, BuilderError, Scalar, TensorType, Traced};
+use poot_graph_ir::{Builder, BuilderError, ElementwiseBinOp, Scalar, TensorType, Traced};
 use poot_tensor::DType;
 
 /// The leading axes of a packed little-endian u64 `ty`: I32 words whose last axis is `[low, high]`.
@@ -54,11 +54,15 @@ fn pack_i32_lanes(b: &Builder, parts: &[Traced]) -> Result<Traced, BuilderError>
 }
 
 fn zero_like(b: &Builder, value: Traced) -> Result<Traced, BuilderError> {
-    b.binary_scalar(BinOp::And, value, Scalar::I32(0))
+    b.binary_scalar(ElementwiseBinOp::And, value, Scalar::I32(0))
 }
 
 fn i32_lit(b: &Builder, like: Traced, value: i32) -> Result<Traced, BuilderError> {
-    b.binary_scalar(BinOp::Add, zero_like(b, like)?, Scalar::I32(value))
+    b.binary_scalar(
+        ElementwiseBinOp::Add,
+        zero_like(b, like)?,
+        Scalar::I32(value),
+    )
 }
 
 fn counter_prefix(b: &Builder, value: Traced) -> Result<Vec<usize>, BuilderError> {
@@ -121,43 +125,43 @@ fn pack(b: &Builder, value: U64Words) -> Result<Traced, BuilderError> {
 /// One 32x32 -> 64 unsigned product of I32 storage words shaped `[..., 1]`, split through 16-bit
 /// halves so every multiplication operand is under 2^16 and every product fits in a u32 lane.
 fn u32_mul_wide(b: &Builder, left: Traced, right: Traced) -> Result<U64Words, BuilderError> {
-    let l0 = b.binary_scalar(BinOp::And, left, Scalar::I32(0xffff))?;
-    let l1 = b.binary_scalar(BinOp::Shr, left, Scalar::I32(16))?;
-    let r0 = b.binary_scalar(BinOp::And, right, Scalar::I32(0xffff))?;
-    let r1 = b.binary_scalar(BinOp::Shr, right, Scalar::I32(16))?;
-    let p00 = b.binary(BinOp::Mul, l0, r0)?;
-    let p01 = b.binary(BinOp::Mul, l0, r1)?;
-    let p10 = b.binary(BinOp::Mul, l1, r0)?;
-    let p11 = b.binary(BinOp::Mul, l1, r1)?;
+    let l0 = b.binary_scalar(ElementwiseBinOp::And, left, Scalar::I32(0xffff))?;
+    let l1 = b.binary_scalar(ElementwiseBinOp::Shr, left, Scalar::I32(16))?;
+    let r0 = b.binary_scalar(ElementwiseBinOp::And, right, Scalar::I32(0xffff))?;
+    let r1 = b.binary_scalar(ElementwiseBinOp::Shr, right, Scalar::I32(16))?;
+    let p00 = b.binary(ElementwiseBinOp::Mul, l0, r0)?;
+    let p01 = b.binary(ElementwiseBinOp::Mul, l0, r1)?;
+    let p10 = b.binary(ElementwiseBinOp::Mul, l1, r0)?;
+    let p11 = b.binary(ElementwiseBinOp::Mul, l1, r1)?;
     // mid = (p00 >> 16) + (p01 & 0xffff) + (p10 & 0xffff), at most 3*(2^16-1) < 2^18.
-    let mid = b.binary_scalar(BinOp::Shr, p00, Scalar::I32(16))?;
+    let mid = b.binary_scalar(ElementwiseBinOp::Shr, p00, Scalar::I32(16))?;
     let mid = b.binary(
-        BinOp::Add,
+        ElementwiseBinOp::Add,
         mid,
-        b.binary_scalar(BinOp::And, p01, Scalar::I32(0xffff))?,
+        b.binary_scalar(ElementwiseBinOp::And, p01, Scalar::I32(0xffff))?,
     )?;
     let mid = b.binary(
-        BinOp::Add,
+        ElementwiseBinOp::Add,
         mid,
-        b.binary_scalar(BinOp::And, p10, Scalar::I32(0xffff))?,
+        b.binary_scalar(ElementwiseBinOp::And, p10, Scalar::I32(0xffff))?,
     )?;
     let low = b.binary(
-        BinOp::Or,
-        b.binary_scalar(BinOp::And, p00, Scalar::I32(0xffff))?,
-        b.binary_scalar(BinOp::Shl, mid, Scalar::I32(16))?,
+        ElementwiseBinOp::Or,
+        b.binary_scalar(ElementwiseBinOp::And, p00, Scalar::I32(0xffff))?,
+        b.binary_scalar(ElementwiseBinOp::Shl, mid, Scalar::I32(16))?,
     )?;
-    let carry = b.binary_scalar(BinOp::Shr, mid, Scalar::I32(16))?;
+    let carry = b.binary_scalar(ElementwiseBinOp::Shr, mid, Scalar::I32(16))?;
     let high = b.binary(
-        BinOp::Add,
+        ElementwiseBinOp::Add,
         p11,
-        b.binary_scalar(BinOp::Shr, p01, Scalar::I32(16))?,
+        b.binary_scalar(ElementwiseBinOp::Shr, p01, Scalar::I32(16))?,
     )?;
     let high = b.binary(
-        BinOp::Add,
+        ElementwiseBinOp::Add,
         high,
-        b.binary_scalar(BinOp::Shr, p10, Scalar::I32(16))?,
+        b.binary_scalar(ElementwiseBinOp::Shr, p10, Scalar::I32(16))?,
     )?;
-    let high = b.binary(BinOp::Add, high, carry)?;
+    let high = b.binary(ElementwiseBinOp::Add, high, carry)?;
     Ok(U64Words { low, high })
 }
 
@@ -179,8 +183,8 @@ fn u64_mul_const_lanes(
     let p10 = u32_mul_wide(b, vh, ml)?;
     // low64 = p00 + ((p01 + p10) << 32), so low = p00.low, high = p00.high + p01.low + p10.low
     // (wrapping: the overflow past bit 64 is discarded).
-    let high = b.binary(BinOp::Add, p00.high, p01.low)?;
-    let high = b.binary(BinOp::Add, high, p10.low)?;
+    let high = b.binary(ElementwiseBinOp::Add, p00.high, p01.low)?;
+    let high = b.binary(ElementwiseBinOp::Add, high, p10.low)?;
     Ok(U64Words { low: p00.low, high })
 }
 
@@ -202,8 +206,8 @@ pub(crate) fn u64_xor(b: &Builder, left: Traced, right: Traced) -> Result<Traced
     pack(
         b,
         U64Words {
-            low: b.binary(BinOp::Xor, l.low, r.low)?,
-            high: b.binary(BinOp::Xor, l.high, r.high)?,
+            low: b.binary(ElementwiseBinOp::Xor, l.low, r.low)?,
+            high: b.binary(ElementwiseBinOp::Xor, l.high, r.high)?,
         },
     )
 }
@@ -229,14 +233,14 @@ pub(crate) fn u64_rem_u32(
     for word in [lanes.high, lanes.low] {
         for shift in (0..=28u32).rev().step_by(4) {
             let nibble = b.binary_scalar(
-                BinOp::And,
-                b.binary_scalar(BinOp::Shr, word, Scalar::I32(shift as i32))?,
+                ElementwiseBinOp::And,
+                b.binary_scalar(ElementwiseBinOp::Shr, word, Scalar::I32(shift as i32))?,
                 Scalar::I32(0xf),
             )?;
             let nibble = b.reshape(nibble, prefix.clone())?;
-            let scaled = b.binary_scalar(BinOp::Mul, r, Scalar::I32(16))?;
-            let step = b.binary(BinOp::Add, scaled, nibble)?;
-            r = b.binary_scalar(BinOp::RemU, step, mod_lit)?;
+            let scaled = b.binary_scalar(ElementwiseBinOp::Mul, r, Scalar::I32(16))?;
+            let step = b.binary(ElementwiseBinOp::Add, scaled, nibble)?;
+            r = b.binary_scalar(ElementwiseBinOp::RemU, step, mod_lit)?;
         }
     }
     Ok(r)

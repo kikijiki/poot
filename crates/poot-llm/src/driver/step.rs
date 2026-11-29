@@ -42,9 +42,9 @@ use super::sequences::{KvStore, Seq, Serving};
 use super::speculate::{
     self, DraftPolicy, NotSpeculated, PassTiming, Proposal, RowSpeculation, SpecRow, StepTime,
 };
-use super::suffix::{self, DrawRow, Head, NEUTRAL_PENALTY};
+use super::suffix::{self, DrawRow, EntrySuffix, NEUTRAL_PENALTY};
 use super::{
-    Bound, Driver, EntryKey, Feature, FeatureSet, ModelRole, Program, host_sample, window_wall,
+    Bound, Driver, EntryKey, Feature, FeatureSet, ModelRole, ProgramRole, host_sample, window_wall,
 };
 use crate::core::sampler::{Sampler, TokenLogprob};
 use poot_executor::{ChainFeed, ChainStep, ExecError, LateInputs, NoLate, NoSync, StepInputs};
@@ -267,13 +267,13 @@ struct GuidedMask<'l, 'a> {
 impl<'l, 'a> GuidedMask<'l, 'a> {
     /// The late input of a step run on `head`, `None` when the head has no mask.
     fn of(
-        head: Head,
+        head: EntrySuffix,
         lanes: &'l [Lane<'a>],
         plans: &'l [RowPlan],
         rows: usize,
         vocab: usize,
     ) -> Option<Self> {
-        matches!(head, Head::Sample(spec) if spec.adjust == Adjust::Guided).then(|| Self {
+        matches!(head, EntrySuffix::Sample(spec) if spec.adjust == Adjust::Guided).then(|| Self {
             lanes,
             plans,
             rows,
@@ -509,7 +509,7 @@ impl Driver<Serving> {
                 .iter()
                 .find(|(key, _)| {
                     key.role == ModelRole::Target
-                        && key.program == Program::Step
+                        && key.program == ProgramRole::Step
                         && key.adapters == generation
                         && key.carried.contains(index)
                 })
@@ -779,7 +779,7 @@ impl Driver<Serving> {
         &mut self,
         lanes: Vec<Lane<'_>>,
         plans: &mut Vec<RowPlan>,
-        (head, adapter): (Option<Head>, Option<GenerationId>),
+        (head, adapter): (Option<EntrySuffix>, Option<GenerationId>),
     ) -> Result<Readback, DriverError> {
         let grouped = self.groups_rows_by_width();
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -869,10 +869,10 @@ impl Driver<Serving> {
         &mut self,
         mut lanes: Vec<Lane<'_>>,
         plans: &[RowPlan],
-        (head, adapter): (Option<Head>, Option<GenerationId>),
+        (head, adapter): (Option<EntrySuffix>, Option<GenerationId>),
         depth: NonZeroUsize,
     ) -> Result<Readback, DriverError> {
-        let chainable = matches!(head, Some(Head::Sample(spec))
+        let chainable = matches!(head, Some(EntrySuffix::Sample(spec))
             if spec.logprobs.is_none() && spec.adjust != Adjust::Guided);
         if !chainable {
             return Err(InvalidRequest::ChainHead { head }.into());
@@ -899,7 +899,7 @@ impl Driver<Serving> {
         key: EntryKey,
         depth: usize,
     ) -> Result<Readback, DriverError> {
-        let Head::Sample(spec) = key.head else {
+        let EntrySuffix::Sample(spec) = key.head else {
             unreachable!("a chain runs a sampling head")
         };
         let keys: Vec<EntryKey> = (0..depth)
@@ -1154,7 +1154,7 @@ impl Driver<Serving> {
         }
         // The sampling suffix's inputs: the draw's per-row seed and knobs, and an adjusted head's
         // penalties, guided mask and history rows.
-        if let Head::Sample(spec) = key.head {
+        if let EntrySuffix::Sample(spec) = key.head {
             self.bind_sampler(entry, key.shape, spec, lanes, plans, &mut columns)?;
         }
         Ok((columns, owned))
@@ -1213,7 +1213,7 @@ impl Driver<Serving> {
             return Ok(Readback::Tokens(vec![Vec::new(); lanes.len()]));
         }
         match key.head {
-            Head::Sample(spec) => {
+            EntrySuffix::Sample(spec) => {
                 let bytes = outputs.read()?;
                 let mut picked = Vec::with_capacity(lanes.len());
                 for (i, (lane, plan)) in lanes.iter_mut().zip(plans).enumerate() {
@@ -1236,7 +1236,7 @@ impl Driver<Serving> {
                 self.settle_history(key.head, lanes, plans);
                 Ok(Readback::Tokens(picked))
             }
-            Head::Logits => {
+            EntrySuffix::Logits => {
                 let rows = host_sample::read_logits(&mut outputs)?;
                 drop(outputs);
                 self.settle_history(key.head, lanes, plans);
@@ -1336,8 +1336,8 @@ impl Driver<Serving> {
     /// Record what a step did to the lanes' history rows: an adjusted head added each picking lane's
     /// drawn token to its row, which the host commits next, so the row stays the sampler's; any other
     /// head leaves a picking lane's row behind the sampler.
-    fn settle_history(&mut self, head: Head, lanes: &[Lane<'_>], plans: &[RowPlan]) {
-        let updated = matches!(head, Head::Sample(spec) if spec.adjust != Adjust::None);
+    fn settle_history(&mut self, head: EntrySuffix, lanes: &[Lane<'_>], plans: &[RowPlan]) {
+        let updated = matches!(head, EntrySuffix::Sample(spec) if spec.adjust != Adjust::None);
         for (lane, plan) in lanes.iter().zip(plans) {
             if plan.picks > 0 && !updated {
                 let seq = self.state.seqs.get_mut(&lane.seq).expect("planned above");
@@ -1580,7 +1580,7 @@ impl Driver<Serving> {
         rows: &[StepRow<'_>],
         plans: &[RowPlan],
         window: bool,
-    ) -> Result<Option<Head>, InvalidRequest> {
+    ) -> Result<Option<EntrySuffix>, InvalidRequest> {
         if window {
             let offender = rows
                 .iter()
@@ -1588,8 +1588,10 @@ impl Driver<Serving> {
                 .find(|(row, plan)| plan.picks > 0 && !row.sampler.is_greedy())
                 .map(|(row, _)| row.seq);
             return match offender {
-                None => Ok(Some(Head::GREEDY)),
-                Some(_) if self.speculation.policy.caps().is_some() => Ok(Some(Head::Logits)),
+                None => Ok(Some(EntrySuffix::GREEDY)),
+                Some(_) if self.speculation.policy.caps().is_some() => {
+                    Ok(Some(EntrySuffix::Logits))
+                }
                 Some(seq) => Err(InvalidRequest::WindowStepNeedsGreedy(seq)),
             };
         }
@@ -1609,7 +1611,7 @@ impl Driver<Serving> {
             .as_ref()
             .map_or(&[][..], |caps| caps.heads.suffix.as_slice());
         suffix::narrowest(prepared, need)
-            .map(|spec| Some(Head::Sample(spec)))
+            .map(|spec| Some(EntrySuffix::Sample(spec)))
             .ok_or(InvalidRequest::HeadNotPrepared { need })
     }
 
@@ -1622,7 +1624,7 @@ impl Driver<Serving> {
         live: usize,
         width: usize,
         (window, carried): (bool, InputSet),
-        head: Option<Head>,
+        head: Option<EntrySuffix>,
         adapters: Option<super::lora::GenerationId>,
     ) -> Result<EntryKey, DriverError> {
         let serving = &self.state;
@@ -1632,9 +1634,9 @@ impl Driver<Serving> {
             LogitRows::Last
         };
         let program = if role == ModelRole::Mtp {
-            Program::Draft
+            ProgramRole::Draft
         } else {
-            Program::Step
+            ProgramRole::Step
         };
         let kv = serving.kv();
         let mut candidates: Vec<EntryKey> = self
@@ -1657,9 +1659,9 @@ impl Driver<Serving> {
             .collect();
         candidates.sort_by_key(|key| {
             let rank = match key.head {
-                Head::Sample(spec) if spec == SampleSpec::draw(SampleRule::Greedy) => 0,
-                Head::Logits => 1,
-                Head::Sample(_) => 2,
+                EntrySuffix::Sample(spec) if spec == SampleSpec::draw(SampleRule::Greedy) => 0,
+                EntrySuffix::Logits => 1,
+                EntrySuffix::Sample(_) => 2,
             };
             (key.shape.rows, rank)
         });
@@ -1675,7 +1677,7 @@ impl Driver<Serving> {
                     .with_kv(kv)
                     .with_logits(logits)
                     .with_hidden(self.hidden_of(role)),
-                head: head.unwrap_or(Head::GREEDY),
+                head: head.unwrap_or(EntrySuffix::GREEDY),
                 adapters,
             }
             .into()

@@ -38,8 +38,8 @@ mod wmma;
 
 pub use attention::{
     AttentionCombineSpec, AttentionMicro, AttentionRows, AttentionSchedule, AttentionSink,
-    AttentionSpec, KeyBound, KeyLayout, KeyWalk, KvLane, LaneTile, MaskKind, QOperand,
-    ScoreTransform, WaveTile,
+    AttentionSpec, KeyBound, KeyWalk, KvLane, LaneTile, MaskKind, QOperand, ScoreTransform,
+    WaveTile,
 };
 
 // The one generation seam. `poot-graph-plan` plans every generated kernel through `generate` and the request
@@ -48,11 +48,12 @@ pub use block_top_k::{BlockTopKSpec, LANES as BLOCK_TOP_K_LANES};
 pub use error::{BodyResource, BodyStage, KernelGenError};
 pub use request::{
     AieOp, BodyUse, CastSpec, ContractionSpec, DenseTiledContraction, ErrorBound, ExpertGroupSpec,
-    Fold, FragmentUse, Generated, IndexedContraction, KernelRequest, KernelRequirements, Launch,
-    LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction, PackedRequest, PackedRows,
-    PointwiseForm, PointwiseSpec, RopeSpec, RowSpec, SerializedAccess, SerializedBinding,
-    SerializedGenerated, TopKSpec, UnmeasurableLds, ViewOperand, Workgroup, fold_groups, generate,
-    index_bound, packed_threads, serialized_schedule,
+    Fold, FragmentUse, Generated, IndexedContraction, KernelLaunch, KernelRequest,
+    KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction,
+    PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec,
+    SerializedAccess, SerializedBinding, SerializedGenerated, TopKSpec, UnmeasurableLds,
+    ViewOperand, Workgroup, fold_groups, generate, index_bound, packed_threads,
+    serialized_schedule,
 };
 pub use scan::{ScanKernel, ScanSpec};
 pub use stable_rank::{STABLE_RANK_MAX_LANES, StableRankSpec};
@@ -63,13 +64,13 @@ pub use stable_rank::{STABLE_RANK_MAX_LANES, StableRankSpec};
 pub use contraction::{CostFit, fit_cost_ratios};
 pub use contraction::{
     CostTerms, DenseTiledWeight, Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep, Feasibility,
-    GemvActivation, GemvBodyCost, GemvRows, GemvShape, LaneMap, LoadDepth, RegisterTiling,
-    RunLength, Schedule, Selection, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape,
+    GemvActivation, GemvBodyCost, GemvRows, GemvShape, LoadDepth, RegisterTiling, RunLength,
+    Schedule, Selection, SpillCheck, StagedWeight, TileSize, TiledRows, TiledShape, WarpLaneMap,
     probe_body,
 };
 pub use fused::{
-    FusedInput, FusedKernel, FusedScalarOp, FusedStep, LaneId, LeafId, LeafTy, RowKernel, RowOp,
-    RowReduce, RowValue, StepId,
+    FloatOp, FusedInput, FusedKernel, FusedScalarOp, LaneId, LeafId, LeafTy, RowKernel, RowOp,
+    RowReduce, RowValue, ScalarStep, StepId,
 };
 pub use helpers::{BodyBudget, BodyLimits, BodySize, Layout, WeightLayout, view_eff_strides};
 pub use microtile::{FragmentTile, LaneRows, MicroCols};
@@ -87,7 +88,7 @@ pub use contraction::{
     AieContractionSchedule, ContractionTiling, aie_contraction_schedule, contraction_contract,
 };
 pub use data_movement::{
-    MovementOp, MovementRead, MovementSpec, Storage, UnitWindow, UpdateIndex, arg_top_k_dt,
+    LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex, arg_top_k_dt,
     movement_body, rope, rope_dt,
 };
 pub use elementwise::{cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16};
@@ -110,7 +111,7 @@ pub use reduce::reduce_last_dt;
 pub(crate) mod unit_helpers {
     use std::path::PathBuf;
 
-    use poot_codegen::{Target, compile, compile_kernel};
+    use poot_codegen::{CodegenTarget, compile, compile_kernel};
     use poot_kernel_ir::Body;
     use poot_target::Backend;
 
@@ -119,7 +120,7 @@ pub(crate) mod unit_helpers {
             .join("poot-kernelgen-unit-test")
             .join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, name, Target::SpirvVulkan);
+        let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(body, Backend::SpirvVulkan, &out).expect("compile");
         poot_codegen::kernel_handle(body, &artifact).unwrap()
     }
@@ -138,13 +139,13 @@ pub(crate) mod unit_helpers {
             .join("poot-kernelgen-unit-test")
             .join(format!("{name}_ptx"));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, name, Target::Nvptx);
-        compile(body, Target::Nvptx, &out).expect("compile to NVPTX");
+        let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::Nvptx);
+        compile(body, CodegenTarget::Nvptx, &out).expect("compile to NVPTX");
         std::fs::read_to_string(&out).unwrap()
     }
 
-    pub(crate) fn ctx() -> Option<poot_wgpu_runtime::Context> {
-        match poot_wgpu_runtime::Context::new() {
+    pub(crate) fn ctx() -> Option<poot_wgpu_runtime::WgpuContext> {
+        match poot_wgpu_runtime::WgpuContext::new() {
             Ok(c) => Some(c),
             Err(e) => {
                 poot_test_util::skip_report(
@@ -183,7 +184,7 @@ pub(crate) mod unit_helpers {
     }
 
     /// Compile `body` for `arch` to `out`. `false` when the AMD toolchain is absent (`POOT_AMD_CLANG` unset: the
-    /// typed [`poot_codegen::CompileError::ToolchainMissing`]), after reporting the skip with its reason: a row
+    /// typed [`poot_codegen::CodegenError::ToolchainMissing`]), after reporting the skip with its reason: a row
     /// that needs the toolchain skips on a machine without it (a pod), never fails there. Any other compile
     /// error is the row's failure.
     pub(crate) fn compile_amdgcn_or_skip(
@@ -192,9 +193,9 @@ pub(crate) mod unit_helpers {
         arch: poot_target::AmdArch,
         out: &std::path::Path,
     ) -> bool {
-        match compile(body, Target::AmdGcn(arch), out) {
+        match compile(body, CodegenTarget::AmdGcn(arch), out) {
             Ok(_) => true,
-            Err(poot_codegen::CompileError::ToolchainMissing { variable, .. }) => {
+            Err(poot_codegen::CodegenError::ToolchainMissing { variable, .. }) => {
                 eprintln!("POOT-SKIP poot-kernelgen: {test} (no AMD toolchain: {variable} unset)");
                 false
             }
@@ -220,6 +221,6 @@ pub(crate) mod unit_helpers {
         let dir = poot_test_util::ptx_stage_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join(format!("{}.ptx", body.name));
-        compile(body, Target::Nvptx, &out).unwrap_or_else(|e| panic!("{}: {e}", body.name));
+        compile(body, CodegenTarget::Nvptx, &out).unwrap_or_else(|e| panic!("{}: {e}", body.name));
     }
 }

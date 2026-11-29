@@ -14,7 +14,7 @@
 //! (Gemv rows) is left per-row; a site with no block the device can tile is left as it is, and the planner refuses
 //! its contractions by name.
 
-use super::{EditError, Eqn, Graph, HashMap, OpKind, Operand, Storage, ValueId, ValueMeta};
+use super::{Atom, EditError, Eqn, Graph, HashMap, OpKind, Storage, ValueId, ValueMeta};
 use poot_graph_ir::op::{ContractionRows, ExpertGrouping, ExpertRows};
 use poot_graph_ir::types::TensorType;
 use poot_kernelgen::{TiledRows, TiledShape};
@@ -70,8 +70,7 @@ pub(crate) fn group_expert_rows(
         let Some(position) = ids_position(&eqn.op) else {
             continue;
         };
-        let (Some(Operand::Value(ids)), Some(shape)) =
-            (eqn.inputs.get(position), candidate(g, eqn))
+        let (Some(Atom::Value(ids)), Some(shape)) = (eqn.inputs.get(position), candidate(g, eqn))
         else {
             continue;
         };
@@ -111,13 +110,13 @@ pub(crate) fn group_expert_rows(
             let position =
                 ids_position(&eqn.op).expect("a member is a per-row indexed contraction");
             eqn.op = grouped(&eqn.op, block);
-            eqn.inputs[position] = Operand::Value(group);
+            eqn.inputs[position] = Atom::Value(group);
         }
         groupings.push((
             first,
             Eqn {
                 op: OpKind::ExpertGroup { experts, block },
-                inputs: vec![Operand::Value(ids)],
+                inputs: vec![Atom::Value(ids)],
                 out: group,
                 layer: g.eqns()[first].layer,
             },

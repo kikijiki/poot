@@ -2,7 +2,7 @@ use poot_target::BufferStorage;
 /// Every failure the wgpu runtime reports: adapter and device setup, dispatch argument validation, and
 /// host transfers. Typed so a caller matches on the variant, never on message text.
 #[derive(Debug, thiserror::Error)]
-pub enum RuntimeError {
+pub enum WgpuError {
     /// A dispatch was given a [`poot_codegen::CompiledKernel`] compiled for a different backend
     /// (card 608): wgpu only ever dispatches a `SpirvVulkan` kernel.
     #[error(
@@ -60,7 +60,7 @@ pub enum RuntimeError {
         successful: u64,
     },
     /// wgpu reported the device lost (a driver error, a reset, or `destroy`). The context is poisoned
-    /// by this error; every later call is [`RuntimeError::Poisoned`].
+    /// by this error; every later call is [`WgpuError::Poisoned`].
     #[error("the wgpu device was lost: {reason}")]
     DeviceLost {
         /// The reason and message wgpu's device-lost callback delivered.

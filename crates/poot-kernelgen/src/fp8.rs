@@ -6,7 +6,7 @@ use poot_kernel_ir::{BinOp, Body, Fp8Format, Operand, Place, Rvalue, Ty};
 use poot_quant::format::FloatFormat;
 
 use crate::KernelGenError;
-use crate::data_movement::{Buf, Cfg, Storage, read_lane, write_packed_word};
+use crate::data_movement::{Buf, Cfg, LaneStorage, read_lane, write_packed_word};
 use crate::emit::select_u32;
 use crate::emit::{c32, copy};
 use crate::helpers::{elem, ld, local, slice_dtype};
@@ -47,7 +47,7 @@ pub fn e4m3fn_packed_to_f32(name: &str, logical_row_len: usize) -> Result<Body, 
             param: input,
             shape: vec![logical_row_len],
         };
-        let byte = read_lane(cfg, &Storage::BYTE_LANES, &packed, unit);
+        let byte = read_lane(cfg, &LaneStorage::BYTE_LANES, &packed, unit);
         let decoded = cfg.emit(|e| {
             let finite = emit_float_decode(e, FloatFormat::E4m3Fn, byte);
             let finite_bits = e.let_(

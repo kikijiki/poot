@@ -1,4 +1,4 @@
-//! Types shared by the planner: [`Plan`], [`PlanError`], [`CollectiveKind`], [`Dispatch`]. `Backend`
+//! Types shared by the planner: [`Plan`], [`PlanError`], [`Dispatch`]. `Backend`
 //! moved to `poot-target` (card 522 review): callers import it from there directly.
 //! Re-exported at the crate root.
 
@@ -113,24 +113,6 @@ pub enum PlanError {
         /// The scatter's output value.
         value: ValueId,
     },
-}
-
-/// Which cross-device operation a communication row carries (`multi_device`). A collective is a cut
-/// point between stage programs, never an equation a stage program plans. The first two variants mirror
-/// the graph nodes `OpKind::AllReduce{op,axis}` / `OpKind::AllGather{axis,world}`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum CollectiveKind {
-    /// `AllReduce{op}`: combine every rank's buffer with `op`; each rank ends with the full result in the same shape.
-    AllReduce,
-    /// `AllGather`: concatenate the per-rank shards along the collective's `axis`; each rank ends
-    /// holding the full gathered tensor.
-    AllGather,
-    /// One explicit ordered transfer from one device to exactly one other device, with no
-    /// reduction or concatenation.
-    PointToPoint,
-    /// An exchange of distinct per-pair payloads among a device group (e.g. MoE routed
-    /// expert dispatch/combine), with explicit per-device route counts supplied by the caller.
-    AllToAll,
 }
 
 /// One kernel launch of a [`Plan::Dispatches`] plan.

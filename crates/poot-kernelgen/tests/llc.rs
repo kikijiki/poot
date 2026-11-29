@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use poot_codegen::emit_llvm_ir;
-use poot_codegen::{Target, compile};
+use poot_codegen::{CodegenTarget, compile};
 use poot_kernel_ir::test_support::{
     e4m3fn_encode_kernel, gemv_loop_kernel, matmul_kernel, square_kernel, vadd_loop_kernel,
 };
 use poot_kernel_ir::{Ty, fixtures};
-use poot_kernelgen::{Layout, MovementOp, MovementRead, MovementSpec, Storage, UpdateIndex};
+use poot_kernelgen::{LaneStorage, Layout, MovementOp, MovementRead, MovementSpec, UpdateIndex};
 
 fn have(bin: &str) -> bool {
     Command::new(bin).arg("--version").output().is_ok()
@@ -36,14 +36,14 @@ fn add_lowers_to_spirv_and_ptx() {
         (square_kernel(), "square"),
         (matmul_kernel(2, 3, 4), "matmul"),
     ] {
-        for target in [Target::SpirvVulkan, Target::Nvptx] {
+        for target in [CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx] {
             let out = poot_codegen::artifact_path(&dir, name, target);
             let ir =
                 compile(&body, target, &out).unwrap_or_else(|e| panic!("{name} {target:?}: {e}"));
             let meta = std::fs::metadata(&out).unwrap();
             assert!(meta.len() > 0, "{name} {target:?}: empty artifact");
             // Sanity checks on the emitted PTX text.
-            if target == Target::Nvptx {
+            if target == CodegenTarget::Nvptx {
                 let ptx = std::fs::read_to_string(&out).unwrap();
                 assert!(
                     ptx.contains(".visible .entry"),
@@ -71,7 +71,7 @@ fn one_step_i32(
         &[poot_kernelgen::Layout::contiguous(&[4])],
         &poot_kernelgen::FusedKernel {
             leaf_tys: vec![poot_kernelgen::LeafTy::I32],
-            steps: vec![poot_kernelgen::FusedStep { op, inputs }],
+            steps: vec![poot_kernelgen::ScalarStep { op, inputs }],
             output: poot_kernelgen::FusedInput::Step(poot_kernelgen::StepId::new(0)),
         },
         None,
@@ -153,7 +153,7 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
                 &poot_kernelgen::FusedKernel {
                     leaf_tys: vec![poot_kernelgen::LeafTy::I32; 2],
                     steps: vec![
-                        poot_kernelgen::FusedStep {
+                        poot_kernelgen::ScalarStep {
                             op: poot_kernelgen::FusedScalarOp::Binary(
                                 poot_kernel_ir::BinOp::BitAnd,
                             ),
@@ -162,7 +162,7 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
                                 poot_kernelgen::FusedInput::LitI32(-1),
                             ],
                         },
-                        poot_kernelgen::FusedStep {
+                        poot_kernelgen::ScalarStep {
                             op: poot_kernelgen::FusedScalarOp::Unary(poot_kernel_ir::UnOp::Not),
                             inputs: vec![poot_kernelgen::FusedInput::Step(
                                 poot_kernelgen::StepId::new(0),
@@ -178,16 +178,16 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
             "xor i32",
         ),
     ];
-    let mut targets = vec![Target::SpirvVulkan, Target::Nvptx];
+    let mut targets = vec![CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx];
     if amd_toolchain_available() {
-        targets.push(Target::AmdGcn(poot_target::AmdArch::gfx1151()));
+        targets.push(CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()));
     }
     for (body, name, opcode) in bodies {
         for &target in &targets {
             let out = poot_codegen::artifact_path(&dir, name, target);
             let ir = compile(&body, target, &out)
                 .unwrap_or_else(|error| panic!("{name} {target:?}: {error}"));
-            let expected = if opcode == "urem i32" && target == Target::Nvptx {
+            let expected = if opcode == "urem i32" && target == CodegenTarget::Nvptx {
                 // NVPTX integer remainder lowers as `a - (a/b)*b` (see emit_binop's Rem workaround).
                 "udiv i32"
             } else {
@@ -211,7 +211,7 @@ fn exact_i32_arithmetic_lowers_without_float_conversion() {
 fn packed_movement(name: &str, out_shape: Vec<usize>, op: MovementOp) -> poot_kernel_ir::Body {
     poot_kernelgen::movement_body(
         name,
-        &MovementSpec::new(Storage::BYTE_LANES, out_shape, op),
+        &MovementSpec::new(LaneStorage::BYTE_LANES, out_shape, op),
         None,
     )
     .expect("a valid packed movement")
@@ -345,13 +345,13 @@ fn e4m3fn_software_conversion_lowers_on_all_gpu_targets() {
             "e4m3fn_scatter_update",
         ),
     ] {
-        for target in [Target::SpirvVulkan, Target::Nvptx] {
+        for target in [CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx] {
             let out = poot_codegen::artifact_path(&dir, name, target);
             compile(&body, target, &out).unwrap_or_else(|e| panic!("{name} {target:?}: {e}"));
             assert!(std::fs::metadata(&out).unwrap().len() > 0);
         }
         if amd_toolchain_available() {
-            let target = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+            let target = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
             let out = poot_codegen::artifact_path(&dir, name, target);
             compile(&body, target, &out).unwrap_or_else(|e| panic!("{name} {target:?}: {e}"));
             assert!(std::fs::metadata(&out).unwrap().len() > 0);
@@ -376,7 +376,7 @@ fn concurrent_same_body_compiles_do_not_corrupt_the_shared_artifact() {
     }
     let dir = out_dir("race");
     // One content-addressed output path shared by every thread (the tensor-parallel collision shape).
-    let out = poot_codegen::artifact_path(&dir, "add_race", Target::SpirvVulkan);
+    let out = poot_codegen::artifact_path(&dir, "add_race", CodegenTarget::SpirvVulkan);
     let out = std::sync::Arc::new(out);
     // matmul lowers to more IR than `add`, widening the race window.
     const THREADS: usize = 16;
@@ -385,7 +385,7 @@ fn concurrent_same_body_compiles_do_not_corrupt_the_shared_artifact() {
             let out = out.clone();
             std::thread::spawn(move || {
                 let body = matmul_kernel(2, 3, 4);
-                compile(&body, Target::SpirvVulkan, &out).map(|_| ())
+                compile(&body, CodegenTarget::SpirvVulkan, &out).map(|_| ())
             })
         })
         .collect();
@@ -429,8 +429,8 @@ fn concurrent_same_body_compiles_do_not_corrupt_the_shared_artifact() {
 fn assert_lowers_to_aie2p(body: &poot_kernel_ir::Body, symbol: &str) {
     let dir = PathBuf::from(std::env::var("HOME").unwrap()).join(".cache/poot-codegen-test/aie");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, symbol, Target::AieCore);
-    let ir = compile(body, Target::AieCore, &out)
+    let out = poot_codegen::artifact_path(&dir, symbol, CodegenTarget::AieCore);
+    let ir = compile(body, CodegenTarget::AieCore, &out)
         .unwrap_or_else(|e| panic!("AIE-core compile failed for {symbol}: {e}"));
     let bytes = std::fs::read(&out).unwrap();
     assert!(!bytes.is_empty(), "empty AIE object\n{ir}");
@@ -467,8 +467,8 @@ fn add_spirv_validates() {
         return;
     }
     let dir = out_dir("val");
-    let out = poot_codegen::artifact_path(&dir, "add", Target::SpirvVulkan);
-    compile(&fixtures::add_kernel(), Target::SpirvVulkan, &out).unwrap();
+    let out = poot_codegen::artifact_path(&dir, "add", CodegenTarget::SpirvVulkan);
+    compile(&fixtures::add_kernel(), CodegenTarget::SpirvVulkan, &out).unwrap();
     let v = Command::new("spirv-val")
         .arg("--target-env")
         .arg("vulkan1.3")
@@ -495,9 +495,9 @@ fn coopmat_tile_spirv_validates() {
         return;
     }
     let dir = out_dir("coopmat");
-    let out = poot_codegen::artifact_path(&dir, "wmma_coopmat_tile", Target::SpirvVulkan);
+    let out = poot_codegen::artifact_path(&dir, "wmma_coopmat_tile", CodegenTarget::SpirvVulkan);
     let body = poot_kernel_ir::test_support::wmma_tile("wmma_coopmat_tile");
-    compile(&body, Target::SpirvVulkan, &out).unwrap();
+    compile(&body, CodegenTarget::SpirvVulkan, &out).unwrap();
     let v = Command::new("spirv-val")
         .arg("--target-env")
         .arg("vulkan1.3")
@@ -581,9 +581,9 @@ fn matrix_work_under_a_lane_varying_branch_is_refused_before_codegen() {
     use poot_kernel_ir::VerifyErrorKind;
     let body = wmma_tile_behind_lane_bound(16);
     for target in [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(poot_target::AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
     ] {
         let Err(EmitError::InvalidBody(error)) = emit_llvm_ir(&body, target) else {
             panic!("{target:?}: a body splitting a subgroup must be refused as invalid");
@@ -620,9 +620,9 @@ fn swapped_matrix_operands_are_refused_before_codegen() {
     // `a` now names the B fragment: it is the first operand the verifier checks.
     let offending = *mma.0;
     for target in [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(poot_target::AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
     ] {
         let Err(EmitError::InvalidBody(error)) = emit_llvm_ir(&body, target) else {
             panic!("{target:?}: swapped A/B operands must be refused as an invalid body");
@@ -652,8 +652,13 @@ fn whole_subgroup_selection_lowers_to_valid_spirv() {
         return;
     }
     let dir = out_dir("coopmat-warp-select");
-    let out = poot_codegen::artifact_path(&dir, "coopmat_warp_select", Target::SpirvVulkan);
-    compile(&wmma_tile_behind_lane_bound(32), Target::SpirvVulkan, &out).unwrap();
+    let out = poot_codegen::artifact_path(&dir, "coopmat_warp_select", CodegenTarget::SpirvVulkan);
+    compile(
+        &wmma_tile_behind_lane_bound(32),
+        CodegenTarget::SpirvVulkan,
+        &out,
+    )
+    .unwrap();
     let v = Command::new("spirv-val")
         .arg("--target-env")
         .arg("vulkan1.3")
@@ -763,13 +768,13 @@ fn generated_pointwise_and_batched_tiled_bodies_lower_on_every_gpu_target() {
         ("tiled_batched", batched_tiled(), true),
     ];
     let dir = out_dir("pointwise-lowers");
-    let mut targets = vec![Target::SpirvVulkan, Target::Nvptx];
+    let mut targets = vec![CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx];
     if amd_toolchain_available() {
-        targets.push(Target::AmdGcn(poot_target::AmdArch::gfx1151()));
+        targets.push(CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()));
     }
     for (name, body, on_spirv) in &bodies {
         for &target in &targets {
-            if target == Target::SpirvVulkan && !on_spirv {
+            if target == CodegenTarget::SpirvVulkan && !on_spirv {
                 continue;
             }
             let out = poot_codegen::artifact_path(&dir, name, target);
@@ -783,7 +788,7 @@ fn generated_pointwise_and_batched_tiled_bodies_lower_on_every_gpu_target() {
     }
 }
 
-/// Whether an AMDGPU-capable toolchain is available. `compile()` for `Target::AmdGcn` needs a runnable
+/// Whether an AMDGPU-capable toolchain is available. `compile()` for `CodegenTarget::AmdGcn` needs a runnable
 /// `$POOT_AMD_CLANG` (the AMD-flavored clang that adds the HSA load headers) and has no fallback.
 fn amd_toolchain_available() -> bool {
     std::env::var("POOT_AMD_CLANG")
@@ -802,7 +807,7 @@ fn add_lowers_to_amdgpu() {
         poot_test_util::skip_report("poot-kernelgen", &"no AMD toolchain");
         return;
     }
-    let target = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     let dir = out_dir("amdgpu");
     let out = poot_codegen::artifact_path(&dir, "add", target);
     let ir = compile(&fixtures::add_kernel(), target, &out)
@@ -853,7 +858,7 @@ fn fence_lowers_to_amdgpu_both_scopes() {
         poot_test_util::skip_report("poot-kernelgen", &"no AMD toolchain");
         return;
     }
-    let target = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     let dir = out_dir("amdgpu-fence");
     for (name, body) in [
         (
@@ -888,7 +893,7 @@ fn second_amd_target_follows_mach() {
         poot_test_util::skip_report("poot-kernelgen", &"no AMD toolchain");
         return;
     }
-    let target = Target::AmdGcn(poot_target::AmdArch::new("gfx1100", 32));
+    let target = CodegenTarget::AmdGcn(poot_target::AmdArch::new("gfx1100", 32));
     let dir = out_dir("amdgpu-gfx1100");
     let out = poot_codegen::artifact_path(&dir, "add", target);
     let ir = compile(&fixtures::add_kernel(), target, &out)
@@ -911,13 +916,13 @@ fn second_amd_target_follows_mach() {
 }
 
 /// Card 145 follow-on (spec 130 FR-004): a Bf16 fragment tile lowers to the RDNA3 bf16 WMMA intrinsic for
-/// `Target::AmdGcn(gfx1151)`. `emit_llvm_ir` is pure Rust (no llc, no GPU), so this always runs. It guards
+/// `CodegenTarget::AmdGcn(gfx1151)`. `emit_llvm_ir` is pure Rust (no llc, no GPU), so this always runs. It guards
 /// that a Bf16 fragment codegens the intrinsic, not an unresolved extern. With the AMD toolchain present it
 /// also lowers the IR through llc to an HSACO; otherwise it skips only that half.
 #[test]
 fn amd_wmma_bf16_tile_lowers_to_the_bf16_intrinsic() {
     use poot_target::AmdArch;
-    let target = Target::AmdGcn(AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
     let body = poot_kernel_ir::test_support::wmma_tile_of("k", poot_kernel_ir::WmmaDtype::Bf16);
     let ir = emit_llvm_ir(&body, target).expect("emit AMD WMMA IR");
     // The RDNA3 WMMA 16x16x16 bf16-in/f32-accumulate intrinsic (emit.rs `emit_wmma_mma_amdgcn`).

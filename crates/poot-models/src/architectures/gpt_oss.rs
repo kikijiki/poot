@@ -5,7 +5,7 @@
 use poot_quant::weights::WeightStore;
 use poot_weights::{ExpertProj, WeightMap};
 
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::ffn::Glu;
 use crate::components::moe::{GateUpForm, MoeParams, Orientation};
 use crate::components::router::{RouterBias, RouterKind};
@@ -35,9 +35,9 @@ const SPEC: DenseSpec = DenseSpec {
     eos: None,
 };
 
-const EXPERTS: Field = Field::new("num_local_experts", "gpt-oss.expert_count");
-const TOP_K: Field = Field::new("num_experts_per_tok", "gpt-oss.expert_used_count");
-const WINDOW: Field = Field::new("sliding_window", "gpt-oss.attention.sliding_window");
+const EXPERTS: ConfigField = ConfigField::new("num_local_experts", "gpt-oss.expert_count");
+const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "gpt-oss.expert_used_count");
+const WINDOW: ConfigField = ConfigField::new("sliding_window", "gpt-oss.attention.sliding_window");
 
 /// `GptOssExperts._apply_gate`'s hardcoded sigmoid-gate rescale; not a config field.
 const GLU_ALPHA: f32 = 1.702;
@@ -108,7 +108,7 @@ impl StandardFamily for GptOss {
         let fields = Fields::new(raw, FAMILY);
         let dims = DenseDims::read(&fields, &SPEC)?;
         // Every gpt-oss projection has a bias; a config that says otherwise describes another model.
-        if !fields.flag(Field::hf("attention_bias"), true)? {
+        if !fields.flag(ConfigField::hf("attention_bias"), true)? {
             return Err(fields.error("attention_bias", ConfigReason::Unsupported));
         }
         let param = |e: crate::components::standard::ParamError| e.for_family(FAMILY);
@@ -124,7 +124,7 @@ impl StandardFamily for GptOss {
                 .map_err(|_| fields.error(fields.key(WINDOW), ConfigReason::WrongType))?,
         };
         let sliding_attention = full.with_window(window).map_err(param)?;
-        let limit = fields.float(Field::hf("swiglu_limit"), DEFAULT_GLU_LIMIT)?;
+        let limit = fields.float(ConfigField::hf("swiglu_limit"), DEFAULT_GLU_LIMIT)?;
         let moe = MoeParams::new(
             FAMILY,
             dims.width,

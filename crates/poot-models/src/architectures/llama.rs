@@ -10,7 +10,7 @@
 use poot_quant::weights::WeightStore;
 use poot_weights::{ExpertProj, WeightMap};
 
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::moe::MoeParams;
 use crate::components::rope::{GGUF_ROPE_FREQS, rope_freq_factors};
 use crate::components::router::RouterKind;
@@ -99,8 +99,8 @@ const GGUF_MOE: MoeNames = MoeNames {
     ],
 };
 
-const EXPERTS: Field = Field::new("num_local_experts", "llama.expert_count");
-const TOP_K: Field = Field::new("num_experts_per_tok", "llama.expert_used_count");
+const EXPERTS: ConfigField = ConfigField::new("num_local_experts", "llama.expert_count");
+const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "llama.expert_used_count");
 
 /// Which instruct dialect a llama-architecture checkpoint speaks: the chat format it falls back to and
 /// the tool-call markup it emits go together.
@@ -144,12 +144,12 @@ impl StandardFamily for Llama {
         let dims = DenseDims::read(&fields, &SPEC)?;
         // `attention_bias` biases the output projection too, which no weight role carries yet.
         for unsupported in ["attention_bias", "mlp_bias"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
         let mut attention = dims.attention(&fields, &SPEC, false)?;
-        if let Some(window) = fields.opt_u64(Field::hf("sliding_window"))? {
+        if let Some(window) = fields.opt_u64(ConfigField::hf("sliding_window"))? {
             let window = usize::try_from(window)
                 .map_err(|_| fields.error("sliding_window", ConfigReason::WrongType))?;
             attention = attention

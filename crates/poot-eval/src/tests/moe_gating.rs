@@ -4,7 +4,7 @@ use crate::{EvalOptions, Value, eval};
 use poot_blocks::moe::top_k_gate;
 use poot_graph_ir::ValueId;
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp};
+use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
 use poot_graph_ir::types::TensorType;
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
@@ -38,12 +38,20 @@ fn arg_top_k_matches_per_row_rank_inversion() {
         .unwrap();
     let qsrc = br.reshape(lg, vec![l, 1, e]).unwrap();
     let q = br.broadcast(qsrc, vec![l, e, e]).unwrap();
-    let ge = br.binary(BinOp::Ge, p, q).unwrap();
+    let ge = br.binary(ElementwiseBinOp::Ge, p, q).unwrap();
     let gt = br
-        .binary_scalar(BinOp::Mul, ge, poot_graph_ir::types::Scalar::F32(-1.0))
+        .binary_scalar(
+            ElementwiseBinOp::Mul,
+            ge,
+            poot_graph_ir::types::Scalar::F32(-1.0),
+        )
         .unwrap();
     let gt = br
-        .binary_scalar(BinOp::Add, gt, poot_graph_ir::types::Scalar::F32(1.0))
+        .binary_scalar(
+            ElementwiseBinOp::Add,
+            gt,
+            poot_graph_ir::types::Scalar::F32(1.0),
+        )
         .unwrap();
     let rank = br.reduce(RedOp::Sum, gt, 2, false).unwrap(); // [L, E]
     let lgi = lg.id();
@@ -132,7 +140,7 @@ fn ge_indicator_with_broadcast() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![3])).unwrap();
-    let g = b.binary(BinOp::Ge, x, y).unwrap();
+    let g = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
     let (xi, yi) = (x.id(), y.id());
     let g = b.finish(g).unwrap();
 
@@ -228,7 +236,7 @@ fn top_k_gate_composition_matches_sort_reference() {
 fn moe_matches_reference() {
     // A tiny MoE (E=3, top_k=2, hidden=2, inter=2) on one token vs an independent reference. Tests the dense form directly
     // (`moe` dispatches L=1 to the sparse path, covered by moe_sparse_matches_dense).
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_dense};
     let (e, k, h, i, l) = (3usize, 2usize, 2usize, 2usize, 1usize);
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![1, l, h])).unwrap();
@@ -240,7 +248,7 @@ fn moe_matches_reference() {
     let out = moe_dense(
         &b,
         x,
-        MoeWeights {
+        MoeTensors {
             router_w: router,
             w_in,
             w_out,
@@ -316,7 +324,7 @@ fn moe_matches_reference() {
 fn moe_sparse_matches_dense() {
     // card 034 slice 2: the sparse decode MoE (only the k selected experts) must match the dense `moe` (all E experts,
     // zero outside the top-k) for one token. Distinct router logits; ties are covered by the deterministic table below.
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_dense, moe_sparse};
     let (e, k, h, i) = (5usize, 2usize, 4usize, 3usize);
     // shared weights, bound by const name into both graphs.
     let mut data: HashMap<String, Vec<f32>> = HashMap::new();
@@ -353,7 +361,7 @@ fn moe_sparse_matches_dense() {
     let dense_out = moe_dense(
         &bd,
         xd,
-        MoeWeights {
+        MoeTensors {
             router_w: rd,
             w_in: wid,
             w_out: wod,
@@ -384,7 +392,7 @@ fn moe_sparse_matches_dense() {
     let sparse_out = moe_sparse(
         &bs,
         xs,
-        MoeWeights {
+        MoeTensors {
             router_w: rs,
             w_in: wis,
             w_out: wos,
@@ -413,7 +421,7 @@ fn moe_grouped_matches_dense() {
     // the dense `moe` for L>1 tokens, as `moe_sparse_matches_dense` does for L=1. E=8, k=2, L=4 exercises the leading-dim
     // batching (rank[L,E], ArgTopK[L,k], gate-selection one-hot, flatten to M=L*k). Distinct router logits; the
     // deterministic table below covers tied routes.
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_grouped};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_dense, moe_grouped};
     use poot_graph_ir::op::OpKind;
     let (l, e, k, h, i) = (4usize, 8usize, 2usize, 4usize, 3usize);
 
@@ -452,7 +460,7 @@ fn moe_grouped_matches_dense() {
     let dense_out = moe_dense(
         &bd,
         xd,
-        MoeWeights {
+        MoeTensors {
             router_w: rd,
             w_in: wid,
             w_out: wod,
@@ -483,7 +491,7 @@ fn moe_grouped_matches_dense() {
     let grouped_out = moe_grouped(
         &bg,
         xg,
-        MoeWeights {
+        MoeTensors {
             router_w: rg,
             w_in: wig,
             w_out: wog,
@@ -511,7 +519,7 @@ fn moe_grouped_matches_dense() {
     for eqn in gg.eqns() {
         if matches!(eqn.op, OpKind::IndexedMatMul { .. }) {
             let x_id = match eqn.inputs[0] {
-                poot_graph_ir::Operand::Value(id) => id,
+                poot_graph_ir::Atom::Value(id) => id,
                 _ => panic!("IndexedMatMul's x operand must be a value"),
             };
             let m = gg.aval(x_id).shape[0];
@@ -533,7 +541,7 @@ enum RouteKind {
 }
 
 fn eval_tied_route(route: RouteKind, scores: &[f32], k: usize, w_in: &[f32], w_out: &[f32]) -> f32 {
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_grouped, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_dense, moe_grouped, moe_sparse};
 
     let e = scores.len();
     let b = Builder::for_tests();
@@ -561,7 +569,7 @@ fn eval_tied_route(route: RouteKind, scores: &[f32], k: usize, w_in: &[f32], w_o
         RouteKind::Dense => moe_dense(
             &b,
             x,
-            MoeWeights {
+            MoeTensors {
                 router_w: router,
                 w_in: wi,
                 w_out: wo,
@@ -576,7 +584,7 @@ fn eval_tied_route(route: RouteKind, scores: &[f32], k: usize, w_in: &[f32], w_o
         RouteKind::Sparse => moe_sparse(
             &b,
             x,
-            MoeWeights {
+            MoeTensors {
                 router_w: router,
                 w_in: wi,
                 w_out: wo,
@@ -591,7 +599,7 @@ fn eval_tied_route(route: RouteKind, scores: &[f32], k: usize, w_in: &[f32], w_o
         RouteKind::Grouped => moe_grouped(
             &b,
             x,
-            MoeWeights {
+            MoeTensors {
                 router_w: router,
                 w_in: wi,
                 w_out: wo,

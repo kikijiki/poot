@@ -22,7 +22,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use poot_eval::{EvalOptions, Value, eval, materialize_dense};
-use poot_executor_parity::token_step::Step;
+use poot_executor_parity::token_step::TokenStep;
 use poot_graph_ir::{PackedSourceName, Storage, ValueId};
 use poot_graph_plan::{WeightFormats, bind_packed_weights};
 use poot_models::model::{LogitRows, StepShape, StepSpec};
@@ -302,7 +302,7 @@ pub(super) fn oracle_inputs(
                 }
             }
             Storage::State => HostTensor::zeros_of(meta.aval.dtype, meta.aval.shape.clone()).into(),
-            Storage::Computed(c) => c.tensor().into(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact").into(),
             Storage::Slot(_) => continue,
             Storage::Device => unreachable!("a graph input is never a device intermediate"),
         };
@@ -315,7 +315,7 @@ pub(super) fn oracle_inputs(
 /// The step slots of `ids` as values, by the graph input each fills: what changes between two windows over
 /// the same graph, so a caller keeps the weights of [`oracle_inputs`] and replaces only these.
 pub(super) fn slot_inputs(graph: &poot_graph_ir::Graph, ids: &[i32]) -> Vec<(ValueId, Value)> {
-    let step = Step::new(ids, 0);
+    let step = TokenStep::new(ids, 0);
     let slots = step.slots();
     graph
         .inputs()

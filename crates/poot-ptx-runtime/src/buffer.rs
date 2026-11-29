@@ -8,7 +8,7 @@ use super::error::PtxError;
 use super::owner::PtxOwner;
 
 /// A device-resident native buffer. Cloning shares the underlying allocation (`Arc`-backed, like the wgpu
-/// `DeviceBuffer`, R471-010); used for reshape (which aliases its input) and for carrying KV state across
+/// `WgpuBuffer`, R471-010); used for reshape (which aliases its input) and for carrying KV state across
 /// steps. The allocation frees once the last clone drops (best-effort, on a thread where the owning
 /// context can be made current). A `PtxBuffer` (and the [`PtxOwner`] it keeps alive) is `Send`: it may be
 /// built on one thread and moved to another before use, as long as the new thread makes the context

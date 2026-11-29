@@ -36,7 +36,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use poot_executor::{EntryId, ExecutableId, Executor, StateScope};
-use poot_executor_parity::token_step::Step;
+use poot_executor_parity::token_step::TokenStep;
 use poot_graph_ir::Graph;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, WeightFormats, bind_packed_weights,
@@ -509,7 +509,7 @@ impl TeacherForced {
         self.exec
             .reset_state(self.exe, StateScope::All)
             .expect("reset the carried state");
-        let step = Step::new(window, 0);
+        let step = TokenStep::new(window, 0);
         let out = self
             .exec
             .step(self.exe, entry, &step.inputs(), &mut poot_executor::NoSync)

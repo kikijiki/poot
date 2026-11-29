@@ -137,7 +137,7 @@ impl BufferPlan {
     /// The arena slot backing `value`'s own buffer, or `None` when `value` has no local allocation at
     /// all (a graph input, a state-donated output, or a value that never leaves its region). An `Alias`/`View` output is never a key here: it shares its root's `Loc` directly, so
     /// a caller that already resolves aliases before asking (as `crate::compile`'s one production
-    /// consumer, `poot_executor::Engine::load_entry`, does) never needs this module to resolve them
+    /// consumer, `EntryLoader::load_entry`, does) never needs this module to resolve them
     /// again.
     pub fn slot(&self, value: ValueId) -> Option<ArenaSlotId> {
         self.assignment.get(&BufferKey::Value(value)).copied()
@@ -255,7 +255,7 @@ pub(crate) fn plan_buffers(
                 store_of.insert(key, decl.storage());
             }
         }
-        // Donated in place: `Engine::load_entry`'s `out_loc` writes this output
+        // Donated in place: `EntryLoader::load_entry`'s `out_loc` writes this output
         // straight into the paired state buffer, never a local allocation - no slot to assign.
         if state_commit.inplace.contains_key(&eqn.out) {
             continue;

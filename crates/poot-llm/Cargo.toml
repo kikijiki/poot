@@ -35,8 +35,7 @@ clap = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
-# Production code (`components/exact_partition.rs`) builds Card 360 placement/communication rows, so this
-# is a regular dependency.
+# The driver compiles every program through `compile_staged` and places it over a target set.
 poot-graph-plan.workspace = true
 # The checkpoint's weights as stored (ADR-0103): a `poot_quant::weights::WeightStore`, never a widened f32 decode.
 poot-quant.workspace = true

@@ -9,7 +9,7 @@
 use poot_quant::weights::WeightStore;
 use poot_weights::{ExpertProj, WeightMap};
 
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::moe::{GateUpForm, MoeParams};
 use crate::components::router::RouterKind;
 use crate::components::standard::{LayerParams, StackParams};
@@ -34,12 +34,12 @@ pub(crate) const ENTRY: FamilyEntry = entry::<Granite>();
 #[derive(Clone, Copy)]
 struct Keys {
     spec: DenseSpec,
-    embedding: Field,
-    attention: Field,
-    residual: Field,
-    logits: Field,
-    experts: Field,
-    top_k: Field,
+    embedding: ConfigField,
+    attention: ConfigField,
+    residual: ConfigField,
+    logits: ConfigField,
+    experts: ConfigField,
+    top_k: ConfigField,
 }
 
 macro_rules! granite_keys {
@@ -53,12 +53,12 @@ macro_rules! granite_keys {
                 eps: 1e-6,
                 eos: Some(2),
             },
-            embedding: Field::new("embedding_multiplier", concat!($arch, ".embedding_scale")),
-            attention: Field::new("attention_multiplier", concat!($arch, ".attention.scale")),
-            residual: Field::new("residual_multiplier", concat!($arch, ".residual_scale")),
-            logits: Field::new("logits_scaling", concat!($arch, ".logit_scale")),
-            experts: Field::new("num_local_experts", concat!($arch, ".expert_count")),
-            top_k: Field::new("num_experts_per_tok", concat!($arch, ".expert_used_count")),
+            embedding: ConfigField::new("embedding_multiplier", concat!($arch, ".embedding_scale")),
+            attention: ConfigField::new("attention_multiplier", concat!($arch, ".attention.scale")),
+            residual: ConfigField::new("residual_multiplier", concat!($arch, ".residual_scale")),
+            logits: ConfigField::new("logits_scaling", concat!($arch, ".logit_scale")),
+            experts: ConfigField::new("num_local_experts", concat!($arch, ".expert_count")),
+            top_k: ConfigField::new("num_experts_per_tok", concat!($arch, ".expert_used_count")),
         }
     };
 }
@@ -128,7 +128,7 @@ const GGUF_MOE: MoeNames = MoeNames {
 };
 
 /// A Granite scalar: HF's config class defaults it to 1; a GGUF must carry it.
-fn scalar(fields: &Fields<'_>, field: Field) -> Result<f32, ModelError> {
+fn scalar(fields: &Fields<'_>, field: ConfigField) -> Result<f32, ModelError> {
     match (fields.opt_f32(field)?, fields.raw()) {
         (Some(v), _) => Ok(v),
         (None, RawConfig::HfJson { .. }) => Ok(1.0),
@@ -153,13 +153,15 @@ impl StandardFamily for Granite {
         let keys = keys_of(raw);
         let dims = DenseDims::read(&fields, &keys.spec)?;
         for unsupported in ["attention_bias", "mlp_bias"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
         // GraniteConfig ties the head to the embedding unless told otherwise.
         let head_required = match raw {
-            RawConfig::HfJson { .. } => !fields.flag(Field::hf("tie_word_embeddings"), true)?,
+            RawConfig::HfJson { .. } => {
+                !fields.flag(ConfigField::hf("tie_word_embeddings"), true)?
+            }
             RawConfig::Gguf(_) => false,
         };
         let param = |e: crate::components::standard::ParamError| e.for_family(FAMILY);

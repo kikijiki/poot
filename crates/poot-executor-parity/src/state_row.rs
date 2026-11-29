@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use poot_eval::test_support::StepFixture;
 use poot_executor::{BindError, ExecError, Executor, NoSync, StateScope};
-use poot_graph_ir::{BinOp, Builder, Graph, Scalar, Slot, SlotKey, StateRole, TensorType};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, Graph, Scalar, Slot, SlotKey, StateRole, TensorType,
+};
 use poot_graph_plan::Target;
 use poot_quant::weights::WeightStore;
 use poot_tensor::{DType, HostTensor};
@@ -71,15 +73,17 @@ fn fixture(dtype: DType) -> Fixture {
         _ => Scalar::F32(1.0),
     };
     let current = b.gather(pool, 0, read).unwrap();
-    let next = b.binary(BinOp::Add, current, x).unwrap();
+    let next = b.binary(ElementwiseBinOp::Add, current, x).unwrap();
     let updated = b.scatter_update(pool, next, write).unwrap();
-    let counted = b.binary_scalar(BinOp::Add, counter, one).unwrap();
+    let counted = b
+        .binary_scalar(ElementwiseBinOp::Add, counter, one)
+        .unwrap();
     // The output is the state's own type: an I32 state is read back as I32 words (a cast of carried
     // words to F32 is not provable from the graph, POOT-726). The I32 result is still shifted down by
     // 2^24, so the rows show the small integers the model computes.
     let shown = match dtype {
         DType::I32 => b
-            .binary_scalar(BinOp::Sub, next, Scalar::I32(EXACT_BASE))
+            .binary_scalar(ElementwiseBinOp::Sub, next, Scalar::I32(EXACT_BASE))
             .unwrap(),
         _ => next,
     };

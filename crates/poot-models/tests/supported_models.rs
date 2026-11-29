@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use poot_graph_ir::{BinOp, Builder, Graph, TensorType, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, TensorType};
 use poot_graph_plan::{CompileError, CompileOptions, LegalizeError, NpuTarget, Target};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::registry::Registry;
@@ -700,8 +700,8 @@ fn xdna2_target() -> Target {
 
 #[derive(Clone, Copy)]
 enum PointwiseOp {
-    Unary(UnOp),
-    Binary(BinOp),
+    Unary(ElementwiseUnOp),
+    Binary(ElementwiseBinOp),
 }
 
 /// One F32 pointwise equation over one or two `[2, 4]` inputs.
@@ -723,19 +723,19 @@ fn pointwise_graph(op: PointwiseOp) -> Graph {
 /// `the_xdna2_table_agrees_with_the_npu_page`.
 fn npu_ops() -> [(&'static str, PointwiseOp); 13] {
     [
-        ("add", PointwiseOp::Binary(BinOp::Add)),
-        ("sub", PointwiseOp::Binary(BinOp::Sub)),
-        ("mul", PointwiseOp::Binary(BinOp::Mul)),
-        ("div", PointwiseOp::Binary(BinOp::Div)),
-        ("max", PointwiseOp::Binary(BinOp::Max)),
-        ("ge", PointwiseOp::Binary(BinOp::Ge)),
-        ("neg", PointwiseOp::Unary(UnOp::Neg)),
-        ("recip", PointwiseOp::Unary(UnOp::Recip)),
-        ("exp", PointwiseOp::Unary(UnOp::Exp)),
-        ("log", PointwiseOp::Unary(UnOp::Log)),
-        ("sqrt", PointwiseOp::Unary(UnOp::Sqrt)),
-        ("tanh", PointwiseOp::Unary(UnOp::Tanh)),
-        ("erf", PointwiseOp::Unary(UnOp::Erf)),
+        ("add", PointwiseOp::Binary(ElementwiseBinOp::Add)),
+        ("sub", PointwiseOp::Binary(ElementwiseBinOp::Sub)),
+        ("mul", PointwiseOp::Binary(ElementwiseBinOp::Mul)),
+        ("div", PointwiseOp::Binary(ElementwiseBinOp::Div)),
+        ("max", PointwiseOp::Binary(ElementwiseBinOp::Max)),
+        ("ge", PointwiseOp::Binary(ElementwiseBinOp::Ge)),
+        ("neg", PointwiseOp::Unary(ElementwiseUnOp::Neg)),
+        ("recip", PointwiseOp::Unary(ElementwiseUnOp::Recip)),
+        ("exp", PointwiseOp::Unary(ElementwiseUnOp::Exp)),
+        ("log", PointwiseOp::Unary(ElementwiseUnOp::Log)),
+        ("sqrt", PointwiseOp::Unary(ElementwiseUnOp::Sqrt)),
+        ("tanh", PointwiseOp::Unary(ElementwiseUnOp::Tanh)),
+        ("erf", PointwiseOp::Unary(ElementwiseUnOp::Erf)),
     ]
 }
 

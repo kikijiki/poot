@@ -74,7 +74,7 @@ pub struct DispatchTiming {
 /// (`Unknown`, never silently treated as a zero-duration measurement - Card 552 SC-004), or at least
 /// one of the two independent measures below is available.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct MeasuredDevice {
+pub struct MeasuredDeviceCoverage {
     /// Sum of each dispatch's own `[start, end)` device duration. Can exceed `device_span` under
     /// device-side concurrency (a backend with overlapping queues); never collapsed into one number
     /// with `device_span`, and never compared against host wall as if it were the critical path
@@ -90,25 +90,25 @@ pub enum DeviceCoverage {
     /// The device reported no timestamps for this step (or the backend cannot).
     #[default]
     Unknown,
-    /// At least one of the two device-time measures in [`MeasuredDevice`] is available.
-    Measured(MeasuredDevice),
+    /// At least one of the two device-time measures in [`MeasuredDeviceCoverage`] is available.
+    Measured(MeasuredDeviceCoverage),
 }
 
 /// Which build produced a timing record: the version of the `poot-profile` crate (the workspace version, shared by
 /// every poot crate; it is not a commit id) and the cargo profile it was compiled with. A report that names no
 /// build cannot say whether a debug binary produced its figures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BuildIdentity {
+pub struct ProfileBuild {
     /// The workspace version `poot-profile` was built at.
     pub version: &'static str,
     /// `debug` or `release`.
     pub profile: &'static str,
 }
 
-impl BuildIdentity {
+impl ProfileBuild {
     /// The identity of the build this crate was compiled into.
     pub const fn current() -> Self {
-        BuildIdentity {
+        ProfileBuild {
             version: env!("CARGO_PKG_VERSION"),
             profile: if cfg!(debug_assertions) {
                 "debug"
@@ -119,14 +119,48 @@ impl BuildIdentity {
     }
 }
 
-impl std::fmt::Display for BuildIdentity {
+impl std::fmt::Display for ProfileBuild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "poot-profile {} ({})", self.version, self.profile)
     }
 }
 
-/// One `step()` call's full timing record: identity (which entry), the host-wall partition, the device-time coverage, and (detailed mode only) the
-/// per-dispatch breakdown.
+/// What one stage of a step measured, for an executor that runs its stages on several devices. A
+/// stage's device time is on its own device's clock: durations compare across devices, instants do not,
+/// so a stage measure has a span only when the device alone reported one for exactly that stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageTiming {
+    /// The stage, as the program numbers it.
+    pub stage: u32,
+    /// The device that ran it, as the target set numbers it: its clock domain.
+    pub device: u32,
+    /// What that device measured of the stage.
+    pub time: DeviceCoverage,
+}
+
+impl StageTiming {
+    /// The step's device coverage from its stages: the sum of their durations when every stage has
+    /// one, `Unknown` when any stage was not measured (a partial sum would read as the whole step).
+    /// Never a span: the stages sit on clocks that do not compare.
+    fn combined(stages: &[StageTiming]) -> DeviceCoverage {
+        let mut sum = Some(Duration::ZERO);
+        for stage in stages {
+            let DeviceCoverage::Measured(measured) = stage.time else {
+                return DeviceCoverage::Unknown;
+            };
+            sum = sum
+                .zip(measured.sum_of_dispatch_durations)
+                .map(|(total, one)| total + one);
+        }
+        DeviceCoverage::Measured(MeasuredDeviceCoverage {
+            sum_of_dispatch_durations: sum,
+            device_span: None,
+        })
+    }
+}
+
+/// One `step()` call's full timing record: identity (which entry), the host-wall partition, the device-time coverage, the per-stage
+/// measures of a multi-device step, and (detailed mode only) the per-dispatch breakdown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StepTiming {
     /// Monotonic identity assigned by [`TimingSnapshot::record`]; never reused, never an index into
@@ -140,6 +174,9 @@ pub struct StepTiming {
     pub host: HostTiming,
     /// Device-time coverage of this step.
     pub device: DeviceCoverage,
+    /// What each stage measured, in stage order, for a step recorded by
+    /// [`TimingSnapshot::record_stages`]; empty for one recorded by [`TimingSnapshot::record`].
+    pub stages: Vec<StageTiming>,
     /// Per-dispatch detail, in dispatch order; empty unless the collecting `TimingOptions` requested
     /// detailed per-dispatch retention for this step.
     pub dispatches: Vec<DispatchTiming>,
@@ -171,7 +208,7 @@ impl EntryCounters {
         self.steps += 1;
         self.dispatches += step.dispatches.len() as u64;
         self.host.accumulate(step.host);
-        if let DeviceCoverage::Measured(MeasuredDevice {
+        if let DeviceCoverage::Measured(MeasuredDeviceCoverage {
             sum_of_dispatch_durations: Some(d),
             ..
         }) = step.device
@@ -220,7 +257,7 @@ fn entry_counters_for(map: &BTreeMap<u64, EntryCounters>, entry: u64) -> EntryCo
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimingSnapshot {
     target: TargetId,
-    build: BuildIdentity,
+    build: ProfileBuild,
     cumulative: BTreeMap<u64, EntryCounters>,
     retained: VecDeque<StepTiming>,
     retained_dispatch_count: usize,
@@ -236,7 +273,7 @@ impl TimingSnapshot {
     /// every window's detail).
     pub fn new(
         target: TargetId,
-        build: BuildIdentity,
+        build: ProfileBuild,
         max_retained_steps: usize,
         max_retained_dispatch_records: usize,
     ) -> Self {
@@ -264,6 +301,31 @@ impl TimingSnapshot {
         device: DeviceCoverage,
         dispatches: Vec<DispatchTiming>,
     ) -> u64 {
+        self.push(entry, host, device, Vec::new(), dispatches)
+    }
+
+    /// [`Self::record`] for a step whose stages ran on several devices: the step's device coverage is
+    /// the stages' ([`StageTiming`]: summed durations, no span across clocks), and the retained step
+    /// keeps each stage's own measure.
+    pub fn record_stages(
+        &mut self,
+        entry: u64,
+        host: HostTiming,
+        stages: Vec<StageTiming>,
+        dispatches: Vec<DispatchTiming>,
+    ) -> u64 {
+        let device = StageTiming::combined(&stages);
+        self.push(entry, host, device, stages, dispatches)
+    }
+
+    fn push(
+        &mut self,
+        entry: u64,
+        host: HostTiming,
+        device: DeviceCoverage,
+        stages: Vec<StageTiming>,
+        dispatches: Vec<DispatchTiming>,
+    ) -> u64 {
         let seq = self.next_seq;
         self.next_seq += 1;
         let perturbed = !dispatches.is_empty();
@@ -272,6 +334,7 @@ impl TimingSnapshot {
             entry,
             host,
             device,
+            stages,
             dispatches,
             perturbed,
         };
@@ -357,6 +420,15 @@ pub struct OpBucket {
     pub device: Option<Duration>,
 }
 
+/// One stage of one entry on one device, over a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageBucket {
+    /// Retained steps that ran the stage.
+    pub steps: u64,
+    /// The sum of the stage's measured durations on its device; `None` when no step measured it.
+    pub device: Option<Duration>,
+}
+
 /// The device-time side of a window: exact cumulative sums, plus a diagnostic span that is only
 /// ever present when every retained step in the window had its own measured span (never summed
 /// across concurrent/overlapping scopes as if it were one interval).
@@ -380,7 +452,7 @@ pub struct WindowReport {
     /// The target whose engine recorded the window.
     pub target: TargetId,
     /// The build that recorded it.
-    pub build: BuildIdentity,
+    pub build: ProfileBuild,
     /// The entry identities the window was built over, as passed to [`Report::window`].
     pub entries: Vec<u64>,
     /// Exact number of steps in the window, independent of how much detail is retained.
@@ -398,6 +470,9 @@ pub struct WindowReport {
     /// dispatch (its schedule and shape), so a family's rows show which shape its time goes to. Dispatches with
     /// no label are in `buckets` only.
     pub labelled: BTreeMap<(&'static str, String), OpBucket>,
+    /// The retained steps' per-stage measures, keyed by `(entry, stage, device)`; empty for steps that
+    /// ran on one device.
+    pub stages: BTreeMap<(u64, u32, u32), StageBucket>,
     /// Card 552: true when any retained step in this window changed submission grouping
     /// to collect its detail. A caller must not present this window's per-token device-time
     /// figures as unperturbed throughput evidence when this is set (a separate, unprofiled/
@@ -469,6 +544,16 @@ impl WindowReport {
             "per-dispatch detail coverage: {:?}\n",
             self.detail
         ));
+        for (&(entry, stage, device), bucket) in &self.stages {
+            let time = bucket
+                .device
+                .map(|d| format!("{:.3} ms", ms(d)))
+                .unwrap_or_else(|| "unknown".to_string());
+            out.push_str(&format!(
+                "entry {entry} stage {stage} on device {device}: {} step(s), device time {time}\n",
+                bucket.steps
+            ));
+        }
         if !self.buckets.is_empty() {
             out.push_str(&format!(
                 "{:<20} {:>10} {:>14}\n",
@@ -580,9 +665,23 @@ impl Report {
         let mut span_sum: Option<Duration> = None;
         let mut span_complete = detail.is_complete() && !in_window.is_empty();
         let perturbed = in_window.iter().any(|s| s.perturbed);
+        let mut stages: BTreeMap<(u64, u32, u32), StageBucket> = BTreeMap::new();
         for step in &in_window {
+            for stage in &step.stages {
+                let bucket = stages
+                    .entry((step.entry, stage.stage, stage.device))
+                    .or_default();
+                bucket.steps += 1;
+                if let DeviceCoverage::Measured(MeasuredDeviceCoverage {
+                    sum_of_dispatch_durations: Some(duration),
+                    ..
+                }) = stage.time
+                {
+                    bucket.device = Some(bucket.device.unwrap_or_default() + duration);
+                }
+            }
             match step.device {
-                DeviceCoverage::Measured(MeasuredDevice {
+                DeviceCoverage::Measured(MeasuredDeviceCoverage {
                     device_span: Some(span),
                     ..
                 }) => span_sum = Some(span_sum.unwrap_or_default() + span),
@@ -617,6 +716,7 @@ impl Report {
             detail,
             buckets,
             labelled,
+            stages,
             perturbed,
         }
     }
@@ -630,7 +730,7 @@ mod tests {
     fn snapshot(max_retained_steps: usize, max_retained_dispatch_records: usize) -> TimingSnapshot {
         TimingSnapshot::new(
             TargetId::Gpu(poot_target::Backend::SpirvVulkan),
-            BuildIdentity::current(),
+            ProfileBuild::current(),
             max_retained_steps,
             max_retained_dispatch_records,
         )
@@ -653,7 +753,7 @@ mod tests {
         snap.record(
             1,
             host(3, 5, 10),
-            DeviceCoverage::Measured(MeasuredDevice {
+            DeviceCoverage::Measured(MeasuredDeviceCoverage {
                 sum_of_dispatch_durations: Some(Duration::from_millis(50)),
                 device_span: Some(Duration::from_millis(9)),
             }),
@@ -821,7 +921,7 @@ mod tests {
         snap.record(
             1,
             host(1, 1, 2),
-            DeviceCoverage::Measured(MeasuredDevice {
+            DeviceCoverage::Measured(MeasuredDeviceCoverage {
                 sum_of_dispatch_durations: Some(Duration::from_micros(5)),
                 device_span: Some(Duration::from_micros(5)),
             }),

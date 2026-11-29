@@ -14,7 +14,7 @@ use poot_tensor::DType;
 use std::collections::HashMap;
 
 use poot_graph_ir::op::{ContractionHead, OpKind};
-use poot_graph_ir::{Eqn, Graph, Operand, TensorType, ValueId, ValueMeta, ValueTable};
+use poot_graph_ir::{Atom, Eqn, Graph, TensorType, ValueId, ValueMeta, ValueTable};
 use poot_kernelgen as kg;
 use poot_target::{Backend, DeviceCaps, Queried, SubgroupSupport};
 
@@ -24,15 +24,15 @@ use crate::{Capability, PlanError};
 use poot_kernelgen::KernelRequest;
 
 /// The codegen capability query for the target (card 522, R468-014). `Backend`'s `AmdGcn` payload already
-/// carries the same `AmdArch` `poot_codegen::Target::AmdGcn` takes, so the conversion is a bare re-tag, not
+/// carries the same `AmdArch` `poot_codegen::CodegenTarget::AmdGcn` takes, so the conversion is a bare re-tag, not
 /// a new dependency.
-fn codegen_capability(target: poot_codegen::Target) -> poot_codegen::Capability {
+fn codegen_capability(target: poot_codegen::CodegenTarget) -> poot_codegen::CodegenSupport {
     poot_codegen::capability(target)
 }
 
 /// The activation read a [`kg::Schedule::Gemv`] of `unroll`-element runs over activation rows of `k` values takes on
 /// `backend` (POOT-1405). [`kg::GemvActivation::Vec4`] when the target's codegen reads one param both in aligned groups
-/// and element by element ([`poot_codegen::Capability::mixed_vector_reads`]) and every full run starts on a group: row
+/// and element by element ([`poot_codegen::CodegenSupport::mixed_vector_reads`]) and every full run starts on a group: row
 /// `b` starts at element `b * k` and a full run at a multiple of `unroll` inside it, so `k` and `unroll` both multiples
 /// of four put every full run on a 16-byte boundary of a buffer the executor binds 16-byte aligned (the binding
 /// contract in `poot-executor`). Else [`kg::GemvActivation::Scalar`]. Both read the same values into the same products
@@ -52,8 +52,8 @@ pub fn value_ids(eqn: &Eqn) -> Vec<ValueId> {
     eqn.inputs
         .iter()
         .filter_map(|o| match o {
-            Operand::Value(v) => Some(*v),
-            Operand::Lit(_) => None,
+            Atom::Value(v) => Some(*v),
+            Atom::Lit(_) => None,
         })
         .collect()
 }
@@ -364,7 +364,7 @@ pub(crate) fn view_source_shape(g: GraphTables<'_>, views: &Views, value: ValueI
 /// offset ([`commit_reads`]), so a window of a larger value is a view and plans no slice dispatch.
 pub fn compute_views(g: &Graph, target: &Target) -> Views {
     // A target that compiles no kernel bodies (a VPU) has no strided-view bodies to read a view through.
-    let strided = poot_codegen::Target::try_from(target.id())
+    let strided = poot_codegen::CodegenTarget::try_from(target.id())
         .is_ok_and(|target| codegen_capability(target).strided_views);
     let Some(align) = binding_alignment(target).filter(|_| strided) else {
         return Views::new();
@@ -397,7 +397,7 @@ fn readers(g: GraphTables<'_>) -> HashMap<ValueId, Vec<(usize, usize)>> {
     let mut out: HashMap<ValueId, Vec<(usize, usize)>> = HashMap::new();
     for (i, eqn) in g.eqns.iter().enumerate() {
         for (position, operand) in eqn.inputs.iter().enumerate() {
-            if let Operand::Value(v) = operand {
+            if let Atom::Value(v) = operand {
                 out.entry(*v).or_default().push((i, position));
             }
         }
@@ -559,7 +559,7 @@ pub(crate) fn check_operand_layouts(
     };
     for eqn in g.eqns {
         for (position, operand) in eqn.inputs.iter().enumerate() {
-            let Operand::Value(value) = operand else {
+            let Atom::Value(value) = operand else {
                 continue;
             };
             let Some(view) = views.get(value) else {
@@ -719,7 +719,7 @@ pub(crate) const SCATTER_UPDATE_WG: usize = 64;
 pub(crate) fn scatter_update_plan(
     site: Site<'_>,
     backend: Backend,
-    storage: &kg::Storage,
+    storage: &kg::LaneStorage,
     written: Option<&poot_kernel_ir::Ty>,
     out_shape: &[usize],
     src_shape: Vec<usize>,
@@ -1526,7 +1526,7 @@ pub(crate) fn view_source(g: GraphTables<'_>, views: &Views, mut value: ValueId)
 /// E4M3FN word rather than a logical element.
 fn movement_units(g: GraphTables<'_>, eqn: &Eqn, out_shape: &[usize], out_numel: usize) -> usize {
     if g.aval(eqn.out).dtype == DType::E4M3FN {
-        kg::Storage::BYTE_LANES.units(out_shape)
+        kg::LaneStorage::BYTE_LANES.units(out_shape)
     } else {
         out_numel
     }
@@ -1558,7 +1558,7 @@ pub(crate) fn is_elementwise_2d_in(
             let ids = value_ids(eqn);
             let src_shape = &g.aval(ids[1]).shape;
             let units = if g.aval(eqn.out).dtype == DType::E4M3FN {
-                kg::Storage::BYTE_LANES.units(src_shape)
+                kg::LaneStorage::BYTE_LANES.units(src_shape)
             } else {
                 src_shape.iter().product()
             };
@@ -1586,7 +1586,7 @@ pub(crate) fn is_elementwise_2d_in(
 
 /// The `M` (activation rows per block) a `PackedContraction` equation's own shapes imply: `numel/k`
 /// for a dense (`blocks == 1`) contraction, else `activation_shape[1]` (`OpKind::PackedContraction`'s
-/// own rank-3 `[blocks, M, K]` shape, `op.rs`'s `infer`), which `packed_dequant::try_plan_contraction`'s
+/// own rank-3 `[blocks, M, K]` shape, `op/infer.rs`'s `infer`), which `packed_dequant::try_plan_contraction`'s
 /// schedule choice reads. The launch it plans is never widened, by its request type
 /// ([`poot_kernelgen::LaunchOwnership::OwnsLaunch`], Card 727), not by re-deriving this shape.
 pub(crate) fn packed_contraction_m_per_block(

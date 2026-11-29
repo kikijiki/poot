@@ -22,9 +22,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuScalar, VpuTensor, VpuValue};
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{
-    EditError, Eqn, Graph, IndexRange, OpKind, Operand, Scalar, Slot, Storage, TensorType, ValueId,
+    Atom, EditError, Eqn, Graph, IndexRange, OpKind, Scalar, Slot, Storage, TensorType, ValueId,
     ValueMeta,
 };
 use poot_graph_plan::{Capability, NpuRegionRefusal, Region, StorageGap};
@@ -176,9 +176,9 @@ fn carried_scalar(scalar: Scalar) -> VpuScalar {
 pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered, Capability> {
     let out = g.aval(eqn.out);
     let out_elem = elem_of(out.dtype);
-    let operand_dtype = |operand: &Operand| match operand {
-        Operand::Value(id) => g.aval(*id).dtype,
-        Operand::Lit(scalar) => scalar.dtype(),
+    let operand_dtype = |operand: &Atom| match operand {
+        Atom::Value(id) => g.aval(*id).dtype,
+        Atom::Lit(scalar) => scalar.dtype(),
     };
     let tensor = |elem: Option<VpuElem>| {
         elem.map(|elem| VpuTensor {
@@ -194,8 +194,8 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             .inputs
             .iter()
             .filter_map(|operand| match operand {
-                Operand::Value(id) => Some(g.aval(*id).dtype),
-                Operand::Lit(_) => None,
+                Atom::Value(id) => Some(g.aval(*id).dtype),
+                Atom::Lit(_) => None,
             })
             .chain([out.dtype])
         {
@@ -207,7 +207,7 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
         let additive = matches!(op, VpuOp::Add | VpuOp::Subtract);
         if let Some(contract) = caps.narrowing.filter(|_| !additive) {
             for operand in &eqn.inputs {
-                if let Operand::Lit(scalar) = operand
+                if let Atom::Lit(scalar) = operand
                     && !contract.admits(literal_value(*scalar))
                 {
                     return Err(Capability::NarrowingRange { dtype: DType::F32 });
@@ -218,8 +218,8 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             .inputs
             .iter()
             .map(|operand| match operand {
-                Operand::Value(id) => Ok(LoweredOperand::Value(*id)),
-                Operand::Lit(scalar) => {
+                Atom::Value(id) => Ok(LoweredOperand::Value(*id)),
+                Atom::Lit(scalar) => {
                     arithmetic_scalar(*scalar, out.dtype).map(LoweredOperand::Scalar)
                 }
             })
@@ -241,8 +241,8 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             .inputs
             .iter()
             .map(|operand| match operand {
-                Operand::Value(id) => LoweredOperand::Value(*id),
-                Operand::Lit(scalar) => LoweredOperand::Scalar(carried_scalar(*scalar)),
+                Atom::Value(id) => LoweredOperand::Value(*id),
+                Atom::Lit(scalar) => LoweredOperand::Scalar(carried_scalar(*scalar)),
             })
             .collect();
         Ok(Lowered {
@@ -265,11 +265,11 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             // the cast exact, and a value with no declared range is not bounded by anything the planner reads.
             let source = operand_dtype(&eqn.inputs[0]);
             let exact = match &eqn.inputs[0] {
-                Operand::Value(id) => g
+                Atom::Value(id) => g
                     .meta(*id)
                     .range()
                     .is_some_and(|r| r.within(&f16_exact_integers())),
-                Operand::Lit(_) => false,
+                Atom::Lit(_) => false,
             };
             if source == DType::I32 && out.dtype == DType::F16 {
                 if !exact {
@@ -303,15 +303,15 @@ enum OpClass {
 /// else is refused by [`unsupported`], never approximated.
 fn opset_op(op: &OpKind) -> Option<(VpuOp, OpClass)> {
     Some(match op {
-        OpKind::Binary(BinOp::Add) => (VpuOp::Add, OpClass::Arithmetic),
-        OpKind::Binary(BinOp::Sub) => (VpuOp::Subtract, OpClass::Arithmetic),
-        OpKind::Binary(BinOp::Mul) => (VpuOp::Multiply, OpClass::Arithmetic),
-        OpKind::Binary(BinOp::Div) => (VpuOp::Divide, OpClass::Arithmetic),
-        OpKind::Binary(BinOp::Max) => (VpuOp::Maximum, OpClass::Arithmetic),
-        OpKind::Binary(BinOp::Ge) => (VpuOp::GreaterEqual, OpClass::Arithmetic),
-        OpKind::Unary(UnOp::Exp) => (VpuOp::Exp, OpClass::Arithmetic),
-        OpKind::Unary(UnOp::Neg) => (VpuOp::Negative, OpClass::Arithmetic),
-        OpKind::Unary(UnOp::Sqrt) => (VpuOp::Sqrt, OpClass::Arithmetic),
+        OpKind::Binary(ElementwiseBinOp::Add) => (VpuOp::Add, OpClass::Arithmetic),
+        OpKind::Binary(ElementwiseBinOp::Sub) => (VpuOp::Subtract, OpClass::Arithmetic),
+        OpKind::Binary(ElementwiseBinOp::Mul) => (VpuOp::Multiply, OpClass::Arithmetic),
+        OpKind::Binary(ElementwiseBinOp::Div) => (VpuOp::Divide, OpClass::Arithmetic),
+        OpKind::Binary(ElementwiseBinOp::Max) => (VpuOp::Maximum, OpClass::Arithmetic),
+        OpKind::Binary(ElementwiseBinOp::Ge) => (VpuOp::GreaterEqual, OpClass::Arithmetic),
+        OpKind::Unary(ElementwiseUnOp::Exp) => (VpuOp::Exp, OpClass::Arithmetic),
+        OpKind::Unary(ElementwiseUnOp::Neg) => (VpuOp::Negative, OpClass::Arithmetic),
+        OpKind::Unary(ElementwiseUnOp::Sqrt) => (VpuOp::Sqrt, OpClass::Arithmetic),
         OpKind::Reduce {
             op: RedOp::Sum,
             axis,
@@ -538,7 +538,7 @@ pub(crate) fn narrow_to_device_precision(
     for eqn in graph.eqns() {
         let mut eqn = eqn.clone();
         for operand in &mut eqn.inputs {
-            let Operand::Value(id) = operand else {
+            let Atom::Value(id) = operand else {
                 continue;
             };
             if !is_f32(*id) || narrowed.contains(id) {
@@ -552,13 +552,13 @@ pub(crate) fn narrow_to_device_precision(
                 ));
                 eqns.push(Eqn {
                     op: OpKind::Cast { to: narrower },
-                    inputs: vec![Operand::Value(*id)],
+                    inputs: vec![Atom::Value(*id)],
                     out: narrowed,
                     layer: eqn.layer,
                 });
                 narrowed
             });
-            *operand = Operand::Value(entry);
+            *operand = Atom::Value(entry);
         }
         if narrowed.contains(&eqn.out) {
             // A finite literal of an additive equation past the contract's range is a mask sentinel acting as
@@ -566,17 +566,20 @@ pub(crate) fn narrow_to_device_precision(
             // (`x * 1e9` is not `x * 65504`), so it stays and the planner refuses it, unless the other factor is a
             // mask factor (comparisons and literals alone fix it to -1, 0 or 1): then the product is exactly 0 or
             // the sentinel `+-L`, the same infinity-acting value, and it saturates like the additive one.
-            let additive = matches!(eqn.op, OpKind::Binary(BinOp::Add | BinOp::Sub));
-            let mask_scale = matches!(eqn.op, OpKind::Binary(BinOp::Mul))
+            let additive = matches!(
+                eqn.op,
+                OpKind::Binary(ElementwiseBinOp::Add | ElementwiseBinOp::Sub)
+            );
+            let mask_scale = matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul))
                 && matches!(
                     eqn.inputs.as_slice(),
-                    [Operand::Value(factor), Operand::Lit(_)] | [Operand::Lit(_), Operand::Value(factor)]
+                    [Atom::Value(factor), Atom::Lit(_)] | [Atom::Lit(_), Atom::Value(factor)]
                         if flag_values(&producers, *factor)
                             .is_some_and(|values| values.iter().all(|v| [-1.0, 0.0, 1.0].contains(v)))
                 );
             if additive || mask_scale {
                 for operand in &mut eqn.inputs {
-                    if let Operand::Lit(Scalar::F32(value)) = operand
+                    if let Atom::Lit(Scalar::F32(value)) = operand
                         && value.is_finite()
                     {
                         let edge = contract.max_magnitude as f32;
@@ -601,7 +604,7 @@ pub(crate) fn narrow_to_device_precision(
             ));
             eqns.push(Eqn {
                 op: OpKind::Cast { to: DType::F32 },
-                inputs: vec![Operand::Value(out)],
+                inputs: vec![Atom::Value(out)],
                 out: widened,
                 layer,
             });
@@ -619,22 +622,22 @@ pub(crate) fn narrow_to_device_precision(
 fn flag_values(producers: &HashMap<ValueId, &Eqn>, id: ValueId) -> Option<Vec<f32>> {
     let eqn = producers.get(&id)?;
     let values = match (&eqn.op, eqn.inputs.as_slice()) {
-        (OpKind::Binary(BinOp::Ge), _) => vec![0.0, 1.0],
-        (OpKind::Cast { .. }, [Operand::Value(source)]) => flag_values(producers, *source)?,
+        (OpKind::Binary(ElementwiseBinOp::Ge), _) => vec![0.0, 1.0],
+        (OpKind::Cast { .. }, [Atom::Value(source)]) => flag_values(producers, *source)?,
         (
-            OpKind::Binary(op @ (BinOp::Sub | BinOp::Mul)),
-            [Operand::Value(source), Operand::Lit(Scalar::F32(literal))],
+            OpKind::Binary(op @ (ElementwiseBinOp::Sub | ElementwiseBinOp::Mul)),
+            [Atom::Value(source), Atom::Lit(Scalar::F32(literal))],
         ) => flag_values(producers, *source)?
             .into_iter()
             .map(|v| {
-                if *op == BinOp::Sub {
+                if *op == ElementwiseBinOp::Sub {
                     v - literal
                 } else {
                     v * literal
                 }
             })
             .collect(),
-        (OpKind::Binary(BinOp::Mul), [Operand::Value(a), Operand::Value(b)]) => {
+        (OpKind::Binary(ElementwiseBinOp::Mul), [Atom::Value(a), Atom::Value(b)]) => {
             let (a, b) = (flag_values(producers, *a)?, flag_values(producers, *b)?);
             a.iter()
                 .flat_map(|x| b.iter().map(move |y| x * y))
@@ -672,7 +675,9 @@ fn input_of(g: &Graph, id: ValueId) -> Result<VpuInput, NpuRegionRefusal> {
 mod tests {
     use crate::{VpuRegion, emit_vpu};
     use poot_graph_ir::analysis::Tier2Class;
-    use poot_graph_ir::{BinOp, Builder, Graph, RedOp, Scalar, TensorType, Traced, UnOp};
+    use poot_graph_ir::{
+        Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, RedOp, Scalar, TensorType, Traced,
+    };
     use poot_target::{NarrowingContract, Queried, VendorCompilerId, VpuTargetId};
 
     use super::*;
@@ -746,8 +751,8 @@ mod tests {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F16, &[2, 3])).unwrap();
             let w = b.constant("w", f(DType::F16, &[2, 3])).unwrap();
-            let scaled = b.binary(BinOp::Mul, x, w).unwrap();
-            let shifted = b.binary(BinOp::Add, scaled, x).unwrap();
+            let scaled = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+            let shifted = b.binary(ElementwiseBinOp::Add, scaled, x).unwrap();
             b.reduce(RedOp::Sum, shifted, 1, false).unwrap()
         });
         let region = plan_vpu_region(&g, &caps()).unwrap();
@@ -797,7 +802,7 @@ mod tests {
             let g = graph_of(|b| {
                 let x = b.constant("x", f(dtype, &[2, 3])).unwrap();
                 let y = b.constant("y", f(dtype, &[2, 3])).unwrap();
-                b.binary(BinOp::Add, x, y).unwrap()
+                b.binary(ElementwiseBinOp::Add, x, y).unwrap()
             });
             let refused = refusal(plan_vpu_region(&g, &caps));
             assert_eq!(refused.missing, missing);
@@ -811,7 +816,7 @@ mod tests {
     fn ops_without_an_opset_lowering_are_refused_by_name() {
         let log = graph_of(|b| {
             let x = b.constant("x", f(DType::F16, &[4])).unwrap();
-            b.unary(UnOp::Log, x).unwrap()
+            b.unary(ElementwiseUnOp::Log, x).unwrap()
         });
         assert_eq!(
             refusal(plan_vpu_region(&log, &caps())).missing,
@@ -819,7 +824,7 @@ mod tests {
         );
         let recip = graph_of(|b| {
             let x = b.constant("x", f(DType::F16, &[4])).unwrap();
-            b.unary(UnOp::Recip, x).unwrap()
+            b.unary(ElementwiseUnOp::Recip, x).unwrap()
         });
         assert_eq!(
             refusal(plan_vpu_region(&recip, &caps())).missing,
@@ -857,9 +862,9 @@ mod tests {
     #[test]
     fn each_elementwise_primitive_lowers_to_its_opset_layer() {
         for (op, layer) in [
-            (BinOp::Sub, "Subtract"),
-            (BinOp::Div, "Divide"),
-            (BinOp::Max, "Maximum"),
+            (ElementwiseBinOp::Sub, "Subtract"),
+            (ElementwiseBinOp::Div, "Divide"),
+            (ElementwiseBinOp::Max, "Maximum"),
         ] {
             let g = graph_of(|b| {
                 let x = b.constant("x", f(DType::F16, &[2, 3])).unwrap();
@@ -877,7 +882,10 @@ mod tests {
                 "{op:?}"
             );
         }
-        for (op, layer) in [(UnOp::Neg, "Negative"), (UnOp::Sqrt, "Sqrt")] {
+        for (op, layer) in [
+            (ElementwiseUnOp::Neg, "Negative"),
+            (ElementwiseUnOp::Sqrt, "Sqrt"),
+        ] {
             let g = graph_of(|b| {
                 let x = b.constant("x", f(DType::F16, &[2, 3])).unwrap();
                 b.unary(op, x).unwrap()
@@ -902,7 +910,7 @@ mod tests {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F16, &[2])).unwrap();
             let y = b.constant("y", f(DType::F16, &[2])).unwrap();
-            b.binary(BinOp::Ge, x, y).unwrap()
+            b.binary(ElementwiseBinOp::Ge, x, y).unwrap()
         });
         let ir = emit_vpu(&plan_vpu_region(&g, &caps()).unwrap()).unwrap();
         let expected = concat!(
@@ -946,7 +954,8 @@ mod tests {
     fn a_scalar_literal_lowers_to_a_rank_zero_constant_of_the_operands_width() {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F16, &[2])).unwrap();
-            b.binary_scalar(BinOp::Mul, x, Scalar::F32(0.125)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(0.125))
+                .unwrap()
         });
         let region = plan_vpu_region(&g, &caps()).unwrap();
         assert_eq!(region.nodes.len(), 2);
@@ -981,7 +990,8 @@ mod tests {
         let scaled = |dtype: DType, value: f32| {
             graph_of(|b| {
                 let x = b.constant("x", f(dtype, &[2])).unwrap();
-                b.binary_scalar(BinOp::Mul, x, Scalar::F32(value)).unwrap()
+                b.binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(value))
+                    .unwrap()
             })
         };
         assert_eq!(
@@ -1001,14 +1011,14 @@ mod tests {
     /// Mutation: drop the clamp of additive literals in `narrow_to_device_precision`; the `1e9` literal is refused.
     #[test]
     fn a_finite_additive_literal_past_f16_saturates_under_the_narrowing_contract() {
-        let lowered = |op: BinOp, value: f32| {
+        let lowered = |op: ElementwiseBinOp, value: f32| {
             let g = graph_of(|b| {
                 let x = b.constant("x", f(DType::F32, &[2])).unwrap();
                 b.binary_scalar(op, x, Scalar::F32(value)).unwrap()
             });
             narrowed_region(&g, &narrowing_caps())
         };
-        let constant = |op: BinOp, value: f32| {
+        let constant = |op: ElementwiseBinOp, value: f32| {
             lowered(op, value)
                 .unwrap()
                 .nodes
@@ -1019,14 +1029,20 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert_eq!(constant(BinOp::Sub, 1.0e9), crate::VpuScalar::F16(0x7BFF));
-        assert_eq!(constant(BinOp::Add, -1.0e9), crate::VpuScalar::F16(0xFBFF));
         assert_eq!(
-            constant(BinOp::Add, f32::NEG_INFINITY),
+            constant(ElementwiseBinOp::Sub, 1.0e9),
+            crate::VpuScalar::F16(0x7BFF)
+        );
+        assert_eq!(
+            constant(ElementwiseBinOp::Add, -1.0e9),
+            crate::VpuScalar::F16(0xFBFF)
+        );
+        assert_eq!(
+            constant(ElementwiseBinOp::Add, f32::NEG_INFINITY),
             crate::VpuScalar::F16(0xFC00)
         );
         assert_eq!(
-            refusal(lowered(BinOp::Add, f32::NAN)).missing,
+            refusal(lowered(ElementwiseBinOp::Add, f32::NAN)).missing,
             Capability::DtypeLowering
         );
     }
@@ -1039,7 +1055,8 @@ mod tests {
     fn an_additive_literal_past_f16_in_a_native_f16_equation_is_not_saturated() {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F16, &[2])).unwrap();
-            b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0e10)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Add, x, Scalar::F32(1.0e10))
+                .unwrap()
         });
         assert_eq!(
             refusal(narrowed_region(&g, &narrowing_caps())).missing,
@@ -1053,7 +1070,7 @@ mod tests {
     /// `Div` by `1e9` lower.
     #[test]
     fn a_multiplicative_literal_past_f16_is_refused_under_the_narrowing_contract() {
-        for op in [BinOp::Mul, BinOp::Div] {
+        for op in [ElementwiseBinOp::Mul, ElementwiseBinOp::Div] {
             let g = graph_of(|b| {
                 let x = b.constant("x", f(DType::F32, &[2])).unwrap();
                 b.binary_scalar(op, x, Scalar::F32(1.0e9)).unwrap()
@@ -1080,14 +1097,14 @@ mod tests {
                 let x = b.constant("x", f(DType::F32, &[4])).unwrap();
                 let y = b.constant("y", f(DType::F32, &[4])).unwrap();
                 let factor = build(b, x, y);
-                b.binary_scalar(BinOp::Mul, factor, Scalar::F32(1.0e9))
+                b.binary_scalar(ElementwiseBinOp::Mul, factor, Scalar::F32(1.0e9))
                     .unwrap()
             });
             narrowed_region(&g, &narrowing_caps())
         };
         let mask = scaled(|b, x, y| {
-            let visible = b.binary(BinOp::Ge, x, y).unwrap();
-            b.binary_scalar(BinOp::Sub, visible, Scalar::F32(1.0))
+            let visible = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
+            b.binary_scalar(ElementwiseBinOp::Sub, visible, Scalar::F32(1.0))
                 .unwrap()
         })
         .unwrap();
@@ -1106,8 +1123,8 @@ mod tests {
         for data in [
             scaled(|_, x, _| x),
             scaled(|b, x, y| {
-                let visible = b.binary(BinOp::Ge, x, y).unwrap();
-                b.binary(BinOp::Mul, visible, y).unwrap()
+                let visible = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
+                b.binary(ElementwiseBinOp::Mul, visible, y).unwrap()
             }),
         ] {
             assert_eq!(
@@ -1157,7 +1174,7 @@ mod tests {
     /// drop the `additive` exemption from the check; the additive rows are refused.
     #[test]
     fn a_literal_outside_the_contracts_range_is_refused_unless_it_saturates() {
-        let with = |op: BinOp, value: f32| {
+        let with = |op: ElementwiseBinOp, value: f32| {
             narrowed_region(
                 &graph_of(|b| {
                     let x = b.constant("x", f(DType::F32, &[2])).unwrap();
@@ -1166,11 +1183,16 @@ mod tests {
                 &narrowing_caps(),
             )
         };
-        for op in [BinOp::Mul, BinOp::Div, BinOp::Add, BinOp::Sub] {
+        for op in [
+            ElementwiseBinOp::Mul,
+            ElementwiseBinOp::Div,
+            ElementwiseBinOp::Add,
+            ElementwiseBinOp::Sub,
+        ] {
             assert!(with(op, 65_504.0).is_ok(), "{op:?} at the edge");
             assert!(with(op, -65_504.0).is_ok(), "{op:?} at the negative edge");
         }
-        for op in [BinOp::Mul, BinOp::Div] {
+        for op in [ElementwiseBinOp::Mul, ElementwiseBinOp::Div] {
             for value in [65_505.0, -65_505.0, 1.0e10, f32::INFINITY] {
                 assert_eq!(
                     refusal(with(op, value)).missing,
@@ -1179,7 +1201,7 @@ mod tests {
                 );
             }
         }
-        for op in [BinOp::Add, BinOp::Sub] {
+        for op in [ElementwiseBinOp::Add, ElementwiseBinOp::Sub] {
             for value in [65_505.0, -1.0e10, f32::INFINITY, f32::NEG_INFINITY] {
                 assert!(with(op, value).is_ok(), "{op:?} {value} saturates");
             }
@@ -1213,7 +1235,7 @@ mod tests {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F32, &[4])).unwrap();
             let range = b.iota(4).unwrap();
-            b.binary(BinOp::Add, x, range).unwrap()
+            b.binary(ElementwiseBinOp::Add, x, range).unwrap()
         });
         let region = narrowed_region(&g, &narrowing_caps()).unwrap();
         let kinds: Vec<_> = region
@@ -1334,7 +1356,7 @@ mod tests {
             let g = graph_of(|b| {
                 let x = b.constant("x", f(dtype, &[2, 3])).unwrap();
                 let y = b.constant("y", f(dtype, &[2, 3])).unwrap();
-                b.binary(BinOp::Add, x, y).unwrap()
+                b.binary(ElementwiseBinOp::Add, x, y).unwrap()
             });
             compile(&g, &target, &options)
         };
@@ -1443,8 +1465,8 @@ mod tests {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F32, &[2, 3])).unwrap();
             let w = b.constant("w", f(DType::F32, &[2, 3])).unwrap();
-            let scaled = b.binary(BinOp::Mul, x, w).unwrap();
-            let shifted = b.binary(BinOp::Add, scaled, x).unwrap();
+            let scaled = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+            let shifted = b.binary(ElementwiseBinOp::Add, scaled, x).unwrap();
             b.reduce(RedOp::Sum, shifted, 1, false).unwrap()
         });
         let region = narrowed_region(&g, &narrowing_caps()).unwrap();
@@ -1483,9 +1505,9 @@ mod tests {
         let g = graph_of(|b| {
             let a = b.constant("a", f(DType::F16, &[4])).unwrap();
             let c = b.constant("c", f(DType::F32, &[4])).unwrap();
-            let doubled = b.binary(BinOp::Add, a, a).unwrap();
+            let doubled = b.binary(ElementwiseBinOp::Add, a, a).unwrap();
             let c16 = b.cast(c, DType::F16).unwrap();
-            b.binary(BinOp::Add, doubled, c16).unwrap()
+            b.binary(ElementwiseBinOp::Add, doubled, c16).unwrap()
         });
         let region = narrowed_region(&g, &narrowing_caps()).unwrap();
         let elems: Vec<_> = region
@@ -1523,7 +1545,7 @@ mod tests {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F32, &[2, 3])).unwrap();
             let y = b.constant("y", f(DType::F32, &[2, 3])).unwrap();
-            b.binary(BinOp::Add, x, y).unwrap()
+            b.binary(ElementwiseBinOp::Add, x, y).unwrap()
         });
         let target = |caps| {
             Target::Npu(NpuTarget::Vpu {

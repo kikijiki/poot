@@ -9,13 +9,13 @@
 use crate::components::rope_table::{
     RopeFlavor, RopeSpec, RopeSpecError, RopeTable, intern_factors, rope_tables,
 };
-use poot_graph_ir::{BinOp, Builder, Slot, SlotKey, Traced, UnOp, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Slot, SlotKey, Traced, ops};
 
 use poot_quant::weights::WeightEntry;
 use poot_tensor::DType;
 
 use super::standard::ParamError;
-use crate::io::{InputId, Layout, PadValue, Per, RequestForm, RequestInput};
+use crate::io::{InputId, PadValue, Per, PositionLayout, RequestForm, RequestInput};
 use crate::model::TraceError;
 use crate::model::WiringError;
 use crate::model::last_axis;
@@ -35,7 +35,7 @@ pub fn mrope_input() -> RequestInput {
             DType::I32,
             Per::Token {
                 width: 3,
-                layout: Layout::AxisMajor,
+                layout: PositionLayout::AxisMajor,
                 presence: None,
             },
             PadValue::I32(0),
@@ -545,7 +545,7 @@ impl RopeRows {
     /// the rotation of the shared key it reads as a value).
     pub fn inverse(self, b: &Builder) -> Result<Self, TraceError> {
         Ok(Self {
-            sin: b.unary(UnOp::Neg, self.sin)?,
+            sin: b.unary(ElementwiseUnOp::Neg, self.sin)?,
             ..self
         })
     }
@@ -567,12 +567,12 @@ pub fn apply_rope(b: &Builder, x: Traced, r: &RopeRows) -> Result<Traced, TraceE
         RopePairing::HalfSplit => {
             let x1 = b.slice(part, axis, 0, half)?;
             let x2 = b.slice(part, axis, half, rot)?;
-            let neg_x2 = b.unary(UnOp::Neg, x2)?;
+            let neg_x2 = b.unary(ElementwiseUnOp::Neg, x2)?;
             let rotated = b.concat(axis, &[neg_x2, x1])?;
             b.binary(
-                BinOp::Add,
-                b.binary(BinOp::Mul, part, r.cos)?,
-                b.binary(BinOp::Mul, rotated, r.sin)?,
+                ElementwiseBinOp::Add,
+                b.binary(ElementwiseBinOp::Mul, part, r.cos)?,
+                b.binary(ElementwiseBinOp::Mul, rotated, r.sin)?,
             )?
         }
         RopePairing::Interleaved => {
@@ -589,9 +589,9 @@ pub fn apply_rope(b: &Builder, x: Traced, r: &RopeRows) -> Result<Traced, TraceE
                 b.slice(r.cos, axis, 0, half)?,
                 b.slice(r.sin, axis, 0, half)?,
             );
-            let mul = |a, c| Ok::<_, TraceError>(b.binary(BinOp::Mul, a, c)?);
-            let new_even = b.binary(BinOp::Sub, mul(even, cos)?, mul(odd, sin)?)?;
-            let new_odd = b.binary(BinOp::Add, mul(odd, cos)?, mul(even, sin)?)?;
+            let mul = |a, c| Ok::<_, TraceError>(b.binary(ElementwiseBinOp::Mul, a, c)?);
+            let new_even = b.binary(ElementwiseBinOp::Sub, mul(even, cos)?, mul(odd, sin)?)?;
+            let new_odd = b.binary(ElementwiseBinOp::Add, mul(odd, cos)?, mul(even, sin)?)?;
             let pair =
                 |v| Ok::<_, TraceError>(b.reshape(v, vec![shape[0], shape[1], shape[2], half, 1])?);
             let joined = b.concat(4, &[pair(new_even)?, pair(new_odd)?])?;

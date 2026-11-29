@@ -11,7 +11,7 @@
 use poot_quant::weights::WeightKey;
 use poot_weights::{GdnRole, WeightMapBuilder, WeightMapError, WeightRole, WeightView};
 
-use super::dims::{Field, Fields};
+use super::dims::{ConfigField, Fields};
 use super::gdn::{GdnHeadOrder, GdnParams};
 use super::norm::{NormKind, NormParams};
 use super::standard::ParamError;
@@ -214,7 +214,7 @@ impl GdnTable {
 /// The GGUF key of the multi-token-prediction block count for architecture `$arch`.
 macro_rules! nextn_field {
     ($arch:literal) => {
-        $crate::components::dims::Field::new("", concat!($arch, ".nextn_predict_layers"))
+        $crate::components::dims::ConfigField::new("", concat!($arch, ".nextn_predict_layers"))
     };
 }
 pub(crate) use nextn_field;
@@ -225,7 +225,7 @@ pub(crate) use nextn_field;
 /// the key.
 pub(crate) fn trunk_layers(
     fields: &Fields<'_>,
-    nextn: Field,
+    nextn: ConfigField,
     layers: usize,
 ) -> Result<usize, ModelError> {
     match fields.raw() {

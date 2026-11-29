@@ -13,18 +13,21 @@ use poot_graph_ir::error::Requirement;
 use poot_graph_ir::op::{MASKED_LOGIT, SampleRule};
 use poot_graph_ir::ops::last_axis;
 use poot_graph_ir::{
-    BinOp, Builder, BuilderError, IndexRange, OwnedSlot, RedOp, Scalar, Slot, SlotKey, StateRole,
-    TensorType, Traced, UnOp,
+    Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, IndexRange, OwnedSlot, RedOp, Scalar,
+    Slot, SlotKey, StateRole, TensorType, Traced,
 };
 use poot_tensor::DType;
 
 /// Standard Gumbel(0,1) noise from a uniform `u` in `(0, 1)` (deval.md section 8.1): `-log(-log(u))`,
-/// an ordinary composition of [`UnOp::Log`] and [`UnOp::Neg`] that `fuse` folds into the rest of the
+/// an ordinary composition of [`ElementwiseUnOp::Log`] and [`ElementwiseUnOp::Neg`] that `fuse` folds into the rest of the
 /// sampler suffix's elementwise kernel. Device-versus-oracle agreement on this transform is tier 2
 /// (ADR-0101): exact only when both sides are handed the identical `u`.
 pub fn gumbel(b: &Builder, u: Traced) -> Result<Traced, BuilderError> {
-    let neg_log_u = b.unary(UnOp::Neg, b.unary(UnOp::Log, u)?)?;
-    b.unary(UnOp::Neg, b.unary(UnOp::Log, neg_log_u)?)
+    let neg_log_u = b.unary(ElementwiseUnOp::Neg, b.unary(ElementwiseUnOp::Log, u)?)?;
+    b.unary(
+        ElementwiseUnOp::Neg,
+        b.unary(ElementwiseUnOp::Log, neg_log_u)?,
+    )
 }
 
 /// How far a head adjusts the logits before the draw.
@@ -398,24 +401,28 @@ fn adjust_logits(
     };
     let (repetition, presence, frequency) = (column(0)?, column(1)?, column(2)?);
 
-    let biased = b.binary(BinOp::Add, raw, bias)?;
-    let seen = b.binary_scalar(BinOp::Ge, counts, Scalar::F32(1.0))?; // 1.0 / 0.0
-    let positive = b.binary_scalar(BinOp::Ge, biased, Scalar::F32(0.0))?;
+    let biased = b.binary(ElementwiseBinOp::Add, raw, bias)?;
+    let seen = b.binary_scalar(ElementwiseBinOp::Ge, counts, Scalar::F32(1.0))?; // 1.0 / 0.0
+    let positive = b.binary_scalar(ElementwiseBinOp::Ge, biased, Scalar::F32(0.0))?;
     let penalized = blend(
         b,
         positive,
-        b.binary(BinOp::Div, biased, repetition)?,
-        b.binary(BinOp::Mul, biased, repetition)?,
+        b.binary(ElementwiseBinOp::Div, biased, repetition)?,
+        b.binary(ElementwiseBinOp::Mul, biased, repetition)?,
     )?;
     let repeated = blend(b, seen, penalized, biased)?;
-    let presented = b.binary(BinOp::Sub, repeated, b.binary(BinOp::Mul, presence, seen)?)?;
+    let presented = b.binary(
+        ElementwiseBinOp::Sub,
+        repeated,
+        b.binary(ElementwiseBinOp::Mul, presence, seen)?,
+    )?;
     let counted = b.binary(
-        BinOp::Sub,
+        ElementwiseBinOp::Sub,
         presented,
-        b.binary(BinOp::Mul, frequency, counts)?,
+        b.binary(ElementwiseBinOp::Mul, frequency, counts)?,
     )?;
     let logits = match mask {
-        Some(mask) => b.binary(BinOp::Add, counted, mask)?,
+        Some(mask) => b.binary(ElementwiseBinOp::Add, counted, mask)?,
         None => counted,
     };
     Ok(Adjusted {
@@ -438,7 +445,7 @@ impl Adjusted {
             DType::F32,
         )?;
         let hit = one_hot(b, token, vocab)?;
-        let counts = b.binary(BinOp::Add, self.counts, hit)?;
+        let counts = b.binary(ElementwiseBinOp::Add, self.counts, hit)?;
         let as_channel = |value: Traced| b.reshape(value, vec![rows, 1, vocab]);
         let next = b.concat(1, &[as_channel(counts)?, as_channel(self.bias)?])?;
         let updated = b.scatter_update(self.pool, next, self.write)?;
@@ -446,7 +453,7 @@ impl Adjusted {
     }
 }
 
-/// `flag * if_true + (1 - flag) * if_false` for an exact `1.0` / `0.0` `flag` (a [`BinOp::Ge`] result): the
+/// `flag * if_true + (1 - flag) * if_false` for an exact `1.0` / `0.0` `flag` (a [`ElementwiseBinOp::Ge`] result): the
 /// F32 select. An operand of the branch `flag` rejects must be finite or the product is NaN, which only
 /// ever happens in a row that already carries a non-finite raw logit, and that row's fault is reported
 /// from the raw value. (A float-to-integer cast has no lowering, so `Select`'s integer condition is not
@@ -458,14 +465,14 @@ fn blend(
     if_false: Traced,
 ) -> Result<Traced, BuilderError> {
     let complement = b.binary_scalar(
-        BinOp::Add,
-        b.binary_scalar(BinOp::Mul, flag, Scalar::F32(-1.0))?,
+        ElementwiseBinOp::Add,
+        b.binary_scalar(ElementwiseBinOp::Mul, flag, Scalar::F32(-1.0))?,
         Scalar::F32(1.0),
     )?;
     b.binary(
-        BinOp::Add,
-        b.binary(BinOp::Mul, flag, if_true)?,
-        b.binary(BinOp::Mul, complement, if_false)?,
+        ElementwiseBinOp::Add,
+        b.binary(ElementwiseBinOp::Mul, flag, if_true)?,
+        b.binary(ElementwiseBinOp::Mul, complement, if_false)?,
     )
 }
 
@@ -479,16 +486,16 @@ fn one_hot(b: &Builder, token: Traced, vocab: usize) -> Result<Traced, BuilderEr
     )?;
     let token = b.broadcast(token, vec![rows, vocab])?;
     b.binary(
-        BinOp::Mul,
-        b.binary(BinOp::Ge, index, token)?,
-        b.binary(BinOp::Ge, token, index)?,
+        ElementwiseBinOp::Mul,
+        b.binary(ElementwiseBinOp::Ge, index, token)?,
+        b.binary(ElementwiseBinOp::Ge, token, index)?,
     )
 }
 
 /// A `[rows, vocab]` F32 tensor of `value`.
 fn splat(b: &Builder, value: f32, rows: usize, vocab: usize) -> Result<Traced, BuilderError> {
-    let zero = b.binary_scalar(BinOp::Mul, b.iota(vocab)?, Scalar::F32(0.0))?;
-    let filled = b.binary_scalar(BinOp::Add, zero, Scalar::F32(value))?;
+    let zero = b.binary_scalar(ElementwiseBinOp::Mul, b.iota(vocab)?, Scalar::F32(0.0))?;
+    let filled = b.binary_scalar(ElementwiseBinOp::Add, zero, Scalar::F32(value))?;
     b.broadcast(b.reshape(filled, vec![1, vocab])?, vec![rows, vocab])
 }
 
@@ -508,30 +515,38 @@ fn logprob_record(
     let shape = b.aval(z)?.shape;
     let (rows, vocab) = (shape[0], shape[1]);
     let max = b.reduce(RedOp::Max, z, 1, true)?;
-    let centered = b.binary(BinOp::Sub, z, b.broadcast(max, vec![rows, vocab])?)?;
+    let centered = b.binary(
+        ElementwiseBinOp::Sub,
+        z,
+        b.broadcast(max, vec![rows, vocab])?,
+    )?;
     let scaled = match params {
         Some(params) => b.binary(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             centered,
             b.broadcast(b.slice(params, 1, 0, 1)?, vec![rows, vocab])?,
         )?,
         None => centered,
     };
     let lse = b.unary(
-        UnOp::Log,
-        b.reduce(RedOp::Sum, b.unary(UnOp::Exp, scaled)?, 1, true)?,
+        ElementwiseUnOp::Log,
+        b.reduce(RedOp::Sum, b.unary(ElementwiseUnOp::Exp, scaled)?, 1, true)?,
     )?;
     // A masked token's logprob is below the finite range: clamp it so the one-hot sum below is finite.
     let logprob = b.binary_scalar(
-        BinOp::Max,
-        b.binary(BinOp::Sub, scaled, b.broadcast(lse, vec![rows, vocab])?)?,
+        ElementwiseBinOp::Max,
+        b.binary(
+            ElementwiseBinOp::Sub,
+            scaled,
+            b.broadcast(lse, vec![rows, vocab])?,
+        )?,
         Scalar::F32(f32::MIN),
     )?;
     let at = |token: Traced| -> Result<Traced, BuilderError> {
         // `token` is `[rows, 1]` F32.
         b.reduce(
             RedOp::Sum,
-            b.binary(BinOp::Mul, logprob, one_hot(b, token, vocab)?)?,
+            b.binary(ElementwiseBinOp::Mul, logprob, one_hot(b, token, vocab)?)?,
             1,
             true,
         )

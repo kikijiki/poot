@@ -6,7 +6,7 @@
 //! Every row drives the production `compile` over real dimensions (a 2560-wide block with a 9728-wide feed-forward,
 //! a Q4_0 projection) at a prefill row count and at one decode row.
 
-use poot_graph_ir::BinOp;
+use poot_graph_ir::ElementwiseBinOp;
 use poot_graph_ir::op::ContractionHead;
 use poot_graph_ir::{
     Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision, TensorType,
@@ -94,7 +94,11 @@ fn block(rows: usize) -> Graph {
     let gate = project(x, weight("wg", INTER, WIDTH));
     let up = project(x, weight("wu", INTER, WIDTH));
     let act = b
-        .binary(BinOp::Mul, poot_graph_ir::ops::silu(&b, gate).unwrap(), up)
+        .binary(
+            ElementwiseBinOp::Mul,
+            poot_graph_ir::ops::silu(&b, gate).unwrap(),
+            up,
+        )
         .unwrap();
     let out = project(act, weight("wd", WIDTH, INTER));
     b.finish(out).unwrap()

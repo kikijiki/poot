@@ -56,7 +56,7 @@ fn run_select(
     caps: &DeviceCaps,
     float: bool,
     fold: kg::Fold,
-) -> (Vec<u32>, kg::Launch) {
+) -> (Vec<u32>, kg::KernelLaunch) {
     let leaf = || kg::ViewOperand {
         shape: vec![numel],
         layout: kg::Layout::contiguous(&[numel]),
@@ -72,7 +72,7 @@ fn run_select(
         leaves: vec![leaf(), leaf(), leaf()],
         kernel: kg::FusedKernel {
             leaf_tys: vec![kg::LeafTy::I32, branch, branch],
-            steps: vec![kg::FusedStep {
+            steps: vec![kg::ScalarStep {
                 op: kg::FusedScalarOp::Select,
                 inputs: vec![
                     kg::FusedInput::Leaf(kg::LeafId::new(0)),

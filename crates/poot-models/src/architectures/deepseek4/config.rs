@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use crate::components::rope_table::RopeFlavor;
 
 use super::FAMILY;
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::ffn::Glu;
 use crate::components::mhc::MhcParams;
 use crate::components::moe::MoeParams;
@@ -100,8 +100,8 @@ impl DeepseekV4Config {
         };
         let fields = Fields::new(raw, FAMILY);
         let param = |e: ParamError| e.for_family(FAMILY);
-        let count = |key: &'static str| fields.count(Field::hf(key), None);
-        let float = |key: &'static str, default: f32| fields.float(Field::hf(key), default);
+        let count = |key: &'static str| fields.count(ConfigField::hf(key), None);
+        let float = |key: &'static str, default: f32| fields.float(ConfigField::hf(key), default);
 
         // The router and the scaling this family traces: refuse a config that asks for another.
         let scoring = config.get("scoring_func").filter(|v| !v.is_null());
@@ -184,17 +184,17 @@ impl DeepseekV4Config {
         )
         .map_err(param)?;
 
-        let hash_layers = fields
-            .opt_u64(Field::hf("num_hash_layers"))?
-            .map_or(Ok(0), |n| {
-                usize::try_from(n)
-                    .ok()
-                    .filter(|&n| n <= layers)
-                    .ok_or(fields.error("num_hash_layers", ConfigReason::Exceeds { max: layers }))
-            })?;
+        let hash_layers =
+            fields
+                .opt_u64(ConfigField::hf("num_hash_layers"))?
+                .map_or(Ok(0), |n| {
+                    usize::try_from(n).ok().filter(|&n| n <= layers).ok_or(
+                        fields.error("num_hash_layers", ConfigReason::Exceeds { max: layers }),
+                    )
+                })?;
         let route_scale = float("routed_scaling_factor", 1.0)?;
         let moe_inter = count("moe_intermediate_size")?;
-        let shared = fields.count(Field::hf("n_shared_experts"), Some(1))?;
+        let shared = fields.count(ConfigField::hf("n_shared_experts"), Some(1))?;
         let glu = Glu::clamped_silu(float("swiglu_limit", 10.0)?).map_err(param)?;
         let moe = |selection_bias: bool| -> Result<MoeParams, ModelError> {
             let params = MoeParams::new(

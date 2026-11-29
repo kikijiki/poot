@@ -326,9 +326,10 @@ pub(super) fn clustered_body(
     };
     let read = match key {
         KeyLayout::Single | KeyLayout::Split { .. } => None,
-        KeyLayout::Paged { block } => {
-            Some((next_param(ld(slice_dtype(Ty::I32, false), false)), block))
-        }
+        KeyLayout::Paged { block } => Some((
+            next_param(ld(slice_dtype(Ty::I32, false), false)),
+            block.get(),
+        )),
     };
     let len = match bound {
         KeyBound::Static => None,

@@ -633,8 +633,10 @@ pub fn assert_gqa_decode_matches_the_oracle(
 /// each stage's result at full weight in the final output, so a stage that drops a split's partial moves
 /// it by far more than the tolerance. Returns the graph and the named const tensors it binds.
 fn split_kv_pipeline_graph() -> (poot_graph_ir::Graph, Vec<(&'static str, HostTensor)>) {
-    use poot_graph_ir::ops::{AttentionKeys, attention_live, causal_mask_from_pos};
-    use poot_graph_ir::{BinOp, IndexRange, Outputs, Scalar, Slot, ValidationId};
+    use poot_graph_ir::ops::{
+        AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos,
+    };
+    use poot_graph_ir::{ElementwiseBinOp, IndexRange, Outputs, Scalar, Slot, ValidationId};
     use poot_test_util::fill;
 
     let f = split_kv_fixture();
@@ -678,23 +680,30 @@ fn split_kv_pipeline_graph() -> (poot_graph_ir::Graph, Vec<(&'static str, HostTe
         let _layer = b.layer_scope(layer);
         let mask = causal_mask_from_pos(&b, pos, cap, None).unwrap();
         let len = b
-            .binary_scalar(BinOp::Add, b.reshape(pos, vec![1]).unwrap(), Scalar::I32(1))
+            .binary_scalar(
+                ElementwiseBinOp::Add,
+                b.reshape(pos, vec![1]).unwrap(),
+                Scalar::I32(1),
+            )
             .unwrap();
         let live = attention_live(
             &b,
-            q,
-            AttentionKeys::Single(k),
-            v,
-            hq / hkv,
-            1.0 / (dk as f32).sqrt(),
-            mask,
-            None,
+            MaskedAttention {
+                q,
+                keys: AttentionKeys::Single(k),
+                v,
+                mask,
+                n_rep: hq / hkv,
+                scale: 1.0 / (dk as f32).sqrt(),
+                attn_logit_softcap: None,
+                sinks: None,
+            },
             len,
         )
         .expect("the live composite builds");
         witnesses.push((ValidationId(layer as u32 + 1), live.witness));
         previous = Some(match previous {
-            Some(earlier) => b.binary(BinOp::Add, live.out, earlier).unwrap(),
+            Some(earlier) => b.binary(ElementwiseBinOp::Add, live.out, earlier).unwrap(),
             None => live.out,
         });
     }

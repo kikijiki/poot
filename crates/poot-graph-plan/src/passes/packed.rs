@@ -1,6 +1,4 @@
-use super::{
-    EditError, Eqn, Graph, HashMap, HashSet, OpKind, Operand, Storage, ValueId, with_eqns,
-};
+use super::{Atom, EditError, Eqn, Graph, HashMap, HashSet, OpKind, Storage, ValueId, with_eqns};
 use poot_graph_ir::{ContractionRows, Slot, ValueTable};
 /// Names the packed equation a [`PackedDequantProductionError`] is about, for its message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +148,7 @@ pub(super) fn packed_consumer_map(g: &Graph) -> ValueTable<Vec<usize>> {
     let mut consumers = ValueTable::filled(g.values().len(), Vec::new());
     for (equation, eqn) in g.eqns().iter().enumerate() {
         for operand in &eqn.inputs {
-            if let Operand::Value(value) = operand {
+            if let Atom::Value(value) = operand {
                 consumers[*value].push(equation);
             }
         }
@@ -164,13 +162,13 @@ fn is_graph_escape(g: &Graph, value: ValueId) -> bool {
 
 pub(super) fn value_input(eqn: &Eqn, position: usize) -> Option<ValueId> {
     match eqn.inputs.get(position) {
-        Some(Operand::Value(value)) => Some(*value),
+        Some(Atom::Value(value)) => Some(*value),
         _ => None,
     }
 }
 
 /// The descriptor and carrier operands a packed equation reads, when it is one.
-fn claimed_carriers(eqn: &Eqn) -> Option<(poot_quant::PackedWeight, &[Operand])> {
+fn claimed_carriers(eqn: &Eqn) -> Option<(poot_quant::PackedWeight, &[Atom])> {
     match &eqn.op {
         OpKind::PackedDequant { descriptor } => Some((*descriptor, &eqn.inputs)),
         OpKind::PackedContraction {
@@ -198,7 +196,7 @@ fn validate_packed_carriers(
     g: &Graph,
     equation: usize,
     descriptor: poot_quant::PackedWeight,
-    carrier_inputs: &[Operand],
+    carrier_inputs: &[Atom],
     consumers: &ValueTable<Vec<usize>>,
 ) -> Result<Vec<ValueId>, PackedDequantProductionError> {
     let context = PackedDequantErrorContext::new(g.eqns()[equation].out, descriptor);
@@ -208,7 +206,7 @@ fn validate_packed_carriers(
     }
     let mut carriers = Vec::with_capacity(carrier_inputs.len());
     for input in carrier_inputs {
-        let Operand::Value(carrier) = input else {
+        let Atom::Value(carrier) = input else {
             return Err(PackedDequantProductionError::CarrierOperands { context });
         };
         carriers.push(*carrier);
@@ -647,8 +645,8 @@ pub fn recognize_packed_contractions(g: &Graph) -> Result<Graph, EditError> {
                         rows: ContractionRows::Blocks(claim.blocks),
                         precision: poot_graph_ir::OperandPrecision::Exact,
                     },
-                    inputs: std::iter::once(Operand::Value(claim.activation))
-                        .chain(claim.sources.iter().map(|&source| Operand::Value(source)))
+                    inputs: std::iter::once(Atom::Value(claim.activation))
+                        .chain(claim.sources.iter().map(|&source| Atom::Value(source)))
                         .collect(),
                     out: root.out,
                     layer: root.layer,
@@ -725,7 +723,7 @@ pub fn recognize_packed_row_gathers(g: &Graph) -> Result<Graph, EditError> {
                 inputs: sources
                     .iter()
                     .chain(std::iter::once(&ids))
-                    .map(|&value| Operand::Value(value))
+                    .map(|&value| Atom::Value(value))
                     .collect(),
                 out: gather.out,
                 layer: gather.layer,
@@ -871,7 +869,7 @@ mod tests {
     fn transposed_spelling_graph() -> Graph {
         let canonical = canonical_graph();
         let dequant = canonical.eqns()[0].out;
-        let Operand::Value(activation) = canonical.eqns()[2].inputs[0] else {
+        let Atom::Value(activation) = canonical.eqns()[2].inputs[0] else {
             unreachable!("packed_linear's MatMul reads the activation first")
         };
         let activation_shape = canonical.values()[activation].aval.shape.clone();
@@ -892,19 +890,19 @@ mod tests {
             g.eqns_mut().truncate(1);
             g.eqns_mut().push(Eqn {
                 op: OpKind::Transpose { perm: vec![1, 0] },
-                inputs: vec![Operand::Value(activation)],
+                inputs: vec![Atom::Value(activation)],
                 out: xt,
                 layer: None,
             });
             g.eqns_mut().push(Eqn {
                 op: OpKind::matmul(),
-                inputs: vec![Operand::Value(dequant), Operand::Value(xt)],
+                inputs: vec![Atom::Value(dequant), Atom::Value(xt)],
                 out: wx,
                 layer: None,
             });
             g.eqns_mut().push(Eqn {
                 op: OpKind::Transpose { perm: vec![1, 0] },
-                inputs: vec![Operand::Value(wx)],
+                inputs: vec![Atom::Value(wx)],
                 out: y,
                 layer: None,
             });
@@ -1029,22 +1027,19 @@ mod tests {
         let weight = plan
             .equation(
                 OpKind::PackedDequant { descriptor },
-                vec![Operand::Value(blocks.id())],
+                vec![Atom::Value(blocks.id())],
             )
             .unwrap();
         let weight_t = plan
             .equation(
                 OpKind::Transpose { perm: vec![1, 0] },
-                vec![Operand::Value(weight.id())],
+                vec![Atom::Value(weight.id())],
             )
             .unwrap();
         let output = plan
             .equation(
                 OpKind::matmul(),
-                vec![
-                    Operand::Value(activation.id()),
-                    Operand::Value(weight_t.id()),
-                ],
+                vec![Atom::Value(activation.id()), Atom::Value(weight_t.id())],
             )
             .unwrap();
         plan.declare_result(output).unwrap();
@@ -1104,7 +1099,7 @@ mod tests {
         let dequant = plan
             .equation(
                 OpKind::PackedDequant { descriptor },
-                vec![Operand::Value(blocks.id())],
+                vec![Atom::Value(blocks.id())],
             )
             .unwrap();
         let lifted = plan
@@ -1112,7 +1107,7 @@ mod tests {
                 OpKind::Reshape {
                     shape: vec![1, 3, 64],
                 },
-                vec![Operand::Value(dequant.id())],
+                vec![Atom::Value(dequant.id())],
             )
             .unwrap();
         let weight = plan
@@ -1120,13 +1115,13 @@ mod tests {
                 OpKind::Transpose {
                     perm: vec![0, 2, 1],
                 },
-                vec![Operand::Value(lifted.id())],
+                vec![Atom::Value(lifted.id())],
             )
             .unwrap();
         let output = plan
             .equation(
                 OpKind::matmul(),
-                vec![Operand::Value(activation.id()), Operand::Value(weight.id())],
+                vec![Atom::Value(activation.id()), Atom::Value(weight.id())],
             )
             .unwrap();
         plan.declare_result(output).unwrap();

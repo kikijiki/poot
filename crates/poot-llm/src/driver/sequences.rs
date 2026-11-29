@@ -9,7 +9,7 @@ use poot_models::io::RequestInputs;
 use poot_models::model::KvLayout;
 
 use super::block_table::PagedKvCache;
-use super::caps::{Layout, PoolShape};
+use super::caps::{AdmittedKvLayout, PoolShape};
 use super::lora::AdapterRef;
 use super::prefix_cache::PrefixIdentity;
 use super::step::SeqId;
@@ -70,10 +70,10 @@ pub struct Serving {
 }
 
 impl Serving {
-    pub(super) fn new(layout: Layout) -> Self {
+    pub(super) fn new(layout: AdmittedKvLayout) -> Self {
         let (kv, max_seqs) = match layout {
-            Layout::Contiguous => (KvStore::Contiguous, 1),
-            Layout::Paged(pool) => (
+            AdmittedKvLayout::Contiguous => (KvStore::Contiguous, 1),
+            AdmittedKvLayout::Paged(pool) => (
                 KvStore::Paged {
                     pool,
                     cache: PagedKvCache::new(pool.max_seqs.get(), pool.blocks.get()),
@@ -90,10 +90,10 @@ impl Serving {
     }
 
     /// The layout `prepare` admitted.
-    pub(super) fn layout(&self) -> Layout {
+    pub(super) fn layout(&self) -> AdmittedKvLayout {
         match &self.kv {
-            KvStore::Contiguous => Layout::Contiguous,
-            KvStore::Paged { pool, .. } => Layout::Paged(*pool),
+            KvStore::Contiguous => AdmittedKvLayout::Contiguous,
+            KvStore::Paged { pool, .. } => AdmittedKvLayout::Paged(*pool),
         }
     }
 

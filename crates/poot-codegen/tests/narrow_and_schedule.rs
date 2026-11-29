@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, compile, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, compile, emit_llvm_ir};
 use poot_kernel_ir::{
     BasicBlock, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place, ProjectionElem, Rvalue,
     Statement, Terminator, Ty,
@@ -85,14 +85,14 @@ fn narrow_kernel(to: Ty) -> Body {
 }
 
 /// The narrow dtypes each target stores: bf16 is AMDGCN and NVPTX only (SPIR-V has no bf16 type).
-fn cases() -> Vec<(Target, Ty)> {
-    let amd = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+fn cases() -> Vec<(CodegenTarget, Ty)> {
+    let amd = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     vec![
         (amd, Ty::BF16),
         (amd, Ty::F16),
-        (Target::Nvptx, Ty::BF16),
-        (Target::Nvptx, Ty::F16),
-        (Target::SpirvVulkan, Ty::F16),
+        (CodegenTarget::Nvptx, Ty::BF16),
+        (CodegenTarget::Nvptx, Ty::F16),
+        (CodegenTarget::SpirvVulkan, Ty::F16),
     ]
 }
 
@@ -106,7 +106,7 @@ fn a_narrowing_never_rounds_and_a_boundary_is_a_sched_barrier_only_on_amdgcn() {
     for (target, to) in cases() {
         let ir = emit_llvm_ir(&narrow_kernel(to.clone()), target)
             .unwrap_or_else(|e| panic!("{target:?} {to:?}: {e}"));
-        let amdgcn = matches!(target, Target::AmdGcn(_));
+        let amdgcn = matches!(target, CodegenTarget::AmdGcn(_));
         assert_eq!(
             ir.matches(SCHED_BARRIER).count(),
             usize::from(amdgcn),
@@ -143,18 +143,18 @@ fn the_narrowing_and_the_boundary_compile_on_every_gpu_target() {
     let dir = out_dir("narrow-and-schedule");
     for (target, to) in cases() {
         match target {
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 require_amd_clang();
             }
-            Target::Nvptx => require_tools(&["llc"]),
-            Target::SpirvVulkan => require_tools(&["llc", "spirv-val"]),
-            Target::AieCore => continue,
+            CodegenTarget::Nvptx => require_tools(&["llc"]),
+            CodegenTarget::SpirvVulkan => require_tools(&["llc", "spirv-val"]),
+            CodegenTarget::AieCore => continue,
         }
         let name = format!("narrow_{:?}", to).to_lowercase();
         let out = poot_codegen::artifact_path(&dir, &name, target);
         compile(&narrow_kernel(to.clone()), target, &out)
             .unwrap_or_else(|e| panic!("{target:?} {to:?}: {e}"));
-        if target == Target::SpirvVulkan {
+        if target == CodegenTarget::SpirvVulkan {
             let val = Command::new("spirv-val")
                 .args(["--target-env", "vulkan1.3"])
                 .arg(&out)

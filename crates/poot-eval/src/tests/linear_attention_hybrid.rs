@@ -3,8 +3,8 @@
 use crate::{EvalOptions, Value, eval};
 use poot_blocks::conv::causal_conv1d_decode;
 use poot_graph_ir::builder::{Builder, Traced};
-use poot_graph_ir::graph::{Operand, StateRole};
-use poot_graph_ir::op::{BinOp, OpKind};
+use poot_graph_ir::graph::{Atom, StateRole};
+use poot_graph_ir::op::{ElementwiseBinOp, OpKind};
 use poot_graph_ir::ops::{
     attention, attention_prefill, linear, linear_attention_prefill, repeat_kv, rmsnorm,
 };
@@ -35,9 +35,13 @@ fn scalar_decay_decode(
         .unwrap();
     let s_out = b
         .binary(
-            BinOp::Add,
-            b.binary_scalar(BinOp::Mul, s_in, poot_graph_ir::types::Scalar::F32(decay))
-                .unwrap(),
+            ElementwiseBinOp::Add,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                s_in,
+                poot_graph_ir::types::Scalar::F32(decay),
+            )
+            .unwrap(),
             outer,
         )
         .unwrap();
@@ -60,7 +64,7 @@ fn stage_flash_prefill(
             OpKind::Attention(AttentionAttrs::new(n_rep, scale, None)),
             [q, k, v, mask]
                 .iter()
-                .map(|t| Operand::Value(t.id()))
+                .map(|t| Atom::Value(t.id()))
                 .collect(),
         )
         .expect("stage Attention");
@@ -1276,7 +1280,7 @@ fn hybrid_model_decode_loop_matches_prefill() {
     let o0 = linear_attention_prefill(&bp, q0, k0, v0, n_rep, cmd).unwrap();
     let x1 = bp
         .binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             xp,
             linear(&bp, from_heads(&bp, o0, l), w0[4], None).unwrap(),
         )
@@ -1289,7 +1293,7 @@ fn hybrid_model_decode_loop_matches_prefill() {
     let a1 = attention_prefill(&bp, q1, k1, v1, n_rep, scale, cmc).unwrap();
     let x2 = bp
         .binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             x1,
             linear(&bp, from_heads(&bp, a1, l), w1[4], None).unwrap(),
         )
@@ -1349,7 +1353,7 @@ fn hybrid_model_decode_loop_matches_prefill() {
         let (o0, s_out) = scalar_decay_decode(&b, q0, k0, v0, n_rep, decay, s_in);
         let x1 = b
             .binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 xt,
                 linear(&b, from_heads(&b, o0, 1), w0d[4], None).unwrap(),
             )
@@ -1366,7 +1370,7 @@ fn hybrid_model_decode_loop_matches_prefill() {
         let a1 = attention(&b, q1, kv, vv, n_rep, scale).unwrap();
         let x2 = b
             .binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 x1,
                 linear(&b, from_heads(&b, a1, 1), w1d[4], None).unwrap(),
             )
@@ -1658,11 +1662,15 @@ fn mamba2_block_decode_loop_matches_reference() {
     // output gate y * silu(z), out_proj, residual.
     let zheads = b.reshape(z, vec![1, hq, 1, pdim]).unwrap();
     let ygated = b
-        .binary(BinOp::Mul, y, poot_graph_ir::ops::silu(&b, zheads).unwrap())
+        .binary(
+            ElementwiseBinOp::Mul,
+            y,
+            poot_graph_ir::ops::silu(&b, zheads).unwrap(),
+        )
         .unwrap();
     let yflat = b.reshape(ygated, vec![1, 1, ch]).unwrap();
     let out = linear(&b, yflat, cwout, None).unwrap();
-    let result = b.binary(BinOp::Add, x, out).unwrap();
+    let result = b.binary(ElementwiseBinOp::Add, x, out).unwrap();
     let g = b
         .finish(
             poot_graph_ir::Outputs::new(result)
@@ -1861,7 +1869,7 @@ fn linear_attention_layer_decode_loop_matches_prefill() {
     let v = to_heads(&bp, linear(&bp, normed, cwv, None).unwrap(), hkv, l);
     let o = linear_attention_prefill(&bp, q, k, v, n_rep, cmask).unwrap();
     let attn = linear(&bp, from_heads(&bp, o, l), cwo, None).unwrap();
-    let xout_p = bp.binary(BinOp::Add, xp, attn).unwrap();
+    let xout_p = bp.binary(ElementwiseBinOp::Add, xp, attn).unwrap();
     let gp = bp.finish(xout_p).unwrap();
     let bindw = |inp: &mut HashMap<ValueId, Value>, ids: [ValueId; 5]| {
         inp.insert(ids[0], Value::from(HostTensor::f32(vec![h], wn.clone())));
@@ -1919,7 +1927,7 @@ fn linear_attention_layer_decode_loop_matches_prefill() {
     let vd_ = to_heads(&bd, linear(&bd, nd, dwv, None).unwrap(), hkv, 1);
     let (od, s_out) = scalar_decay_decode(&bd, qd_, kd_, vd_, n_rep, decay, s_in);
     let attnd = linear(&bd, from_heads(&bd, od, 1), dwo, None).unwrap();
-    let xout_d = bd.binary(BinOp::Add, xt, attnd).unwrap();
+    let xout_d = bd.binary(ElementwiseBinOp::Add, xt, attnd).unwrap();
     let gd = bd
         .finish(poot_graph_ir::Outputs::new(xout_d).with_state(&[(s_in, s_out)]))
         .unwrap();

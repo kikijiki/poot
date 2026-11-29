@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions,
-    ModelHandle, PreparedSetLimits, Serving, open_executor, program_retention,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
+    LoadOptions, ModelHandle, PreparedSetLimits, Serving, open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::registry::{Fixture, Registry};
@@ -150,12 +150,12 @@ fn pooled_gemma4_decodes_the_unpooled_tokens_with_evictions(choice: BackendChoic
     };
     let mut plain = Driver::new(Arc::clone(&handle), plain_executor, options())
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let mut pooled = Driver::new(handle, pooled_executor, options())
         .unwrap()
         .with_expert_pool(nz(POOL_ROWS))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     assert_eq!(
         generate(&mut plain, &PROMPT, NEW_TOKENS),
         RECORDED,

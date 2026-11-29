@@ -6,7 +6,7 @@
 //! the planned bodies on the kernel-IR interpreter against the CPU oracle (`poot_eval::apply_movement`).
 
 use poot_eval::apply_movement;
-use poot_graph_ir::op::{BinOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_ir::{Builder, Graph, OpKind, TensorType, ValueId};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Dispatch, KernelChoice, Plan, Planned, Program, Target, compile,
@@ -279,7 +279,7 @@ fn concat_reads_its_parts_through_layouts() {
     let x = b.constant("x", TensorType::f32(vec![3, 8])).unwrap();
     let low = b.slice(x, 1, 0, 4).unwrap();
     let high = b.slice(x, 1, 4, 8).unwrap();
-    let negated = b.unary(UnOp::Neg, low).unwrap();
+    let negated = b.unary(ElementwiseUnOp::Neg, low).unwrap();
     let out = b.concat(1, &[negated, high]).unwrap();
     let g = b.finish(out).unwrap();
     for backend in [Backend::SpirvVulkan, Backend::Nvptx] {
@@ -356,7 +356,11 @@ fn an_exact_i32_reader_takes_an_i32_view() {
         .constant("mask", TensorType::new(vec![3, 2], DType::I32))
         .unwrap();
     let out = b
-        .binary(BinOp::And, b.transpose(x, vec![1, 0]).unwrap(), mask)
+        .binary(
+            ElementwiseBinOp::And,
+            b.transpose(x, vec![1, 0]).unwrap(),
+            mask,
+        )
         .unwrap();
     let g = b.finish(out).unwrap();
     let backend = Backend::SpirvVulkan;
@@ -371,7 +375,7 @@ fn an_exact_i32_reader_takes_an_i32_view() {
     let and = g
         .eqns()
         .iter()
-        .find(|e| matches!(e.op, OpKind::Binary(BinOp::And)))
+        .find(|e| matches!(e.op, OpKind::Binary(ElementwiseBinOp::And)))
         .unwrap();
     let Planned { plan, .. } = plan_with_views(&g, and, backend, &views);
     let words = [0x0f0f, 0x00ff, 0x1234, -1, 0x7fff_0000, 0x55aa];

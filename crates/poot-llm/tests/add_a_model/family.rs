@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use poot_models::components::attention::AttentionParams;
-use poot_models::components::dims::{Field, Fields};
+use poot_models::components::dims::{ConfigField, Fields};
 use poot_models::components::ffn::Gelu;
 use poot_models::components::norm::{NormKind, NormParams};
 use poot_models::components::rope::RopeParams;
@@ -79,7 +79,7 @@ impl StandardFamily for Neoxish {
 
     fn configure(raw: &RawConfig<'_>) -> Result<StandardParams, ModelError> {
         let fields = Fields::new(raw, FAMILY);
-        let count = |name: &'static str| fields.count(Field::hf(name), None);
+        let count = |name: &'static str| fields.count(ConfigField::hf(name), None);
         let width = count("hidden_size")?;
         let heads = count("num_attention_heads")?;
         if !width.is_multiple_of(heads) {
@@ -87,18 +87,18 @@ impl StandardFamily for Neoxish {
         }
         let head_dim = width / heads;
         // GPT-NeoX rotates `rotary_pct` of each head (a quarter here), rounded down to an even width.
-        let pct = fields.float(Field::hf("rotary_pct"), 0.25)?;
+        let pct = fields.float(ConfigField::hf("rotary_pct"), 0.25)?;
         if !(pct.is_finite() && pct > 0.0 && pct <= 1.0) {
             return Err(fields.error("rotary_pct", ConfigReason::NotFinitePositive));
         }
         let rotary = ((head_dim as f32 * pct) as usize) & !1;
-        let theta = fields.float(Field::hf("rotary_emb_base"), 10_000.0)?;
+        let theta = fields.float(ConfigField::hf("rotary_emb_base"), 10_000.0)?;
         let rope =
             RopeParams::new(rotary, theta, &RopeFlavor::Plain).map_err(|e| e.for_family(FAMILY))?;
         let attention = AttentionParams::new(heads, heads, head_dim, true, rope)
             .map_err(|e| e.for_family(FAMILY))?
             .with_out_bias();
-        let eps = fields.float(Field::hf("layer_norm_eps"), 1e-5)?;
+        let eps = fields.float(ConfigField::hf("layer_norm_eps"), 1e-5)?;
         let norm = NormParams::of(NormKind::Layer, eps).map_err(|e| e.for_family(FAMILY))?;
         let layers = count("num_hidden_layers")?;
         Ok(StandardParams {

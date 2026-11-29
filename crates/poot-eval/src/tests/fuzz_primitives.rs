@@ -2,7 +2,7 @@
 
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::softmax;
 use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
@@ -443,7 +443,7 @@ fn fuzz_elementwise_correctness() {
         {
             let bld = Builder::for_tests();
             let x = bld.constant("x", TensorType::f32(vec![width])).unwrap();
-            let y = bld.unary(UnOp::Neg, x).unwrap();
+            let y = bld.unary(ElementwiseUnOp::Neg, x).unwrap();
             let g = bld.finish(y).unwrap();
             let mut inp = HashMap::new();
             inp.insert(
@@ -471,7 +471,7 @@ fn fuzz_elementwise_correctness() {
         {
             let bld = Builder::for_tests();
             let x = bld.constant("x", TensorType::f32(vec![width])).unwrap();
-            let y = bld.unary(UnOp::Exp, x).unwrap();
+            let y = bld.unary(ElementwiseUnOp::Exp, x).unwrap();
             let g = bld.finish(y).unwrap();
             let mut inp = HashMap::new();
             inp.insert(
@@ -499,10 +499,10 @@ fn fuzz_elementwise_correctness() {
         for (name, op, want_fn) in [
             (
                 "tanh",
-                UnOp::Tanh,
+                ElementwiseUnOp::Tanh,
                 (|v| libm::tanh(v as f64) as f32) as fn(f32) -> f32,
             ),
-            ("erf", UnOp::Erf, |v| libm::erf(v as f64) as f32),
+            ("erf", ElementwiseUnOp::Erf, |v| libm::erf(v as f64) as f32),
         ] {
             let bld = Builder::for_tests();
             let x = bld.constant("x", TensorType::f32(vec![width])).unwrap();
@@ -532,10 +532,10 @@ fn fuzz_elementwise_correctness() {
 
     // --- binary ops at widths 7, 33 (same-shape, no broadcast) ---
     let bin_cases = [
-        (BinOp::Add, "add"),
-        (BinOp::Sub, "sub"),
-        (BinOp::Mul, "mul"),
-        (BinOp::Max, "max"),
+        (ElementwiseBinOp::Add, "add"),
+        (ElementwiseBinOp::Sub, "sub"),
+        (ElementwiseBinOp::Mul, "mul"),
+        (ElementwiseBinOp::Max, "max"),
     ];
     for &width in &[7usize, 33] {
         for (opi, (op, op_name)) in bin_cases.iter().enumerate() {
@@ -570,10 +570,10 @@ fn fuzz_elementwise_correctness() {
                 .iter()
                 .zip(bd.iter())
                 .map(|(&a, &b)| match op {
-                    BinOp::Add => a + b,
-                    BinOp::Sub => a - b,
-                    BinOp::Mul => a * b,
-                    BinOp::Max => a.max(b),
+                    ElementwiseBinOp::Add => a + b,
+                    ElementwiseBinOp::Sub => a - b,
+                    ElementwiseBinOp::Mul => a * b,
+                    ElementwiseBinOp::Max => a.max(b),
                     _ => panic!("unexpected op"),
                 })
                 .collect();

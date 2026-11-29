@@ -12,9 +12,9 @@ use poot_tensor::DType;
 /// Why an [`crate::Executor`] call failed. A failure that may have left an executable's state dirty is reported as [`ExecError::NeedsReset`] on the next step; a device that cannot clean up after an abort is [`ExecError::Poisoned`] for good.
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
-    /// Loading weights, an entry or a kernel failed; see [`LoadError`].
+    /// Loading weights, an entry or a kernel failed; see [`DeviceLoadError`].
     #[error(transparent)]
-    Load(Box<LoadError>),
+    Load(Box<DeviceLoadError>),
     /// A step input or state reset did not match what the entry declares; see [`BindError`].
     #[error(transparent)]
     Bind(Box<BindError>),
@@ -77,8 +77,8 @@ pub enum ExecError {
     },
 }
 
-impl From<LoadError> for ExecError {
-    fn from(error: LoadError) -> Self {
+impl From<DeviceLoadError> for ExecError {
+    fn from(error: DeviceLoadError) -> Self {
         ExecError::Load(Box::new(error))
     }
 }
@@ -215,6 +215,10 @@ pub enum ValueUse {
 /// establishes every one, so each names a defect in the program, not a missing capability.
 #[derive(Debug, thiserror::Error)]
 pub enum PlanInvalid {
+    /// A computed constant of the program has no exact value: typing refuses such a constant before a graph
+    /// holds it.
+    #[error("computed constant: {0}")]
+    ComputedConstant(poot_graph_ir::error::ShapeError),
     /// A value needs a buffer of a storage with no element lane
     /// ([`poot_target::BufferStorage::device_elems`]): compile refuses such a value.
     #[error("a buffer of storage {storage} has no element lane")]
@@ -321,7 +325,7 @@ pub enum SourceCut {
 
 /// What a valid program asks for that the engine does not implement.
 #[derive(Debug, thiserror::Error)]
-pub enum Unsupported {
+pub enum UnsupportedProgram {
     /// A weight view cuts rows or columns out of a packed source stored planar, which has no byte range
     /// for that cut.
     #[error("weight {name}: a {cut:?} cut of a planar packed source")]
@@ -388,7 +392,7 @@ impl std::fmt::Display for StateSchema {
 
 /// Why weights, an entry or a kernel could not be loaded onto a device. Every variant is raised before the failed load publishes anything an entry could run.
 #[derive(Debug, thiserror::Error)]
-pub enum LoadError {
+pub enum DeviceLoadError {
     /// A checkpoint file mapped under the executable's weight store changed after it was loaded
     /// (ADR-0103 amendment: the identity check at each bind batch). Nothing was uploaded from it.
     #[error(transparent)]
@@ -400,9 +404,9 @@ pub enum LoadError {
     /// it, never something a caller's model or inputs can cause. See [`PlanInvalid`].
     #[error("invalid program: {0}")]
     PlanInvalid(#[from] PlanInvalid),
-    /// A valid program asks for something the engine does not implement; see [`Unsupported`].
+    /// A valid program asks for something the engine does not implement; see [`UnsupportedProgram`].
     #[error("unsupported: {0}")]
-    Unsupported(#[from] Unsupported),
+    Unsupported(#[from] UnsupportedProgram),
     /// A view's plan binds its root at a byte offset that is not inside it: not a whole number of the root's
     /// elements, or past its end. The planner's split never produces one; the engine checks it where it reads the
     /// plan, before any device sees an argument at that offset.
@@ -585,7 +589,7 @@ pub enum LoadError {
         /// The plan key of the kernel.
         key: String,
         /// The compile failure.
-        source: poot_codegen::CompileError,
+        source: poot_codegen::CodegenError,
     },
     /// A compiled artifact was presented for a body it was not compiled from.
     #[error("kernel {key}: {source}")]

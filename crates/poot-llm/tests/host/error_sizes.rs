@@ -125,7 +125,7 @@ fn ptx_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
         ),
         source_row(
             "poot_ptx_device::PtxGpuError::Codegen -> poot_codegen::CompileError",
-            poot_codegen::CompileError::Io(std::io::Error::other("t")),
+            poot_codegen::CodegenError::Io(std::io::Error::other("t")),
             poot_ptx_device::PtxGpuError::from,
         ),
     ]
@@ -134,7 +134,7 @@ fn ptx_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
 /// The ROCm links: `RocmGpuError` (2). Card 548: `RocmGpuError`
 /// shrank to a thin wrapper over `RocmError`/`ArchError` (the graph-walking executor's own
 /// `Plan`/`Eval`/`UseBeforeDef` variants it used to carry moved to the generic
-/// `poot_executor::LoadError`/`ExecError`, which this file does not track - `RocmDevice` never
+/// `poot_executor::DeviceLoadError`/`ExecError`, which this file does not track - `RocmDevice` never
 /// calls `poot_graph_plan::compile`/`poot_eval::eval` itself).
 fn rocm_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
     vec![

@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions,
-    ModelHandle, PreparedSetLimits, Serving, open_executor, program_retention,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
+    LoadOptions, ModelHandle, PreparedSetLimits, Serving, open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::ModelOutput;
@@ -301,7 +301,7 @@ fn references(
     let executor = poot_runtime_common::device_skip::open_or_skip(backend, open_executor(choice))?;
     let mut driver = Driver::new(load(dir), executor, driver_options())
         .expect("a driver")
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     Some(
         samplers
             .into_iter()
@@ -1231,7 +1231,7 @@ impl VlmReference {
             session,
             text: Driver::new(Arc::clone(handle), text, text_options)
                 .expect("a text driver")
-                .serve(Layout::Contiguous),
+                .serve(AdmittedKvLayout::Contiguous),
         }
     }
 

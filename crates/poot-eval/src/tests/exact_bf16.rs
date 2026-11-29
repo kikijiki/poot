@@ -12,7 +12,7 @@ use poot_tensor::HostTensor;
 /// crate (the CPU evaluator) must never depend on `poot-graph-plan`, even for tests -
 /// `poot_eval_does_not_depend_on_graph_plan` (`exact_i32.rs`) guards the Cargo.toml directly, since
 /// the oracle stays below the planner. `Builder` has no method for either op either way (compiler-only:
-/// `op.rs`'s doc), so each fixture below traces the pre-fold chain normally, then hand-rewrites it to
+/// `OpKind`'s doc), so each fixture below traces the pre-fold chain normally, then hand-rewrites it to
 /// the exact post-fold shape the real pass would produce for that one chain - not a
 /// re-implementation of the pass's general pattern match, just this fixture's own known shape,
 /// preserving every value id the eval-side assertions key on (`logits.id`, `widened.id`).
@@ -26,8 +26,8 @@ fn as_dense_contraction(g: Graph, x: ValueId, weight: ValueId) -> Graph {
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
             inputs: vec![
-                poot_graph_ir::Operand::Value(x),
-                poot_graph_ir::Operand::Value(weight),
+                poot_graph_ir::Atom::Value(x),
+                poot_graph_ir::Atom::Value(weight),
             ],
             out,
             layer: None,
@@ -46,8 +46,8 @@ fn as_dense_row_gather(g: Graph, table: ValueId, index: ValueId) -> Graph {
         *draft.eqns_mut() = vec![poot_graph_ir::Eqn {
             op: OpKind::DenseRowGather { source: dtype },
             inputs: vec![
-                poot_graph_ir::Operand::Value(table),
-                poot_graph_ir::Operand::Value(index),
+                poot_graph_ir::Atom::Value(table),
+                poot_graph_ir::Atom::Value(index),
             ],
             out,
             layer: None,
@@ -386,8 +386,8 @@ fn dense_row_gather_matches_gather_then_widen() {
                     source: DType::BF16,
                 },
                 inputs: vec![
-                    poot_graph_ir::Operand::Value(source.id()),
-                    poot_graph_ir::Operand::Value(token.id()),
+                    poot_graph_ir::Atom::Value(source.id()),
+                    poot_graph_ir::Atom::Value(token.id()),
                 ],
                 out: gathered_f32,
                 layer: None,
@@ -396,7 +396,7 @@ fn dense_row_gather_matches_gather_then_widen() {
                 op: OpKind::Reshape {
                     shape: vec![1, 3, 2],
                 },
-                inputs: vec![poot_graph_ir::Operand::Value(gathered_f32)],
+                inputs: vec![poot_graph_ir::Atom::Value(gathered_f32)],
                 out: widened.id(),
                 layer: None,
             },
@@ -523,12 +523,14 @@ fn an_unrelated_e4m3fn_branch_does_not_change_an_otherwise_ordinary_mixed_dtype_
         let cond = graph_fixtures::i32_constant(b, "cond", vec![2]).unwrap();
         let zero = graph_fixtures::i32_constant(b, "zero", vec![2]).unwrap();
         let one = graph_fixtures::i32_constant(b, "one", vec![2]).unwrap();
-        let binary_cond = b.binary(poot_graph_ir::BinOp::GeU, cond, zero).unwrap();
+        let binary_cond = b
+            .binary(poot_graph_ir::ElementwiseBinOp::GeU, cond, zero)
+            .unwrap();
         let selected = b.select(binary_cond, one, zero).unwrap();
         let selected_f32 = b.cast(selected, DType::F32).unwrap();
 
         let sum = b
-            .binary(poot_graph_ir::BinOp::Add, widened, selected_f32)
+            .binary(poot_graph_ir::ElementwiseBinOp::Add, widened, selected_f32)
             .unwrap();
         (bf16_table, idx, cond, zero, one, sum)
     };
@@ -561,7 +563,9 @@ fn an_unrelated_e4m3fn_branch_does_not_change_an_otherwise_ordinary_mixed_dtype_
     let e4m3_in = b.constant("e4m3_in", TensorType::f32(vec![2])).unwrap();
     let e4m3_mid = b.cast(e4m3_in, DType::E4M3FN).unwrap();
     let e4m3_out = b.cast(e4m3_mid, DType::F32).unwrap();
-    let output_b = b.binary(poot_graph_ir::BinOp::Add, sum, e4m3_out).unwrap();
+    let output_b = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, sum, e4m3_out)
+        .unwrap();
     let graph_b = b.finish(output_b).unwrap();
     let mut inputs_b = common_inputs(bf16_table.id(), idx.id(), cond.id(), zero.id(), one.id());
     inputs_b.insert(

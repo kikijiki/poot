@@ -97,7 +97,7 @@ impl Drop for CurrentContextGuard {
 /// How many native resources one context has created and how many graph launches it has issued: the
 /// numbers a warm replay must leave unchanged. A snapshot of [`OwnerCounters`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NativeCounters {
+pub struct PtxNativeCounters {
     /// CUDA graphs instantiated from a capture.
     pub graph_instantiations: u64,
     /// `cuGraphLaunch` calls.
@@ -112,7 +112,7 @@ pub struct NativeCounters {
     pub register_probes: u64,
 }
 
-/// The live counters behind [`NativeCounters`]; `Relaxed` is enough because they only count.
+/// The live counters behind [`PtxNativeCounters`]; `Relaxed` is enough because they only count.
 #[derive(Default)]
 pub(crate) struct OwnerCounters {
     pub(crate) graph_instantiations: AtomicU64,
@@ -128,8 +128,8 @@ impl OwnerCounters {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn snapshot(&self) -> NativeCounters {
-        NativeCounters {
+    pub(crate) fn snapshot(&self) -> PtxNativeCounters {
+        PtxNativeCounters {
             graph_instantiations: self.graph_instantiations.load(Ordering::Relaxed),
             graph_launches: self.graph_launches.load(Ordering::Relaxed),
             events: self.events.load(Ordering::Relaxed),

@@ -959,8 +959,16 @@ fn open_context_or_skip(test: &str) -> Option<RocmContext> {
 /// typed construction-time configuration, never an environment read) instead of the 600s
 /// default, so a forced-timeout test runs in ~1-2s.
 fn open_context_with_one_second_wait_bound_or_skip(test: &str) -> Option<RocmContext> {
+    open_context_with_wait_bound_or_skip(test, std::time::Duration::from_secs(1))
+}
+
+/// [`open_context_or_skip`] with `wait_timeout` as the context's wait bound.
+fn open_context_with_wait_bound_or_skip(
+    test: &str,
+    wait_timeout: std::time::Duration,
+) -> Option<RocmContext> {
     match RocmContext::new_with_options(RocmContextOptions {
-        wait_timeout: std::time::Duration::from_secs(1),
+        wait_timeout,
         ..RocmContextOptions::default()
     }) {
         Ok(ctx) => Some(ctx),
@@ -1140,6 +1148,16 @@ fn submissions_after_a_timed_out_completion_wait_are_refused() {
     assert_submissions_refused_without_touching_the_queue(&ctx, "completion");
 }
 
+/// Claim a slot of the context's queue that no packet ever fills. The read index stops at it, so every
+/// batch published behind it stays pending and never runs.
+fn stall_the_queue(ctx: &RocmContext) {
+    // SAFETY: the context's live queue; the claimed slot keeps its INVALID header, so the packet
+    // processor never consumes it or anything after it.
+    unsafe {
+        (ctx.hsa.funcs.hsa_queue_add_write_index_relaxed)(ctx.queue, 1);
+    }
+}
+
 /// A `synchronize` that outlives its bound poisons the context: the queued packets may still run.
 /// Skipping the poison in `synchronize`'s timeout branch turns it red.
 #[test]
@@ -1149,12 +1167,7 @@ fn submissions_after_a_timed_out_synchronize_are_refused() {
     ) else {
         return;
     };
-    // Claim a slot that no packet ever fills, so the read index never reaches the write index.
-    // SAFETY: the context's live queue; the claimed slot keeps its INVALID header, so the packet
-    // processor never consumes it.
-    unsafe {
-        (ctx.hsa.funcs.hsa_queue_add_write_index_relaxed)(ctx.queue, 1);
-    }
+    stall_the_queue(&ctx);
 
     let error = ctx.synchronize().expect_err("synchronize must time out");
 
@@ -2081,7 +2094,7 @@ fn compile_and_load(
                 ctx.isa_name()
             )
         });
-    let target = poot_codegen::Target::AmdGcn(arch);
+    let target = poot_codegen::CodegenTarget::AmdGcn(arch);
     let dir = std::env::temp_dir().join(format!(
         "poot-rocm-runtime-sc-fixture-{}",
         std::process::id()
@@ -2848,12 +2861,14 @@ fn write_host_bytes(
     })
 }
 
+/// A device address in a page no allocation maps.
+const UNMAPPED: u64 = 0x0000_1000_0000_0000;
+
 /// Dispatch the real `add` fixture with an output pointer into a page no allocation maps, so the first
 /// store takes a GPU memory fault whatever else the process has mapped (a wild store through a mapped
 /// address would corrupt it instead of faulting). The pointer comes from a mock allocation whose owner
 /// frees nothing.
 fn dispatch_out_of_bounds_store(ctx: &RocmContext) -> Result<(), RocmError> {
-    const UNMAPPED: usize = 0x0000_1000_0000_0000;
     let body = poot_kernel_ir::fixtures::add_kernel();
     let (module, compiled) = compile_and_load(ctx, "add", &body);
     let kernel = ctx
@@ -2866,7 +2881,7 @@ fn dispatch_out_of_bounds_store(ctx: &RocmContext) -> Result<(), RocmError> {
         .upload_f32(&[1.0; 4], BufferRole::Input)
         .expect("upload b");
     let (owner, _events) = recording_owner(1);
-    let wild = mock_buffer(UNMAPPED, owner);
+    let wild = mock_buffer(UNMAPPED as usize, owner);
     let kernarg = ctx
         .bind_kernarg(
             &kernel,
@@ -2888,7 +2903,7 @@ fn dispatch_out_of_bounds_store(ctx: &RocmContext) -> Result<(), RocmError> {
 
 /// SC-001 (memory fault half): a kernel that stores through an unmapped pointer takes a GPU memory
 /// fault. The process survives, the dispatch returns the typed `DeviceLost` with what the GPU
-/// reported, and every later call on the context is refused as poisoned. Mutation: skip
+/// reported, and the poisoned context refuses a later call with the same loss. Mutation: skip
 /// `watch_agent_faults` in `new_inner`; ROCr aborts the process on the fault (red: SIGABRT, "Memory
 /// access fault by GPU node-1"). The queue-error half is
 /// `an_invalid_aql_packet_inactivates_the_queue_into_a_typed_fault`.
@@ -2898,19 +2913,98 @@ fn an_out_of_bounds_store_is_a_typed_device_lost_and_poisons_the_context() {
         return;
     };
     let lost = dispatch_out_of_bounds_store(&ctx);
-    assert!(
-        matches!(
-            lost,
-            Err(RocmError::DeviceLost(DeviceFault::MemoryFault { .. }))
-        ),
-        "got {lost:?}"
-    );
+    let Err(RocmError::DeviceLost {
+        fault: DeviceFault::MemoryFault { .. },
+        in_flight,
+    }) = lost
+    else {
+        panic!("got {lost:?}");
+    };
+    // The report names the kernel and the slot whose buffer the fault landed in (its output, slot 2).
+    assert_eq!(in_flight.dispatches, 1, "{in_flight}");
+    assert!(in_flight.changed_kernargs.is_empty(), "{in_flight}");
+    assert_eq!(in_flight.unread_kernargs, 0, "{in_flight}");
+    let [bound] = in_flight.bound_fault_page.as_slice() else {
+        panic!("one buffer covers the faulting page: {in_flight}");
+    };
+    assert_eq!((bound.slot, bound.buffer), (2, UNMAPPED), "{in_flight}");
+    assert!(in_flight.kernels.contains(&bound.kernel), "{in_flight}");
     assert!(ctx.is_poisoned());
     let next = ctx.synchronize();
-    assert!(
-        matches!(next, Err(RocmError::ContextPoisoned { .. })),
-        "the step after a lost device must be refused as poisoned, got {next:?}"
+    let Err(RocmError::DeviceLost {
+        in_flight: again, ..
+    }) = next
+    else {
+        panic!("the step after a lost device must name the loss again, got {next:?}");
+    };
+    assert_eq!(again, in_flight);
+}
+
+/// POOT-1659: a lost device reports an unfinished dispatch whose kernarg segment no longer holds what was
+/// bound. The row zeroes the first input's pointer after binding, so the kernel reads through a null pointer:
+/// the fault is in page 0 and the report names the word. The fault is recorded before the host's next call,
+/// and that call still reports the loss. Mutations: compare the segment with itself in
+/// `InFlightReport::record`: the changed kernarg is missing. Answer `ContextPoisoned` from
+/// `RocmContext::refusal` whatever fault is recorded: the loss is reported without its fault.
+#[test]
+fn a_lost_device_reports_a_kernarg_that_changed_after_it_was_bound() {
+    let Some(ctx) = open_context_or_skip("a_lost_device_reports_a_changed_kernarg") else {
+        return;
+    };
+    let body = poot_kernel_ir::fixtures::add_kernel();
+    let (module, compiled) = compile_and_load(&ctx, "add", &body);
+    let kernel = ctx
+        .lookup_kernel(&module, compiled.entry_point())
+        .expect("lookup add");
+    let [a, b, out] = [(); 3].map(|()| {
+        ctx.upload_f32(&[1.0; 4], BufferRole::Input)
+            .expect("upload")
+    });
+    let kernarg = ctx
+        .bind_kernarg(
+            &kernel,
+            &[
+                KernargSlot::at_base(&a, 4),
+                KernargSlot::at_base(&b, 4),
+                KernargSlot::at_base(&out, 4),
+            ],
+        )
+        .expect("bind kernarg");
+    ctx.write_raw_bytes(kernarg.kernarg(), 0, &0u64.to_le_bytes())
+        .expect("overwrite the first pointer");
+    ctx.enqueue_graph_batched(
+        &[(kernel.clone(), kernarg.clone(), (4, 1, 1), (4, 1, 1))],
+        &[&[ElementKind::F32, ElementKind::F32, ElementKind::F32]],
+    )
+    .expect("enqueue");
+    // The fault arrives on an HSA thread: the host's next call is made only once it has.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ctx.is_poisoned() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no fault was reported"
+        );
+        std::thread::yield_now();
+    }
+    let lost = ctx.synchronize();
+    let Err(RocmError::DeviceLost {
+        fault: DeviceFault::MemoryFault { address, .. },
+        in_flight,
+    }) = lost
+    else {
+        panic!("got {lost:?}");
+    };
+    eprintln!("fault at {address:#x}: {in_flight}");
+    assert_eq!(address, 0, "{in_flight}");
+    let [changed] = in_flight.changed_kernargs.as_slice() else {
+        panic!("one kernarg changed: {in_flight}");
+    };
+    assert_eq!(
+        (changed.offset, changed.wrote, changed.holds),
+        (0, a.device_ptr(), 0),
+        "{in_flight}"
     );
+    assert!(in_flight.bound_fault_page.is_empty(), "{in_flight}");
 }
 
 /// The queue error callback ROCr calls for an inactivated queue records the status and poisons.
@@ -2968,9 +3062,249 @@ fn an_invalid_aql_packet_inactivates_the_queue_into_a_typed_fault() {
     assert!(ctx.is_poisoned());
     let next = ctx.synchronize();
     assert!(
-        matches!(next, Err(RocmError::ContextPoisoned { .. })),
+        matches!(&next, Err(RocmError::DeviceLost { fault: named, .. }) if *named == fault),
         "got {next:?}"
     );
+}
+
+/// The status the report rows deliver as a queue error.
+const QUEUE_FAULT: u32 = 0x1009;
+
+/// Report a queue error to the context behind `poison`, through the callback ROCr calls for one.
+fn report_queue_error(poison: &DevicePoison) {
+    // The data holds one reference to the poison state, which the test never gives back.
+    let data = poison.queue_callback_data();
+    // SAFETY: `data` came from `queue_callback_data` and its reference is never released; the callback
+    // does not read the queue pointer.
+    unsafe {
+        crate::queue::queue_error_callback(QUEUE_FAULT, std::ptr::null_mut(), data);
+    }
+}
+
+/// [`report_queue_error`] on another thread, as soon as `inside_the_wait` says the caller's thread has
+/// reached the wait the row is about.
+fn report_queue_error_when(
+    ctx: &RocmContext,
+    inside_the_wait: impl Fn() -> bool + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let poison = ctx.timeouts.device_poison();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !inside_the_wait() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the wait was never reached"
+            );
+            std::thread::yield_now();
+        }
+        report_queue_error(&poison);
+    })
+}
+
+/// The report of a loss to [`QUEUE_FAULT`].
+fn queue_loss(refused: Result<(), RocmError>) -> Box<InFlightReport> {
+    let Err(RocmError::DeviceLost { fault, in_flight }) = refused else {
+        panic!("got {refused:?}");
+    };
+    assert_eq!(
+        fault,
+        DeviceFault::QueueError(crate::HsaStatus { code: QUEUE_FAULT })
+    );
+    in_flight
+}
+
+/// POOT-1659: a fault arrives on an HSA thread and can land with no batch pending (after a wait
+/// succeeded, or among upload copies). Every call the context then refuses names it, however many asked
+/// before, and a report that compared no segment says nothing about segments. Mutations: in
+/// `RocmContext::refusal`, build the loss only while a batch is pending, and answer `ContextPoisoned`
+/// otherwise (the first call is red). Print the "no readable kernarg differs" clause whenever no segment
+/// differs.
+#[test]
+fn a_fault_with_nothing_pending_is_named_by_every_refused_call() {
+    let Some(ctx) = open_context_or_skip("a_fault_with_nothing_pending_is_named") else {
+        return;
+    };
+    let (kernel, kernarg) = unexecuted_dispatch(&ctx);
+    report_queue_error(&ctx.timeouts.device_poison());
+    let write_index_before = write_index(&ctx);
+
+    for refused in [
+        ctx.synchronize(),
+        ctx.synchronize(),
+        ctx.dispatch(&kernel, &kernarg, &[], (1, 1, 1), (1, 1, 1)),
+        ctx.enqueue_graph_batched(&[(kernel, kernarg, (1, 1, 1), (1, 1, 1))], &[&[]])
+            .map(drop),
+    ] {
+        let in_flight = queue_loss(refused);
+        assert_eq!(in_flight.dispatches, 0, "{in_flight}");
+        assert!(
+            !in_flight.to_string().contains("kernarg"),
+            "no segment was compared: {in_flight}"
+        );
+    }
+    assert_eq!(
+        write_index(&ctx),
+        write_index_before,
+        "a refused submission must not reserve a queue slot"
+    );
+}
+
+/// POOT-1659: a loss that ends the wait for several pending batches is reported over all of them, built
+/// once they are all abandoned. Two real batches sit behind a stalled queue slot; the fault is delivered
+/// once the host is in the batch wait. Mutation: in `complete_pending`, give up on the newest batch alone
+/// and abandon the earlier ones after the error is built; the report counts 1 dispatch, not 3.
+#[test]
+fn a_loss_while_waiting_reports_every_pending_submission() {
+    let Some(ctx) = open_context_with_wait_bound_or_skip(
+        "a_loss_while_waiting_reports_every_pending_submission",
+        std::time::Duration::from_secs(30),
+    ) else {
+        return;
+    };
+    stall_the_queue(&ctx);
+    let (kernel, kernarg) = unexecuted_dispatch(&ctx);
+    let packet = (kernel, kernarg, (1, 1, 1), (1, 1, 1));
+    ctx.enqueue_graph_batched(&[packet.clone(), packet.clone()], &[&[], &[]])
+        .expect("enqueue the older batch");
+    ctx.enqueue_graph_batched(&[packet], &[&[]])
+        .expect("enqueue the newer batch");
+    let waits = ctx.batch_waits();
+    let reporter = report_queue_error_when(&ctx, move || waits.load(Ordering::SeqCst) == 1);
+
+    let lost = ctx.synchronize();
+
+    reporter.join().expect("report the fault");
+    let in_flight = queue_loss(lost);
+    assert_eq!(in_flight.dispatches, 3, "{in_flight}");
+    assert_eq!(ctx.timeouts.abandoned().len(), 2);
+}
+
+/// POOT-1659: a loss that ends the publication of a chunked batch reports the whole batch: its first
+/// chunk is published and may be running. A batch as long as the ring publishes its first half behind a
+/// stalled slot and has no room for the second; the fault is delivered once both halves are reserved.
+/// Mutation: in `enqueue`, abandon a batch that failed to publish without its kernels and kernargs; the
+/// report counts 0 dispatches.
+#[test]
+fn a_loss_while_publishing_in_chunks_reports_every_dispatch() {
+    let Some(ctx) = open_context_with_wait_bound_or_skip(
+        "a_loss_while_publishing_in_chunks_reports_every_dispatch",
+        std::time::Duration::from_secs(30),
+    ) else {
+        return;
+    };
+    let ring = ctx.queue_layout().size as usize;
+    stall_the_queue(&ctx);
+    let (kernel, kernarg) = unexecuted_dispatch(&ctx);
+    let batch = vec![(kernel, kernarg, (1, 1, 1), (1, 1, 1)); ring];
+    let elements: Vec<&[ElementKind]> = vec![&[]; ring];
+    let queue = ctx.queue as usize;
+    let add_write_index = ctx.hsa.funcs.hsa_queue_add_write_index_relaxed;
+    let both_chunks_reserved = write_index(&ctx) + ring as u64;
+    let reporter = report_queue_error_when(&ctx, move || {
+        // SAFETY: `queue` is the context's queue, alive until after this thread is joined; adding 0
+        // only reads the index, which any thread may do.
+        let reserved = unsafe { add_write_index(queue as *const _, 0) };
+        reserved >= both_chunks_reserved
+    });
+
+    let lost = ctx.enqueue_graph_batched(&batch, &elements).map(drop);
+
+    reporter.join().expect("report the fault");
+    let in_flight = queue_loss(lost);
+    assert_eq!(in_flight.dispatches, ring, "{in_flight}");
+    assert_eq!(ctx.timeouts.abandoned().len(), 1);
+}
+
+/// POOT-1659: a report lists each differing segment and each `(kernel, slot, buffer)` on the faulting
+/// page once, however many dispatches bind it, and says how many it left out. Nine `add` kernargs, each
+/// with its first pointer zeroed, are replayed twice behind a stalled slot, and one dispatch binds the
+/// output buffer in nine slots. The fault is recorded as the system event handler records one, in the
+/// output buffer's page. Mutations: drop either `seen` check of `add_changed_kernarg` or
+/// `add_fault_page_binding`; drop either count of the entries past the list.
+#[test]
+fn a_long_report_lists_each_finding_once_and_counts_the_rest() {
+    let Some(ctx) = open_context_or_skip("a_long_report_lists_each_finding_once") else {
+        return;
+    };
+    let body = poot_kernel_ir::fixtures::add_kernel();
+    let (module, compiled) = compile_and_load(&ctx, "add", &body);
+    let add = ctx
+        .lookup_kernel(&module, compiled.entry_point())
+        .expect("lookup add");
+    let [a, b, out] = [(); 3].map(|()| {
+        ctx.upload_f32(&[1.0; 4], BufferRole::Input)
+            .expect("upload")
+    });
+    let adds: Vec<BatchedDispatch> = (0..9)
+        .map(|_| {
+            let kernarg = ctx
+                .bind_kernarg(
+                    &add,
+                    &[
+                        KernargSlot::at_base(&a, 4),
+                        KernargSlot::at_base(&b, 4),
+                        KernargSlot::at_base(&out, 4),
+                    ],
+                )
+                .expect("bind add");
+            ctx.write_raw_bytes(kernarg.kernarg(), 0, &0u64.to_le_bytes())
+                .expect("overwrite the first pointer");
+            (add.clone(), kernarg, (4, 1, 1), (4, 1, 1))
+        })
+        .collect();
+    let wide = KernelHandle::for_test(0, 9 * 16, 0, 0, &[]);
+    let wide_kernarg = ctx
+        .bind_kernarg(&wide, &[KernargSlot::at_base(&out, 4); 9])
+        .expect("bind the nine-slot kernarg");
+    stall_the_queue(&ctx);
+    let elements: [&[ElementKind]; 9] = [&[ElementKind::F32; 3]; 9];
+    for _ in 0..2 {
+        ctx.enqueue_graph_batched(&adds, &elements)
+            .expect("enqueue the recording");
+    }
+    ctx.enqueue_graph_batched(&[(wide, wide_kernarg, (1, 1, 1), (1, 1, 1))], &[&[]])
+        .expect("enqueue the nine-slot dispatch");
+    ctx.timeouts
+        .device_poison()
+        .downgrade()
+        .upgrade()
+        .expect("the context holds the poison state")
+        .lose(DeviceFault::MemoryFault {
+            address: out.device_ptr(),
+            reason_mask: 0,
+        });
+
+    let lost = ctx.synchronize();
+
+    let Err(RocmError::DeviceLost { in_flight, .. }) = lost else {
+        panic!("got {lost:?}");
+    };
+    assert_eq!(in_flight.dispatches, 19, "{in_flight}");
+    assert_eq!(
+        (
+            in_flight.changed_kernargs.len(),
+            in_flight.unlisted_changed_kernargs
+        ),
+        (8, 1),
+        "nine segments differ: {in_flight}"
+    );
+    let listed: Vec<(&str, usize)> = in_flight
+        .bound_fault_page
+        .iter()
+        .map(|binding| (binding.kernel.as_str(), binding.slot))
+        .collect();
+    let expected: Vec<(&str, usize)> = std::iter::once(("add.kd", 2))
+        .chain((0..7).map(|slot| ("kernel.kd", slot)))
+        .collect();
+    assert_eq!(listed, expected, "{in_flight}");
+    assert_eq!(in_flight.unlisted_fault_page_bindings, 2, "{in_flight}");
+    let text = in_flight.to_string();
+    for clause in [
+        "; 1 more differing kernarg segments not listed",
+        "; 2 more bindings of the fault page not listed",
+    ] {
+        assert!(text.contains(clause), "{clause:?} is missing from {text}");
+    }
 }
 
 /// SC-d (ROCm): the integer `Rvalue::VectorLoad` fixtures, compiled for the live device through the production path

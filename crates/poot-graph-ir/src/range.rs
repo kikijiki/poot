@@ -26,8 +26,8 @@
 
 use std::collections::HashMap;
 
-use crate::graph::{Eqn, Graph, Operand, Storage, ValueId, ValueTable};
-use crate::op::{BinOp, OpKind, RedOp, UnOp};
+use crate::graph::{Atom, Eqn, Graph, Storage, ValueId, ValueTable};
+use crate::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use crate::precision::FragmentDtype;
 use crate::types::{DType, Scalar};
 
@@ -236,8 +236,8 @@ pub fn value_ranges(graph: &Graph) -> RangeFacts {
             .inputs
             .iter()
             .filter_map(|operand| match operand {
-                Operand::Value(id) => Some(clamps[*id].iter().copied()),
-                Operand::Lit(_) => None,
+                Atom::Value(id) => Some(clamps[*id].iter().copied()),
+                Atom::Lit(_) => None,
             })
             .flatten()
             .chain(narrowed_by)
@@ -263,7 +263,7 @@ fn observed_flags(
     observes: &ValueTable<Vec<ValueId>>,
     eqn: &Eqn,
 ) -> Vec<ValueId> {
-    let [Operand::Value(operand)] = eqn.inputs.as_slice() else {
+    let [Atom::Value(operand)] = eqn.inputs.as_slice() else {
         return Vec::new();
     };
     match eqn.op {
@@ -283,11 +283,11 @@ fn observed_flags(
 
 /// The range of one operand: a literal is a point, a value its proven range. A non-I32 value (the
 /// source of a `Cast`) has no word range of its own and reads as every `i32` word.
-fn operand_range(ranges: &ValueTable<Option<IndexRange>>, operand: &Operand) -> IndexRange {
+fn operand_range(ranges: &ValueTable<Option<IndexRange>>, operand: &Atom) -> IndexRange {
     match operand {
-        Operand::Lit(Scalar::I32(word)) => IndexRange::point(*word),
-        Operand::Lit(_) => IndexRange::I32,
-        Operand::Value(id) => ranges[*id].unwrap_or(IndexRange::I32),
+        Atom::Lit(Scalar::I32(word)) => IndexRange::point(*word),
+        Atom::Lit(_) => IndexRange::I32,
+        Atom::Value(id) => ranges[*id].unwrap_or(IndexRange::I32),
     }
 }
 
@@ -302,13 +302,13 @@ const EXACT_F32: f64 = 16_777_216.0;
 fn f32_bounds(
     graph: &Graph,
     defs: &ValueTable<Option<usize>>,
-    operand: &Operand,
+    operand: &Atom,
     memo: &mut HashMap<ValueId, Option<(f64, f64)>>,
 ) -> Option<(f64, f64)> {
     let id = match operand {
-        Operand::Lit(Scalar::F32(x)) => return exact_bounds(f64::from(*x), f64::from(*x)),
-        Operand::Lit(Scalar::I32(_)) => return None,
-        Operand::Value(id) => *id,
+        Atom::Lit(Scalar::F32(x)) => return exact_bounds(f64::from(*x), f64::from(*x)),
+        Atom::Lit(Scalar::I32(_)) => return None,
+        Atom::Value(id) => *id,
     };
     if let Some(known) = memo.get(&id) {
         return *known;
@@ -317,12 +317,14 @@ fn f32_bounds(
         let eqn = &graph.eqns()[defs[id]?];
         let mut input = |index: usize| f32_bounds(graph, defs, eqn.inputs.get(index)?, memo);
         match eqn.op {
-            OpKind::Binary(BinOp::Ge) => Some((0.0, 1.0)),
-            OpKind::Binary(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul)) => {
+            OpKind::Binary(ElementwiseBinOp::Ge) => Some((0.0, 1.0)),
+            OpKind::Binary(
+                op @ (ElementwiseBinOp::Add | ElementwiseBinOp::Sub | ElementwiseBinOp::Mul),
+            ) => {
                 let ((a_lo, a_hi), (b_lo, b_hi)) = (input(0)?, input(1)?);
                 let corners = match op {
-                    BinOp::Add => [a_lo + b_lo, a_hi + b_hi, a_lo + b_lo, a_hi + b_hi],
-                    BinOp::Sub => [a_lo - b_hi, a_hi - b_lo, a_lo - b_hi, a_hi - b_lo],
+                    ElementwiseBinOp::Add => [a_lo + b_lo, a_hi + b_hi, a_lo + b_lo, a_hi + b_hi],
+                    ElementwiseBinOp::Sub => [a_lo - b_hi, a_hi - b_lo, a_lo - b_hi, a_hi - b_lo],
                     _ => [a_lo * b_lo, a_lo * b_hi, a_hi * b_lo, a_hi * b_hi],
                 };
                 exact_bounds(
@@ -353,7 +355,7 @@ fn equation_range(
     defs: &ValueTable<Option<usize>>,
     ranges: &ValueTable<Option<IndexRange>>,
     op: &OpKind,
-    inputs: &[Operand],
+    inputs: &[Atom],
 ) -> IndexRange {
     let at = |index: usize| {
         inputs
@@ -361,13 +363,13 @@ fn equation_range(
             .map_or(IndexRange::I32, |operand| operand_range(ranges, operand))
     };
     let source_dtype = |index: usize| match inputs.get(index) {
-        Some(Operand::Value(id)) => Some(graph.aval(*id).dtype),
+        Some(Atom::Value(id)) => Some(graph.aval(*id).dtype),
         _ => None,
     };
     match op {
         OpKind::Iota { len, .. } => IndexRange::below((*len).max(1)).unwrap_or(IndexRange::I32),
         OpKind::ArgTopK { .. } => match inputs.first() {
-            Some(Operand::Value(id)) => graph
+            Some(Atom::Value(id)) => graph
                 .aval(*id)
                 .shape
                 .last()
@@ -377,7 +379,7 @@ fn equation_range(
         },
         // The padded order holds rows and the sentinel `rows`; the tile words hold buckets `0..=experts`.
         OpKind::ExpertGroup { experts, .. } => match inputs.first() {
-            Some(Operand::Value(id)) => graph
+            Some(Atom::Value(id)) => graph
                 .aval(*id)
                 .shape
                 .first()
@@ -389,15 +391,15 @@ fn equation_range(
         OpKind::BlockTopK(_) => inputs
             .first()
             .and_then(|operand| match operand {
-                Operand::Value(id) => graph.aval(*id).shape.last().copied(),
-                Operand::Lit(_) => None,
+                Atom::Value(id) => graph.aval(*id).shape.last().copied(),
+                Atom::Lit(_) => None,
             })
             .and_then(|blocks| IndexRange::new(-1, i64::try_from(blocks.max(2)).ok()?))
             .unwrap_or(IndexRange::I32),
         OpKind::SampleToken { .. } => match inputs.first() {
             // `(token, non_finite_index)`: the token is a logits column; the second word is `-1` or the lowest
             // non-finite index, also a column.
-            Some(Operand::Value(id)) => graph
+            Some(Atom::Value(id)) => graph
                 .aval(*id)
                 .shape
                 .last()
@@ -406,7 +408,7 @@ fn equation_range(
             _ => IndexRange::I32,
         },
         OpKind::Binary(op) => binary_range(*op, at(0), at(1)),
-        OpKind::Unary(UnOp::Not) => {
+        OpKind::Unary(ElementwiseUnOp::Not) => {
             // `!x == -x - 1`.
             let (lo, hi) = at(0).closed();
             IndexRange::from_closed(-hi - 1, -lo - 1)
@@ -450,7 +452,7 @@ fn equation_range(
             axis,
             ..
         } => match inputs.first() {
-            Some(Operand::Value(id)) => {
+            Some(Atom::Value(id)) => {
                 let extent = graph.aval(*id).shape.get(*axis).copied().unwrap_or(1);
                 match i64::try_from(extent) {
                     Ok(extent) => {
@@ -482,38 +484,40 @@ fn select_range(
     graph: &Graph,
     defs: &ValueTable<Option<usize>>,
     ranges: &ValueTable<Option<IndexRange>>,
-    inputs: &[Operand],
+    inputs: &[Atom],
 ) -> (IndexRange, Option<ValueId>) {
     let [condition, if_true, if_false] = inputs else {
         return (IndexRange::I32, None);
     };
     let comparison = match condition {
-        Operand::Value(id) => defs[*id].map(|index| &graph.eqns()[index]).and_then(|eqn| {
+        Atom::Value(id) => defs[*id].map(|index| &graph.eqns()[index]).and_then(|eqn| {
             match (&eqn.op, eqn.inputs.as_slice()) {
                 (
-                    OpKind::Binary(op @ (BinOp::Ge | BinOp::GeU)),
-                    [Operand::Value(compared), Operand::Lit(Scalar::I32(bound))],
+                    OpKind::Binary(op @ (ElementwiseBinOp::Ge | ElementwiseBinOp::GeU)),
+                    [Atom::Value(compared), Atom::Lit(Scalar::I32(bound))],
                 ) => Some((*op, *compared, i64::from(*bound))),
                 _ => None,
             }
         }),
-        Operand::Lit(_) => None,
+        Atom::Lit(_) => None,
     };
-    let narrowed = |branch: &Operand, condition_holds: bool| {
+    let narrowed = |branch: &Atom, condition_holds: bool| {
         let range = operand_range(ranges, branch);
         let Some((op, compared, bound)) = comparison else {
             return range;
         };
-        if !matches!(branch, Operand::Value(id) if *id == compared) {
+        if !matches!(branch, Atom::Value(id) if *id == compared) {
             return range;
         }
         let implied = match (op, condition_holds) {
             // `x <u k` for a positive bound is `0 <= x < k`.
-            (BinOp::GeU, false) => IndexRange::new(0, bound),
+            (ElementwiseBinOp::GeU, false) => IndexRange::new(0, bound),
             // `x >=u k` leaves a nonnegative `x` at or above `k`.
-            (BinOp::GeU, true) if range.nonnegative() => IndexRange::new(bound, range.hi_exclusive),
-            (BinOp::Ge, false) => IndexRange::new(range.lo, bound),
-            (BinOp::Ge, true) => IndexRange::new(bound, range.hi_exclusive),
+            (ElementwiseBinOp::GeU, true) if range.nonnegative() => {
+                IndexRange::new(bound, range.hi_exclusive)
+            }
+            (ElementwiseBinOp::Ge, false) => IndexRange::new(range.lo, bound),
+            (ElementwiseBinOp::Ge, true) => IndexRange::new(bound, range.hi_exclusive),
             _ => None,
         };
         implied
@@ -526,45 +530,50 @@ fn select_range(
     let tightened =
         taken != operand_range(ranges, if_true) || fallback != operand_range(ranges, if_false);
     let condition = match condition {
-        Operand::Value(id) if tightened => Some(*id),
+        Atom::Value(id) if tightened => Some(*id),
         _ => None,
     };
     (taken.union(&fallback), condition)
 }
 
-fn binary_range(op: BinOp, left: IndexRange, right: IndexRange) -> IndexRange {
+fn binary_range(op: ElementwiseBinOp, left: IndexRange, right: IndexRange) -> IndexRange {
     let (llo, lhi) = left.closed();
     let (rlo, rhi) = right.closed();
     match op {
-        BinOp::Add => IndexRange::from_closed(llo + rlo, lhi + rhi),
-        BinOp::Sub => IndexRange::from_closed(llo - rhi, lhi - rlo),
-        BinOp::Mul => {
+        ElementwiseBinOp::Add => IndexRange::from_closed(llo + rlo, lhi + rhi),
+        ElementwiseBinOp::Sub => IndexRange::from_closed(llo - rhi, lhi - rlo),
+        ElementwiseBinOp::Mul => {
             // Bounds are `i32`-sized, so the four products fit `i64`.
             let products = [llo * rlo, llo * rhi, lhi * rlo, lhi * rhi];
             let lo = products.into_iter().min().unwrap_or(0);
             let hi = products.into_iter().max().unwrap_or(0);
             IndexRange::from_closed(lo, hi)
         }
-        BinOp::Max => IndexRange::from_closed(llo.max(rlo), lhi.max(rhi)),
-        BinOp::Ge | BinOp::GeU => IndexRange {
+        ElementwiseBinOp::Max => IndexRange::from_closed(llo.max(rlo), lhi.max(rhi)),
+        ElementwiseBinOp::Ge | ElementwiseBinOp::GeU => IndexRange {
             lo: 0,
             hi_exclusive: 2,
         },
         // `x % d` for an unsigned divisor `d` is below `d`; a divisor range that is a positive `i32`
         // range is its own unsigned range.
-        BinOp::RemU if right.nonnegative() => IndexRange::from_closed(0, (rhi - 1).max(0)),
+        ElementwiseBinOp::RemU if right.nonnegative() => {
+            IndexRange::from_closed(0, (rhi - 1).max(0))
+        }
         // `x & m` of a nonnegative mask is in `[0, m]`.
-        BinOp::And => match (left.nonnegative(), right.nonnegative()) {
+        ElementwiseBinOp::And => match (left.nonnegative(), right.nonnegative()) {
             (true, true) => IndexRange::from_closed(0, lhi.min(rhi)),
             (true, false) => IndexRange::from_closed(0, lhi),
             (false, true) => IndexRange::from_closed(0, rhi),
             (false, false) => IndexRange::I32,
         },
         // A logical right shift of a nonnegative word never grows it.
-        BinOp::Shr if left.nonnegative() => IndexRange::from_closed(0, lhi),
-        BinOp::Div | BinOp::RemU | BinOp::Or | BinOp::Xor | BinOp::Shl | BinOp::Shr => {
-            IndexRange::I32
-        }
+        ElementwiseBinOp::Shr if left.nonnegative() => IndexRange::from_closed(0, lhi),
+        ElementwiseBinOp::Div
+        | ElementwiseBinOp::RemU
+        | ElementwiseBinOp::Or
+        | ElementwiseBinOp::Xor
+        | ElementwiseBinOp::Shl
+        | ElementwiseBinOp::Shr => IndexRange::I32,
     }
 }
 

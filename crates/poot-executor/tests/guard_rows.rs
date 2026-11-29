@@ -17,10 +17,10 @@
 use std::sync::Arc;
 
 use poot_executor::{
-    BindError, Device, Dispatch, Engine, EntryId, ExecError, ExecutableId, Executor, HostSync,
-    RowFill, StepInputs, SyncReads, SyncWrites,
+    BindError, Device, DeviceDispatch, Engine, EntryId, ExecError, ExecutableId, Executor,
+    HostSync, RowFill, StepInputs, SyncReads, SyncWrites,
 };
-use poot_graph_ir::{BinOp, Builder, Graph, Slot, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Slot, TensorType};
 use poot_graph_plan::{CompileOptions, staged::ExpertPlacement, staged::SyncPoint};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
@@ -101,7 +101,7 @@ impl Device for Recorder {
     fn begin(&mut self) -> Result<(), Never> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), Never> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), Never> {
         Ok(())
     }
     fn copy(&mut self, _src: &usize, _src_offset: u64, _dst: &usize) -> Result<(), Never> {
@@ -172,7 +172,7 @@ fn routed_decode() -> Graph {
     let y = poot_blocks::moe::moe(
         &b,
         x,
-        poot_blocks::moe::MoeWeights {
+        poot_blocks::moe::MoeTensors {
             router_w: router,
             w_in: gate_up,
             w_out: down,
@@ -184,7 +184,7 @@ fn routed_decode() -> Graph {
         },
     )
     .unwrap();
-    let out = b.binary(BinOp::Add, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     b.finish(out).unwrap()
 }
 

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use poot_codegen::Target;
+use poot_codegen::CodegenTarget;
 use poot_codegen::emit_llvm_ir;
 use poot_target::AmdArch;
 
@@ -14,7 +14,7 @@ use poot_target::AmdArch;
 fn amdgcn_f32_to_bf16(x: f32) -> u16 {
     let ir = emit_llvm_ir(
         &poot_kernelgen::cast_f32_to_bf16("cast_f32_bf16_nan"),
-        Target::AmdGcn(AmdArch::gfx1151()),
+        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
     )
     .unwrap();
     let lines: Vec<&str> = ir.lines().map(str::trim).collect();

@@ -1,5 +1,5 @@
 //! Test-only [`poot_target::DeviceCaps`] fixtures (card 522): every production planner entry
-//! point now requires a real caller-supplied `&DeviceCaps` (a runtime's `Context::device_caps()`), so a
+//! point now requires a real caller-supplied `&DeviceCaps` (a runtime's `device_caps()`), so a
 //! test outside `poot-graph-plan` (which has its own `#[cfg(test)]`-gated in-crate twin of this same
 //! table) reaches this cross-crate-safe dev-dependency instead. `poot-test-util` is `publish = false`
 //! and used only as a `dev-dependency`, so Cargo structurally prevents this from ever reaching a
@@ -77,7 +77,6 @@ pub fn wgpu_rdna3_igpu() -> DeviceCaps {
         e4m3_storage: E4m3Storage::PackedLanes,
         native_two_byte_floats: false,
         rounding_conversions: RoundingConversions::NONE,
-        peer_transport: false,
         // wgpu-core raises RADV's 4 to the WebGPU floor of 32 ([`vulkan_rdna3_igpu`] keeps the raw 4).
         storage_offset_align: NonZeroU64::new(32).unwrap(),
         perf_calibration: Calibrated::STRIX_HALO_VULKAN,

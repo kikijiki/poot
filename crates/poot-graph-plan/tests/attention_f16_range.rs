@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::{
-    AttentionAttrs, Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, Operand,
-    OperandPrecision, TensorType, ValueId,
+    Atom, AttentionAttrs, Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, OperandPrecision,
+    TensorType, ValueId,
 };
 use poot_graph_plan::{CompileLimits, CompileOptions, Program, Target, compile};
 use poot_target::{AmdArch, Backend, DeviceCaps, MatrixUnits, Queried, SubgroupSupport};
@@ -111,7 +111,7 @@ fn attention(
                 precision,
                 ..AttentionAttrs::new(HQ / HKV, scale, None)
             }),
-            [q, k, v, mask].map(|t| Operand::Value(t.id())).to_vec(),
+            [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
         )
         .expect("the attention types");
     plan.declare_result(out).unwrap();

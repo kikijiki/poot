@@ -37,15 +37,13 @@ use std::collections::{HashMap, HashSet};
 use poot_target::dram_channels::DramChannels;
 use poot_target::{Backend, DeviceCaps};
 
-use poot_graph_ir::graph::{
-    EditError, Eqn, Graph, LayerIndex, Operand, Storage, ValueId, ValueMeta,
-};
+use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, LayerIndex, Storage, ValueId, ValueMeta};
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::ops::MASK_HIDDEN;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{
-    BinOp, ComputedConst, ContractionRows, KeyLayout, MaskOperand, OperandPrecision, Scalar,
-    StateRole, WeightRef,
+    ComputedConst, ContractionRows, ElementwiseBinOp, KeyLayout, MaskOperand, OperandPrecision,
+    Scalar, StateRole, WeightRef,
 };
 use poot_quant::PackedWeight;
 use poot_tensor::DType;
@@ -159,10 +157,10 @@ pub(super) fn declared_weight(g: &Graph, id: ValueId) -> Option<WeightRef> {
         .filter(|weight| weight.source().is_none() && weight.chunk().is_none())
 }
 
-pub(super) fn operand_value(o: Operand) -> Option<ValueId> {
+pub(super) fn operand_value(o: Atom) -> Option<ValueId> {
     match o {
-        Operand::Value(id) => Some(id),
-        Operand::Lit(_) => None,
+        Atom::Value(id) => Some(id),
+        Atom::Lit(_) => None,
     }
 }
 
@@ -403,7 +401,7 @@ fn split_oversized_matmul_weights(
                         &mut eqns,
                         Eqn {
                             op: OpKind::Transpose { perm: vec![1, 0] },
-                            inputs: vec![Operand::Value(chunk_w)],
+                            inputs: vec![Atom::Value(chunk_w)],
                             out: read,
                             layer: eqn.layer,
                         },
@@ -424,7 +422,7 @@ fn split_oversized_matmul_weights(
                 &mut eqns,
                 Eqn {
                     op: eqn.op.clone(),
-                    inputs: vec![Operand::Value(x_id), Operand::Value(chunk_read)],
+                    inputs: vec![Atom::Value(x_id), Atom::Value(chunk_read)],
                     out: chunk_out,
                     layer: eqn.layer,
                 },
@@ -436,7 +434,7 @@ fn split_oversized_matmul_weights(
             &mut eqns,
             Eqn {
                 op: OpKind::Concat { axis: concat_axis },
-                inputs: chunk_outs.into_iter().map(Operand::Value).collect(),
+                inputs: chunk_outs.into_iter().map(Atom::Value).collect(),
                 out: eqn.out,
                 layer: eqn.layer,
             },
@@ -514,7 +512,7 @@ impl Appender<'_> {
     fn push(
         &mut self,
         op: OpKind,
-        inputs: &[Operand],
+        inputs: &[Atom],
         aval: TensorType,
     ) -> Result<ValueId, ExpansionError> {
         let out = self.budget.push_value(
@@ -527,12 +525,7 @@ impl Appender<'_> {
     }
 
     /// Append one equation `op` over `inputs` writing the existing value `out`.
-    fn push_to(
-        &mut self,
-        op: OpKind,
-        inputs: &[Operand],
-        out: ValueId,
-    ) -> Result<(), ExpansionError> {
+    fn push_to(&mut self, op: OpKind, inputs: &[Atom], out: ValueId) -> Result<(), ExpansionError> {
         self.budget.push_eqn(
             STAGE,
             self.eqns,
@@ -553,16 +546,20 @@ impl Appender<'_> {
         ids_aval: &TensorType,
         range: std::ops::Range<usize>,
     ) -> Result<ValueId, ExpansionError> {
-        let ge = |at: usize| [Operand::Value(ids), Operand::Lit(Scalar::I32(at as i32))];
+        let ge = |at: usize| [Atom::Value(ids), Atom::Lit(Scalar::I32(at as i32))];
         let from = self.push(
-            OpKind::Binary(BinOp::Ge),
+            OpKind::Binary(ElementwiseBinOp::Ge),
             &ge(range.start),
             ids_aval.clone(),
         )?;
-        let to = self.push(OpKind::Binary(BinOp::Ge), &ge(range.end), ids_aval.clone())?;
+        let to = self.push(
+            OpKind::Binary(ElementwiseBinOp::Ge),
+            &ge(range.end),
+            ids_aval.clone(),
+        )?;
         self.push(
-            OpKind::Binary(BinOp::Sub),
-            &[Operand::Value(from), Operand::Value(to)],
+            OpKind::Binary(ElementwiseBinOp::Sub),
+            &[Atom::Value(from), Atom::Value(to)],
             ids_aval.clone(),
         )
     }
@@ -627,45 +624,42 @@ fn split_oversized_expert_stacks(
                 ids
             } else {
                 emit.push(
-                    OpKind::Binary(BinOp::Sub),
-                    &[
-                        Operand::Value(ids),
-                        Operand::Lit(Scalar::I32(range.start as i32)),
-                    ],
+                    OpKind::Binary(ElementwiseBinOp::Sub),
+                    &[Atom::Value(ids), Atom::Lit(Scalar::I32(range.start as i32))],
                     ids_aval.clone(),
                 )?
             };
             let non_negative = emit.push(
-                OpKind::Binary(BinOp::Max),
-                &[Operand::Value(local_ids), Operand::Lit(Scalar::I32(0))],
+                OpKind::Binary(ElementwiseBinOp::Max),
+                &[Atom::Value(local_ids), Atom::Lit(Scalar::I32(0))],
                 ids_aval.clone(),
             )?;
             let piece_ids = emit.push(
-                OpKind::Binary(BinOp::RemU),
+                OpKind::Binary(ElementwiseBinOp::RemU),
                 &[
-                    Operand::Value(non_negative),
-                    Operand::Lit(Scalar::I32(range.len() as i32)),
+                    Atom::Value(non_negative),
+                    Atom::Lit(Scalar::I32(range.len() as i32)),
                 ],
                 ids_aval.clone(),
             )?;
             let owned_f32 = emit.push(
                 OpKind::Cast { to: DType::F32 },
-                &[Operand::Value(owned)],
+                &[Atom::Value(owned)],
                 owned_aval.clone(),
             )?;
             let owned_column = emit.push(
                 OpKind::Reshape {
                     shape: column.shape.clone(),
                 },
-                &[Operand::Value(owned_f32)],
+                &[Atom::Value(owned_f32)],
                 column.clone(),
             )?;
             let piece_x = emit.push(
-                OpKind::Binary(BinOp::Mul),
-                &[Operand::Value(x), Operand::Value(owned_column)],
+                OpKind::Binary(ElementwiseBinOp::Mul),
+                &[Atom::Value(x), Atom::Value(owned_column)],
                 x_aval.clone(),
             )?;
-            let mut piece_inputs = vec![Operand::Value(piece_x), Operand::Value(piece_ids)];
+            let mut piece_inputs = vec![Atom::Value(piece_x), Atom::Value(piece_ids)];
             for &carrier in &carriers {
                 let weight = emit.values[carrier]
                     .weight()
@@ -682,7 +676,7 @@ fn split_oversized_expert_stacks(
                     ),
                 )?;
                 new_consts.push(piece);
-                piece_inputs.push(Operand::Value(piece));
+                piece_inputs.push(Atom::Value(piece));
             }
             let contraction = OpKind::PackedContraction {
                 descriptor,
@@ -694,12 +688,16 @@ fn split_oversized_expert_stacks(
             sum = Some(match sum {
                 None => piece_out,
                 Some(sum) => {
-                    let add = [Operand::Value(sum), Operand::Value(piece_out)];
+                    let add = [Atom::Value(sum), Atom::Value(piece_out)];
                     if last {
-                        emit.push_to(OpKind::Binary(BinOp::Add), &add, eqn.out)?;
+                        emit.push_to(OpKind::Binary(ElementwiseBinOp::Add), &add, eqn.out)?;
                         eqn.out
                     } else {
-                        emit.push(OpKind::Binary(BinOp::Add), &add, out_aval.clone())?
+                        emit.push(
+                            OpKind::Binary(ElementwiseBinOp::Add),
+                            &add,
+                            out_aval.clone(),
+                        )?
                     }
                 }
             });
@@ -842,7 +840,7 @@ fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
                         .inputs
                         .iter()
                         .enumerate()
-                        .filter(|(_, o)| matches!(o, Operand::Value(v) if chain.contains(v)))
+                        .filter(|(_, o)| matches!(o, Atom::Value(v) if chain.contains(v)))
                         .map(|(i, _)| i)
                         .collect();
                     if touched.is_empty() {
@@ -907,9 +905,9 @@ fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
     }
     // A reader couples the caches of its key and value: they pad together or not at all, and a reader whose
     // key or value is not such a cache admits no pad.
-    let owner = |operand: &Operand| match operand {
-        Operand::Value(v) => caches.iter().position(|cache| cache.chain.contains(v)),
-        Operand::Lit(_) => None,
+    let owner = |operand: &Atom| match operand {
+        Atom::Value(v) => caches.iter().position(|cache| cache.chain.contains(v)),
+        Atom::Lit(_) => None,
     };
     let mut group: Vec<usize> = (0..caches.len()).collect();
     for cache in 0..caches.len() {
@@ -997,7 +995,7 @@ fn pad_kv_extents(
         if readers.contains(&index)
             && matches!(&eqn.op, OpKind::Attention(a) if a.mask == MaskOperand::Additive)
         {
-            let Operand::Value(mask) = eqn.inputs[3] else {
+            let Atom::Value(mask) = eqn.inputs[3] else {
                 unreachable!("an attention mask is a value, not a literal");
             };
             let wider = match widened.get(&mask) {
@@ -1015,7 +1013,7 @@ fn pad_kv_extents(
                     wider
                 }
             };
-            eqn.inputs[3] = Operand::Value(wider);
+            eqn.inputs[3] = Atom::Value(wider);
         }
         budget.push_eqn(STAGE, &mut eqns, eqn)?;
     }
@@ -1054,7 +1052,7 @@ fn hide_pad_column(
     )?;
     new_consts.push(range);
     let mut emit =
-        |op: OpKind, inputs: Vec<Operand>, shape: Vec<usize>| -> Result<ValueId, LegalizeError> {
+        |op: OpKind, inputs: Vec<Atom>, shape: Vec<usize>| -> Result<ValueId, LegalizeError> {
             let out = budget.push_value(
                 STAGE,
                 values,
@@ -1071,13 +1069,13 @@ fn hide_pad_column(
         };
     // `0 * iota + MASK_HIDDEN`: the mask's own hidden value, built from a range so no selector output reaches it.
     let zero = emit(
-        OpKind::Binary(BinOp::Mul),
-        vec![Operand::Value(range), Operand::Lit(Scalar::F32(0.0))],
+        OpKind::Binary(ElementwiseBinOp::Mul),
+        vec![Atom::Value(range), Atom::Lit(Scalar::F32(0.0))],
         vec![1],
     )?;
     let hidden = emit(
-        OpKind::Binary(BinOp::Add),
-        vec![Operand::Value(zero), Operand::Lit(Scalar::F32(MASK_HIDDEN))],
+        OpKind::Binary(ElementwiseBinOp::Add),
+        vec![Atom::Value(zero), Atom::Lit(Scalar::F32(MASK_HIDDEN))],
         vec![1],
     )?;
     let unit = vec![1; shape.len()];
@@ -1085,7 +1083,7 @@ fn hide_pad_column(
         OpKind::Reshape {
             shape: unit.clone(),
         },
-        vec![Operand::Value(hidden)],
+        vec![Atom::Value(hidden)],
         unit,
     )?;
     let mut column = shape.clone();
@@ -1094,14 +1092,14 @@ fn hide_pad_column(
         OpKind::Broadcast {
             shape: column.clone(),
         },
-        vec![Operand::Value(hidden)],
+        vec![Atom::Value(hidden)],
         column,
     )?;
     let mut wider = shape;
     wider[last] += 1;
     emit(
         OpKind::Concat { axis: last },
-        vec![Operand::Value(mask), Operand::Value(hidden)],
+        vec![Atom::Value(mask), Atom::Value(hidden)],
         wider,
     )
 }
@@ -1357,7 +1355,8 @@ mod tests {
                 let s = b
                     .reduce(poot_graph_ir::op::RedOp::Sum, wt, 0, true)
                     .unwrap();
-                b.binary(poot_graph_ir::op::BinOp::Add, out, s).unwrap()
+                b.binary(poot_graph_ir::op::ElementwiseBinOp::Add, out, s)
+                    .unwrap()
             } else {
                 out
             };

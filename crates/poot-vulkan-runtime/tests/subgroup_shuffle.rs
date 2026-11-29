@@ -5,7 +5,7 @@
 //! Mutation (kept out of the tree): in `emit_subgroup_shuffle_xor`'s SPIR-V arm, take the source lane
 //! `lane ^ (mask << 1)`; every received value is the wrong lane's and this row goes red.
 
-use poot_codegen::{Target, compile_kernel, kernel_handle};
+use poot_codegen::{CodegenTarget, compile_kernel, kernel_handle};
 use poot_kernel_ir::Ty;
 use poot_kernel_ir::test_support::{
     SHUFFLE_MASKS, subgroup_shuffle_xor_expected, subgroup_shuffle_xor_kernel,
@@ -13,14 +13,14 @@ use poot_kernel_ir::test_support::{
 use poot_runtime_common::device_skip::{open_or_skip, skip_unsupported};
 use poot_runtime_common::{BufferRole, DeviceBackend};
 use poot_target::{BufferStorage, Queried, SubgroupSupport};
-use poot_vulkan_runtime::Context;
+use poot_vulkan_runtime::VulkanContext;
 
 const THREADS: u32 = 512;
 const WORKGROUP: u32 = 128;
 
 #[test]
 fn subgroup_shuffle_xor_matches_the_interpreter_on_vulkan() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, VulkanContext::new()) else {
         return;
     };
     if !matches!(
@@ -35,7 +35,7 @@ fn subgroup_shuffle_xor_matches_the_interpreter_on_vulkan() {
     for ty in [Ty::U32, Ty::F32] {
         let body = subgroup_shuffle_xor_kernel(ty.clone(), WORKGROUP);
         let name = body.name.clone();
-        let out = poot_codegen::artifact_path(&dir, &name, Target::SpirvVulkan);
+        let out = poot_codegen::artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let kernel = kernel_handle(&body, &artifact).unwrap();

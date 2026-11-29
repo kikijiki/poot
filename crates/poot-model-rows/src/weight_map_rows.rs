@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::exact_options;
 use poot_executor::{ExecError, Executor, NoSync, StepInputs};
-use poot_executor_parity::token_step::{Step, chunked_steps, decode_steps};
+use poot_executor_parity::token_step::{TokenStep, chunked_steps, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{Graph, Slot, SlotKey};
 use poot_graph_plan::{CompileOptions, Target, test_support::compile_single};
@@ -42,7 +42,7 @@ pub fn run_steps(
     model: &dyn Model,
     store: Arc<WeightStore>,
     map: Arc<WeightMap>,
-    steps: &[Step],
+    steps: &[TokenStep],
     options: &CompileOptions,
 ) -> Result<Run, ExecError> {
     let exe = exec.load_weights(store, Arc::clone(&map))?;
@@ -94,7 +94,7 @@ pub fn check_matches_oracle(
     bind: &dyn Fn(&WeightMap, &WeightStore) -> WeightMap,
 ) {
     let m = qwen2(DIMS, projections, DType::BF16);
-    let steps = [Step::new(&[3, 1, 4], 0), Step::new(&[1], 3)];
+    let steps = [TokenStep::new(&[3, 1, 4], 0), TokenStep::new(&[1], 3)];
     assert_run_matches_oracle(
         exec,
         target,
@@ -120,7 +120,7 @@ pub fn check_f32_embed_matches_oracle(
         Projections::Bf16,
         DType::F32,
     );
-    let steps = [Step::new(&[200, 1, 77], 0), Step::new(&[255], 3)];
+    let steps = [TokenStep::new(&[200, 1, 77], 0), TokenStep::new(&[255], 3)];
     assert_run_matches_oracle(
         exec,
         target,
@@ -138,7 +138,7 @@ fn assert_run_matches_oracle(
     exec: &mut dyn Executor,
     target: Target,
     m: &MappedModel,
-    steps: &[Step],
+    steps: &[TokenStep],
     oracle: &MappedOracle<'_>,
     bind: &dyn Fn(&WeightMap, &WeightStore) -> WeightMap,
     label: &str,
@@ -189,7 +189,7 @@ fn token_rows(logits: &[Vec<f32>], vocab: usize) -> Vec<Vec<f32>> {
 pub fn check_chunked_prefill(exec: &mut dyn Executor, target: Target) {
     let m = qwen2(DIMS, Projections::Bf16, DType::BF16);
     let (prompt, decode) = ([3, 1, 4, 1, 5, 9], [2, 6]);
-    let run = |exec: &mut dyn Executor, steps: &[Step]| {
+    let run = |exec: &mut dyn Executor, steps: &[TokenStep]| {
         let logits = run_steps(
             exec,
             target,
@@ -224,7 +224,7 @@ pub fn check_chunked_prefill(exec: &mut dyn Executor, target: Target) {
 pub fn check_fused_views(exec: &mut dyn Executor, target: Target, projections: Projections) {
     let m = qwen2(DIMS, projections, DType::BF16);
     let (store, map) = fused(&m);
-    let steps = [Step::new(&[3, 1, 4], 0), Step::new(&[1], 3)];
+    let steps = [TokenStep::new(&[3, 1, 4], 0), TokenStep::new(&[1], 3)];
     let run = |exec: &mut dyn Executor, store, map| {
         run_steps(
             exec,
@@ -256,7 +256,7 @@ pub fn check_fused_views(exec: &mut dyn Executor, target: Target, projections: P
 /// device-indexed ones.
 pub fn check_hosted_gathers(exec: &mut dyn Executor, target: Target, oracle: &MappedOracle<'_>) {
     use poot_graph_ir::{
-        BinOp, Builder, Scalar, TensorType, Traced, WeightRef, packed_source_type,
+        Builder, ElementwiseBinOp, Scalar, TensorType, Traced, WeightRef, packed_source_type,
     };
     use poot_quant::PackedWeight;
 
@@ -302,7 +302,8 @@ pub fn check_hosted_gathers(exec: &mut dyn Executor, target: Target, oracle: &Ma
             .slot(Slot::Token, TensorType::new(vec![IDS.len()], DType::I32))
             .unwrap();
         let ids = if device_indexed {
-            b.binary_scalar(BinOp::Add, token, Scalar::I32(1)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Add, token, Scalar::I32(1))
+                .unwrap()
         } else {
             token
         };
@@ -325,7 +326,9 @@ pub fn check_hosted_gathers(exec: &mut dyn Executor, target: Target, oracle: &Ma
                 .unwrap()
         };
         let rows = b.gather(table, 0, ids).unwrap();
-        let out = b.binary_scalar(BinOp::Mul, rows, Scalar::F32(2.0)).unwrap();
+        let out = b
+            .binary_scalar(ElementwiseBinOp::Mul, rows, Scalar::F32(2.0))
+            .unwrap();
         let g = b.finish(out).unwrap();
 
         let program = compile_single(&g, target, &exact_options()).expect("the graph compiles");
@@ -398,7 +401,7 @@ pub const SPLIT_LIMIT: u64 = 4096;
 pub fn check_split_head(exec: &mut dyn Executor, target: Target) {
     // An F32 embedding: its hosted rows are an F32 slot, so no kernel computes in bf16 on the embed path.
     let m = qwen2(DIMS, Projections::Bf16, DType::F32);
-    let steps = [Step::new(&[3, 1, 4], 0), Step::new(&[1], 3)];
+    let steps = [TokenStep::new(&[3, 1, 4], 0), TokenStep::new(&[1], 3)];
     let capped = CompileOptions {
         buffer_limit: std::num::NonZeroU64::new(SPLIT_LIMIT),
         ..exact_options()
@@ -520,7 +523,7 @@ pub fn check_tied_head(exec: &mut dyn Executor, target: Target, oracle: &MappedO
         .state()
         .map(|(input, _)| HostTensor::zeros_of(g.aval(input).dtype, g.aval(input).shape.clone()))
         .collect();
-    for step in [Step::new(&[3], 0), Step::new(&[1], 1)] {
+    for step in [TokenStep::new(&[3], 0), TokenStep::new(&[1], 1)] {
         let got = exec
             .step(exe, entry, &step.inputs(), &mut NoSync)
             .unwrap()

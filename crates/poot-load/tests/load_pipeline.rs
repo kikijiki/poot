@@ -5,9 +5,9 @@
 //! Mutations (applied by hand, shown red, restored): LP-1 insert the jobs in reverse plan order; LP-2 make
 //! `PackedPayload::try_new_deferred` run the content check at construction.
 
-use poot_load::LoadError;
+use poot_load::CheckpointLoadError;
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
-use poot_quant::format::{Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_quant::{PackedWeightError, PayloadReadError, SourceRole, StoredBytes};
 
@@ -18,13 +18,13 @@ const GGML_Q4_K: u32 = 12;
 /// `out` rows of `k` values of `format`, every byte `fill` (< 16 keeps every f16 word subnormal, so
 /// every field is finite).
 fn blocks(format: WeightFormat, out: usize, k: usize, fill: u8) -> Vec<u8> {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("a GGUF format is a block format")
     };
     vec![fill; out * (k / layout.values) * layout.bytes]
 }
 
-fn load(bytes: Vec<u8>) -> Result<WeightStore, LoadError> {
+fn load(bytes: Vec<u8>) -> Result<WeightStore, CheckpointLoadError> {
     let file = StoredBytes::from(bytes);
     let index = GgufIndex::parse(&file).unwrap();
     read_gguf(&index)
@@ -149,7 +149,7 @@ fn lp3_a_packed_tensor_without_a_block_layout_is_refused_by_the_load() {
     };
     load(tensor(64)).expect("control: K = 64 is two whole blocks");
     match load(tensor(33)) {
-        Err(LoadError::GgufPackedWeight(_)) => {}
+        Err(CheckpointLoadError::GgufPackedWeight(_)) => {}
         other => panic!("expected GgufPackedWeight, got {:?}", other.map(|_| ())),
     }
 }

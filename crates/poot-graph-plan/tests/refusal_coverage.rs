@@ -10,12 +10,12 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::UnOp;
+use poot_graph_ir::ElementwiseUnOp;
 use poot_graph_ir::op::{FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
 use poot_graph_ir::test_support::composites;
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::{
-    BinOp, BlockTopKAttrs, Builder, Eqn, Graph, OpKind, Operand, Scalar, TensorType,
+    Atom, BlockTopKAttrs, Builder, ElementwiseBinOp, Eqn, Graph, OpKind, Scalar, TensorType,
 };
 use poot_graph_plan::test_support::roomy_body_limits;
 use poot_graph_plan::{Capability, FusedStepGap, PlanError, Target, plan_eqn_choice};
@@ -88,7 +88,7 @@ fn an_i32_remainder_by_literal_zero_is_an_exact_i32_op_refusal() {
         .constant("x", TensorType::new(vec![4], DType::I32))
         .unwrap();
     let rem = b
-        .binary_scalar(BinOp::RemU, x, Scalar::I32(0))
+        .binary_scalar(ElementwiseBinOp::RemU, x, Scalar::I32(0))
         .expect("the Builder admits an I32 remainder by a literal");
     let g = b.finish(rem).unwrap();
     assert_eq!(refusal(&g), Capability::ExactI32Op);
@@ -97,7 +97,9 @@ fn an_i32_remainder_by_literal_zero_is_an_exact_i32_op_refusal() {
     let x = b
         .constant("x", TensorType::new(vec![4], DType::I32))
         .unwrap();
-    let rem = b.binary_scalar(BinOp::RemU, x, Scalar::I32(3)).unwrap();
+    let rem = b
+        .binary_scalar(ElementwiseBinOp::RemU, x, Scalar::I32(3))
+        .unwrap();
     let g = b.finish(rem).unwrap();
     let eqn = g.eqns().last().unwrap();
     plan_eqn_choice(
@@ -130,7 +132,7 @@ fn a_negative_literal_update_index_is_an_index_operand_refusal() {
         "the control update at index 1 plans"
     );
     let forged = derive(&g, |draft| {
-        draft.eqns_mut()[0].inputs[2] = Operand::Lit(Scalar::I32(-1));
+        draft.eqns_mut()[0].inputs[2] = Atom::Lit(Scalar::I32(-1));
     })
     .expect("the graph check does not read an index literal's value");
     assert_eq!(refusal(&forged), Capability::IndexOperand);
@@ -300,7 +302,7 @@ fn a_binary_equation_with_three_operands_is_an_operand_count_refusal() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![4])).unwrap();
-    let sum = b.binary(BinOp::Add, x, y).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let add = b.finish(sum).unwrap();
     let mut eqn = add.eqns()[0].clone();
     eqn.inputs.push(eqn.inputs[0]);
@@ -326,7 +328,7 @@ fn a_float_region_step_the_kernel_cannot_compute_is_a_fused_step_refusal() {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![2, 8])).unwrap();
         let y = b.constant("y", TensorType::f32(vec![2, 8])).unwrap();
-        let sum = b.binary(BinOp::Add, x, y).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
         let add = b.finish(sum).unwrap();
         derive(&add, |draft| {
             draft.eqns_mut()[0].op = OpKind::Fused(FusedRegion {
@@ -337,7 +339,7 @@ fn a_float_region_step_the_kernel_cannot_compute_is_a_fused_step_refusal() {
                         inputs: vec![FusedOperand::Local(LocalId::new(0))],
                     },
                     FusedStep {
-                        op: FusedOp::Binary(BinOp::Add),
+                        op: FusedOp::Binary(ElementwiseBinOp::Add),
                         inputs: vec![
                             FusedOperand::Local(LocalId::new(0)),
                             FusedOperand::Local(LocalId::new(1)),
@@ -351,7 +353,7 @@ fn a_float_region_step_the_kernel_cannot_compute_is_a_fused_step_refusal() {
         .expect("a region of pointwise steps is a well-formed graph")
     };
     assert_eq!(
-        refusal_or_ok(&region(FusedOp::Unary(UnOp::Neg))),
+        refusal_or_ok(&region(FusedOp::Unary(ElementwiseUnOp::Neg))),
         None,
         "a negation plans"
     );

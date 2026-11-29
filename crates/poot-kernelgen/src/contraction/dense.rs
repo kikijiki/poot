@@ -408,7 +408,7 @@ mod tests {
     /// the interpreter faults on the bf16 buffer read as f32.
     #[test]
     fn a_narrow_stored_activation_and_a_narrowed_store_match_the_f32_body() {
-        use crate::{Epilogue, EpilogueInput, EpilogueStep, FusedScalarOp};
+        use crate::{Epilogue, EpilogueInput, EpilogueStep, FloatOp, FusedScalarOp};
         use poot_graph_ir::{FragmentDtype, OperandPrecision};
         use poot_kernel_ir::Ty;
         let caps = DeviceCaps::rocm_default();
@@ -428,7 +428,8 @@ mod tests {
                 out_shape: vec![m, n],
                 leaves: Vec::new(),
                 steps: vec![EpilogueStep {
-                    op: FusedScalarOp::Narrow(FragmentDtype::Bf16),
+                    op: FloatOp::new(FusedScalarOp::Narrow(FragmentDtype::Bf16))
+                        .expect("a narrowing has an f32 form"),
                     inputs: vec![EpilogueInput::Head],
                 }],
                 output: EpilogueInput::Step(0),

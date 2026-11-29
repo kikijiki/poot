@@ -3,7 +3,7 @@
 //!
 //! `walk.rs` reports every packed output's allocation to the caller's `EvalObserver`.
 
-use poot_graph_ir::{Graph, OpKind, Operand, OperandPrecision, ValueId, ValueTable};
+use poot_graph_ir::{Atom, Graph, OpKind, OperandPrecision, ValueId, ValueTable};
 use poot_quant::{PackedComponentRef, PackedPayload, PackedStack, SourceRole};
 
 use crate::value::PackedEvalError;
@@ -63,7 +63,7 @@ fn bind_packed_carriers<'a>(
     let mut components: Vec<(&PackedComponentRef, ValueId, SourceRole)> =
         Vec::with_capacity(roles.len());
     for (operand, role) in carrier_ids.iter().zip(roles.iter().copied()) {
-        let Operand::Value(value_id) = operand else {
+        let Atom::Value(value_id) = operand else {
             return Err(PackedEvalError::Binding { field: "operands" }.into());
         };
         if g.meta(*value_id).storage != poot_graph_ir::Storage::Const {
@@ -162,7 +162,7 @@ pub(crate) fn packed_row_ids<'a>(
     eqn: &poot_graph_ir::Eqn,
     env: &'a ValueTable<Option<Value>>,
 ) -> Result<&'a HostTensor, EvalError> {
-    let Some(Operand::Value(ids)) = eqn.inputs.last() else {
+    let Some(Atom::Value(ids)) = eqn.inputs.last() else {
         return Err(PackedEvalError::Binding { field: "operands" }.into());
     };
     match env[*ids].as_ref().ok_or(EvalError::UseBeforeDef(*ids))? {
@@ -242,7 +242,7 @@ pub(crate) fn packed_stack_components<'a>(
     let mut first: Option<&poot_quant::PackedStackComponentRef> = None;
     let mut linear_id: Option<String> = None;
     for (operand, role) in carriers.iter().zip(roles.iter().copied()) {
-        let Operand::Value(value_id) = operand else {
+        let Atom::Value(value_id) = operand else {
             return Err(PackedEvalError::Binding { field: "operands" }.into());
         };
         if g.meta(*value_id).storage != poot_graph_ir::Storage::Const {

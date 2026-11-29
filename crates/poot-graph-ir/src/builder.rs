@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::budget::{AllocationSite, Charge, HeldCharge, Meter, TraceLimits};
 use crate::error::{BuilderCollection, BuilderError, Requirement};
 use crate::graph::{
-    BoundaryId, ComputedConst, EditError, Eqn, Export, Graph, GraphEdit, GraphOutput, Identity,
-    LayerIndex, Operand, Slot, SlotKey, StateRole, Storage, ValidationId, ValueId, ValueMeta,
+    Atom, BoundaryId, ComputedConst, EditError, Eqn, Export, Graph, GraphEdit, GraphOutput,
+    Identity, LayerIndex, Slot, SlotKey, StateRole, Storage, ValidationId, ValueId, ValueMeta,
 };
 use crate::op::{OpKind, SampleRule};
 use crate::precision::OperandPrecision;
@@ -107,7 +107,7 @@ fn eqn_record_bytes(
     op: &OpKind,
     operands: usize,
 ) -> Result<u64, BuilderError> {
-    let list = times(meter, site, operands, std::mem::size_of::<Operand>())?;
+    let list = times(meter, site, operands, std::mem::size_of::<Atom>())?;
     let attributes = op
         .owned_heap_bytes()
         .ok_or_else(|| BuilderError::from(meter.size_overflow(site)))?;
@@ -164,7 +164,7 @@ fn price_equation<'t>(
     meter: &Meter,
     site: AllocationSite,
     op: &OpKind,
-    operands: &[Operand],
+    operands: &[Atom],
     mut type_of: impl FnMut(ValueId) -> Option<&'t TensorType>,
 ) -> Result<EquationPrice, PriceRefusal> {
     let over = || PriceRefusal::Overflow(meter.size_overflow(site));
@@ -174,11 +174,11 @@ fn price_equation<'t>(
     let type_inline = std::mem::size_of::<TensorType>() as u64;
     for operand in operands {
         match operand {
-            Operand::Lit(value) => {
+            Atom::Lit(value) => {
                 literal = literal.checked_add(value.byte_len()).ok_or_else(over)?;
                 scratch = scratch.checked_add(type_inline).ok_or_else(over)?;
             }
-            Operand::Value(value) => {
+            Atom::Value(value) => {
                 let ty = type_of(*value).ok_or(PriceRefusal::Operand(*value))?;
                 rank_sum = rank_sum.checked_add(ty.shape.len()).ok_or_else(over)?;
                 let shape_bytes = (ty.shape.len() as u64).checked_mul(WORD).ok_or_else(over)?;
@@ -201,7 +201,7 @@ fn price_equation<'t>(
 /// ([`EquationPrice::scratch`]) before this runs.
 fn clone_operand_types<'t>(
     op: &OpKind,
-    operands: &[Operand],
+    operands: &[Atom],
     equation: usize,
     mut type_of: impl FnMut(ValueId) -> Option<&'t TensorType>,
 ) -> Result<Vec<TensorType>, BuilderError> {
@@ -211,8 +211,8 @@ fn clone_operand_types<'t>(
     })?;
     for operand in operands {
         types.push(match operand {
-            Operand::Lit(value) => value.ty(),
-            Operand::Value(value) => {
+            Atom::Lit(value) => value.ty(),
+            Atom::Value(value) => {
                 type_of(*value)
                     .cloned()
                     .ok_or_else(|| BuilderError::InvalidOperand {
@@ -229,12 +229,12 @@ fn clone_operand_types<'t>(
 /// The output type of an equation over `in_types`, the types of `operands`.
 fn infer_equation(
     op: &OpKind,
-    operands: &[Operand],
+    operands: &[Atom],
     in_types: &[TensorType],
     equation: usize,
 ) -> Result<TensorType, BuilderError> {
     checked_op_sizes(op, in_types)?;
-    let is_literal = |index: usize| matches!(operands.get(index), Some(Operand::Lit(_)));
+    let is_literal = |index: usize| matches!(operands.get(index), Some(Atom::Lit(_)));
     op.infer(Operands::new(in_types, &is_literal))
         .map_err(|source| BuilderError::Inference {
             equation,
@@ -752,8 +752,8 @@ impl Builder {
     }
 
     /// The operand naming the value `t`.
-    pub(crate) fn operand(&self, t: Traced) -> Result<Operand, BuilderError> {
-        Ok(Operand::Value(self.id(t)?))
+    pub(crate) fn operand(&self, t: Traced) -> Result<Atom, BuilderError> {
+        Ok(Atom::Value(self.id(t)?))
     }
 
     /// The static type of `t`, for host-side static decisions (`n_rep`, the rope half-split, ...).
@@ -1130,7 +1130,7 @@ impl Builder {
 
     /// Charge one equation, infer its type and append it. Every request is reserved before the
     /// storage it covers is allocated or appended; a refused or failed equation changes nothing.
-    pub(crate) fn emit(&self, op: OpKind, operands: Vec<Operand>) -> Result<Traced, BuilderError> {
+    pub(crate) fn emit(&self, op: OpKind, operands: Vec<Atom>) -> Result<Traced, BuilderError> {
         let equation = self.g.borrow().eqns().len();
         let site = AllocationSite::EquationRecord;
         let next_generation = self
@@ -1228,14 +1228,14 @@ impl Builder {
     }
 
     /// Elementwise unary `op` over `x`; the output has `x`'s type.
-    pub fn unary(&self, op: crate::op::UnOp, x: Traced) -> Result<Traced, BuilderError> {
+    pub fn unary(&self, op: crate::op::ElementwiseUnOp, x: Traced) -> Result<Traced, BuilderError> {
         self.emit(OpKind::Unary(op), vec![self.operand(x)?])
     }
 
     /// Elementwise binary `op` over two values with numpy broadcasting; both operands must share one dtype.
     pub fn binary(
         &self,
-        op: crate::op::BinOp,
+        op: crate::op::ElementwiseBinOp,
         a: Traced,
         b: Traced,
     ) -> Result<Traced, BuilderError> {
@@ -1250,11 +1250,11 @@ impl Builder {
     /// Binary op with an inline scalar literal as the second operand (broadcasts as a 0-d value).
     pub fn binary_scalar(
         &self,
-        op: crate::op::BinOp,
+        op: crate::op::ElementwiseBinOp,
         a: Traced,
         s: Scalar,
     ) -> Result<Traced, BuilderError> {
-        self.emit(OpKind::Binary(op), vec![self.operand(a)?, Operand::Lit(s)])
+        self.emit(OpKind::Binary(op), vec![self.operand(a)?, Atom::Lit(s)])
     }
 
     /// `Select(cond, if_true, if_false)`: the bit pattern of `if_true` where the I32 condition word is
@@ -1561,7 +1561,7 @@ impl Builder {
             vec![
                 self.operand(operand)?,
                 self.operand(update)?,
-                Operand::Lit(Scalar::I32(index)),
+                Atom::Lit(Scalar::I32(index)),
             ],
         )
     }
@@ -1733,7 +1733,7 @@ fn graph_charge(meter: &Meter, g: &Graph) -> Result<Charge, BuilderError> {
             eqn_record_bytes(meter, site, &eqn.op, eqn.inputs.len())?,
         )?;
         for operand in &eqn.inputs {
-            if let Operand::Lit(value) = operand {
+            if let Atom::Lit(value) = operand {
                 literal = plus(meter, site, literal, value.byte_len())?;
             }
         }
@@ -1826,7 +1826,7 @@ mod tests {
     };
     use super::*;
     use crate::error::ShapeError;
-    use crate::op::BinOp;
+    use crate::op::ElementwiseBinOp;
 
     #[derive(Debug, PartialEq, Eq)]
     struct State {
@@ -1884,7 +1884,7 @@ mod tests {
         drop(a);
         let before = state(&b);
         assert_eq!(
-            b.binary(crate::op::BinOp::Add, local, foreign),
+            b.binary(crate::op::ElementwiseBinOp::Add, local, foreign),
             Err(BuilderError::ForeignHandle {
                 value: foreign.id()
             })
@@ -1920,10 +1920,7 @@ mod tests {
 
     fn valid_plan(builder: &Builder, input: Traced) -> Result<BuilderAppendPlan, BuilderError> {
         let mut plan = builder.append_plan(0).unwrap();
-        let output = plan.equation(
-            OpKind::Cast { to: DType::F32 },
-            vec![Operand::Value(input.id)],
-        )?;
+        let output = plan.equation(OpKind::Cast { to: DType::F32 }, vec![Atom::Value(input.id)])?;
         plan.declare_result(output)?;
         Ok(plan)
     }
@@ -2023,10 +2020,8 @@ mod tests {
             let builder = Builder::for_tests();
             let input = builder.constant("input", TensorType::f32(vec![1])).unwrap();
             let mut plan = builder.append_plan(0).unwrap();
-            let output = plan.equation(
-                OpKind::Cast { to: DType::F32 },
-                vec![Operand::Value(input.id)],
-            )?;
+            let output =
+                plan.equation(OpKind::Cast { to: DType::F32 }, vec![Atom::Value(input.id)])?;
             plan.declare_result(output)?;
             let staged_values = plan.values.len();
             let checked_name_bytes = plan.checked_name_bytes;
@@ -2261,7 +2256,7 @@ mod tests {
                 let source = ValueId::new(0);
                 graph.eqns_mut().push(Eqn {
                     op: OpKind::Cast { to: DType::F32 },
-                    inputs: vec![Operand::Value(source)],
+                    inputs: vec![Atom::Value(source)],
                     out: id,
                     layer: None,
                 });
@@ -2382,7 +2377,7 @@ mod tests {
             .constant("input", TensorType::f32(vec![2, 3]))
             .unwrap();
         let mut plan = valid_plan(&builder, input)?;
-        plan.equations[0].inputs[0] = Operand::Value(ValueId::new(u32::MAX));
+        plan.equations[0].inputs[0] = Atom::Value(ValueId::new(u32::MAX));
         let before = state(&builder);
         assert!(matches!(
             builder.preflight_append(plan),
@@ -2446,8 +2441,8 @@ mod tests {
                 Storage::Slot(Slot::Activation),
             )?;
             let output = plan.equation(
-                OpKind::Binary(crate::op::BinOp::Add),
-                vec![Operand::Value(constant.id), Operand::Value(slot.id)],
+                OpKind::Binary(crate::op::ElementwiseBinOp::Add),
+                vec![Atom::Value(constant.id), Atom::Value(slot.id)],
             )?;
             plan.declare_result(output)?;
             let mut prepared = builder.preflight_append(plan)?;
@@ -2477,7 +2472,7 @@ mod tests {
         let constant = plan.input("weight", TensorType::f32(vec![3, 4]), Storage::Const)?;
         let output = plan.equation(
             OpKind::matmul(),
-            vec![Operand::Value(input.id), Operand::Value(constant.id)],
+            vec![Atom::Value(input.id), Atom::Value(constant.id)],
         )?;
         plan.declare_result(output)?;
         let mut prepared = builder.preflight_append(plan)?;
@@ -2549,7 +2544,7 @@ mod tests {
             .constant("int", TensorType::new(vec![2], DType::I32))
             .unwrap();
         let err = builder
-            .binary(BinOp::Add, float, int)
+            .binary(ElementwiseBinOp::Add, float, int)
             .expect_err("Builder::binary must reject mismatched dtypes");
         assert!(
             matches!(
@@ -2571,8 +2566,8 @@ mod tests {
         let mut plan = builder.append_plan(0).unwrap();
         let err = plan
             .equation(
-                OpKind::Binary(BinOp::Add),
-                vec![Operand::Value(float.id), Operand::Value(int.id)],
+                OpKind::Binary(ElementwiseBinOp::Add),
+                vec![Atom::Value(float.id), Atom::Value(int.id)],
             )
             .expect_err("equation_named must reject the mismatched pair");
         assert!(matches!(
@@ -2599,12 +2594,12 @@ mod tests {
         let mut plan = builder.append_plan(0).unwrap();
         let result = plan
             .equation(
-                OpKind::Binary(BinOp::Add),
-                vec![Operand::Value(float_a.id), Operand::Value(float_b.id)],
+                OpKind::Binary(ElementwiseBinOp::Add),
+                vec![Atom::Value(float_a.id), Atom::Value(float_b.id)],
             )
             .unwrap();
         plan.declare_result(result).unwrap();
-        plan.equations[0].inputs = vec![Operand::Value(float_a.id), Operand::Value(int.id)];
+        plan.equations[0].inputs = vec![Atom::Value(float_a.id), Atom::Value(int.id)];
         let err = builder
             .preflight_append(plan)
             .expect_err("preflight_append must reject the corrupted, mismatched pair");
@@ -2655,7 +2650,7 @@ mod tests {
         let doubled = resumed
             .builder
             .binary(
-                crate::op::BinOp::Add,
+                crate::op::ElementwiseBinOp::Add,
                 resumed.outputs.result,
                 resumed.outputs.result,
             )

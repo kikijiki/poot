@@ -7,7 +7,7 @@
 
 use crate::model::TraceError;
 use crate::model::last_axis;
-use poot_graph_ir::{BinOp, Builder, RedOp, Requirement, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Requirement, Scalar, Traced, ops};
 
 /// `1.0` where a score is among the `k` best of its row (trailing axis of `x`, shape `[.., N]`),
 /// `0.0` otherwise, with ties kept together: an entry is kept when fewer than `k` entries are
@@ -32,17 +32,22 @@ pub(crate) fn keep_top_k_mask(b: &Builder, x: Traced, k: usize) -> Result<Traced
     let scores = ops::canonical_router_scores(b, x)?;
     if k >= n {
         // Every canonical score is at least `f32::MIN`.
-        return Ok(b.binary_scalar(BinOp::Ge, scores, Scalar::F32(f32::MIN))?);
+        return Ok(b.binary_scalar(ElementwiseBinOp::Ge, scores, Scalar::F32(f32::MIN))?);
     }
     let last = shape.len() - 1;
     let rank = ops::stable_descending_rank(b, x)?;
     // One-hot at stable rank `k - 1`: `rank >= k - 1` and not `rank >= k`.
-    let from = b.binary_scalar(BinOp::Ge, rank, Scalar::F32((k - 1) as f32))?;
-    let past = b.binary_scalar(BinOp::Ge, rank, Scalar::F32(k as f32))?;
-    let cut = b.binary(BinOp::Sub, from, past)?;
-    let kth = b.reduce(RedOp::Sum, b.binary(BinOp::Mul, scores, cut)?, last, true)?;
+    let from = b.binary_scalar(ElementwiseBinOp::Ge, rank, Scalar::F32((k - 1) as f32))?;
+    let past = b.binary_scalar(ElementwiseBinOp::Ge, rank, Scalar::F32(k as f32))?;
+    let cut = b.binary(ElementwiseBinOp::Sub, from, past)?;
+    let kth = b.reduce(
+        RedOp::Sum,
+        b.binary(ElementwiseBinOp::Mul, scores, cut)?,
+        last,
+        true,
+    )?;
     let kth = b.broadcast(kth, shape)?;
-    Ok(b.binary(BinOp::Ge, scores, kth)?)
+    Ok(b.binary(ElementwiseBinOp::Ge, scores, kth)?)
 }
 
 #[cfg(test)]

@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{
-    Device, Dispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats, HostSync,
-    StateScope, StepInputs, StepOutputs,
+    Device, DeviceDispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats,
+    HostSync, StateScope, StepInputs, StepOutputs,
 };
 use poot_graph_ir::{Slot, SlotKey};
 use poot_graph_plan::{
@@ -30,10 +30,10 @@ use poot_graph_plan::{
 use poot_llm::driver::error::{DraftMismatch, DriverError, SpeculationRefusal, Unsupported};
 use poot_llm::driver::speculate::{DRAFT_STREAM_SALT, propose_lookup, spec_sample_round};
 use poot_llm::driver::{
-    AdapterRef, Admission, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
-    Head, Layout, LoadOptions, ModelHandle, NotSpeculated, PoolShape, PositionAcceptance,
-    PreparedSetLimits, Release, RowResult, RowSpeculation, RowWork, SeqRequest, Serving,
-    ServingShapes, SpeculationStats, StepRow, Warm, open_executor, program_retention,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
+    EntrySuffix, GenerateRequest, LoadOptions, ModelHandle, NotSpeculated, PoolShape,
+    PositionAcceptance, PreparedSetLimits, Release, RowResult, RowSpeculation, RowWork, SeqRequest,
+    Serving, ServingShapes, SpeculationStats, StepRow, Warm, open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::{KvDtype, LogitRows, StepShape, StepSpec};
@@ -219,7 +219,7 @@ impl Device for FakeDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -270,6 +270,9 @@ impl Executor for Counting {
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
         self.inner.device_options(limits)
+    }
+    fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {
+        self.inner.device_memory()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
@@ -384,9 +387,9 @@ fn fake_driver(target: Arc<ModelHandle>, draft: DraftPolicy) -> (Driver, Rc<Cell
     (driver, loads)
 }
 
-fn contiguous(heads: &[Head]) -> ServingShapes<'_> {
+fn contiguous(heads: &[EntrySuffix]) -> ServingShapes<'_> {
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
         heads,
         warm: Warm::Admitted,
@@ -414,7 +417,7 @@ fn the_dense_fixture_prepares_and_publishes_its_window() {
     let (dense, _dir) = target_handle();
     let (driver, _) = fake_driver(dense, lookup());
     let driver = driver
-        .prepare(&contiguous(&[Head::GREEDY]))
+        .prepare(&contiguous(&[EntrySuffix::GREEDY]))
         .unwrap_or_else(|e| panic!("{e}"));
     let caps = driver.caps().unwrap();
     let speculation = caps.speculation.expect("the policy is published");
@@ -434,20 +437,20 @@ fn the_dense_fixture_prepares_and_publishes_its_window() {
 fn the_policy_compiles_one_window_entry_per_head_and_off_compiles_none() {
     let (target, _dir) = target_handle();
     let (off, _) = fake_driver(target.clone(), DraftPolicy::Off);
-    let off = off.prepare(&contiguous(&[Head::GREEDY])).unwrap();
+    let off = off.prepare(&contiguous(&[EntrySuffix::GREEDY])).unwrap();
     assert!(off.caps().unwrap().windows.is_empty());
     assert!(off.caps().unwrap().speculation.is_none());
     let without = off.prepared_entries();
 
     let (greedy, _) = fake_driver(target.clone(), lookup());
-    let greedy = greedy.prepare(&contiguous(&[Head::GREEDY])).unwrap();
+    let greedy = greedy.prepare(&contiguous(&[EntrySuffix::GREEDY])).unwrap();
     assert_eq!(greedy.prepared_entries(), without + 1);
 
     let (sampled, _) = fake_driver(target, lookup());
     let sampled = sampled
         .prepare(&contiguous(&[
-            Head::GREEDY,
-            Head::Sample(poot_blocks::sampling::SampleSpec::draw(
+            EntrySuffix::GREEDY,
+            EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(
                 poot_graph_ir::op::SampleRule::Gumbel,
             )),
         ]))
@@ -457,8 +460,8 @@ fn the_policy_compiles_one_window_entry_per_head_and_off_compiles_none() {
         let (off, _) = fake_driver(target, DraftPolicy::Off);
         let off = off
             .prepare(&contiguous(&[
-                Head::GREEDY,
-                Head::Sample(poot_blocks::sampling::SampleSpec::draw(
+                EntrySuffix::GREEDY,
+                EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(
                     poot_graph_ir::op::SampleRule::Gumbel,
                 )),
             ]))
@@ -479,7 +482,7 @@ fn assert_refused_before_any_work(draft: Arc<ModelHandle>) -> DraftMismatch {
     let (driver, loads) = fake_driver(target, draft_model(draft));
     assert_eq!(loads.get(), 1, "the target's weights");
     let refused = driver
-        .prepare(&contiguous(&[Head::GREEDY]))
+        .prepare(&contiguous(&[EntrySuffix::GREEDY]))
         .expect_err("the draft does not fit");
     let (error, driver) = (refused.error, refused.driver);
     let SpeculationRefusal::DraftMismatch(mismatch) = refusal(error) else {
@@ -713,11 +716,11 @@ fn serve(
     prompt: &[u32],
     new: usize,
     sampler: &mut Sampler,
-    heads: &[Head],
+    heads: &[EntrySuffix],
 ) -> (Vec<u32>, Vec<usize>) {
     driver
         .extend(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
             heads,
             warm: Warm::Prompts(&[prompt.len()]),
@@ -828,8 +831,8 @@ fn assert_off_equals_the_oracle(choice: BackendChoice, backend: DeviceBackend) {
         return;
     };
     let (target, _dir) = target_handle();
-    let mut off =
-        device_driver(target.clone(), executor, DraftPolicy::Off).serve(Layout::Contiguous);
+    let mut off = device_driver(target.clone(), executor, DraftPolicy::Off)
+        .serve(AdmittedKvLayout::Contiguous);
     for prompt in [&REPETITIVE[..], &VARIED[..]] {
         let generated = generate(&mut off, prompt, NEW_TOKENS, Sampler::greedy());
         assert_eq!(
@@ -874,7 +877,7 @@ fn assert_greedy_speculation_equals_off(
     let (target, _target_dir) = target_handle();
     let reference = oracle_greedy(target.store(), prompt, NEW_TOKENS);
     let (policy, _dir) = policy();
-    let mut driver = device_driver(target, executor, policy).serve(Layout::Contiguous);
+    let mut driver = device_driver(target, executor, policy).serve(AdmittedKvLayout::Contiguous);
     let spoken = generate(&mut driver, prompt, NEW_TOKENS, Sampler::greedy());
     assert_eq!(
         spoken, reference,
@@ -885,7 +888,7 @@ fn assert_greedy_speculation_equals_off(
         prompt,
         NEW_TOKENS,
         &mut Sampler::greedy(),
-        &[Head::GREEDY],
+        &[EntrySuffix::GREEDY],
     );
     assert_eq!(served, reference, "step under the policy differs from Off");
     assert!(
@@ -1074,11 +1077,12 @@ fn assert_sampled_speculation_matches_the_host_replay(
         SEED,
     );
 
-    let mut driver = device_driver(target, executor, draft_model(draft)).serve(Layout::Contiguous);
+    let mut driver =
+        device_driver(target, executor, draft_model(draft)).serve(AdmittedKvLayout::Contiguous);
     let mut sampler = Sampler::new(1.0, 0, 1.0, SEED);
-    let heads = [Head::Sample(poot_blocks::sampling::SampleSpec::draw(
-        poot_graph_ir::op::SampleRule::Gumbel,
-    ))];
+    let heads = [EntrySuffix::Sample(
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
+    )];
     let (served, rounds) = serve(&mut driver, &PROMPT, NEW_TOKENS, &mut sampler, &heads);
     assert_eq!(
         served, reference,
@@ -1121,16 +1125,16 @@ fn assert_rows_report_why_they_did_not_speculate(choice: BackendChoice, backend:
     let driver = device_driver(target, executor, lookup());
     let mut driver = driver
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
             // The penalty row decodes one token a step through the adjusted head.
             heads: &[
-                Head::GREEDY,
-                Head::Sample(
+                EntrySuffix::GREEDY,
+                EntrySuffix::Sample(
                     poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy)
                         .adjusted(),
                 ),
-                Head::Logits,
+                EntrySuffix::Logits,
             ],
             warm: Warm::Admitted,
             windows: &[],
@@ -1282,16 +1286,16 @@ fn assert_a_speculating_sequence_fills_its_capacity(choice: BackendChoice, backe
         return;
     };
     let mut off = device_driver(target.clone(), reference_executor, DraftPolicy::Off)
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let reference = generate(&mut off, prompt, new, Sampler::greedy());
     assert_eq!(reference.len(), new);
-    let mut driver = device_driver(target, executor, lookup()).serve(Layout::Contiguous);
+    let mut driver = device_driver(target, executor, lookup()).serve(AdmittedKvLayout::Contiguous);
     let (served, rounds) = serve(
         &mut driver,
         prompt,
         new,
         &mut Sampler::greedy(),
-        &[Head::GREEDY],
+        &[EntrySuffix::GREEDY],
     );
     assert_eq!(served, reference, "the filled sequence differs from Off");
     assert!(
@@ -1340,9 +1344,9 @@ fn assert_a_window_past_the_capacity_is_refused_at_plan_time(
     let driver = device_driver(target, executor, DraftPolicy::Off);
     let mut driver = driver
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Admitted,
             windows: &[nz(K + 1)],
             adapters: &[],
@@ -1435,11 +1439,11 @@ fn assert_sampled_prompt_lookup_matches_the_host_replay(
         ngram: nz(1),
         k: nz(K),
     };
-    let mut driver = device_driver(target, executor, policy).serve(Layout::Contiguous);
+    let mut driver = device_driver(target, executor, policy).serve(AdmittedKvLayout::Contiguous);
     let mut sampler = Sampler::new(COLD, 0, 1.0, SEED);
-    let heads = [Head::Sample(poot_blocks::sampling::SampleSpec::draw(
-        poot_graph_ir::op::SampleRule::Gumbel,
-    ))];
+    let heads = [EntrySuffix::Sample(
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
+    )];
     let (served, rounds) = serve(&mut driver, &prompt, NEW_TOKENS, &mut sampler, &heads);
     assert_eq!(
         served, reference,
@@ -1490,11 +1494,11 @@ fn serve_paged(
     driver: Driver,
     mut rows: Vec<PagedRow>,
     new: usize,
-    heads: &[Head],
+    heads: &[EntrySuffix],
 ) -> Vec<PagedOutput> {
     let mut driver = driver
         .prepare(&ServingShapes {
-            layout: Layout::Paged(PoolShape {
+            layout: AdmittedKvLayout::Paged(PoolShape {
                 blocks: nz(16),
                 max_seqs: nz(rows.len()),
             }),
@@ -1603,7 +1607,7 @@ fn assert_two_paged_greedy_rows_equal_off(choice: BackendChoice, backend: Device
             sampler: Sampler::greedy(),
         })
         .collect();
-    let served = serve_paged(driver, rows, NEW_TOKENS, &[Head::GREEDY]);
+    let served = serve_paged(driver, rows, NEW_TOKENS, &[EntrySuffix::GREEDY]);
     for (i, (row, reference)) in served.iter().zip(&references).enumerate() {
         assert_eq!(&row.tokens, reference, "row {i} differs from Off");
         assert!(
@@ -1678,11 +1682,11 @@ fn assert_paged_mixed_draft_rows_match(choice: BackendChoice, backend: DeviceBac
     ];
     // Rows of different rules in one step pick on the host, from the logits entry.
     let heads = [
-        Head::GREEDY,
-        Head::Sample(poot_blocks::sampling::SampleSpec::draw(
+        EntrySuffix::GREEDY,
+        EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(
             poot_graph_ir::op::SampleRule::Gumbel,
         )),
-        Head::Logits,
+        EntrySuffix::Logits,
     ];
     let served = serve_paged(driver, rows, NEW_TOKENS, &heads);
     assert_eq!(

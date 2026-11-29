@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use poot_llm::driver::error::{DriverError, FailureClass};
 use poot_llm::driver::{
-    AdapterRef, AdapterSet, AdapterSource, AdapterSpec, Admission, Driver, EncodeRequest, Encoded,
-    GenerationId, Head, Layout, LoraIdx, ModelHandle, PoolShape, PrefixOutcome, Release,
-    RowSpeculation, RowWork, SeqId, SeqRequest, Serving, ServingShapes, StepRow, Warm,
+    AdapterRef, AdapterSet, AdapterSource, AdapterSpec, Admission, AdmittedKvLayout, Driver,
+    EncodeRequest, Encoded, EntrySuffix, GenerationId, LoraIdx, ModelHandle, PoolShape,
+    PrefixOutcome, Release, RowSpeculation, RowWork, SeqId, SeqRequest, Serving, ServingShapes,
+    StepRow, Warm,
 };
 use poot_llm::{Sampler, TokenLogprob};
 use poot_load::lora::LoraAdapter;
@@ -25,7 +26,7 @@ use poot_models::io::RequestInputs;
 use poot_profile::TimingSnapshot;
 
 use crate::batch::commit::{
-    SlotFate, commit_tokens, record_prefix_admission, record_prefix_outcome,
+    CommitError, SlotFate, commit_tokens, record_prefix_admission, record_prefix_outcome,
 };
 use crate::batch::schedule::schedule_prefill_admissions;
 use crate::batch::slot::{Slot, reject_job};
@@ -33,9 +34,10 @@ use crate::engine_plan::{Death, EngineHealth};
 use crate::metrics::Metrics;
 use crate::types::{
     AccountedGenerationFailure, AdapterInfo, AdminError, AdminJob, AdminReply, AdminRequest,
-    Completion, EncodeJob, EncodeReply, EncodeRow, EngineMsg, EngineView, FinishReason, GenEvent,
-    Job, deliver_terminal,
+    Completion, EncodeJob, EncodeReply, EncodeRow, EngineMsg, EngineView, Failure, FinishReason,
+    GenEvent, Job, deliver_terminal,
 };
+use poot_text::TextError;
 
 /// How long an idle loop waits for a job before it looks again.
 const IDLE_POLL: Duration = Duration::from_millis(10);
@@ -46,24 +48,60 @@ pub(crate) const EXCLUSIVE_JOBS_PER_ITERATION: usize = 1;
 /// The most often the executor's timing summary is published while the loop is stepping.
 const TIMING_PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Why an engine call failed, as the loop must treat it.
-#[derive(Debug, PartialEq, Eq)]
+/// Why an engine call failed. Its [`FailureClass`] says what the loop does: a [`FailureClass::Fault`] may
+/// have left a step half applied or the device unusable, so the engine is not served from again; any other
+/// class was refused before anything was applied, and only the requests the call names fail.
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum EngineError {
-    /// Refused before anything was applied. The engine is as it was, so only the requests the call names
-    /// fail, each answered by the refusal's class.
-    Refused { class: FailureClass, reason: String },
-    /// The call may have left a step half applied, or the device unusable: the engine is not served from
-    /// again.
-    Fault(String),
+    #[error(transparent)]
+    Driver(#[from] DriverError),
+    #[error("a step returned results that do not match its rows")]
+    StepMismatch,
 }
 
-impl From<DriverError> for EngineError {
-    fn from(error: DriverError) -> Self {
-        let reason = error.to_string();
-        match error.class() {
-            FailureClass::Fault => EngineError::Fault(reason),
-            class => EngineError::Refused { class, reason },
+impl EngineError {
+    pub(crate) fn class(&self) -> FailureClass {
+        match self {
+            EngineError::Driver(error) => error.class(),
+            EngineError::StepMismatch => FailureClass::Fault,
         }
+    }
+}
+
+/// The engine call the loop was making when it faulted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineCall {
+    Open,
+    Step,
+    Commit,
+    Release,
+    Encode,
+}
+
+impl std::fmt::Display for EngineCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EngineCall::Open => "open a sequence",
+            EngineCall::Step => "step",
+            EngineCall::Commit => "commit",
+            EngineCall::Release => "release",
+            EngineCall::Encode => "encode",
+        })
+    }
+}
+
+/// The failure that ended the loop: the call, and why it failed.
+#[derive(Debug, thiserror::Error)]
+#[error("{call}: {cause}")]
+pub(crate) struct EngineFault {
+    pub(crate) call: EngineCall,
+    #[source]
+    pub(crate) cause: EngineError,
+}
+
+impl EngineFault {
+    fn new(call: EngineCall, cause: EngineError) -> Self {
+        Self { call, cause }
     }
 }
 
@@ -133,9 +171,9 @@ pub(crate) trait ServeEngine {
     /// The model's end-of-sequence tokens.
     fn eos(&self) -> &BTreeSet<u32>;
     /// The text of `tokens`.
-    fn decode(&self, tokens: &[u32]) -> anyhow::Result<String>;
+    fn decode(&self, tokens: &[u32]) -> Result<String, TextError>;
     /// The text the last token of `tokens` adds, `gen_start` being the first generated position.
-    fn piece(&self, tokens: &[u32], gen_start: usize) -> anyhow::Result<String>;
+    fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError>;
     fn open(&mut self, request: OpenRequest<'_>) -> Result<Opening<Self::Seq>, EngineError>;
     fn step(
         &mut self,
@@ -248,21 +286,21 @@ impl DriverEngine {
         let caps = self.caps().clone();
         let layout = match (caps.kv, NonZeroUsize::new(caps.kv_blocks)) {
             (poot_models::model::KvLayout::Paged { .. }, Some(blocks)) => {
-                Layout::Paged(PoolShape {
+                AdmittedKvLayout::Paged(PoolShape {
                     blocks,
                     max_seqs: caps.rows,
                 })
             }
-            _ => Layout::Contiguous,
+            _ => AdmittedKvLayout::Contiguous,
         };
-        let mut heads: Vec<Head> = caps
+        let mut heads: Vec<EntrySuffix> = caps
             .heads
             .suffix
             .iter()
-            .map(|&rule| Head::Sample(rule))
+            .map(|&rule| EntrySuffix::Sample(rule))
             .collect();
         if caps.heads.with_logits {
-            heads.push(Head::Logits);
+            heads.push(EntrySuffix::Logits);
         }
         self.driver.extend(&ServingShapes {
             layout,
@@ -289,10 +327,7 @@ impl DriverEngine {
     /// Replace the loaded set with `loaded`: capture it as one new generation, prepare its entries and
     /// publish it, then drop the generation it replaces (or retire it while requests hold it).
     fn install(&mut self, loaded: Vec<(String, LoraAdapter)>) -> Result<(), AdminError> {
-        let refuse = |error: DriverError| AdminError::Refused {
-            class: error.class(),
-            reason: error.to_string(),
-        };
+        let refuse = |error: DriverError| AdminError::Driver(Arc::new(error));
         let previous = self.adapters.generation;
         let new = if loaded.is_empty() {
             None
@@ -331,7 +366,7 @@ impl DriverEngine {
         {
             if new.is_none() {
                 // Nothing replaces it and a running request holds it: the unload did not happen.
-                return Err(AdminError::Busy(error.to_string()));
+                return Err(AdminError::Busy(Arc::new(error)));
             }
             self.adapters.retired.push(old);
         }
@@ -366,12 +401,12 @@ impl ServeEngine for DriverEngine {
         &self.handle.config().eos
     }
 
-    fn decode(&self, tokens: &[u32]) -> anyhow::Result<String> {
-        Ok(self.handle.text().decode(tokens)?)
+    fn decode(&self, tokens: &[u32]) -> Result<String, TextError> {
+        self.handle.text().decode(tokens)
     }
 
-    fn piece(&self, tokens: &[u32], gen_start: usize) -> anyhow::Result<String> {
-        Ok(self.handle.text().stream_piece(tokens, gen_start)?)
+    fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError> {
+        self.handle.text().stream_piece(tokens, gen_start)
     }
 
     fn open(&mut self, request: OpenRequest<'_>) -> Result<Opening<SeqId>, EngineError> {
@@ -450,10 +485,7 @@ impl ServeEngine for DriverEngine {
         match request {
             AdminRequest::List => Ok(AdminReply::Adapters(self.adapters.infos())),
             AdminRequest::Load { .. } if self.caps().row_counts.is_empty() => {
-                Err(AdminError::Refused {
-                    class: FailureClass::Request,
-                    reason: "the served model is an encoder: it generates nothing to adapt".into(),
-                })
+                Err(AdminError::EncoderModel)
             }
             AdminRequest::Load { name, path } => {
                 if self
@@ -462,14 +494,11 @@ impl ServeEngine for DriverEngine {
                     .iter()
                     .any(|(loaded, _)| *loaded == name)
                 {
-                    return Err(AdminError::Refused {
-                        class: FailureClass::Request,
-                        reason: format!("lora adapter {name:?} is already loaded"),
-                    });
+                    return Err(AdminError::AlreadyLoaded(name));
                 }
-                let adapter = LoraAdapter::load(&path).map_err(|error| AdminError::Refused {
-                    class: FailureClass::Request,
-                    reason: format!("load the adapter at {path:?}: {error}"),
+                let adapter = LoraAdapter::load(&path).map_err(|error| AdminError::Load {
+                    path: path.clone(),
+                    source: Arc::new(error),
                 })?;
                 let mut loaded = self.adapters.loaded.clone();
                 loaded.push((name.clone(), adapter));
@@ -520,12 +549,12 @@ impl ServeEngine for DriverEngine {
 }
 
 /// Why [`run_engine`] returned.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Exit {
     /// Every sender is gone and every request finished.
     Shutdown,
     /// The engine's state cannot be trusted any more. Every request was failed; nothing was released.
-    Fault(String),
+    Fault(Arc<EngineFault>),
 }
 
 /// The loop's state: the requests that hold an engine sequence and those waiting for one, and the
@@ -568,15 +597,16 @@ pub(crate) fn run_engine<E: ServeEngine>(
     };
     match scheduler.run() {
         Ok(()) => Exit::Shutdown,
-        Err(reason) => {
-            scheduler.fail_everything(&reason);
-            Exit::Fault(reason)
+        Err(fault) => {
+            let fault = Arc::new(fault);
+            scheduler.fail_everything(&fault);
+            Exit::Fault(fault)
         }
     }
 }
 
 impl<E: ServeEngine> Scheduler<'_, E> {
-    fn run(&mut self) -> Result<(), String> {
+    fn run(&mut self) -> Result<(), EngineFault> {
         loop {
             self.intake();
             if self.closed && self.idle() {
@@ -646,7 +676,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     }
 
     /// Release every request whose client stopped waiting, and drop waiting ones before they open.
-    fn release_cancelled(&mut self) -> Result<(), String> {
+    fn release_cancelled(&mut self) -> Result<(), EngineFault> {
         let before = self.waiting.len();
         self.waiting
             .retain(|job| !job.cancel.load(Ordering::SeqCst));
@@ -676,13 +706,8 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             .partition(|job| now >= job.start_by);
         self.waiting = waiting;
         for job in overdue {
-            let waited = job.submitted.elapsed().as_secs();
-            reject_job(
-                job,
-                self.metrics,
-                FailureClass::Unsupported,
-                format!("the request waited {waited} s for the engine and was not started"),
-            );
+            let waited_secs = job.submitted.elapsed().as_secs();
+            reject_job(job, self.metrics, Failure::NotStarted { waited_secs });
         }
     }
 
@@ -690,7 +715,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     /// steps. An encode step shares the cache of an open sequence, so it runs once none is open; an
     /// administration job runs whatever is open: the driver keeps a generation a running request holds
     /// until the request lets go.
-    fn run_exclusive(&mut self) -> Result<(), String> {
+    fn run_exclusive(&mut self) -> Result<(), EngineFault> {
         for _ in 0..EXCLUSIVE_JOBS_PER_ITERATION {
             let encode_ready = self.slots.is_empty() && !self.encodes.is_empty();
             let admin_ready = !self.admins.is_empty();
@@ -710,24 +735,32 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         Ok(())
     }
 
-    fn encode(&mut self, job: EncodeJob) -> Result<(), String> {
-        let EncodeJob { rows, reply, .. } = job;
+    fn encode(&mut self, job: EncodeJob) -> Result<(), EngineFault> {
+        let EncodeJob {
+            rows,
+            reply,
+            cancel,
+        } = job;
         match self.engine.encode(&rows) {
             Ok(encoded) => {
                 deliver_terminal::<EncodeReply>(self.metrics, &reply, Ok(encoded));
                 Ok(())
             }
-            Err(EngineError::Refused { class, reason }) => {
-                let failure = AccountedGenerationFailure::new(self.metrics, class, reason);
+            Err(error) if error.class() != FailureClass::Fault => {
+                let failure =
+                    AccountedGenerationFailure::new(self.metrics, Failure::refused(error));
                 let _ = reply.send(Err(failure));
                 Ok(())
             }
-            Err(EngineError::Fault(reason)) => {
-                let message = format!("the engine faulted: {reason}");
-                let failure =
-                    AccountedGenerationFailure::new(self.metrics, FailureClass::Fault, message);
-                let _ = reply.send(Err(failure));
-                Err(format!("encode: {reason}"))
+            Err(error) => {
+                // The job goes back to the queue's head, so the fault fails it with the same cause as
+                // every other request.
+                self.encodes.push_front(EncodeJob {
+                    rows,
+                    reply,
+                    cancel,
+                });
+                Err(EngineFault::new(EngineCall::Encode, error))
             }
         }
     }
@@ -736,7 +769,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     ///
     /// Known limit: the queue is strictly first-in-first-out. A request at the front that finds no KV room
     /// waits for a running one to finish and blocks the smaller requests behind it, which could have opened.
-    fn admit(&mut self) -> Result<(), String> {
+    fn admit(&mut self) -> Result<(), EngineFault> {
         let max_seq = self.engine.max_seq();
         while self.slots.len() < self.engine.rows() {
             let Some(front) = self.waiting.front() else {
@@ -745,14 +778,11 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             let prompt_len = front.prompt.tokens().len();
             if prompt_len == 0 || prompt_len >= max_seq {
                 let job = self.waiting.pop_front().expect("peeked above");
-                reject_job(
-                    job,
-                    self.metrics,
-                    FailureClass::Request,
-                    format!(
-                        "a prompt of {prompt_len} tokens does not fit the engine's {max_seq} positions"
-                    ),
-                );
+                let failure = Failure::PromptTooLong {
+                    prompt: prompt_len,
+                    max_seq,
+                };
+                reject_job(job, self.metrics, failure);
                 continue;
             }
             // The KV cap shortens the generation, as `max_tokens` past the window always has.
@@ -793,26 +823,21 @@ impl<E: ServeEngine> Scheduler<'_, E> {
                     reject_job(
                         job,
                         self.metrics,
-                        FailureClass::Unsupported,
-                        format!(
-                            "the KV pool cannot hold the request: {needed_blocks} more blocks needed"
-                        ),
+                        Failure::KvPoolExhausted { needed_blocks },
                     );
                 }
-                Err(EngineError::Refused { class, reason }) => {
+                Err(error) if error.class() != FailureClass::Fault => {
                     let job = self.waiting.pop_front().expect("peeked above");
-                    reject_job(job, self.metrics, class, reason);
+                    reject_job(job, self.metrics, Failure::refused(error));
                 }
-                Err(EngineError::Fault(reason)) => {
-                    return Err(format!("open a sequence: {reason}"));
-                }
+                Err(error) => return Err(EngineFault::new(EngineCall::Open, error)),
             }
         }
         Ok(())
     }
 
     /// One step over the rows that have work, then the commit of what it picked.
-    fn step(&mut self) -> Result<(), String> {
+    fn step(&mut self) -> Result<(), EngineFault> {
         let widest = self.engine.widest_piece();
         let decoding = self.slots.iter().filter(|s| !s.prefilling()).count();
         let pending: Vec<(usize, usize)> = self
@@ -848,10 +873,10 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         };
         let results = match results {
             Ok(results) => results,
-            Err(EngineError::Refused { class, reason }) => {
-                return self.fail_rows(&order, class, &reason);
+            Err(error) if error.class() != FailureClass::Fault => {
+                return self.fail_rows(&order, Failure::refused(error));
             }
-            Err(EngineError::Fault(reason)) => return Err(format!("step: {reason}")),
+            Err(error) => return Err(EngineFault::new(EngineCall::Step, error)),
         };
         let matches_rows = results.len() == order.len()
             && results
@@ -859,7 +884,10 @@ impl<E: ServeEngine> Scheduler<'_, E> {
                 .zip(&order)
                 .all(|(result, &index)| result.seq == self.slots[index].seq);
         if !matches_rows {
-            return Err("a step returned results that do not match its rows".to_string());
+            return Err(EngineFault::new(
+                EngineCall::Step,
+                EngineError::StepMismatch,
+            ));
         }
         self.metrics
             .batch_size
@@ -877,11 +905,17 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             } else {
                 match commit_tokens(self.engine, self.metrics, slot, result) {
                     Ok(fate) => fate,
-                    Err(EngineError::Refused { class, reason }) => {
-                        fates.push((index, Err((class, reason))));
+                    Err(CommitError::Engine(error)) if error.class() == FailureClass::Fault => {
+                        return Err(EngineFault::new(EngineCall::Commit, error));
+                    }
+                    Err(CommitError::Engine(error)) => {
+                        fates.push((index, Err(Failure::refused(error))));
                         continue;
                     }
-                    Err(EngineError::Fault(reason)) => return Err(format!("commit: {reason}")),
+                    Err(CommitError::Detokenize(error)) => {
+                        fates.push((index, Err(Failure::Detokenize(Arc::new(error)))));
+                        continue;
+                    }
                 }
             };
             if fate != SlotFate::Continue {
@@ -893,7 +927,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             let slot = self.slots.remove(index);
             match fate {
                 Ok(fate) => self.finish(slot, fate)?,
-                Err((class, reason)) => self.fail_slot(slot, class, &reason)?,
+                Err(failure) => self.fail_slot(slot, failure)?,
             }
         }
         self.refresh_gauges();
@@ -901,32 +935,23 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     }
 
     /// Fail the requests of a refused step; the engine is as it was, so it keeps serving the rest.
-    fn fail_rows(
-        &mut self,
-        order: &[usize],
-        class: FailureClass,
-        reason: &str,
-    ) -> Result<(), String> {
+    fn fail_rows(&mut self, order: &[usize], failure: Failure) -> Result<(), EngineFault> {
         for &index in order.iter().rev() {
             let slot = self.slots.remove(index);
-            self.fail_slot(slot, class, reason)?;
+            self.fail_slot(slot, failure.clone())?;
         }
         Ok(())
     }
 
     /// End `slot` the way `fate` decided. A finished or cancelled request registers its filled prompt
     /// prefix; the terminal event goes out after the engine took the sequence back.
-    fn finish(&mut self, slot: Slot<E::Seq>, fate: SlotFate) -> Result<(), String> {
+    fn finish(&mut self, slot: Slot<E::Seq>, fate: SlotFate) -> Result<(), EngineFault> {
         let outcome = match self.engine.release(slot.seq, Release::Finished) {
             Ok(outcome) => outcome,
             Err(error) => {
-                // The client hears the fault, not a closed channel, before the loop stops.
-                let reason = format!("release: {error:?}");
-                let message = format!("the engine faulted: {reason}");
-                let _ =
-                    slot.reply
-                        .send(GenEvent::failed(self.metrics, FailureClass::Fault, message));
-                return Err(reason);
+                // The fault fails this request with the rest: the client hears it, not a closed channel.
+                self.slots.push(slot);
+                return Err(EngineFault::new(EngineCall::Release, error));
             }
         };
         record_prefix_outcome(&self.metrics.cache, outcome);
@@ -943,20 +968,13 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     }
 
     /// End `slot` with a failure. Its sequence did not run to an end, so it registers no prefix.
-    fn fail_slot(
-        &mut self,
-        slot: Slot<E::Seq>,
-        class: FailureClass,
-        reason: &str,
-    ) -> Result<(), String> {
+    fn fail_slot(&mut self, slot: Slot<E::Seq>, failure: Failure) -> Result<(), EngineFault> {
         let released = self.engine.release(slot.seq, Release::Preempted);
         // The client hears why its request failed even when the release failed too.
-        let _ = slot
-            .reply
-            .send(GenEvent::failed(self.metrics, class, reason));
+        let _ = slot.reply.send(GenEvent::failed(self.metrics, failure));
         released
             .map(drop)
-            .map_err(|error| format!("release: {error:?}"))
+            .map_err(|error| EngineFault::new(EngineCall::Release, error))
     }
 
     fn refresh_gauges(&mut self) {
@@ -1001,45 +1019,25 @@ impl<E: ServeEngine> Scheduler<'_, E> {
 
     /// The engine faulted: every request fails with the reason and nothing is released, because the
     /// device may still own the buffers a release would hand back.
-    fn fail_everything(&mut self, reason: &str) {
-        let message = format!("the engine faulted: {reason}");
-        let fault = FailureClass::Fault;
+    fn fail_everything(&mut self, fault: &Arc<EngineFault>) {
+        let failure = Failure::Faulted(fault.clone());
         for slot in self.slots.drain(..) {
             let _ = slot
                 .reply
-                .send(GenEvent::failed(self.metrics, fault, &message));
+                .send(GenEvent::failed(self.metrics, failure.clone()));
         }
-        let mut queued: Vec<EngineMsg> = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
-            queued.push(msg);
+            self.accept(msg);
         }
-        for job in self.waiting.drain(..) {
-            reject_job(job, self.metrics, fault, &message);
+        for job in std::mem::take(&mut self.waiting) {
+            reject_job(job, self.metrics, failure.clone());
         }
-        for job in self.encodes.drain(..) {
-            let failure = AccountedGenerationFailure::new(self.metrics, fault, &message);
+        for job in std::mem::take(&mut self.encodes) {
+            let failure = AccountedGenerationFailure::new(self.metrics, failure.clone());
             let _ = job.reply.send(Err(failure));
         }
-        for job in self.admins.drain(..) {
-            let _ = job.reply.send(Err(AdminError::Refused {
-                class: fault,
-                reason: message.clone(),
-            }));
-        }
-        for msg in queued {
-            match msg {
-                EngineMsg::Generate(job) => reject_job(*job, self.metrics, fault, &message),
-                EngineMsg::Encode(job) => {
-                    let failure = AccountedGenerationFailure::new(self.metrics, fault, &message);
-                    let _ = job.reply.send(Err(failure));
-                }
-                EngineMsg::Admin(job) => {
-                    let _ = job.reply.send(Err(AdminError::Refused {
-                        class: fault,
-                        reason: message.clone(),
-                    }));
-                }
-            }
+        for job in std::mem::take(&mut self.admins) {
+            let _ = job.reply.send(Err(AdminError::Faulted(fault.clone())));
         }
     }
 }
@@ -1082,9 +1080,10 @@ pub(crate) fn run_engine_thread<E: ServeEngine>(
     };
     match catch_unwind(AssertUnwindSafe(|| run_engine(&mut engine, &rx, metrics))) {
         Ok(Exit::Shutdown) => {}
-        Ok(Exit::Fault(reason)) => {
-            tracing::error!(reason, "engine fault");
-            guard.death = Some(Death::Fault(reason));
+        Ok(Exit::Fault(fault)) => {
+            tracing::error!(%fault, "engine fault");
+            // `/health` reports the text of the death; the requests carry the typed fault.
+            guard.death = Some(Death::Fault(fault.to_string()));
         }
         Err(payload) => {
             let reason = panic_reason(payload.as_ref());

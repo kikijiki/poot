@@ -1,7 +1,7 @@
 //! The definition of `OpKind::SelectedAttention`: dense attention under the mask a block selection makes.
 
 use super::{
-    AttentionKeys, BinOp, Builder, BuilderError, KeyedAttention, RedOp, Scalar, Traced,
+    Builder, BuilderError, ElementwiseBinOp, MaskedAttention, RedOp, Scalar, Traced,
     attention_over_keys,
 };
 use crate::precision::OperandPrecision;
@@ -13,8 +13,8 @@ const DROPPED: f32 = 1e30;
 /// `(indicator - 1) * 1e30` of an exact `0.0`/`1.0` indicator: zero where it is one, `-1e30` where it is zero.
 fn penalty(b: &Builder, indicator: Traced) -> Result<Traced, BuilderError> {
     b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, indicator, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, indicator, Scalar::F32(1.0))?,
         Scalar::F32(DROPPED),
     )
 }
@@ -70,9 +70,9 @@ pub fn selected_block_mask(
         vec![rows, one, lq, k, nb],
     )?;
     let equal = b.binary(
-        BinOp::Mul,
-        b.binary(BinOp::Ge, id, block)?,
-        b.binary(BinOp::Ge, block, id)?,
+        ElementwiseBinOp::Mul,
+        b.binary(ElementwiseBinOp::Ge, id, block)?,
+        b.binary(ElementwiseBinOp::Ge, block, id)?,
     )?;
     let selected = penalty(b, b.reduce(RedOp::Max, equal, 3, false)?)?;
 
@@ -84,18 +84,26 @@ pub fn selected_block_mask(
     )?;
     let first = b.broadcast(
         b.reshape(
-            b.binary_scalar(BinOp::Mul, b.iota(nb)?, Scalar::F32(ratio as f32))?,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                b.iota(nb)?,
+                Scalar::F32(ratio as f32),
+            )?,
             vec![1, 1, 1, nb],
         )?,
         wide,
     )?;
-    let last = b.binary_scalar(BinOp::Add, first, Scalar::F32((ratio - 1) as f32))?;
-    let complete = b.binary(BinOp::Ge, at, last)?;
-    let started = b.binary(BinOp::Ge, at, first)?;
-    let tail = penalty(b, b.binary(BinOp::Sub, started, complete)?)?;
+    let last = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        first,
+        Scalar::F32((ratio - 1) as f32),
+    )?;
+    let complete = b.binary(ElementwiseBinOp::Ge, at, last)?;
+    let started = b.binary(ElementwiseBinOp::Ge, at, first)?;
+    let tail = penalty(b, b.binary(ElementwiseBinOp::Sub, started, complete)?)?;
 
     let read = b.binary(
-        BinOp::Max,
+        ElementwiseBinOp::Max,
         per_position(b, selected, ratio, lk)?,
         per_position(b, tail, ratio, lk)?,
     )?;
@@ -109,8 +117,8 @@ pub fn selected_block_mask(
         b.reshape(b.cast(pos, DType::F32)?, vec![rows, one, lq, 1])?,
         vec![rows, one, lq, lk],
     )?;
-    let causal = penalty(b, b.binary(BinOp::Ge, query, key)?)?;
-    b.binary(BinOp::Add, read, causal)
+    let causal = penalty(b, b.binary(ElementwiseBinOp::Ge, query, key)?)?;
+    b.binary(ElementwiseBinOp::Add, read, causal)
 }
 
 /// The output `[B, Hq, Lq, Dv]` of `OpKind::SelectedAttention` over `q`, `k`, `v`, `ids` and `pos`: dense attention
@@ -137,17 +145,11 @@ pub fn selected_attention(
     let mask = selected_block_mask(b, ids, pos, ratio, lk)?;
     attention_over_keys(
         b,
-        KeyedAttention {
-            q,
-            keys: AttentionKeys::Single(k),
-            v,
-            n_rep,
-            scale,
-            mask,
+        MaskedAttention {
             attn_logit_softcap: softcap,
-            live_len: None,
-            sinks: None,
-            precision,
+            ..MaskedAttention::new(q, k, v, n_rep, scale, mask)
         },
+        None,
+        precision,
     )
 }

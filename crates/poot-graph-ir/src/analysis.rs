@@ -5,9 +5,9 @@
 //! that read a graph's ops to classify them, independent of which crate runs the pass that produced
 //! them, and the class-to-tolerance table, and the delta a rewrite caused.
 
-use crate::graph::{Graph, ValueId};
 #[cfg(any(test, feature = "test-support"))]
-use crate::graph::{Operand, ValueTable};
+use crate::graph::{Atom, ValueTable};
+use crate::graph::{Graph, ValueId};
 use crate::op::OpKind;
 
 mod numerics;

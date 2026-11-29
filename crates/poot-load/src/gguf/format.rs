@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use poot_quant::StoredBytes;
 use poot_quant::format::WeightFormat;
 
-use crate::{GgufSplitError, LoadError};
+use crate::error::{DuplicateScope, GgufFault};
+use crate::{CheckpointLoadError, GgufSplitError};
 
 /// A GGUF metadata value (the 13 GGUF value types; `Array` holds a homogeneous list, read only for the
 /// tables and short per-layer lists, see `GgufIndex::metadata`).
@@ -144,39 +145,36 @@ pub(crate) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], LoadError> {
-        let end = self
-            .p
-            .checked_add(n)
-            .ok_or_else(|| gerr("offset overflow"))?;
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], CheckpointLoadError> {
+        let end = self.p.checked_add(n).ok_or(GgufFault::OffsetOverflow)?;
         if end > self.b.len() {
-            return Err(gerr("unexpected end of file"));
+            return Err(GgufFault::UnexpectedEnd.into());
         }
         let s = &self.b[self.p..end];
         self.p = end;
         Ok(s)
     }
-    pub(crate) fn u32(&mut self) -> Result<u32, LoadError> {
+    pub(crate) fn u32(&mut self) -> Result<u32, CheckpointLoadError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
-    pub(crate) fn u64(&mut self) -> Result<u64, LoadError> {
+    pub(crate) fn u64(&mut self) -> Result<u64, CheckpointLoadError> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
     /// A GGUF string: u64 length + UTF-8 bytes.
-    pub(crate) fn gstr(&mut self) -> Result<String, LoadError> {
+    pub(crate) fn gstr(&mut self) -> Result<String, CheckpointLoadError> {
         let n = self.u64()? as usize;
         let raw = self.take(n)?;
-        String::from_utf8(raw.to_vec()).map_err(|_| gerr("non-utf8 string"))
+        Ok(String::from_utf8(raw.to_vec()).map_err(|_| GgufFault::NonUtf8String)?)
     }
     /// An array's element type id and count, the count refused when the remaining bytes cannot hold
     /// it: each element occupies at least its fixed width (a string at least its length prefix), so
     /// a header cannot claim more elements than the file has bytes for. Nested arrays are refused.
-    fn array_header(&mut self) -> Result<(u32, usize), LoadError> {
+    fn array_header(&mut self) -> Result<(u32, usize), CheckpointLoadError> {
         let elem_ty = self.u32()?;
         if elem_ty == 9 {
-            return Err(gerr("nested GGUF arrays are not supported"));
+            return Err(GgufFault::NestedArray.into());
         }
-        let n = usize::try_from(self.u64()?).map_err(|_| gerr("array length overflows usize"))?;
+        let n = usize::try_from(self.u64()?).map_err(|_| GgufFault::ArrayLengthOverflow)?;
         let min_width = match elem_ty {
             0 | 1 | 7 => 1,
             2 | 3 => 2,
@@ -185,13 +183,13 @@ impl<'a> Cursor<'a> {
         };
         let remaining = self.b.len() - self.p;
         if n.checked_mul(min_width).is_none_or(|need| need > remaining) {
-            return Err(gerr("array length exceeds the bytes remaining"));
+            return Err(GgufFault::ArrayPastEnd.into());
         }
         Ok((elem_ty, n))
     }
 
     /// The `n` elements of type `elem_ty` that follow an [`Self::array_header`], decoded.
-    fn array_elements(&mut self, elem_ty: u32, n: usize) -> Result<GgufValue, LoadError> {
+    fn array_elements(&mut self, elem_ty: u32, n: usize) -> Result<GgufValue, CheckpointLoadError> {
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             v.push(self.value(elem_ty)?);
@@ -201,12 +199,12 @@ impl<'a> Cursor<'a> {
 
     /// Step over the `n` elements of type `elem_ty` that follow an [`Self::array_header`] without
     /// decoding or storing them.
-    fn skip_elements(&mut self, elem_ty: u32, n: usize) -> Result<(), LoadError> {
+    fn skip_elements(&mut self, elem_ty: u32, n: usize) -> Result<(), CheckpointLoadError> {
         match elem_ty {
             8 => {
                 for _ in 0..n {
                     let len = usize::try_from(self.u64()?)
-                        .map_err(|_| gerr("string length overflows usize"))?;
+                        .map_err(|_| GgufFault::StringLengthOverflow)?;
                     self.take(len)?;
                 }
             }
@@ -214,7 +212,7 @@ impl<'a> Cursor<'a> {
             2 | 3 => drop(self.take(n * 2)?),
             4..=6 => drop(self.take(n * 4)?),
             10..=12 => drop(self.take(n * 8)?),
-            other => return Err(gerr(&format!("unknown GGUF value type {other}"))),
+            other => return Err(GgufFault::UnknownValueType(other).into()),
         }
         Ok(())
     }
@@ -226,18 +224,24 @@ impl<'a> Cursor<'a> {
         &mut self,
         key: &str,
         layer_budget: &mut usize,
-    ) -> Result<Option<GgufValue>, LoadError> {
+    ) -> Result<Option<GgufValue>, CheckpointLoadError> {
         let (elem_ty, n) = self.array_header()?;
         if let Some((_, allowed)) = STORED_ARRAYS.iter().find(|(stored, _)| *stored == key) {
             if !allowed.contains(&elem_ty) {
-                return Err(gerr(&format!(
-                    "{key} has array element type {elem_ty}, expected one of {allowed:?}"
-                )));
+                return Err(GgufFault::ArrayElementType {
+                    key: key.to_string(),
+                    found: elem_ty,
+                    allowed,
+                }
+                .into());
             }
             if n > MAX_STORED_ARRAY_LEN {
-                return Err(gerr(&format!(
-                    "{key} has {n} elements, more than the {MAX_STORED_ARRAY_LEN} a tokenizer table holds"
-                )));
+                return Err(GgufFault::StoredArrayTooLong {
+                    key: key.to_string(),
+                    elements: n,
+                    max: MAX_STORED_ARRAY_LEN,
+                }
+                .into());
             }
             return self.array_elements(elem_ty, n).map(Some);
         }
@@ -245,17 +249,17 @@ impl<'a> Cursor<'a> {
             self.skip_elements(elem_ty, n)?;
             return Ok(None);
         }
-        *layer_budget = layer_budget.checked_sub(n).ok_or_else(|| {
-            gerr(&format!(
-                "{key}: metadata arrays outside the tokenizer tables declare more than \
-                 {MAX_LAYER_ARRAY_TOTAL} elements"
-            ))
-        })?;
+        *layer_budget = layer_budget
+            .checked_sub(n)
+            .ok_or_else(|| GgufFault::ArrayBudget {
+                key: key.to_string(),
+                max: MAX_LAYER_ARRAY_TOTAL,
+            })?;
         self.array_elements(elem_ty, n).map(Some)
     }
 
     /// A typed scalar or string given its GGUF value-type id.
-    pub(crate) fn value(&mut self, ty: u32) -> Result<GgufValue, LoadError> {
+    pub(crate) fn value(&mut self, ty: u32) -> Result<GgufValue, CheckpointLoadError> {
         Ok(match ty {
             0 => GgufValue::U8(self.take(1)?[0]),
             1 => GgufValue::I8(self.take(1)?[0] as i8),
@@ -266,17 +270,13 @@ impl<'a> Cursor<'a> {
             6 => GgufValue::F32(f32::from_bits(self.u32()?)),
             7 => GgufValue::Bool(self.take(1)?[0] != 0),
             8 => GgufValue::Str(self.gstr()?),
-            9 => return Err(gerr("an array is read through Cursor::array or skip_array")),
+            9 => return Err(GgufFault::ArrayAsScalar.into()),
             10 => GgufValue::U64(self.u64()?),
             11 => GgufValue::I64(i64::from_le_bytes(self.take(8)?.try_into().unwrap())),
             12 => GgufValue::F64(f64::from_le_bytes(self.take(8)?.try_into().unwrap())),
-            other => return Err(gerr(&format!("unknown GGUF value type {other}"))),
+            other => return Err(GgufFault::UnknownValueType(other).into()),
         })
     }
-}
-
-pub(crate) fn gerr(msg: &str) -> LoadError {
-    LoadError::SafeTensors(format!("gguf: {msg}"))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -366,14 +366,14 @@ struct ParsedHeader {
     data_start: usize,
 }
 
-fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, LoadError> {
+fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, CheckpointLoadError> {
     let mut c = Cursor { b: bytes, p: 0 };
     if c.take(4)? != b"GGUF" {
-        return Err(gerr("bad magic (not a GGUF file)"));
+        return Err(GgufFault::BadMagic.into());
     }
     let version = c.u32()?;
     if version != 2 && version != 3 {
-        return Err(gerr(&format!("unsupported GGUF version {version}")));
+        return Err(GgufFault::UnsupportedVersion(version).into());
     }
     let tensor_count = c.u64()? as usize;
     let kv_count = c.u64()? as usize;
@@ -385,7 +385,7 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, LoadError> {
         let key = c.gstr()?;
         let ty = c.u32()?;
         if !seen_keys.insert(key.clone()) {
-            return Err(LoadError::DuplicateGgufMetadataKey { key });
+            return Err(CheckpointLoadError::DuplicateGgufMetadataKey { key });
         }
         if ty == GGUF_TYPE_ARRAY {
             if let Some(array) = c.array(&key, &mut layer_budget)? {
@@ -403,7 +403,7 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, LoadError> {
         // A malformed GGUF can declare a rank up to u32::MAX, and `Vec::with_capacity(n_dims)`
         // would allocate multiple GB before the cursor bounds check catches the truncation.
         if n_dims > MAX_TENSOR_DIMS {
-            return Err(gerr("tensor rank exceeds maximum (malformed GGUF)"));
+            return Err(GgufFault::TensorRank.into());
         }
         let mut dims = Vec::with_capacity(n_dims);
         for _ in 0..n_dims {
@@ -415,11 +415,9 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, LoadError> {
         let numel = dims
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
-            .ok_or_else(|| gerr("tensor element count overflows usize (malformed GGUF)"))?;
+            .ok_or(GgufFault::ElementCountOverflow)?;
         if numel > MAX_TENSOR_ELEMS {
-            return Err(gerr(
-                "tensor element count exceeds maximum (malformed GGUF)",
-            ));
+            return Err(GgufFault::ElementCountTooLarge.into());
         }
         let ggml_type = c.u32()?;
         let offset = c.u64()?;
@@ -430,9 +428,9 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, LoadError> {
             shard: 0,
         };
         if tensors.insert(name.clone(), info).is_some() {
-            return Err(LoadError::DuplicateTensorName {
+            return Err(CheckpointLoadError::DuplicateTensorName {
                 name,
-                scope: "within one GGUF directory".to_string(),
+                scope: DuplicateScope::GgufDirectory,
             });
         }
     }
@@ -444,17 +442,17 @@ fn parse_header(bytes: &[u8], in_set: bool) -> Result<ParsedHeader, LoadError> {
             .as_u64()
             .filter(|a| a.is_power_of_two())
             .and_then(|a| usize::try_from(a).ok())
-            .ok_or_else(|| LoadError::InvalidGgufAlignment {
+            .ok_or_else(|| CheckpointLoadError::InvalidGgufAlignment {
                 value: format!("{value:?}"),
             })?,
     };
     let data_start =
         c.p.checked_next_multiple_of(alignment)
-            .ok_or_else(|| gerr("tensor data start overflows usize"))?;
+            .ok_or(GgufFault::DataStartOverflow)?;
     // A shard of a split set that holds no tensor (llama.cpp's split writer puts only metadata in the first) ends
     // at its last header byte, before the padding that would align a data section it does not have.
     if data_start > bytes.len() && !(in_set && tensors.is_empty()) {
-        return Err(gerr("tensor data start past end of file"));
+        return Err(GgufFault::DataStartPastEnd.into());
     }
 
     Ok(ParsedHeader {
@@ -527,21 +525,21 @@ const GGML_TYPE_Q8_K: u32 = 15;
 /// The refusal for a tensor whose ggml type [`weight_format_of`] does not read. `Q8_1` and `Q8_K` are
 /// ggml's activation formats: `type_traits` has no `to_float` for either, `llama-quantize` cannot write
 /// them and no model file carries them, so there is no weight decode to prove against and the refusal
-/// says so; every other unread type is [`LoadError::UnsupportedGgufType`].
-pub(crate) fn refusal_of(tensor: &str, ggml_type: u32) -> LoadError {
+/// says so; every other unread type is [`CheckpointLoadError::UnsupportedGgufType`].
+pub(crate) fn refusal_of(tensor: &str, ggml_type: u32) -> CheckpointLoadError {
     let tensor = tensor.to_owned();
     match ggml_type {
-        GGML_TYPE_Q8_1 => LoadError::ActivationGgufType {
+        GGML_TYPE_Q8_1 => CheckpointLoadError::ActivationGgufType {
             tensor,
             ggml_type,
             name: "Q8_1",
         },
-        GGML_TYPE_Q8_K => LoadError::ActivationGgufType {
+        GGML_TYPE_Q8_K => CheckpointLoadError::ActivationGgufType {
             tensor,
             ggml_type,
             name: "Q8_K",
         },
-        _ => LoadError::UnsupportedGgufType { tensor, ggml_type },
+        _ => CheckpointLoadError::UnsupportedGgufType { tensor, ggml_type },
     }
 }
 
@@ -575,19 +573,19 @@ impl GgufIndex {
     /// checkpoint or an in-memory buffer (a fixture). Only the header pages are touched, so it also
     /// works on a partial download. A file that declares itself one shard of a split set is refused
     /// here, as `parse_shards` refuses any set of the wrong size.
-    pub fn parse(file: &StoredBytes) -> Result<Self, LoadError> {
+    pub fn parse(file: &StoredBytes) -> Result<Self, CheckpointLoadError> {
         Self::parse_shards(std::slice::from_ref(file))
     }
 
     /// Parse a split checkpoint from its `files`, in shard order. With more than one file they must
     /// be exactly the set the first one declares (`split.count`), each in its declared position
     /// (`split.no`, the first at 0), and no tensor may appear in two shards; a violation is a typed
-    /// [`LoadError::GgufSplit`]. A single file that declares any split key is held to the same rules;
+    /// [`CheckpointLoadError::GgufSplit`]. A single file that declares any split key is held to the same rules;
     /// one with none needs no split keys.
-    pub fn parse_shards(files: &[StoredBytes]) -> Result<Self, LoadError> {
+    pub fn parse_shards(files: &[StoredBytes]) -> Result<Self, CheckpointLoadError> {
         let first = files
             .first()
-            .ok_or(LoadError::GgufSplit(GgufSplitError::NoShards))?;
+            .ok_or(CheckpointLoadError::GgufSplit(GgufSplitError::NoShards))?;
         let header = parse_header(first.as_slice(), files.len() > 1)?;
         let mut index = Self {
             version: header.version,
@@ -604,13 +602,13 @@ impl GgufIndex {
         if files.len() > 1 || index.get("split.count").is_some() || declared_no.is_some() {
             let declared = index.split_key("split.count");
             if declared != Some(files.len()) {
-                return Err(LoadError::GgufSplit(GgufSplitError::Count {
+                return Err(CheckpointLoadError::GgufSplit(GgufSplitError::Count {
                     declared,
                     given: files.len(),
                 }));
             }
             if declared_no != Some(0) {
-                return Err(LoadError::GgufSplit(GgufSplitError::Order {
+                return Err(CheckpointLoadError::GgufSplit(GgufSplitError::Order {
                     position: 0,
                     declared: declared_no,
                 }));
@@ -620,7 +618,7 @@ impl GgufIndex {
             let header = parse_header(file.as_slice(), true)?;
             let declared = header.metadata.get("split.no").and_then(GgufValue::as_u64);
             if declared != Some(position as u64) {
-                return Err(LoadError::GgufSplit(GgufSplitError::Order {
+                return Err(CheckpointLoadError::GgufSplit(GgufSplitError::Order {
                     position,
                     declared,
                 }));
@@ -628,10 +626,12 @@ impl GgufIndex {
             for (name, mut info) in header.tensors {
                 info.shard = position;
                 if let Some(first) = index.tensors.insert(name.clone(), info) {
-                    return Err(LoadError::GgufSplit(GgufSplitError::DuplicateTensor {
-                        tensor: name,
-                        shards: (first.shard, position),
-                    }));
+                    return Err(CheckpointLoadError::GgufSplit(
+                        GgufSplitError::DuplicateTensor {
+                            tensor: name,
+                            shards: (first.shard, position),
+                        },
+                    ));
                 }
             }
             index.shards.push(Shard {
@@ -683,7 +683,7 @@ mod tests {
     fn parse(
         kvs: &[(&str, GgufValue)],
         tensors: &[(&str, Vec<u64>, u32, Vec<u8>)],
-    ) -> Result<GgufIndex, LoadError> {
+    ) -> Result<GgufIndex, CheckpointLoadError> {
         GgufIndex::parse(&StoredBytes::from(write_gguf(kvs, tensors)))
     }
 
@@ -700,14 +700,14 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("alignment {bad} must be refused"));
             assert!(
-                matches!(&error, LoadError::InvalidGgufAlignment { value } if value == &format!("U32({bad})")),
+                matches!(&error, CheckpointLoadError::InvalidGgufAlignment { value } if value == &format!("U32({bad})")),
                 "alignment {bad}: {error}"
             );
         }
         let wrong_type = parse(&[("general.alignment", GgufValue::Str("32".into()))], &[]);
         assert!(matches!(
             wrong_type,
-            Err(LoadError::InvalidGgufAlignment { .. })
+            Err(CheckpointLoadError::InvalidGgufAlignment { .. })
         ));
         parse(&[("general.alignment", GgufValue::U32(32))], &[]).expect("32 is a valid alignment");
     }
@@ -719,7 +719,7 @@ mod tests {
             .err()
             .expect("two tensors named w");
         assert!(
-            matches!(&error, LoadError::DuplicateTensorName { name, .. } if name == "w"),
+            matches!(&error, CheckpointLoadError::DuplicateTensorName { name, .. } if name == "w"),
             "{error}"
         );
         let error = parse(
@@ -732,7 +732,7 @@ mod tests {
         .err()
         .expect("general.name twice");
         assert!(
-            matches!(&error, LoadError::DuplicateGgufMetadataKey { key } if key == "general.name"),
+            matches!(&error, CheckpointLoadError::DuplicateGgufMetadataKey { key } if key == "general.name"),
             "{error}"
         );
     }

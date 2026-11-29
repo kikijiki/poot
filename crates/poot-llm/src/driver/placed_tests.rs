@@ -16,15 +16,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Collectives, Coordinator, Device, DeviceTime, Dispatch, Engine, NativeCounters, SupportBound,
+    Collectives, Coordinator, DetailedTiming, Device, DeviceDispatch, DeviceGroup, DeviceTime,
+    DispatchDeviceTime, Engine, GroupSupport, MeasuredDeviceTime, NativeCounters, SupportBound,
+    TimingOptions,
 };
-use poot_graph_ir::{BinOp, Graph};
+use poot_graph_ir::{ElementwiseBinOp, Graph};
+use poot_graph_plan::Capability;
 use poot_graph_plan::{
-    CompileOptions, ShardRule, Target, multi_device::topology::DeviceId, staged::StagedProgram,
-    staged::TargetSet,
+    CompileOptions, ShardRule, Target, multi_device::topology::DeviceId,
+    staged::StagedCompileError, staged::StagedProgram, staged::TargetSet,
 };
 use poot_kernel_ir::interp::{Buffer, run};
 use poot_kernel_ir::{Body, Ty};
@@ -45,15 +49,16 @@ use poot_tensor::DType;
 use poot_text::{ChatFormat, HermesToolCodec};
 use poot_weights::{AttnRole, FfnRole, WeightId, WeightMap, WeightRole, WeightView};
 
-use super::capacity::{AllocationOwner, Footprint, Planner};
+use super::capacity::{AllocationOwner, CandidatePlanError, Footprint, Planner};
 use super::error::{DriverError, InvalidOptions, Unsupported};
+use super::open::{BackendChoice, group_of, open_group};
 use super::placement::Placement;
 use super::tests::tiny_text;
 use super::{
-    AdapterRef, Admission, DraftPolicy, Driver, DriverOptions, EncodeShapes, Feature,
-    GenerateRequest, Generation, GenerationId, Head, Incompatible, Layout, ModelHandle, PoolShape,
-    PreparedSetLimits, Retention, RowWork, SeqRequest, Serving, ServingShapes, State, StepRow,
-    Warm,
+    AdapterRef, Admission, AdmittedKvLayout, DraftPolicy, Driver, DriverOptions, EncodeShapes,
+    EntrySuffix, Feature, GenerateRequest, Generation, GenerationId, Incompatible, ModelHandle,
+    PoolShape, PreparedSetLimits, Retention, RowWork, SeqRequest, Serving, ServingShapes, State,
+    StepRow, Warm,
 };
 use crate::GenerationControl;
 use crate::core::sampler::Sampler;
@@ -140,16 +145,16 @@ impl Model for Mlp {
             DType::F32,
         )?;
         let pos = b.cast(b.slice(step.pos(), 1, first, n)?, DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         let flat = rows * out;
         let mut x = b.broadcast(b.reshape(seed, vec![flat, 1])?, vec![flat, HIDDEN])?;
         for layer in 0..LAYERS {
             let _scope = b.layer_scope(layer);
             let g = linear(&b, x, &weight(gate(layer), &[INTER, HIDDEN]), None)?;
             let u = linear(&b, x, &weight(up(layer), &[INTER, HIDDEN]), None)?;
-            let h = b.binary(BinOp::Mul, g, u)?;
+            let h = b.binary(ElementwiseBinOp::Mul, g, u)?;
             let d = linear(&b, h, &weight(down(layer), &[HIDDEN, INTER]), None)?;
-            x = b.binary(BinOp::Add, x, d)?;
+            x = b.binary(ElementwiseBinOp::Add, x, d)?;
         }
         let logits = linear(&b, x, &weight(head(), &[VOCAB, HIDDEN]), None)?;
         let logits = b.reshape(logits, vec![rows, out, VOCAB])?;
@@ -330,16 +335,16 @@ impl Model for Attn {
             DType::F32,
         )?;
         let pos = b.cast(step.pos(), DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         let seed = b.broadcast(b.reshape(seed, vec![rows, n, 1])?, vec![rows, n, HIDDEN])?;
         // A ramp over the hidden columns: with equal columns every projection is one direction scaled
         // by the seed, and the decode would be one token.
         let ramp = b.broadcast(b.iota(HIDDEN)?, vec![rows, n, HIDDEN])?;
-        let x = b.binary(BinOp::Add, seed, ramp)?;
+        let x = b.binary(ElementwiseBinOp::Add, seed, ramp)?;
         let x = {
             let _scope = b.layer_scope(0);
             let attended = attention(&b, &step, 0, x, &weights, &params)?;
-            b.binary(BinOp::Add, x, attended)?
+            b.binary(ElementwiseBinOp::Add, x, attended)?
         };
         let x = b.slice(x, 1, first, n)?;
         let head = Weight::new(&self.weights, head(), &[VOCAB, HIDDEN])
@@ -515,6 +520,10 @@ struct Interp {
     memory: MemoryCounters,
     open: Option<Vec<Recorded>>,
     free_bytes: u64,
+    /// Whether the device was opened to measure its own time ([`open_interp`]).
+    timed: bool,
+    /// Dispatches replayed since the step began: what a timed device measured.
+    replayed: usize,
 }
 
 fn interp(world: &Rc<World>, index: usize) -> Interp {
@@ -524,8 +533,13 @@ fn interp(world: &Rc<World>, index: usize) -> Interp {
         memory: MemoryCounters::new(),
         open: None,
         free_bytes: 1 << 30,
+        timed: false,
+        replayed: 0,
     }
 }
+
+/// What a timed interpreter device measures for each dispatch.
+const DISPATCH_TIME: Duration = Duration::from_micros(7);
 
 fn target() -> Target {
     Target::Gpu {
@@ -655,11 +669,28 @@ fn execute(body: &Body, args: &[(Buf, usize)], workgroups: [u32; 3]) -> Result<(
     Ok(())
 }
 
+thread_local! {
+    /// The world every [`Interp`] a group opens shares: [`GroupSupport`] opens by ordinal alone.
+    static GROUP_WORLD: Rc<World> = Rc::default();
+}
+
+/// Opens as `PtxDevice` does for a group: a device that measures only when the timing asks for detail.
+fn open_interp(ordinal: usize, timing: &TimingOptions) -> Result<Interp, InterpFault> {
+    Ok(GROUP_WORLD.with(|world| Interp {
+        timed: matches!(timing, TimingOptions::Detailed(_)),
+        ..interp(world, ordinal)
+    }))
+}
+
 impl Device for Interp {
     type Buffer = Buf;
     type Kernel = Body;
     type Recording = Rc<Vec<Recorded>>;
     type Error = InterpFault;
+
+    fn group_support() -> Option<GroupSupport<Self>> {
+        Some(GroupSupport::collectives(open_interp))
+    }
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
@@ -717,7 +748,7 @@ impl Device for Interp {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), InterpFault> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), InterpFault> {
         let args = d
             .inputs
             .iter()
@@ -757,8 +788,17 @@ impl Device for Interp {
         ))
     }
 
+    fn begin_step(&mut self) -> Result<(), InterpFault> {
+        self.replayed = 0;
+        Ok(())
+    }
+
     fn replay(&mut self, recording: &Rc<Vec<Recorded>>) -> Result<(), InterpFault> {
         World::bump(&self.world.replays, self.index);
+        self.replayed += recording
+            .iter()
+            .filter(|op| matches!(op, Recorded::Dispatch { .. }))
+            .count();
         for op in recording.iter() {
             match op {
                 Recorded::Dispatch {
@@ -806,7 +846,20 @@ impl Device for Interp {
     }
 
     fn device_time(&self) -> DeviceTime {
-        DeviceTime::Unknown
+        if !self.timed {
+            return DeviceTime::Unknown;
+        }
+        let dispatches: Vec<DispatchDeviceTime> = (0..self.replayed)
+            .map(|index| DispatchDeviceTime {
+                index,
+                duration: DISPATCH_TIME,
+            })
+            .collect();
+        DeviceTime::Measured(MeasuredDeviceTime {
+            sum_of_dispatch_durations: Some(dispatches.iter().map(|d| d.duration).sum()),
+            device_span: None,
+            dispatches,
+        })
     }
 
     fn abort(&mut self) -> Result<(), InterpFault> {
@@ -902,7 +955,7 @@ fn placed(
     let world = Rc::new(World::default());
     let driver = Driver::placed(
         Arc::clone(handle),
-        coordinator(&world),
+        Box::new(coordinator(&world)),
         options(),
         placement,
     )?;
@@ -952,7 +1005,7 @@ fn weight_bytes<S: State>(driver: &Driver<S>) -> u64 {
 #[test]
 fn the_single_device_reference_decodes_a_varied_sequence() {
     let (driver, _) = single(&handle());
-    let mut driver = driver.serve(Layout::Contiguous);
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
     let tokens = generate(&mut driver).tokens;
     // The same model evaluated by hand in f64: a constant sequence would let a dropped boundary or a
     // missing reduction go unseen.
@@ -968,11 +1021,11 @@ fn the_single_device_reference_decodes_a_varied_sequence() {
 fn a_two_device_pipeline_decodes_the_single_device_tokens() {
     let handle = handle();
     let (reference, _) = single(&handle);
-    let mut reference = reference.serve(Layout::Contiguous);
+    let mut reference = reference.serve(AdmittedKvLayout::Contiguous);
     let want = generate(&mut reference).tokens;
 
     let (driver, world) = placed(&handle, pipeline()).expect("the pipeline opens");
-    let mut driver = driver.serve(Layout::Contiguous);
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
     let got = generate(&mut driver).tokens;
     assert_eq!(got, want, "pipeline tokens against the single device's");
     assert_eq!(driver.placement(), &pipeline());
@@ -999,12 +1052,12 @@ fn a_two_device_pipeline_decodes_the_single_device_tokens() {
 fn a_tensor_placement_decodes_the_single_device_tokens() {
     let handle = handle();
     let (reference, _) = single(&handle);
-    let mut reference = reference.serve(Layout::Contiguous);
+    let mut reference = reference.serve(AdmittedKvLayout::Contiguous);
     let want = generate(&mut reference).tokens;
     let whole = weight_bytes(&reference);
 
     let (driver, world) = placed(&handle, tensor()).expect("the tensor placement opens");
-    let mut driver = driver.serve(Layout::Contiguous);
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
     let got = generate(&mut driver).tokens;
     assert_eq!(
         got, want,
@@ -1027,6 +1080,99 @@ fn a_tensor_placement_decodes_the_single_device_tokens() {
         whole,
         "the two ranks together hold the model once"
     );
+}
+
+/// SC-001: a group is admitted by what its kind of device reports, never by a backend's name. Two fake
+/// devices that report collectives form one group under the label `wgpu`, and a driver over that group
+/// decodes the single-device tokens. A kind that reports none is refused with the missing peer-copy
+/// capability under the label `ptx`. The real wgpu, ROCm and Vulkan kinds report none, so each is
+/// refused with no GPU opened.
+///
+/// Mutation: admit by name in `group_of` (refuse every `backend` other than `"ptx"`, in place of
+/// asking `D::group_support`); the fake group under `wgpu` is refused and this goes red.
+#[test]
+fn a_group_is_admitted_by_its_devices_capability_not_its_backends_name() {
+    let handle = handle();
+    let (reference, _) = single(&handle);
+    let want = generate(&mut reference.serve(AdmittedKvLayout::Contiguous)).tokens;
+
+    let group = group_of::<Interp>("wgpu", &[0, 1], TimingOptions::CountersOnly)
+        .unwrap_or_else(|error| panic!("devices with collectives form a group: {error}"));
+    assert_eq!(group.target_set().devices().len(), 2);
+    assert!(group.target_set().peer_copies());
+    let driver = Driver::placed(Arc::clone(&handle), group, options(), pipeline())
+        .expect("a driver over the group opens");
+    assert_eq!(
+        generate(&mut driver.serve(AdmittedKvLayout::Contiguous)).tokens,
+        want
+    );
+
+    let missing = |result: Result<Box<dyn DeviceGroup>, DriverError>, label: &str| match result {
+        Err(DriverError::Unsupported(Unsupported::MultiDevice { backend, missing })) => {
+            assert_eq!(backend, label);
+            assert_eq!(missing, Capability::PeerCopy, "{label}");
+        }
+        Err(other) => panic!("{label}: expected the missing capability, got {other}"),
+        Ok(_) => panic!("{label}: a group formed over devices without collectives"),
+    };
+    missing(
+        group_of::<super::tests::FakeDevice>("ptx", &[0, 1], TimingOptions::CountersOnly),
+        "ptx",
+    );
+    for choice in [
+        BackendChoice::Wgpu,
+        BackendChoice::Rocm,
+        BackendChoice::Vulkan,
+    ] {
+        missing(open_group(choice, &[0, 1]), choice.name());
+    }
+}
+
+/// A group asked for detailed timing through the one production path (`group_of`, which
+/// `open_timed_group` calls) opens each device to measure and keeps the detail: every entry that
+/// stepped publishes each stage's own device time, on the stage's own device.
+///
+/// Mutations: form the group with `Coordinator::new(devices)` in `GroupSupport::collectives`, which
+/// drops the timing, so no stage is published; or open the devices with
+/// `TimingOptions::CountersOnly` in `group_of`, so no stage has a device time. Each goes red.
+#[test]
+fn a_timed_group_publishes_each_stages_device_time() {
+    let handle = handle();
+    let group = group_of::<Interp>(
+        "wgpu",
+        &[0, 1],
+        TimingOptions::Detailed(DetailedTiming::default_diagnostic()),
+    )
+    .unwrap_or_else(|error| panic!("devices with collectives form a group: {error}"));
+    let driver = Driver::placed(Arc::clone(&handle), group, options(), pipeline())
+        .expect("a driver over the group opens");
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
+    generate(&mut driver);
+
+    let timing = driver.executor_stats().timing;
+    let since = poot_profile::Mark::default();
+    let entries = timing.entries_with_activity_since(&since);
+    assert!(!entries.is_empty(), "the generation stepped an entry");
+    for entry in entries {
+        let report = poot_profile::Report::window(&timing, &since, &[entry]);
+        let stages: Vec<(u32, u32)> = report
+            .stages
+            .keys()
+            .map(|&(_, stage, device)| (stage, device))
+            .collect();
+        assert_eq!(
+            stages,
+            [(0, 0), (1, 1)],
+            "entry {entry} publishes stage i of the pipeline on device i"
+        );
+        for (stage, bucket) in &report.stages {
+            assert_eq!(bucket.steps, report.steps, "{stage:?}");
+            assert!(
+                bucket.device.is_some_and(|time| time >= DISPATCH_TIME),
+                "{stage:?}: the stage's device measured it: {bucket:?}"
+            );
+        }
+    }
 }
 
 /// A placement the executor's devices cannot honor is refused before any weight loads.
@@ -1061,8 +1207,8 @@ pub(in crate::driver) fn witness_draft_placement(
     let world = Rc::new(World::default());
     let mut opts = options();
     opts.draft = draft;
-    let Err(error) = Driver::placed(Arc::clone(&handle()), coordinator(&world), opts, placement)
-    else {
+    let group = Box::new(coordinator(&world));
+    let Err(error) = Driver::placed(Arc::clone(&handle()), group, opts, placement) else {
         panic!("a draft policy opened over a placement");
     };
     error
@@ -1184,9 +1330,9 @@ fn an_mtp_layer_an_adapter_and_an_encode_step_have_no_tensor_or_pipeline_form() 
 fn serving() -> ServingShapes<'static> {
     static ROWS: [NonZeroUsize; 1] = [NonZeroUsize::MIN];
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &ROWS,
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
@@ -1225,7 +1371,8 @@ fn the_planner_keeps_a_footprint_per_device() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let shapes = serving();
     let reference = {
         let one = TargetSet::single(DeviceId(0), target());
@@ -1278,6 +1425,51 @@ fn the_planner_keeps_a_footprint_per_device() {
     }
 }
 
+/// The planner compiles for the set its caller states, never for what its recording devices can do:
+/// over two devices that state no peer copies, a pipeline and a tensor placement are refused with the
+/// typed capability, naming the equation whose value would cross. The same set with peer copies plans.
+///
+/// Mutation: form the planning driver with `Driver::placed` in `Planner::plan_with`, which takes the
+/// recording group's own target set; both placements plan.
+#[test]
+fn the_planner_refuses_a_stage_cut_over_devices_that_state_no_peer_copies() {
+    let handle = handle();
+    let unconnected = TargetSet::new(vec![
+        (
+            DeviceId(0),
+            target(),
+            poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
+        ),
+        (
+            DeviceId(1),
+            target(),
+            poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
+        ),
+    ])
+    .unwrap();
+    let plan = |targets: &TargetSet, placement: &Placement| {
+        Planner::new(
+            Arc::clone(&handle),
+            targets,
+            placement.clone(),
+            poot_graph_plan::DeviceOptions::none_for(targets),
+        )
+        .unwrap()
+        .plan(options(), &serving(), &[])
+    };
+    for placement in [pipeline(), tensor()] {
+        match plan(&unconnected, &placement) {
+            Err(CandidatePlanError::Driver(DriverError::Unsupported(Unsupported::Compile(
+                StagedCompileError::Refused(refusal),
+            )))) => assert_eq!(refusal.missing, Capability::PeerCopy, "{placement:?}"),
+            Err(other) => panic!("{placement:?}: expected the missing peer copy, got {other}"),
+            Ok(_) => panic!("{placement:?}: planned over devices that copy nothing to one another"),
+        }
+        plan(&unconnected.clone().with_peer_copies(), &placement)
+            .unwrap_or_else(|error| panic!("{placement:?}: the connected set plans: {error}"));
+    }
+}
+
 /// Each device's planned role bytes equal that device's own live counters once the same placed driver
 /// prepares the same shapes: the plan is the production preparation, rank by rank.
 ///
@@ -1298,7 +1490,8 @@ fn each_devices_planned_role_bytes_equal_its_own_prepared_counters() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let shapes = serving();
     for placement in [pipeline(), tensor()] {
         let planned = Planner::new(
@@ -1343,7 +1536,8 @@ fn every_planned_owner_names_a_device_of_the_placement() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let planned = Planner::new(
         Arc::clone(&handle),
         &targets,
@@ -1391,7 +1585,8 @@ fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let shapes = serving();
     for placement in [pipeline(), tensor()] {
         let planner = Planner::new(
@@ -1436,12 +1631,12 @@ fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
 fn paged_serving() -> ServingShapes<'static> {
     static ROWS: [NonZeroUsize; 1] = [NonZeroUsize::MIN];
     ServingShapes {
-        layout: Layout::Paged(PoolShape {
+        layout: AdmittedKvLayout::Paged(PoolShape {
             blocks: NonZeroUsize::new(POOL_BLOCKS).unwrap(),
             max_seqs: NonZeroUsize::MIN,
         }),
         rows: &ROWS,
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
@@ -1550,7 +1745,8 @@ fn each_ranks_paged_kv_footprint_is_its_heads_of_the_pool_and_equals_the_prepare
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let shapes = paged_serving();
 
     let one = TargetSet::single(DeviceId(0), target());
@@ -1683,7 +1879,8 @@ fn each_stage_plans_with_its_own_devices_compiler() {
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let devices = poot_graph_plan::DeviceOptions::none([DeviceId(0)]).union(
         poot_graph_plan::DeviceOptions::single(DeviceId(1), cuda_facts()),
     );

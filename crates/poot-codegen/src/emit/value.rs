@@ -4,8 +4,8 @@ use crate::spirv_postprocess::NO_CONTRACT_MARKER;
 use poot_tensor::float::e4m3fn_to_f32;
 
 use super::{
-    AtomicOp, BinOp, EmitError, Emitter, Fp8Format, NO_CONTRACT_STRICTFP_ATTR, Operand, ResultTy,
-    Rvalue, Target, Ty, align_of, binop_inst, float_bits, int_bits, intrinsic_overload,
+    AtomicOp, BinOp, CodegenTarget, EmitError, Emitter, Fp8Format, NO_CONTRACT_STRICTFP_ATTR,
+    Operand, ResultTy, Rvalue, Ty, align_of, binop_inst, float_bits, int_bits, intrinsic_overload,
 };
 
 impl<'a> Emitter<'a> {
@@ -190,7 +190,7 @@ impl<'a> Emitter<'a> {
                 desired,
                 array,
             } => {
-                if self.target == Target::AieCore {
+                if self.target == CodegenTarget::AieCore {
                     return Err(EmitError::Unsupported(
                         "workgroup compare-exchange on AIE-core: a single AIE core has no other CTA to \
                          CAS against (the kernel must be a sequential loop; data movement is the IRON \
@@ -198,7 +198,7 @@ impl<'a> Emitter<'a> {
                             .into(),
                     ));
                 }
-                if self.target == Target::SpirvVulkan {
+                if self.target == CodegenTarget::SpirvVulkan {
                     return Err(EmitError::Unsupported(
                         "compare-exchange on SpirvVulkan: LLVM 22's SPIR-V backend crashes lowering \
                          `cmpxchg` (SPIRVLegalizePointerCast has no handler for the auto-generated \
@@ -245,14 +245,14 @@ impl<'a> Emitter<'a> {
                 expected,
                 desired,
             } => {
-                if self.target == Target::AieCore {
+                if self.target == CodegenTarget::AieCore {
                     return Err(EmitError::Unsupported(
                         "compare-exchange on AIE-core: a single AIE core has no other CTA to CAS against \
                          (the kernel must be a sequential loop; data movement is the IRON harness's job)"
                             .into(),
                     ));
                 }
-                if self.target == Target::SpirvVulkan {
+                if self.target == CodegenTarget::SpirvVulkan {
                     return Err(EmitError::Unsupported(
                         "compare-exchange on SpirvVulkan: LLVM 22's SPIR-V backend crashes lowering \
                          `cmpxchg` (SPIRVLegalizePointerCast has no handler for the auto-generated \
@@ -386,7 +386,7 @@ impl<'a> Emitter<'a> {
         // (the prefill's embedding gather casts the token id f32->usize=i64 and read wild OOB rows). Go via i32, then
         // widen; poot's float->int casts are small indices (< 2^31), so the i32 step is lossless. (The SPIR-V backend
         // also does f32->i32, where it is correct.)
-        if from_float && !to_float && self.target == Target::Nvptx && to_llty == "i64" {
+        if from_float && !to_float && self.target == CodegenTarget::Nvptx && to_llty == "i64" {
             let i32op = if to_signed { "fptosi" } else { "fptoui" };
             let widen = if to_signed { "sext" } else { "zext" };
             let mid = self.fresh();
@@ -398,7 +398,7 @@ impl<'a> Emitter<'a> {
         // AMDGPU: scalar bf16<->f32 via fptrunc/fpext lowers to ocml device-lib calls that are absent in this
         // toolchain, so the conversion silently yields 0 (card 045). bf16 is the top 16 bits of an f32, so emit the
         // conversion with integer bit-ops.
-        if matches!(self.target, Target::AmdGcn(_)) && from_float && to_float {
+        if matches!(self.target, CodegenTarget::AmdGcn(_)) && from_float && to_float {
             if from_llty == "float" && to_llty == "bfloat" {
                 // f32 -> bf16, round-to-nearest-even: bias = 0x7FFF + ((bits>>16)&1); (bits+bias)>>16. The bias
                 // add is wrong for a NaN (a payload in the low bits carries into the exponent and yields Inf, an
@@ -461,7 +461,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(String, String), EmitError> {
         let (v, from_llty) = self.operand(operand, w)?;
         let to_llty = self.scalar_llty(to)?;
-        if matches!(self.target, Target::AmdGcn(_)) && to_llty == "bfloat" {
+        if matches!(self.target, CodegenTarget::AmdGcn(_)) && to_llty == "bfloat" {
             let bits = self.fresh();
             let _ = writeln!(w, "  {bits} = bitcast float {v} to i32");
             let top = self.fresh();
@@ -486,7 +486,7 @@ impl<'a> Emitter<'a> {
         operand: &Operand,
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
-        if !matches!(self.target, Target::AmdGcn(_) | Target::Nvptx) {
+        if !matches!(self.target, CodegenTarget::AmdGcn(_) | CodegenTarget::Nvptx) {
             return Err(EmitError::Unsupported(format!(
                 "FromLowBits to {to:?} on {:?}: no 16-bit integer to reinterpret",
                 self.target
@@ -634,7 +634,7 @@ impl<'a> Emitter<'a> {
         if op == MathOp::Log {
             return self.emit_log(&va, &ty, w);
         }
-        if op == MathOp::Sqrt && self.target == Target::AieCore {
+        if op == MathOp::Sqrt && self.target == CodegenTarget::AieCore {
             return self.emit_sqrt_software(&va, &ty, w);
         }
         let intrin = match op {
@@ -699,14 +699,14 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         match self.target {
-            Target::SpirvVulkan => {
+            CodegenTarget::SpirvVulkan => {
                 self.declares
                     .insert(format!("declare {ty} @llvm.exp.f32({ty})"));
                 let t = self.fresh();
                 let _ = writeln!(w, "  {t} = tail call {ty} @llvm.exp.f32({ty} {va})");
                 Ok((t, ty.to_string()))
             }
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 let log2e = format!("0x{:016X}", (std::f32::consts::LOG2_E as f64).to_bits());
                 let scaled = self.fresh();
                 let _ = writeln!(w, "  {scaled} = fmul {ty} {va}, {log2e}");
@@ -735,7 +735,7 @@ impl<'a> Emitter<'a> {
             //   5. Scale by 2^n: set the float exponent bits via i32 add + shl + bitcast.
             //
             // Accuracy: max_rel_err < 1e-5 for x in [-88, 88]; max_abs_err < 1e-6 for silu inputs in [-5, 5].
-            Target::AieCore => {
+            CodegenTarget::AieCore => {
                 // Encode an f32 constant as the double-hex literal LLVM IR requires.
                 let c = |v: f32| format!("0x{:016X}", (v as f64).to_bits());
                 // Clamp x to [-88, 88].
@@ -803,7 +803,7 @@ impl<'a> Emitter<'a> {
             }
             // AMDGPU: clang + --rocm-device-lib-path links ocml, which resolves llvm.exp.f32 to __ocml_exp_f32 (same
             // intrinsic as SPIR-V).
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 self.declares
                     .insert(format!("declare {ty} @llvm.exp.f32({ty})"));
                 let t = self.fresh();
@@ -823,14 +823,14 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         match self.target {
-            Target::SpirvVulkan => {
+            CodegenTarget::SpirvVulkan => {
                 self.declares
                     .insert(format!("declare {ty} @llvm.log.f32({ty})"));
                 let t = self.fresh();
                 let _ = writeln!(w, "  {t} = tail call {ty} @llvm.log.f32({ty} {va})");
                 Ok((t, ty.to_string()))
             }
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 // NOTE: the single-precision lg2 intrinsic is `.f`, not `.f32` (unlike ex2.approx.f32); LLVM's NVVM naming is
                 // inconsistent. With `.f32` llc emits an extern call instead of the hardware `lg2.approx`, and the driver
                 // rejects the PTX (CUDA_ERROR_INVALID_PTX).
@@ -858,7 +858,7 @@ impl<'a> Emitter<'a> {
             //
             // Accuracy: max_rel_err < 1e-4 for x in (0, inf); better away from x~=1, where |ln(x)| is tiny and relative
             // error magnifies.
-            Target::AieCore => {
+            CodegenTarget::AieCore => {
                 let c = |v: f32| format!("0x{:016X}", (v as f64).to_bits());
                 // Extract exponent bits: e_field = (bits >> 23) & 0xFF; n = e_field - 127.
                 let xi = self.fresh();
@@ -920,7 +920,7 @@ impl<'a> Emitter<'a> {
                 Ok((t_final, ty.to_string()))
             }
             // AMDGPU: clang + ocml resolves llvm.log.f32 to __ocml_log_f32. Same as SPIR-V.
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 self.declares
                     .insert(format!("declare {ty} @llvm.log.f32({ty})"));
                 let t = self.fresh();
@@ -953,7 +953,10 @@ impl<'a> Emitter<'a> {
         }
         // The AIE core aborts Peano's `llvm.minnum`/`llvm.maxnum` lowering, so a float Min/Max is the compare
         // and select it means (NaN operands are outside the contract: the select returns the second operand).
-        if is_float && self.target == Target::AieCore && matches!(op, BinOp::Min | BinOp::Max) {
+        if is_float
+            && self.target == CodegenTarget::AieCore
+            && matches!(op, BinOp::Min | BinOp::Max)
+        {
             let predicate = if op == BinOp::Max { "ogt" } else { "olt" };
             let wins = self.fresh();
             let _ = writeln!(w, "  {wins} = fcmp {predicate} {tya} {va}, {vb}");
@@ -989,7 +992,7 @@ impl<'a> Emitter<'a> {
         // coords via `i % shape`) at large shapes (prefill garbled at n=864, fine at n<=421; a power-of-2 modulus was
         // safe because llc lowers it to AND). `udiv`/`sdiv` are correct, so lower integer remainder as
         // `a - (a/b)*b`.
-        if matches!(op, BinOp::Rem) && !is_float && self.target == Target::Nvptx {
+        if matches!(op, BinOp::Rem) && !is_float && self.target == CodegenTarget::Nvptx {
             let divi = if signed { "sdiv" } else { "udiv" };
             let q = self.fresh();
             let _ = writeln!(w, "  {q} = {divi} {tya} {va}, {vb}");
@@ -1045,7 +1048,7 @@ impl<'a> Emitter<'a> {
         b: &Operand,
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
-        if self.target == Target::AieCore {
+        if self.target == CodegenTarget::AieCore {
             return Err(EmitError::Unsupported(
                 "BinaryOpNoContract on AieCore: card 628 wires SpirvVulkan/AmdGcn/Nvptx only"
                     .into(),
@@ -1055,7 +1058,7 @@ impl<'a> Emitter<'a> {
         let (vb, _tyb) = self.operand(b, w)?;
         let (inst, _) = binop_inst(op, true, false);
         let t = self.fresh();
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             let marker = format!("{NO_CONTRACT_MARKER}.{tya}");
             self.declares
                 .insert(format!("declare {tya} @{marker}({tya})"));
@@ -1088,7 +1091,7 @@ impl<'a> Emitter<'a> {
         c: &Operand,
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
-        if self.target == Target::AieCore {
+        if self.target == CodegenTarget::AieCore {
             return Err(EmitError::Unsupported(
                 "MulAdd on AieCore: the fused multiply-add is lowered for the GPU targets only"
                     .into(),

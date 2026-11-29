@@ -8,7 +8,7 @@ use poot_tensor::DType;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use poot_graph_ir::{Eqn, Operand as IrOperand, Scalar, ValueId, ValueTable};
+use poot_graph_ir::{Atom, Eqn, Scalar, ValueId, ValueTable};
 
 use crate::{EvalError, Value};
 use poot_tensor::{HalfWords, HostData, HostTensor};
@@ -24,7 +24,7 @@ pub(crate) fn env_value(env: &ValueTable<Option<Value>>, id: ValueId) -> Result<
 /// op admitting a literal operand reads it through [`i32_words`]/[`f32_literal`] instead).
 fn operand_value(eqn: &Eqn, position: usize) -> Result<ValueId, EvalError> {
     match eqn.inputs.get(position) {
-        Some(IrOperand::Value(id)) => Ok(*id),
+        Some(Atom::Value(id)) => Ok(*id),
         _ => Err(EvalError::Unsupported {
             eqn: eqn.out,
             op: crate::resolve::op_label(&eqn.op),
@@ -60,13 +60,13 @@ pub(crate) fn i32_words<'a>(
     env: &'a ValueTable<Option<Value>>,
 ) -> Result<(Cow<'a, [i32]>, Vec<usize>), EvalError> {
     match eqn.inputs.get(position) {
-        Some(IrOperand::Lit(Scalar::I32(value))) => Ok((Cow::Owned(vec![*value]), Vec::new())),
-        Some(IrOperand::Lit(Scalar::F32(_))) | None => Err(EvalError::Unsupported {
+        Some(Atom::Lit(Scalar::I32(value))) => Ok((Cow::Owned(vec![*value]), Vec::new())),
+        Some(Atom::Lit(Scalar::F32(_))) | None => Err(EvalError::Unsupported {
             eqn: eqn.out,
             op: crate::resolve::op_label(&eqn.op),
             detail: format!("operand {position} has no I32 words"),
         }),
-        Some(IrOperand::Value(id)) => value_i32_words(*id, env),
+        Some(Atom::Value(id)) => value_i32_words(*id, env),
     }
 }
 

@@ -140,7 +140,7 @@ impl StepInput {
 
 /// How a column's positions are laid out in a [`Per::Token`] input's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
+pub enum PositionLayout {
     /// `[rows * tokens, width]`: one `width`-wide vector per token.
     TokenMajor,
     /// `[width, rows * tokens]`: one `rows * tokens`-long column per axis.
@@ -179,7 +179,7 @@ pub enum Per {
         /// Values per position.
         width: usize,
         /// How the positions sit in the slot.
-        layout: Layout,
+        layout: PositionLayout,
         /// The I32 `[rows, tokens]` slot that is 1 where the value covers the position.
         presence: Option<SlotKey>,
     },
@@ -1204,7 +1204,7 @@ mod tests {
                 DType::I32,
                 Per::Token {
                     width,
-                    layout: Layout::TokenMajor,
+                    layout: PositionLayout::TokenMajor,
                     presence: None,
                 },
                 PadValue::I32(0),
@@ -1220,7 +1220,7 @@ mod tests {
                 DType::F32,
                 Per::Token {
                     width: 2,
-                    layout: Layout::TokenMajor,
+                    layout: PositionLayout::TokenMajor,
                     presence: Some(SlotKey::new(Slot::Activation, Some("image_at"))),
                 },
                 PadValue::F32(0.0),

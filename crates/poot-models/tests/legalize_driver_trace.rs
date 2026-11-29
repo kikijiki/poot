@@ -175,7 +175,7 @@ fn driver_compile_splits_transposed_weights_under_a_small_buffer_limit() {
         let name = name.as_deref();
         let value = match meta.storage {
             Storage::State => continue,
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::Slot(Slot::Owned(role)) if role == poot_graph_plan::HOSTED_ROWS => {
                 let table = meta
                     .slot_key()

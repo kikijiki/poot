@@ -21,7 +21,7 @@
 //! layer's own sparse indices are computed by every program (vLLM's `index_share_for_mtp_iteration`
 //! is off by default and is not implemented: a chain step recomputes them).
 
-use poot_graph_ir::{BinOp, Builder, Scalar, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Scalar, Traced};
 use poot_tensor::DType;
 use poot_weights::{MtpRole, WeightId, WeightMap, WeightRole};
 
@@ -105,7 +105,7 @@ impl MtpLayer {
             )?)
         };
         let zeros = b.cast(
-            b.binary_scalar(BinOp::Mul, pos, Scalar::I32(0))?,
+            b.binary_scalar(ElementwiseBinOp::Mul, pos, Scalar::I32(0))?,
             DType::F32,
         )?;
         let masked = b.select(wide(pos)?, embedded, wide(zeros)?)?;

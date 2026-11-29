@@ -1,18 +1,18 @@
 //! First RADV dispatch of `wmma_tile` (card 530: the target-neutral single 16x16x16 fragment tile, F16
 //! operands / F32 accumulate, lowered here to RADV coopmat config 13), compiled through the real
 //! `fix_coopmat_calls` post-process path (wired into `compile()`) and dispatched on the gfx1151 iGPU via
-//! `poot_wgpu_runtime::Context::dispatch`, the same raw-KernelBuffer path `f16_matmul_probe.rs` uses. Only the
+//! `poot_wgpu_runtime::WgpuContext::dispatch`, the same raw-KernelBuffer path `f16_matmul_probe.rs` uses. Only the
 //! coopmat kernel body and oracle are new.
 //!
 //! Skips (passes) if no Vulkan adapter or `spirv-val` is absent, same convention as every other probe in this crate.
 
 use std::path::PathBuf;
 
-use poot_codegen::{Target, artifact_path, compile_kernel};
+use poot_codegen::{CodegenTarget, artifact_path, compile_kernel};
 use poot_kernel_ir::test_support::wmma_tile;
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
-use poot_wgpu_runtime::Context;
+use poot_wgpu_runtime::WgpuContext;
 
 fn which(tool: &str) -> bool {
     std::process::Command::new(tool)
@@ -36,7 +36,7 @@ fn coopmat_tile_dispatches_and_matches_cpu_on_radv() {
     // (1) compiles to valid SPIR-V (real `llc` + `fix_coopmat_calls`) and passes spirv-val on RADV.
     let dir: PathBuf = std::env::temp_dir().join("poot-coopmat-dispatch-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = artifact_path(&dir, "coopmat_tile", Target::SpirvVulkan);
+    let out = artifact_path(&dir, "coopmat_tile", CodegenTarget::SpirvVulkan);
     if !which("llc") {
         poot_test_util::skip_report("poot-kernelgen", &"llc not on PATH");
         return;
@@ -62,7 +62,7 @@ fn coopmat_tile_dispatches_and_matches_cpu_on_radv() {
     // compare against the CPU oracle.
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        WgpuContext::new(),
     ) else {
         return;
     };
@@ -132,11 +132,11 @@ fn coopmat_tile_dispatches_and_matches_cpu_on_radv() {
 /// Write `bytes` at `offset` of `buf` through the context's one write primitive, `write_with` (a test helper:
 /// the contexts have no slice-taking write of their own).
 fn write_host_bytes(
-    ctx: &poot_wgpu_runtime::Context,
-    buf: &poot_wgpu_runtime::DeviceBuffer,
+    ctx: &poot_wgpu_runtime::WgpuContext,
+    buf: &poot_wgpu_runtime::WgpuBuffer,
     offset: usize,
     bytes: &[u8],
-) -> Result<(), poot_wgpu_runtime::RuntimeError> {
+) -> Result<(), poot_wgpu_runtime::WgpuError> {
     ctx.write_with(buf, offset, bytes.len(), &mut |range, out| {
         out.copy_from_slice(&bytes[range.start - offset..range.end - offset]);
     })

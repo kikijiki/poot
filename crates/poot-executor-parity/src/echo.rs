@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use poot_executor::{Device, DeviceTime, Dispatch, Engine, Executor};
+use poot_executor::{Device, DeviceDispatch, DeviceTime, Engine, Executor};
 use poot_graph_plan::Target;
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
 use poot_target::{Backend, BufferStorage};
@@ -115,7 +115,7 @@ impl Device for EchoDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _dispatch: Dispatch<'_, Self>) -> Result<(), EchoError> {
+    fn dispatch(&mut self, _dispatch: DeviceDispatch<'_, Self>) -> Result<(), EchoError> {
         Ok(())
     }
 

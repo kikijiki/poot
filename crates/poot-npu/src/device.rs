@@ -31,7 +31,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use poot_codegen::{CompiledKernel, KernelCode};
-use poot_executor::{Arg, Device, DeviceTime, Dispatch, LaunchKind, RegionLoader};
+use poot_executor::{Arg, Device, DeviceDispatch, DeviceTime, LaunchKind, RegionLoader};
 use poot_graph_plan::{NpuTarget, Target};
 use poot_npu_artifacts::{AieInvocation, AieLinkedArtifact};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
@@ -667,7 +667,7 @@ impl Device for XdnaDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, dispatch: Dispatch<'_, Self>) -> Result<(), XdnaError> {
+    fn dispatch(&mut self, dispatch: DeviceDispatch<'_, Self>) -> Result<(), XdnaError> {
         self.healthy()?;
         let invocation = match dispatch.launch {
             LaunchKind::Aie(invocation) => invocation,

@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use crate::components::rope_table::RopeFlavor;
 
 use crate::components::attention::{AttentionParams, QkNorm};
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::ffn::Glu;
 use crate::components::moe::{GateUpForm, MoeParams};
 use crate::components::norm::{NormKind, NormParams};
@@ -274,8 +274,8 @@ impl Gemma4Params {
 /// sharing.
 fn refuse_untraced(
     fields: &Fields<'_>,
-    per_layer_input: Field,
-    shared_kv: Field,
+    per_layer_input: ConfigField,
+    shared_kv: ConfigField,
 ) -> Result<(), ModelError> {
     for field in [per_layer_input, shared_kv] {
         if fields.opt_u64(field)?.unwrap_or(0) != 0 {
@@ -290,7 +290,8 @@ fn hf_tower(
     text: &serde_json::Value,
     wrapper: &serde_json::Value,
 ) -> Result<Tower, ModelError> {
-    let count = |key: &'static str, default: Option<usize>| fields.count(Field::hf(key), default);
+    let count =
+        |key: &'static str, default: Option<usize>| fields.count(ConfigField::hf(key), default);
     let heads = count("num_attention_heads", None)?;
     let head_dim = count("head_dim", None)?;
     let kv_heads = count("num_key_value_heads", Some(heads))?;
@@ -299,14 +300,14 @@ fn hf_tower(
     let layers = count("num_hidden_layers", None)?;
     refuse_untraced(
         fields,
-        Field::hf("hidden_size_per_layer_input"),
-        Field::hf("num_kv_shared_layers"),
+        ConfigField::hf("hidden_size_per_layer_input"),
+        ConfigField::hf("num_kv_shared_layers"),
     )?;
     // The double-wide MLP widens the shared-KV layers' feed-forward, which this body does not trace.
-    if fields.flag(Field::hf("use_double_wide_mlp"), false)? {
+    if fields.flag(ConfigField::hf("use_double_wide_mlp"), false)? {
         return Err(fields.error("use_double_wide_mlp", ConfigReason::Unsupported));
     }
-    let moe = if fields.flag(Field::hf("enable_moe_block"), false)? {
+    let moe = if fields.flag(ConfigField::hf("enable_moe_block"), false)? {
         Some(MoeShape {
             experts: count("num_experts", None)?,
             top_k: count("top_k_experts", None)?,
@@ -321,7 +322,7 @@ fn hf_tower(
         return Err(fields.error("hidden_activation", ConfigReason::Unsupported));
     }
     let global = layer_kinds(fields, text, layers)?;
-    let tied = fields.flag(Field::hf("tie_word_embeddings"), true)?
+    let tied = fields.flag(ConfigField::hf("tie_word_embeddings"), true)?
         && wrapper
             .get("tie_word_embeddings")
             .and_then(|v| v.as_bool())
@@ -344,9 +345,9 @@ fn hf_tower(
         global_head_dim,
         local_rope: kind_rope(fields, text, "sliding_attention", head_dim)?,
         global_rope: kind_rope(fields, text, "full_attention", global_head_dim)?,
-        k_eq_v: fields.flag(Field::hf("attention_k_eq_v"), false)?,
-        softcap: fields.opt_f32(Field::hf("final_logit_softcapping"))?,
-        eps: fields.float(Field::hf("rms_norm_eps"), 1e-6)?,
+        k_eq_v: fields.flag(ConfigField::hf("attention_k_eq_v"), false)?,
+        softcap: fields.opt_f32(ConfigField::hf("final_logit_softcapping"))?,
+        eps: fields.float(ConfigField::hf("rms_norm_eps"), 1e-6)?,
         tied,
     })
 }
@@ -355,7 +356,7 @@ fn hf_tower(
 /// local one, `head_count_kv` and `sliding_window_pattern` are per-layer arrays (`true`: local),
 /// and the global RoPE's NoPE tail lives in the `rope_freqs.weight` tensor, which the build reads.
 fn gguf_tower(fields: &Fields<'_>, gguf: &poot_load::gguf::GgufIndex) -> Result<Tower, ModelError> {
-    let count = |key: &'static str| fields.count(Field::new("", key), None);
+    let count = |key: &'static str| fields.count(ConfigField::new("", key), None);
     let layers = count("gemma4.block_count")?;
     let per_layer = |key: &'static str| -> Result<&[poot_load::gguf::GgufValue], ModelError> {
         let array = gguf
@@ -392,8 +393,8 @@ fn gguf_tower(fields: &Fields<'_>, gguf: &poot_load::gguf::GgufIndex) -> Result<
         .collect::<Result<Vec<_>, _>>()?;
     refuse_untraced(
         fields,
-        Field::new("", "gemma4.embedding_length_per_layer_input"),
-        Field::new("", "gemma4.attention.shared_kv_layers"),
+        ConfigField::new("", "gemma4.embedding_length_per_layer_input"),
+        ConfigField::new("", "gemma4.attention.shared_kv_layers"),
     )?;
     let moe = if gguf.get("gemma4.expert_count").is_some() {
         Some(MoeShape {
@@ -404,7 +405,7 @@ fn gguf_tower(fields: &Fields<'_>, gguf: &poot_load::gguf::GgufIndex) -> Result<
     } else {
         None
     };
-    let float = |key: &'static str, default: f32| fields.float(Field::new("", key), default);
+    let float = |key: &'static str, default: f32| fields.float(ConfigField::new("", key), default);
     let (head_dim, global_head_dim) = (
         count("gemma4.attention.key_length_swa")?,
         count("gemma4.attention.key_length")?,
@@ -433,7 +434,7 @@ fn gguf_tower(fields: &Fields<'_>, gguf: &poot_load::gguf::GgufIndex) -> Result<
             DEFAULT_GLOBAL_THETA,
         )?,
         k_eq_v: false,
-        softcap: fields.opt_f32(Field::new("", "gemma4.final_logit_softcapping"))?,
+        softcap: fields.opt_f32(ConfigField::new("", "gemma4.final_logit_softcapping"))?,
         eps: float("gemma4.attention.layer_norm_rms_epsilon", 1e-6)?,
         // A GGUF without `output.weight` ties its head: the name table says so.
         tied: true,

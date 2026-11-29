@@ -14,7 +14,7 @@
 
 use crate::format::{
     BitLayout, BlockField, BlockLayout, Digit, Field, FieldEncoding, FloatFormat, FormatDescriptor,
-    OperandRole, Piece, Segment, Storage, ValueMap, WeightFormat,
+    OperandRole, OperandStorage, Piece, Segment, ValueMap, WeightFormat,
 };
 use poot_tensor::float::f16_to_f32;
 
@@ -57,7 +57,7 @@ const fn code_plane<const PLANE: u32>() -> Piece {
 /// format).
 pub const FOUR_PIECE: FormatDescriptor = FormatDescriptor {
     format: WeightFormat::Q4_0,
-    storage: Storage::Blocks(BlockLayout {
+    storage: OperandStorage::Blocks(BlockLayout {
         values: 32,
         bytes: 24,
         fields: &[

@@ -32,7 +32,7 @@ pub(super) fn run_step(
             ),
             Storage::Slot(other) => panic!("unexpected slot {other:?} in a dense step graph"),
             Storage::Const => HostTensor::f32(shape.clone(), weight(&m.name().unwrap(), &shape)),
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::State => continue,
             Storage::Device => panic!("a graph input is never a device intermediate"),
         };

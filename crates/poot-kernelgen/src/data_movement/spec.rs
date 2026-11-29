@@ -13,7 +13,7 @@ const G: &str = "data_movement";
 /// How a tensor's logical elements sit in its buffer. Movement never decodes or re-encodes a payload:
 /// every element moves as the bits its storage holds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Storage {
+pub enum LaneStorage {
     /// One logical element per buffer element. `carrier` is the buffer's element type (`F32`, `I32`, `F16`,
     /// `BF16`); a copy never converts, so a carrier names a bit width, not an interpretation.
     Elements {
@@ -29,32 +29,32 @@ pub enum Storage {
     },
 }
 
-impl Storage {
+impl LaneStorage {
     /// The narrowest packed-row lane the generator writes: one byte (E4M3FN).
-    pub const BYTE_LANES: Storage = Storage::PackedRows { lane_bits: 8 };
+    pub const BYTE_LANES: LaneStorage = LaneStorage::PackedRows { lane_bits: 8 };
 
-    /// Logical elements one buffer unit holds: a buffer element for [`Storage::Elements`], a `u32` word for
-    /// [`Storage::PackedRows`]. The unit is what one thread owns, so two threads never write one word.
+    /// Logical elements one buffer unit holds: a buffer element for [`LaneStorage::Elements`], a `u32` word for
+    /// [`LaneStorage::PackedRows`]. The unit is what one thread owns, so two threads never write one word.
     pub(super) fn lanes(&self) -> usize {
         match self {
-            Storage::Elements { .. } => 1,
-            Storage::PackedRows { lane_bits } => (32 / lane_bits) as usize,
+            LaneStorage::Elements { .. } => 1,
+            LaneStorage::PackedRows { lane_bits } => (32 / lane_bits) as usize,
         }
     }
 
     /// The type of one buffer element, as a kernel parameter's slice element.
     pub(super) fn unit_ty(&self) -> Ty {
         match self {
-            Storage::Elements { carrier } => carrier.clone(),
-            Storage::PackedRows { .. } => Ty::U32,
+            LaneStorage::Elements { carrier } => carrier.clone(),
+            LaneStorage::PackedRows { .. } => Ty::U32,
         }
     }
 
     /// Buffer units a tensor of `shape` occupies.
     pub fn units(&self, shape: &[usize]) -> usize {
         match self {
-            Storage::Elements { .. } => shape.iter().product(),
-            Storage::PackedRows { .. } => {
+            LaneStorage::Elements { .. } => shape.iter().product(),
+            LaneStorage::PackedRows { .. } => {
                 let (rows, row_len) = rows_of(shape);
                 rows.saturating_mul(row_len.div_ceil(self.lanes()))
             }
@@ -63,13 +63,13 @@ impl Storage {
 
     fn check(&self) -> Result<(), KernelGenError> {
         match self {
-            Storage::Elements { .. } => Ok(()),
-            Storage::PackedRows { lane_bits: 8 | 16 } => Ok(()),
-            Storage::PackedRows { lane_bits: 32 } => Err(KernelGenError::Unsupported {
+            LaneStorage::Elements { .. } => Ok(()),
+            LaneStorage::PackedRows { lane_bits: 8 | 16 } => Ok(()),
+            LaneStorage::PackedRows { lane_bits: 32 } => Err(KernelGenError::Unsupported {
                 request: G,
-                reason: "a 32-bit lane is one element: use Storage::Elements",
+                reason: "a 32-bit lane is one element: use LaneStorage::Elements",
             }),
-            Storage::PackedRows { .. } => Err(KernelGenError::Unsupported {
+            LaneStorage::PackedRows { .. } => Err(KernelGenError::Unsupported {
                 request: G,
                 reason: "packed-row lanes are 8 or 16 bits wide",
             }),
@@ -242,7 +242,7 @@ impl MovementOp {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MovementSpec {
     /// How every tensor of the movement is stored.
-    pub storage: Storage,
+    pub storage: LaneStorage,
     /// The logical shape of the output.
     pub out_shape: Vec<usize>,
     /// The index mapping from output elements to input elements.
@@ -257,7 +257,7 @@ pub struct MovementSpec {
 
 impl MovementSpec {
     /// A request launched flat; [`Self::folded`] folds it onto a 2-D grid.
-    pub fn new(storage: Storage, out_shape: Vec<usize>, op: MovementOp) -> Self {
+    pub fn new(storage: LaneStorage, out_shape: Vec<usize>, op: MovementOp) -> Self {
         let mut spec = Self {
             storage,
             out_shape,
@@ -317,7 +317,7 @@ impl MovementSpec {
     /// Whether an update along `axis` can start or end inside a buffer unit: along the row axis of packed
     /// lanes, where a word holds several positions of the axis.
     pub(super) fn updates_inside_words(&self, axis: usize) -> bool {
-        matches!(self.storage, Storage::PackedRows { .. }) && axis + 1 == self.out_shape.len()
+        matches!(self.storage, LaneStorage::PackedRows { .. }) && axis + 1 == self.out_shape.len()
     }
 
     /// The words of one output row an update of `extent` lanes along the row axis can touch: the window can
@@ -330,7 +330,7 @@ impl MovementSpec {
 
     /// A packed payload moves by its logical flat index, so every input read of a packed movement is row-major.
     fn packed_reads_are_contiguous(&self, read: &MovementRead) -> Result<(), KernelGenError> {
-        if matches!(self.storage, Storage::PackedRows { .. }) && !read.is_contiguous() {
+        if matches!(self.storage, LaneStorage::PackedRows { .. }) && !read.is_contiguous() {
             return Err(KernelGenError::Unsupported {
                 request: G,
                 reason: "a packed payload is read by its logical flat index: only the contiguous \
@@ -353,7 +353,7 @@ impl MovementSpec {
             let narrowing = *written == Ty::F32
                 && matches!(
                     self.storage,
-                    Storage::Elements {
+                    LaneStorage::Elements {
                         carrier: Ty::F16 | Ty::BF16
                     }
                 );
@@ -532,7 +532,7 @@ impl MovementSpec {
                 // A thread copies one whole unit to the same offset of the named slot, which only holds
                 // when a slot is a whole number of units. Packed lanes share a word along the last axis,
                 // so a rank-1 pool (one lane per slot) has no such unit.
-                if matches!(self.storage, Storage::PackedRows { .. }) && rank == 1 {
+                if matches!(self.storage, LaneStorage::PackedRows { .. }) && rank == 1 {
                     return Err(KernelGenError::Unsupported {
                         request: G,
                         reason: "a packed row scatter writes whole words, so a rank-1 pool (one lane per slot) has no unit to copy",

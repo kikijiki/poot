@@ -2,8 +2,8 @@
 //! from: what the decomposition of each [`ScanFamily`](crate::ScanFamily) evaluates.
 
 use super::{
-    BinOp, Builder, BuilderError, Requirement, Scalar, Traced, UnOp, decay_mask_from_cumlog,
-    repeat_kv, repeat_kv_tiled,
+    Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, Requirement, Scalar, Traced,
+    decay_mask_from_cumlog, repeat_kv, repeat_kv_tiled,
 };
 
 /// Prefill (whole-prompt) linear attention (card 038), the parallel quadratic form of the decode
@@ -37,7 +37,7 @@ pub fn linear_attention_prefill(
     let v = repeat_kv(b, v, n_rep)?;
     let kt = b.transpose(k, vec![0, 1, 3, 2])?; // [1,Hq,D_k,L]
     let scores = b.matmul(q, kt)?; // [1,Hq,L,L] = Q K^T
-    let weighted = b.binary(BinOp::Mul, scores, mask)?; // multiplicative decay-causal mask, broadcast over Hq
+    let weighted = b.binary(ElementwiseBinOp::Mul, scores, mask)?; // multiplicative decay-causal mask, broadcast over Hq
     b.matmul(weighted, v) // [1,Hq,L,D_v]
 }
 
@@ -116,8 +116,8 @@ pub(crate) fn ut_inverse_neumann_doubling(
     if c == 1 {
         // a strictly-lower 1x1 block is structurally [0], so M = [1] and T = [1]. zero-of-the-right-batch
         // -shape via attn - attn, then + 1 (the same host-constant-free trick as identity_like's seed).
-        let zero = b.binary(BinOp::Sub, attn, attn)?;
-        return b.binary_scalar(BinOp::Add, zero, Scalar::F32(1.0));
+        let zero = b.binary(ElementwiseBinOp::Sub, attn, attn)?;
+        return b.binary_scalar(ElementwiseBinOp::Add, zero, Scalar::F32(1.0));
     }
     if c & (c - 1) != 0 {
         return Err(BuilderError::Requirement {
@@ -126,14 +126,14 @@ pub(crate) fn ut_inverse_neumann_doubling(
         });
     }
     let ident = identity_like(b, attn, c, rank)?; // I of the same [.., C, C] shape/dtype as attn
-    let p1 = b.unary(UnOp::Neg, attn)?; // P_1 = (-N)^1 = -attn
+    let p1 = b.unary(ElementwiseUnOp::Neg, attn)?; // P_1 = (-N)^1 = -attn
     // level 1 folded: S_2 = I + P_1 @ I = I + P_1; P_2 = P_1 @ P_1.
-    let mut s = b.binary(BinOp::Add, ident, p1)?; // S_2
+    let mut s = b.binary(ElementwiseBinOp::Add, ident, p1)?; // S_2
     let mut p = b.matmul(p1, p1)?; // P_2
     let mut k = 2usize;
     while k < c {
         let ps = b.matmul(p, s)?; // P_k @ S_k
-        s = b.binary(BinOp::Add, s, ps)?; // S_{2k} = S_k + P_k @ S_k
+        s = b.binary(ElementwiseBinOp::Add, s, ps)?; // S_{2k} = S_k + P_k @ S_k
         k *= 2;
         if k < c {
             p = b.matmul(p, p)?; // P_{2k} = P_k @ P_k (unused at the last level, so skipped there)
@@ -158,11 +158,11 @@ pub(crate) fn identity_like(
     let (ax0, ax1) = (rank - 2, rank - 1);
     // [.., 1, 1] one-block seed: reuse `like`'s batch shape/dtype, no external data.
     let cell = b.slice(b.slice(like, ax0, 0, 1)?, ax1, 0, 1)?; // [.., 1, 1]
-    let zero1 = b.binary(BinOp::Sub, cell, cell)?; // exact 0
-    let mut ident = b.binary_scalar(BinOp::Add, zero1, Scalar::F32(1.0))?; // I_1 = [1]
+    let zero1 = b.binary(ElementwiseBinOp::Sub, cell, cell)?; // exact 0
+    let mut ident = b.binary_scalar(ElementwiseBinOp::Add, zero1, Scalar::F32(1.0))?; // I_1 = [1]
     let mut s = 1usize;
     while s < c {
-        let zeros = b.binary(BinOp::Sub, ident, ident)?; // [.., s, s] zero block
+        let zeros = b.binary(ElementwiseBinOp::Sub, ident, ident)?; // [.., s, s] zero block
         let top = b.concat(ax1, &[ident, zeros])?; // [.., s, 2s]
         let bottom = b.concat(ax1, &[zeros, ident])?; // [.., s, 2s]
         ident = b.concat(ax0, &[top, bottom])?; // [.., 2s, 2s]
@@ -186,7 +186,7 @@ pub(crate) fn zero_pad_seq(
         return Ok(x);
     }
     let one = b.slice(x, axis, 0, 1)?; // [..,1,..] - reuses x's own shape/dtype, no external data needed
-    let zero = b.binary(BinOp::Sub, one, one)?; // exact zero, same shape as `one`
+    let zero = b.binary(ElementwiseBinOp::Sub, one, one)?; // exact zero, same shape as `one`
     let mut target = b.aval(one)?.shape;
     target[axis] = pad;
     let zero_pad = b.broadcast(zero, target)?; // [..,pad,..]
@@ -223,12 +223,12 @@ pub fn cumulative_log_decay_scan(
         // shifted[i] = x[i-d] for i>=d, else 0.0 (the sum identity - a no-op addend).
         let keep = b.slice(x, axis, 0, chunk - d)?; // [..,C-d,..]
         let one_slice = b.slice(x, axis, 0, 1)?; // reuses x's shape/dtype, no external data needed
-        let zero = b.binary(BinOp::Sub, one_slice, one_slice)?; // exact 0, same shape as `one_slice`
+        let zero = b.binary(ElementwiseBinOp::Sub, one_slice, one_slice)?; // exact 0, same shape as `one_slice`
         let mut pad_shape = b.aval(zero)?.shape;
         pad_shape[axis] = d;
         let pad = b.broadcast(zero, pad_shape)?; // [..,d,..] of exact 0.0
         let shifted = b.concat(axis, &[pad, keep])?; // [..,C,..]
-        x = b.binary(BinOp::Add, x, shifted)?;
+        x = b.binary(ElementwiseBinOp::Add, x, shifted)?;
         d *= 2;
     }
     Ok(x)
@@ -332,7 +332,11 @@ pub fn delta_rule_chunked(
     let k = repeat_kv_tiled(b, k, n_rep)?; // [1,H_v,L,D]
 
     // S4: the query scale lives INSIDE this fn (the oracle applies it internally too).
-    let q = b.binary_scalar(BinOp::Mul, q, Scalar::F32(1.0 / (d as f32).sqrt()))?;
+    let q = b.binary_scalar(
+        ElementwiseBinOp::Mul,
+        q,
+        Scalar::F32(1.0 / (d as f32).sqrt()),
+    )?;
 
     // FR-005: zero-pad every per-position input to a whole number of chunks.
     let n_chunks = l.div_ceil(chunk);
@@ -358,7 +362,7 @@ pub fn delta_rule_chunked(
         // additive scan (see `cumulative_log_decay_scan` for why it stays in log space).
         let cumlog = cumulative_log_decay_scan(b, gr, chunk)?; // [1,H_v,C,1] = G_i
         let cum_row = b.reshape(cumlog, vec![1, h_v, 1, chunk])?; // [1,H_v,1,C] = G_j (same values, moved axis)
-        let diff = b.binary(BinOp::Sub, cumlog, cum_row)?; // diff[i,j] = G_i - G_j (exactly 0 on the diagonal)
+        let diff = b.binary(ElementwiseBinOp::Sub, cumlog, cum_row)?; // diff[i,j] = G_i - G_j (exactly 0 on the diagonal)
         // Mask the exponent additively before exp, not the result after. In the upper triangle (i<j)
         // diff = G_i - G_j is positive and grows with the chunk's cumulative magnitude; past ~88,
         // exp(diff) overflows to +Inf and a post-exp mask multiply gives Inf * 0.0 = NaN, poisoning the
@@ -367,49 +371,61 @@ pub fn delta_rule_chunked(
         // (0,1]) untouched. `tril_incl` is 1 on/below the diagonal and 0 above, so
         // `(tril_incl - 1) * 1e30` is 0 on/below and -1e30 above.
         let upper_bias = b.binary_scalar(
-            BinOp::Mul,
-            b.binary_scalar(BinOp::Add, tril_incl, Scalar::F32(-1.0))?,
+            ElementwiseBinOp::Mul,
+            b.binary_scalar(ElementwiseBinOp::Add, tril_incl, Scalar::F32(-1.0))?,
             Scalar::F32(1.0e30),
         )?;
-        let diff_masked = b.binary(BinOp::Add, diff, upper_bias)?;
-        let ratio = b.unary(UnOp::Exp, diff_masked)?; // exp(G_i - G_j) on/below diag, 0 strictly above
-        let decay_incl = b.binary(BinOp::Mul, ratio, tril_incl)?; // S2: lower-incl-diag (the OUTPUT mask)
-        let decay_strict = b.binary(BinOp::Mul, decay_incl, tril_strict)?; // S2: strictly-lower (the SOLVE mask)
-        let a_cum = b.unary(UnOp::Exp, cumlog)?; // [1,H_v,C,1] = A_i = exp(G_i)
+        let diff_masked = b.binary(ElementwiseBinOp::Add, diff, upper_bias)?;
+        let ratio = b.unary(ElementwiseUnOp::Exp, diff_masked)?; // exp(G_i - G_j) on/below diag, 0 strictly above
+        let decay_incl = b.binary(ElementwiseBinOp::Mul, ratio, tril_incl)?; // S2: lower-incl-diag (the OUTPUT mask)
+        let decay_strict = b.binary(ElementwiseBinOp::Mul, decay_incl, tril_strict)?; // S2: strictly-lower (the SOLVE mask)
+        let a_cum = b.unary(ElementwiseUnOp::Exp, cumlog)?; // [1,H_v,C,1] = A_i = exp(G_i)
 
         // B1 product 1/3: attn = tril_strict (.) (beta_row (.) (decay (.) (K @ K^T))).
         let krt = b.transpose(kr, vec![0, 1, 3, 2])?; // [1,H_v,D,C]
         let kk = b.matmul(kr, krt)?; // [1,H_v,C,C] = K @ K^T
-        let kk_decayed = b.binary(BinOp::Mul, kk, decay_strict)?; // decays folded, already strictly masked
-        let attn = b.binary(BinOp::Mul, kk_decayed, br)?; // beta on the ROW index (broadcast over columns)
+        let kk_decayed = b.binary(ElementwiseBinOp::Mul, kk, decay_strict)?; // decays folded, already strictly masked
+        let attn = b.binary(ElementwiseBinOp::Mul, kk_decayed, br)?; // beta on the ROW index (broadcast over columns)
         let t = unit_lower_triangular_inverse(b, attn)?; // [1,H_v,C,C] the UT-transform
 
         // B1 product 2/3: v_pseudo = T @ (beta (.) V); k_cumdecay = T @ (beta (.) A (.) K) (T folded once,
         // valid by matmul associativity: T@(k_cumdecay_raw@S) == (T@k_cumdecay_raw)@S).
-        let bv = b.binary(BinOp::Mul, vr, br)?; // [1,H_v,C,D]
+        let bv = b.binary(ElementwiseBinOp::Mul, vr, br)?; // [1,H_v,C,D]
         let v_pseudo = b.matmul(t, bv)?; // [1,H_v,C,D]
-        let kg_raw = b.binary(BinOp::Mul, b.binary(BinOp::Mul, kr, br)?, a_cum)?; // beta*A*K, [1,H_v,C,D]
+        let kg_raw = b.binary(
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Mul, kr, br)?,
+            a_cum,
+        )?; // beta*A*K, [1,H_v,C,D]
         let k_cumdecay = b.matmul(t, kg_raw)?; // [1,H_v,C,D]
         let kcd_s = b.matmul(k_cumdecay, s_state)?; // [1,H_v,C,D]
-        let v_new = b.binary(BinOp::Sub, v_pseudo, kcd_s)?; // B1 product 3 input: the inter-chunk correction
+        let v_new = b.binary(ElementwiseBinOp::Sub, v_pseudo, kcd_s)?; // B1 product 3 input: the inter-chunk correction
 
         // B1 product 3/3 (the output term): intra-chunk (post-update, diag-inclusive) + inter-chunk (S2).
         let q_scores = b.matmul(qr, krt)?; // [1,H_v,C,C] = Q @ K^T
-        let masked_scores = b.binary(BinOp::Mul, q_scores, decay_incl)?; // S2: diag-INCLUSIVE
+        let masked_scores = b.binary(ElementwiseBinOp::Mul, q_scores, decay_incl)?; // S2: diag-INCLUSIVE
         let intra_out = b.matmul(masked_scores, v_new)?; // [1,H_v,C,D]
-        let q_scaled_a = b.binary(BinOp::Mul, qr, a_cum)?; // Q (.) A, [1,H_v,C,D]
+        let q_scaled_a = b.binary(ElementwiseBinOp::Mul, qr, a_cum)?; // Q (.) A, [1,H_v,C,D]
         let inter_out = b.matmul(q_scaled_a, s_state)?; // [1,H_v,C,D]
-        let o_chunk = b.binary(BinOp::Add, intra_out, inter_out)?;
+        let o_chunk = b.binary(ElementwiseBinOp::Add, intra_out, inter_out)?;
         outs.push(o_chunk);
 
         // Gated state carry: S_out = S_in*exp(g_last) + k_gdiff^T @ v_new, k_gdiff = K (.) exp(g_last - G).
         let g_last = b.slice(cumlog, 2, chunk - 1, chunk)?; // [1,H_v,1,1] = G_{C-1}, the chunk's total log-decay
-        let g_last_exp = b.unary(UnOp::Exp, g_last)?; // [1,H_v,1,1], broadcasts over s_state's [1,H_v,D,D]
-        let g_diff = b.binary(BinOp::Sub, g_last, cumlog)?; // [1,H_v,C,1] = g_last - G_i, broadcast g_last over C
-        let k_gdiff = b.binary(BinOp::Mul, kr, b.unary(UnOp::Exp, g_diff)?)?; // [1,H_v,C,D]
+        let g_last_exp = b.unary(ElementwiseUnOp::Exp, g_last)?; // [1,H_v,1,1], broadcasts over s_state's [1,H_v,D,D]
+        let g_diff = b.binary(ElementwiseBinOp::Sub, g_last, cumlog)?; // [1,H_v,C,1] = g_last - G_i, broadcast g_last over C
+        let k_gdiff = b.binary(
+            ElementwiseBinOp::Mul,
+            kr,
+            b.unary(ElementwiseUnOp::Exp, g_diff)?,
+        )?; // [1,H_v,C,D]
         let k_gdiff_t = b.transpose(k_gdiff, vec![0, 1, 3, 2])?; // [1,H_v,D,C]
         let kgv = b.matmul(k_gdiff_t, v_new)?; // [1,H_v,D,D]
-        s_state = b.binary(BinOp::Add, b.binary(BinOp::Mul, s_state, g_last_exp)?, kgv)?;
+        s_state = b.binary(
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Mul, s_state, g_last_exp)?,
+            kgv,
+        )?;
     }
 
     let o_full = b.concat(2, &outs)?; // [1,H_v,Lp,D]
@@ -456,12 +472,16 @@ pub fn scan_kda_packed(
         let at = |y: Traced| b.slice(y, 2, t, t + 1); // [1, H, 1, ..]
         let (q, k, v) = (at(q)?, at(k)?, at(v)?);
         // Row `i` of the state, the key channel, decays by `exp(g[i])`.
-        let decay = b.transpose(b.unary(UnOp::Exp, at(g)?)?, vec![0, 1, 3, 2])?; // [1, H, D, 1]
-        state = b.binary(BinOp::Mul, state, decay)?;
+        let decay = b.transpose(b.unary(ElementwiseUnOp::Exp, at(g)?)?, vec![0, 1, 3, 2])?; // [1, H, D, 1]
+        state = b.binary(ElementwiseBinOp::Mul, state, decay)?;
         let read = b.matmul(k, state)?; // [1, H, 1, D]
-        let delta = b.binary(BinOp::Mul, at(beta)?, b.binary(BinOp::Sub, v, read)?)?;
+        let delta = b.binary(
+            ElementwiseBinOp::Mul,
+            at(beta)?,
+            b.binary(ElementwiseBinOp::Sub, v, read)?,
+        )?;
         state = b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             state,
             b.matmul(b.transpose(k, vec![0, 1, 3, 2])?, delta)?,
         )?;
@@ -480,8 +500,8 @@ pub fn lower_triangle(b: &Builder, c: usize, shift: f32) -> Result<Traced, Build
     let ramp = b.iota(c)?;
     let row = b.broadcast(b.reshape(ramp, vec![c, 1])?, vec![c, c])?;
     let col = b.broadcast(b.reshape(ramp, vec![1, c])?, vec![c, c])?;
-    let col = b.binary_scalar(BinOp::Add, col, Scalar::F32(shift))?;
-    b.reshape(b.binary(BinOp::Ge, row, col)?, vec![1, 1, c, c])
+    let col = b.binary_scalar(ElementwiseBinOp::Add, col, Scalar::F32(shift))?;
+    b.reshape(b.binary(ElementwiseBinOp::Ge, row, col)?, vec![1, 1, c, c])
 }
 
 /// The seven operands every Mamba2 / SSD form reads (`poot_blocks::recurrence::ssd_step`, [`ssd_chunk`],
@@ -549,8 +569,8 @@ pub fn ssd_chunk(
     let shape = b.aval(x)?.shape;
     let (hq, l) = (shape[1], shape[2]);
 
-    let log_gate = b.binary(BinOp::Mul, delta, a_param)?; // log Abar = Delta * A [1,Hq,L,1]
-    let b_bar = b.binary(BinOp::Mul, delta, b_in)?; // Delta * B [1,Hq,L,N]
+    let log_gate = b.binary(ElementwiseBinOp::Mul, delta, a_param)?; // log Abar = Delta * A [1,Hq,L,1]
+    let b_bar = b.binary(ElementwiseBinOp::Mul, delta, b_in)?; // Delta * B [1,Hq,L,N]
 
     // One prefix sum of the log gates serves the mask and the seed decay, with no exp/log round
     // trip: a very negative `Delta * A` stays finite here instead of reaching `log(0) = -inf`.
@@ -560,18 +580,26 @@ pub fn ssd_chunk(
     let y_lin = linear_attention_prefill(b, c_in, b_bar, x, 1, mask)?; // [1,Hq,L,P]
 
     // P_t = exp(prefix sum of the log gates): the decay the seed state has suffered by position t.
-    let seed_decay = b.unary(UnOp::Exp, cumlog)?; // [1,Hq,L,1]
-    let from_seed = b.binary(BinOp::Mul, b.matmul(c_in, h_in)?, seed_decay)?; // [1,Hq,L,P]
-    let skip = b.binary(BinOp::Mul, d_skip, x)?; // D * x [1,Hq,L,P], d_skip broadcasts over L
-    let y = b.binary(BinOp::Add, b.binary(BinOp::Add, y_lin, from_seed)?, skip)?;
+    let seed_decay = b.unary(ElementwiseUnOp::Exp, cumlog)?; // [1,Hq,L,1]
+    let from_seed = b.binary(ElementwiseBinOp::Mul, b.matmul(c_in, h_in)?, seed_decay)?; // [1,Hq,L,P]
+    let skip = b.binary(ElementwiseBinOp::Mul, d_skip, x)?; // D * x [1,Hq,L,P], d_skip broadcasts over L
+    let y = b.binary(
+        ElementwiseBinOp::Add,
+        b.binary(ElementwiseBinOp::Add, y_lin, from_seed)?,
+        skip,
+    )?;
 
     // h_out = P_{L-1} h_in + sum_j weight_j * Bbar_j^T x_j, weight_j = mask's own last row (t=L-1).
     let weight_row = b.slice(mask, 2, l - 1, l)?; // [1,Hq,1,L]
     let weight_col = b.reshape(weight_row, vec![1, hq, l, 1])?; // same L-major order, now column-shaped
-    let weighted_b = b.binary(BinOp::Mul, b_bar, weight_col)?; // [1,Hq,L,N], broadcast over N
+    let weighted_b = b.binary(ElementwiseBinOp::Mul, b_bar, weight_col)?; // [1,Hq,L,N], broadcast over N
     let weighted_b_t = b.transpose(weighted_b, vec![0, 1, 3, 2])?; // [1,Hq,N,L]
-    let seeded = b.binary(BinOp::Mul, h_in, b.slice(seed_decay, 2, l - 1, l)?)?; // [1,Hq,N,P]
-    let h_out = b.binary(BinOp::Add, b.matmul(weighted_b_t, x)?, seeded)?; // [1,Hq,N,P]
+    let seeded = b.binary(
+        ElementwiseBinOp::Mul,
+        h_in,
+        b.slice(seed_decay, 2, l - 1, l)?,
+    )?; // [1,Hq,N,P]
+    let h_out = b.binary(ElementwiseBinOp::Add, b.matmul(weighted_b_t, x)?, seeded)?; // [1,Hq,N,P]
 
     Ok((y, h_out))
 }

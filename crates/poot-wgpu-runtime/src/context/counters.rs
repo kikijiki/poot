@@ -1,6 +1,6 @@
-use crate::Context;
+use crate::WgpuContext;
 
-impl Context {
+impl WgpuContext {
     /// Number of pipeline builds (cache misses) so far. With the cache warm a repeated decode adds 0
     /// (SC-002). For tests / introspection.
     pub fn pipeline_builds(&self) -> usize {
@@ -39,7 +39,7 @@ impl Context {
     }
 
     /// Number of compute `queue.submit` calls so far (the launch-tax signal; readback/upload submits are
-    /// not counted): one per [`Context::submit_cached`] call (one per token).
+    /// not counted): one per [`WgpuContext::submit_cached`] call (one per token).
     pub fn submits(&self) -> usize {
         self.submits.get()
     }
@@ -86,7 +86,7 @@ impl Context {
 
     /// Live/peak bytes and allocation count by role (Card 547a): the one memory service's view of
     /// this context, read by `WgpuDevice::memory` (`poot-wgpu-device`) for `Engine::stats().memory` and
-    /// directly by tests. Every [`DeviceBuffer`] allocated through this context is tagged with a role
+    /// directly by tests. Every [`WgpuBuffer`] allocated through this context is tagged with a role
     /// at construction and decrements its role's live bytes when its last clone drops.
     pub fn memory(
         &self,
@@ -201,7 +201,7 @@ impl RuntimeCounters {
     }
 }
 
-impl Context {
+impl WgpuContext {
     /// A read-only handle sharing this context's counters, usable while the context itself is mutably
     /// borrowed.
     pub fn counters(&self) -> RuntimeCounters {
@@ -237,7 +237,7 @@ impl Counter {
 pub(crate) mod test_only {
     use super::*;
 
-    impl Context {
+    impl WgpuContext {
         /// Typed, purpose-tagged native call/transfer counters (Card 552): physical submit/wait/transfer
         /// counts by [`poot_runtime_common::CallPurpose`].
         /// Independent of the diagnostic gauges above (`submits`, `pipeline_builds`, ...), and never

@@ -9,11 +9,11 @@ use super::{
 };
 use poot_graph_ir::test_support::packed_graphs::{packed_block_diagonal_linear, packed_linear};
 use poot_graph_ir::{
-    Builder, BuilderError, Graph, OpKind, Operand, PackedSourceName, Slot, TensorType, ValueId,
+    Atom, Builder, BuilderError, Graph, OpKind, PackedSourceName, Slot, TensorType, ValueId,
     packed_source_constants,
 };
 use poot_quant::StoredBytes;
-use poot_quant::format::{ScaleEncoding, Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, ScaleEncoding, WeightFormat};
 use poot_quant::test_support::formats::two_source_formats;
 use poot_quant::{
     OperandRole, PackedComponentRef, PackedPayload, PackedStack, PackedStackComponentRef,
@@ -761,24 +761,21 @@ fn transposed_packed_contraction_fused_and_unfused_compositions_match() -> Resul
         let weight = plan.equation(
             OpKind::PackedDequant { descriptor },
             vec![
-                Operand::Value(weight_source.id()),
-                Operand::Value(scale_source.id()),
+                Atom::Value(weight_source.id()),
+                Atom::Value(scale_source.id()),
             ],
         )?;
         let activation_t = plan.equation(
             OpKind::Transpose { perm: vec![1, 0] },
-            vec![Operand::Value(activation.id())],
+            vec![Atom::Value(activation.id())],
         )?;
         let product = plan.equation(
             OpKind::matmul(),
-            vec![
-                Operand::Value(weight.id()),
-                Operand::Value(activation_t.id()),
-            ],
+            vec![Atom::Value(weight.id()), Atom::Value(activation_t.id())],
         )?;
         let y = plan.equation(
             OpKind::Transpose { perm: vec![1, 0] },
-            vec![Operand::Value(product.id())],
+            vec![Atom::Value(product.id())],
         )?;
         plan.declare_result(y)?;
         let mut prepared = b.preflight_append(plan)?;
@@ -961,13 +958,13 @@ fn contract_through_the_oracle(
         )
         .unwrap();
     let mut plan = b.append_plan(0).unwrap();
-    let mut operands = vec![Operand::Value(activation_value.id())];
+    let mut operands = vec![Atom::Value(activation_value.id())];
     let mut source_ids = Vec::new();
     for (name, ty) in packed_source_constants(label, weight) {
         let role = name.role();
         let input = plan.input(name, ty, poot_graph_ir::Storage::Const)?;
         source_ids.push((input.id(), role));
-        operands.push(Operand::Value(input.id()));
+        operands.push(Atom::Value(input.id()));
     }
     let output = plan.equation(
         OpKind::PackedContraction {
@@ -1009,7 +1006,7 @@ fn contract_through_the_oracle(
 /// own `decode_blocks` values.
 #[test]
 fn packed_dequant_oracle_matches_decode_blocks_per_row() -> Result<(), BuilderError> {
-    use poot_quant::format::Storage;
+    use poot_quant::format::OperandStorage;
 
     const D: [u16; 3] = [0x3c00, 0x4000, 0xb800];
     for (format, [out, k]) in [
@@ -1017,7 +1014,7 @@ fn packed_dequant_oracle_matches_decode_blocks_per_row() -> Result<(), BuilderEr
         (WeightFormat::Q4_K, [3, 256]),
     ] {
         let descriptor = format.descriptor();
-        let Storage::Blocks(layout) = descriptor.storage else {
+        let OperandStorage::Blocks(layout) = descriptor.storage else {
             unreachable!("block formats only")
         };
         let row_bytes = k / layout.values * layout.bytes;
@@ -2020,7 +2017,7 @@ fn packed_dequant_oracle_matches_the_539a_literal_reference_for_every_scheme()
 /// A GGUF block-format payload of `shape` with deterministic pseudo-random blocks whose f16
 /// factors are all finite.
 fn gguf_payload(format: WeightFormat, shape: [usize; 2]) -> Arc<PackedPayload> {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("GGUF formats are block formats")
     };
     let descriptor = PackedWeight::try_new(format, shape).unwrap();

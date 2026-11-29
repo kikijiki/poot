@@ -10,7 +10,7 @@ use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::{attention_masked, attention_prefill};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::types::TensorType;
@@ -204,7 +204,7 @@ fn elementwise_add_rocm_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -236,7 +236,7 @@ fn elementwise_mul_rocm_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Mul, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -265,7 +265,7 @@ fn elementwise_neg_rocm_matches_cpu() {
     let n = 32usize;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
-    let out = b.unary(UnOp::Neg, x).unwrap();
+    let out = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     let xi = x.id();
     let g = b.finish(out).unwrap();
 
@@ -385,7 +385,7 @@ fn reduce_max_last_axis_rocm_matches_cpu() {
 
 // Reduce: non-power-of-2, wide, real-magnitude
 //
-// Covers two gaps: the ROCm "non_power_of_2" test exercised BinOp::Add, not Reduce, and every
+// Covers two gaps: the ROCm "non_power_of_2" test exercised ElementwiseBinOp::Add, not Reduce, and every
 // reduce test used tiny [-1, 1] data that never stresses cancellation. Widths 33, 896, 1536 are
 // non-powers-of-2 and match real transformer hidden dims.
 
@@ -575,7 +575,7 @@ fn non_power_of_2_rocm_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -606,7 +606,7 @@ fn single_element_rocm_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![1])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![1])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -796,7 +796,7 @@ fn matmul_bias_rocm_matches_cpu() {
     let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![n])).unwrap();
     let mm = b.matmul(a, w).unwrap();
-    let out = b.binary(BinOp::Add, mm, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, mm, bias).unwrap();
     let (ai, wi, bi) = (a.id(), w.id(), bias.id());
     let g = b.finish(out).unwrap();
     let inputs = make_inputs(&[
@@ -821,7 +821,7 @@ fn matmul_bias_rocm_matches_cpu() {
 // One unary op per test: `run_resident` is single-graph per executor (a second call on the same
 // executor returns a zero buffer) and a second `try_rocm` leaks the HSA queue. Known inputs make a
 // divergence unambiguous.
-fn unary_rocm_case(op: UnOp, xd: Vec<f32>, label: &str) {
+fn unary_rocm_case(op: ElementwiseUnOp, xd: Vec<f32>, label: &str) {
     let (target, mut rocm) = match try_rocm() {
         Some(p) => p,
         None => return,
@@ -882,15 +882,15 @@ fn assert_transcendental_tier2(got: &[f32], cpu: &[f32], label: &str, saturates_
 /// shift in `poot-kernelgen`'s `emit_scalar_op`; `+-100` returns NaN and this row goes red.
 #[test]
 fn unary_tanh_rocm_matches_cpu() {
-    unary_transcendental_rocm(UnOp::Tanh, "rocm_tanh", 10.0);
+    unary_transcendental_rocm(ElementwiseUnOp::Tanh, "rocm_tanh", 10.0);
 }
 
 #[test]
 fn unary_erf_rocm_matches_cpu() {
-    unary_transcendental_rocm(UnOp::Erf, "rocm_erf", 10.0);
+    unary_transcendental_rocm(ElementwiseUnOp::Erf, "rocm_erf", 10.0);
 }
 
-fn unary_transcendental_rocm(op: UnOp, label: &str, saturates_at: f32) {
+fn unary_transcendental_rocm(op: ElementwiseUnOp, label: &str, saturates_at: f32) {
     let (target, mut rocm) = match try_rocm() {
         Some(p) => p,
         None => return,
@@ -918,18 +918,26 @@ fn unary_transcendental_rocm(op: UnOp, label: &str, saturates_at: f32) {
 
 #[test]
 fn unary_exp_rocm_matches_cpu() {
-    unary_rocm_case(UnOp::Exp, vec![0.0f32, 0.5, 1.0, -1.0], "rocm_exp");
+    unary_rocm_case(
+        ElementwiseUnOp::Exp,
+        vec![0.0f32, 0.5, 1.0, -1.0],
+        "rocm_exp",
+    );
 }
 
 #[test]
 fn unary_sqrt_rocm_matches_cpu() {
-    unary_rocm_case(UnOp::Sqrt, vec![1.0f32, 4.0, 9.0, 0.25], "rocm_sqrt");
+    unary_rocm_case(
+        ElementwiseUnOp::Sqrt,
+        vec![1.0f32, 4.0, 9.0, 0.25],
+        "rocm_sqrt",
+    );
 }
 
 #[test]
 fn unary_log_rocm_matches_cpu() {
     unary_rocm_case(
-        UnOp::Log,
+        ElementwiseUnOp::Log,
         vec![1.0f32, std::f32::consts::E, 7.389056, 0.5],
         "rocm_log",
     );
@@ -947,7 +955,7 @@ fn broadcast_binary_rocm_matches_cpu() {
         .constant("a", TensorType::f32(vec![batch, rows, cols]))
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![cols])).unwrap();
-    let out = b.binary(BinOp::Add, a, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let (ai, bi) = (a.id(), bias.id());
     let g = b.finish(out).unwrap();
     let inputs = make_inputs(&[
@@ -1007,8 +1015,8 @@ fn elementwise_sub_div_rocm_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let sub = b.binary(BinOp::Sub, a, c).unwrap();
-    let out = b.binary(BinOp::Div, sub, c).unwrap();
+    let sub = b.binary(ElementwiseBinOp::Sub, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Div, sub, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
     // c is strictly nonzero to avoid div-by-zero.
@@ -1998,16 +2006,16 @@ fn epilogue_chain(
     bias: poot_graph_ir::Traced,
     residual: poot_graph_ir::Traced,
 ) -> poot_graph_ir::Traced {
-    let biased = b.binary(BinOp::Add, head, bias).unwrap();
-    let activated = b.unary(UnOp::Tanh, biased).unwrap();
+    let biased = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
+    let activated = b.unary(ElementwiseUnOp::Tanh, biased).unwrap();
     let scaled = b
         .binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             activated,
             poot_graph_ir::types::Scalar::F32(0.5),
         )
         .unwrap();
-    b.binary(BinOp::Add, scaled, residual).unwrap()
+    b.binary(ElementwiseBinOp::Add, scaled, residual).unwrap()
 }
 
 /// SC-001 (ROCm, the decode Gemv): an F32 `[N, K]` projection at `M == 1` with a bias, an activation, a scale
@@ -2213,7 +2221,7 @@ fn a_narrow_head_rounds_before_its_residual_on_rocm() {
             .constant("residual", TensorType::new(vec![1, 1], dtype))
             .unwrap();
         let out = b
-            .binary(BinOp::Add, b.matmul(a, w).unwrap(), residual)
+            .binary(ElementwiseBinOp::Add, b.matmul(a, w).unwrap(), residual)
             .unwrap();
         let inputs = HashMap::from([
             (a.id(), tensor(&[1, 2], vec![one, one])),
@@ -2267,7 +2275,11 @@ fn every_step_of_a_narrow_epilogue_rounds_through_its_dtype_on_rocm() {
         .unwrap();
     let head = b.matmul(a, w).unwrap();
     let out = b
-        .binary(BinOp::Add, b.binary(BinOp::Add, head, leaf).unwrap(), leaf)
+        .binary(
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, head, leaf).unwrap(),
+            leaf,
+        )
         .unwrap();
     let inputs = HashMap::from([
         (a.id(), HostTensor::bf16(vec![1, 1], vec![one])),

@@ -14,7 +14,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::{ExpertProj, WeightMap};
 
 use crate::components::attention::{AttentionParams, QkNorm};
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::moe::MoeParams;
 use crate::components::router::{RouterBias, RouterKind, SigmoidTopK};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
@@ -43,9 +43,9 @@ const SPEC: DenseSpec = DenseSpec {
     eos: None,
 };
 
-const EXPERTS: Field = Field::hf("num_local_experts");
-const TOP_K: Field = Field::hf("num_experts_per_tok");
-const ROTARY: Field = Field::hf("rotary_dim");
+const EXPERTS: ConfigField = ConfigField::hf("num_local_experts");
+const TOP_K: ConfigField = ConfigField::hf("num_experts_per_tok");
+const ROTARY: ConfigField = ConfigField::hf("rotary_dim");
 
 const HF_MOE: MoeNames = MoeNames {
     prefix: "model.layers.",
@@ -102,12 +102,12 @@ impl StandardFamily for MiniMaxM2 {
             return Err(fields.error("scoring_func", ConfigReason::Unsupported));
         }
         for field in ["use_routing_bias", "use_qk_norm"] {
-            if !fields.flag(Field::hf(field), true)? {
+            if !fields.flag(ConfigField::hf(field), true)? {
                 return Err(fields.error(field, ConfigReason::Unsupported));
             }
         }
         if fields
-            .opt_u64(Field::hf("shared_intermediate_size"))?
+            .opt_u64(ConfigField::hf("shared_intermediate_size"))?
             .is_some_and(|n| n != 0)
         {
             return Err(fields.error("shared_intermediate_size", ConfigReason::Unsupported));

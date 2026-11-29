@@ -10,8 +10,8 @@ use poot_runtime_common::DeviceBackend;
 
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::{
-    BackendChoice, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions, ModelHandle,
-    Serving, open_executor,
+    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, LoadOptions,
+    ModelHandle, Serving, open_executor,
 };
 use poot_llm::{FrontEndSession, GenerationControl, Sampler};
 
@@ -79,7 +79,7 @@ fn load(choice: BackendChoice) -> Option<Smolvlm> {
         session,
         text: Driver::new(handle, text, text_options(4096, 256))
             .expect("a text driver")
-            .serve(Layout::Contiguous),
+            .serve(AdmittedKvLayout::Contiguous),
         tower,
     })
 }

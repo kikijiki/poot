@@ -51,7 +51,7 @@ fn interpret(
         lk: case.lk,
         dk: d,
         dv: d,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         score: kg::ScoreTransform::Scale {
             scale_bits: (1.0 / (d as f32).sqrt()).to_bits(),
         },
@@ -77,7 +77,7 @@ fn interpret(
     };
     let generated = generate_request(&spec);
     let out_len = case.batch * case.hq * case.lq * d;
-    let groups = |launch: &kg::Launch| {
+    let groups = |launch: &kg::KernelLaunch| {
         [
             launch.grid[0] / lanes as u32,
             launch.grid[1],
@@ -336,7 +336,7 @@ fn an_id_naming_a_future_block_reads_no_key_after_the_query() {
 /// the compiler's own message before any device is opened.
 #[test]
 fn the_kernel_lowers_to_spirv_and_ptx() {
-    use poot_codegen::{Target, compile};
+    use poot_codegen::{CodegenTarget, compile};
     if std::process::Command::new("llc")
         .arg("--version")
         .output()
@@ -356,7 +356,7 @@ fn the_kernel_lowers_to_spirv_and_ptx() {
         lk: 64,
         dk: 32,
         dv: 32,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         score: kg::ScoreTransform::Scale {
             scale_bits: 0.25f32.to_bits(),
         },
@@ -370,14 +370,14 @@ fn the_kernel_lowers_to_spirv_and_ptx() {
         precision: poot_graph_ir::OperandPrecision::Exact,
     };
     let generated = generate_request(&spec);
-    for target in [Target::SpirvVulkan, Target::Nvptx] {
+    for target in [CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx] {
         let out = poot_codegen::artifact_path(&dir, "selected_attention", target);
         compile(&generated.body, target, &out).unwrap_or_else(|e| panic!("{target:?}: {e}"));
         assert!(
             std::fs::metadata(&out).unwrap().len() > 0,
             "{target:?}: empty artifact"
         );
-        if target == Target::SpirvVulkan
+        if target == CodegenTarget::SpirvVulkan
             && std::process::Command::new("spirv-val")
                 .arg("--version")
                 .output()

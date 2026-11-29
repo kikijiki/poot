@@ -25,8 +25,10 @@ use super::lora::{AdapterSet, AdapterStack, GenerationId};
 use super::sequences::Serving;
 use super::speculate::SpeculationCaps;
 use super::step::{Lane, RowPlan};
-use super::suffix::Head;
-use super::{Driver, EntryKey, Feature, FeatureSet, ModelRole, Program, State, Unprepared, Warm};
+use super::suffix::EntrySuffix;
+use super::{
+    Driver, EntryKey, Feature, FeatureSet, ModelRole, ProgramRole, State, Unprepared, Warm,
+};
 
 /// The most carriable inputs one deployment prepares combinations of.
 const MAX_CARRIED_INPUTS: usize = 4;
@@ -52,7 +54,7 @@ impl PoolShape {
 
 /// How the KV cache of the admitted entries is laid out. A driver admits one layout for its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Layout {
+pub enum AdmittedKvLayout {
     /// One private cache for one sequence: no block table, no prefix reuse.
     Contiguous,
     /// The shared paged pool, a block table per sequence.
@@ -63,13 +65,13 @@ pub enum Layout {
 #[derive(Clone, Copy, Debug)]
 pub struct ServingShapes<'a> {
     /// The KV layout every admitted entry uses.
-    pub layout: Layout,
-    /// Row counts to compile; one (`1`) under [`Layout::Contiguous`]. A step runs on the smallest
+    pub layout: AdmittedKvLayout,
+    /// Row counts to compile; one (`1`) under [`AdmittedKvLayout::Contiguous`]. A step runs on the smallest
     /// admitted count holding its rows; the rows beyond the live ones are masked, so composition never
     /// recompiles.
     pub rows: &'a [NonZeroUsize],
     /// The heads to compile: sampling suffixes and/or the logits head the host picks from.
-    pub heads: &'a [Head],
+    pub heads: &'a [EntrySuffix],
     /// Which token pieces to compile besides the decode step.
     pub warm: Warm<'a>,
     /// Verify-window widths (query token plus drafts, at least two): greedy suffix entries that return
@@ -91,7 +93,7 @@ impl<'a> ServingShapes<'a> {
     /// the footprint the chunk was fitted for is then the one the first turn allocates, and the turn adds no
     /// entry the plan never counted.
     #[must_use]
-    pub fn turn(layout: Layout, heads: &'a [Head]) -> Self {
+    pub fn turn(layout: AdmittedKvLayout, heads: &'a [EntrySuffix]) -> Self {
         Self {
             layout,
             rows: &[NonZeroUsize::MIN],
@@ -191,7 +193,7 @@ impl Driver<Unprepared> {
     /// A driver serving `layout`, with nothing prepared: [`Driver::generate`] prepares the entries its
     /// request needs, and [`Driver::extend`] admits more. The layout is the driver's for life.
     #[must_use]
-    pub fn serve(self, layout: Layout) -> Driver<Serving> {
+    pub fn serve(self, layout: AdmittedKvLayout) -> Driver<Serving> {
         let state = Serving::new(layout);
         Driver {
             handle: self.handle,
@@ -272,14 +274,14 @@ impl Driver<Serving> {
         if held != shapes.layout {
             return Err(InvalidOptions::LayoutChanged.into());
         }
-        if held == Layout::Contiguous && shapes.rows.iter().any(|rows| rows.get() != 1) {
+        if held == AdmittedKvLayout::Contiguous && shapes.rows.iter().any(|rows| rows.get() != 1) {
             return Err(InvalidOptions::ContiguousServesOneRow.into());
         }
         self.check_draft()?;
         self.plan_hidden_carry();
         let kv = match shapes.layout {
-            Layout::Contiguous => KvLayout::Contiguous,
-            Layout::Paged(pool) => pool.kv(),
+            AdmittedKvLayout::Contiguous => KvLayout::Contiguous,
+            AdmittedKvLayout::Paged(pool) => pool.kv(),
         };
         let mut pieces = match shapes.warm {
             Warm::Admitted => self.settings.chunks.admitted_pieces(),
@@ -311,7 +313,14 @@ impl Driver<Serving> {
             for &rows in shapes.rows {
                 for &width in shapes.windows {
                     let key = (width.get(), LogitRows::All);
-                    self.prepare_entry(ModelRole::Target, kv, key, rows, Head::GREEDY, adapters)?;
+                    self.prepare_entry(
+                        ModelRole::Target,
+                        kv,
+                        key,
+                        rows,
+                        EntrySuffix::GREEDY,
+                        adapters,
+                    )?;
                 }
             }
         }
@@ -334,7 +343,7 @@ impl Driver<Serving> {
         for adapters in adapters {
             for &rows in shapes.rows {
                 for &head in shapes.heads {
-                    let Head::Sample(spec) = head else {
+                    let EntrySuffix::Sample(spec) = head else {
                         continue;
                     };
                     if spec.logprobs.is_some() || spec.adjust == Adjust::Guided {
@@ -459,11 +468,11 @@ impl Driver<Serving> {
         let Some(speculation) = self.speculation.policy.caps() else {
             return Ok(());
         };
-        let sampled = shapes.heads.iter().any(|&head| head != Head::GREEDY);
-        let heads: &[Head] = if sampled {
-            &[Head::GREEDY, Head::Logits]
+        let sampled = shapes.heads.iter().any(|&head| head != EntrySuffix::GREEDY);
+        let heads: &[EntrySuffix] = if sampled {
+            &[EntrySuffix::GREEDY, EntrySuffix::Logits]
         } else {
-            &[Head::GREEDY]
+            &[EntrySuffix::GREEDY]
         };
         let window = (speculation.window.get(), LogitRows::All);
         for adapters in std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some)) {
@@ -481,9 +490,23 @@ impl Driver<Serving> {
             for &rows in shapes.rows {
                 for &piece in pieces {
                     let draft = ModelRole::Draft;
-                    self.prepare_entry(draft, kv, piece_key(piece), rows, Head::GREEDY, None)?;
+                    self.prepare_entry(
+                        draft,
+                        kv,
+                        piece_key(piece),
+                        rows,
+                        EntrySuffix::GREEDY,
+                        None,
+                    )?;
                     if sampled && piece == Piece::Decode {
-                        self.prepare_entry(draft, kv, piece_key(piece), rows, Head::Logits, None)?;
+                        self.prepare_entry(
+                            draft,
+                            kv,
+                            piece_key(piece),
+                            rows,
+                            EntrySuffix::Logits,
+                            None,
+                        )?;
                     }
                 }
             }
@@ -499,7 +522,7 @@ impl<S: State> Driver<S> {
         kv: KvLayout,
         (tokens, logits): (usize, LogitRows),
         rows: NonZeroUsize,
-        head: Head,
+        head: EntrySuffix,
         adapters: Option<GenerationId>,
     ) -> Result<(), DriverError> {
         let key = self.step_key(
@@ -525,7 +548,7 @@ impl<S: State> Driver<S> {
         kv: KvLayout,
         (tokens, logits): (usize, LogitRows),
         rows: NonZeroUsize,
-        head: Head,
+        head: EntrySuffix,
         adapters: Option<GenerationId>,
         carried: InputSet,
     ) -> EntryKey {
@@ -533,9 +556,9 @@ impl<S: State> Driver<S> {
             chain: 0,
             role,
             program: if role == ModelRole::Mtp {
-                Program::Draft
+                ProgramRole::Draft
             } else {
-                Program::Step
+                ProgramRole::Step
             },
             shape: self
                 .settings
@@ -639,8 +662,8 @@ impl Driver<Serving> {
             })
             .collect();
         let kv = match shapes.layout {
-            Layout::Contiguous => KvLayout::Contiguous,
-            Layout::Paged(pool) => pool.kv(),
+            AdmittedKvLayout::Contiguous => KvLayout::Contiguous,
+            AdmittedKvLayout::Paged(pool) => pool.kv(),
         };
         let pieces: Vec<Piece> = match shapes.warm {
             Warm::Admitted => self.settings.chunks.admitted_pieces(),
@@ -689,8 +712,8 @@ impl<S: State> Driver<S> {
     pub(super) fn refresh_caps(&mut self) -> &DriverCaps {
         let layout = self.state.admitted_layout();
         let kv = match layout {
-            None | Some(Layout::Contiguous) => KvLayout::Contiguous,
-            Some(Layout::Paged(pool)) => pool.kv(),
+            None | Some(AdmittedKvLayout::Contiguous) => KvLayout::Contiguous,
+            Some(AdmittedKvLayout::Paged(pool)) => pool.kv(),
         };
         let mut row_counts = Vec::new();
         let mut widths = Vec::new();
@@ -700,7 +723,7 @@ impl<S: State> Driver<S> {
         let target_entries = self.ledger.entries.keys().filter(|key| {
             key.role == ModelRole::Target
                 && key.shape.kv == kv
-                && key.program == Program::Step
+                && key.program == ProgramRole::Step
                 && key.carried.is_empty()
                 && key.chain == 0
         });
@@ -710,9 +733,11 @@ impl<S: State> Driver<S> {
                 row_counts.push(rows);
             }
             match key.head {
-                Head::Logits => heads.with_logits = true,
-                Head::Sample(spec) if !heads.suffix.contains(&spec) => heads.suffix.push(spec),
-                Head::Sample(_) => {}
+                EntrySuffix::Logits => heads.with_logits = true,
+                EntrySuffix::Sample(spec) if !heads.suffix.contains(&spec) => {
+                    heads.suffix.push(spec)
+                }
+                EntrySuffix::Sample(_) => {}
             }
             if key.shape.logits == LogitRows::All {
                 let window = WindowCap {
@@ -742,8 +767,8 @@ impl<S: State> Driver<S> {
             max_seq: self.settings.options.capacity,
             kv,
             kv_blocks: match layout {
-                None | Some(Layout::Contiguous) => 0,
-                Some(Layout::Paged(pool)) => pool.blocks.get(),
+                None | Some(AdmittedKvLayout::Contiguous) => 0,
+                Some(AdmittedKvLayout::Paged(pool)) => pool.blocks.get(),
             },
             state: self.ledger.residency,
             heads,
@@ -766,7 +791,7 @@ impl<S: State> Driver<S> {
             .entries
             .keys()
             .filter(target)
-            .filter(|key| key.program == Program::Step)
+            .filter(|key| key.program == ProgramRole::Step)
             .flat_map(|key| schema.ids_of(key.carried))
             .collect();
         carried.sort();
@@ -778,7 +803,7 @@ impl<S: State> Driver<S> {
                 .entries
                 .keys()
                 .filter(target)
-                .any(|key| key.program == Program::Encode),
+                .any(|key| key.program == ProgramRole::Encode),
         }
     }
 

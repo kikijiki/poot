@@ -7,7 +7,7 @@
 //! generator copies bits either way, so no storage is decoded or re-encoded on the way.
 
 use super::{
-    BodyLimits, Capability, ContractionHead, DType, Eqn, KernelRequest, OpKind, Operand, PlanError,
+    Atom, BodyLimits, Capability, ContractionHead, DType, Eqn, KernelRequest, OpKind, PlanError,
     Planned, Scalar, ValueId, fty_ty, numel, value_ids,
 };
 use crate::planner::{GraphTables, Layout, Lowering, OutputBuffer, PlanCtx, StorageDtypes};
@@ -17,16 +17,16 @@ use crate::predicates::{
 };
 use crate::refusal::Site;
 use crate::{Binding, Sink, Source};
-use poot_kernelgen::{MovementOp, MovementRead, MovementSpec, Storage, UpdateIndex};
+use poot_kernelgen::{LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex};
 use poot_target::{AieTargetId, Backend, DeviceCaps};
 
 /// The storage a movement over values of `dtype` reads and writes: the packed byte rows of an E4M3FN
 /// value, else one element per value in its own element type (an I32 value keeps its i32 bits). `None` for a
 /// dtype with neither.
-fn movement_storage(dtype: DType) -> Option<Storage> {
+fn movement_storage(dtype: DType) -> Option<LaneStorage> {
     match dtype {
-        DType::E4M3FN => Some(Storage::BYTE_LANES),
-        _ => fty_ty(dtype).map(|carrier| Storage::Elements { carrier }),
+        DType::E4M3FN => Some(LaneStorage::BYTE_LANES),
+        _ => fty_ty(dtype).map(|carrier| LaneStorage::Elements { carrier }),
     }
 }
 
@@ -321,7 +321,7 @@ pub(super) fn plan(
             let extent = update_shape[*axis];
             let index = match &eqn.inputs[2] {
                 // A baked literal index (G2 pos-specialized): the static form, two input buffers.
-                Operand::Lit(Scalar::I32(index)) => {
+                Atom::Lit(Scalar::I32(index)) => {
                     let Ok(index) = usize::try_from(*index) else {
                         return Err(site.refuse(Capability::IndexOperand));
                     };
@@ -330,7 +330,7 @@ pub(super) fn plan(
                 // A runtime index read from a buffer (G3d constant-shape decode): three input buffers
                 // (operand, update, index), so a captured dispatch is valid at every position. The index
                 // is an I32 word, read as i32 on every backend.
-                Operand::Value(_) => UpdateIndex::Runtime,
+                Atom::Value(_) => UpdateIndex::Runtime,
                 _ => return Err(site.refuse(Capability::IndexOperand)),
             };
             if let UpdateIndex::Static(start) = index {

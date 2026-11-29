@@ -1,9 +1,9 @@
 //! Elementwise, reduction, fused-region and fused-RoPE equation planning.
 
 use super::{
-    BinOp, Capability, ContractionHead, DType, Eqn, GBinOp, GUnOp, KernelRequest, Lowering, OpKind,
-    Operand, PlanError, Planned, PointwiseForm, PointwiseSpec, RedOp, RopeSpec, RowSpec, RowStep,
-    Scalar, ValueId, ViewOperand, fty_ty, kg, value_ids,
+    Atom, BinOp, Capability, ContractionHead, DType, ElementwiseBinOp, ElementwiseUnOp, Eqn,
+    KernelRequest, Lowering, OpKind, PlanError, Planned, PointwiseForm, PointwiseSpec, RedOp,
+    RopeKernelSpec, RowSpec, RowStep, Scalar, ValueId, ViewOperand, fty_ty, kg, value_ids,
 };
 use crate::kernel_mapping::{
     check_widening_step, float_region_leaf_storage, map_fused_input, map_fused_input_i32,
@@ -108,11 +108,11 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
     let planned = match &eqn.op {
         OpKind::Binary(bop) => {
             match eqn.inputs.as_slice() {
-                [Operand::Value(a), Operand::Value(b)] if g.aval(*a).dtype != g.aval(*b).dtype => {
+                [Atom::Value(a), Atom::Value(b)] if g.aval(*a).dtype != g.aval(*b).dtype => {
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
-                [Operand::Value(_), Operand::Value(_) | Operand::Lit(_)] => {}
-                [Operand::Lit(_), _] => {
+                [Atom::Value(_), Atom::Value(_) | Atom::Lit(_)] => {}
+                [Atom::Lit(_), _] => {
                     return Err(site.refuse(Capability::LiteralFirstOperand));
                 }
                 inputs => {
@@ -123,12 +123,12 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 }
             }
             let exact_i32 = odt == DType::I32;
-            if odt == DType::I32 && *bop == GBinOp::Div {
+            if odt == DType::I32 && *bop == ElementwiseBinOp::Div {
                 return Err(site.refuse(Capability::ExactI32Op));
             }
             if odt == DType::I32
-                && *bop == GBinOp::RemU
-                && matches!(eqn.inputs.as_slice(), [_, Operand::Lit(Scalar::I32(0))])
+                && *bop == ElementwiseBinOp::RemU
+                && matches!(eqn.inputs.as_slice(), [_, Atom::Lit(Scalar::I32(0))])
             {
                 return Err(site.refuse(Capability::ExactI32Op));
             }
@@ -142,13 +142,13 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
             };
             let leaf_ty = leaf_ty_of(site, odt)?;
             let (second, leaf_count) = match &eqn.inputs[1] {
-                Operand::Lit(Scalar::F32(_)) if exact_i32 => {
+                Atom::Lit(Scalar::F32(_)) if exact_i32 => {
                     return Err(site.refuse(Capability::DtypeLowering));
                 }
-                Operand::Lit(Scalar::F32(v)) => (kg::FusedInput::Lit(*v), 1),
-                Operand::Lit(Scalar::I32(v)) if exact_i32 => (kg::FusedInput::LitI32(*v), 1),
-                Operand::Lit(Scalar::I32(v)) => (kg::FusedInput::Lit(*v as f32), 1),
-                Operand::Value(_) => (kg::FusedInput::Leaf(kg::LeafId::new(1)), 2),
+                Atom::Lit(Scalar::F32(v)) => (kg::FusedInput::Lit(*v), 1),
+                Atom::Lit(Scalar::I32(v)) if exact_i32 => (kg::FusedInput::LitI32(*v), 1),
+                Atom::Lit(Scalar::I32(v)) => (kg::FusedInput::Lit(*v as f32), 1),
+                Atom::Value(_) => (kg::FusedInput::Leaf(kg::LeafId::new(1)), 2),
             };
             // Layout safety (spec 132): each operand's strides and offset are baked into the generated body,
             // so they are part of the request: two equations with the same shapes but a different source
@@ -202,28 +202,28 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                     actual: 0,
                 })
             })?;
-            if matches!(condition, Operand::Lit(_)) {
+            if matches!(condition, Atom::Lit(_)) {
                 return Err(site.refuse(Capability::LiteralFirstOperand));
             }
             for operand in branches {
                 select_inputs.push(match operand {
-                    Operand::Value(_) => {
+                    Atom::Value(_) => {
                         leaf_tys.push(branch);
                         kg::FusedInput::Leaf(kg::LeafId::new(leaf_tys.len() - 1))
                     }
-                    Operand::Lit(Scalar::I32(word)) if odt == DType::I32 => {
+                    Atom::Lit(Scalar::I32(word)) if odt == DType::I32 => {
                         kg::FusedInput::LitI32(*word)
                     }
-                    Operand::Lit(Scalar::F32(value)) if odt == DType::F32 => {
+                    Atom::Lit(Scalar::F32(value)) if odt == DType::F32 => {
                         kg::FusedInput::Lit(*value)
                     }
                     // Graph inference types a branch literal as its branch.
-                    Operand::Lit(_) => return Err(site.refuse(Capability::DtypeLowering)),
+                    Atom::Lit(_) => return Err(site.refuse(Capability::DtypeLowering)),
                 });
             }
             let kernel = kg::FusedKernel {
                 leaf_tys,
-                steps: vec![kg::FusedStep {
+                steps: vec![kg::ScalarStep {
                     op: kg::FusedScalarOp::Select,
                     inputs: select_inputs,
                 }],
@@ -244,14 +244,14 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
         OpKind::Unary(uop) => {
             let op = if odt == DType::I32 {
                 match uop {
-                    GUnOp::Not => map_fused_op_i32(site, FusedOp::Unary(*uop))?,
-                    GUnOp::Neg
-                    | GUnOp::Recip
-                    | GUnOp::Sqrt
-                    | GUnOp::Exp
-                    | GUnOp::Log
-                    | GUnOp::Tanh
-                    | GUnOp::Erf => {
+                    ElementwiseUnOp::Not => map_fused_op_i32(site, FusedOp::Unary(*uop))?,
+                    ElementwiseUnOp::Neg
+                    | ElementwiseUnOp::Recip
+                    | ElementwiseUnOp::Sqrt
+                    | ElementwiseUnOp::Exp
+                    | ElementwiseUnOp::Log
+                    | ElementwiseUnOp::Tanh
+                    | ElementwiseUnOp::Erf => {
                         return Err(site.refuse(Capability::ExactI32Op));
                     }
                 }
@@ -279,7 +279,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
             // Fused RoPE (transform::rope_fusion): one dispatch replacing the rotate-half
             // slice/slice/neg/concat/mul/mul/add chain. Inputs [x, cos, sin]; out shape == x. One
             // thread per output element, like concat2.
-            generate(KernelRequest::Rope(RopeSpec {
+            generate(KernelRequest::Rope(RopeKernelSpec {
                 dt: fty(odt)?,
                 x_shape: shape(ids[0]),
                 cos_shape: shape(ids[1]),
@@ -338,7 +338,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                         }
                         _ => map_pointwise_step(site, st.op, &st.inputs, exact_step, local_dtype)?,
                     };
-                    Ok(kg::FusedStep {
+                    Ok(kg::ScalarStep {
                         op,
                         inputs: st
                             .inputs
@@ -442,8 +442,8 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 .inputs
                 .iter()
                 .map(|operand| match operand {
-                    Operand::Value(v) => g.aval(*v).clone(),
-                    Operand::Lit(scalar) => scalar.ty(),
+                    Atom::Value(v) => g.aval(*v).clone(),
+                    Atom::Lit(scalar) => scalar.ty(),
                 })
                 .collect();
             let row_shape = region

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, compile, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, compile, emit_llvm_ir};
 use poot_kernel_ir::test_support::u32_vector_load_kernel;
 use poot_test_util::toolchain::require_tools;
 
@@ -26,7 +26,7 @@ fn handle_for(ir: &str, bind: u32) -> &str {
 
 #[test]
 fn a_shared_slice_param_is_declared_read_only_and_a_mutable_one_writable() {
-    let ir = emit_llvm_ir(&u32_vector_load_kernel(), Target::SpirvVulkan).unwrap();
+    let ir = emit_llvm_ir(&u32_vector_load_kernel(), CodegenTarget::SpirvVulkan).unwrap();
     let input = handle_for(&ir, 0);
     let output = handle_for(&ir, 1);
     assert!(
@@ -43,8 +43,9 @@ fn a_shared_slice_param_is_declared_read_only_and_a_mutable_one_writable() {
 fn the_compiled_module_decorates_only_the_input_non_writable() {
     require_tools(&["llc", "spirv-val", "spirv-dis"]);
     let dir = out_dir("readonly-inputs-spirv");
-    let out = poot_codegen::artifact_path(&dir, "readonly_inputs", Target::SpirvVulkan);
-    compile(&u32_vector_load_kernel(), Target::SpirvVulkan, &out).expect("SpirvVulkan compile");
+    let out = poot_codegen::artifact_path(&dir, "readonly_inputs", CodegenTarget::SpirvVulkan);
+    compile(&u32_vector_load_kernel(), CodegenTarget::SpirvVulkan, &out)
+        .expect("SpirvVulkan compile");
     let val = Command::new("spirv-val")
         .args(["--target-env", "vulkan1.3"])
         .arg(&out)

@@ -281,7 +281,8 @@ impl HostTensor {
         Self::f32(Vec::new(), vec![value])
     }
 
-    /// An F32 tensor of zeros.
+    /// An F32 tensor of zeros, as a test binds it. Panics when `shape`'s element count overflows.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn zeros(shape: Vec<usize>) -> Self {
         let count = shape.iter().product();
         Self::f32(shape, vec![0.0f32; count])

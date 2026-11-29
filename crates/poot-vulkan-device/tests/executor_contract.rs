@@ -8,7 +8,7 @@
 //! `/tmp/poot-gpu.lock`.
 
 use poot_codegen::CompiledKernel;
-use poot_executor::{Arg, Device, Dispatch};
+use poot_executor::{Arg, Device, DeviceDispatch};
 use poot_graph_plan::ProbeKernel;
 use poot_graph_plan::test_support::gpu_caps;
 use poot_runtime_common::device_skip::open_or_skip;
@@ -25,7 +25,7 @@ fn vulkan() -> Option<VulkanDevice> {
 /// whole and from an unaligned offset, with no staging; the read-back holds exactly the bytes written. The
 /// probe's "chunk" is 1 MiB: this backend has none (one `fill` call), and the probe only needs a buffer
 /// of a few MiB.
-/// Mutation: in `DeviceBuffer::write_with_at` write at `offset - 1`; the offset write lands a byte early
+/// Mutation: in `VulkanBuffer::write_with_at` write at `offset - 1`; the offset write lands a byte early
 /// and this row goes red.
 #[test]
 fn lp3_vulkan_write_with_is_exact_into_the_mapping() {
@@ -38,7 +38,7 @@ fn lp3_vulkan_write_with_is_exact_into_the_mapping() {
 fn compile_for_vulkan(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
     let dir: PathBuf = std::env::temp_dir().join("poot-vulkan-device-test");
     std::fs::create_dir_all(&dir).unwrap();
-    let target = poot_codegen::Target::SpirvVulkan;
+    let target = poot_codegen::CodegenTarget::SpirvVulkan;
     let out = poot_codegen::artifact_path(&dir, name, target);
     let artifact = poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &out)
         .expect("compile SPIR-V");
@@ -60,7 +60,7 @@ fn f32_values(bytes: &[u8]) -> Vec<f32> {
 
 /// SC-004: a `VulkanDevice` buffer moves into `std::thread::spawn` and reads back there.
 ///
-/// Mutation: restore `Rc` for the buffer's shared owner (`DeviceBuffer::inner` and `DeviceOwner` handles
+/// Mutation: restore `Rc` for the buffer's shared owner (`VulkanBuffer::inner` and `DeviceOwner` handles
 /// in `poot-vulkan-runtime`); this file stops compiling with `` `Rc<DeviceBufferInner>` cannot be sent
 /// between threads safely `` (E0277), the row's required red signal (a soundness row is proven by the
 /// compiler, ADR-0090).
@@ -96,7 +96,7 @@ fn f32_buffer(
     device: &mut VulkanDevice,
     role: BufferRole,
     values: &[f32],
-) -> poot_vulkan_runtime::DeviceBuffer {
+) -> poot_vulkan_runtime::VulkanBuffer {
     let buffer = device
         .allocate(role, BufferStorage::f32(), values.len())
         .unwrap();
@@ -108,14 +108,14 @@ fn f32_buffer(
 fn record_add(
     device: &mut VulkanDevice,
     kernel: &VulkanKernel,
-    lhs: &poot_vulkan_runtime::DeviceBuffer,
-    rhs: &poot_vulkan_runtime::DeviceBuffer,
-    dst: &poot_vulkan_runtime::DeviceBuffer,
+    lhs: &poot_vulkan_runtime::VulkanBuffer,
+    rhs: &poot_vulkan_runtime::VulkanBuffer,
+    dst: &poot_vulkan_runtime::VulkanBuffer,
     n: usize,
 ) {
     let elems = n;
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel,
             inputs: &[
                 Arg {
@@ -143,7 +143,7 @@ fn record_add(
         .unwrap();
 }
 
-fn read_f32(device: &mut VulkanDevice, buffer: &poot_vulkan_runtime::DeviceBuffer) -> Vec<f32> {
+fn read_f32(device: &mut VulkanDevice, buffer: &poot_vulkan_runtime::VulkanBuffer) -> Vec<f32> {
     let mut bytes = vec![0u8; buffer.byte_len()];
     device.read(buffer, &mut bytes).unwrap();
     f32_values(&bytes)
@@ -153,8 +153,8 @@ fn read_f32(device: &mut VulkanDevice, buffer: &poot_vulkan_runtime::DeviceBuffe
 /// 4-element buffers told its operands hold 2 elements writes 2 outputs and leaves the rest of the output
 /// buffer as it was.
 ///
-/// Mutation: bind every argument's `buffer.elem_count()` in place of `Binding::elems` in
-/// `Context::record_dispatch`'s length block; the kernel writes all 4 outputs and the row goes red.
+/// Mutation: bind every argument's `buffer.elem_count()` in place of `VulkanKernelArg::elems` in
+/// `VulkanContext::record_dispatch`'s length block; the kernel writes all 4 outputs and the row goes red.
 #[test]
 fn dispatch_reads_the_argument_element_count_not_the_buffer_capacity() {
     let Some(mut device) = vulkan() else {
@@ -166,7 +166,7 @@ fn dispatch_reads_the_argument_element_count_not_the_buffer_capacity() {
     let out = f32_buffer(&mut device, BufferRole::Output, &[-1.0; 4]);
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[
                 Arg {
@@ -199,7 +199,7 @@ fn dispatch_reads_the_argument_element_count_not_the_buffer_capacity() {
 }
 
 /// POOT-1117: a `LaunchKind::Aie` dispatch handed to the Vulkan device is the typed refusal
-/// `RuntimeError::WrongKernelTarget` naming the AIE target, and the open step is still abortable.
+/// `VulkanError::WrongKernelTarget` naming the AIE target, and the open step is still abortable.
 ///
 /// Mutation: let `VulkanDevice::dispatch` accept `LaunchKind::Aie` (bind its arm to a fixture grid); `dispatch`
 /// returns `Ok` and the row goes red.
@@ -215,7 +215,7 @@ fn an_aie_launch_is_a_typed_refusal_on_vulkan() {
     let out = f32_buffer(&mut device, BufferRole::Output, &[0.0; 4]);
     device.begin().unwrap();
     let error = device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[
                 Arg {
@@ -247,7 +247,7 @@ fn an_aie_launch_is_a_typed_refusal_on_vulkan() {
             poot_vulkan_device::VulkanGpuError::Runtime(runtime)
                 if matches!(
                     **runtime,
-                    poot_vulkan_runtime::RuntimeError::WrongKernelTarget {
+                    poot_vulkan_runtime::VulkanError::WrongKernelTarget {
                         actual: TargetId::Aie(AieTargetId::Xdna2)
                     }
                 )
@@ -261,7 +261,7 @@ fn an_aie_launch_is_a_typed_refusal_on_vulkan() {
 /// and before the dispatch that reads its destination: `x + b` is copied into `y`, then `y + b` is
 /// computed, so the second result sees the copy.
 ///
-/// Mutation: drop the barrier `Context::record_copy` records before the copy (`barrier_before_command`);
+/// Mutation: drop the barrier `VulkanContext::record_copy` records before the copy (`barrier_before_command`);
 /// the copy can read the source before the add wrote it.
 #[test]
 fn a_copy_is_ordered_between_the_dispatches_around_it() {
@@ -355,7 +355,7 @@ fn a_long_recording_is_cut_into_several_submissions_and_replays_exactly() {
                 (&pong, &ping)
             };
             device
-                .dispatch(Dispatch {
+                .dispatch(DeviceDispatch {
                     kernel: &kernel,
                     inputs: &[
                         Arg {
@@ -446,7 +446,7 @@ fn a_kernel_assert_is_a_fault_raised_at_synchronize() {
     let out = f32_buffer(&mut device, BufferRole::Output, &[0.0; 4]);
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[
                 Arg {
@@ -564,7 +564,7 @@ fn the_vulkan_device_reports_live_free_memory_within_its_open_time_ceiling() {
 /// POOT-1205 SC-003: the engine refuses a dispatch whose asserted length exceeds its buffer by one element
 /// with the shared `DispatchError::ArgExceedsBuffer`, before this device is handed the dispatch.
 ///
-/// Mutation: remove the `check_arg_lengths` call in `Engine::walk` (`crates/poot-executor/src/engine.rs`);
+/// Mutation: remove the `check_arg_lengths` call in `Execution::walk` (`crates/poot-executor/src/engine/execution/transaction.rs`);
 /// the device records the dispatch and the step no longer fails, so this row goes red.
 #[test]
 fn an_over_length_dispatch_is_refused_by_the_engine_on_vulkan() {
@@ -595,7 +595,7 @@ const FENCE_WAIT_BOUND: std::time::Duration = std::time::Duration::from_millis(1
 fn a_real_fence_wait_past_its_bound_times_out_and_poisons() {
     let Some(mut device) = open_or_skip(
         DeviceBackend::Vulkan,
-        VulkanDevice::new_with_options(poot_vulkan_runtime::ContextOptions {
+        VulkanDevice::new_with_options(poot_vulkan_runtime::VulkanContextOptions {
             wait_timeout: FENCE_WAIT_BOUND,
         }),
     ) else {
@@ -611,7 +611,7 @@ fn a_real_fence_wait_past_its_bound_times_out_and_poisons() {
         .unwrap();
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &iterations,
@@ -638,7 +638,7 @@ fn a_real_fence_wait_past_its_bound_times_out_and_poisons() {
         matches!(
             &timed_out,
             Err(VulkanGpuError::Runtime(error))
-                if matches!(**error, poot_vulkan_runtime::RuntimeError::WaitTimeout { .. })
+                if matches!(**error, poot_vulkan_runtime::VulkanError::WaitTimeout { .. })
         ),
         "got {timed_out:?} after {elapsed:?}"
     );
@@ -651,14 +651,14 @@ fn a_real_fence_wait_past_its_bound_times_out_and_poisons() {
         matches!(
             &refused,
             Err(VulkanGpuError::Runtime(error))
-                if matches!(**error, poot_vulkan_runtime::RuntimeError::Poisoned { .. })
+                if matches!(**error, poot_vulkan_runtime::VulkanError::Poisoned { .. })
         ),
         "got {refused:?}"
     );
 }
 
 /// A one-element `u32` input buffer holding `value`.
-fn u32_scalar_buffer(device: &mut VulkanDevice, value: u32) -> poot_vulkan_runtime::DeviceBuffer {
+fn u32_scalar_buffer(device: &mut VulkanDevice, value: u32) -> poot_vulkan_runtime::VulkanBuffer {
     let buffer = device
         .allocate(BufferRole::Input, BufferStorage::i32(), 1)
         .unwrap();
@@ -668,7 +668,7 @@ fn u32_scalar_buffer(device: &mut VulkanDevice, value: u32) -> poot_vulkan_runti
 
 /// POOT-1450: an untyped arena slot reaches a kernel only through a typed view its bytes admit, on raw Vulkan
 /// (`poot_executor_parity::view_probe`). Mutations: `BufferStorage::view_elems` admits any view of a typed buffer;
-/// drop its whole-elements check; `DeviceBuffer::view` keeps the allocation's storage.
+/// drop its whole-elements check; `VulkanBuffer::view` keeps the allocation's storage.
 #[test]
 fn an_arena_slot_is_bound_only_through_a_view_it_admits_on_vulkan() {
     let Some(mut device) = vulkan() else {
@@ -703,7 +703,7 @@ fn float_ne_is_ieee_on_nan_on_vulkan() {
 }
 
 /// POOT-1566 W1 on raw Vulkan: an argument bound 256 bytes into its buffer reads from there (SC-e), and a binding off
-/// `minStorageBufferOffsetAlignment` is refused as `RuntimeError::MisalignedBinding` (SC-f). Mutation: write
+/// `minStorageBufferOffsetAlignment` is refused as `VulkanError::MisalignedBinding` (SC-f). Mutation: write
 /// `.offset(0)` in the descriptor of `record_dispatch` (the first row reads from the base and goes red); drop the
 /// alignment check (the second row records an invalid descriptor).
 #[test]
@@ -726,7 +726,7 @@ fn an_offset_binding_is_read_from_its_offset_and_a_misaligned_one_is_refused_on_
         matches!(
             &refused,
             poot_vulkan_device::VulkanGpuError::Runtime(error)
-                if matches!(**error, poot_vulkan_runtime::RuntimeError::MisalignedBinding { .. })
+                if matches!(**error, poot_vulkan_runtime::VulkanError::MisalignedBinding { .. })
         ),
         "got {refused:?}"
     );

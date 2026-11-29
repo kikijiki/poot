@@ -29,7 +29,7 @@ use std::fmt;
 
 use content::{BlockContentCheck, ContentCheck};
 use decode::DecodeError;
-use format::{Axis, GroupMap, Storage, WeightFormat};
+use format::{Axis, GroupMap, OperandStorage, WeightFormat};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use binding::{PackedComponentRef, PackedStack, PackedStackComponentRef, packed_source_words};
@@ -53,9 +53,9 @@ pub enum LogicalAxis {
 /// descriptor's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceRole {
-    /// The one buffer of a block format ([`format::Storage::Blocks`]).
+    /// The one buffer of a block format ([`format::OperandStorage::Blocks`]).
     Blocks,
-    /// One safetensors tensor of a planar format ([`format::Storage::Planar`]).
+    /// One safetensors tensor of a planar format ([`format::OperandStorage::Planar`]).
     Planar(PlanarRole),
 }
 
@@ -295,7 +295,7 @@ impl PackedWeight {
             });
         }
         let descriptor = format.descriptor();
-        if let Storage::Blocks(layout) = descriptor.storage
+        if let OperandStorage::Blocks(layout) = descriptor.storage
             && !k.is_multiple_of(layout.values)
         {
             return Err(PackedWeightError::PartialBlock {
@@ -328,8 +328,8 @@ impl PackedWeight {
     /// This weight's source tensors, in the descriptor's order.
     pub fn sources(self) -> Vec<SourceRole> {
         match self.format.descriptor().storage {
-            Storage::Blocks(_) => vec![SourceRole::Blocks],
-            Storage::Planar(layout) => layout
+            OperandStorage::Blocks(_) => vec![SourceRole::Blocks],
+            OperandStorage::Planar(layout) => layout
                 .operands
                 .iter()
                 .map(|operand| SourceRole::Planar(operand.role))
@@ -341,7 +341,7 @@ impl PackedWeight {
         let descriptor = self.format.descriptor();
         match role {
             SourceRole::Blocks => {
-                let Storage::Blocks(layout) = descriptor.storage else {
+                let OperandStorage::Blocks(layout) = descriptor.storage else {
                     return Err(DecodeError::WrongStorage {
                         format: self.format,
                     });
@@ -508,8 +508,8 @@ impl PackedPayload {
     ) -> Result<Self, PackedWeightError> {
         let ordered = Self::bind_sources(weight, sources)?;
         let content = match weight.format().descriptor().storage {
-            Storage::Blocks(_) => Content::Deferred,
-            Storage::Planar(_) => {
+            OperandStorage::Blocks(_) => Content::Deferred,
+            OperandStorage::Planar(_) => {
                 validate_content(weight, &ordered)?;
                 Content::Checked
             }
@@ -697,7 +697,7 @@ impl PackedPayload {
             return Err(PackedWeightError::RowOutOfRange { row: 0, rows: 0 });
         };
         let format = first.format();
-        if !matches!(format.descriptor().storage, Storage::Blocks(_)) {
+        if !matches!(format.descriptor().storage, OperandStorage::Blocks(_)) {
             return Err(PackedWeightError::RowGatherStorage { format });
         }
         if let Some(other) = parts
@@ -797,7 +797,7 @@ fn validate_content(
                 });
             }
         }
-        (ContentCheck::Planar(checks), Storage::Planar(layout)) => {
+        (ContentCheck::Planar(checks), OperandStorage::Planar(layout)) => {
             for (operand, check) in layout.operands.iter().zip(checks) {
                 let role = SourceRole::Planar(operand.role);
                 let bytes = source_bytes(role);
@@ -846,7 +846,7 @@ fn validate_adjacent_k_padding(
     sources: &[PayloadSource],
 ) -> Result<(), PackedWeightError> {
     let descriptor = weight.format().descriptor();
-    let Storage::Planar(layout) = descriptor.storage else {
+    let OperandStorage::Planar(layout) = descriptor.storage else {
         return Ok(());
     };
     let Some(codes) = layout

@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use poot_codegen::emit_llvm_ir;
-use poot_codegen::{Target, compile, compile_kernel};
+use poot_codegen::{CodegenTarget, compile, compile_kernel};
 use poot_kernel_ir::test_support::{wg_sum, workgroup_fence_spin_wait};
 use poot_kernel_ir::{
     BasicBlock, BinOp, Body, LocalDecl, MathOp, MemoryOrdering, MemoryScope, Statement, Terminator,
@@ -13,7 +13,7 @@ use poot_kernel_ir::{
 use poot_kernelgen as kg;
 use poot_target::Backend;
 use poot_target::BufferStorage;
-use poot_wgpu_runtime::{Context, KernelBuffer};
+use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
 #[path = "support/attention.rs"]
 mod attention;
@@ -22,7 +22,11 @@ mod attention;
 fn movement(name: &str, out_shape: Vec<usize>, op: kg::MovementOp) -> Body {
     kg::movement_body(
         name,
-        &kg::MovementSpec::new(kg::Storage::Elements { carrier: Ty::F32 }, out_shape, op),
+        &kg::MovementSpec::new(
+            kg::LaneStorage::Elements { carrier: Ty::F32 },
+            out_shape,
+            op,
+        ),
         None,
     )
     .expect("a valid movement request")
@@ -48,7 +52,7 @@ fn one_step(
         leaf_shapes,
         &kg::FusedKernel {
             leaf_tys: vec![kg::LeafTy::F32; leaf_shapes.len()],
-            steps: vec![kg::FusedStep { op, inputs }],
+            steps: vec![kg::ScalarStep { op, inputs }],
             output: kg::FusedInput::Step(kg::StepId::new(0)),
         },
     )
@@ -75,7 +79,7 @@ fn binary_broadcast(
 fn spv(body: &Body, name: &str) -> poot_codegen::CompiledKernel {
     let dir: PathBuf = std::env::temp_dir().join("poot-kernelgen-test").join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, name, Target::SpirvVulkan);
+    let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
     let artifact = compile_kernel(body, Backend::SpirvVulkan, &out).expect("compile");
     poot_codegen::kernel_handle(body, &artifact).unwrap()
 }
@@ -96,8 +100,8 @@ fn ptx(body: &Body, name: &str) -> String {
         .join("poot-kernelgen-test")
         .join(format!("{name}_ptx"));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, name, Target::Nvptx);
-    compile(body, Target::Nvptx, &out).expect("compile to NVPTX");
+    let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::Nvptx);
+    compile(body, CodegenTarget::Nvptx, &out).expect("compile to NVPTX");
     std::fs::read_to_string(&out).unwrap()
 }
 
@@ -125,7 +129,7 @@ fn attention_spec(
         lk,
         dk: d,
         dv: d,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         score: kg::ScoreTransform::Scale {
             scale_bits: 0.5f32.to_bits(),
         },
@@ -235,10 +239,10 @@ fn synthesized_kernels_compile_to_valid_ptx() {
     );
 }
 
-fn ctx() -> Option<Context> {
+fn ctx() -> Option<WgpuContext> {
     poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        WgpuContext::new(),
     )
 }
 
@@ -311,7 +315,7 @@ fn fence_validates_as_spirv_both_scopes() {
             "{name}: compile must produce non-empty SPIR-V"
         );
         let dir = std::env::temp_dir().join("poot-kernelgen-test").join(name);
-        let spv_path = poot_codegen::artifact_path(&dir, name, Target::SpirvVulkan);
+        let spv_path = poot_codegen::artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
         if which("spirv-val") {
             let v = std::process::Command::new("spirv-val")
                 .arg("--target-env")
@@ -388,7 +392,7 @@ fn fence_rejects_on_aiecore() {
             terminator: Terminator::Return,
         };
         let body = Body::new("fence_only", 0, locals, vec![bb0]);
-        let err = emit_llvm_ir(&body, Target::AieCore).expect_err(
+        let err = emit_llvm_ir(&body, CodegenTarget::AieCore).expect_err(
             "{name}-scope Fence on AieCore must be a named rejection, not a silently-accepted emit",
         );
         assert!(
@@ -511,7 +515,7 @@ fn dyn_update_slice_writes_slot() {
 fn fused_unary(name: &str, op: kg::FusedScalarOp, n: usize) -> Body {
     let k = kg::FusedKernel {
         leaf_tys: vec![kg::LeafTy::F32; 1],
-        steps: vec![kg::FusedStep {
+        steps: vec![kg::ScalarStep {
             op,
             inputs: vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
         }],
@@ -520,7 +524,7 @@ fn fused_unary(name: &str, op: kg::FusedScalarOp, n: usize) -> Body {
     kg::fused(name, &[n], &[&[n]], &k).expect("fused precondition")
 }
 
-fn run_unary(body: &Body, name: &str, ctx: &Context, x: &[f32]) -> Vec<f32> {
+fn run_unary(body: &Body, name: &str, ctx: &WgpuContext, x: &[f32]) -> Vec<f32> {
     let s = spv(body, name);
     let mut bufs = [
         KernelBuffer::read_only_f32(x),
@@ -679,7 +683,8 @@ fn bias_epilogue(out_shape: &[usize], bias_shape: &[usize]) -> kg::Epilogue {
             storage: None,
         }],
         steps: vec![kg::EpilogueStep {
-            op: kg::FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add),
+            op: kg::FloatOp::new(kg::FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add))
+                .expect("an f32 op"),
             inputs: vec![kg::EpilogueInput::Head, kg::EpilogueInput::Leaf(0)],
         }],
         output: kg::EpilogueInput::Step(0),
@@ -787,7 +792,7 @@ fn indexed_kernel(
     schedule: kg::Schedule,
     (m, k, n, experts): (usize, usize, usize, usize),
     name: &str,
-) -> (poot_codegen::CompiledKernel, kg::Launch, [u32; 3]) {
+) -> (poot_codegen::CompiledKernel, kg::KernelLaunch, [u32; 3]) {
     let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
     let limits = kg::BodyLimits {
         max_instructions: std::num::NonZeroUsize::new(1 << 20).unwrap(),
@@ -830,8 +835,8 @@ fn indexed_kernel(
 
 /// Run the indexed kernel and return its `[M, N]` output.
 fn run_indexed(
-    ctx: &Context,
-    (kernel, launch, workgroup): &(poot_codegen::CompiledKernel, kg::Launch, [u32; 3]),
+    ctx: &WgpuContext,
+    (kernel, launch, workgroup): &(poot_codegen::CompiledKernel, kg::KernelLaunch, [u32; 3]),
     (x, w, ids): (&[f32], &[f32], &[i32]),
     out_len: usize,
 ) -> Vec<f32> {
@@ -1086,21 +1091,21 @@ fn fused_chain_with_broadcast_and_literal() {
     let k = kg::FusedKernel {
         leaf_tys: vec![kg::LeafTy::F32; 3],
         steps: vec![
-            kg::FusedStep {
+            kg::ScalarStep {
                 op: kg::FusedScalarOp::Binary(BinOp::Add),
                 inputs: vec![
                     kg::FusedInput::Leaf(kg::LeafId::new(0)),
                     kg::FusedInput::Leaf(kg::LeafId::new(1)),
                 ],
             },
-            kg::FusedStep {
+            kg::ScalarStep {
                 op: kg::FusedScalarOp::Binary(BinOp::Mul),
                 inputs: vec![
                     kg::FusedInput::Step(kg::StepId::new(0)),
                     kg::FusedInput::Leaf(kg::LeafId::new(2)),
                 ],
             },
-            kg::FusedStep {
+            kg::ScalarStep {
                 op: kg::FusedScalarOp::Binary(BinOp::Add),
                 inputs: vec![
                     kg::FusedInput::Step(kg::StepId::new(1)),
@@ -1132,7 +1137,7 @@ fn fused_swiglu_chain() {
     // swiglu = silu(gate) * up as one fused kernel of primitive steps: silu = x / (1 + exp(-x)).
     let Some(ctx) = ctx() else { return };
     use kg::{FusedInput::*, FusedScalarOp as Op};
-    let step = |op, inputs: Vec<kg::FusedInput>| kg::FusedStep { op, inputs };
+    let step = |op, inputs: Vec<kg::FusedInput>| kg::ScalarStep { op, inputs };
     let k = kg::FusedKernel {
         leaf_tys: vec![kg::LeafTy::F32; 2],
         steps: vec![
@@ -1295,11 +1300,13 @@ fn dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain() {
                     .collect(),
                 steps: vec![
                     kg::EpilogueStep {
-                        op: kg::FusedScalarOp::Binary(BinOp::Add),
+                        op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Add))
+                            .expect("an f32 op"),
                         inputs: vec![kg::EpilogueInput::Head, kg::EpilogueInput::Leaf(0)],
                     },
                     kg::EpilogueStep {
-                        op: kg::FusedScalarOp::Binary(BinOp::Add),
+                        op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Add))
+                            .expect("an f32 op"),
                         inputs: vec![kg::EpilogueInput::Step(0), kg::EpilogueInput::Leaf(1)],
                     },
                 ],
@@ -1414,11 +1421,11 @@ fn batched_dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain() {
             .collect(),
         steps: vec![
             kg::EpilogueStep {
-                op: kg::FusedScalarOp::Binary(BinOp::Add),
+                op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Add)).expect("an f32 op"),
                 inputs: vec![kg::EpilogueInput::Head, kg::EpilogueInput::Leaf(0)],
             },
             kg::EpilogueStep {
-                op: kg::FusedScalarOp::Binary(BinOp::Add),
+                op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Add)).expect("an f32 op"),
                 inputs: vec![kg::EpilogueInput::Step(0), kg::EpilogueInput::Leaf(1)],
             },
         ],
@@ -1468,7 +1475,7 @@ fn dense_tiled_validates_and_matches_cpu_matmul() {
         let dir = std::env::temp_dir()
             .join("poot-kernelgen-test")
             .join("dense_tiled");
-        let spv_path = poot_codegen::artifact_path(&dir, "dense_tiled", Target::SpirvVulkan);
+        let spv_path = poot_codegen::artifact_path(&dir, "dense_tiled", CodegenTarget::SpirvVulkan);
         if which("spirv-val") {
             let v = std::process::Command::new("spirv-val")
                 .arg(&spv_path)
@@ -1528,7 +1535,7 @@ fn run_attention(
 ) -> Option<Vec<f32>> {
     let s_bytes = spv(&generated.body, name);
     let dir = std::env::temp_dir().join("poot-kernelgen-test").join(name);
-    let spv_path = poot_codegen::artifact_path(&dir, name, Target::SpirvVulkan);
+    let spv_path = poot_codegen::artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
     if which("spirv-val") {
         let v = std::process::Command::new("spirv-val")
             .arg(&spv_path)
@@ -1655,7 +1662,7 @@ fn attn_scores_v_gemv_lds_matches_naive_batched_matmul() {
     let dir = std::env::temp_dir()
         .join("poot-kernelgen-test")
         .join("attn_scores_v");
-    let spv_path = poot_codegen::artifact_path(&dir, "attn_scores_v", Target::SpirvVulkan);
+    let spv_path = poot_codegen::artifact_path(&dir, "attn_scores_v", CodegenTarget::SpirvVulkan);
     if which("spirv-val") {
         let v = std::process::Command::new("spirv-val")
             .arg(&spv_path)
@@ -1926,8 +1933,8 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
     let mut failures: Vec<String> = Vec::new();
     let mut passed: Vec<&str> = Vec::new();
     for (label, body) in &kernels {
-        let out = poot_codegen::artifact_path(&dir, label, Target::SpirvVulkan);
-        if let Err(e) = compile(body, Target::SpirvVulkan, &out) {
+        let out = poot_codegen::artifact_path(&dir, label, CodegenTarget::SpirvVulkan);
+        if let Err(e) = compile(body, CodegenTarget::SpirvVulkan, &out) {
             failures.push(format!("{label}: FAILED TO COMPILE to SPIR-V: {e}"));
             continue;
         }
@@ -1951,8 +1958,8 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
     // a silent flip to Ok(..) would mean SPIR-V started emitting bf16 without Vulkan bf16 support.
     let mut nvptx_only_confirmed: Vec<&str> = Vec::new();
     for (label, body) in &nvptx_only_kernels {
-        let out = poot_codegen::artifact_path(&dir, label, Target::SpirvVulkan);
-        match compile(body, Target::SpirvVulkan, &out) {
+        let out = poot_codegen::artifact_path(&dir, label, CodegenTarget::SpirvVulkan);
+        match compile(body, CodegenTarget::SpirvVulkan, &out) {
             Err(e) if format!("{e}").contains("NVPTX-only") => nvptx_only_confirmed.push(label),
             Err(e) => failures.push(format!(
                 "{label}: rejected compile to SpirvVulkan, but NOT for the expected bf16/NVPTX-only \
@@ -2010,19 +2017,19 @@ fn chain_epilogue(dt: Ty, out_shape: &[usize]) -> kg::Epilogue {
             .collect(),
         steps: vec![
             kg::EpilogueStep {
-                op: kg::FusedScalarOp::Binary(BinOp::Add),
+                op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Add)).expect("an f32 op"),
                 inputs: vec![kg::EpilogueInput::Head, kg::EpilogueInput::Leaf(0)],
             },
             kg::EpilogueStep {
-                op: kg::FusedScalarOp::Tanh,
+                op: kg::FloatOp::new(kg::FusedScalarOp::Tanh).expect("an f32 op"),
                 inputs: vec![kg::EpilogueInput::Step(0)],
             },
             kg::EpilogueStep {
-                op: kg::FusedScalarOp::Binary(BinOp::Mul),
+                op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Mul)).expect("an f32 op"),
                 inputs: vec![kg::EpilogueInput::Step(1), kg::EpilogueInput::Lit(0.5)],
             },
             kg::EpilogueStep {
-                op: kg::FusedScalarOp::Binary(BinOp::Add),
+                op: kg::FloatOp::new(kg::FusedScalarOp::Binary(BinOp::Add)).expect("an f32 op"),
                 inputs: vec![kg::EpilogueInput::Step(2), kg::EpilogueInput::Leaf(1)],
             },
         ],

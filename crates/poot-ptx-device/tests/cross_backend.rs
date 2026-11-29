@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::ValueId;
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::{attention_masked, attention_prefill};
 use poot_graph_ir::types::TensorType;
 use poot_graph_plan::test_support::gpu_caps;
@@ -128,7 +128,7 @@ fn elementwise_add_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -158,7 +158,7 @@ fn elementwise_mul_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Mul, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -187,7 +187,7 @@ fn elementwise_neg_ptx_matches_cpu() {
     let n = 32usize;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
-    let out = b.unary(UnOp::Neg, x).unwrap();
+    let out = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     let xi = x.id();
     let g = b.finish(out).unwrap();
 
@@ -306,7 +306,7 @@ fn reduce_max_last_axis_ptx_matches_cpu() {
 
 // ── Reduce: non-power-of-2, wide, real-magnitude ────────────────────────
 //
-// Covers non-power-of-2 reduce (the earlier PTX "non_power_of_2" test exercised BinOp::Add, not Reduce) and
+// Covers non-power-of-2 reduce (the earlier PTX "non_power_of_2" test exercised ElementwiseBinOp::Add, not Reduce) and
 // real hidden-dim magnitudes (earlier reduce tests used tiny [-1, 1] data). Widths 33, 896 and 1536 are
 // non-powers-of-2 matching real transformer hidden dims.
 
@@ -495,7 +495,7 @@ fn non_power_of_2_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -526,7 +526,7 @@ fn single_element_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![1])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![1])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -558,7 +558,7 @@ fn large_elementwise_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Mul, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -629,7 +629,7 @@ fn matmul_bias_ptx_matches_cpu() {
     let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![n])).unwrap();
     let mm = b.matmul(a, w).unwrap();
-    let out = b.binary(BinOp::Add, mm, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, mm, bias).unwrap();
     let (ai, wi, bi) = (a.id(), w.id(), bias.id());
     let g = b.finish(out).unwrap();
     let inputs = make_inputs(&[
@@ -663,7 +663,7 @@ fn broadcast_binary_ptx_matches_cpu() {
         .constant("a", TensorType::f32(vec![batch, rows, cols]))
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![cols])).unwrap();
-    let out = b.binary(BinOp::Add, a, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let (ai, bi) = (a.id(), bias.id());
     let g = b.finish(out).unwrap();
     let inputs = make_inputs(&[
@@ -723,8 +723,8 @@ fn elementwise_sub_div_ptx_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let sub = b.binary(BinOp::Sub, a, c).unwrap();
-    let out = b.binary(BinOp::Div, sub, c).unwrap();
+    let sub = b.binary(ElementwiseBinOp::Sub, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Div, sub, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
     let mut cd = fill(802, n);
@@ -746,7 +746,7 @@ fn elementwise_sub_div_ptx_matches_cpu() {
     );
 }
 
-fn unary_ptx_case(op: UnOp, xd: Vec<f32>, label: &str) {
+fn unary_ptx_case(op: ElementwiseUnOp, xd: Vec<f32>, label: &str) {
     let mut ptx = match try_ptx() {
         Some(g) => g,
         None => return,
@@ -806,15 +806,15 @@ fn assert_transcendental_tier2(got: &[f32], cpu: &[f32], label: &str, saturates_
 /// oracle, and `tanh(+-100)` exactly `+-1`.
 #[test]
 fn unary_tanh_ptx_matches_cpu() {
-    unary_transcendental_ptx(UnOp::Tanh, "ptx_tanh");
+    unary_transcendental_ptx(ElementwiseUnOp::Tanh, "ptx_tanh");
 }
 
 #[test]
 fn unary_erf_ptx_matches_cpu() {
-    unary_transcendental_ptx(UnOp::Erf, "ptx_erf");
+    unary_transcendental_ptx(ElementwiseUnOp::Erf, "ptx_erf");
 }
 
-fn unary_transcendental_ptx(op: UnOp, label: &str) {
+fn unary_transcendental_ptx(op: ElementwiseUnOp, label: &str) {
     let mut ptx = match try_ptx() {
         Some(g) => g,
         None => return,
@@ -837,18 +837,26 @@ fn unary_transcendental_ptx(op: UnOp, label: &str) {
 
 #[test]
 fn unary_exp_ptx_matches_cpu() {
-    unary_ptx_case(UnOp::Exp, vec![0.0f32, 0.5, 1.0, -1.0], "ptx_exp");
+    unary_ptx_case(
+        ElementwiseUnOp::Exp,
+        vec![0.0f32, 0.5, 1.0, -1.0],
+        "ptx_exp",
+    );
 }
 
 #[test]
 fn unary_sqrt_ptx_matches_cpu() {
-    unary_ptx_case(UnOp::Sqrt, vec![1.0f32, 4.0, 9.0, 0.25], "ptx_sqrt");
+    unary_ptx_case(
+        ElementwiseUnOp::Sqrt,
+        vec![1.0f32, 4.0, 9.0, 0.25],
+        "ptx_sqrt",
+    );
 }
 
 #[test]
 fn unary_log_ptx_matches_cpu() {
     unary_ptx_case(
-        UnOp::Log,
+        ElementwiseUnOp::Log,
         vec![1.0f32, std::f32::consts::E, 7.389056, 0.5],
         "ptx_log",
     );
@@ -1297,8 +1305,8 @@ fn a_dense_tiled_epilogue_matches_the_oracle_on_ptx() {
             let head = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
             let out = b
                 .binary(
-                    BinOp::Add,
-                    b.binary(BinOp::Add, head, bias).unwrap(),
+                    ElementwiseBinOp::Add,
+                    b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
                     residual,
                 )
                 .unwrap();
@@ -1389,8 +1397,8 @@ fn a_tiled_matmul_epilogue_matches_the_oracle_on_ptx() {
         let head = b.matmul(x, w).unwrap();
         let out = b
             .binary(
-                BinOp::Add,
-                b.binary(BinOp::Add, head, bias).unwrap(),
+                ElementwiseBinOp::Add,
+                b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
                 residual,
             )
             .unwrap();

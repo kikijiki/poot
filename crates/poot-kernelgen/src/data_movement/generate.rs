@@ -6,7 +6,7 @@
 use poot_kernel_ir::{BinOp, Body, Local, LocalDecl, Operand, Place, Rvalue, Ty};
 
 use super::builder::Cfg;
-use super::spec::{MovementOp, MovementRead, MovementSpec, Storage, UpdateIndex, rows_of};
+use super::spec::{LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, rows_of};
 use crate::KernelGenError;
 use crate::emit::{c32, copy, cu};
 use crate::helpers::{elem, ld, local, row_major_strides, slice_dtype};
@@ -174,11 +174,11 @@ pub fn movement_body(
                     index,
                 };
                 match storage {
-                    Storage::Elements { .. } => {
+                    LaneStorage::Elements { .. } => {
                         let value = source.value(cfg, unit);
                         cfg.assign(elem(out.param, unit), Rvalue::Use(copy(value)));
                     }
-                    Storage::PackedRows { lane_bits } => {
+                    LaneStorage::PackedRows { lane_bits } => {
                         write_packed_word(cfg, &out, unit, *lane_bits, |cfg, flat| {
                             source.value(cfg, flat)
                         });
@@ -396,7 +396,7 @@ fn update_start(cfg: &mut Cfg, update_index: &UpdateIndex, index: Option<Local>)
 /// copied into it and nothing else of the output is read or written.
 struct Window<'a> {
     spec: &'a MovementSpec,
-    storage: &'a Storage,
+    storage: &'a LaneStorage,
     out: &'a Buf,
     update: &'a Buf,
     axis: usize,
@@ -441,7 +441,7 @@ impl Window<'_> {
         extent: usize,
         span: usize,
     ) {
-        let Storage::PackedRows { lane_bits } = *self.storage else {
+        let LaneStorage::PackedRows { lane_bits } = *self.storage else {
             unreachable!("only packed lanes share a word along the row axis")
         };
         let lanes = self.storage.lanes();
@@ -580,13 +580,13 @@ fn read_index(cfg: &mut Cfg, buffer: Local, position: Local) -> Local {
 
 /// The bits of logical element `flat` of `buf`: its buffer element for element storage, the lane's value
 /// in the low bits of a `u32` for packed rows (the row's padding is never read).
-pub(crate) fn read_lane(cfg: &mut Cfg, storage: &Storage, buf: &Buf, flat: Local) -> Local {
+pub(crate) fn read_lane(cfg: &mut Cfg, storage: &LaneStorage, buf: &Buf, flat: Local) -> Local {
     match storage {
-        Storage::Elements { carrier } => cfg.let_(
+        LaneStorage::Elements { carrier } => cfg.let_(
             carrier.clone(),
             Rvalue::Use(Operand::Copy(elem(buf.param, flat))),
         ),
-        Storage::PackedRows { lane_bits } => {
+        LaneStorage::PackedRows { lane_bits } => {
             let lanes = storage.lanes();
             let (_, row_len) = rows_of(&buf.shape);
             let words_per_row = row_len.div_ceil(lanes);

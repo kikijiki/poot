@@ -1,4 +1,4 @@
-use crate::{Context, DeviceBuffer, RuntimeError};
+use crate::{WgpuBuffer, WgpuContext, WgpuError};
 use poot_runtime_common::BufferRole;
 use poot_runtime_common::checked_byte_range;
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ impl MapSet {
     }
 
     /// The first failed map, as a typed error; a map whose callback never ran is a failure too.
-    pub(crate) fn check(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn check(&self) -> Result<(), WgpuError> {
         for result in &self.results {
             match result
                 .lock()
@@ -36,15 +36,15 @@ impl MapSet {
                 .take()
             {
                 Some(Ok(())) => {}
-                Some(Err(error)) => return Err(RuntimeError::MapFailed(error)),
-                None => return Err(RuntimeError::MapNotCompleted),
+                Some(Err(error)) => return Err(WgpuError::MapFailed(error)),
+                None => return Err(WgpuError::MapNotCompleted),
             }
         }
         Ok(())
     }
 }
 
-impl Context {
+impl WgpuContext {
     /// Read a device buffer back to host f32 (staging copy).
     ///
     /// Card 531c: this is the resident/cached path's step boundary in practice - the
@@ -52,7 +52,7 @@ impl Context {
     /// [`crate::pipeline::PendingFault`] staged since the last such flush, in the same submission as its
     /// own copy (no extra `queue.submit` or `poll`).
     #[cfg(any(test, feature = "test-support"))]
-    pub fn download_f32(&self, b: &DeviceBuffer) -> Result<Vec<f32>, RuntimeError> {
+    pub fn download_f32(&self, b: &WgpuBuffer) -> Result<Vec<f32>, WgpuError> {
         self.readbacks.set(self.readbacks.get() + 1);
         self.readback_staging_allocs
             .set(self.readback_staging_allocs.get() + 1);
@@ -108,12 +108,12 @@ impl Context {
     /// back into `out`.
     ///
     /// Card 547a: `out` longer than `b`'s byte capacity is refused with the typed
-    /// [`RuntimeError::RangeOutOfBounds`]/[`RuntimeError::RangeOverflow`] (mirroring
+    /// [`WgpuError::RangeOutOfBounds`]/[`WgpuError::RangeOverflow`] (mirroring
     /// [`Self::write_with`]'s own `checked_byte_range` call), and the device-side copy is capped at
     /// `b`'s own padded byte capacity - never past it, even though both are already multiples of 4 by
     /// construction (`alloc_storage` pads the same way), so a future allocator that pads differently
     /// cannot reopen the overrun this closes.
-    pub fn read_bytes(&self, b: &DeviceBuffer, out: &mut [u8]) -> Result<(), RuntimeError> {
+    pub fn read_bytes(&self, b: &WgpuBuffer, out: &mut [u8]) -> Result<(), WgpuError> {
         checked_byte_range("read_bytes", b, 0, out.len())?;
         self.readbacks.set(self.readbacks.get() + 1);
         self.readback_staging_allocs
@@ -162,7 +162,7 @@ impl Context {
     /// Wait for submitted work and raise any staged kernel-assert fault (Card 531c, Card 546a
     /// S46-11): the `Device::synchronize` seam that reads no data back, unlike every other fault
     /// check here which rides a real readback's submission.
-    pub fn flush_faults_and_wait(&self) -> Result<(), RuntimeError> {
+    pub fn flush_faults_and_wait(&self) -> Result<(), WgpuError> {
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -183,22 +183,22 @@ impl Context {
 
     /// The number of bytes a copy of `src` from byte `src_offset` into all of `dst` moves: the allocation of
     /// `dst`, which is its elements rounded up to whole 4-byte words (`alloc_storage`), so a buffer of an odd
-    /// number of bytes (3 bf16 values) copies whole. Refused with [`RuntimeError::CopyWindow`] when
+    /// number of bytes (3 bf16 values) copies whole. Refused with [`WgpuError::CopyWindow`] when
     /// `src_offset` is not a whole word (`copy_buffer_to_buffer` takes word offsets) or the window ends past the
     /// allocation of `src`.
     pub fn copy_bytes(
         &self,
-        dst: &DeviceBuffer,
-        src: &DeviceBuffer,
+        dst: &WgpuBuffer,
+        src: &WgpuBuffer,
         src_offset: u64,
-    ) -> Result<u64, RuntimeError> {
-        let bytes = |buffer: &DeviceBuffer| {
+    ) -> Result<u64, WgpuError> {
+        let bytes = |buffer: &WgpuBuffer| {
             (buffer.elem_count as u64 * buffer.storage.element().byte_width() as u64)
                 .next_multiple_of(4)
         };
         let (dst_bytes, src_bytes) = (bytes(dst), bytes(src));
         if !src_offset.is_multiple_of(4) || src_offset.saturating_add(dst_bytes) > src_bytes {
-            return Err(RuntimeError::CopyWindow {
+            return Err(WgpuError::CopyWindow {
                 dst: dst_bytes,
                 src: src_bytes,
                 src_offset,
@@ -215,10 +215,10 @@ impl Context {
     /// no allocation.
     pub fn copy_words_into(
         &self,
-        dst: &DeviceBuffer,
-        src: &DeviceBuffer,
+        dst: &WgpuBuffer,
+        src: &WgpuBuffer,
         src_offset: u64,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), WgpuError> {
         let bytes = self.copy_bytes(dst, src, src_offset)?;
         if bytes == 0 {
             return Ok(());
@@ -240,7 +240,7 @@ pub(crate) mod test_only {
     use super::*;
     use crate::buffer::test_only::{BufferSegment, segment_byte_layout};
 
-    impl Context {
+    impl WgpuContext {
         /// Read the leading lanes of several device buffers back as one concatenated host word vector.
         ///
         /// All segments are copied into one staging buffer by one command encoder, mapped once, and counted
@@ -263,7 +263,7 @@ pub(crate) mod test_only {
         pub(crate) fn download_segments_u32(
             &self,
             segments: &[BufferSegment<'_>],
-        ) -> Result<Vec<u32>, RuntimeError> {
+        ) -> Result<Vec<u32>, WgpuError> {
             let (offsets, size) = segment_byte_layout(
                 segments
                     .iter()

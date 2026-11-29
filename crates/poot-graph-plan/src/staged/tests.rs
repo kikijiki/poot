@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::{
-    BinOp, Builder, Graph, Scalar, Slot, SlotKey, StateRole, Storage, TensorType, UnOp,
-    ValidationId, ValueId,
+    Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, Scalar, Slot, SlotKey, StateRole, Storage,
+    TensorType, ValidationId, ValueId,
 };
 use poot_target::Backend;
 use poot_tensor::{DType, HostTensor};
@@ -84,35 +84,35 @@ fn export_fixture() -> Graph {
     let (k0_in, k0_out);
     {
         let _layer = b.layer_scope(0);
-        a = b.binary(BinOp::Mul, x, w).unwrap();
-        a2 = b.binary(BinOp::Mul, x, w).unwrap();
-        c = b.binary(BinOp::Add, a, v).unwrap();
-        d = b.binary(BinOp::Sub, a, v).unwrap();
+        a = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+        a2 = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+        c = b.binary(ElementwiseBinOp::Add, a, v).unwrap();
+        d = b.binary(ElementwiseBinOp::Sub, a, v).unwrap();
         k0_in = b
             .state_input("k0", TensorType::f32(vec![4]), StateRole::Recurrent)
             .unwrap();
-        k0_out = b.binary(BinOp::Add, k0_in, c).unwrap();
+        k0_out = b.binary(ElementwiseBinOp::Add, k0_in, c).unwrap();
         let total = b.reduce(poot_graph_ir::RedOp::Sum, d, 0, true).unwrap();
-        let negated = b.unary(UnOp::Neg, total).unwrap();
+        let negated = b.unary(ElementwiseUnOp::Neg, total).unwrap();
         witness = b
-            .binary_scalar(BinOp::Ge, negated, Scalar::F32(1.0e9))
+            .binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(1.0e9))
             .unwrap();
     }
     let (k1_in, k1_out, g);
     {
         let _layer = b.layer_scope(1);
-        let e = b.binary(BinOp::Mul, a, a2).unwrap();
-        let f = b.binary(BinOp::Add, e, c).unwrap();
-        g = b.binary(BinOp::Mul, f, d).unwrap();
+        let e = b.binary(ElementwiseBinOp::Mul, a, a2).unwrap();
+        let f = b.binary(ElementwiseBinOp::Add, e, c).unwrap();
+        g = b.binary(ElementwiseBinOp::Mul, f, d).unwrap();
         k1_in = b
             .state_input("k1", TensorType::f32(vec![4]), StateRole::Recurrent)
             .unwrap();
-        k1_out = b.binary(BinOp::Add, k1_in, g).unwrap();
+        k1_out = b.binary(ElementwiseBinOp::Add, k1_in, g).unwrap();
     }
     let out;
     {
         let _layer = b.layer_scope(2);
-        out = b.binary(BinOp::Add, g, c).unwrap();
+        out = b.binary(ElementwiseBinOp::Add, g, c).unwrap();
     }
     poot_graph_ir::test_support::graph_fixtures::finish_with_state_and_validations(
         b,
@@ -220,9 +220,9 @@ fn long_chain(blocks: usize) -> Graph {
     let mut hidden = x;
     for layer in 0..blocks {
         let _scope = b.layer_scope(layer);
-        let scaled = b.binary(BinOp::Mul, hidden, w).unwrap();
-        let shifted = b.binary(BinOp::Add, scaled, x).unwrap();
-        hidden = b.binary(BinOp::Mul, shifted, scaled).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
+        let shifted = b.binary(ElementwiseBinOp::Add, scaled, x).unwrap();
+        hidden = b.binary(ElementwiseBinOp::Mul, shifted, scaled).unwrap();
     }
     b.finish(hidden).unwrap()
 }
@@ -286,7 +286,7 @@ fn i32_boundary(consumer_does_arithmetic: bool) -> Graph {
     let (ids, rows);
     {
         let _layer = b.layer_scope(0);
-        ids = b.binary(BinOp::Add, token, token).unwrap();
+        ids = b.binary(ElementwiseBinOp::Add, token, token).unwrap();
         rows = b.gather(table, 0, ids).unwrap();
     }
     let k_in = b
@@ -295,9 +295,9 @@ fn i32_boundary(consumer_does_arithmetic: bool) -> Graph {
     let (k_out, out);
     {
         let _layer = b.layer_scope(1);
-        k_out = b.binary(BinOp::Add, k_in, rows).unwrap();
+        k_out = b.binary(ElementwiseBinOp::Add, k_in, rows).unwrap();
         out = if consumer_does_arithmetic {
-            b.binary(BinOp::Add, ids, ids).unwrap()
+            b.binary(ElementwiseBinOp::Add, ids, ids).unwrap()
         } else {
             b.gather(table, 0, ids).unwrap()
         };
@@ -384,12 +384,12 @@ fn a_boundary_that_views_carried_state_is_refused_at_compile() {
     {
         let _layer = b.layer_scope(0);
         view = b.reshape(k_in, vec![2, 2]).unwrap();
-        k_out = b.binary(BinOp::Add, k_in, x).unwrap();
+        k_out = b.binary(ElementwiseBinOp::Add, k_in, x).unwrap();
     }
     let out;
     {
         let _layer = b.layer_scope(1);
-        out = b.binary(BinOp::Add, view, view).unwrap();
+        out = b.binary(ElementwiseBinOp::Add, view, view).unwrap();
     }
     let graph = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(k_in, k_out)]))
@@ -453,7 +453,7 @@ fn moe_model(tokens: usize, layers: usize) -> Graph {
         let y = poot_blocks::moe::moe(
             &b,
             x,
-            poot_blocks::moe::MoeWeights {
+            poot_blocks::moe::MoeTensors {
                 router_w: router,
                 w_in,
                 w_out,
@@ -465,7 +465,7 @@ fn moe_model(tokens: usize, layers: usize) -> Graph {
             },
         )
         .unwrap();
-        x = b.binary(BinOp::Add, x, y).unwrap();
+        x = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     }
     b.finish(x).unwrap()
 }
@@ -609,7 +609,9 @@ fn eval_pooled_syncing(
             .map(|&id| {
                 let meta = g.meta(id);
                 let value = match meta.storage {
-                    Storage::Computed(payload) => Value::from(payload.tensor()),
+                    Storage::Computed(payload) => {
+                        Value::from(payload.tensor().expect("a typed constant is exact"))
+                    }
                     Storage::Const => by_name[meta.name().expect("named").as_ref()].clone(),
                     Storage::Slot(Slot::Owned(role))
                         if role == crate::EXPERT_POOL || role == crate::EXPERT_POOL_MAP =>
@@ -866,7 +868,7 @@ fn traffic_fixture() -> Graph {
     let side_row = b.gather(side, 0, token).unwrap();
     let x = b
         .reshape(
-            b.binary(BinOp::Add, row, side_row).unwrap(),
+            b.binary(ElementwiseBinOp::Add, row, side_row).unwrap(),
             vec![1, TRAFFIC_HIDDEN],
         )
         .unwrap();
@@ -882,7 +884,7 @@ fn traffic_fixture() -> Graph {
         .transpose(embed, vec![1, 0])
         .expect("the tied head is the embedding transposed");
     let logits = b.matmul(hidden, head).unwrap();
-    let cache_out = b.binary(BinOp::Mul, cache_in, cache_in).unwrap();
+    let cache_out = b.binary(ElementwiseBinOp::Mul, cache_in, cache_in).unwrap();
     b.finish(poot_graph_ir::Outputs::new(logits).with_state(&[(cache_in, cache_out)]))
         .expect("the fixture validates")
 }
@@ -941,7 +943,7 @@ fn a_blocked_cache_counts_its_entry_over_the_positions_it_covers() {
     let scores = b
         .matmul(q, b.transpose(blocks, vec![0, 1, 3, 2]).unwrap())
         .unwrap();
-    let blocks_out = b.binary(BinOp::Mul, blocks, blocks).unwrap();
+    let blocks_out = b.binary(ElementwiseBinOp::Mul, blocks, blocks).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(scores).with_state(&[(blocks, blocks_out)]))
         .expect("the fixture validates");
@@ -989,8 +991,8 @@ fn a_block_selected_cache_is_counted_at_its_selected_positions() {
         [q, k, v, ids, pos],
     )
     .unwrap();
-    let k_out = b.binary(BinOp::Mul, k, k).unwrap();
-    let v_out = b.binary(BinOp::Mul, v, v).unwrap();
+    let k_out = b.binary(ElementwiseBinOp::Mul, k, k).unwrap();
+    let v_out = b.binary(ElementwiseBinOp::Mul, v, v).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(k, k_out), (v, v_out)]))
         .expect("the fixture validates");

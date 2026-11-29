@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::ops::{
-    AttentionKeys, attention_live, attention_masked_softcap, causal_mask_from_pos,
+    AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos, masked_attention,
 };
 use poot_graph_ir::{
     Builder, Graph, IndexRange, Outputs, Slot, TensorType, Traced, ValidationId, ValueId,
@@ -123,20 +123,23 @@ impl LiveAttentionFixture {
         let mask = narrow(causal_mask_from_pos(&b, pos, cap, None).unwrap());
         let len = b
             .binary_scalar(
-                poot_graph_ir::BinOp::Add,
+                poot_graph_ir::ElementwiseBinOp::Add,
                 b.reshape(pos, vec![batch]).unwrap(),
                 poot_graph_ir::Scalar::I32(1),
             )
             .unwrap();
         let live = attention_live(
             &b,
-            narrow(q),
-            keys,
-            narrow(v),
-            hq / hkv,
-            self.scale(),
-            mask,
-            softcap,
+            MaskedAttention {
+                q: narrow(q),
+                keys,
+                v: narrow(v),
+                mask,
+                n_rep: hq / hkv,
+                scale: self.scale(),
+                attn_logit_softcap: softcap,
+                sinks: None,
+            },
             len,
         )
         .expect("the live composite builds");
@@ -260,15 +263,19 @@ impl LiveAttentionFixture {
             let mi = g
                 .constant("mask", TensorType::f32(vec![1, 1, 1, n]))
                 .unwrap();
-            let attended = attention_masked_softcap(
+            let attended = masked_attention(
                 &g,
-                cast_to(&g, qi, dtype),
-                cast_to(&g, ki, dtype),
-                cast_to(&g, vi, dtype),
-                hq / hkv,
-                self.scale(),
-                cast_to(&g, mi, dtype),
-                softcap,
+                MaskedAttention {
+                    attn_logit_softcap: softcap,
+                    ..MaskedAttention::new(
+                        cast_to(&g, qi, dtype),
+                        cast_to(&g, ki, dtype),
+                        cast_to(&g, vi, dtype),
+                        hq / hkv,
+                        self.scale(),
+                        cast_to(&g, mi, dtype),
+                    )
+                },
             )
             .unwrap();
             let attended = cast_to(&g, attended, DType::F32);

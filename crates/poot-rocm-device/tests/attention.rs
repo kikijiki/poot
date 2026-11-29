@@ -238,9 +238,14 @@ fn gemma2_softcap_decode_matches_the_oracle_on_rocm() {
         .constant("v", TensorType::f32(vec![1, hkv, lk, d]))
         .unwrap();
     let m = b.constant("m", TensorType::f32(vec![1, 1, 1, lk])).unwrap();
-    let out =
-        poot_graph_ir::ops::attention_masked_softcap(&b, q, k, v, hq / hkv, 4.0, m, Some(3.0))
-            .unwrap();
+    let out = poot_graph_ir::ops::masked_attention(
+        &b,
+        poot_graph_ir::ops::MaskedAttention {
+            attn_logit_softcap: Some(3.0),
+            ..poot_graph_ir::ops::MaskedAttention::new(q, k, v, hq / hkv, 4.0, m)
+        },
+    )
+    .unwrap();
     let mask: Vec<f32> = (0..lk)
         .map(|i| if i < lk - 11 { 0.0 } else { -1.0e9 })
         .collect();
@@ -284,15 +289,19 @@ fn check_per_head_sink(label: &str, rows: usize, lk: usize) {
         .constant("m", TensorType::f32(vec![1, 1, rows, lk]))
         .unwrap();
     let sinks = b.constant("sinks", TensorType::f32(vec![hq])).unwrap();
-    let out = poot_graph_ir::ops::attention_masked_sinks(
+    let out = poot_graph_ir::ops::masked_attention(
         &b,
-        q,
-        k,
-        v,
-        hq / hkv,
-        1.0 / (d as f32).sqrt(),
-        m,
-        sinks,
+        poot_graph_ir::ops::MaskedAttention {
+            sinks: Some(sinks),
+            ..poot_graph_ir::ops::MaskedAttention::new(
+                q,
+                k,
+                v,
+                hq / hkv,
+                1.0 / (d as f32).sqrt(),
+                m,
+            )
+        },
     )
     .unwrap();
     // Row `i` sees all but the last `rows - 1 - i` keys.
@@ -477,7 +486,7 @@ fn deepseek_v2_mla_split_key_decode_matches_the_oracle_on_rocm() {
     };
     assert_eq!(
         spec.key,
-        poot_kernelgen::KeyLayout::Split { shared_dim: rope }
+        poot_graph_ir::KeyLayout::Split { shared_dim: rope }
     );
     assert_eq!((spec.dk, spec.dv), (nope + rope, dv));
     let consts = tensors.map(|(name, shape, data)| ConstFixture {
@@ -635,7 +644,7 @@ fn a_declined_live_attention_graph_runs_as_primitives_on_rocm() {
 /// with different lengths, NaN in every key and value past each length) runs as generic primitives at its own
 /// dtype, with the bit-moving two-byte `Select` guarding the keys, values and scores. The output is finite and
 /// within the two-byte tier of the guarded graph's CPU evaluation and of the first-`len` keys' oracle.
-/// Mutation: make the `Select` always take `if_true` in `emit_select` (kernelgen `fused.rs`); the poisoned tail
+/// Mutation: make the `Select` always take `if_true` in `emit_select` (kernelgen `fused/integer.rs`); the poisoned tail
 /// reaches the matmuls and the finiteness assertion fails.
 #[test]
 fn a_narrow_live_attention_graph_runs_on_rocm_and_never_reads_the_poisoned_tail() {

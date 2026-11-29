@@ -17,7 +17,8 @@
 //! different shape convention) and DoRA's magnitude vector are out of scope (spec 248) and are
 //! rejected with an error rather than ignored.
 
-use crate::LoadError;
+use crate::CheckpointLoadError;
+use crate::error::LoraFault;
 use crate::safetensors::dense_bytes;
 use poot_quant::weights::{DenseWeight, WeightStore};
 use poot_tensor::DType;
@@ -25,11 +26,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// The dense entry `name`, as the adapter file stored it: a float tensor of dtype F32, F16 or BF16.
-fn factor(store: &WeightStore, name: &str) -> Result<DenseWeight, LoadError> {
+fn factor(store: &WeightStore, name: &str) -> Result<DenseWeight, CheckpointLoadError> {
     let dense = dense_bytes(store, name)?;
     match dense.dtype() {
         DType::F32 | DType::F16 | DType::BF16 => Ok(dense.clone()),
-        dtype => Err(LoadError::LoraFactorDtype {
+        dtype => Err(CheckpointLoadError::LoraFactorDtype {
             tensor: name.to_string(),
             dtype,
         }),
@@ -57,13 +58,13 @@ pub struct LoraAdapterConfig {
 /// The [`LoraAdapterConfig`] of an `adapter_config.json`'s bytes. PEFT's per-module overrides
 /// (`rank_pattern`, `alpha_pattern`) are not part of the struct, so they are read from the raw
 /// document: a non-empty one is refused rather than silently flattened to the one `r`/`lora_alpha`.
-fn parse_adapter_config(bytes: &[u8]) -> Result<LoraAdapterConfig, LoadError> {
+fn parse_adapter_config(bytes: &[u8]) -> Result<LoraAdapterConfig, CheckpointLoadError> {
     let document: serde_json::Value = serde_json::from_slice(bytes)?;
     for field in ["rank_pattern", "alpha_pattern"] {
         let overrides = document.get(field).filter(|value| !value.is_null());
         let empty = overrides.is_none_or(|value| value.as_object().is_some_and(|o| o.is_empty()));
         if !empty {
-            return Err(LoadError::UnsupportedLoraConfig { field });
+            return Err(CheckpointLoadError::UnsupportedLoraConfig { field });
         }
     }
     Ok(serde_json::from_value(document)?)
@@ -106,7 +107,7 @@ pub struct LoraAdapter {
 impl LoraAdapter {
     /// Load `adapter_config.json` + `adapter_model.safetensors` from a PEFT adapter directory
     /// (`PeftModel.save_pretrained` output). The older pickle `adapter_model.bin` is not supported.
-    pub fn load(dir: impl AsRef<Path>) -> Result<Self, LoadError> {
+    pub fn load(dir: impl AsRef<Path>) -> Result<Self, CheckpointLoadError> {
         let dir = dir.as_ref();
         let config = parse_adapter_config(&std::fs::read(dir.join("adapter_config.json"))?)?;
         let store =
@@ -116,7 +117,10 @@ impl LoraAdapter {
 
     /// Parse an already-loaded [`WeightStore`] (the non-file-IO half of `load`, and the test
     /// entry point).
-    pub fn from_store(config: LoraAdapterConfig, store: &WeightStore) -> Result<Self, LoadError> {
+    pub fn from_store(
+        config: LoraAdapterConfig,
+        store: &WeightStore,
+    ) -> Result<Self, CheckpointLoadError> {
         let mut a_by_module: HashMap<String, String> = HashMap::new();
         let mut b_by_module: HashMap<String, String> = HashMap::new();
         for key in store.keys() {
@@ -125,11 +129,10 @@ impl LoraAdapter {
             // `layer.py::update_layer`), so the empty check below would not catch them. Reject
             // eagerly rather than load with the magnitude renormalization dropped.
             if is_dora_magnitude_key(key) {
-                return Err(LoadError::SafeTensors(format!(
-                    "lora adapter: {key} is a DoRA magnitude-vector tensor - DoRA adapters are not \
-                     supported (the magnitude renormalization would be silently dropped) - see \
-                     poot_load::lora module docs"
-                )));
+                return Err(LoraFault::Dora {
+                    key: key.to_string(),
+                }
+                .into());
             }
             match parse_lora_key(key) {
                 Some((module, LoraSide::A)) => {
@@ -142,33 +145,33 @@ impl LoraAdapter {
             }
         }
         if a_by_module.is_empty() {
-            return Err(LoadError::SafeTensors(
-                "lora adapter: no lora_A.*.weight tensors found (embedding-only or DoRA adapters are \
-                 not supported - see poot_load::lora module docs)"
-                    .into(),
-            ));
+            return Err(LoraFault::NoFactors.into());
         }
         let mut weights = HashMap::with_capacity(a_by_module.len());
         for (module, a_key) in a_by_module {
-            let b_key = b_by_module.get(&module).ok_or_else(|| {
-                LoadError::SafeTensors(format!("lora adapter: {module} has lora_A but no lora_B"))
-            })?;
+            let b_key = b_by_module
+                .get(&module)
+                .ok_or_else(|| LoraFault::MissingB {
+                    module: module.clone(),
+                })?;
             let a = factor(store, &a_key)?;
             let b = factor(store, b_key)?;
             if a.shape().len() != 2 || b.shape().len() != 2 {
-                return Err(LoadError::SafeTensors(format!(
-                    "lora adapter: {module} lora_A/lora_B must be 2-D linear weights, got {:?}/{:?}",
-                    a.shape(),
-                    b.shape()
-                )));
+                return Err(LoraFault::NotMatrices {
+                    module,
+                    a: a.shape().to_vec(),
+                    b: b.shape().to_vec(),
+                }
+                .into());
             }
             if a.shape()[0] != config.r || b.shape()[1] != config.r {
-                return Err(LoadError::SafeTensors(format!(
-                    "lora adapter: {module} lora_A shape {:?} / lora_B shape {:?} don't match config r={}",
-                    a.shape(),
-                    b.shape(),
-                    config.r
-                )));
+                return Err(LoraFault::RankMismatch {
+                    module,
+                    a: a.shape().to_vec(),
+                    b: b.shape().to_vec(),
+                    r: config.r,
+                }
+                .into());
             }
             weights.insert(module, LoraWeight { a, b });
         }
@@ -344,7 +347,7 @@ mod tests {
         assert!(
             matches!(
                 &error,
-                LoadError::LoraFactorDtype {
+                CheckpointLoadError::LoraFactorDtype {
                     dtype: DType::I32,
                     ..
                 }
@@ -371,7 +374,7 @@ mod tests {
         for field in ["alpha_pattern", "rank_pattern"] {
             let error = config(serde_json::json!({ field: {"q_proj": 4} })).unwrap_err();
             assert!(
-                matches!(&error, LoadError::UnsupportedLoraConfig { field: f } if *f == field),
+                matches!(&error, CheckpointLoadError::UnsupportedLoraConfig { field: f } if *f == field),
                 "{field}: {error}"
             );
         }
@@ -439,10 +442,9 @@ mod tests {
             "a DoRA checkpoint (lora_A/lora_B present PLUS lora_magnitude_vector) must error, \
                          not silently load without the magnitude renormalization",
         );
-        let msg = err.to_string();
         assert!(
-            msg.contains("DoRA"),
-            "error should name DoRA as the reason, got: {msg}"
+            matches!(&err, CheckpointLoadError::LoraAdapter(LoraFault::Dora { key }) if key.contains("lora_magnitude_vector")),
+            "the refusal is the DoRA fault naming the magnitude key, got: {err}"
         );
     }
 

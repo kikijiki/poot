@@ -1,6 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use poot_llm::driver::PrefixOutcome;
+use poot_text::TextError;
 
 use crate::batch::engine::{EngineError, RowResult, ServeEngine};
 use crate::batch::slot::Slot;
@@ -16,6 +17,17 @@ pub(crate) enum SlotFate {
     Finished { reason: FinishReason },
     /// The client is gone: a streamed piece found no receiver.
     Cancelled,
+}
+
+/// Why a step's picks were not committed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CommitError {
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    /// A token could not be turned into text. The request fails: committing past it would answer with
+    /// text that silently lacks it.
+    #[error(transparent)]
+    Detokenize(#[from] TextError),
 }
 
 /// Route what a release did with a finished prompt's prefix into the cache telemetry.
@@ -54,7 +66,7 @@ pub(crate) fn commit_tokens<E: ServeEngine>(
     metrics: &Metrics,
     slot: &mut Slot<E::Seq>,
     result: &RowResult<E::Seq>,
-) -> Result<SlotFate, EngineError> {
+) -> Result<SlotFate, CommitError> {
     let mut fate = SlotFate::Continue;
     let mut kept = 0;
     for &next in &result.tokens {
@@ -69,12 +81,7 @@ pub(crate) fn commit_tokens<E: ServeEngine>(
         // (a per-token decode strips leading spaces on SentencePiece models).
         slot.tokens.push(next);
         let piece = if slot.tracks_text() {
-            engine
-                .piece(&slot.tokens, slot.prompt_len)
-                .unwrap_or_else(|error| {
-                    tracing::warn!(error = %error, "detokenize a generated token");
-                    String::new()
-                })
+            engine.piece(&slot.tokens, slot.prompt_len)?
         } else {
             String::new()
         };
@@ -104,7 +111,7 @@ pub(crate) fn commit_tokens<E: ServeEngine>(
     slot.logprobs
         .extend(result.logprobs.iter().take(kept).cloned());
     if matches!(fate, SlotFate::Finished { .. }) {
-        flush_text(engine, slot, &mut fate);
+        flush_text(engine, slot, &mut fate)?;
     }
     engine.commit(slot.seq, kept, &mut slot.sampler)?;
     Ok(fate)
@@ -112,22 +119,22 @@ pub(crate) fn commit_tokens<E: ServeEngine>(
 
 /// A finished request's text: what the stop scanner still holds goes out as its last piece (no stop
 /// string completed on it), and a request that tracked no pieces has its text decoded once.
-fn flush_text<E: ServeEngine>(engine: &mut E, slot: &mut Slot<E::Seq>, fate: &mut SlotFate) {
+fn flush_text<E: ServeEngine>(
+    engine: &mut E,
+    slot: &mut Slot<E::Seq>,
+    fate: &mut SlotFate,
+) -> Result<(), TextError> {
     if !slot.tracks_text() {
-        slot.text = engine
-            .decode(&slot.tokens[slot.prompt_len..])
-            .unwrap_or_else(|error| {
-                tracing::warn!(error = %error, "detokenize a finished request");
-                String::new()
-            });
-        return;
+        slot.text = engine.decode(&slot.tokens[slot.prompt_len..])?;
+        return Ok(());
     }
     let tail = slot.stops.finish();
     if tail.is_empty() {
-        return;
+        return Ok(());
     }
     slot.text.push_str(&tail);
     if slot.stream && !slot.send_piece(tail, engine.kv_used_ratio()) {
         *fate = SlotFate::Cancelled;
     }
+    Ok(())
 }

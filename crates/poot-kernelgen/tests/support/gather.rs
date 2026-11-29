@@ -2,7 +2,7 @@
 //! representative movement body.
 
 use poot_kernel_ir::{Body, Ty};
-use poot_kernelgen::{MovementOp, MovementSpec, Storage, movement_body};
+use poot_kernelgen::{LaneStorage, MovementOp, MovementSpec, movement_body};
 
 /// A gather of two rows of a four-row `[4, rest]` table in element type `dt`, with an `I32` index cast to
 /// usize internally: [`movement_body`] over a fixed shape, for the tests that compile or
@@ -11,7 +11,7 @@ pub(crate) fn gather_axis0_dt(name: &str, dt: Ty, rest: usize) -> Body {
     movement_body(
         name,
         &MovementSpec::new(
-            Storage::Elements { carrier: dt },
+            LaneStorage::Elements { carrier: dt },
             vec![2, rest],
             MovementOp::Gather {
                 in_shape: vec![4, rest],

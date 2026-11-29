@@ -1,7 +1,7 @@
 //! The AIE core's ABI as the emitter writes it (POOT-1663): the rounding prologue every core runs first, and
 //! BF16 as a type the core loads, converts to and stores. Model-free: IR text only, no Peano.
 
-use poot_codegen::{AIE_CORE_PROLOGUE, Target, emit_llvm_ir};
+use poot_codegen::{AIE_CORE_PROLOGUE, CodegenTarget, emit_llvm_ir};
 use poot_kernel_ir::{
     BasicBlock, Body, Local, LocalDecl, Operand, Place, ProjectionElem, Rvalue, Statement,
     Terminator, Ty,
@@ -74,7 +74,7 @@ fn every_aie_core_sets_its_rounding_mode_before_anything_else() {
         "call void @llvm.aie2p.set.ctrl.reg(i32 1, i32 12)"
     );
     for (input, to) in [(Ty::F32, Ty::BF16), (Ty::I32, Ty::F32), (Ty::F32, Ty::F32)] {
-        let ir = emit_llvm_ir(&convert_first(input, to.clone()), Target::AieCore).unwrap();
+        let ir = emit_llvm_ir(&convert_first(input, to.clone()), CodegenTarget::AieCore).unwrap();
         let (_, entry) = ir.split_once("entry:\n").expect("an entry block");
         assert_eq!(
             entry.lines().next().map(str::trim),
@@ -86,7 +86,7 @@ fn every_aie_core_sets_its_rounding_mode_before_anything_else() {
             "{ir}"
         );
     }
-    for target in [Target::Nvptx, Target::SpirvVulkan] {
+    for target in [CodegenTarget::Nvptx, CodegenTarget::SpirvVulkan] {
         let ir = emit_llvm_ir(&convert_first(Ty::I32, Ty::F32), target).unwrap();
         assert!(!ir.contains("llvm.aie2p"), "{target:?}:\n{ir}");
     }
@@ -98,7 +98,7 @@ fn every_aie_core_sets_its_rounding_mode_before_anything_else() {
 /// Mutation: make `scalar_llty` refuse BF16 on `AieCore`; the emit is `Unsupported`.
 #[test]
 fn an_aie_core_narrows_to_bf16_with_fptrunc() {
-    let ir = emit_llvm_ir(&convert_first(Ty::F32, Ty::BF16), Target::AieCore).unwrap();
+    let ir = emit_llvm_ir(&convert_first(Ty::F32, Ty::BF16), CodegenTarget::AieCore).unwrap();
     assert_eq!(ir.matches(" = fptrunc float ").count(), 1, "{ir}");
     assert!(ir.contains(" to bfloat\n"), "{ir}");
     assert!(ir.contains("store bfloat "), "{ir}");

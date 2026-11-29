@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::{BinOp, Builder, Traced, ValueId};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Traced, ValueId};
 
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::test_support::graph_fixtures;
@@ -53,37 +53,44 @@ fn assert_words(row: &str, words: Vec<i32>, expected: &[i32]) {
 
 #[test]
 fn i32_literal_word_table_is_one_semantics() {
-    let binary = |op: BinOp| move |b: &Builder, x: &[Traced]| b.binary(op, x[0], x[1]).unwrap();
+    let binary =
+        |op: ElementwiseBinOp| move |b: &Builder, x: &[Traced]| b.binary(op, x[0], x[1]).unwrap();
 
     // Modulo-2^32: i32::MAX + 1 wraps to i32::MIN; -1 + 1 is 0.
     assert_words(
         "Add wraps",
-        evaluated_words(&[&[i32::MAX, -1], &[1, 1]], binary(BinOp::Add)),
+        evaluated_words(&[&[i32::MAX, -1], &[1, 1]], binary(ElementwiseBinOp::Add)),
         &[i32::MIN, 0],
     );
     // i32::MAX * 2 = 2^32 - 2 wraps to -2; 2^16 * 2^16 = 2^32 wraps to 0 (saturating would give
     // i32::MAX for both).
     assert_words(
         "Mul wraps",
-        evaluated_words(&[&[i32::MAX, 65_536], &[2, 65_536]], binary(BinOp::Mul)),
+        evaluated_words(
+            &[&[i32::MAX, 65_536], &[2, 65_536]],
+            binary(ElementwiseBinOp::Mul),
+        ),
         &[-2, 0],
     );
     // i32::MIN - 1 wraps to i32::MAX; 0 - i32::MIN wraps back to i32::MIN.
     assert_words(
         "Sub wraps",
-        evaluated_words(&[&[i32::MIN, 0], &[1, i32::MIN]], binary(BinOp::Sub)),
+        evaluated_words(
+            &[&[i32::MIN, 0], &[1, i32::MIN]],
+            binary(ElementwiseBinOp::Sub),
+        ),
         &[i32::MAX, i32::MIN],
     );
     // Unsigned order: -1 is u32::MAX, so GeU(-1, 1) == 1 and GeU(1, -1) == 0.
     assert_words(
         "GeU is unsigned",
-        evaluated_words(&[&[-1, 1], &[1, -1]], binary(BinOp::GeU)),
+        evaluated_words(&[&[-1, 1], &[1, -1]], binary(ElementwiseBinOp::GeU)),
         &[1, 0],
     );
     // Signed order: Ge(-1, 1) == 0 and Ge(1, -1) == 1.
     assert_words(
         "Ge is signed",
-        evaluated_words(&[&[-1, 1], &[1, -1]], binary(BinOp::Ge)),
+        evaluated_words(&[&[-1, 1], &[1, -1]], binary(ElementwiseBinOp::Ge)),
         &[0, 1],
     );
     // Select by the condition word: any nonzero word picks if_true, zero picks if_false. A condition of 2
@@ -111,7 +118,7 @@ fn exact_i32_add_published_as_the_output_evaluates_to_wrapped_words() {
     let builder = Builder::for_tests();
     let left = graph_fixtures::i32_constant(&builder, "left", vec![2]).unwrap();
     let right = graph_fixtures::i32_constant(&builder, "right", vec![2]).unwrap();
-    let sum = builder.binary(BinOp::Add, left, right).unwrap();
+    let sum = builder.binary(ElementwiseBinOp::Add, left, right).unwrap();
     let graph = builder.finish(sum).unwrap();
     let view = |words: [i32; 2]| Value::Host(HostTensor::i32(vec![2], words.to_vec()));
     let inputs = HashMap::from([

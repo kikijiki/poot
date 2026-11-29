@@ -17,16 +17,17 @@
 //!    point-to-point exchanges between the ranks' stages before the cut (see `passes/sharding.rs`).
 //! 4. cuts and stage extraction ([`split_stages`]): every crossing value becomes an export of its
 //!    producer and a keyed input of each consumer. When the stages sit on distinct devices, each hop
-//!    that crosses devices is a communication row, refused with [`Capability::Collective`] before any
-//!    stage is compiled when the target set has no link that carries it.
+//!    that crosses devices is a [`Transfer`], refused with [`Capability::PeerCopy`] before any stage is
+//!    compiled when the target set's devices carry no peer copies.
 //! 5. per-stage [`crate::compile`] on the stage's own target, never with LoRA again, then the link and
-//!    transfer schemas are checked. Across devices the weight owners are placed and each device's exact
-//!    footprint is admitted against its budget.
+//!    transfer schemas are checked. Across devices a weight must be one tensor wherever it is read, and
+//!    each device's exact footprint is admitted against its budget.
+//!
+//! [`Capability::PeerCopy`]: crate::Capability::PeerCopy
 
 use crate::passes::{CutSite, StageAssignment, split_stages};
 use crate::passes::{HostedGather, IndexSource};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use poot_graph_ir::analysis::{NumericsProperty, Tier2Class};
@@ -37,10 +38,7 @@ use poot_target::{BufferStorage, MemoryTopology};
 use poot_weights::{WeightId, WeightMap};
 
 pub use crate::multi_device::DeviceId;
-use crate::multi_device::{
-    AccountingError, ByteCategories, CommunicationPlan, PlacementError, PlanNodeId, StagePlanError,
-    TopologyError,
-};
+use crate::multi_device::{AccountingError, ByteCategories, TopologyError};
 use crate::passes::{GraphBudget, PoolError, PoolSite, ShardError, StageSplitError, expand_ranks};
 use crate::{CompileError, CompileOptions, Program, Refusal, ShardRule, Target, shard};
 
@@ -57,7 +55,7 @@ mod tests_arena;
 mod tests_hosted;
 mod traffic;
 
-pub use devices::Unsupported;
+pub use devices::UnsupportedPartition;
 pub use traffic::ReadTraffic;
 
 /// One stage of a [`StagedProgram`].
@@ -125,6 +123,8 @@ pub struct TargetSet {
     /// The topology of `devices[i]`, in the same order; read by [`Self::domain_key`] (and so by the
     /// residency planner, POOT-1274).
     topologies: Vec<MemoryTopology>,
+    /// Whether the devices copy values to one another ([`Self::with_peer_copies`]).
+    peer_copies: bool,
 }
 
 impl TargetSet {
@@ -134,7 +134,24 @@ impl TargetSet {
         Self {
             devices: vec![(device, target)],
             topologies: Vec::new(),
+            peer_copies: false,
         }
+    }
+
+    /// These devices copy values to one another, so a stage cut between two of them can be carried. The
+    /// executor that can run such a copy is the one that states it: a coordinator over devices with
+    /// collectives (`poot_executor::Coordinator::target_set`). Whether one particular route is open is
+    /// asked of the device when the program loads. A set that does not say so refuses every cross-device
+    /// cut with [`crate::Capability::PeerCopy`].
+    #[must_use]
+    pub fn with_peer_copies(mut self) -> Self {
+        self.peer_copies = true;
+        self
+    }
+
+    /// Whether the devices of this set copy values to one another.
+    pub fn peer_copies(&self) -> bool {
+        self.peer_copies
     }
 
     /// Several devices, each with the target `compile` plans for it and its [`MemoryTopology`].
@@ -151,6 +168,7 @@ impl TargetSet {
         Ok(Self {
             devices,
             topologies,
+            peer_copies: false,
         })
     }
 
@@ -191,7 +209,7 @@ pub enum DevicePlacement {
     /// One stage on one device.
     Single(DeviceId),
     /// A layer pipeline: stage `i` runs on `devices[i]`, cut after each of `after_layers`. Stages on
-    /// distinct devices exchange their boundary values over communication rows.
+    /// distinct devices exchange their boundary values as [`Transfer`]s.
     Pipeline {
         /// Layers after which the graph is cut.
         after_layers: Vec<usize>,
@@ -200,7 +218,7 @@ pub enum DevicePlacement {
     },
     /// Tensor parallelism: every device is one rank of the group and runs every layer over its share
     /// of the weights, which `rule` assigns by the roles `weights` names. Ranks exchange what a
-    /// collective carries over communication rows.
+    /// collective carries as [`Transfer`]s.
     Tensor {
         /// How weights are divided over the ranks.
         rule: ShardRule,
@@ -234,9 +252,15 @@ pub struct Link {
     pub to: StageId,
 }
 
-/// One boundary value crossing devices: the producer's export and the consumer's import, joined by one
-/// communication row, which the captured coordinator executes. Unlike a [`Link`], the consumer does not bind the producer's buffer: the row
-/// moves `bytes` of the exported value's planned storage into the consumer device's own buffer.
+/// The identity of one [`Transfer`] of a program: its position in [`StagedProgram::transfers`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TransferId(pub u32);
+
+/// One boundary value crossing devices, the only thing the captured coordinator moves between them:
+/// a copy of the producer stage's export into the consumer stage's import, from the producer's device
+/// to the consumer's ([`StagedProgram::stages`] says which). Unlike a [`Link`], the consumer does not
+/// bind the producer's buffer: the transfer moves `bytes` of the exported value's planned storage into the
+/// consumer device's own buffer. A value read by two later stages is two transfers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transfer {
     /// The boundary value's name: its id in the uncut graph.
@@ -247,15 +271,15 @@ pub struct Transfer {
     pub from: StageId,
     /// The stage that reads it, on another device.
     pub to: StageId,
-    /// The row of [`StagedProgram::comm`] that carries it.
-    pub row: PlanNodeId,
+    /// This transfer's identity.
+    pub transfer_id: TransferId,
     /// The producer program's value that holds the boundary.
     pub export: ValueId,
     /// The consumer program's input the boundary binds.
     pub import: ValueId,
     /// The storage both sides agreed on.
     pub storage: BufferStorage,
-    /// The bytes the row moves: the exported value's planned storage, not its logical size.
+    /// The bytes the transfer moves: the exported value's planned storage, not its logical size.
     pub bytes: u64,
 }
 
@@ -271,13 +295,12 @@ pub struct TensorParallel {
 }
 
 /// A graph compiled into stages, each placed on one device, joined by [`Link`]s on one device and by
-/// [`Transfer`]s over communication rows between devices.
+/// [`Transfer`]s between devices.
 #[derive(Debug)]
 pub struct StagedProgram {
     stages: Vec<(StageId, DeviceId, Program)>,
     links: Vec<Link>,
     transfers: Vec<Transfer>,
-    comm: CommunicationPlan,
     footprints: Vec<(DeviceId, ByteCategories)>,
     sync_points: Vec<SyncPoint>,
     /// Every gather-only table the program hosts: the rows each step copies from the checkpoint mapping,
@@ -300,7 +323,6 @@ impl StagedProgram {
             stages: vec![(StageId(0), device, program)],
             links: Vec::new(),
             transfers: Vec::new(),
-            comm: CommunicationPlan::default(),
             footprints: Vec::new(),
             sync_points: Vec::new(),
             hosted: Vec::new(),
@@ -349,7 +371,6 @@ impl StagedProgram {
             stages: parts.stages,
             links: parts.links,
             transfers: Vec::new(),
-            comm: CommunicationPlan::default(),
             footprints: Vec::new(),
             sync_points: parts.sync_points,
             hosted: parts.hosted,
@@ -369,11 +390,6 @@ impl StagedProgram {
     /// binds every stage's boundary input exactly once.
     pub fn transfers(&self) -> &[Transfer] {
         &self.transfers
-    }
-
-    /// The communication rows carrying [`Self::transfers`]; empty on one device; the coordinator admits and schedules these rows.
-    pub fn comm(&self) -> &CommunicationPlan {
-        &self.comm
     }
 
     /// What each device holds, by category, when the stages sit on distinct devices; empty on one
@@ -493,31 +509,30 @@ pub enum StagedCompileError {
     },
     /// The partition is a combination the compiler does not support.
     #[error("unsupported partition: {0:?}")]
-    Unsupported(Unsupported),
+    Unsupported(UnsupportedPartition),
     /// The target set cannot carry a stage cut: the value the refused equation produces crosses devices
-    /// and no link of the target set performs the operation. Raised before any stage is compiled.
+    /// and the set's devices copy no values to one another. Raised before any stage is compiled.
     #[error(transparent)]
     Refused(Box<Refusal>),
-    /// Planning the communication rows between devices failed.
-    #[error(transparent)]
-    Communication(#[from] StagePlanError),
-    /// Placing the weight owners across devices failed.
-    #[error(transparent)]
-    Placement(#[from] PlacementError),
+    /// Stages on distinct devices bind one weight key to different tensors, so no one weight can be
+    /// placed on those devices.
+    #[error(
+        "weight {key} is read as two different tensors by the stages: {first:?} and {second:?}"
+    )]
+    WeightTypeConflict {
+        /// The weight's store key.
+        key: String,
+        /// The type the first reading stage binds.
+        first: Box<TensorType>,
+        /// The type a later stage binds.
+        second: Box<TensorType>,
+    },
     /// A device's footprint does not fit its budget.
     #[error(transparent)]
     Capacity(AccountingError),
     /// The device reported no memory budget.
     #[error("device {0:?} has no measured memory budget, so its footprint cannot be admitted")]
     UnknownBudget(DeviceId),
-    /// A boundary hop is bound by neither a link nor a communication row.
-    #[error("boundary {id:?} read by stage {stage:?} is bound by neither a link nor a row")]
-    UnboundBoundary {
-        /// The boundary value's name.
-        id: BoundaryId,
-        /// The stage that reads it.
-        stage: StageId,
-    },
     /// A boundary's two sides compiled to different representations.
     #[error(
         "boundary {id:?} is compiled to a different representation by stage {from:?} than stage \
@@ -576,7 +591,7 @@ pub fn compile_staged(
     let adapted = lora::apply(g, options)?;
     if matches!(partition.experts, ExpertPlacement::Pooled { .. }) && placement.spans_devices() {
         return Err(StagedCompileError::Unsupported(
-            Unsupported::PooledAcrossDevices,
+            UnsupportedPartition::PooledAcrossDevices,
         ));
     }
     let hosted = hosted::apply(adapted, &options.aliases)?;
@@ -587,7 +602,7 @@ pub fn compile_staged(
             || matches!(partition.devices, DevicePlacement::Tensor { .. }))
     {
         return Err(StagedCompileError::Unsupported(
-            Unsupported::HostedIndexAcrossDevices,
+            UnsupportedPartition::HostedIndexAcrossDevices,
         ));
     }
     let budget = GraphBudget::of(&options.limits);
@@ -609,7 +624,6 @@ pub fn compile_staged(
                 .and_then(std::num::NonZeroU32::new)
                 .expect("a placement names at least one device");
             let sharded = shard(&adapted, weights, *rule, world)?;
-            devices::admit_collectives(&sharded, &placement)?;
             let ranked = expand_ranks(&sharded)?;
             let numerics = sharded.numerics();
             let rank_devices = placement.stages.clone();
@@ -714,7 +728,7 @@ pub fn compile_staged(
     )?;
     // A pool's sync cuts add stages on the one device the program runs on.
     placement.extend_to(split.stages.len());
-    devices::admit_links(&adapted, &split.boundaries, &placement)?;
+    devices::admit_peer_copies(&adapted, &split.boundaries, &placement, targets)?;
     let mut stages = Vec::with_capacity(split.stages.len());
     for (index, (stage, placed)) in split.stages.iter().zip(&placement.stages).enumerate() {
         let program = crate::compile(
@@ -738,8 +752,8 @@ pub fn compile_staged(
 
     // Each boundary's schema is the producer's planned storage of the exported value; a hop is a link
     // when both stages share a device and a transfer when they do not.
-    let mut exact_bytes = HashMap::new();
-    let mut hops = Vec::new();
+    let mut links = Vec::new();
+    let mut transfers: Vec<Transfer> = Vec::new();
     for boundary in &split.boundaries {
         let from = StageId(boundary.producing_stage as u32);
         for &consumer in &boundary.consuming_stages {
@@ -749,67 +763,34 @@ pub fn compile_staged(
                 (from, &stages[boundary.producing_stage].2),
                 (to, &stages[consumer].2),
             )?;
-            exact_bytes.insert(
-                boundary.id,
-                devices::value_bytes(&sides.aval, sides.storage) as usize,
-            );
-            hops.push((boundary, to, sides));
-        }
-    }
-    let plan = devices::communication(&split.boundaries, &exact_bytes, &placement)?;
-    let mut links = Vec::new();
-    let mut transfers = Vec::new();
-    for (boundary, to, sides) in hops {
-        let from = StageId(boundary.producing_stage as u32);
-        let crosses = stages[boundary.producing_stage].1 != stages[to.0 as usize].1;
-        if !crosses {
-            links.push(Link {
+            if stages[boundary.producing_stage].1 == stages[consumer].1 {
+                links.push(Link {
+                    id: boundary.id,
+                    aval: boundary.aval.clone(),
+                    from,
+                    to,
+                });
+                continue;
+            }
+            transfers.push(Transfer {
                 id: boundary.id,
                 aval: boundary.aval.clone(),
                 from,
                 to,
+                transfer_id: TransferId(transfers.len() as u32),
+                export: sides.export,
+                import: sides.import,
+                storage: sides.storage,
+                bytes: devices::value_bytes(&sides.aval, sides.storage),
             });
-            continue;
         }
-        // A hop across devices is carried by its row. A row the plan lacks leaves the hop bound by
-        // nothing, which `check_bound` names.
-        let Some(row) = plan
-            .transfers
-            .iter()
-            .find(|transfer| {
-                transfer.boundary == boundary.id
-                    && transfer.producing_stage == boundary.producing_stage
-                    && transfer.consuming_stage == to.0 as usize
-            })
-            .map(|transfer| transfer.row)
-        else {
-            continue;
-        };
-        transfers.push(Transfer {
-            id: boundary.id,
-            aval: boundary.aval.clone(),
-            from,
-            to,
-            row,
-            export: sides.export,
-            import: sides.import,
-            storage: sides.storage,
-            bytes: devices::value_bytes(&sides.aval, sides.storage),
-        });
     }
-    devices::check_bound(
-        &split.boundaries,
-        &links,
-        &transfers,
-        &plan.communication,
-        &plan.stage_nodes,
-    )?;
 
     let mut footprints = Vec::new();
     if placement.spans_devices() {
         let stage_graphs: Vec<&Graph> = split.stages.iter().map(|stage| &stage.graph).collect();
-        devices::place_weights(&adapted, &stage_graphs, &placement)?;
-        footprints = devices::footprints(&stages, &transfers, &plan.communication, &links);
+        devices::check_shared_weights(&stage_graphs)?;
+        footprints = devices::footprints(&stages, &transfers, &links);
         devices::admit_capacity(&placement, &footprints)?;
     }
 
@@ -850,7 +831,6 @@ pub fn compile_staged(
         stages,
         links,
         transfers,
-        comm: plan.communication,
         footprints,
         sync_points,
         hosted: hosted_gathers,

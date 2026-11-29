@@ -1,8 +1,8 @@
-use crate::RuntimeError;
+use crate::VulkanError;
 use ash::vk;
 
 /// The launch grid of `threads` / `wg` per axis, validated against the device's per-axis
-/// `maxComputeWorkGroupCount`, or [`RuntimeError::GridCap`] with the requested grid and the X cap.
+/// `maxComputeWorkGroupCount`, or [`VulkanError::GridCap`] with the requested grid and the X cap.
 ///
 /// A grid over the limit is refused, never folded onto y: a kernel the planner emitted as a 1-D launch
 /// reads only x, so a folded launch computes wrong results silently. The planner sizes grids from
@@ -12,7 +12,7 @@ pub(crate) fn resolve_groups(
     threads: [u32; 3],
     wg: [u32; 3],
     max_workgroup_count: [u32; 3],
-) -> Result<[u32; 3], RuntimeError> {
+) -> Result<[u32; 3], VulkanError> {
     let groups = [
         threads[0].div_ceil(wg[0].max(1)),
         threads[1].div_ceil(wg[1].max(1)),
@@ -23,7 +23,7 @@ pub(crate) fn resolve_groups(
         .zip(max_workgroup_count)
         .any(|(&g, limit)| g == 0 || g > limit)
     {
-        return Err(RuntimeError::GridCap(groups, max_workgroup_count[0]));
+        return Err(VulkanError::GridCap(groups, max_workgroup_count[0]));
     }
     Ok(groups)
 }

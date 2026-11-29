@@ -130,7 +130,7 @@ pub(super) fn eval_step(
             }
             Storage::Slot(other) => panic!("unexpected slot {other:?}"),
             Storage::Const => named_weight(&m.name().unwrap(), &m.aval.shape),
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::State => continue,
             Storage::Device => unreachable!(),
         };

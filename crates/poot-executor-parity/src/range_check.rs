@@ -15,7 +15,7 @@ use std::sync::Arc;
 use poot_eval::test_support::StepFixture;
 use poot_executor::{Executor, NoSync};
 use poot_graph_ir::{
-    AttentionAttrs, Builder, MatmulPrecision, OpKind, Operand, OperandPrecision, Slot, TensorType,
+    Atom, AttentionAttrs, Builder, MatmulPrecision, OpKind, OperandPrecision, Slot, TensorType,
 };
 use poot_graph_plan::Target;
 use poot_graph_plan::{CompileLimits, CompileOptions};
@@ -52,7 +52,7 @@ fn softcapped_attention(q_scale: f32) -> Fixture {
                 precision: OperandPrecision::Exact,
                 ..AttentionAttrs::new(HQ / HKV, 1.0e-6, Some(30.0))
             }),
-            [q, k, v, mask].map(|t| Operand::Value(t.id())).to_vec(),
+            [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
         )
         .expect("the attention types");
     plan.declare_result(out).unwrap();

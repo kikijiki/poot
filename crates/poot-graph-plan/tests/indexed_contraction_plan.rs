@@ -4,7 +4,7 @@
 //!
 //! Every row drives the production `compile` for each backend and reads what `Program::planned()` holds.
 
-use poot_graph_ir::op::{BinOp, ContractionHead, RedOp};
+use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, RedOp};
 use poot_graph_ir::{Builder, Graph, MatmulPrecision, OpKind, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, IndexedRows, KernelChoice, Plan, Program, Target, compile,
@@ -86,7 +86,11 @@ fn indexed(m: usize, gate: bool) -> Graph {
     if gate {
         let gate = b.constant("gate", TensorType::f32(vec![m])).unwrap();
         out = b
-            .binary(BinOp::Mul, out, b.reshape(gate, vec![m, 1]).unwrap())
+            .binary(
+                ElementwiseBinOp::Mul,
+                out,
+                b.reshape(gate, vec![m, 1]).unwrap(),
+            )
             .unwrap();
     }
     b.finish(out).unwrap()
@@ -197,7 +201,10 @@ fn routed_gate_weighting_compiles_to_one_indexed_contraction_epilogue() {
                 "{label}"
             );
             assert_eq!(
-                count(&fused, |op| matches!(op, OpKind::Binary(BinOp::Mul))),
+                count(&fused, |op| matches!(
+                    op,
+                    OpKind::Binary(ElementwiseBinOp::Mul)
+                )),
                 0,
                 "{label}"
             );
@@ -208,7 +215,7 @@ fn routed_gate_weighting_compiles_to_one_indexed_contraction_epilogue() {
 
 /// An F32 id operand never reaches the planner: inference admits an I32 id only, with a typed `DtypeOp` error.
 ///
-/// Mutation: admit `F32` in `check_index_dtype` (`op.rs`); the F32 id infers and this row goes red.
+/// Mutation: admit `F32` in `check_index_dtype` (`op/infer.rs`); the F32 id infers and this row goes red.
 #[test]
 fn an_f32_id_operand_is_refused_by_inference() {
     let error = OpKind::indexed_matmul()
@@ -252,7 +259,7 @@ fn checkpoint_order(m: usize, second_consumer: bool) -> Graph {
         let sum = |t, axis, keepdim| b.reduce(RedOp::Sum, t, axis, keepdim).unwrap();
         let per_expert = sum(sum(w_ekn, 2, false), 1, false);
         let total = b.reshape(sum(per_expert, 0, true), vec![1, 1]).unwrap();
-        let joined = b.binary(BinOp::Add, out, total).unwrap();
+        let joined = b.binary(ElementwiseBinOp::Add, out, total).unwrap();
         return b.finish(joined).unwrap();
     }
     b.finish(out).unwrap()
@@ -402,7 +409,11 @@ fn a_checkpoint_order_weight_under_the_gate_epilogue_plans_no_transpose() {
                 .indexed_matmul(x, b.transpose(w, vec![0, 2, 1]).unwrap(), ids)
                 .unwrap();
             let out = b
-                .binary(BinOp::Mul, product, b.reshape(gate, vec![m, 1]).unwrap())
+                .binary(
+                    ElementwiseBinOp::Mul,
+                    product,
+                    b.reshape(gate, vec![m, 1]).unwrap(),
+                )
                 .unwrap();
             let program = program(&b.finish(out).unwrap(), backend, schedule_for(m));
             let label = format!("{backend:?} M={m}");
@@ -451,7 +462,11 @@ fn bf16_experts(m: usize, checkpoint_order: bool, gate: bool) -> Graph {
     if gate {
         let gate = b.constant("gate", TensorType::f32(vec![m])).unwrap();
         out = b
-            .binary(BinOp::Mul, out, b.reshape(gate, vec![m, 1]).unwrap())
+            .binary(
+                ElementwiseBinOp::Mul,
+                out,
+                b.reshape(gate, vec![m, 1]).unwrap(),
+            )
             .unwrap();
     }
     b.finish(out).unwrap()
@@ -586,15 +601,22 @@ fn bf16_checkpoint_order_shared(reader: SecondReader) -> Graph {
             let other = b
                 .constant("other", TensorType::f32(vec![EXPERTS, K, N]))
                 .unwrap();
-            b.binary(BinOp::Mul, b.cast(w_ekn, DType::F32).unwrap(), other)
-                .unwrap()
+            b.binary(
+                ElementwiseBinOp::Mul,
+                b.cast(w_ekn, DType::F32).unwrap(),
+                other,
+            )
+            .unwrap()
         }
         SecondReader::Binary => {
             let other = b
                 .constant("other", TensorType::new(vec![EXPERTS, K, N], DType::BF16))
                 .unwrap();
-            b.cast(b.binary(BinOp::Add, w_ekn, other).unwrap(), DType::F32)
-                .unwrap()
+            b.cast(
+                b.binary(ElementwiseBinOp::Add, w_ekn, other).unwrap(),
+                DType::F32,
+            )
+            .unwrap()
         }
     };
     let sum = |t, axis, keepdim| b.reduce(RedOp::Sum, t, axis, keepdim).unwrap();
@@ -605,7 +627,7 @@ fn bf16_checkpoint_order_shared(reader: SecondReader) -> Graph {
         SecondReader::Reduce => b.cast(total, DType::F32).unwrap(),
         SecondReader::Cast | SecondReader::Binary | SecondReader::Fused => total,
     };
-    let joined = b.binary(BinOp::Add, out, total).unwrap();
+    let joined = b.binary(ElementwiseBinOp::Add, out, total).unwrap();
     b.finish(joined).unwrap()
 }
 

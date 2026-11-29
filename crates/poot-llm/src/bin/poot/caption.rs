@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use poot_llm::driver::{
-    Driver, DriverOptions, GenerateRequest, Layout, LoadOptions, ModelHandle, open_executor,
+    AdmittedKvLayout, Driver, DriverOptions, GenerateRequest, LoadOptions, ModelHandle,
+    open_executor,
 };
 use poot_llm::{Apng, ApngError, FrontEndSession, GenerationControl, Sampler, decode_image};
 use poot_models::multimodal::front_end::{ChatTurn, Media, Video};
@@ -94,7 +95,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
     );
     let mut text = Driver::new(handle, open_executor(choice)?, options)
         .context("open the text decoder")?
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let generation = text
         .generate_with_inputs(
             GenerateRequest {

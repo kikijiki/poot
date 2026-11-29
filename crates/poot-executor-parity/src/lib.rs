@@ -1241,7 +1241,7 @@ mod device_time_tests {
 #[cfg(test)]
 mod compare_tests {
     use poot_graph_ir::analysis::Tier2Class;
-    use poot_graph_ir::{BinOp, Builder, TensorType, UnOp};
+    use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, TensorType};
     use poot_target::Backend;
     use poot_tensor::HostTensor;
     use poot_test_util::device_caps::default_caps_for;
@@ -1263,9 +1263,9 @@ mod compare_tests {
         let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
         let s = b.constant("s", TensorType::f32(vec![4, 8])).unwrap();
         let bias = b.constant("bias", TensorType::f32(vec![4, 8])).unwrap();
-        let scaled = b.binary(BinOp::Mul, x, s).unwrap();
-        let e = b.unary(UnOp::Exp, scaled).unwrap();
-        let out = b.binary(BinOp::Add, e, bias).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, x, s).unwrap();
+        let e = b.unary(ElementwiseUnOp::Exp, scaled).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, e, bias).unwrap();
         let graph = b.finish(out).unwrap();
         let store = store_for(&graph);
         Fixture {

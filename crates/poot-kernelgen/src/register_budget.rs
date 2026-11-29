@@ -3,14 +3,15 @@
 //! scratch memory inside the key and depth loops; the tiled attention at its planned tiling did, 60-120 VGPRs
 //! of it, until the AMDGCN compile stopped LLVM re-unrolling the generators' own unrolled loops (POOT-1428).
 
+use poot_graph_ir::KeyLayout;
 use std::path::Path;
 
-use poot_codegen::{Target, artifact_path};
+use poot_codegen::{CodegenTarget, artifact_path};
 use poot_target::{AmdArch, Backend, BufferStorage, DeviceCaps, Queried, RegisterFile};
 
 use crate::attention::{
-    AttentionMicro, AttentionSchedule, AttentionSink, AttentionSpec, KeyBound, KeyLayout, LaneTile,
-    MaskKind, QOperand, ScoreTransform, WaveTile, attention_body,
+    AttentionMicro, AttentionSchedule, AttentionSink, AttentionSpec, KeyBound, LaneTile, MaskKind,
+    QOperand, ScoreTransform, WaveTile, attention_body,
 };
 use crate::contraction::{
     DenseTiledWeight, RegisterTiling, TiledExtents, TiledShape, dense_tiled_contraction,
@@ -55,7 +56,7 @@ fn compiled_code_object(body: &poot_kernel_ir::Body) -> Option<std::path::PathBu
         .join("poot-kernelgen-unit-test")
         .join(format!("{}_registers", body.name));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = artifact_path(&dir, &body.name, Target::AmdGcn(arch));
+    let out = artifact_path(&dir, &body.name, CodegenTarget::AmdGcn(arch));
     crate::unit_helpers::compile_amdgcn_or_skip(&body.name, body, arch, &out).then_some(out)
 }
 
@@ -127,7 +128,7 @@ fn tiled_spec(br: usize, bc: usize, score: (usize, usize), out: (usize, usize)) 
 /// The tiled attention at every tiling the planner can choose for a 16-head, 8-key/value-head, 128-wide
 /// prefill (its rows, key blocks and lane tiles: `attention_tiling`'s candidates) spills no register. Before the
 /// AMDGCN compile disabled LLVM's unroller, `br 32, bc 16` (the planner's pick on a 64 KiB LDS) took 256 VGPRs with
-/// 68 spilled, `br 16, bc 32` 117 spilled. Mutation: drop `-fno-unroll-loops` from `Target::llc_args`; the
+/// 68 spilled, `br 16, bc 32` 117 spilled. Mutation: drop `-fno-unroll-loops` from `CodegenTarget::llc_args`; the
 /// `br 32, bc 16` row reads `spilled 68 VGPRs`.
 #[test]
 fn the_tiled_attention_at_its_planned_tilings_spills_no_register() {
@@ -533,13 +534,13 @@ fn only_a_body_the_generator_unrolled_carries_the_no_unroll_metadata() {
     let tiled = tiled_spec(32, 16, (2, 2), (8, 4));
     let tiled_body =
         attention_body("tiled", &tiled, 0..tiled.workgroups(), 1, ROCM_ROUNDING).unwrap();
-    let ir = poot_codegen::emit_llvm_ir(&tiled_body, Target::AmdGcn(arch)).unwrap();
+    let ir = poot_codegen::emit_llvm_ir(&tiled_body, CodegenTarget::AmdGcn(arch)).unwrap();
     assert!(
         ir.contains(", !llvm.loop !0"),
         "no loop carries the metadata"
     );
     assert!(ir.contains("!1 = !{!\"llvm.loop.unroll.disable\"}"));
-    let nvptx = poot_codegen::emit_llvm_ir(&tiled_body, Target::Nvptx).unwrap();
+    let nvptx = poot_codegen::emit_llvm_ir(&tiled_body, CodegenTarget::Nvptx).unwrap();
     assert!(!nvptx.contains("llvm.loop"), "NVPTX takes no loop metadata");
 
     // The split-KV combine is a loop nest the backend may unroll: no generator-unrolled loop in it. (The
@@ -551,7 +552,7 @@ fn only_a_body_the_generator_unrolled_carries_the_no_unroll_metadata() {
         lanes: 32,
     };
     let streaming_body = crate::attention::attention_combine_body("combine", &combine, 1).unwrap();
-    let ir = poot_codegen::emit_llvm_ir(&streaming_body, Target::AmdGcn(arch)).unwrap();
+    let ir = poot_codegen::emit_llvm_ir(&streaming_body, CodegenTarget::AmdGcn(arch)).unwrap();
     assert!(
         !ir.contains("llvm.loop"),
         "the backend unrolls a streaming body"
@@ -567,7 +568,7 @@ fn compiled_k_loop(body: &poot_kernel_ir::Body) -> Option<Vec<String>> {
         .join("poot-kernelgen-unit-test")
         .join(format!("{}_loop", body.name));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = artifact_path(&dir, &body.name, Target::AmdGcn(arch));
+    let out = artifact_path(&dir, &body.name, CodegenTarget::AmdGcn(arch));
     if !crate::unit_helpers::compile_amdgcn_or_skip(&body.name, body, arch, &out) {
         return None;
     }
@@ -828,7 +829,7 @@ struct PtxRegisters {
 const PTXAS_IMAGE: &str = "docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04";
 
 /// What `ptxas -v -arch=sm_80` reports for `body` compiled to PTX, or `None` (a reported skip) where `llc`, `podman`
-/// or the CUDA image is absent. The PTX is the kernel `compile` writes for `Target::Nvptx`, the same artifact a pod
+/// or the CUDA image is absent. The PTX is the kernel `compile` writes for `CodegenTarget::Nvptx`, the same artifact a pod
 /// loads.
 fn ptxas_registers(body: &poot_kernel_ir::Body) -> Option<PtxRegisters> {
     let skip = |why: &str| {
@@ -857,7 +858,7 @@ fn ptxas_registers(body: &poot_kernel_ir::Body) -> Option<PtxRegisters> {
         .join(format!("{}_ptxas", body.name));
     std::fs::create_dir_all(&dir).unwrap();
     let ptx = dir.join(format!("{}.ptx", body.name));
-    poot_codegen::compile(body, Target::Nvptx, &ptx)
+    poot_codegen::compile(body, CodegenTarget::Nvptx, &ptx)
         .unwrap_or_else(|error| panic!("{}: NVPTX compile: {error}", body.name));
     let mount = format!("{}:/work:ro,z", dir.display());
     let output = std::process::Command::new("podman")
@@ -1150,7 +1151,8 @@ fn the_gemv_geometries_within_the_register_budget_spill_no_register() {
         .filter(|format| {
             matches!(
                 format.descriptor().storage,
-                poot_quant::format::Storage::Blocks(_) | poot_quant::format::Storage::Planar(_)
+                poot_quant::format::OperandStorage::Blocks(_)
+                    | poot_quant::format::OperandStorage::Planar(_)
             )
         })
     {

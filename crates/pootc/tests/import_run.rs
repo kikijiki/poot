@@ -21,7 +21,7 @@ use std::process::Command;
 
 use poot_codegen::CompiledKernel;
 use poot_kernel_ir::Body;
-use poot_wgpu_runtime::{Context, KernelBuffer};
+use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
 /// Serialize GPU access within this test binary: the Intel Arc Vulkan driver segfaults when several tests
 /// create/use wgpu devices on it concurrently. Poison-tolerant. Hold for the dispatch.
@@ -190,7 +190,7 @@ fn staged_handle(
 ) -> CompiledKernel {
     let dir = std::env::temp_dir().join("pootc-sealed-artifacts");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::from(target));
+    let out = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::from(target));
     let artifact = poot_codegen::compile_kernel(body, target, &out)
         .unwrap_or_else(|error| panic!("recompiling {name}: {error}"));
     assert_eq!(
@@ -573,7 +573,7 @@ fn llc_spin_depth4_and_reproducer() {
     }
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         let _ = std::fs::remove_dir_all(&out_dir);
         return;
     };
@@ -606,7 +606,7 @@ fn add_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 3, "add has 3 slice params");
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     // `add`'s bounds-check Asserts against `a`/`b` are not provably redundant with the `if i < c.len()`
@@ -654,7 +654,7 @@ fn assert_trap_reports_the_spirv_error_word_on_wgpu() {
     );
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -698,7 +698,7 @@ fn assert_trap_reports_the_spirv_error_word_on_wgpu() {
         .expect_err(
             "idx[2] == 4 is out of range for a 4-element data buffer; the assert must trap",
         );
-    let poot_wgpu_runtime::RuntimeError::KernelAssertFailed { kernel, code } = err else {
+    let poot_wgpu_runtime::WgpuError::KernelAssertFailed { kernel, code } = err else {
         panic!("expected KernelAssertFailed, got {err:?}");
     };
     assert_eq!(kernel, "assert_trap_fault");
@@ -862,7 +862,7 @@ fn from_bits_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 3);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [1.0f32, 2.0, 3.0, 4.0];
@@ -892,7 +892,7 @@ fn rowsum_loop_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     // 2 rows x 4 cols: row sums are 1+2+3+4=10 and 10+20+30+40=100.
@@ -917,7 +917,7 @@ fn rowsum_for_loop_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
@@ -942,7 +942,7 @@ fn rowsum_inclusive_for_loop_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [1.0f32, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
@@ -967,7 +967,7 @@ fn for_over_slice_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [1.0f32, 2.0, 3.0, 4.0];
@@ -991,7 +991,7 @@ fn math_unary_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [4.0f32, 9.0, 16.0];
@@ -1017,7 +1017,7 @@ fn rmsnorm_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 3);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     // two rows of D=4; non-trivial weights so the broadcast multiply is exercised.
@@ -1063,7 +1063,7 @@ fn softmax_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [1.0f32, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 10.0];
@@ -1105,7 +1105,7 @@ fn shape_generic_kernel_runs_any_shape_from_one_body() {
     assert_eq!(params, 3);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -1154,7 +1154,7 @@ fn shape_generic_rmsnorm_runs_any_hidden_dim_from_one_body() {
     assert_eq!(params, 4);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -1223,7 +1223,7 @@ fn imported_kernel_matches_kernelgen_reduce_last() {
     let (compiled_kernel, _, _needs_error_word) = pootc_compile(kernel, "rowsum_dyn");
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let x = [
@@ -1290,7 +1290,7 @@ fn workgroup_index_intrinsics_imported_and_run_on_gpu() {
     assert_eq!(params, 1);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let n = 128usize; // 2 workgroups of 64
@@ -1326,7 +1326,7 @@ fn imported_lds_reduction_matches_kernelgen() {
     assert_eq!(params, 2);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let a: Vec<f32> = (0..64).map(|i| i as f32).collect(); // sum = 2016
@@ -1380,7 +1380,7 @@ fn imported_argmax_matches_host_argmax() {
     assert_eq!((partials_params, finalize_params), (2, 2));
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let wg = [256u32, 1, 1];
@@ -1477,7 +1477,7 @@ fn imported_argmax_chunk_and_combine_match_host_argmax() {
     );
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -1587,7 +1587,7 @@ fn host_random_uniform_row(seed: u32, vocab: usize) -> Vec<f32> {
 }
 
 /// `-log(-log(u))`: the Gumbel(0,1) transform `poot_blocks::sampling::gumbel` composes in-graph
-/// (`UnOp::Log`/`UnOp::Neg`), applied host-side here since this file dispatches the kernel directly
+/// (`ElementwiseUnOp::Log`/`ElementwiseUnOp::Neg`), applied host-side here since this file dispatches the kernel directly
 /// (bypassing the planner/graph). `random_uniform.rs`'s `u` is always in `[2^-24, 1-2^-24]`, so this is
 /// always finite.
 fn host_gumbel_noise_row(seed: u32, vocab: usize) -> Vec<f32> {
@@ -1610,7 +1610,7 @@ fn imported_random_uniform_matches_cpu_oracle() {
     );
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -1783,7 +1783,7 @@ fn imported_sample_gumbel_argmax_batched_matches_cpu_oracle() {
     );
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -1896,7 +1896,7 @@ fn imported_sample_truncated_gumbel_argmax_batched_matches_cpu_oracle() {
     );
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -2012,7 +2012,7 @@ fn imported_sample_topp_gumbel_argmax_batched_matches_cpu_oracle() {
     );
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
 
@@ -2232,9 +2232,9 @@ fn gumbel_select_nvptx_add_is_marked_no_contract_and_isa_guaranteed_unfused() {
         let out = poot_codegen::artifact_path(
             &dir,
             &format!("gumbel_{tag}"),
-            poot_codegen::Target::Nvptx,
+            poot_codegen::CodegenTarget::Nvptx,
         );
-        let ir = poot_codegen::compile(body, poot_codegen::Target::Nvptx, &out)
+        let ir = poot_codegen::compile(body, poot_codegen::CodegenTarget::Nvptx, &out)
             .unwrap_or_else(|e| panic!("Nvptx compile ({tag}) failed: {e}"));
         let has_constrained = ir.contains("llvm.experimental.constrained.fadd.f32");
         let has_strictfp = ir.contains("strictfp");
@@ -2297,7 +2297,7 @@ fn imported_atomic_add_sum_smoke_runs_on_gpu() {
     let out_path = poot_codegen::artifact_path(
         &out_dir,
         "atomic_add_sum_smoke",
-        poot_codegen::Target::SpirvVulkan,
+        poot_codegen::CodegenTarget::SpirvVulkan,
     );
     let artifact =
         poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
@@ -2305,7 +2305,7 @@ fn imported_atomic_add_sum_smoke_runs_on_gpu() {
     let compiled_kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let n = 256u32; // 4 workgroups of 64: cross-workgroup atomic contention
@@ -2336,7 +2336,7 @@ fn imported_tiled_gemm_matches_reference() {
     assert_eq!(params, 4, "tiled_gemm: a, b, dims, out");
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     for (m, k, n) in [
@@ -2400,7 +2400,7 @@ fn imported_tiled_gemm_masked_matches_reference() {
     assert_eq!(params, 4, "tiled_gemm_masked: a, b, dims, out");
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     for (m, k, n) in [
@@ -2460,7 +2460,7 @@ fn matmul_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 3);
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let (m, n, k) = (2usize, 3, 4);
@@ -2506,7 +2506,7 @@ fn scale_kernel_imported_from_mir_runs_on_gpu() {
     assert_eq!(params, 2, "scale has 2 slice params");
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let a = [1.0f32, 2.0, 3.0, 4.0, 5.0];
@@ -2635,7 +2635,7 @@ fn barrier_in_branchy_loop_runs_on_gpu() {
     }
 
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let mut bufs = [

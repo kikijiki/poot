@@ -4,7 +4,7 @@ use super::*;
 fn moe_sparse_gpu_matches_dense() {
     // The sparse decode MoE (stable rank + ArgTopK + k expert FFNs) lowers on the GPU and matches the dense `moe`: stable rank,
     // rank inversion, gather-by-index and k FFNs are all GPU-native.
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_dense, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_dense, moe_sparse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -47,7 +47,7 @@ fn moe_sparse_gpu_matches_dense() {
     let dout = moe_dense(
         &bd,
         xd,
-        MoeWeights {
+        MoeTensors {
             router_w: rd,
             w_in: wid,
             w_out: wod,
@@ -76,7 +76,7 @@ fn moe_sparse_gpu_matches_dense() {
     let sout = moe_sparse(
         &bs,
         xs,
-        MoeWeights {
+        MoeTensors {
             router_w: rs,
             w_in: wis,
             w_out: wos,
@@ -115,7 +115,7 @@ fn moe_sparse_gpu_matches_dense() {
 /// the first and the output goes red.
 #[test]
 fn moe_sparse_decode_with_separated_experts_matches_the_oracle() {
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_sparse};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_sparse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -150,7 +150,7 @@ fn moe_sparse_decode_with_separated_experts_matches_the_oracle() {
     let out = moe_sparse(
         &b,
         x,
-        MoeWeights {
+        MoeTensors {
             router_w: router,
             w_in,
             w_out,
@@ -213,7 +213,7 @@ fn moe_grouped_gpu_matches_cpu() {
     // CPU eval oracle for a real prefill batch (L=4, so routing is batched over tokens, unlike the L=1 form
     // `moe_sparse_gpu_matches_dense` covers). Executor equivalence; the CPU-only decomposition check is
     // `moe_grouped_matches_dense` in poot-eval.
-    use poot_blocks::moe::{MoeDims, MoeWeights, moe_grouped};
+    use poot_blocks::moe::{MoeDims, MoeTensors, moe_grouped};
     use poot_graph_ir::op::OpKind;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -253,7 +253,7 @@ fn moe_grouped_gpu_matches_cpu() {
     let out = moe_grouped(
         &b,
         x,
-        MoeWeights {
+        MoeTensors {
             router_w: router,
             w_in,
             w_out,
@@ -272,7 +272,7 @@ fn moe_grouped_gpu_matches_cpu() {
     for eqn in g.eqns() {
         if matches!(eqn.op, OpKind::IndexedMatMul { .. }) {
             let x_id = match eqn.inputs[0] {
-                poot_graph_ir::Operand::Value(id) => id,
+                poot_graph_ir::Atom::Value(id) => id,
                 _ => panic!("IndexedMatMul's x operand must be a value"),
             };
             let m = g.aval(x_id).shape[0];

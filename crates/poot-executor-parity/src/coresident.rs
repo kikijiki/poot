@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Executor, NoSync, StepInputs};
-use poot_graph_ir::{BinOp, Builder, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, TensorType};
 use poot_graph_plan::Target;
 
 use crate::{Fixture, fixture_weights, staged_on, store_with};
@@ -23,7 +23,7 @@ pub fn same_graph_different_data_fixtures(offsets: &[f32]) -> Vec<Fixture> {
             let b = Builder::for_tests();
             let a = b.constant("a", TensorType::f32(vec![ROWS, COLS])).unwrap();
             let c = b.constant("b", TensorType::f32(vec![ROWS, COLS])).unwrap();
-            let sum = b.binary(BinOp::Add, a, c).unwrap();
+            let sum = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
             let graph = b.finish(sum).unwrap();
             let store = store_with(&graph, |_, data| data.iter_mut().for_each(|v| *v += offset));
             Fixture {

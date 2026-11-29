@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::{Builder, Graph, OpKind, TensorType, UnOp, ValueId};
+use poot_graph_ir::{Builder, ElementwiseUnOp, Graph, OpKind, TensorType, ValueId};
 use poot_graph_plan::fuse;
 use poot_tensor::HostTensor;
 
@@ -60,9 +60,9 @@ fn assert_close(a: &HostTensor, b: &HostTensor, tol: f32) {
 fn recip_tanh_erf_fused_region_matches_the_oracle() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
-    let g = b.unary(UnOp::Tanh, x).unwrap();
-    let e = b.unary(UnOp::Erf, g).unwrap();
-    let r = b.unary(UnOp::Recip, e).unwrap();
+    let g = b.unary(ElementwiseUnOp::Tanh, x).unwrap();
+    let e = b.unary(ElementwiseUnOp::Erf, g).unwrap();
+    let r = b.unary(ElementwiseUnOp::Recip, e).unwrap();
     let graph = b.finish(r).unwrap();
 
     let fused = fuse(&graph, poot_graph_plan::RowOutputs::Multiple).unwrap();

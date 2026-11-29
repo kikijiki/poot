@@ -15,7 +15,7 @@ The command-line options of `poot-serve`. Every setting is a flag: no environmen
 | `MODEL` (positional) | developer-local path | Safetensors directory or `.gguf` file. Always pass it. |
 | `ADDR` (positional) | `127.0.0.1:8080` | Bind address. |
 | `--backend` | `auto` | `wgpu`, `rocm`, `ptx`, `vulkan` or `auto`. `auto` opens PTX if a CUDA device opens, else ROCm if an HSA GPU agent opens, else wgpu, and never falls back after a refusal. A backend whose device is absent is refused at startup. `vulkan` fits the workload to the free memory `VK_EXT_memory_budget` reports and is refused on a driver without it. See [Picking a backend](./choosing-a-backend.md). |
-| `--placement` | `single` | `single`, `pipeline:ORD,ORD,...` (one layer stage per GPU ordinal) or `tensor:ORD,ORD,...` (one tensor-parallel rank per ordinal). A group needs two or more distinct ordinals and the `ptx` backend. See [Tensor parallelism](./tensor-parallelism.md). |
+| `--placement` | `single` | `single`, `pipeline:ORD,ORD,...` (one layer stage per GPU ordinal) or `tensor:ORD,ORD,...` (one tensor-parallel rank per ordinal). A group needs two or more distinct ordinals and a backend whose devices copy to one another (today `ptx`). See [Tensor parallelism](./tensor-parallelism.md). |
 | `--draft-lookup NGRAM:K` | off | Speculate by prompt lookup: match the last `NGRAM` tokens against earlier text and propose up to `K`. |
 | `--draft-model PATH:K` | off | Speculate with a draft model loaded from `PATH`, `K` tokens a round. Split at the last colon, so `PATH` may contain colons. |
 | `--draft-mtp K` | off | Speculate with the served model's own multi-token-prediction layer, `K` tokens a round. |
@@ -35,7 +35,7 @@ Refusals at startup:
 - A draft flag for a model whose recurrent state advances in granules of more than one token, or for a draft model with recurrent state.
 - `--draft-lookup` or `--draft-model` values that are not positive integers, a draft model that does not load, or a draft the target cannot verify (larger vocabulary, different token ids, fewer positions).
 - `--draft-mtp` for a model with no MTP layer or one with recurrent state, with adapters, or over a device group. See [Speculative decoding](./speculative-decoding.md#what-is-refused).
-- `--placement` groups on a backend other than `ptx`, and a GPU that cannot hold its share (the error names it). `--device-timing` is refused over a group.
+- `--placement` groups on a backend whose devices do not copy to one another, and a GPU that cannot hold its share (the error names it).
 - `--chat-template` with a value that has no jinja syntax (poot has no built-in templates), a template that does not compile, or a vision-language checkpoint. A template that fails to render a conversation answers that request with an error, never another format.
 - `--expert-pool` on a dense model, or `ROWS` below the experts one token selects or not below the model's expert count.
 - `--kv-dtype` with a value other than `f16`, `bf16` or `f32`, and `bf16` on `wgpu` or `vulkan` (SPIR-V has no bf16 type).

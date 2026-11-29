@@ -3,9 +3,9 @@ use std::num::NonZeroUsize;
 use super::guard_witness::{first_unobserved_clamp, producer_map};
 use super::selection::Definition;
 use super::{
-    BinOp, DType, EditError, Eqn, Graph, HashMap, HashSet, NumericalRewriteDecline,
-    NumericalRewriteReason, OpKind, Operand, RedOp, Scalar, Storage, TensorType, UnOp, ValueId,
-    with_eqns,
+    Atom, DType, EditError, ElementwiseBinOp, ElementwiseUnOp, Eqn, Graph, HashMap, HashSet,
+    NumericalRewriteDecline, NumericalRewriteReason, OpKind, RedOp, Scalar, Storage, TensorType,
+    ValueId, with_eqns,
 };
 use poot_graph_ir::{
     AttentionAttrs, ComputedConst, IndexRange, KeyLayout, KvBound, MaskOperand, RangeFacts,
@@ -50,7 +50,7 @@ pub enum AttentionDecline {
     /// `shifted` is not `Sub(scores, m)`.
     NotSub,
     /// The normalizer adds a sink mass (or the row maximum folds a sink logit) but the sink spelling is not
-    /// the one [`poot_graph_ir::ops::attention_masked_sinks`] emits: `m = Max(rowmax, sinks)`, `denom =
+    /// the one [`poot_graph_ir::ops::masked_attention`] with sinks emits: `m = Max(rowmax, sinks)`, `denom =
     /// Add(Sum(e), Exp(Sub(sinks, m)))`, both over the same `sinks`.
     SinkChain,
     /// The sink logits are not `Reshape(sinks [Hq], [1, Hq, 1, 1])`.
@@ -114,7 +114,7 @@ fn consumer_map(g: &Graph) -> ValueTable<Vec<usize>> {
     let mut consumers = ValueTable::filled(g.values().len(), Vec::new());
     for (index, eqn) in g.eqns().iter().enumerate() {
         for operand in &eqn.inputs {
-            if let Operand::Value(value) = operand {
+            if let Atom::Value(value) = operand {
                 consumers[*value].push(index);
             }
         }
@@ -127,18 +127,18 @@ fn is_liveness_root(g: &Graph, value: ValueId) -> bool {
 }
 
 /// `inputs` as `(value, scalar-literal)` in either order: commutative scalar placement (R467-005).
-fn value_and_scalar(inputs: &[Operand]) -> Option<(ValueId, Scalar)> {
+fn value_and_scalar(inputs: &[Atom]) -> Option<(ValueId, Scalar)> {
     match inputs {
-        [Operand::Value(value), Operand::Lit(scalar)] => Some((*value, *scalar)),
-        [Operand::Lit(scalar), Operand::Value(value)] => Some((*value, *scalar)),
+        [Atom::Value(value), Atom::Lit(scalar)] => Some((*value, *scalar)),
+        [Atom::Lit(scalar), Atom::Value(value)] => Some((*value, *scalar)),
         _ => None,
     }
 }
 
 /// `inputs` as `(value, value)`: both operands are values, in their original order.
-fn two_values(inputs: &[Operand]) -> Option<(ValueId, ValueId)> {
+fn two_values(inputs: &[Atom]) -> Option<(ValueId, ValueId)> {
     match inputs {
-        [Operand::Value(a), Operand::Value(b)] => Some((*a, *b)),
+        [Atom::Value(a), Atom::Value(b)] => Some((*a, *b)),
         _ => None,
     }
 }
@@ -161,15 +161,15 @@ pub(crate) fn canonicalize_with_declines(
     let mut out = g.edit();
     let mut declines = Vec::new();
     for eqn in out.eqns_mut() {
-        if matches!(eqn.op, OpKind::Binary(BinOp::Mul))
+        if matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul))
             && two_values(&eqn.inputs).is_some()
             && eqn.inputs.iter().any(|operand| {
-                let Operand::Value(value) = operand else {
+                let Atom::Value(value) = operand else {
                     return false;
                 };
-                producers
-                    .get(value)
-                    .is_some_and(|&index| matches!(g.eqns()[index].op, OpKind::Unary(UnOp::Recip)))
+                producers.get(value).is_some_and(|&index| {
+                    matches!(g.eqns()[index].op, OpKind::Unary(ElementwiseUnOp::Recip))
+                })
             })
         {
             declines.push(NumericalRewriteDecline {
@@ -181,14 +181,14 @@ pub(crate) fn canonicalize_with_declines(
             continue;
         }
         for operand in &mut eqn.inputs {
-            let Operand::Value(side) = operand else {
+            let Atom::Value(side) = operand else {
                 continue;
             };
             let Some(&index) = producers.get(side) else {
                 continue;
             };
             let mul = &g.eqns()[index];
-            if !matches!(mul.op, OpKind::Binary(BinOp::Mul))
+            if !matches!(mul.op, OpKind::Binary(ElementwiseBinOp::Mul))
                 || consumers[*side].len() != 1
                 || is_liveness_root(g, *side)
             {
@@ -203,7 +203,7 @@ pub(crate) fn canonicalize_with_declines(
             {
                 // Multiplication by +1 is an identity, including subnormals and signed zero.
                 // The contraction still computes every product in the same order.
-                *operand = Operand::Value(input);
+                *operand = Atom::Value(input);
             } else {
                 declines.push(NumericalRewriteDecline {
                     value: eqn.out,
@@ -257,7 +257,7 @@ fn select_operands(
         return None;
     }
     match eqn.inputs.as_slice() {
-        [Operand::Value(cond), Operand::Value(t), Operand::Value(f)] => Some([*cond, *t, *f]),
+        [Atom::Value(cond), Atom::Value(t), Atom::Value(f)] => Some([*cond, *t, *f]),
         _ => None,
     }
 }
@@ -285,7 +285,7 @@ fn is_key_ends(g: &Graph, prod: &HashMap<ValueId, usize>, ends: ValueId, lk: usi
     let Some(eqn) = prod.get(&ends).map(|&i| &g.eqns()[i]) else {
         return false;
     };
-    matches!(eqn.op, OpKind::Binary(BinOp::Add))
+    matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Add))
         && matches!(
             value_and_scalar(&eqn.inputs),
             Some((iota, Scalar::I32(1))) if iota_len(g, prod, iota, DType::I32) == Some(lk)
@@ -301,7 +301,7 @@ fn reshaped_from(
 ) -> Option<ValueId> {
     let eqn = prod.get(&value).map(|&i| &g.eqns()[i])?;
     match (&eqn.op, eqn.inputs.as_slice()) {
-        (OpKind::Reshape { shape: target }, [Operand::Value(source)]) if target == shape => {
+        (OpKind::Reshape { shape: target }, [Atom::Value(source)]) if target == shape => {
             Some(*source)
         }
         _ => None,
@@ -320,7 +320,7 @@ fn live_active_len(
     along: [usize; 4],
 ) -> Option<ValueId> {
     let eqn = prod.get(&active).map(|&i| &g.eqns()[i])?;
-    let (OpKind::Binary(BinOp::Ge), [Operand::Value(len_view), Operand::Value(ends_view)]) =
+    let (OpKind::Binary(ElementwiseBinOp::Ge), [Atom::Value(len_view), Atom::Value(ends_view)]) =
         (&eqn.op, eqn.inputs.as_slice())
     else {
         return None;
@@ -359,7 +359,7 @@ fn is_live_fallback(
                 return false;
             };
             match (&eqn.op, value_and_scalar(&eqn.inputs)) {
-                (OpKind::Binary(BinOp::Add), Some((zero, Scalar::F32(inf))))
+                (OpKind::Binary(ElementwiseBinOp::Add), Some((zero, Scalar::F32(inf))))
                     if inf == f32::NEG_INFINITY =>
                 {
                     zero
@@ -371,7 +371,7 @@ fn is_live_fallback(
     let Some(eqn) = prod.get(&zero_range).map(|&i| &g.eqns()[i]) else {
         return false;
     };
-    matches!(eqn.op, OpKind::Binary(BinOp::Mul))
+    matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul))
         && matches!(
             value_and_scalar(&eqn.inputs),
             Some((iota, Scalar::F32(zero)))
@@ -426,7 +426,7 @@ fn peel_key(
         let OpKind::Concat { axis } = eqn.op else {
             return None;
         };
-        let [Operand::Value(head), Operand::Value(tail)] = eqn.inputs.as_slice() else {
+        let [Atom::Value(head), Atom::Value(tail)] = eqn.inputs.as_slice() else {
             return None;
         };
         let (shared, tail_rep) = peel_repeat_kv(g, prod, *tail);
@@ -458,7 +458,7 @@ fn peel_widen(g: &Graph, prod: &HashMap<ValueId, usize>, value: ValueId) -> Valu
     prod.get(&value)
         .map(|&i| &g.eqns()[i])
         .and_then(|eqn| match (&eqn.op, eqn.inputs.as_slice()) {
-            (OpKind::Cast { to: DType::F32 }, [Operand::Value(stored)])
+            (OpKind::Cast { to: DType::F32 }, [Atom::Value(stored)])
                 if matches!(g.aval(*stored).dtype, DType::F16 | DType::BF16) =>
             {
                 Some(*stored)
@@ -487,22 +487,23 @@ fn paged_block(
 ) -> Option<NonZeroUsize> {
     let flat = reshaped_from(g, prod, slots, &[positions])?;
     let sum = prod.get(&flat).map(|&i| &g.eqns()[i])?;
-    if !matches!(sum.op, OpKind::Binary(BinOp::Add)) {
+    if !matches!(sum.op, OpKind::Binary(ElementwiseBinOp::Add)) {
         return None;
     }
     sum.inputs.iter().find_map(|operand| {
-        let Operand::Value(addend) = operand else {
+        let Atom::Value(addend) = operand else {
             return None;
         };
         let broadcast = prod.get(addend).map(|&i| &g.eqns()[i])?;
-        let [Operand::Value(scaled)] = broadcast.inputs.as_slice() else {
+        let [Atom::Value(scaled)] = broadcast.inputs.as_slice() else {
             return None;
         };
         let mul = prod.get(scaled).map(|&i| &g.eqns()[i])?;
         match (&mul.op, mul.inputs.as_slice()) {
-            (OpKind::Binary(BinOp::Mul), [Operand::Value(_), Operand::Lit(Scalar::I32(block))]) => {
-                usize::try_from(*block).ok().and_then(NonZeroUsize::new)
-            }
+            (
+                OpKind::Binary(ElementwiseBinOp::Mul),
+                [Atom::Value(_), Atom::Lit(Scalar::I32(block))],
+            ) => usize::try_from(*block).ok().and_then(NonZeroUsize::new),
             _ => None,
         }
     })
@@ -515,8 +516,7 @@ fn paged_block(
 /// view to drift from it. `None` for any other chain.
 fn peel_paged_view(g: &Graph, prod: &HashMap<ValueId, usize>, view: ValueId) -> Option<PagedView> {
     let eqn = prod.get(&view).map(|&i| &g.eqns()[i])?;
-    let (OpKind::Transpose { perm }, [Operand::Value(rows_first)]) =
-        (&eqn.op, eqn.inputs.as_slice())
+    let (OpKind::Transpose { perm }, [Atom::Value(rows_first)]) = (&eqn.op, eqn.inputs.as_slice())
     else {
         return None;
     };
@@ -528,7 +528,7 @@ fn peel_paged_view(g: &Graph, prod: &HashMap<ValueId, usize>, view: ValueId) -> 
     };
     let gathered = reshaped_from(g, prod, *rows_first, &[rows, cap, hkv, d])?;
     let gather = prod.get(&gathered).map(|&i| &g.eqns()[i])?;
-    let (OpKind::Gather { axis: 0 }, [Operand::Value(pool), Operand::Value(slots)]) =
+    let (OpKind::Gather { axis: 0 }, [Atom::Value(pool), Atom::Value(slots)]) =
         (&gather.op, gather.inputs.as_slice())
     else {
         return None;
@@ -576,10 +576,10 @@ fn peel_paged_kv(
 /// produced by that exact 3-op chain (the `n_rep == 1` case emits nothing), return `(v, 1)`.
 fn peel_repeat_kv(g: &Graph, prod: &HashMap<ValueId, usize>, v: ValueId) -> (ValueId, usize) {
     let pe = |x: ValueId| -> Option<&Eqn> { prod.get(&x).map(|&i| &g.eqns()[i]) };
-    let val = |o: &Operand| -> Option<ValueId> {
+    let val = |o: &Atom| -> Option<ValueId> {
         match o {
-            Operand::Value(x) => Some(*x),
-            Operand::Lit(_) => None,
+            Atom::Value(x) => Some(*x),
+            Atom::Lit(_) => None,
         }
     };
     (|| {
@@ -625,7 +625,7 @@ fn peel_repeat_kv(g: &Graph, prod: &HashMap<ValueId, usize>, v: ValueId) -> (Val
 /// The scaled `Q Kᵀ` product (with optional Gemma2/Grok softcap) under the additive mask: either the
 /// plain `Mul(qk, scale_lit)` or, card 198, the softcap chain `ops::softcap` inserts around it:
 /// `Mul(Tanh(Mul(Mul(qk, scale_lit), 1/cap_lit)), cap_lit)`, i.e. `cap * tanh((qk*scale) / cap)`.
-/// `ops::tanh` is the single `UnOp::Tanh` primitive, so a non-softcap, non-tanh chain never matches.
+/// `ops::tanh` is the single `ElementwiseUnOp::Tanh` primitive, so a non-softcap, non-tanh chain never matches.
 ///
 /// Both the scale and the `1/cap` constants are matched in either operand position (R467-005 scalar
 /// placement). Returns `(qk, scale, softcap)`.
@@ -641,7 +641,7 @@ fn match_pre_mask(
         // fused definition's post-contraction multiplication by +1 is exact; no scale moves.
         return Ok((pre_mask, 1.0, None));
     }
-    if !matches!(eqn.op, OpKind::Binary(BinOp::Mul)) {
+    if !matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul)) {
         return Err(AttentionDecline::ScoreProduct);
     }
     let (product, scalar) = value_and_scalar(&eqn.inputs).ok_or(AttentionDecline::ScoreProduct)?;
@@ -661,15 +661,15 @@ fn match_pre_mask(
     if cap == 0.0 {
         return Err(AttentionDecline::SoftcapRecip);
     }
-    if !matches!(product_eqn.op, OpKind::Unary(UnOp::Tanh)) {
+    if !matches!(product_eqn.op, OpKind::Unary(ElementwiseUnOp::Tanh)) {
         return Err(AttentionDecline::SoftcapShape);
     }
-    let Some(Operand::Value(tanh_arg)) = product_eqn.inputs.first() else {
+    let Some(Atom::Value(tanh_arg)) = product_eqn.inputs.first() else {
         return Err(AttentionDecline::SoftcapShape);
     };
     let tanh_arg = *tanh_arg;
     let arg_eqn = pe(tanh_arg).ok_or(AttentionDecline::SoftcapShape)?;
-    if !matches!(arg_eqn.op, OpKind::Binary(BinOp::Mul)) {
+    if !matches!(arg_eqn.op, OpKind::Binary(ElementwiseBinOp::Mul)) {
         return Err(AttentionDecline::SoftcapShape);
     }
     let (rawscore, inv_cap) =
@@ -681,7 +681,7 @@ fn match_pre_mask(
         return Err(AttentionDecline::SoftcapRecip);
     }
     let rawscore_eqn = pe(rawscore).ok_or(AttentionDecline::SoftcapShape)?;
-    if !matches!(rawscore_eqn.op, OpKind::Binary(BinOp::Mul)) {
+    if !matches!(rawscore_eqn.op, OpKind::Binary(ElementwiseBinOp::Mul)) {
         return Err(AttentionDecline::SoftcapShape);
     }
     let (qk, scale) =
@@ -711,10 +711,10 @@ pub(super) fn match_attention(
     root: &Eqn,
 ) -> Result<AttnMatch, AttentionDecline> {
     let pe = |v: ValueId| -> Option<&Eqn> { prod.get(&v).map(|&i| &g.eqns()[i]) };
-    let val = |o: &Operand| -> Option<ValueId> {
+    let val = |o: &Atom| -> Option<ValueId> {
         match o {
-            Operand::Value(x) => Some(*x),
-            Operand::Lit(_) => None,
+            Atom::Value(x) => Some(*x),
+            Atom::Lit(_) => None,
         }
     };
     let last_axis = |v: ValueId| g.aval(v).rank().saturating_sub(1);
@@ -733,7 +733,7 @@ pub(super) fn match_attention(
 
     // p = Div(e, denom)
     let div = pe(p).ok_or(AttentionDecline::NotDiv)?;
-    if !matches!(div.op, OpKind::Binary(BinOp::Div)) {
+    if !matches!(div.op, OpKind::Binary(ElementwiseBinOp::Div)) {
         return Err(AttentionDecline::NotDiv);
     }
     let e =
@@ -744,7 +744,7 @@ pub(super) fn match_attention(
     // denom = ReduceSum(e, last, keepdim) over the SAME e; with a sink, denom = Add(that sum, the sink mass)
     let denom_eqn = pe(denom).ok_or(AttentionDecline::Denom)?;
     let (sum_eqn, sink_mass) = match (&denom_eqn.op, two_values(&denom_eqn.inputs)) {
-        (OpKind::Binary(BinOp::Add), Some((a, b))) => {
+        (OpKind::Binary(ElementwiseBinOp::Add), Some((a, b))) => {
             // The sum is the addend that reduces `e`; the other is the sink's mass.
             let reduces = |v: ValueId| {
                 pe(v).filter(|eqn| matches!(eqn.op, OpKind::Reduce { op: RedOp::Sum, .. }))
@@ -769,13 +769,13 @@ pub(super) fn match_attention(
 
     // e = Exp(shifted); shifted = Sub(scores, m)
     let e_eqn = pe(e).ok_or(AttentionDecline::NotExp)?;
-    if !matches!(e_eqn.op, OpKind::Unary(UnOp::Exp)) {
+    if !matches!(e_eqn.op, OpKind::Unary(ElementwiseUnOp::Exp)) {
         return Err(AttentionDecline::NotExp);
     }
     let shifted = val(e_eqn.inputs.first().ok_or(AttentionDecline::NotExp)?)
         .ok_or(AttentionDecline::NotExp)?;
     let sub = pe(shifted).ok_or(AttentionDecline::NotSub)?;
-    if !matches!(sub.op, OpKind::Binary(BinOp::Sub)) {
+    if !matches!(sub.op, OpKind::Binary(ElementwiseBinOp::Sub)) {
         return Err(AttentionDecline::NotSub);
     }
     let scores =
@@ -786,7 +786,7 @@ pub(super) fn match_attention(
     // m = ReduceMax(scores, last, keepdim) over the SAME scores; with a sink, m = Max(that, sinks)
     let m_eqn = pe(m).ok_or(AttentionDecline::RowMax)?;
     let (row_max, sink_logits) = match (&m_eqn.op, two_values(&m_eqn.inputs)) {
-        (OpKind::Binary(BinOp::Max), Some((row_max, logits))) => (row_max, Some(logits)),
+        (OpKind::Binary(ElementwiseBinOp::Max), Some((row_max, logits))) => (row_max, Some(logits)),
         _ => (m, None),
     };
     let row_max_eqn = pe(row_max).ok_or(AttentionDecline::RowMax)?;
@@ -804,12 +804,12 @@ pub(super) fn match_attention(
         (None, None) => None,
         (Some(logits), Some(mass)) => {
             let mass_eqn = pe(mass).ok_or(AttentionDecline::SinkChain)?;
-            let [Operand::Value(shifted_sink)] = mass_eqn.inputs.as_slice() else {
+            let [Atom::Value(shifted_sink)] = mass_eqn.inputs.as_slice() else {
                 return Err(AttentionDecline::SinkChain);
             };
             let shifted_sink = pe(*shifted_sink).ok_or(AttentionDecline::SinkChain)?;
-            if !matches!(mass_eqn.op, OpKind::Unary(UnOp::Exp))
-                || !matches!(shifted_sink.op, OpKind::Binary(BinOp::Sub))
+            if !matches!(mass_eqn.op, OpKind::Unary(ElementwiseUnOp::Exp))
+                || !matches!(shifted_sink.op, OpKind::Binary(ElementwiseBinOp::Sub))
                 || two_values(&shifted_sink.inputs) != Some((logits, m))
             {
                 return Err(AttentionDecline::SinkChain);
@@ -847,7 +847,7 @@ pub(super) fn match_attention(
     // added = Add(pre_mask, mask). Either operand may be the additive mask (R467-005): the scaled
     // product is the one that decomposes to a `Q K^T`, the other is the mask.
     let add = pe(added).ok_or(AttentionDecline::ScoreAdd)?;
-    if !matches!(add.op, OpKind::Binary(BinOp::Add)) {
+    if !matches!(add.op, OpKind::Binary(ElementwiseBinOp::Add)) {
         return Err(AttentionDecline::ScoreAdd);
     }
     let lhs = val(add.inputs.first().ok_or(AttentionDecline::ScoreAdd)?)
@@ -978,31 +978,31 @@ fn match_causal_mask(
     lk: usize,
 ) -> Option<(ValueId, Option<usize>)> {
     let producer = |v: ValueId| prod.get(&v).map(|&i| &g.eqns()[i]);
-    let binary = |v: ValueId, op: BinOp| {
+    let binary = |v: ValueId, op: ElementwiseBinOp| {
         producer(v)
             .filter(|eqn| matches!(&eqn.op, OpKind::Binary(o) if *o == op))
             .map(|eqn| eqn.inputs.as_slice())
     };
     // mask = Mul(Sub(visible, 1.0), -MASK_HIDDEN)
-    let (bias, scalar) = value_and_scalar(binary(mask, BinOp::Mul)?)?;
+    let (bias, scalar) = value_and_scalar(binary(mask, ElementwiseBinOp::Mul)?)?;
     if scalar != Scalar::F32(-MASK_HIDDEN) {
         return None;
     }
-    let (visible, scalar) = value_and_scalar(binary(bias, BinOp::Sub)?)?;
+    let (visible, scalar) = value_and_scalar(binary(bias, ElementwiseBinOp::Sub)?)?;
     if scalar != Scalar::F32(1.0) {
         return None;
     }
     // visible = Ge(pos_col, keys_row), times `Ge(keys_row, pos_col - (window - 1))` under a window
-    let (causal, window) = match binary(visible, BinOp::Mul) {
+    let (causal, window) = match binary(visible, ElementwiseBinOp::Mul) {
         None => (visible, None),
         Some(inputs) => {
             let (causal, in_window) = two_values(inputs)?;
-            let (keys_row, lower) = two_values(binary(in_window, BinOp::Ge)?)?;
-            let (pos_col, scalar) = value_and_scalar(binary(lower, BinOp::Sub)?)?;
+            let (keys_row, lower) = two_values(binary(in_window, ElementwiseBinOp::Ge)?)?;
+            let (pos_col, scalar) = value_and_scalar(binary(lower, ElementwiseBinOp::Sub)?)?;
             let Scalar::F32(span) = scalar else {
                 return None;
             };
-            let causal_inputs = binary(causal, BinOp::Ge)?;
+            let causal_inputs = binary(causal, ElementwiseBinOp::Ge)?;
             if two_values(causal_inputs) != Some((pos_col, keys_row))
                 || span < 0.0
                 || span.fract() != 0.0
@@ -1012,7 +1012,7 @@ fn match_causal_mask(
             (causal, Some(span as usize + 1))
         }
     };
-    let (pos_col, keys_row) = two_values(binary(causal, BinOp::Ge)?)?;
+    let (pos_col, keys_row) = two_values(binary(causal, ElementwiseBinOp::Ge)?)?;
     // keys_row = reshape(iota_f32(lk), [1,1,1,lk]); pos_col = reshape(cast_f32(pos), [rows,1,tokens,1])
     let keys = reshaped_from(g, prod, keys_row, &[1, 1, 1, lk])?;
     if iota_len(g, prod, keys, DType::F32) != Some(lk) {
@@ -1023,7 +1023,7 @@ fn match_causal_mask(
     };
     let cast = reshaped_from(g, prod, pos_col, &[batch, 1, tokens, 1])?;
     let cast = producer(cast).filter(|eqn| matches!(&eqn.op, OpKind::Cast { to: DType::F32 }))?;
-    let [Operand::Value(positions)] = cast.inputs.as_slice() else {
+    let [Atom::Value(positions)] = cast.inputs.as_slice() else {
         return None;
     };
     let positions_type = g.aval(*positions);
@@ -1114,7 +1114,7 @@ pub fn flash_attention(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditErr
         .map(|e| match match_attention(g, &prod, &facts, e) {
             Ok(m) => Eqn {
                 op: m.op(),
-                inputs: m.operands().into_iter().map(Operand::Value).collect(),
+                inputs: m.operands().into_iter().map(Atom::Value).collect(),
                 out: e.out,
                 layer: e.layer,
             },
@@ -1148,14 +1148,14 @@ fn attention_near_miss(
     ) {
         return false;
     }
-    let producer = |operand: Option<&Operand>| match operand {
-        Some(Operand::Value(value)) => prod.get(value).map(|&i| &g.eqns()[i]),
+    let producer = |operand: Option<&Atom>| match operand {
+        Some(Atom::Value(value)) => prod.get(value).map(|&i| &g.eqns()[i]),
         _ => None,
     };
     producer(root.inputs.first())
-        .filter(|div| matches!(div.op, OpKind::Binary(BinOp::Div)))
+        .filter(|div| matches!(div.op, OpKind::Binary(ElementwiseBinOp::Div)))
         .and_then(|div| producer(div.inputs.first()))
-        .is_some_and(|numerator| matches!(numerator.op, OpKind::Unary(UnOp::Exp)))
+        .is_some_and(|numerator| matches!(numerator.op, OpKind::Unary(ElementwiseUnOp::Exp)))
 }
 
 /// A matched RoPE rotate-half chain. `x` is the tensor the rotation applies to (width `rot` on the last
@@ -1182,13 +1182,13 @@ pub(super) fn match_rope_core(
     add: &Eqn,
 ) -> Result<(ValueId, ValueId, ValueId, usize), RopeDecline> {
     let pe = |v: ValueId| -> Option<&Eqn> { prod.get(&v).map(|&i| &g.eqns()[i]) };
-    let val = |o: &Operand| -> Option<ValueId> {
+    let val = |o: &Atom| -> Option<ValueId> {
         match o {
-            Operand::Value(x) => Some(*x),
-            Operand::Lit(_) => None,
+            Atom::Value(x) => Some(*x),
+            Atom::Lit(_) => None,
         }
     };
-    if !matches!(add.op, OpKind::Binary(BinOp::Add)) {
+    if !matches!(add.op, OpKind::Binary(ElementwiseBinOp::Add)) {
         return Err(RopeDecline::RootNotAdd);
     }
     let in0 =
@@ -1198,16 +1198,16 @@ pub(super) fn match_rope_core(
     let e0 = pe(in0).ok_or(RopeDecline::RootNotAdd)?;
     let e1 = pe(in1).ok_or(RopeDecline::RootNotAdd)?;
     // Both addends are Muls. rs is the one carrying the rotate-half Concat; xc is the other.
-    let is_mul = |e: &Eqn| matches!(e.op, OpKind::Binary(BinOp::Mul));
+    let is_mul = |e: &Eqn| matches!(e.op, OpKind::Binary(ElementwiseBinOp::Mul));
     if !is_mul(e0) || !is_mul(e1) {
         return Err(RopeDecline::RootNotAdd);
     }
     let has_concat = |e: &Eqn| {
         e.inputs.iter().any(|operand| match operand {
-            Operand::Value(value) => pe(*value)
+            Atom::Value(value) => pe(*value)
                 .map(|producer| matches!(producer.op, OpKind::Concat { .. }))
                 .unwrap_or(false),
-            Operand::Lit(_) => false,
+            Atom::Lit(_) => false,
         })
     };
     let (xc_eqn, rs_eqn) = if has_concat(e1) {
@@ -1249,7 +1249,7 @@ pub(super) fn match_rope_core(
 
     // neg_x2 = Neg(x2); x2 = Slice(a, last, half, rot)
     let neg_eqn = pe(neg_x2).ok_or(RopeDecline::RotatedNeg)?;
-    if !matches!(neg_eqn.op, OpKind::Unary(UnOp::Neg)) {
+    if !matches!(neg_eqn.op, OpKind::Unary(ElementwiseUnOp::Neg)) {
         return Err(RopeDecline::RotatedNeg);
     }
     let x2 = val(neg_eqn.inputs.first().ok_or(RopeDecline::RotatedNeg)?)
@@ -1356,10 +1356,10 @@ pub fn rope_fusion(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> 
         prod.insert(e.out, i);
     }
     let pe = |v: ValueId| -> Option<&Eqn> { prod.get(&v).map(|&i| &g.eqns()[i]) };
-    let val = |o: &Operand| -> Option<ValueId> {
+    let val = |o: &Atom| -> Option<ValueId> {
         match o {
-            Operand::Value(x) => Some(*x),
-            Operand::Lit(_) => None,
+            Atom::Value(x) => Some(*x),
+            Atom::Lit(_) => None,
         }
     };
 
@@ -1433,11 +1433,7 @@ pub fn rope_fusion(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> 
             if let Some(m) = partial.get(&e.out) {
                 return Eqn {
                     op: OpKind::Rope { rot: m.rot },
-                    inputs: vec![
-                        Operand::Value(m.x),
-                        Operand::Value(m.cos),
-                        Operand::Value(m.sin),
-                    ],
+                    inputs: vec![Atom::Value(m.x), Atom::Value(m.cos), Atom::Value(m.sin)],
                     out: e.out,
                     layer: e.layer,
                 };
@@ -1453,11 +1449,7 @@ pub fn rope_fusion(g: &Graph) -> Result<(Graph, Vec<FusionDecline>), EditError> 
                     {
                         return Eqn {
                             op: OpKind::Rope { rot },
-                            inputs: vec![
-                                Operand::Value(a),
-                                Operand::Value(cos),
-                                Operand::Value(sin),
-                            ],
+                            inputs: vec![Atom::Value(a), Atom::Value(cos), Atom::Value(sin)],
                             out: e.out,
                             layer: e.layer,
                         };

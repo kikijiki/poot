@@ -21,7 +21,7 @@ use poot_test_util::{assert_close_rel, max_abs_error};
 #[test]
 fn gdn_core_on_realistic_frontend_inputs_per_head_real_dims() {
     use poot_blocks::conv::causal_conv1d_prefill;
-    use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
     use poot_graph_ir::ops::{linear, sigmoid, softplus};
     use poot_graph_ir::types::Scalar;
 
@@ -79,26 +79,31 @@ fn gdn_core_on_realistic_frontend_inputs_per_head_real_dims() {
             .unwrap();
         // l2 norm of q,k over the last axis.
         let l2 = |t| {
-            let sq = fb.binary(BinOp::Mul, t, t).unwrap();
+            let sq = fb.binary(ElementwiseBinOp::Mul, t, t).unwrap();
             let ss = fb.reduce(RedOp::Sum, sq, 3, true).unwrap();
             let nrm = fb
                 .unary(
-                    UnOp::Sqrt,
-                    fb.binary_scalar(BinOp::Add, ss, Scalar::F32(eps)).unwrap(),
+                    ElementwiseUnOp::Sqrt,
+                    fb.binary_scalar(ElementwiseBinOp::Add, ss, Scalar::F32(eps))
+                        .unwrap(),
                 )
                 .unwrap();
-            fb.binary(BinOp::Div, t, nrm).unwrap()
+            fb.binary(ElementwiseBinOp::Div, t, nrm).unwrap()
         };
         let q = l2(q);
         let k = l2(k);
         let beta = sigmoid(&fb, linear(&fb, x, w_beta, None).unwrap()).unwrap();
         let alpha = softplus(
             &fb,
-            fb.binary(BinOp::Add, linear(&fb, x, w_alpha, None).unwrap(), dt_bias)
-                .unwrap(),
+            fb.binary(
+                ElementwiseBinOp::Add,
+                linear(&fb, x, w_alpha, None).unwrap(),
+                dt_bias,
+            )
+            .unwrap(),
         )
         .unwrap();
-        let g = fb.binary(BinOp::Mul, alpha, ssm_a).unwrap();
+        let g = fb.binary(ElementwiseBinOp::Mul, alpha, ssm_a).unwrap();
         let g4 = fb
             .transpose(fb.reshape(g, vec![1, l, hv, 1]).unwrap(), vec![0, 2, 1, 3])
             .unwrap(); // [1,Hv,L,1]

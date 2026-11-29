@@ -12,10 +12,10 @@
 
 mod common;
 
-use poot_codegen::{KernelCache, Target, Toolchain};
+use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
-use poot_executor::{Arg, Device, Dispatch, LaunchKind, write_slice};
+use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind, write_slice};
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_kernel_ir::serialize::{Grid, serialize_grid};
 use poot_kernel_ir::{
@@ -180,7 +180,7 @@ impl Loaded {
             &programs,
             &recipe,
             &Toolchain::from_env(),
-            &KernelCache::at(dir.join("cache"), Target::AieCore),
+            &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
             std::num::NonZeroU64::new(1 << 26).unwrap(),
         )
         .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the region: {e}"));
@@ -233,7 +233,7 @@ impl Loaded {
         let output = args.next().expect("a region writes its last binding");
         device.begin().unwrap();
         device
-            .dispatch(Dispatch {
+            .dispatch(DeviceDispatch {
                 kernel: &self.kernel,
                 inputs: &all,
                 output,

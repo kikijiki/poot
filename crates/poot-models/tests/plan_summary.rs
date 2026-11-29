@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use poot_graph_ir::{Eqn, Operand};
+use poot_graph_ir::{Atom, Eqn};
 use poot_graph_plan::{
     CompileError, Dispatch, KernelChoice, Plan, PlanError, Program, Target, compile,
 };
@@ -126,13 +126,13 @@ fn attention_detail(eqn: &Eqn, choice: &KernelChoice, dispatch: &Dispatch) -> St
     let used = poot_kernelgen::BodyUse::measure(dispatch.body())
         .expect("an attention body states measurable workgroup memory");
     let key = match spec.key {
-        poot_kernelgen::KeyLayout::Single => "single".to_string(),
-        poot_kernelgen::KeyLayout::Split { shared_dim } => format!("split({shared_dim})"),
-        poot_kernelgen::KeyLayout::Paged { .. } => "paged".to_string(),
+        poot_graph_ir::KeyLayout::Single => "single".to_string(),
+        poot_graph_ir::KeyLayout::Split { shared_dim } => format!("split({shared_dim})"),
+        poot_graph_ir::KeyLayout::Paged { .. } => "paged".to_string(),
     };
     let bound = match (spec.bound, eqn.inputs.last()) {
         (poot_kernelgen::KeyBound::Static, _) => "capacity".to_string(),
-        (poot_kernelgen::KeyBound::Live, Some(Operand::Value(len))) => format!("live({len})"),
+        (poot_kernelgen::KeyBound::Live, Some(Atom::Value(len))) => format!("live({len})"),
         (poot_kernelgen::KeyBound::Live, _) => {
             unreachable!("a live bound reads its length operand")
         }

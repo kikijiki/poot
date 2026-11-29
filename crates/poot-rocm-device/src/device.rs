@@ -21,7 +21,7 @@
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, CopyKernel, CopyKernelSink, CopyMechanism, Device, DeviceTime, Dispatch,
+    Arg, CopyKernel, CopyKernelSink, CopyMechanism, Device, DeviceDispatch, DeviceTime,
     DispatchDeviceTime, LaunchKind, MeasuredDeviceTime,
 };
 use poot_graph_plan::Target;
@@ -165,7 +165,7 @@ impl RocmDevice {
 
     /// Bind one kernarg of flat `(ptr: u64, len: u64)` pairs, `[in0, in1, ..., out]` (the
     /// output last; a launch metadata buffer is already the last entry of `inputs` by the
-    /// time `Engine::walk` calls `dispatch`, so there is no separate meta slot to carry here - mirrors
+    /// time `Execution::walk` calls `dispatch`, so there is no separate meta slot to carry here - mirrors
     /// `poot-wgpu-device`'s single flat kernarg layout, ROCm's own flavor of "one dispatch, one buffer").
     /// `len`'s unit is the kernel body's own: a generated kernel's typed slice parameters (`&[f32]`,
     /// `&[i32]`, ...) take the buffer's logical element count (`RocmBuffer::elem_count`), but
@@ -292,7 +292,7 @@ impl Device for RocmDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), RocmGpuError> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), RocmGpuError> {
         self.recording("dispatch")?;
         // A thread-grid device: an AIE or NPU invocation has no grid to run, and its kernel was never loadable here.
         let (threads, workgroup) = match d.launch {
@@ -450,16 +450,13 @@ impl Device for RocmDevice {
         self.open = None;
         self.replayed_copies.clear();
         self.ctx.clear_dispatch_spans();
-        let drained = self.ctx.synchronize();
-        // CR30: a failed replay/synchronize that timed out already poisoned the underlying
-        // `RocmContext` (Card 602's `TimeoutLeaks`) - no later submission on it can ever run again.
-        // Reporting that here, rather than returning `Ok` unconditionally, is what lets `Engine` set
-        // its own `poisoned` flag and refuse every later call immediately instead of re-attempting
-        // (and re-failing) each one against a context that is already permanently dead.
-        if self.ctx.is_poisoned() {
-            return Err(poot_rocm_runtime::RocmError::ContextPoisoned { op: "abort" }.into());
-        }
-        Ok(drained?)
+        // The drain's error is the answer: this may be the first call to see a lost device or a timed-out
+        // wait, and the error says what happened.
+        self.ctx.synchronize()?;
+        // CR30: a poisoned `RocmContext` (Card 602's `TimeoutLeaks`) runs no later submission. A fault can
+        // land after a drain that succeeded, and failing the abort is what makes `Engine` set its own
+        // `poisoned` flag and refuse every later call at once.
+        Ok(self.ctx.ensure_not_poisoned("abort")?)
     }
 }
 

@@ -42,8 +42,8 @@ use poot_graph_ir::analysis::{
     implied_numerics,
 };
 use poot_graph_ir::{
-    BoundaryId, ContractionRows, EditError, Eqn, ExpertRows, Export, Graph, IndexRange,
-    MatmulPrecision, OpKind, Operand, Slot, ValueId, ValueTable, value_ranges,
+    Atom, BoundaryId, ContractionRows, EditError, Eqn, ExpertRows, Export, Graph, IndexRange,
+    MatmulPrecision, OpKind, Slot, ValueId, ValueTable, value_ranges,
 };
 use poot_target::{Backend, DeviceCaps, Queried, TargetId};
 use poot_tensor::DType;
@@ -52,7 +52,7 @@ use crate::passes::{
     self as transform, FragmentUnits, FusionDecline, GraphBudget, LegalizeError,
     PackedDequantProductionError,
 };
-pub use crate::passes::{LoraError, LoraPlan};
+pub use crate::passes::{LoraPassError, LoraPlan};
 use crate::{
     BufferPlan, KernelChoice, Plan, PlanError, Refusal, compute_views, device_validation, planner,
 };
@@ -468,7 +468,7 @@ pub enum CompileError {
     /// The LoRA transform could not adapt the graph (POOT-579): a projection the plan names is absent,
     /// or a contraction the correction cannot be inserted after.
     #[error(transparent)]
-    Lora(Box<LoraError>),
+    Lora(Box<LoraPassError>),
     /// A `PackedDequant` the contraction claim could not take escapes into ordinary execution (Card
     /// 355's gate, run by `compile` since card 642): no target materializes a packed weight outside a
     /// claimed contraction.
@@ -554,7 +554,7 @@ pub struct CastRangeError {
 fn refuse_unproven_i32_casts(g: &Graph) -> Result<(), CastRangeError> {
     let facts = value_ranges(g);
     for eqn in g.eqns() {
-        let (OpKind::Cast { to: DType::F32 }, [Operand::Value(operand)]) =
+        let (OpKind::Cast { to: DType::F32 }, [Atom::Value(operand)]) =
             (&eqn.op, eqn.inputs.as_slice())
         else {
             continue;
@@ -636,7 +636,7 @@ fn refuse_unproven_expert_ids(g: &Graph) -> Result<(), ExpertIdsError> {
                     rows: ExpertRows::PerRow,
                     ..
                 },
-                [_, Operand::Value(weight), Operand::Value(ids)],
+                [_, Atom::Value(weight), Atom::Value(ids)],
             ) => (*ids, g.aval(*weight).shape.first().copied().unwrap_or(0)),
             (
                 OpKind::PackedContraction {
@@ -647,7 +647,7 @@ fn refuse_unproven_expert_ids(g: &Graph) -> Result<(), ExpertIdsError> {
                         },
                     ..
                 },
-                [_, Operand::Value(ids), ..],
+                [_, Atom::Value(ids), ..],
             ) => (*ids, *experts),
             (
                 OpKind::IndexedMatMul { .. }
@@ -655,7 +655,7 @@ fn refuse_unproven_expert_ids(g: &Graph) -> Result<(), ExpertIdsError> {
                     rows: ContractionRows::Indexed { .. },
                     ..
                 },
-                [_, _, Operand::Value(_)] | [_, Operand::Value(_), ..],
+                [_, _, Atom::Value(_)] | [_, Atom::Value(_), ..],
             ) => continue,
             (OpKind::IndexedMatMul { .. } | OpKind::PackedContraction { .. }, operands) => {
                 unreachable!(
@@ -710,8 +710,8 @@ impl From<LegalizeError> for CompileError {
     }
 }
 
-impl From<LoraError> for CompileError {
-    fn from(error: LoraError) -> Self {
+impl From<LoraPassError> for CompileError {
+    fn from(error: LoraPassError) -> Self {
         CompileError::Lora(Box::new(error))
     }
 }
@@ -781,7 +781,7 @@ pub struct Program {
     /// Every rewrite root the target could not plan, which pass produced it, and why.
     reverts: Vec<PassRevert>,
     /// The target this program was compiled for (Card 546a): the contract's `add_entry` refuses a
-    /// program compiled for a different target with a typed `LoadError::TargetMismatch`.
+    /// program compiled for a different target with a typed `DeviceLoadError::TargetMismatch`.
     target: Target,
     /// The native state-commit plan `plan_graph` decided from this program's own plans' aliasing, before
     /// planning the updates that read it.
@@ -1548,7 +1548,7 @@ fn lower_nonlast_growth(g: &Graph) -> Growth {
         .eqns()
         .iter()
         .fold(0usize, |added, eqn| match (&eqn.op, eqn.inputs.first()) {
-            (OpKind::Reduce { axis, keepdim, .. }, Some(Operand::Value(input)))
+            (OpKind::Reduce { axis, keepdim, .. }, Some(Atom::Value(input)))
                 if axis + 1 < g.aval(*input).shape.len() =>
             {
                 added.saturating_add(if *keepdim { 2 } else { 1 })
@@ -1576,10 +1576,10 @@ fn changed(before: &Graph, after: &Graph) -> bool {
         })
 }
 
-fn same_operand(a: &Operand, b: &Operand) -> bool {
+fn same_operand(a: &Atom, b: &Atom) -> bool {
     match (a, b) {
-        (Operand::Value(x), Operand::Value(y)) => x == y,
-        (Operand::Lit(x), Operand::Lit(y)) => x == y,
+        (Atom::Value(x), Atom::Value(y)) => x == y,
+        (Atom::Lit(x), Atom::Lit(y)) => x == y,
         _ => false,
     }
 }
@@ -1707,7 +1707,7 @@ fn revert_unplannable_rewrites(
     let mut readers: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     for eqn in after.eqns() {
         for operand in &eqn.inputs {
-            if let Operand::Value(input) = operand {
+            if let Atom::Value(input) = operand {
                 readers.entry(*input).or_default().push(eqn.out);
             }
         }
@@ -1716,8 +1716,7 @@ fn revert_unplannable_rewrites(
     // restores both, so no projection is left reading a region the revert took apart.
     let mut grouped: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
     for eqn in after.eqns() {
-        if let (OpKind::SideOutput { .. }, [Operand::Value(region)]) =
-            (&eqn.op, eqn.inputs.as_slice())
+        if let (OpKind::SideOutput { .. }, [Atom::Value(region)]) = (&eqn.op, eqn.inputs.as_slice())
         {
             grouped.entry(*region).or_default().push(eqn.out);
             grouped.entry(eqn.out).or_default().push(*region);
@@ -1751,7 +1750,7 @@ fn revert_unplannable_rewrites(
             restored.insert(out, refusal.clone());
             pending.extend(grouped.get(&out).into_iter().flatten().copied());
             for operand in &before.eqns()[before_at[&out]].inputs {
-                let Operand::Value(input) = operand else {
+                let Atom::Value(input) = operand else {
                     continue;
                 };
                 if before_at.contains_key(input)
@@ -1788,7 +1787,7 @@ fn revert_unplannable_rewrites(
             && let Some(eqn) = after_at.get(&eqn.out).map(|&i| &after.eqns()[i])
         {
             for operand in &eqn.inputs {
-                if let Operand::Value(input) = operand {
+                if let Atom::Value(input) = operand {
                     let count = live_readers.entry(*input).or_default();
                     *count = count.saturating_sub(1);
                     if *count == 0 {
@@ -1810,7 +1809,7 @@ fn revert_unplannable_rewrites(
             continue;
         }
         for operand in &after.eqns()[at].inputs {
-            if let Operand::Value(input) = operand {
+            if let Atom::Value(input) = operand {
                 let count = live_readers.entry(*input).or_default();
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -1862,7 +1861,7 @@ fn revert_unplannable_rewrites(
             }
             stack.push((out, true));
             for operand in eqn.inputs.iter().rev() {
-                if let Operand::Value(input) = operand
+                if let Atom::Value(input) = operand
                     && !emitted.contains(input)
                 {
                     stack.push((*input, false));
@@ -1916,7 +1915,10 @@ mod tests {
     use crate::test_support::{gpu_backend, gpu_caps, gpu_caps_mut};
     use crate::{Capability, Dispatch, plan_eqn};
     use poot_graph_ir::analysis::Tier2Class;
-    use poot_graph_ir::{BinOp, Builder, OpKind, RedOp, Scalar, Slot, StateRole, TensorType, UnOp};
+    use poot_graph_ir::{
+        Builder, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp, Scalar, Slot, StateRole,
+        TensorType,
+    };
     use poot_kernelgen::{ContractionSpec, KernelRequest};
     use poot_tensor::DType;
     use poot_test_util::device_caps::default_caps_for;
@@ -1962,9 +1964,9 @@ mod tests {
         let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
         let s = b.constant("s", TensorType::f32(vec![4, 8])).unwrap();
         let bias = b.constant("bias", TensorType::f32(vec![4, 8])).unwrap();
-        let scaled = b.binary(BinOp::Mul, x, s).unwrap();
-        let e = b.unary(UnOp::Exp, scaled).unwrap();
-        let out = b.binary(BinOp::Add, e, bias).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, x, s).unwrap();
+        let e = b.unary(ElementwiseUnOp::Exp, scaled).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, e, bias).unwrap();
         b.finish(out).unwrap()
     }
 
@@ -2154,9 +2156,9 @@ mod tests {
         let bias = b
             .slot(Slot::Activation, TensorType::new(vec![4, 8], DType::BF16))
             .unwrap();
-        let scaled = b.binary(BinOp::Mul, x, s).unwrap();
-        let e = b.unary(UnOp::Exp, scaled).unwrap();
-        let out = b.binary(BinOp::Add, e, bias).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, x, s).unwrap();
+        let e = b.unary(ElementwiseUnOp::Exp, scaled).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, e, bias).unwrap();
         let g = b.finish(out).unwrap();
 
         let optimized = transform::fuse(&g, crate::RowOutputs::Multiple).unwrap();
@@ -2209,7 +2211,7 @@ mod tests {
         let c = b
             .slot_named(Slot::Token, "c", TensorType::new(vec![n], DType::I32))
             .unwrap();
-        let flag = b.binary(BinOp::GeU, a, c).unwrap();
+        let flag = b.binary(ElementwiseBinOp::GeU, a, c).unwrap();
         let x = b.constant("x", TensorType::f32(vec![1, n])).unwrap();
         let flag_row = b
             .reshape(b.cast(flag, DType::F32).unwrap(), vec![1, n])
@@ -2217,7 +2219,7 @@ mod tests {
         let hits = b
             .reduce(
                 RedOp::Sum,
-                b.binary(BinOp::Ge, flag_row, x).unwrap(),
+                b.binary(ElementwiseBinOp::Ge, flag_row, x).unwrap(),
                 1,
                 true,
             )
@@ -2226,14 +2228,18 @@ mod tests {
         let others = b
             .reduce(
                 RedOp::Sum,
-                b.cast(b.unary(UnOp::Not, flag).unwrap(), DType::F32)
+                b.cast(b.unary(ElementwiseUnOp::Not, flag).unwrap(), DType::F32)
                     .unwrap(),
                 0,
                 true,
             )
             .unwrap();
         let out = b
-            .binary(BinOp::Add, b.reshape(hits, vec![1]).unwrap(), others)
+            .binary(
+                ElementwiseBinOp::Add,
+                b.reshape(hits, vec![1]).unwrap(),
+                others,
+            )
             .unwrap();
         let g = b.finish(out).unwrap();
 
@@ -2244,7 +2250,7 @@ mod tests {
         // The target plans nothing at one invocation per workgroup, so the reverted graph meets the
         // planner's typed refusal of the equation it was left with, not an invalid-graph edit error.
         let refused = refusal(compile(&g, &narrow, &REPLAY), "a one-invocation workgroup");
-        assert_eq!(refused.op, OpKind::Binary(BinOp::GeU));
+        assert_eq!(refused.op, OpKind::Binary(ElementwiseBinOp::GeU));
         assert!(matches!(refused.missing, Capability::KernelResources(_)));
     }
 
@@ -2256,9 +2262,9 @@ mod tests {
                 .unwrap()
         };
         let (x, s, bias) = (slot(), slot(), slot());
-        let scaled = b.binary(BinOp::Mul, x, s).unwrap();
-        let e = b.unary(UnOp::Exp, scaled).unwrap();
-        let out = b.binary(BinOp::Add, e, bias).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, x, s).unwrap();
+        let e = b.unary(ElementwiseUnOp::Exp, scaled).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, e, bias).unwrap();
         (b.finish(out).unwrap(), out.id())
     }
 
@@ -2377,9 +2383,9 @@ mod tests {
         };
         let (a, c) = (slot("a"), slot("c"));
         let w = b.constant("w", TensorType::f32(vec![2, 4])).unwrap();
-        let hit = b.binary(BinOp::Ge, a, c).unwrap();
+        let hit = b.binary(ElementwiseBinOp::Ge, a, c).unwrap();
         let out = b
-            .binary(BinOp::Mul, b.cast(hit, DType::F32).unwrap(), w)
+            .binary(ElementwiseBinOp::Mul, b.cast(hit, DType::F32).unwrap(), w)
             .unwrap();
         let program = compile(&b.finish(out).unwrap(), &wgpu(), &REPLAY).expect("the chain plans");
         let passes: Vec<&str> = program.passes().collect();
@@ -2409,13 +2415,16 @@ mod tests {
         let z = slot(DType::F32);
         let region = b
             .binary(
-                BinOp::Add,
-                b.unary(UnOp::Exp, b.binary(BinOp::Mul, x, s).unwrap())
-                    .unwrap(),
+                ElementwiseBinOp::Add,
+                b.unary(
+                    ElementwiseUnOp::Exp,
+                    b.binary(ElementwiseBinOp::Mul, x, s).unwrap(),
+                )
+                .unwrap(),
                 bias,
             )
             .unwrap();
-        let plain = b.unary(UnOp::Exp, z).unwrap();
+        let plain = b.unary(ElementwiseUnOp::Exp, z).unwrap();
         let out = b
             .concat(0, &[b.cast(region, DType::F32).unwrap(), plain])
             .unwrap();
@@ -2440,13 +2449,13 @@ mod tests {
                 poot_graph_ir::Storage::Device,
                 None,
             ));
-            draft.eqns_mut()[plain_at].op = OpKind::Unary(UnOp::Tanh);
-            draft.eqns_mut()[plain_at].inputs = vec![Operand::Value(negated)];
+            draft.eqns_mut()[plain_at].op = OpKind::Unary(ElementwiseUnOp::Tanh);
+            draft.eqns_mut()[plain_at].inputs = vec![Atom::Value(negated)];
             draft.eqns_mut().insert(
                 plain_at,
                 Eqn {
-                    op: OpKind::Unary(UnOp::Neg),
-                    inputs: vec![Operand::Value(z.id())],
+                    op: OpKind::Unary(ElementwiseUnOp::Neg),
+                    inputs: vec![Atom::Value(z.id())],
                     out: negated,
                     layer: None,
                 },
@@ -2469,7 +2478,8 @@ mod tests {
             "the refused region is restored: {ops:?}"
         );
         assert!(
-            ops.contains(&&OpKind::Unary(UnOp::Tanh)) && ops.contains(&&OpKind::Unary(UnOp::Neg)),
+            ops.contains(&&OpKind::Unary(ElementwiseUnOp::Tanh))
+                && ops.contains(&&OpKind::Unary(ElementwiseUnOp::Neg)),
             "the rewrite that plans, and the value it added, are kept: {ops:?}"
         );
         let [(root, refusal)] = reverted.refused.as_slice() else {
@@ -2920,7 +2930,7 @@ mod tests {
                     );
                     for (operand, role) in contraction.inputs[1..].iter().zip(descriptor.sources())
                     {
-                        let Operand::Value(carrier) = operand else {
+                        let Atom::Value(carrier) = operand else {
                             panic!("{what}: literal carrier");
                         };
                         let name = program.graph().meta(*carrier).name().unwrap();
@@ -3160,7 +3170,7 @@ mod tests {
         let q = b.cast(idx, DType::F32).unwrap();
         let out = b
             .binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 gathered,
                 b.broadcast(b.reshape(q, vec![4, 1]).unwrap(), vec![4, 8])
                     .unwrap(),
@@ -3198,9 +3208,9 @@ mod tests {
         let leaf = region_eqn
             .inputs
             .iter()
-            .position(|operand| {
-                matches!(operand, Operand::Value(v) if graph.aval(*v).dtype == DType::I32)
-            })
+            .position(
+                |operand| matches!(operand, Atom::Value(v) if graph.aval(*v).dtype == DType::I32),
+            )
             .expect("the region reads an I32 word");
         // Gather operands are (table, index); the region's leaves are its inputs.
         assert_eq!(read_element(gather_plan, 1), poot_kernel_ir::Ty::I32);
@@ -3222,13 +3232,14 @@ mod tests {
         let rows = b.gather(table, 0, idx).unwrap();
         let late = b
             .cast(
-                b.binary_scalar(BinOp::GeU, idx, Scalar::I32(3)).unwrap(),
+                b.binary_scalar(ElementwiseBinOp::GeU, idx, Scalar::I32(3))
+                    .unwrap(),
                 DType::F32,
             )
             .unwrap();
         let update = b
             .binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 rows,
                 b.broadcast(b.reshape(late, vec![4, 1]).unwrap(), vec![4, 8])
                     .unwrap(),
@@ -3289,7 +3300,11 @@ mod tests {
             let written = b.scatter_update(pool, new, write).unwrap();
             let stale = b.gather(pool, 0, read).unwrap();
             let out = b
-                .binary(BinOp::Add, stale, b.gather(written, 0, read).unwrap())
+                .binary(
+                    ElementwiseBinOp::Add,
+                    stale,
+                    b.gather(written, 0, read).unwrap(),
+                )
                 .unwrap();
             let g = b
                 .finish(poot_graph_ir::Outputs::new(out).with_state(&[(pool, written)]))
@@ -3426,7 +3441,7 @@ mod tests {
             .slot(Slot::Activation, TensorType::new(vec![2, 3], DType::I32))
             .unwrap();
         let next = b
-            .binary(BinOp::Add, b.gather(pool, 0, read).unwrap(), x)
+            .binary(ElementwiseBinOp::Add, b.gather(pool, 0, read).unwrap(), x)
             .unwrap();
         let updated = b.scatter_update(pool, next, write).unwrap();
         let g = b
@@ -3473,7 +3488,11 @@ mod tests {
         let updated = b.scatter_update(pool, src, slots).unwrap();
         let rows = b.gather(updated, 0, at).unwrap();
         let seen_next = b
-            .binary(BinOp::Add, seen, b.cast(src, DType::F32).unwrap())
+            .binary(
+                ElementwiseBinOp::Add,
+                seen,
+                b.cast(src, DType::F32).unwrap(),
+            )
             .unwrap();
         let g = b
             .finish(
@@ -3545,7 +3564,7 @@ mod tests {
             )
             .unwrap();
         let late = b
-            .binary_scalar(BinOp::Add, pos, Scalar::I32(1 << 24))
+            .binary_scalar(ElementwiseBinOp::Add, pos, Scalar::I32(1 << 24))
             .unwrap();
         let cast = b.cast(late, DType::F32).unwrap();
         let g = b.finish(cast).unwrap();
@@ -3600,7 +3619,7 @@ mod tests {
                 .unwrap();
             let guard = b.guard_index_bounds(raw, 4).unwrap();
             let used = if successor {
-                b.binary_scalar(BinOp::Add, guard.guarded, Scalar::I32(1))
+                b.binary_scalar(ElementwiseBinOp::Add, guard.guarded, Scalar::I32(1))
                     .unwrap()
             } else {
                 guard.guarded
@@ -3719,7 +3738,9 @@ mod tests {
         let raw = b
             .constant("raw", TensorType::new(vec![4], DType::I32))
             .unwrap();
-        let flag = b.binary_scalar(BinOp::GeU, raw, Scalar::I32(4)).unwrap();
+        let flag = b
+            .binary_scalar(ElementwiseBinOp::GeU, raw, Scalar::I32(4))
+            .unwrap();
         let out = b.cast(flag, DType::F32).unwrap();
         let g = b.finish(out).unwrap();
         rows.push((
@@ -3738,7 +3759,10 @@ mod tests {
             .constant("right", TensorType::new(vec![2], DType::I32))
             .unwrap();
         let out = b
-            .cast(b.binary(BinOp::Sub, left, right).unwrap(), DType::F32)
+            .cast(
+                b.binary(ElementwiseBinOp::Sub, left, right).unwrap(),
+                DType::F32,
+            )
             .unwrap();
         let g = b.finish(out).unwrap();
         rows.push((
@@ -3986,7 +4010,9 @@ mod tests {
         let pos = b
             .slot(Slot::Pos, TensorType::new(vec![4], DType::I32))
             .unwrap();
-        let next = b.binary_scalar(BinOp::GeU, pos, Scalar::I32(3)).unwrap();
+        let next = b
+            .binary_scalar(ElementwiseBinOp::GeU, pos, Scalar::I32(3))
+            .unwrap();
         let g = b
             .finish(poot_graph_ir::Outputs::new(gathered).with_state(&[(s, next)]))
             .unwrap();
@@ -4020,13 +4046,14 @@ mod tests {
         let rows = b.gather(table, 0, idx).unwrap();
         let late = b
             .cast(
-                b.binary_scalar(BinOp::GeU, idx, Scalar::I32(3)).unwrap(),
+                b.binary_scalar(ElementwiseBinOp::GeU, idx, Scalar::I32(3))
+                    .unwrap(),
                 DType::F32,
             )
             .unwrap();
         let update = b
             .binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 rows,
                 b.broadcast(b.reshape(late, vec![4, 1]).unwrap(), vec![4, 8])
                     .unwrap(),
@@ -4400,11 +4427,11 @@ mod tests {
             let dequant = b.packed_dequant(&sources, square).unwrap();
             let out = if transposed {
                 let x_t = b.transpose(x, vec![1, 0]).unwrap();
-                let sum = b.binary(BinOp::Add, dequant, x_t).unwrap();
+                let sum = b.binary(ElementwiseBinOp::Add, dequant, x_t).unwrap();
                 b.transpose(sum, vec![1, 0]).unwrap()
             } else {
                 let w_t = b.transpose(dequant, vec![1, 0]).unwrap();
-                b.binary(BinOp::Add, x, w_t).unwrap()
+                b.binary(ElementwiseBinOp::Add, x, w_t).unwrap()
             };
             let graph = b.finish(out).unwrap();
             match compile(&graph, &wgpu(), &REPLAY) {

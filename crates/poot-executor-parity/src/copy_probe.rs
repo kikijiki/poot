@@ -5,7 +5,7 @@
 //! overwrite, so a copy that stops at the last whole word, or does not run, leaves bytes behind and the read-back
 //! differs.
 
-use poot_codegen::{KernelCache, Target as CodegenTarget};
+use poot_codegen::{CodegenTarget, KernelCache};
 use poot_executor::{CopyKernel, CopyMechanism, Device};
 use poot_graph_plan::CompileLimits;
 use poot_runtime_common::BufferRole;

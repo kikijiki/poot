@@ -2,11 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use poot_llm::driver::error::FailureClass;
 use poot_llm::{Sampler, TokenLogprob};
 
 use crate::metrics::Metrics;
-use crate::types::{ChoiceReply, Completion, FinishReason, GenEvent, Job, PerTokenInfo};
+use crate::types::{ChoiceReply, Completion, Failure, FinishReason, GenEvent, Job, PerTokenInfo};
 use poot_llm::driver::stops::StopScanner;
 
 /// A request that holds an engine sequence: its committed tokens, its sampler and the channel back to
@@ -117,11 +116,6 @@ impl<S> Slot<S> {
 
 /// Reject work before admission. The job is consumed so its adapter lease is released whether or not
 /// the failure event is delivered.
-pub(crate) fn reject_job(
-    job: Job,
-    metrics: &Metrics,
-    class: FailureClass,
-    reason: impl Into<String>,
-) {
-    let _ = job.reply.send(GenEvent::failed(metrics, class, reason));
+pub(crate) fn reject_job(job: Job, metrics: &Metrics, failure: Failure) {
+    let _ = job.reply.send(GenEvent::failed(metrics, failure));
 }

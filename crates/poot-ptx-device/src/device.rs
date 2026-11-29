@@ -14,7 +14,8 @@
 use crate::register_oracle::PtxKernelRegisters;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, Device, DeviceTime, Dispatch, DispatchDeviceTime, LaunchKind, MeasuredDeviceTime,
+    Arg, Device, DeviceDispatch, DeviceTime, DispatchDeviceTime, GroupSupport, LaunchKind,
+    MeasuredDeviceTime, TimingOptions,
 };
 use poot_graph_plan::Target;
 use poot_ptx_runtime::{PtxBinding, PtxBuffer, PtxContext, PtxError, PtxGraphExec, PtxSpan};
@@ -68,6 +69,19 @@ impl PtxDevice {
         Self::with_context(PtxContext::open(ordinal)?)
     }
 
+    /// [`Self::open`] with the device timing of [`Self::new_with_device_timing`].
+    pub fn open_with_device_timing(ordinal: usize) -> Result<Self, PtxGpuError> {
+        Self::with_context(PtxContext::open_with_device_timing(ordinal)?)
+    }
+
+    /// The device a group of `timing` opens on GPU `ordinal`: timed when the group retains detail.
+    fn open_ranked(ordinal: usize, timing: &TimingOptions) -> Result<Self, PtxGpuError> {
+        match timing {
+            TimingOptions::CountersOnly => Self::open(ordinal),
+            TimingOptions::Detailed(_) => Self::open_with_device_timing(ordinal),
+        }
+    }
+
     fn with_context(ctx: PtxContext) -> Result<Self, PtxGpuError> {
         let registers = std::sync::Arc::new(PtxKernelRegisters::new(&ctx)?);
         Ok(Self {
@@ -88,6 +102,11 @@ impl Device for PtxDevice {
     type Kernel = PtxKernel;
     type Recording = PtxRecording;
     type Error = PtxGpuError;
+
+    /// CUDA devices copy to one another ([`crate::multi_device`]).
+    fn group_support() -> Option<GroupSupport<Self>> {
+        Some(GroupSupport::collectives(Self::open_ranked))
+    }
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         poot_target::MemoryTopology::unmeasured(self.ctx.memory_domain())
@@ -153,7 +172,7 @@ impl Device for PtxDevice {
         Ok(self.ctx.begin_capture()?)
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), PtxGpuError> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), PtxGpuError> {
         // A thread-grid device: an AIE or NPU invocation has no grid to run, and its kernel was never loadable here.
         let (threads, workgroup) = match d.launch {
             LaunchKind::Grid { threads, workgroup } => (threads, workgroup),

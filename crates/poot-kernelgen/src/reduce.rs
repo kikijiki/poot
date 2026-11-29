@@ -137,7 +137,7 @@ pub fn reduce_last_dt(name: &str, dt: Ty, op: BinOp, cols: usize, init: f32) -> 
 
 #[cfg(test)]
 mod tests {
-    use poot_codegen::{Target, compile};
+    use poot_codegen::{CodegenTarget, compile};
     use poot_wgpu_runtime::KernelBuffer;
 
     use super::*;
@@ -231,7 +231,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let body = array_sum_probe("array_sum_probe_spv", 8);
         let out = dir.join("array_sum_probe_spv.spv");
-        let err = compile(&body, Target::SpirvVulkan, &out)
+        let err = compile(&body, CodegenTarget::SpirvVulkan, &out)
             .expect_err("a private array must be rejected on SpirvVulkan");
         let msg = err.to_string();
         assert!(

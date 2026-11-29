@@ -2,7 +2,7 @@
 //! and the dimensions every dense decoder declares ([`DenseDims`]).
 //!
 //! A checkpoint spells the same fact two ways, an HF `config.json` key and a GGUF metadata key.
-//! A [`Field`] names both; [`Fields`] reads whichever the raw config is and reports a malformed
+//! A [`ConfigField`] names both; [`Fields`] reads whichever the raw config is and reports a malformed
 //! value as a typed [`ModelError::Config`] naming the key the checkpoint used. The reader holds no
 //! family knowledge: a family passes its own keys, defaults and the family name it reports.
 
@@ -19,14 +19,14 @@ use crate::registry::RawConfig;
 
 /// One config fact: its HF `config.json` key and its GGUF metadata key (`""` when GGUF has none).
 #[derive(Clone, Copy, Debug)]
-pub struct Field {
+pub struct ConfigField {
     /// The HF `config.json` key.
     pub hf: &'static str,
     /// The GGUF metadata key, or `""` when GGUF has none.
     pub gguf: &'static str,
 }
 
-impl Field {
+impl ConfigField {
     /// A fact both formats carry, under its HF key and its GGUF key.
     pub const fn new(hf: &'static str, gguf: &'static str) -> Self {
         Self { hf, gguf }
@@ -71,7 +71,7 @@ impl<'a> Fields<'a> {
     }
 
     /// The key `field` has in this config's format.
-    pub fn key(&self, field: Field) -> &'static str {
+    pub fn key(&self, field: ConfigField) -> &'static str {
         match self.raw {
             RawConfig::HfJson { .. } => field.hf,
             RawConfig::Gguf(_) => field.gguf,
@@ -93,7 +93,7 @@ impl<'a> Fields<'a> {
     }
 
     /// An optional unsigned integer: absent is `None`, a non-integer `WrongType`.
-    pub fn opt_u64(&self, field: Field) -> Result<Option<u64>, ModelError> {
+    pub fn opt_u64(&self, field: ConfigField) -> Result<Option<u64>, ModelError> {
         let key = self.key(field);
         let value = match self.raw {
             RawConfig::HfJson { .. } => self.hf_value(key).map(|v| v.as_u64()),
@@ -109,7 +109,7 @@ impl<'a> Fields<'a> {
     }
 
     /// An optional float.
-    pub fn opt_f32(&self, field: Field) -> Result<Option<f32>, ModelError> {
+    pub fn opt_f32(&self, field: ConfigField) -> Result<Option<f32>, ModelError> {
         let key = self.key(field);
         let value = match self.raw {
             RawConfig::HfJson { .. } => self.hf_value(key).map(|v| v.as_f64().map(|v| v as f32)),
@@ -125,7 +125,7 @@ impl<'a> Fields<'a> {
     }
 
     /// An optional boolean (HF only: a GGUF has none of these).
-    pub fn opt_bool(&self, field: Field) -> Result<Option<bool>, ModelError> {
+    pub fn opt_bool(&self, field: ConfigField) -> Result<Option<bool>, ModelError> {
         let key = self.key(field);
         let value = match self.raw {
             RawConfig::HfJson { .. } => self.hf_value(key).map(|v| v.as_bool()),
@@ -141,7 +141,7 @@ impl<'a> Fields<'a> {
     }
 
     /// A non-zero count; absent is `default`, or `Missing` without one.
-    pub fn count(&self, field: Field, default: Option<usize>) -> Result<usize, ModelError> {
+    pub fn count(&self, field: ConfigField, default: Option<usize>) -> Result<usize, ModelError> {
         let key = self.key(field);
         let n = match self.opt_u64(field)? {
             None => default.ok_or(self.error(key, ConfigReason::Missing))?,
@@ -154,17 +154,17 @@ impl<'a> Fields<'a> {
     }
 
     /// A float; absent is `default`, a non-number `WrongType`.
-    pub fn float(&self, field: Field, default: f32) -> Result<f32, ModelError> {
+    pub fn float(&self, field: ConfigField, default: f32) -> Result<f32, ModelError> {
         Ok(self.opt_f32(field)?.unwrap_or(default))
     }
 
     /// A boolean; absent is `default`, a non-boolean `WrongType`.
-    pub fn flag(&self, field: Field, default: bool) -> Result<bool, ModelError> {
+    pub fn flag(&self, field: ConfigField, default: bool) -> Result<bool, ModelError> {
         Ok(self.opt_bool(field)?.unwrap_or(default))
     }
 
     /// A token id (`bos_token_id`), when the config names one.
-    pub fn token(&self, field: Field) -> Result<Option<u32>, ModelError> {
+    pub fn token(&self, field: ConfigField) -> Result<Option<u32>, ModelError> {
         let key = self.key(field);
         self.opt_u64(field)?
             .map(|id| u32::try_from(id).map_err(|_| self.error(key, ConfigReason::WrongType)))
@@ -174,7 +174,7 @@ impl<'a> Fields<'a> {
     /// The vocabulary size: `vocab_size`, or the length of a GGUF's token list.
     pub fn vocab(&self) -> Result<usize, ModelError> {
         match self.raw {
-            RawConfig::HfJson { .. } => self.count(Field::hf("vocab_size"), None),
+            RawConfig::HfJson { .. } => self.count(ConfigField::hf("vocab_size"), None),
             RawConfig::Gguf(gguf) => {
                 let key = "tokenizer.ggml.tokens";
                 let tokens = gguf
@@ -201,7 +201,10 @@ impl<'a> Fields<'a> {
 
     /// The beginning-of-sequence token id, when the config names one.
     pub fn bos(&self) -> Result<Option<u32>, ModelError> {
-        self.token(Field::new("bos_token_id", "tokenizer.ggml.bos_token_id"))
+        self.token(ConfigField::new(
+            "bos_token_id",
+            "tokenizer.ggml.bos_token_id",
+        ))
     }
 
     /// The base of an HF config that nests its RoPE block (`rope_parameters.rope_theta`).
@@ -225,7 +228,7 @@ impl<'a> Fields<'a> {
             .hf_value("rope_scaling")
             .or_else(|| self.hf_value("rope_parameters"));
         let original = self
-            .opt_u64(Field::hf("original_max_position_embeddings"))?
+            .opt_u64(ConfigField::hf("original_max_position_embeddings"))?
             .map(|n| {
                 usize::try_from(n).map_err(|_| {
                     self.error("original_max_position_embeddings", ConfigReason::WrongType)
@@ -352,7 +355,7 @@ impl DenseDims {
         Self::read_with_inter(
             fields,
             spec,
-            Field::new("intermediate_size", spec.gguf.inter),
+            ConfigField::new("intermediate_size", spec.gguf.inter),
         )
     }
 
@@ -361,10 +364,10 @@ impl DenseDims {
     pub fn read_with_inter(
         fields: &Fields<'_>,
         spec: &DenseSpec,
-        inter_field: Field,
+        inter_field: ConfigField,
     ) -> Result<Self, ModelError> {
         let k = &spec.gguf;
-        let field = |hf, gguf| Field::new(hf, gguf);
+        let field = |hf, gguf| ConfigField::new(hf, gguf);
         let width_f = field("hidden_size", k.width);
         let heads_f = field("num_attention_heads", k.heads);
         let kv_f = field("num_key_value_heads", k.kv_heads);
@@ -455,7 +458,7 @@ impl DenseDims {
 impl DenseDims {
     /// The RMSNorm epsilon, checked.
     pub fn norm(&self, fields: &Fields<'_>, spec: &DenseSpec) -> Result<NormParams, ModelError> {
-        let key = fields.key(Field::new("rms_norm_eps", spec.gguf.eps));
+        let key = fields.key(ConfigField::new("rms_norm_eps", spec.gguf.eps));
         NormParams::new(self.eps).map_err(|_| fields.error(key, ConfigReason::NotFinitePositive))
     }
 
@@ -469,7 +472,7 @@ impl DenseDims {
         RopeParams::new(rotary, self.theta, &self.flavor).map_err(|e| {
             if e.field == "rope_theta" {
                 fields.error(
-                    fields.key(Field::new("rope_theta", spec.gguf.theta)),
+                    fields.key(ConfigField::new("rope_theta", spec.gguf.theta)),
                     e.reason,
                 )
             } else {

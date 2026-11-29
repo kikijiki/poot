@@ -17,7 +17,7 @@
 //! is the planner's decision from the device's data, never the tracer's.
 
 use poot_blocks::alibi::AlibiSlopes;
-use poot_graph_ir::{BinOp, Builder, Scalar, StateRole, TensorType, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Scalar, StateRole, TensorType, Traced, ops};
 use poot_tensor::DType;
 use poot_weights::{AttnRole, WeightId, WeightMap, WeightRole};
 
@@ -833,15 +833,12 @@ fn score_masked(
         ops::causal_mask_from_pos(b, step.pos(), cap, p.window)?
     };
     Ok(match &w.sinks {
-        Some(sinks) => ops::attention_masked_sinks(
+        Some(sinks) => ops::masked_attention(
             b,
-            q,
-            k_cache,
-            v_cache,
-            hq / hkv,
-            p.scale,
-            mask,
-            sinks.declare_f32(b)?,
+            ops::MaskedAttention {
+                sinks: Some(sinks.declare_f32(b)?),
+                ..ops::MaskedAttention::new(q, k_cache, v_cache, hq / hkv, p.scale, mask)
+            },
         )?,
         // A decode token attends to the stored positions up to its own and nothing past them, so
         // the kernel is bounded by that live length and the rest of the capacity is never read.
@@ -851,32 +848,32 @@ fn score_masked(
         // its flash form skips by block.
         None if t == 1 => {
             let len = b.binary_scalar(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 b.reshape(step.pos(), vec![rows])?,
                 Scalar::I32(1),
             )?;
             ops::attention_live(
                 b,
-                q,
-                ops::AttentionKeys::Single(k_cache),
-                v_cache,
-                hq / hkv,
-                p.scale,
-                mask,
-                p.softcap,
+                ops::MaskedAttention {
+                    q,
+                    keys: ops::AttentionKeys::Single(k_cache),
+                    v: v_cache,
+                    mask,
+                    n_rep: hq / hkv,
+                    scale: p.scale,
+                    attn_logit_softcap: p.softcap,
+                    sinks: None,
+                },
                 len,
             )?
             .out
         }
-        None => ops::attention_masked_softcap(
+        None => ops::masked_attention(
             b,
-            q,
-            k_cache,
-            v_cache,
-            hq / hkv,
-            p.scale,
-            mask,
-            p.softcap,
+            ops::MaskedAttention {
+                attn_logit_softcap: p.softcap,
+                ..ops::MaskedAttention::new(q, k_cache, v_cache, hq / hkv, p.scale, mask)
+            },
         )?,
     })
 }
@@ -894,7 +891,7 @@ fn finish(
 ) -> Result<Traced, TraceError> {
     let out = b.reshape(b.transpose(out, vec![0, 2, 1, 3])?, vec![rows, t, width])?;
     let out = match gate {
-        Some(gate) => b.binary(BinOp::Mul, out, ops::sigmoid(b, gate)?)?,
+        Some(gate) => b.binary(ElementwiseBinOp::Mul, out, ops::sigmoid(b, gate)?)?,
         None => out,
     };
     linear(b, out, &w.o, w.o_bias.as_ref())

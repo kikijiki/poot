@@ -3,7 +3,7 @@ use crate::driver::AshResourceDispatch;
 use crate::features::DeviceFeatures;
 use crate::util::c_char_text;
 use crate::validation::Validation;
-use crate::{Context, DeviceOwner, RuntimeError, validation};
+use crate::{DeviceOwner, VulkanContext, VulkanError, validation};
 use ash::vk;
 use poot_runtime_common::vulkan_probe::{amd_vulkan_shader_core, device_local_heap_budget};
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
@@ -13,16 +13,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Construction-time options for [`Context::new_with_options`]: typed configuration, never an
+/// Construction-time options for [`VulkanContext::new_with_options`]: typed configuration, never an
 /// environment read in library code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContextOptions {
+pub struct VulkanContextOptions {
     /// How long a submission's fence wait may take before the device counts as hung: the wait then
-    /// fails with [`RuntimeError::WaitTimeout`] and poisons the device.
+    /// fails with [`VulkanError::WaitTimeout`] and poisons the device.
     pub wait_timeout: Duration,
 }
 
-impl Default for ContextOptions {
+impl Default for VulkanContextOptions {
     fn default() -> Self {
         Self {
             wait_timeout: Duration::from_secs(600),
@@ -30,20 +30,20 @@ impl Default for ContextOptions {
     }
 }
 
-impl Context {
+impl VulkanContext {
     /// Create a Vulkan instance (no surface/swapchain), pick the best-ranked physical device with a
     /// `VK_QUEUE_COMPUTE_BIT` queue family (no graphics/present requirement, spec 133 FR-002) and a
     /// mappable device-local memory type (see `select`), and open a logical device and queue on it.
-    pub fn new() -> Result<Self, RuntimeError> {
-        Self::new_with_options(ContextOptions::default())
+    pub fn new() -> Result<Self, VulkanError> {
+        Self::new_with_options(VulkanContextOptions::default())
     }
 
-    /// [`Self::new`] with explicit [`ContextOptions`].
-    pub fn new_with_options(options: ContextOptions) -> Result<Self, RuntimeError> {
+    /// [`Self::new`] with explicit [`VulkanContextOptions`].
+    pub fn new_with_options(options: VulkanContextOptions) -> Result<Self, VulkanError> {
         Self::new_inner(options)
     }
 
-    pub(crate) fn new_inner(options: ContextOptions) -> Result<Self, RuntimeError> {
+    pub(crate) fn new_inner(options: VulkanContextOptions) -> Result<Self, VulkanError> {
         // SAFETY: `Entry::load` dlopens the system Vulkan loader (libvulkan.so.1); the usual `ash` dynamic-loading contract.
         let entry = unsafe { ash::Entry::load()? };
 
@@ -76,7 +76,7 @@ impl Context {
                 .iter()
                 .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::debug_utils::NAME));
             if !(has_layer && has_utils) {
-                return Err(RuntimeError::ValidationUnavailable);
+                return Err(VulkanError::ValidationUnavailable);
             }
             layer_ptrs.push(validation_layer.as_ptr());
             instance_extensions.push(ash::ext::debug_utils::NAME.as_ptr());
@@ -264,7 +264,7 @@ impl Context {
 
         // Card 522 review M1: measured once here, from the same `props`/`mem_props` queries this
         // constructor already made (the `mem_props` above, queried for the memory
-        // type, carries the same heap data a device-local-max query would); `Context::device_caps`
+        // type, carries the same heap data a device-local-max query would); `VulkanContext::device_caps`
         // returns this stored value forever after, never re-querying the driver.
         let device_local_max = mem_props.memory_heaps[..mem_props.memory_heap_count as usize]
             .iter()
@@ -375,13 +375,12 @@ impl Context {
             e4m3_storage: poot_target::E4m3Storage::PackedLanes,
             native_two_byte_floats: false,
             rounding_conversions: poot_target::RoundingConversions::NONE,
-            peer_transport: false,
             storage_offset_align: NonZeroU64::new(props.limits.min_storage_buffer_offset_alignment)
                 .unwrap_or(NonZeroU64::MIN),
             perf_calibration,
         };
 
-        Ok(Context {
+        Ok(VulkanContext {
             instance: owner.instance.clone(),
             device: owner.device.clone(),
             physical_device,
@@ -400,7 +399,7 @@ impl Context {
         })
     }
 
-    /// Count of pipeline builds (cache misses) via [`Context::pipeline`] so far; unchanged by calls whose key is cached. For tests.
+    /// Count of pipeline builds (cache misses) via [`VulkanContext::pipeline`] so far; unchanged by calls whose key is cached. For tests.
     pub fn pipeline_builds(&self) -> usize {
         self.pipeline_builds
     }
@@ -420,7 +419,7 @@ impl Context {
         self.owner.is_poisoned()
     }
 
-    /// Count of `Context::end_graph` calls (command buffers finished recording) so far. For tests.
+    /// Count of `VulkanContext::end_graph` calls (command buffers finished recording) so far. For tests.
     pub fn graphs_recorded(&self) -> usize {
         self.graphs_recorded.load(Ordering::Relaxed)
     }
@@ -542,7 +541,7 @@ pub(crate) struct SubgroupProbe {
 }
 
 /// The launch-shape limits of a Vulkan device, converted from its reported limits and subgroup probe (the
-/// seam [`Context::device_caps`] is built from, so a test can feed sentinel values).
+/// seam [`VulkanContext::device_caps`] is built from, so a test can feed sentinel values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchCaps {
     pub(crate) max_workgroup_size: [u32; 3],
@@ -690,7 +689,7 @@ mod launch_caps_device_receipt {
     fn a_live_vulkan_device_reports_its_own_launch_limits() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Vulkan,
-            Context::new(),
+            VulkanContext::new(),
         ) else {
             return;
         };

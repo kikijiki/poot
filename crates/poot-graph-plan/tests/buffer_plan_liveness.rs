@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Builder, Graph, Slot, TensorType, ValueId};
 use poot_graph_plan::{CompileOptions, Plan, Program, ScratchId, Target, compile, value_ids};
 use poot_target::{AmdArch, Backend};
@@ -235,12 +235,23 @@ fn random_graph(seed: u64) -> Graph {
         let a = pick(&mut next, &pool);
         let produced = match next() % 6 {
             0 => b
-                .unary([UnOp::Neg, UnOp::Exp, UnOp::Tanh][(next() % 3) as usize], a)
+                .unary(
+                    [
+                        ElementwiseUnOp::Neg,
+                        ElementwiseUnOp::Exp,
+                        ElementwiseUnOp::Tanh,
+                    ][(next() % 3) as usize],
+                    a,
+                )
                 .unwrap(),
             1 => {
                 let other = pick(&mut next, &pool);
                 b.binary(
-                    [BinOp::Add, BinOp::Sub, BinOp::Mul][(next() % 3) as usize],
+                    [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][(next() % 3) as usize],
                     a,
                     other,
                 )
@@ -265,7 +276,7 @@ fn random_graph(seed: u64) -> Graph {
     let mut acc = *pool.last().unwrap();
     for _ in 0..3 {
         let earlier = pool[(next() % pool.len() as u64) as usize];
-        acc = b.binary(BinOp::Add, acc, earlier).unwrap();
+        acc = b.binary(ElementwiseBinOp::Add, acc, earlier).unwrap();
     }
     b.finish(acc).unwrap()
 }
@@ -413,9 +424,11 @@ fn widening_stack(layers: usize) -> Graph {
                 TensorType::f32(vec![4 * width, width]),
             )
             .unwrap();
-        let wide = b.unary(UnOp::Tanh, b.matmul(h, up).unwrap()).unwrap();
+        let wide = b
+            .unary(ElementwiseUnOp::Tanh, b.matmul(h, up).unwrap())
+            .unwrap();
         let narrow = b.matmul(wide, down).unwrap();
-        h = b.binary(BinOp::Add, h, narrow).unwrap();
+        h = b.binary(ElementwiseBinOp::Add, h, narrow).unwrap();
     }
     b.finish(h).unwrap()
 }

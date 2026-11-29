@@ -7,8 +7,8 @@
 use crate::builder::append::{AppendError, BuilderAppendPlan};
 use crate::builder::{Builder, Traced};
 use crate::error::BuilderError;
-use crate::graph::{Operand, Storage};
-use crate::op::BinOp;
+use crate::graph::{Atom, Storage};
+use crate::op::ElementwiseBinOp;
 use crate::packed_source::packed_source_constants;
 use crate::types::{DType, TensorType};
 use crate::weight_ref::WeightRef;
@@ -32,21 +32,21 @@ pub fn packed_linear(
     let weight = stage_packed_dequant(&mut plan, linear_id, descriptor)?;
     let weight = plan.equation(
         crate::op::OpKind::Transpose { perm: vec![1, 0] },
-        vec![Operand::Value(weight.id())],
+        vec![Atom::Value(weight.id())],
     )?;
     let weight = match alias_weight_shape {
         Some(shape) => plan.equation(
             crate::op::OpKind::Reshape { shape },
-            vec![Operand::Value(weight.id())],
+            vec![Atom::Value(weight.id())],
         )?,
         None => weight,
     };
     let output = plan.equation(
         crate::op::OpKind::matmul(),
-        vec![Operand::Value(x.id()), Operand::Value(weight.id())],
+        vec![Atom::Value(x.id()), Atom::Value(weight.id())],
     )?;
     let output = match bias {
-        Some(bias) => plan_binary(&mut plan, BinOp::Add, output, bias)?,
+        Some(bias) => plan_binary(&mut plan, ElementwiseBinOp::Add, output, bias)?,
         None => output,
     };
     finish_packed_plan(b, plan, output)
@@ -70,7 +70,7 @@ pub fn packed_embedding(
     let table = stage_packed_dequant(&mut plan, linear_id, descriptor)?;
     let rows = plan.equation(
         crate::op::OpKind::Gather { axis: 0 },
-        vec![Operand::Value(table.id()), Operand::Value(ids.id())],
+        vec![Atom::Value(table.id()), Atom::Value(ids.id())],
     )?;
     finish_packed_plan(b, plan, rows)
 }
@@ -110,20 +110,20 @@ pub fn packed_block_diagonal_linear(
         crate::op::OpKind::Reshape {
             shape: vec![blocks, block_out, k],
         },
-        vec![Operand::Value(weight.id())],
+        vec![Atom::Value(weight.id())],
     )?;
     let weight = plan.equation(
         crate::op::OpKind::Transpose {
             perm: vec![0, 2, 1],
         },
-        vec![Operand::Value(weight.id())],
+        vec![Atom::Value(weight.id())],
     )?;
     let output = plan.equation(
         crate::op::OpKind::matmul(),
-        vec![Operand::Value(x.id()), Operand::Value(weight.id())],
+        vec![Atom::Value(x.id()), Atom::Value(weight.id())],
     )?;
     let output = match bias {
-        Some(bias) => plan_binary(&mut plan, BinOp::Add, output, bias)?,
+        Some(bias) => plan_binary(&mut plan, ElementwiseBinOp::Add, output, bias)?,
         None => output,
     };
     finish_packed_plan(b, plan, output)
@@ -182,13 +182,13 @@ pub fn packed_indexed_linear(
         selector,
         TensorType::new(vec![x_type.shape[0]], DType::I32),
     )?;
-    let mut operands = vec![Operand::Value(x.id()), Operand::Value(selector.id())];
+    let mut operands = vec![Atom::Value(x.id()), Atom::Value(selector.id())];
     for role in table.descriptor.sources() {
         let carrier = plan.weight_input(
             WeightRef::whole(table.stack).with_source(role),
             crate::packed_source::packed_stack_source_type(table.descriptor, table.experts, role),
         )?;
-        operands.push(Operand::Value(carrier.id()));
+        operands.push(Atom::Value(carrier.id()));
     }
     let output = plan.equation(
         crate::op::OpKind::PackedContraction {
@@ -222,7 +222,7 @@ pub(crate) fn stage_packed_dequant(
     let mut sources = Vec::new();
     for (name, tensor_type) in packed_source_constants(linear_id, descriptor) {
         let source = plan.input(name, tensor_type, Storage::Const)?;
-        sources.push(Operand::Value(source.id()));
+        sources.push(Atom::Value(source.id()));
     }
     plan.equation(crate::op::OpKind::PackedDequant { descriptor }, sources)
 }
@@ -253,20 +253,20 @@ pub(crate) fn require_operand_type(
 
 pub(crate) fn plan_binary(
     plan: &mut BuilderAppendPlan,
-    op: BinOp,
+    op: ElementwiseBinOp,
     left: Traced,
     right: Traced,
 ) -> Result<Traced, BuilderError> {
     plan.equation(
         crate::op::OpKind::Binary(op),
-        vec![Operand::Value(left.id()), Operand::Value(right.id())],
+        vec![Atom::Value(left.id()), Atom::Value(right.id())],
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Operand;
+    use crate::Atom;
     use crate::Storage;
     use crate::builder::append::AppendError;
     use crate::op::OpKind;
@@ -308,7 +308,7 @@ mod tests {
                 OpKind::PackedDequant { .. },
                 OpKind::Transpose { perm },
                 OpKind::MatMul { .. },
-                OpKind::Binary(BinOp::Add),
+                OpKind::Binary(ElementwiseBinOp::Add),
             ] if perm.as_slice() == [1, 0]
         ));
         assert_eq!(
@@ -357,7 +357,7 @@ mod tests {
                 .inputs
                 .iter()
                 .map(|operand| match operand {
-                    Operand::Value(value) => *value,
+                    Atom::Value(value) => *value,
                     other => panic!("{format:?}: carrier {other:?}"),
                 })
                 .collect();
@@ -481,8 +481,8 @@ mod tests {
 
     fn operand_value(eqn: &crate::Eqn, position: usize) -> crate::ValueId {
         match eqn.inputs[position] {
-            Operand::Value(value) => value,
-            Operand::Lit(_) => unreachable!("literal fixture expects a value edge"),
+            Atom::Value(value) => value,
+            Atom::Lit(_) => unreachable!("literal fixture expects a value edge"),
         }
     }
 

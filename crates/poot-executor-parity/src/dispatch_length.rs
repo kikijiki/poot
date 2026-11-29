@@ -15,10 +15,10 @@ use std::sync::Arc;
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, Device, DeviceTime, Dispatch, DispatchError, Engine, ExecError, Executor, NoSync,
+    Arg, Device, DeviceDispatch, DeviceTime, DispatchError, Engine, ExecError, Executor, NoSync,
     StepInputs, WeightUpload,
 };
-use poot_graph_ir::op::{BinOp, RedOp};
+use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, TensorType};
 use poot_graph_plan::{CompileOptions, Target};
@@ -107,7 +107,7 @@ impl<D: Device> Device for ShortActivations<D> {
     fn begin(&mut self) -> Result<(), Self::Error> {
         self.inner.begin()
     }
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Self::Error> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
         self.dispatches.set(self.dispatches.get() + 1);
         let inputs: Vec<Arg<'_, D>> = d
             .inputs
@@ -118,7 +118,7 @@ impl<D: Device> Device for ShortActivations<D> {
                 elems: arg.elems,
             })
             .collect();
-        self.inner.dispatch(Dispatch {
+        self.inner.dispatch(DeviceDispatch {
             kernel: d.kernel,
             inputs: &inputs,
             output: Arg {
@@ -182,11 +182,11 @@ fn fixture() -> (
     let b = Builder::for_tests();
     let ta = b.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = b.constant("b", TensorType::f32(vec![K])).unwrap();
-    let v1 = b.binary(BinOp::Add, ta, tb).unwrap();
+    let v1 = b.binary(ElementwiseBinOp::Add, ta, tb).unwrap();
     let s1 = b.reduce(RedOp::Sum, v1, 0, false).unwrap();
     let tc = b.constant("c", TensorType::f32(vec![1])).unwrap();
     let s2 = b.reduce(RedOp::Sum, tc, 0, false).unwrap();
-    let out = b.binary(BinOp::Add, s1, s2).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, s1, s2).unwrap();
     let graph = b.finish(out).unwrap();
 
     let mut wb = WeightStore::builder();

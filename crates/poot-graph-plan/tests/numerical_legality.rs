@@ -5,7 +5,8 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::{
-    BinOp, Builder, Graph, OpKind, Scalar, StateRole, TensorType, UnOp, ValueId, ValueTable,
+    Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, OpKind, Scalar, StateRole, TensorType,
+    ValueId, ValueTable,
 };
 use poot_graph_plan::{CompileOptions, Target, canonicalize, compile};
 use poot_target::{Backend, DeviceCaps};
@@ -95,8 +96,8 @@ fn with_states(b: Builder, output: poot_graph_ir::Traced) -> Graph {
         .state_input("first", ty.clone(), StateRole::Recurrent)
         .unwrap();
     let second = b.state_input("second", ty, StateRole::Recurrent).unwrap();
-    let next_first = b.binary(BinOp::Add, output, first).unwrap();
-    let next_second = b.binary(BinOp::Sub, second, output).unwrap();
+    let next_first = b.binary(ElementwiseBinOp::Add, output, first).unwrap();
+    let next_second = b.binary(ElementwiseBinOp::Sub, second, output).unwrap();
     b.finish(
         poot_graph_ir::Outputs::new(output)
             .with_state(&[(first, next_first), (second, next_second)]),
@@ -122,7 +123,7 @@ fn finite_scaled_contraction_survives_compile() {
     let x = b.constant("x", TensorType::f32([1, 1])).unwrap();
     let w = b.constant("w", TensorType::f32([1, 1])).unwrap();
     let scaled = b
-        .binary_scalar(BinOp::Mul, x, Scalar::F32(1.0e-30))
+        .binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(1.0e-30))
         .unwrap();
     let output = b.matmul(scaled, w).unwrap();
     let graph = with_states(b, output);
@@ -198,7 +199,7 @@ fn scalar_contraction_corner_corpus_is_bitwise() {
             let w = b.constant("w", TensorType::f32([2, 2])).unwrap();
             let scaled = b
                 .binary_scalar(
-                    BinOp::Mul,
+                    ElementwiseBinOp::Mul,
                     if scale_rhs { w } else { x },
                     Scalar::F32(scale),
                 )
@@ -230,8 +231,8 @@ fn reciprocal_rounding_is_not_division() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32([4])).unwrap();
     let d = b.constant("d", TensorType::f32([4])).unwrap();
-    let reciprocal = b.unary(UnOp::Recip, d).unwrap();
-    let output = b.binary(BinOp::Mul, a, reciprocal).unwrap();
+    let reciprocal = b.unary(ElementwiseUnOp::Recip, d).unwrap();
+    let output = b.binary(ElementwiseBinOp::Mul, a, reciprocal).unwrap();
     let graph = with_states(b, output);
     let mut inputs = HashMap::from([
         (a.id(), HostTensor::f32(vec![4], vec![3.0, -3.0, 0.0, -0.0])),
@@ -276,8 +277,10 @@ fn narrow_contraction_rounds_before_fused_epilogue() {
         );
         let wide = b.cast(product, DType::F32).unwrap();
         let bias = b.constant("bias", TensorType::f32([2])).unwrap();
-        let sum = b.binary(BinOp::Add, wide, bias).unwrap();
-        let output = b.binary_scalar(BinOp::Mul, sum, Scalar::F32(1.0)).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, wide, bias).unwrap();
+        let output = b
+            .binary_scalar(ElementwiseBinOp::Mul, sum, Scalar::F32(1.0))
+            .unwrap();
         let graph = with_states(b, output);
         let mut inputs = HashMap::from([
             (
@@ -349,9 +352,11 @@ fn explicit_narrow_casts_remain_between_contraction_and_epilogue() {
         let narrow = b.cast(product, dtype).unwrap();
         let wide = b.cast(narrow, DType::F32).unwrap();
         let sum = b
-            .binary_scalar(BinOp::Add, wide, Scalar::F32(-1.0))
+            .binary_scalar(ElementwiseBinOp::Add, wide, Scalar::F32(-1.0))
             .unwrap();
-        let output = b.binary_scalar(BinOp::Mul, sum, Scalar::F32(1.0)).unwrap();
+        let output = b
+            .binary_scalar(ElementwiseBinOp::Mul, sum, Scalar::F32(1.0))
+            .unwrap();
         let graph = with_states(b, output);
         let mut inputs = HashMap::from([
             (x.id(), HostTensor::f32(vec![1, 2], vec![1.0, 1.0])),
@@ -394,7 +399,9 @@ fn nonfinite_inputs_keep_ieee_classification() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32([1, 2])).unwrap();
     let w = b.constant("w", TensorType::f32([2, 2])).unwrap();
-    let scaled = b.binary_scalar(BinOp::Mul, x, Scalar::F32(0.5)).unwrap();
+    let scaled = b
+        .binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(0.5))
+        .unwrap();
     let output = b.matmul(scaled, w).unwrap();
     let graph = b.finish(output).unwrap();
     let program = compile(&graph, &target(Backend::SpirvVulkan), &OPTIONS).unwrap();
@@ -436,7 +443,7 @@ fn nonfinite_inputs_keep_ieee_classification() {
 #[test]
 fn legal_attention_regions_keep_selection_and_prescaled_query() {
     use poot_graph_ir::analysis::NumericalRewriteReason;
-    use poot_graph_ir::{Operand, RedOp};
+    use poot_graph_ir::{Atom, RedOp};
 
     for (name, prescale, reciprocal, commute) in [
         ("standard", false, false, false),
@@ -450,7 +457,8 @@ fn legal_attention_regions_keep_selection_and_prescaled_query() {
         let v = b.constant("v", TensorType::f32([1, 2, 3, 4])).unwrap();
         let mask = b.constant("mask", TensorType::f32([1, 1, 1, 3])).unwrap();
         let query = if prescale {
-            b.binary_scalar(BinOp::Mul, q, Scalar::F32(1e-30)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Mul, q, Scalar::F32(1e-30))
+                .unwrap()
         } else {
             q
         };
@@ -459,22 +467,23 @@ fn legal_attention_regions_keep_selection_and_prescaled_query() {
         let scaled = if prescale {
             qk
         } else {
-            b.binary_scalar(BinOp::Mul, qk, Scalar::F32(0.5)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Mul, qk, Scalar::F32(0.5))
+                .unwrap()
         };
         let scores = if commute {
-            b.binary(BinOp::Add, mask, scaled).unwrap()
+            b.binary(ElementwiseBinOp::Add, mask, scaled).unwrap()
         } else {
-            b.binary(BinOp::Add, scaled, mask).unwrap()
+            b.binary(ElementwiseBinOp::Add, scaled, mask).unwrap()
         };
         let max = b.reduce(RedOp::Max, scores, 3, true).unwrap();
-        let shifted = b.binary(BinOp::Sub, scores, max).unwrap();
-        let exp = b.unary(UnOp::Exp, shifted).unwrap();
+        let shifted = b.binary(ElementwiseBinOp::Sub, scores, max).unwrap();
+        let exp = b.unary(ElementwiseUnOp::Exp, shifted).unwrap();
         let denom = b.reduce(RedOp::Sum, exp, 3, true).unwrap();
         let p = if reciprocal {
-            let recip = b.unary(UnOp::Recip, denom).unwrap();
-            b.binary(BinOp::Mul, exp, recip).unwrap()
+            let recip = b.unary(ElementwiseUnOp::Recip, denom).unwrap();
+            b.binary(ElementwiseBinOp::Mul, exp, recip).unwrap()
         } else {
-            b.binary(BinOp::Div, exp, denom).unwrap()
+            b.binary(ElementwiseBinOp::Div, exp, denom).unwrap()
         };
         let output = b.matmul(p, v).unwrap();
         let graph = with_states(b, output);
@@ -532,7 +541,7 @@ fn legal_attention_regions_keep_selection_and_prescaled_query() {
         );
         if prescale {
             assert!(
-                matches!(flash[0].inputs[0], Operand::Value(id) if id == query.id()),
+                matches!(flash[0].inputs[0], Atom::Value(id) if id == query.id()),
                 "the fused kernel must consume the already-scaled query"
             );
             assert!(matches!(&flash[0].op, OpKind::Attention(attrs) if attrs.scale == 1.0));
@@ -559,13 +568,20 @@ fn legal_attention_regions_keep_selection_and_prescaled_query() {
 
 #[test]
 fn softcap_requires_the_exact_reciprocal_literal() {
-    use poot_graph_ir::{Operand, ops::attention_masked_softcap};
+    use poot_graph_ir::{Atom, ops::MaskedAttention, ops::masked_attention};
     let b = Builder::for_tests();
     let q = b.constant("q", TensorType::f32([1, 2, 3, 4])).unwrap();
     let k = b.constant("k", TensorType::f32([1, 2, 3, 4])).unwrap();
     let v = b.constant("v", TensorType::f32([1, 2, 3, 4])).unwrap();
     let mask = b.constant("mask", TensorType::f32([1, 1, 3, 3])).unwrap();
-    let out = attention_masked_softcap(&b, q, k, v, 1, 0.25, mask, Some(2.0)).unwrap();
+    let out = masked_attention(
+        &b,
+        MaskedAttention {
+            attn_logit_softcap: Some(2.0),
+            ..MaskedAttention::new(q, k, v, 1, 0.25, mask)
+        },
+    )
+    .unwrap();
     let original = with_states(b, out);
     let mut inputs = HashMap::from([
         (
@@ -600,10 +616,10 @@ fn softcap_requires_the_exact_reciprocal_literal() {
             let perturbed =
                 poot_graph_ir::test_support::graph_fixtures::derive(&original, |draft| {
                     for eqn in draft.eqns_mut().iter_mut() {
-                        if matches!(eqn.op, OpKind::Binary(BinOp::Mul)) {
+                        if matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Mul)) {
                             for operand in &mut eqn.inputs {
-                                if matches!(operand, Operand::Lit(Scalar::F32(0.5))) {
-                                    *operand = Operand::Lit(Scalar::F32(f32::from_bits(
+                                if matches!(operand, Atom::Lit(Scalar::F32(0.5))) {
+                                    *operand = Atom::Lit(Scalar::F32(f32::from_bits(
                                         0.5f32.to_bits() + 1,
                                     )));
                                     changed += 1;
@@ -638,7 +654,7 @@ fn underflow_before_contraction(scale_rhs: bool) {
     let w = b.constant("w", TensorType::f32([2, 2])).unwrap();
     let scaled = b
         .binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             if scale_rhs { w } else { x },
             Scalar::F32(1e-20),
         )
@@ -712,9 +728,9 @@ fn reciprocal_identity_reports_no_numerical_decline() {
     let b = Builder::for_tests();
     let denominator = b.constant("denominator", TensorType::f32([2, 2])).unwrap();
     let weight = b.constant("weight", TensorType::f32([2, 2])).unwrap();
-    let reciprocal = b.unary(UnOp::Recip, denominator).unwrap();
+    let reciprocal = b.unary(ElementwiseUnOp::Recip, denominator).unwrap();
     let identity = b
-        .binary_scalar(BinOp::Mul, reciprocal, Scalar::F32(1.0))
+        .binary_scalar(ElementwiseBinOp::Mul, reciprocal, Scalar::F32(1.0))
         .unwrap();
     let output = b.matmul(identity, weight).unwrap();
     let graph = with_states(b, output);

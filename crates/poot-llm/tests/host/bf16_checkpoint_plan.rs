@@ -16,7 +16,7 @@
 use poot_tensor::DType;
 use std::collections::BTreeSet;
 
-use poot_graph_ir::{Eqn, Graph, OpKind, Operand, Storage, ValueId};
+use poot_graph_ir::{Atom, Eqn, Graph, OpKind, Storage, ValueId};
 use poot_graph_plan::test_support::plan_eqn;
 use poot_graph_plan::{PlanError, test_support::compiled_graph};
 use poot_models::model::{LogitRows, StepSpec};
@@ -94,7 +94,7 @@ fn bf16_matmul(g: &Graph, eqn: &Eqn) -> bool {
         && eqn
             .inputs
             .iter()
-            .any(|operand| matches!(operand, Operand::Value(v) if g.aval(*v).dtype == DType::BF16))
+            .any(|operand| matches!(operand, Atom::Value(v) if g.aval(*v).dtype == DType::BF16))
 }
 
 /// Whether `eqn` widens a computed BF16 value (not a const, which the packed lane reads) on `backend` with no
@@ -104,7 +104,7 @@ fn bf16_widen_without_lane(g: &Graph, eqn: &Eqn, backend: Backend) -> bool {
     backend == Backend::SpirvVulkan
         && eqn.op == (OpKind::Cast { to: DType::F32 })
         && eqn.inputs.iter().any(|operand| {
-            matches!(operand, Operand::Value(v)
+            matches!(operand, Atom::Value(v)
                 if g.aval(*v).dtype == DType::BF16 && g.meta(*v).storage != Storage::Const)
         })
 }
@@ -125,7 +125,7 @@ fn bf16_widening_casts(g: &Graph) -> usize {
         .filter(|e| {
             matches!(e.op, OpKind::Cast { to: DType::F32 })
                 && e.inputs.first().is_some_and(|operand| {
-                    let Operand::Value(v) = operand else {
+                    let Atom::Value(v) = operand else {
                         return false;
                     };
                     g.aval(*v).dtype == DType::BF16
@@ -141,7 +141,7 @@ fn describe(g: &Graph, index: usize) -> String {
         .inputs
         .iter()
         .filter_map(|o| match o {
-            Operand::Value(v) => Some(*v),
+            Atom::Value(v) => Some(*v),
             _ => None,
         })
         .map(|v| format!("{:?}/{:?}", g.aval(v).shape, g.aval(v).dtype))

@@ -6,7 +6,7 @@ use poot_tensor::{DType, HostTensor, HostView};
 
 /// One step of `tokens` new tokens from absolute position `start`.
 #[derive(Clone, Debug)]
-pub struct Step {
+pub struct TokenStep {
     /// The new token ids.
     pub ids: Vec<i32>,
     /// The absolute position of the first new token.
@@ -16,7 +16,7 @@ pub struct Step {
     pos_bytes: Vec<u8>,
 }
 
-impl Step {
+impl TokenStep {
     /// A single-row step of `ids` from absolute position `start`, with its token and position inputs
     /// encoded once.
     pub fn new(ids: &[i32], start: usize) -> Self {
@@ -63,19 +63,19 @@ impl Step {
 }
 
 /// Token-by-token decode of `ids` from position 0.
-pub fn decode_steps(ids: &[i32]) -> Vec<Step> {
+pub fn decode_steps(ids: &[i32]) -> Vec<TokenStep> {
     ids.iter()
         .enumerate()
-        .map(|(pos, &id)| Step::new(&[id], pos))
+        .map(|(pos, &id)| TokenStep::new(&[id], pos))
         .collect()
 }
 
 /// `prompt` prefilled in chunks of `chunk` tokens, then `decode` decoded one at a time.
-pub fn chunked_steps(prompt: &[i32], chunk: usize, decode: &[i32]) -> Vec<Step> {
-    let mut steps: Vec<Step> = prompt
+pub fn chunked_steps(prompt: &[i32], chunk: usize, decode: &[i32]) -> Vec<TokenStep> {
+    let mut steps: Vec<TokenStep> = prompt
         .chunks(chunk)
         .scan(0, |start, ids| {
-            let step = Step::new(ids, *start);
+            let step = TokenStep::new(ids, *start);
             *start += ids.len();
             Some(step)
         })
@@ -84,7 +84,7 @@ pub fn chunked_steps(prompt: &[i32], chunk: usize, decode: &[i32]) -> Vec<Step> 
         decode
             .iter()
             .enumerate()
-            .map(|(i, &id)| Step::new(&[id], prompt.len() + i)),
+            .map(|(i, &id)| TokenStep::new(&[id], prompt.len() + i)),
     );
     steps
 }

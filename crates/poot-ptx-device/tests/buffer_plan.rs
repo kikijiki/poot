@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use poot_executor::{Arg, Device, Dispatch, Engine, Executor, NoSync, StepInputs};
+use poot_executor::{Arg, Device, DeviceDispatch, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::op::RedOp;
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{Builder, TensorType};
@@ -59,16 +59,16 @@ fn fixture() -> (Graph, Vec<f32>, Vec<f32>, f32) {
     let ta = builder.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = builder.constant("b", TensorType::f32(vec![K])).unwrap();
     let v1 = builder
-        .binary(poot_graph_ir::op::BinOp::Add, ta, tb)
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, ta, tb)
         .unwrap();
     let s1 = builder.reduce(RedOp::Sum, v1, 0, true).unwrap();
     let tc = builder.constant("c", TensorType::f32(vec![1])).unwrap();
     let v2 = builder
-        .binary(poot_graph_ir::op::BinOp::Add, tc, tc)
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, tc, tc)
         .unwrap();
     let s2 = builder.reduce(RedOp::Max, v2, 0, true).unwrap();
     let out = builder
-        .binary(poot_graph_ir::op::BinOp::Add, s1, s2)
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, s1, s2)
         .unwrap();
     (builder.finish(out).unwrap(), a, b, c)
 }
@@ -157,7 +157,7 @@ fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity_on_ptx()
     const SLOT_CAPACITY: usize = 64;
 
     let body = poot_kernel_ir::test_support::len_probe_kernel();
-    let artifact = poot_codegen::KernelCache::open(poot_codegen::Target::Nvptx)
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::Nvptx)
         .load_or_compile(
             &body,
             poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,
@@ -184,7 +184,7 @@ fn len_probe_reads_the_operand_own_length_never_a_larger_slots_capacity_on_ptx()
 
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &len_src,
@@ -232,7 +232,7 @@ fn an_aie_launch_is_a_typed_refusal_on_ptx() {
         return;
     };
     let body = poot_kernel_ir::test_support::len_probe_kernel();
-    let artifact = poot_codegen::KernelCache::open(poot_codegen::Target::Nvptx)
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::Nvptx)
         .load_or_compile(
             &body,
             poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,
@@ -251,7 +251,7 @@ fn an_aie_launch_is_a_typed_refusal_on_ptx() {
 
     device.begin().unwrap();
     let error = device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &input,
@@ -289,7 +289,7 @@ fn an_aie_launch_is_a_typed_refusal_on_ptx() {
 /// POOT-1205 SC-002: the engine refuses a dispatch whose asserted length exceeds its buffer by one element
 /// with the shared `DispatchError::ArgExceedsBuffer`, before this device is handed the dispatch.
 ///
-/// Mutation: remove the `check_arg_lengths` call in `Engine::walk` (`crates/poot-executor/src/engine.rs`);
+/// Mutation: remove the `check_arg_lengths` call in `Execution::walk` (`crates/poot-executor/src/engine/execution/transaction.rs`);
 /// the device records the dispatch and the step no longer fails, so this row goes red.
 #[test]
 fn an_over_length_dispatch_is_refused_by_the_engine_on_ptx() {
@@ -308,7 +308,7 @@ fn an_arena_slot_is_bound_only_through_a_view_it_admits_on_ptx() {
         return;
     };
     let body = poot_kernel_ir::test_support::len_probe_kernel();
-    let artifact = poot_codegen::KernelCache::open(poot_codegen::Target::Nvptx)
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::Nvptx)
         .load_or_compile(
             &body,
             poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,

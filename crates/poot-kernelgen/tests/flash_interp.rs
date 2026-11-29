@@ -7,6 +7,7 @@ use poot_kernel_ir::interp::{Buffer, run};
 use poot_kernelgen as kg;
 use poot_target::DeviceCaps;
 use poot_test_util::{assert_close, max_abs_error};
+use std::num::NonZeroUsize;
 
 #[path = "support/attention.rs"]
 mod attention;
@@ -29,7 +30,7 @@ fn spec(
         lk,
         dk: d,
         dv: d,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         score: kg::ScoreTransform::Scale {
             scale_bits: (1.0 / (d as f32).sqrt()).to_bits(),
         },
@@ -71,8 +72,8 @@ fn walk_of(dk: usize, dv: usize, head_dim: usize) -> kg::KeyWalk {
 /// `spec` with the walk its head widths admit ([`walk_of`]): call it after the widths and the key layout are set.
 fn walked(spec: kg::AttentionSpec) -> kg::AttentionSpec {
     let head_dim = match spec.key {
-        kg::KeyLayout::Single | kg::KeyLayout::Paged { .. } => spec.dk,
-        kg::KeyLayout::Split { shared_dim } => spec.dk - shared_dim,
+        poot_graph_ir::KeyLayout::Single | poot_graph_ir::KeyLayout::Paged { .. } => spec.dk,
+        poot_graph_ir::KeyLayout::Split { shared_dim } => spec.dk - shared_dim,
     };
     let walk = walk_of(spec.dk, spec.dv, head_dim);
     let schedule = match spec.schedule {
@@ -140,8 +141,10 @@ impl Operands {
     fn new(spec: &kg::AttentionSpec, mask: Vec<f32>) -> Self {
         let hkv = spec.hq / spec.n_rep;
         let (head_dim, k_shared) = match spec.key {
-            kg::KeyLayout::Single | kg::KeyLayout::Paged { .. } => (spec.dk, None),
-            kg::KeyLayout::Split { shared_dim } => (
+            poot_graph_ir::KeyLayout::Single | poot_graph_ir::KeyLayout::Paged { .. } => {
+                (spec.dk, None)
+            }
+            poot_graph_ir::KeyLayout::Split { shared_dim } => (
                 spec.dk - shared_dim,
                 Some(fill(spec.batch * spec.lk * shared_dim, 4)),
             ),
@@ -657,7 +660,7 @@ fn a_split_key_with_a_narrower_value_matches_the_reference() {
         kv: poot_kernelgen::KvLane::F32,
         dk: 24,
         dv: 16,
-        key: kg::KeyLayout::Split { shared_dim: 8 },
+        key: poot_graph_ir::KeyLayout::Split { shared_dim: 8 },
         ..with_lanes(spec(2, 4, 1, 1, 11, 8), LANES)
     });
     let operands = Operands::new(&mla, additive_mask(2, 1, 11, Some(&[11, 6])));
@@ -684,7 +687,7 @@ fn a_live_bound_never_reads_the_poisoned_tail() {
         kv: poot_kernelgen::KvLane::F32,
         dk: 12,
         dv: 8,
-        key: kg::KeyLayout::Split { shared_dim: 4 },
+        key: poot_graph_ir::KeyLayout::Split { shared_dim: 4 },
         score: kg::ScoreTransform::ScaleSoftcap {
             scale_bits: 0.5f32.to_bits(),
             cap_bits: 3.0f32.to_bits(),
@@ -861,7 +864,8 @@ fn interpret_split_scratch(
     )
     .expect("the combine request generates");
     let lanes = spec.schedule.lanes() as u32;
-    let groups = |launch: &kg::Launch| [launch.grid[0] / lanes, launch.grid[1], launch.grid[2]];
+    let groups =
+        |launch: &kg::KernelLaunch| [launch.grid[0] / lanes, launch.grid[1], launch.grid[2]];
     let mut buffers = operands.buffers(spec);
     let scratch = buffers.len();
     buffers.push(Buffer::from_f32s(&vec![
@@ -878,7 +882,7 @@ fn interpret_split_scratch(
         Buffer::from_f32s(&vec![f32::NAN; out_len]),
     ];
     run(&combine.body, groups(&combine.launch), &mut combine_buffers).unwrap();
-    let workgroups = |launch: &kg::Launch| {
+    let workgroups = |launch: &kg::KernelLaunch| {
         let [x, y, z] = groups(launch);
         (x * y * z) as usize
     };
@@ -1118,7 +1122,9 @@ fn a_paged_key_equals_the_dense_kernel_over_its_gathered_views() {
     let visible = [16, 5, 9];
     let paged = kg::AttentionSpec {
         kv: poot_kernelgen::KvLane::F32,
-        key: kg::KeyLayout::Paged { block: BLOCK },
+        key: poot_graph_ir::KeyLayout::Paged {
+            block: NonZeroUsize::new(BLOCK).expect("BLOCK is positive"),
+        },
         score: kg::ScoreTransform::ScaleSoftcap {
             scale_bits: 0.5f32.to_bits(),
             cap_bits: 3.0f32.to_bits(),
@@ -1136,7 +1142,7 @@ fn a_paged_key_equals_the_dense_kernel_over_its_gathered_views() {
     // The same attention as a dense kernel over the gathered views.
     let dense_spec = kg::AttentionSpec {
         kv: poot_kernelgen::KvLane::F32,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         ..paged.clone()
     };
     let hkv = hq / n_rep;
@@ -1154,7 +1160,9 @@ fn a_paged_split_kv_with_a_live_bound_never_reads_past_the_length() {
     let (batch, hq, n_rep, lk, d, pool_blocks) = (2, 4, 2, 44, 8, 33);
     let live = kg::AttentionSpec {
         kv: poot_kernelgen::KvLane::F32,
-        key: kg::KeyLayout::Paged { block: BLOCK },
+        key: poot_graph_ir::KeyLayout::Paged {
+            block: NonZeroUsize::new(BLOCK).expect("BLOCK is positive"),
+        },
         bound: kg::KeyBound::Live,
         ..with_splits(spec(batch, hq, n_rep, 1, lk, d), LANES, 4)
     };
@@ -1205,8 +1213,8 @@ fn causal(spec: kg::AttentionSpec, window: Option<usize>) -> kg::AttentionSpec {
 fn poison_key(operands: &mut Operands, spec: &kg::AttentionSpec, b: usize, t: usize) {
     let hkv = spec.hq / spec.n_rep;
     let (head_dim, shared_dim) = match spec.key {
-        kg::KeyLayout::Single | kg::KeyLayout::Paged { .. } => (spec.dk, 0),
-        kg::KeyLayout::Split { shared_dim } => (spec.dk - shared_dim, shared_dim),
+        poot_graph_ir::KeyLayout::Single | poot_graph_ir::KeyLayout::Paged { .. } => (spec.dk, 0),
+        poot_graph_ir::KeyLayout::Split { shared_dim } => (spec.dk - shared_dim, shared_dim),
     };
     for h in 0..hkv {
         let row = (b * hkv + h) * spec.lk + t;
@@ -1664,9 +1672,11 @@ fn matrix_cell(
         dk,
         dv,
         key: match shared {
-            Some(shared_dim) => kg::KeyLayout::Split { shared_dim },
-            None if paged => kg::KeyLayout::Paged { block: BLOCK },
-            None => kg::KeyLayout::Single,
+            Some(shared_dim) => poot_graph_ir::KeyLayout::Split { shared_dim },
+            None if paged => poot_graph_ir::KeyLayout::Paged {
+                block: NonZeroUsize::new(BLOCK).expect("BLOCK is positive"),
+            },
+            None => poot_graph_ir::KeyLayout::Single,
         },
         score: if variant.softcap {
             kg::ScoreTransform::ScaleSoftcap {
@@ -1884,7 +1894,7 @@ fn the_walk_keeps_its_state_in_registers() {
     };
     let base = kg::AttentionSpec {
         kv: kg::KvLane::F16,
-        key: kg::KeyLayout::Split { shared_dim: 64 },
+        key: poot_graph_ir::KeyLayout::Split { shared_dim: 64 },
         dk,
         dv,
         schedule: kg::AttentionSchedule::Streaming { lanes, walk },
@@ -2188,7 +2198,7 @@ fn a_tiled_split_or_paged_key_matches_the_reference() {
     let positions: Vec<i32> = (0..l as i32).collect();
     let split = kg::AttentionSpec {
         dk: 12,
-        key: kg::KeyLayout::Split { shared_dim: 4 },
+        key: poot_graph_ir::KeyLayout::Split { shared_dim: 4 },
         ..causal(spec(1, 4, 2, l, l, 8), None)
     };
     let operands = Operands::new(&split, Vec::new()).with_positions(&positions);
@@ -2202,7 +2212,9 @@ fn a_tiled_split_or_paged_key_matches_the_reference() {
     // A paged key's block table covers whole blocks.
     let l = 12;
     let paged = kg::AttentionSpec {
-        key: kg::KeyLayout::Paged { block: BLOCK },
+        key: poot_graph_ir::KeyLayout::Paged {
+            block: NonZeroUsize::new(BLOCK).expect("BLOCK is positive"),
+        },
         ..causal(spec(2, 4, 2, l, l, 8), None)
     };
     let pool_blocks = 17;
@@ -2235,7 +2247,7 @@ fn a_tiled_prefill_reads_its_keys_and_values_through_a_two_byte_lane() {
         };
         let split = walked(kg::AttentionSpec {
             dk: 12,
-            key: kg::KeyLayout::Split { shared_dim: 4 },
+            key: poot_graph_ir::KeyLayout::Split { shared_dim: 4 },
             ..dense.clone()
         });
         for streaming in [dense, split] {

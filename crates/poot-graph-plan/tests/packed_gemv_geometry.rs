@@ -11,8 +11,8 @@ use poot_graph_plan::{
     CompileLimits, CompileOptions, KernelChoice, PackedGemvPin, Program, Target, compile,
 };
 use poot_kernelgen::{
-    ContractionSpec, GemvRows, KernelRequest, LaneMap, LoadDepth, Schedule, packed_gemv_body_cost,
-    packed_run_sharing,
+    ContractionSpec, GemvRows, KernelRequest, LoadDepth, Schedule, WarpLaneMap,
+    packed_gemv_body_cost, packed_run_sharing,
 };
 use poot_quant::PackedWeight;
 use poot_quant::format::WeightFormat;
@@ -146,7 +146,7 @@ fn modelled_cycles(
     let rounds = workgroups.div_ceil(units * per_unit).max(1);
     let busiest = workgroups.div_ceil(rounds).div_ceil(units);
     let warps = (busiest * width as usize) as f64 / f64::from(warp);
-    let lines = body.lines_per_trip(LaneMap {
+    let lines = body.lines_per_trip(WarpLaneMap {
         warp_lanes: warp,
         lanes_per_col,
     });
@@ -428,7 +428,7 @@ fn the_corpus_body_facts_are_the_generators() {
         };
         let body = packed_gemv_body_cost(format_named(fields[0]), schedule, &caps)
             .expect("the corpus geometry is one the generator admits");
-        let lines = body.lines_per_trip(LaneMap {
+        let lines = body.lines_per_trip(WarpLaneMap {
             warp_lanes: 32,
             lanes_per_col: 256 / cols,
         });

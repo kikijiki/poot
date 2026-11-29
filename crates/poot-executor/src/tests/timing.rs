@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use crate::device::{DeviceTime, DispatchDeviceTime, MeasuredDeviceTime};
 use crate::timing::{DetailedTiming, TimingOptions};
-use crate::{Device, Dispatch, Engine, Executor, NoSync, StepInputs};
-use poot_graph_ir::{BinOp, Builder, StateRole, TensorType, UnOp};
+use crate::{Device, DeviceDispatch, Engine, Executor, NoSync, StepInputs};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, StateRole, TensorType};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::WeightStore;
@@ -126,7 +126,7 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
 
@@ -193,8 +193,8 @@ fn fixture() -> (
         .state_input("a", TensorType::f32(vec![2]), StateRole::Recurrent)
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![2])).unwrap();
-    let sum = b.binary(BinOp::Add, a, bias).unwrap();
-    let output = b.unary(UnOp::Neg, sum).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
+    let output = b.unary(ElementwiseUnOp::Neg, sum).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, sum)]))
         .unwrap();
@@ -275,13 +275,13 @@ fn fixture_shared_kind_different_keys() -> (
         .state_input("a", TensorType::f32(vec![2]), StateRole::Recurrent)
         .unwrap();
     let bias2 = b.constant("bias2", TensorType::f32(vec![2])).unwrap();
-    let sum_a = b.binary(BinOp::Add, a, bias2).unwrap(); // Add #1, shape [2]
+    let sum_a = b.binary(ElementwiseBinOp::Add, a, bias2).unwrap(); // Add #1, shape [2]
     let c = b
         .state_input("c", TensorType::f32(vec![3]), StateRole::Recurrent)
         .unwrap();
     let bias3 = b.constant("bias3", TensorType::f32(vec![3])).unwrap();
-    let sum_c = b.binary(BinOp::Add, c, bias3).unwrap(); // Add #2, shape [3] -> a different kernel key
-    let output = b.unary(UnOp::Neg, sum_a).unwrap();
+    let sum_c = b.binary(ElementwiseBinOp::Add, c, bias3).unwrap(); // Add #2, shape [3] -> a different kernel key
+    let output = b.unary(ElementwiseUnOp::Neg, sum_a).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, sum_a), (c, sum_c)]))
         .unwrap();
@@ -660,7 +660,7 @@ fn sample_every_skips_detail_on_the_declared_ratio_of_steps() {
 /// "binary" `kind_name` bucket, and the `Unary::Neg` dispatch (a different `OpKind`) never shares
 /// it however the planner happens to key its kernel. This is the same claim
 /// `poot-profile::timing::tests::buckets_key_on_kind_name_not_plan_label` proves by forging
-/// `DispatchTiming` directly; this test proves it from the production `Engine::load_entry`/
+/// `DispatchTiming` directly; this test proves it from the production `EntryLoader::load_entry`/
 /// `record_step_timing` path instead.
 ///
 /// MUTATION (recorded here, not left in the tree; Card 552): in
@@ -732,7 +732,9 @@ fn chain_fixture(
     let tok = b
         .slot_named(Slot::Token, "tok", TensorType::new(vec![2, 1], DType::I32))
         .unwrap();
-    let next = b.binary_scalar(BinOp::Add, tok, Scalar::I32(1)).unwrap();
+    let next = b
+        .binary_scalar(ElementwiseBinOp::Add, tok, Scalar::I32(1))
+        .unwrap();
     let picked = poot_graph_ir::BoundaryId(next.id());
     let graph = b
         .finish(Outputs::new(next).with_export(picked, next))

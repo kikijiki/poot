@@ -11,7 +11,7 @@ use std::sync::Arc;
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Executor, NoSync, StepInputs};
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::ops::{attention_masked, rmsnorm, silu};
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Graph, SlotKey, Storage, ValueId};
@@ -230,10 +230,10 @@ fn elementwise_add_sub_mul_div_cross_backend() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let add = b.binary(BinOp::Add, a, c).unwrap();
-    let sub = b.binary(BinOp::Sub, add, c).unwrap();
-    let mul = b.binary(BinOp::Mul, sub, a).unwrap();
-    let out = b.binary(BinOp::Div, mul, c).unwrap();
+    let add = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
+    let sub = b.binary(ElementwiseBinOp::Sub, add, c).unwrap();
+    let mul = b.binary(ElementwiseBinOp::Mul, sub, a).unwrap();
+    let out = b.binary(ElementwiseBinOp::Div, mul, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -305,7 +305,10 @@ fn unary_tanh_erf_cross_backend() {
         return;
     };
     let n = TRANSCENDENTAL_TABLE.len();
-    for (op, label) in [(UnOp::Tanh, "tanh"), (UnOp::Erf, "erf")] {
+    for (op, label) in [
+        (ElementwiseUnOp::Tanh, "tanh"),
+        (ElementwiseUnOp::Erf, "erf"),
+    ] {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
         let out = b.unary(op, x).unwrap();
@@ -339,7 +342,7 @@ fn unary_neg_exp_log_sqrt_cross_backend() {
     let n = 32usize;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
-    let neg = b.unary(UnOp::Neg, x).unwrap();
+    let neg = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     let xi = x.id();
     let g = b.finish(neg).unwrap();
 
@@ -365,7 +368,7 @@ fn unary_neg_exp_log_sqrt_cross_backend() {
     // exp
     let b2 = Builder::for_tests();
     let x2 = b2.constant("x", TensorType::f32(vec![n])).unwrap();
-    let e = b2.unary(UnOp::Exp, x2).unwrap();
+    let e = b2.unary(ElementwiseUnOp::Exp, x2).unwrap();
     let g2 = b2.finish(e).unwrap();
     let mut in2 = HashMap::new();
     in2.insert(x2.id(), HostTensor::f32(vec![n], fill(7, n)));
@@ -386,7 +389,7 @@ fn unary_neg_exp_log_sqrt_cross_backend() {
     // sqrt (positive inputs)
     let b3 = Builder::for_tests();
     let x3 = b3.constant("x", TensorType::f32(vec![n])).unwrap();
-    let s = b3.unary(UnOp::Sqrt, x3).unwrap();
+    let s = b3.unary(ElementwiseUnOp::Sqrt, x3).unwrap();
     let g3 = b3.finish(s).unwrap();
     let xd3: Vec<f32> = (1..=n).map(|i| i as f32 * 0.5 + 0.1).collect();
     let mut in3 = HashMap::new();
@@ -457,7 +460,7 @@ fn matmul_bias_cross_backend() {
     let w = b.constant("w", TensorType::f32(vec![k, n])).unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![n])).unwrap();
     let mm = b.matmul(a, w).unwrap();
-    let out = b.binary(BinOp::Add, mm, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, mm, bias).unwrap();
     let (ai, wi, bi) = (a.id(), w.id(), bias.id());
     let g = b.finish(out).unwrap();
 
@@ -710,7 +713,7 @@ fn broadcast_binary_cross_backend() {
         .constant("a", TensorType::f32(vec![batch, rows, cols]))
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![cols])).unwrap();
-    let out = b.binary(BinOp::Add, a, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let (ai, bi) = (a.id(), bias.id());
     let g = b.finish(out).unwrap();
 
@@ -1837,7 +1840,7 @@ fn non_power_of_2_cross_backend() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -1871,7 +1874,7 @@ fn single_element_cross_backend() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![1])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![1])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 

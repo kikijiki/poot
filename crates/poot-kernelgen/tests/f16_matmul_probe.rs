@@ -1,7 +1,7 @@
 //! Correctness gate for a whole-graph F16 matmul (F16 operands, F16 output): (1) it compiles to valid SPIR-V
 //! and passes `spirv-val` on RADV, and (2) its GPU dispatch matches the CPU f32 oracle within f16 tolerance.
 //! [`poot_wgpu_runtime::KernelBuffer`] is raw, dtype-agnostic bytes, so an f16-encoded (2 bytes/elem) buffer
-//! dispatches through the same `Context::dispatch` every other kernelgen probe uses (see `tests/run.rs`'s
+//! dispatches through the same `WgpuContext::dispatch` every other kernelgen probe uses (see `tests/run.rs`'s
 //! `binary_mul`). `matmul_batched_dt(Ty::F16, ...)` is the dtype-generic serial matmul, the kernel a whole-graph
 //! F16 matmul equation lowers to once the `is_tileable_matmul` f32-only fast path is excluded (poot-graph-plan /
 //! poot-graph-ir transform tests cover that exclusion).
@@ -10,12 +10,12 @@
 
 use std::path::PathBuf;
 
-use poot_codegen::{Target, artifact_path, compile_kernel};
+use poot_codegen::{CodegenTarget, artifact_path, compile_kernel};
 use poot_kernel_ir::Ty;
 use poot_kernelgen as kg;
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
-use poot_wgpu_runtime::Context;
+use poot_wgpu_runtime::WgpuContext;
 
 fn which(tool: &str) -> bool {
     std::process::Command::new(tool)
@@ -79,7 +79,7 @@ fn f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv() {
     // only, no GPU hardware needed - every other kernelgen probe in this crate follows this pattern.
     let dir: PathBuf = std::env::temp_dir().join("poot-f16-matmul-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = artifact_path(&dir, "f16mm", Target::SpirvVulkan);
+    let out = artifact_path(&dir, "f16mm", CodegenTarget::SpirvVulkan);
     let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out)
         .expect("F16 matmul must compile to SPIR-V");
     if which("spirv-val") {
@@ -100,7 +100,7 @@ fn f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv() {
     // executor-equivalence, real dispatch - the part that needs an actual Vulkan adapter.
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        WgpuContext::new(),
     ) else {
         return;
     };
@@ -153,11 +153,11 @@ fn f16_matmul_compiles_valid_spirv_and_matches_cpu_on_radv() {
 /// Write `bytes` at `offset` of `buf` through the context's one write primitive, `write_with` (a test helper:
 /// the contexts have no slice-taking write of their own).
 fn write_host_bytes(
-    ctx: &poot_wgpu_runtime::Context,
-    buf: &poot_wgpu_runtime::DeviceBuffer,
+    ctx: &poot_wgpu_runtime::WgpuContext,
+    buf: &poot_wgpu_runtime::WgpuBuffer,
     offset: usize,
     bytes: &[u8],
-) -> Result<(), poot_wgpu_runtime::RuntimeError> {
+) -> Result<(), poot_wgpu_runtime::WgpuError> {
     ctx.write_with(buf, offset, bytes.len(), &mut |range, out| {
         out.copy_from_slice(&bytes[range.start - offset..range.end - offset]);
     })

@@ -828,7 +828,11 @@ mod rocm_sweep {
             .expect("a classified device arch");
         let dir = std::env::temp_dir().join("poot-kernelgen-f16-sweep");
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, &body.name, poot_codegen::Target::AmdGcn(arch));
+        let out = poot_codegen::artifact_path(
+            &dir,
+            &body.name,
+            poot_codegen::CodegenTarget::AmdGcn(arch),
+        );
         let artifact =
             poot_codegen::compile_kernel(&body, poot_target::Backend::AmdGcn(arch), &out)
                 .expect("compile");
@@ -918,7 +922,7 @@ mod ptx_sweep {
         let body = sweep_body(sweep);
         let dir = std::env::temp_dir().join("poot-kernelgen-f16-sweep-ptx");
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, &body.name, poot_codegen::Target::Nvptx);
+        let out = poot_codegen::artifact_path(&dir, &body.name, poot_codegen::CodegenTarget::Nvptx);
         let artifact = poot_codegen::compile_kernel(&body, poot_target::Backend::Nvptx, &out)
             .expect("compile");
         let kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();

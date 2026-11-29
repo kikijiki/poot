@@ -12,7 +12,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
 use crate::components::attention::{AttentionParams, QkNorm};
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::norm::{NormKind, NormParams};
 use crate::components::rope::RopeParams;
 use crate::components::standard::{LayerParams, NormPlacement, StackParams};
@@ -44,11 +44,13 @@ const SPEC: DenseSpec = DenseSpec {
     eos: Some(1),
 };
 
-const SLIDING_WINDOW: Field = Field::new("sliding_window", "gemma3.attention.sliding_window");
-const LOCAL_THETA: Field = Field::new("rope_local_base_freq", "gemma3.rope.freq_base_swa");
-const PATTERN: Field = Field::hf("sliding_window_pattern");
-const QUERY_SCALAR: Field = Field::hf("query_pre_attn_scalar");
-const TIED: Field = Field::hf("tie_word_embeddings");
+const SLIDING_WINDOW: ConfigField =
+    ConfigField::new("sliding_window", "gemma3.attention.sliding_window");
+const LOCAL_THETA: ConfigField =
+    ConfigField::new("rope_local_base_freq", "gemma3.rope.freq_base_swa");
+const PATTERN: ConfigField = ConfigField::hf("sliding_window_pattern");
+const QUERY_SCALAR: ConfigField = ConfigField::hf("query_pre_attn_scalar");
+const TIED: ConfigField = ConfigField::hf("tie_word_embeddings");
 /// The local RoPE base a config omits (the GGUF omits it too).
 const DEFAULT_LOCAL_THETA: f32 = 10_000.0;
 /// Every sixth layer is global when a config states no pattern.
@@ -93,7 +95,7 @@ impl StandardFamily for Gemma3 {
         // HF Gemma ties the head unless the config says otherwise.
         dims.head_required = hf && !fields.flag(TIED, true)?;
         for unsupported in ["attn_logit_softcapping", "final_logit_softcapping"] {
-            if fields.opt_f32(Field::hf(unsupported))?.is_some() {
+            if fields.opt_f32(ConfigField::hf(unsupported))?.is_some() {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }

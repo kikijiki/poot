@@ -24,10 +24,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::graph::{EditError, Eqn, Graph, Operand, Storage, ValueId};
+use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId};
 use poot_graph_ir::op::{
-    AttentionAttrs, BinOp, BlockTopKAttrs, KeyLayout, KvBound, MaskOperand, OpKind, RedOp,
-    SelectedAttentionAttrs, SinkOperand, StableRankAttrs,
+    AttentionAttrs, BlockTopKAttrs, ElementwiseBinOp, KeyLayout, KvBound, MaskOperand, OpKind,
+    RedOp, SelectedAttentionAttrs, SinkOperand, StableRankAttrs,
 };
 use poot_graph_ir::types::{Scalar, TensorType};
 use poot_graph_ir::{BuilderError, Outputs, TraceLimits, Traced, ops};
@@ -193,10 +193,10 @@ impl Unifier<'_> {
         matched
     }
 
-    fn operand(&mut self, d: Operand, t: Operand) -> bool {
+    fn operand(&mut self, d: Atom, t: Atom) -> bool {
         match (d, t) {
-            (Operand::Value(d), Operand::Value(t)) => self.value(d, t),
-            (Operand::Lit(d), Operand::Lit(t)) => same_literal(d, t),
+            (Atom::Value(d), Atom::Value(t)) => self.value(d, t),
+            (Atom::Lit(d), Atom::Lit(t)) => same_literal(d, t),
             _ => false,
         }
     }
@@ -225,9 +225,9 @@ fn binary_input(
     g: &Graph,
     producers: &HashMap<ValueId, usize>,
     value: ValueId,
-    op: BinOp,
+    op: ElementwiseBinOp,
     index: usize,
-) -> Option<Operand> {
+) -> Option<Atom> {
     let eqn = eqn_of(g, producers, value)?;
     (eqn.op == OpKind::Binary(op))
         .then(|| eqn.inputs.get(index).copied())
@@ -237,7 +237,7 @@ fn binary_input(
 /// A `BlockTopK` from the `Concat` that ends [`ops::block_top_k_packed`]: its ratio is read off the
 /// eligibility `Ge(pos, first + (ratio - 1))` of its keep indicator, then the whole definition is checked.
 fn block_top_k(g: &Graph, producers: &HashMap<ValueId, usize>, root: &Eqn) -> Option<Eqn> {
-    let [Operand::Value(ids), Operand::Value(keep_i32)] = root.inputs[..] else {
+    let [Atom::Value(ids), Atom::Value(keep_i32)] = root.inputs[..] else {
         return None;
     };
     let out = g.aval(root.out);
@@ -256,15 +256,15 @@ fn block_top_k(g: &Graph, producers: &HashMap<ValueId, usize>, root: &Eqn) -> Op
             inputs,
             ..
         } => match inputs[..] {
-            [Operand::Value(keep)] => keep,
+            [Atom::Value(keep)] => keep,
             _ => return None,
         },
         _ => return None,
     };
-    let Operand::Value(eligible) = binary_input(g, producers, keep, BinOp::Mul, 1)? else {
+    let Atom::Value(eligible) = binary_input(g, producers, keep, ElementwiseBinOp::Mul, 1)? else {
         return None;
     };
-    let Operand::Value(last) = binary_input(g, producers, eligible, BinOp::Ge, 1)? else {
+    let Atom::Value(last) = binary_input(g, producers, eligible, ElementwiseBinOp::Ge, 1)? else {
         return None;
     };
     let (_, Scalar::F32(ratio_less_one)) = value_and_scalar(&eqn_of(g, producers, last)?.inputs)?
@@ -286,7 +286,7 @@ fn block_top_k(g: &Graph, producers: &HashMap<ValueId, usize>, root: &Eqn) -> Op
         g,
         root,
         OpKind::BlockTopK(attrs),
-        bound.into_iter().map(Operand::Value).collect(),
+        bound.into_iter().map(Atom::Value).collect(),
     )
 }
 
@@ -299,7 +299,7 @@ fn stable_rank(
     root: &Eqn,
     axis: usize,
 ) -> Option<Eqn> {
-    let [Operand::Value(input)] = root.inputs[..] else {
+    let [Atom::Value(input)] = root.inputs[..] else {
         return None;
     };
     let scores = g.aval(root.out).clone();
@@ -320,7 +320,7 @@ fn stable_rank(
             g,
             root,
             OpKind::StableRank(StableRankAttrs { masked }),
-            bound.into_iter().map(Operand::Value).collect(),
+            bound.into_iter().map(Atom::Value).collect(),
         )
     };
     formed(false).or_else(|| formed(true))
@@ -343,10 +343,10 @@ fn selected_attention(
         return None;
     }
     let [
-        Operand::Value(q),
-        Operand::Value(k),
-        Operand::Value(v),
-        Operand::Value(mask),
+        Atom::Value(q),
+        Atom::Value(k),
+        Atom::Value(v),
+        Atom::Value(mask),
     ] = root.inputs[..]
     else {
         return None;
@@ -393,7 +393,7 @@ fn selected_attention(
         OpKind::SelectedAttention(selected_attrs),
         [q, k, v, bound[0], bound[1]]
             .into_iter()
-            .map(Operand::Value)
+            .map(Atom::Value)
             .collect(),
     )
 }
@@ -423,7 +423,7 @@ fn search_mask(g: &Graph, producers: &HashMap<ValueId, usize>, mask: ValueId) ->
             continue;
         };
         if let OpKind::Cast { to: DType::F32 } = eqn.op
-            && let [Operand::Value(source)] = eqn.inputs[..]
+            && let [Atom::Value(source)] = eqn.inputs[..]
             && g.aval(source).dtype == DType::I32
         {
             if !integers.contains(&source) {
@@ -431,7 +431,7 @@ fn search_mask(g: &Graph, producers: &HashMap<ValueId, usize>, mask: ValueId) ->
             }
             continue;
         }
-        if eqn.op == OpKind::Binary(BinOp::Mul)
+        if eqn.op == OpKind::Binary(ElementwiseBinOp::Mul)
             && let Some((iota, Scalar::F32(ratio))) = value_and_scalar(&eqn.inputs)
             && matches!(
                 g.meta(iota).storage,
@@ -443,18 +443,19 @@ fn search_mask(g: &Graph, producers: &HashMap<ValueId, usize>, mask: ValueId) ->
             ratios.push(ratio);
         }
         pending.extend(eqn.inputs.iter().filter_map(|operand| match operand {
-            Operand::Value(input) => Some(*input),
-            Operand::Lit(_) => None,
+            Atom::Value(input) => Some(*input),
+            Atom::Lit(_) => None,
         }));
     }
     Some(Search { integers, ratios })
 }
 
 /// `inputs` as `(value, scalar literal)`, the literal in either position.
-fn value_and_scalar(inputs: &[Operand]) -> Option<(ValueId, Scalar)> {
+fn value_and_scalar(inputs: &[Atom]) -> Option<(ValueId, Scalar)> {
     match inputs {
-        [Operand::Value(value), Operand::Lit(scalar)]
-        | [Operand::Lit(scalar), Operand::Value(value)] => Some((*value, *scalar)),
+        [Atom::Value(value), Atom::Lit(scalar)] | [Atom::Lit(scalar), Atom::Value(value)] => {
+            Some((*value, *scalar))
+        }
         _ => None,
     }
 }
@@ -465,12 +466,12 @@ fn block_ratio(ratio: f32) -> Option<usize> {
 }
 
 /// `op` over `inputs` as the replacement of `root`, when it types over them exactly as `root` did.
-fn composite(g: &Graph, root: &Eqn, op: OpKind, inputs: Vec<Operand>) -> Option<Eqn> {
+fn composite(g: &Graph, root: &Eqn, op: OpKind, inputs: Vec<Atom>) -> Option<Eqn> {
     let types: Vec<TensorType> = inputs
         .iter()
         .map(|operand| match operand {
-            Operand::Value(value) => Some(g.aval(*value).clone()),
-            Operand::Lit(_) => None,
+            Atom::Value(value) => Some(g.aval(*value).clone()),
+            Atom::Lit(_) => None,
         })
         .collect::<Option<_>>()?;
     (op.infer(&types).ok()? == *g.aval(root.out)).then_some(Eqn {
@@ -607,16 +608,19 @@ mod tests {
             .iter()
             .find(|eqn| matches!(eqn.op, OpKind::Concat { axis: 3 }))
             .expect("the packed result");
-        let Operand::Value(keep_i32) = root.inputs[1] else {
+        let Atom::Value(keep_i32) = root.inputs[1] else {
             panic!("the keep indicator is a value")
         };
-        let Operand::Value(keep) = traced.eqns()[producers[&keep_i32]].inputs[0] else {
+        let Atom::Value(keep) = traced.eqns()[producers[&keep_i32]].inputs[0] else {
             panic!("the cast reads the keep mask")
         };
         let mut edit = traced.edit();
         let at = producers[&keep];
-        assert_eq!(edit.eqns_mut()[at].op, OpKind::Binary(BinOp::Mul));
-        edit.eqns_mut()[at].op = OpKind::Binary(BinOp::Add);
+        assert_eq!(
+            edit.eqns_mut()[at].op,
+            OpKind::Binary(ElementwiseBinOp::Mul)
+        );
+        edit.eqns_mut()[at].op = OpKind::Binary(ElementwiseBinOp::Add);
         let near_miss = edit.commit().unwrap();
         // The near-miss chain casts F32 to I32, which no target lowers, so this row reads the pass itself.
         let formed = form_selection(&near_miss).unwrap();
@@ -752,9 +756,9 @@ mod tests {
         let max = edit
             .eqns_mut()
             .iter_mut()
-            .find(|eqn| eqn.op == OpKind::Binary(BinOp::Max))
+            .find(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Max))
             .expect("the mask takes the larger of the selected and the tail blocks");
-        max.op = OpKind::Binary(BinOp::Add);
+        max.op = OpKind::Binary(ElementwiseBinOp::Add);
         let near_miss = edit.commit().unwrap();
         let formed = compiled(&near_miss).unwrap();
         assert_eq!(
@@ -876,16 +880,16 @@ mod tests {
             .eqns_mut()
             .iter_mut()
             .rev()
-            .find(|eqn| eqn.op == OpKind::Binary(BinOp::Ge))
+            .find(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Ge))
             .expect("the index comparison is the last Ge");
         tie.inputs.swap(0, 1);
         let mut drop_canonicalization = traced.edit();
         let max = drop_canonicalization
             .eqns_mut()
             .iter_mut()
-            .find(|eqn| eqn.op == OpKind::Binary(BinOp::Max))
+            .find(|eqn| eqn.op == OpKind::Binary(ElementwiseBinOp::Max))
             .expect("the scores are canonicalized by Max");
-        max.op = OpKind::Binary(BinOp::Add);
+        max.op = OpKind::Binary(ElementwiseBinOp::Add);
         for (what, edit) in [
             ("tie rule", flip_tie_rule),
             ("canonicalization", drop_canonicalization),

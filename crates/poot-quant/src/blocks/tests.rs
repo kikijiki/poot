@@ -2,7 +2,7 @@ use super::lattice::{
     IQ1S_LATTICE, IQ2S_LATTICE, IQ2XS_LATTICE, IQ2XXS_LATTICE, IQ3S_LATTICE, IQ3XXS_LATTICE,
 };
 use crate::families::lattice::{Lattice, SignRule};
-use crate::format::{Field, FieldEncoding, OperandRole, Storage, ValueMap, WeightFormat};
+use crate::format::{Field, FieldEncoding, OperandRole, OperandStorage, ValueMap, WeightFormat};
 use crate::grids::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 use crate::test_support::formats::GGUF_FORMATS;
 
@@ -811,7 +811,7 @@ fn lattice_blocks_decode_as_ggml_loops_do() {
         matches!(format.descriptor().value, ValueMap::Lattice(lattice) if lattice.signs.is_some())
     }) {
         let descriptor = format.descriptor();
-        let Storage::Blocks(layout) = descriptor.storage else {
+        let OperandStorage::Blocks(layout) = descriptor.storage else {
             unreachable!()
         };
         for _ in 0..256 {
@@ -963,7 +963,7 @@ fn every_block_descriptor_is_well_formed() {
     for format in GGUF_FORMATS {
         let descriptor = format.descriptor();
         assert_eq!(descriptor.format, format);
-        let Storage::Blocks(layout) = descriptor.storage else {
+        let OperandStorage::Blocks(layout) = descriptor.storage else {
             panic!("{format:?} is a block format");
         };
         for field in layout.fields {

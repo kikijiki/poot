@@ -129,7 +129,7 @@ fn f16_checkpoint_orientation_projection_matches_the_oracle_on_ptx() {
 /// and the oracle's, bit for bit: a NaN or an infinity in the unselected branch stays out, and a NaN payload,
 /// an infinity or `-0.0` in the selected one passes through.
 /// Mutation: emit the arithmetic form `if_false + cond * (if_true - if_false)` in `emit_select`
-/// (`poot-kernelgen`'s `fused.rs`), with a fresh `POOT_KERNEL_CACHE_DIR`; every row goes red.
+/// (`poot-kernelgen`'s `fused/integer.rs`), with a fresh `POOT_KERNEL_CACHE_DIR`; every row goes red.
 #[test]
 fn select_is_bitwise_on_ptx() {
     let Some(device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
@@ -144,7 +144,7 @@ fn select_is_bitwise_on_ptx() {
 /// NaN, NaN payloads, infinities and `-0.0` in the selected branch pass through unquieted, the same values in the
 /// unselected one stay out.
 /// Mutation (each with a fresh `POOT_KERNEL_CACHE_DIR`): make the `Select` always take `if_true` in `emit_select`
-/// (`poot-kernelgen`'s `fused.rs`), or widen each branch through F32 and narrow back; the rows go red.
+/// (`poot-kernelgen`'s `fused/integer.rs`), or widen each branch through F32 and narrow back; the rows go red.
 #[test]
 fn two_byte_select_is_bitwise_on_ptx() {
     let Some(device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {

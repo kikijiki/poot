@@ -13,9 +13,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use poot_executor::{
-    Device, Dispatch, Engine, ExecError, Executor, NoSync, StateScope, StepInputs,
+    Device, DeviceDispatch, Engine, ExecError, Executor, NoSync, StateScope, StepInputs,
 };
-use poot_graph_ir::{BinOp, Builder, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, StateRole, TensorType};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -129,7 +129,7 @@ impl Device for FaultyDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FaultyError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FaultyError> {
         *self.control.dispatches.borrow_mut() += 1;
         if self.control.failures.borrow().dispatch {
             return Err(FaultyError("dispatch"));
@@ -220,9 +220,9 @@ fn fixture() -> (
         .state_input("s", TensorType::f32(vec![2]), StateRole::Recurrent)
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![2])).unwrap();
-    let output = b.binary(BinOp::Add, a, s).unwrap();
-    let new_a = b.binary(BinOp::Add, s, bias).unwrap();
-    let new_s = b.binary(BinOp::Add, a, bias).unwrap();
+    let output = b.binary(ElementwiseBinOp::Add, a, s).unwrap();
+    let new_a = b.binary(ElementwiseBinOp::Add, s, bias).unwrap();
+    let new_s = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, new_a), (s, new_s)]))
         .unwrap();
@@ -639,13 +639,21 @@ fn validated_fixture() -> (
     let s = b
         .state_input("s", TensorType::f32(vec![2]), StateRole::Recurrent)
         .unwrap();
-    let output = b.binary(BinOp::Add, a, s).unwrap();
-    let ordered = b.binary(BinOp::Ge, a, a).unwrap();
+    let output = b.binary(ElementwiseBinOp::Add, a, s).unwrap();
+    let ordered = b.binary(ElementwiseBinOp::Ge, a, a).unwrap();
     let flipped = b
-        .binary_scalar(BinOp::Mul, ordered, poot_graph_ir::Scalar::F32(-1.0))
+        .binary_scalar(
+            ElementwiseBinOp::Mul,
+            ordered,
+            poot_graph_ir::Scalar::F32(-1.0),
+        )
         .unwrap();
     let unordered = b
-        .binary_scalar(BinOp::Add, flipped, poot_graph_ir::Scalar::F32(1.0))
+        .binary_scalar(
+            ElementwiseBinOp::Add,
+            flipped,
+            poot_graph_ir::Scalar::F32(1.0),
+        )
         .unwrap();
     let g = poot_graph_ir::test_support::graph_fixtures::finish_with_state_and_validations(
         b,
@@ -664,7 +672,7 @@ fn validated_fixture() -> (
 /// A step whose validation packet is rejected committed its state before the check, so the executable
 /// is `NeedsReset`: the next step is refused, a complete reset clears it, and the device is not
 /// poisoned. Mutation: delete `mark_needs_reset` from the rejected-validation branch of
-/// `Engine::complete`; the second step runs instead of being refused (red).
+/// `Execution::complete`; the second step runs instead of being refused (red).
 #[test]
 fn a_rejected_validation_packet_marks_needs_reset() {
     let (mut engine, control) = new_engine();

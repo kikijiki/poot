@@ -1243,7 +1243,7 @@ fn flash_prefill_gpu_2d_grid_over_65535_workgroups() {
     let o = plan
         .equation(
             OpKind::Attention(AttentionAttrs::new(n_rep, scale, None)),
-            ids.map(poot_graph_ir::Operand::Value).to_vec(),
+            ids.map(poot_graph_ir::Atom::Value).to_vec(),
         )
         .expect("stage the flash prefill");
     plan.declare_result(o).expect("declare the result");
@@ -1896,9 +1896,14 @@ fn gemma2_softcap_decode_gpu_matches_cpu() {
         .constant("mask", TensorType::f32(vec![1, 1, 1, cap]))
         .unwrap();
     // Scale 4.0 pushes the raw scores far past the cap of 3.0.
-    let y =
-        poot_graph_ir::ops::attention_masked_softcap(&b, q, k, v, hq / hkv, 4.0, mask, Some(3.0))
-            .unwrap();
+    let y = poot_graph_ir::ops::masked_attention(
+        &b,
+        poot_graph_ir::ops::MaskedAttention {
+            attn_logit_softcap: Some(3.0),
+            ..poot_graph_ir::ops::MaskedAttention::new(q, k, v, hq / hkv, 4.0, mask)
+        },
+    )
+    .unwrap();
     let (qi, ki, vi, mi) = (q.id(), k.id(), v.id(), mask.id());
     let g = b.finish(y).unwrap();
     let choice = compiled_choice(&g, &target, |op| matches!(op, OpKind::Attention(_)));
@@ -1926,7 +1931,7 @@ fn gemma2_softcap_decode_gpu_matches_cpu() {
 }
 
 /// A sink attention of the shape `rows` queries against `cap` keys (`rows == 1` is a decode): the chain
-/// `attention_masked_sinks` traces fuses to the generated attention carrying the per-head sink, and the device
+/// `masked_attention` with sinks traces fuses to the generated attention carrying the per-head sink, and the device
 /// matches the CPU oracle within tier 2. Heads are GQA (`Hq = 4`, `Hkv = 2`) so the sink is read per query head.
 fn assert_sink_attention_matches_the_oracle(label: &str, rows: usize, cap: usize) {
     use poot_graph_ir::builder::Builder;
@@ -1949,8 +1954,14 @@ fn assert_sink_attention_matches_the_oracle(label: &str, rows: usize, cap: usize
         .constant("mask", TensorType::f32(vec![1, 1, rows, cap]))
         .unwrap();
     let sinks = b.constant("sinks", TensorType::f32(vec![hq])).unwrap();
-    let y = poot_graph_ir::ops::attention_masked_sinks(&b, q, k, v, hq / hkv, 1.5, mask, sinks)
-        .unwrap();
+    let y = poot_graph_ir::ops::masked_attention(
+        &b,
+        poot_graph_ir::ops::MaskedAttention {
+            sinks: Some(sinks),
+            ..poot_graph_ir::ops::MaskedAttention::new(q, k, v, hq / hkv, 1.5, mask)
+        },
+    )
+    .unwrap();
     let (qi, ki, vi, mi, si) = (q.id(), k.id(), v.id(), mask.id(), sinks.id());
     let g = b.finish(y).unwrap();
     let choice = compiled_choice(&g, &target, |op| matches!(op, OpKind::Attention(_)));
@@ -2121,7 +2132,10 @@ fn deepseek_v2_mla_split_key_decode_gpu_matches_cpu() {
     let g = b.finish(y).unwrap();
     let choice = compiled_choice(&g, &target, |op| matches!(op, OpKind::Attention(_)));
     let spec = generated_attention(&choice).expect("the MLA chain is the generated attention");
-    assert_eq!(spec.key, kg::KeyLayout::Split { shared_dim: rope });
+    assert_eq!(
+        spec.key,
+        poot_graph_ir::KeyLayout::Split { shared_dim: rope }
+    );
     assert_eq!((spec.dk, spec.dv), (nope + rope, dv));
     let mut mask_data = vec![0.0; cap];
     mask_data[cap - 9..].fill(-1.0e9);

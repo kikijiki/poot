@@ -3,7 +3,7 @@
 
 use crate::{EvalOptions, Value, eval};
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp};
+use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
 use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
 use std::collections::HashMap;
@@ -33,12 +33,20 @@ fn card158_arg_top_k_ties_stay_in_range() {
         let q = br
             .broadcast(br.reshape(lg, vec![1, 1, e]).unwrap(), vec![1, e, e])
             .unwrap();
-        let ge = br.binary(BinOp::Ge, p, q).unwrap();
+        let ge = br.binary(ElementwiseBinOp::Ge, p, q).unwrap();
         let gt = br
-            .binary_scalar(BinOp::Mul, ge, poot_graph_ir::types::Scalar::F32(-1.0))
+            .binary_scalar(
+                ElementwiseBinOp::Mul,
+                ge,
+                poot_graph_ir::types::Scalar::F32(-1.0),
+            )
             .unwrap();
         let gt = br
-            .binary_scalar(BinOp::Add, gt, poot_graph_ir::types::Scalar::F32(1.0))
+            .binary_scalar(
+                ElementwiseBinOp::Add,
+                gt,
+                poot_graph_ir::types::Scalar::F32(1.0),
+            )
             .unwrap();
         let rank = br.reduce(RedOp::Sum, gt, 2, false).unwrap();
         let lgi = lg.id();

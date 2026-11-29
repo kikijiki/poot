@@ -1,13 +1,13 @@
 use crate::pipeline::next_buffer_id;
-use crate::{Context, DeviceBuffer, RuntimeError};
+use crate::{WgpuBuffer, WgpuContext, WgpuError};
 use poot_runtime_common::checked_byte_range;
 use poot_target::BufferStorage;
 #[cfg(any(test, feature = "test-support"))]
 use poot_target::{ElementKind, LogicalDType};
 use wgpu::util::DeviceExt;
 
-/// One `queue.submit` the context made, to wait for with [`Context::wait_submission`]. Returned by
-/// [`Context::submit_cached`]; it can only name a submission of the queue that made it.
+/// One `queue.submit` the context made, to wait for with [`WgpuContext::wait_submission`]. Returned by
+/// [`WgpuContext::submit_cached`]; it can only name a submission of the queue that made it.
 pub struct QueuedWork(wgpu::SubmissionIndex);
 
 impl QueuedWork {
@@ -16,12 +16,12 @@ impl QueuedWork {
     }
 }
 
-/// Construction-time options for [`Context::new_with_options`]: typed configuration, never an
+/// Construction-time options for [`WgpuContext::new_with_options`]: typed configuration, never an
 /// environment read in library code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ContextOptions {
+pub struct WgpuContextOptions {
     /// How long a wait for the device may take before the context counts it as hung: the wait then
-    /// fails with [`RuntimeError::WaitTimeout`] and poisons the context.
+    /// fails with [`WgpuError::WaitTimeout`] and poisons the context.
     pub wait_timeout: std::time::Duration,
     /// Print every link of an uncaptured wgpu error (a deferred validation error that has no label to name
     /// its resource) before the process panics on it. It only adds detail to a fatal error: wgpu's own
@@ -29,7 +29,7 @@ pub struct ContextOptions {
     pub uncaptured_error_diagnostics: bool,
 }
 
-impl Default for ContextOptions {
+impl Default for WgpuContextOptions {
     fn default() -> Self {
         Self {
             wait_timeout: std::time::Duration::from_secs(600),
@@ -60,17 +60,17 @@ impl DeviceHealth {
     }
 
     /// Refuse `op` once the context is poisoned.
-    pub(crate) fn check_live(&self, op: &'static str) -> Result<(), RuntimeError> {
+    pub(crate) fn check_live(&self, op: &'static str) -> Result<(), WgpuError> {
         if self.poisoned.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(RuntimeError::Poisoned { op });
+            return Err(WgpuError::Poisoned { op });
         }
         Ok(())
     }
 
     /// The typed error for a device wgpu reported lost, if it did.
-    pub(crate) fn check_not_lost(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn check_not_lost(&self) -> Result<(), WgpuError> {
         match self.lost.get() {
-            Some(reason) => Err(RuntimeError::DeviceLost {
+            Some(reason) => Err(WgpuError::DeviceLost {
                 reason: reason.clone(),
             }),
             None => Ok(()),
@@ -78,13 +78,13 @@ impl DeviceHealth {
     }
 }
 
-impl Context {
+impl WgpuContext {
     // Device-resident path: keep intermediates on the GPU across dispatches (no per-op host round-trip).
     // Upload inputs once, dispatch over persistent buffers, download only the final output. This is the
     // decode speedup; the per-op `dispatch` above stays for simple cases.
 
     /// Upload f32 data to a persistent device buffer.
-    pub fn upload_f32(&self, data: &[f32]) -> DeviceBuffer {
+    pub fn upload_f32(&self, data: &[f32]) -> WgpuBuffer {
         let buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -93,7 +93,7 @@ impl Context {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
         self.record_upload_transfer(std::mem::size_of_val(data));
-        DeviceBuffer {
+        WgpuBuffer {
             buf,
             elem_count: data.len(),
             id: next_buffer_id(),
@@ -109,7 +109,7 @@ impl Context {
     /// `PackedDequant`/`PackedContraction` carrier or an index buffer). The storage buffer is
     /// dtype-agnostic bytes; the SPIR-V declares the i32 interpretation.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn upload_i32(&self, data: &[i32]) -> DeviceBuffer {
+    pub fn upload_i32(&self, data: &[i32]) -> WgpuBuffer {
         let buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -118,7 +118,7 @@ impl Context {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
         self.record_upload_transfer(std::mem::size_of_val(data));
-        DeviceBuffer {
+        WgpuBuffer {
             buf,
             elem_count: data.len(),
             id: next_buffer_id(),
@@ -136,7 +136,7 @@ impl Context {
     /// `upload_f32` would upload the same element count as 4-byte words, which the coopmat kernel's
     /// byte-addressed `Slice<f16>` binding would index at the wrong stride.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn upload_f16(&self, data: &[u16]) -> DeviceBuffer {
+    pub fn upload_f16(&self, data: &[u16]) -> WgpuBuffer {
         let buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -145,7 +145,7 @@ impl Context {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
         self.record_upload_transfer(std::mem::size_of_val(data));
-        DeviceBuffer {
+        WgpuBuffer {
             buf,
             elem_count: data.len(),
             id: next_buffer_id(),
@@ -160,7 +160,7 @@ impl Context {
     /// Upload u32 data to a device buffer, for a kernel param the body declares as `Slice<u32>`, e.g. a
     /// shape-generic kernel's runtime dimensions (`dims: &[u32]`). Same storage as the i32/f32 forms.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn upload_u32(&self, data: &[u32]) -> DeviceBuffer {
+    pub fn upload_u32(&self, data: &[u32]) -> WgpuBuffer {
         let buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -169,7 +169,7 @@ impl Context {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
         self.record_upload_transfer(std::mem::size_of_val(data));
-        DeviceBuffer {
+        WgpuBuffer {
             buf,
             elem_count: data.len(),
             id: next_buffer_id(),
@@ -191,18 +191,18 @@ impl Context {
     /// buffer per dispatch and hundreds of dispatches/token on the un-fused decode path it dominated the
     /// wgpu quant path's per-token H2D bytes (qwen2.5-1.5B Q4_K_M dropped from ~9 MB/token to a few
     /// KB/token). Do not use this for a buffer whose zero content matters (e.g. a KV-cache seed); use
-    /// [`Context::upload_f32`] with an explicit zero vector.
+    /// [`WgpuContext::upload_f32`] with an explicit zero vector.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn alloc_f32(&self, elems: usize) -> DeviceBuffer {
+    pub fn alloc_f32(&self, elems: usize) -> WgpuBuffer {
         self.alloc_f32_labeled(elems, "dev_out")
     }
 
-    /// Same as [`Context::alloc_f32`], with a caller-supplied wgpu debug label instead of the generic
+    /// Same as [`WgpuContext::alloc_f32`], with a caller-supplied wgpu debug label instead of the generic
     /// `"dev_out"`. Card 158 diagnostic: `exec_resident` labels each dispatch's output buffer with its
     /// plan `key` (the op+shape cache key), so a deferred wgpu validation error naming this buffer's
     /// `ResourceErrorIdent` (`"{type} with '{label}' label"`) identifies which op produced it.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn alloc_f32_labeled(&self, elems: usize, label: &str) -> DeviceBuffer {
+    pub fn alloc_f32_labeled(&self, elems: usize, label: &str) -> WgpuBuffer {
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (elems * 4) as wgpu::BufferAddress,
@@ -210,7 +210,7 @@ impl Context {
             mapped_at_creation: false,
         });
         self.buffer_allocs.set(self.buffer_allocs.get() + 1);
-        DeviceBuffer {
+        WgpuBuffer {
             buf,
             elem_count: elems,
             id: next_buffer_id(),
@@ -224,21 +224,21 @@ impl Context {
     /// for the oldest one here, so the device keeps the newer ones to run while the host encodes the next:
     /// the submitted work retires and its transient per-dispatch resources are freed without ever
     /// draining the queue. Nothing is read back. Bounded like every wait on the device.
-    pub fn wait_submission(&self, submission: &QueuedWork) -> Result<(), RuntimeError> {
+    pub fn wait_submission(&self, submission: &QueuedWork) -> Result<(), WgpuError> {
         self.waits.set(self.waits.get() + 1);
         self.wait(Some(submission.0.clone()))
     }
 
     /// Drain the queue: [`Self::wait`] for every submission.
-    pub(crate) fn wait_idle(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn wait_idle(&self) -> Result<(), WgpuError> {
         self.wait(None)
     }
 
     /// The one wait for the device: blocks until `submission` (`None`: every submission) has completed,
     /// for at most the configured bound. A bound that passes poisons the context and fails with
-    /// [`RuntimeError::WaitTimeout`]; a device wgpu reported lost while waiting fails with
-    /// [`RuntimeError::DeviceLost`]. Every later call is refused as [`RuntimeError::Poisoned`].
-    fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), RuntimeError> {
+    /// [`WgpuError::WaitTimeout`]; a device wgpu reported lost while waiting fails with
+    /// [`WgpuError::DeviceLost`]. Every later call is refused as [`WgpuError::Poisoned`].
+    fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), WgpuError> {
         self.health.check_live("wait")?;
         let polled = self.device.poll(wgpu::PollType::Wait {
             submission_index: submission,
@@ -248,12 +248,12 @@ impl Context {
             Ok(_) => self.health.check_not_lost(),
             Err(wgpu::PollError::Timeout) => {
                 self.health.poison();
-                Err(RuntimeError::WaitTimeout {
+                Err(WgpuError::WaitTimeout {
                     secs: self.wait_timeout.as_secs(),
                 })
             }
             Err(wgpu::PollError::WrongSubmissionIndex(requested, successful)) => {
-                Err(RuntimeError::WrongSubmissionIndex {
+                Err(WgpuError::WrongSubmissionIndex {
                     requested,
                     successful,
                 })
@@ -269,11 +269,11 @@ impl Context {
         role: poot_runtime_common::BufferRole,
         storage: BufferStorage,
         elems: usize,
-    ) -> Result<DeviceBuffer, RuntimeError> {
+    ) -> Result<WgpuBuffer, WgpuError> {
         self.health.check_live("alloc_storage")?;
         let bytes = (elems.max(1) * storage.element().byte_width()).div_ceil(4) * 4;
         if bytes as u64 > self.max_buffer_size {
-            return Err(RuntimeError::AllocationTooLarge {
+            return Err(WgpuError::AllocationTooLarge {
                 role,
                 bytes,
                 limit: self.max_buffer_size,
@@ -289,10 +289,10 @@ impl Context {
             mapped_at_creation: false,
         });
         if pollster::block_on(scope.pop()).is_some() {
-            return Err(RuntimeError::OutOfMemory { role, bytes });
+            return Err(WgpuError::OutOfMemory { role, bytes });
         }
         self.buffer_allocs.set(self.buffer_allocs.get() + 1);
-        Ok(DeviceBuffer {
+        Ok(WgpuBuffer {
             buf,
             elem_count: elems.max(1),
             id: next_buffer_id(),
@@ -303,11 +303,11 @@ impl Context {
 
     /// Why `Queue::write_buffer_with` returned no staging view for `len` bytes at `offset`. The range was
     /// checked before the call, so what is left is the device: a device wgpu reported lost (the typed
-    /// [`RuntimeError::DeviceLost`]) or one that refused the staging allocation.
-    fn staging_refused(&self, op: &'static str, offset: usize, len: usize) -> RuntimeError {
+    /// [`WgpuError::DeviceLost`]) or one that refused the staging allocation.
+    fn staging_refused(&self, op: &'static str, offset: usize, len: usize) -> WgpuError {
         match self.health.check_not_lost() {
             Err(lost) => lost,
-            Ok(()) => RuntimeError::StagingRefused { op, offset, len },
+            Ok(()) => WgpuError::StagingRefused { op, offset, len },
         }
     }
 
@@ -322,16 +322,16 @@ impl Context {
     /// by the queue.
     pub fn write_with(
         &self,
-        buf: &DeviceBuffer,
+        buf: &WgpuBuffer,
         offset: usize,
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), WgpuError> {
         checked_byte_range("write_with", buf, offset, len)?;
         let capacity = buf.elem_count * buf.storage().element().byte_width();
         let reaches_end = offset + len == capacity;
         if !offset.is_multiple_of(4) || (!len.is_multiple_of(4) && !reaches_end) {
-            return Err(RuntimeError::Misaligned {
+            return Err(WgpuError::Misaligned {
                 op: "write_with",
                 offset,
                 len,
@@ -373,14 +373,14 @@ impl Context {
     }
 }
 
-/// The largest range one [`Context::write_with`] chunk covers: one staging allocation.
+/// The largest range one [`WgpuContext::write_with`] chunk covers: one staging allocation.
 pub const WRITE_CHUNK_BYTES: usize = 64 << 20;
 
 /// The bytes the caller's `fill` is handed at a time: a scratch that stays in cache between the encoder's
 /// writes and the copy into wgpu's write-only staging view.
 const SCRATCH_BYTES: usize = 1 << 20;
 
-/// Staging a [`Context::write_with`] may queue before it submits to release it.
+/// Staging a [`WgpuContext::write_with`] may queue before it submits to release it.
 const PENDING_STAGING_BYTES: usize = 256 << 20;
 
 /// Test-only writable-buffer and flush entry points: no production caller survives Card 546b's
@@ -388,22 +388,22 @@ const PENDING_STAGING_BYTES: usize = 256 << 20;
 /// (`src/tests.rs`) need a `COPY_DST` word buffer they rewrite in place, independent of any executor.
 #[cfg(test)]
 pub(crate) mod test_only {
-    use crate::Context;
-    use crate::DeviceBuffer;
-    use crate::RuntimeError;
+    use crate::WgpuBuffer;
+    use crate::WgpuContext;
+    use crate::WgpuError;
     use crate::context::one_shot::checked_storage;
     use crate::pipeline::next_buffer_id;
     use poot_target::{BufferStorage, ElementKind, LogicalDType};
 
     use wgpu::util::DeviceExt;
 
-    impl Context {
+    impl WgpuContext {
         /// Upload u32 data to a persistent device buffer that can later be rewritten in place.
         /// E4M3FN slots use this for their row-padded packed-word storage. `pub(crate)`: no production
         /// caller survives Card 546b's `GpuExecutor` deletion; kept for the runtime-level
         /// `submit_cached` fault/memory tests (`src/tests.rs`), which need a writable buffer independent
         /// of any executor.
-        pub(crate) fn upload_u32_writable(&self, data: &[u32]) -> DeviceBuffer {
+        pub(crate) fn upload_u32_writable(&self, data: &[u32]) -> WgpuBuffer {
             let buf = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -414,7 +414,7 @@ pub(crate) mod test_only {
                         | wgpu::BufferUsages::COPY_DST,
                 });
             self.record_upload_transfer(std::mem::size_of_val(data));
-            DeviceBuffer {
+            WgpuBuffer {
                 buf,
                 elem_count: data.len(),
                 id: next_buffer_id(),
@@ -428,10 +428,10 @@ pub(crate) mod test_only {
             }
         }
 
-        /// i32 counterpart of [`Context::write_f32`]'s writable upload (for a `Slice<i32>`-typed slot,
+        /// i32 counterpart of [`WgpuContext::write_f32`]'s writable upload (for a `Slice<i32>`-typed slot,
         /// e.g. a paged decode's slot map). `pub(crate)`: no production caller survives Card 546b's
         /// `GpuExecutor` deletion; kept for the runtime-level storage-check tests (`src/tests.rs`).
-        pub(crate) fn upload_i32_writable(&self, data: &[i32]) -> DeviceBuffer {
+        pub(crate) fn upload_i32_writable(&self, data: &[i32]) -> WgpuBuffer {
             let buf = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -442,7 +442,7 @@ pub(crate) mod test_only {
                         | wgpu::BufferUsages::COPY_DST,
                 });
             self.record_upload_transfer(std::mem::size_of_val(data));
-            DeviceBuffer {
+            WgpuBuffer {
                 buf,
                 elem_count: data.len(),
                 id: next_buffer_id(),
@@ -454,16 +454,12 @@ pub(crate) mod test_only {
             }
         }
 
-        /// u32 counterpart of [`Context::write_f32`]. Same storage check, against the generic word-buffer
+        /// u32 counterpart of [`WgpuContext::write_f32`]. Same storage check, against the generic word-buffer
         /// tag every `upload_u32`/`upload_u32_writable` caller uses (card 527): dims metadata, E4M3FN packed
         /// rows and packed-quant payloads all share it, so there is no single dtype to name. `pub(crate)`:
         /// no production caller survives Card 546b's `GpuExecutor` deletion; kept for the runtime-level
         /// `submit_cached` fault re-check test (`src/tests.rs`).
-        pub(crate) fn write_u32(
-            &self,
-            buf: &DeviceBuffer,
-            data: &[u32],
-        ) -> Result<(), RuntimeError> {
+        pub(crate) fn write_u32(&self, buf: &WgpuBuffer, data: &[u32]) -> Result<(), WgpuError> {
             checked_storage(
                 "write_u32",
                 buf,
@@ -482,7 +478,7 @@ pub(crate) mod test_only {
 
         /// Block until every submitted GPU command has completed, draining the queue. Test-only:
         /// production waits name a [`QueuedWork`] or are a readback's own sync.
-        pub(crate) fn poll_wait(&self) -> Result<(), RuntimeError> {
+        pub(crate) fn poll_wait(&self) -> Result<(), WgpuError> {
             self.waits.set(self.waits.get() + 1);
             self.wait_idle()
         }
@@ -491,7 +487,7 @@ pub(crate) mod test_only {
         /// pending kernel faults. Polling alone does not submit queued writes. Test-only (card 546b):
         /// `GpuExecutor::prepare_decode_cache`, the one production caller, is gone with the rest of the
         /// pre-contract executor.
-        pub(crate) fn flush_uploads_and_wait(&self) -> Result<(), RuntimeError> {
+        pub(crate) fn flush_uploads_and_wait(&self) -> Result<(), WgpuError> {
             self.native_submits.set(self.native_submits.get() + 1);
             self.record_submit(poot_runtime_common::CallPurpose::Upload);
             self.queue.submit([]);

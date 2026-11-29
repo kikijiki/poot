@@ -145,8 +145,11 @@ fn selecting_every_block_is_plain_causal_attention() {
         .unwrap();
     // The causal mask over the capacity: the plain attention a dense layer runs.
     let mask = ops::causal_mask_from_pos(&b, pos, lk, None).unwrap();
-    let out =
-        ops::attention_masked_softcap(&b, q, k, v, case.n_rep, case.scale(), mask, None).unwrap();
+    let out = ops::masked_attention(
+        &b,
+        ops::MaskedAttention::new(q, k, v, case.n_rep, case.scale(), mask),
+    )
+    .unwrap();
     let graph = b.finish(Outputs::new(out)).unwrap();
     let values: HashMap<ValueId, Value> = HashMap::from([
         (

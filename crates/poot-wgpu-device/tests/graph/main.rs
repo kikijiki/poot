@@ -120,7 +120,7 @@ fn run_via_contract_classed_under(
         let meta = g.meta(id);
         if meta.storage == Storage::State {
             // `add_entry`'s own `state_buffer` zero-allocates a fresh state buffer on first use
-            // (`Context::alloc_storage`'s "zero-filled" guarantee), identical to the zero seed every
+            // (`WgpuContext::alloc_storage`'s "zero-filled" guarantee), identical to the zero seed every
             // caller here supplies for a graph's first (and, for `run_once`, only) step - so this input
             // needs no bind. A caller that ever needs a genuinely non-zero seeded state must drive
             // `Engine::add_entry`/`step` directly (see `gather_scatter.rs`'s priming-entry pattern).
@@ -263,7 +263,7 @@ fn build_rope_decomposition(
     poot_graph_ir::ValueId,
     poot_graph_ir::ValueId,
 ) {
-    use poot_graph_ir::op::{BinOp, UnOp};
+    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
     let b = Builder::for_tests();
     let half = rot / 2;
     let last = 3usize;
@@ -277,11 +277,11 @@ fn build_rope_decomposition(
     };
     let x1 = b.slice(xr, last, 0, half).unwrap();
     let x2 = b.slice(xr, last, half, rot).unwrap();
-    let neg_x2 = b.unary(UnOp::Neg, x2).unwrap();
+    let neg_x2 = b.unary(ElementwiseUnOp::Neg, x2).unwrap();
     let rh = b.concat(last, &[neg_x2, x1]).unwrap();
-    let xc = b.binary(BinOp::Mul, xr, cos).unwrap();
-    let rs = b.binary(BinOp::Mul, rh, sin).unwrap();
-    let rotated = b.binary(BinOp::Add, xc, rs).unwrap();
+    let xc = b.binary(ElementwiseBinOp::Mul, xr, cos).unwrap();
+    let rs = b.binary(ElementwiseBinOp::Mul, rh, sin).unwrap();
+    let rotated = b.binary(ElementwiseBinOp::Add, xc, rs).unwrap();
     let out = if rot < d {
         let xp = b.slice(x, last, rot, d).unwrap();
         b.concat(last, &[rotated, xp]).unwrap()

@@ -106,12 +106,11 @@ pub fn reinfer(draft: &mut crate::GraphEdit) {
             .inputs
             .iter()
             .map(|operand| match operand {
-                crate::Operand::Value(value) => draft.values()[*value].aval.clone(),
-                crate::Operand::Lit(scalar) => scalar.ty(),
+                crate::Atom::Value(value) => draft.values()[*value].aval.clone(),
+                crate::Atom::Lit(scalar) => scalar.ty(),
             })
             .collect();
-        let is_literal =
-            |index: usize| matches!(eqn.inputs.get(index), Some(crate::Operand::Lit(_)));
+        let is_literal = |index: usize| matches!(eqn.inputs.get(index), Some(crate::Atom::Lit(_)));
         if let Ok(inferred) = eqn.op.infer(crate::Operands::new(&ins, &is_literal)) {
             draft.values_mut()[eqn.out].aval = inferred;
         }

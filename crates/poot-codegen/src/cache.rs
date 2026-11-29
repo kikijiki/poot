@@ -19,11 +19,11 @@ use std::time::{Duration, SystemTime};
 
 use poot_kernel_ir::Body;
 
-use crate::{CompileError, CompiledArtifact, Target, Toolchain, capability, compile};
+use crate::{CodegenError, CodegenTarget, CompiledArtifact, Toolchain, capability, compile};
 use poot_target::Backend;
 
 /// The 128-bit content identity of one compiled kernel: a blake3 hash over the target (its whole `Debug`
-/// form, so an AMD arch's wavefront width counts), the target's [`Capability`](crate::Capability) (what
+/// form, so an AMD arch's wavefront width counts), the target's [`CodegenSupport`](crate::CodegenSupport) (what
 /// shapes a body for it) and the body's `Debug` text. Two bodies with equal text for different targets are
 /// different kernels, so they have different ids. The id names the cache entry and rides inside the
 /// [`CompiledArtifact`] token, which is how a handle refuses an artifact compiled from another body.
@@ -32,7 +32,7 @@ pub struct KernelId([u8; 16]);
 
 impl KernelId {
     /// The id of `body` compiled for `target`.
-    pub(crate) fn of(body: &Body, target: Target) -> Self {
+    pub(crate) fn of(body: &Body, target: CodegenTarget) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"poot-kernel-id-v2\0");
         hasher.update(format!("{target:?}\0{:?}\0", capability(target)).as_bytes());
@@ -82,7 +82,7 @@ pub const CODEGEN_SRC_HASH: &str = env!("POOT_CODEGEN_SRC_HASH");
 
 /// Resolve which compiler binary [`compile`] would invoke for `target`, without running it. `"unset"` when the
 /// target's toolchain is not configured: `compile` fails for it, so the epoch only needs a stable value.
-fn resolve_tool(target: Target, toolchain: &Toolchain) -> String {
+fn resolve_tool(target: CodegenTarget, toolchain: &Toolchain) -> String {
     toolchain
         .binary(target)
         .map_or_else(|_| "unset".to_string(), str::to_owned)
@@ -118,7 +118,7 @@ fn query_tool_version(tool: &str) -> String {
 
 /// The canonical, newline-joined epoch string for `target` (card 211, "Cache key"). Separate from
 /// [`epoch`] so the `EPOCH` sidecar file can hold the readable form.
-fn epoch_canonical(target: Target, toolchain: &Toolchain) -> String {
+fn epoch_canonical(target: CodegenTarget, toolchain: &Toolchain) -> String {
     let tool = resolve_tool(target, toolchain);
     let tool_version = tool_version(&tool);
     let device_libs = toolchain.rocm_device_libs.as_deref().unwrap_or_default();
@@ -133,12 +133,12 @@ fn epoch_canonical(target: Target, toolchain: &Toolchain) -> String {
 /// version, linked device libs, codegen flags, and `poot-codegen`'s own source. Artifacts from a
 /// different epoch are never consulted (see `kernel_cache_root`). The tools are the process environment's
 /// ([`Toolchain::from_env`]).
-pub fn epoch(target: Target) -> String {
+pub fn epoch(target: CodegenTarget) -> String {
     epoch_with(target, &Toolchain::from_env())
 }
 
 /// [`epoch`] for the tools of `toolchain`.
-fn epoch_with(target: Target, toolchain: &Toolchain) -> String {
+fn epoch_with(target: CodegenTarget, toolchain: &Toolchain) -> String {
     format!(
         "{:016x}",
         poot_runtime_common::fnv1a_bytes(epoch_canonical(target, toolchain).as_bytes())
@@ -423,7 +423,7 @@ fn ensure_private_dir(path: &Path, uid: u32) -> std::io::Result<()> {
 /// `tracing::warn!`. Nothing is written anywhere else.
 fn kernel_cache_root(
     kind: &str,
-    target: Target,
+    target: CodegenTarget,
     toolchain: &Toolchain,
     env: &CacheEnv,
 ) -> Option<PathBuf> {
@@ -443,7 +443,7 @@ fn kernel_cache_root(
 
     let epoch_hex = epoch_with(target, toolchain);
     let arch_component = match target {
-        Target::AmdGcn(arch) => arch.mcpu().to_string(),
+        CodegenTarget::AmdGcn(arch) => arch.mcpu().to_string(),
         other => format!("{other:?}"),
     };
     let base = base_dir.join(kind);
@@ -472,12 +472,12 @@ fn kernel_cache_root(
 
 /// The per-target directory family under the shared base, so backends sharing a base directory do not
 /// collide. AMDGCN matches the `kind` the ROCm executor passes to `kernel_cache_root` directly.
-fn cache_kind(target: Target) -> &'static str {
+fn cache_kind(target: CodegenTarget) -> &'static str {
     match target {
-        Target::Nvptx => "ptx",
-        Target::SpirvVulkan => "spirv",
-        Target::AmdGcn(_) => "rocm",
-        Target::AieCore => "aie",
+        CodegenTarget::Nvptx => "ptx",
+        CodegenTarget::SpirvVulkan => "spirv",
+        CodegenTarget::AmdGcn(_) => "rocm",
+        CodegenTarget::AieCore => "aie",
     }
 }
 
@@ -517,7 +517,7 @@ impl KernelKey {
 
 /// The one key function every backend's disk cache uses. Pure: it reads no environment and touches no disk,
 /// so the epoch and target it is given are exactly what scopes the entry.
-fn kernel_entry_key(epoch: &str, target: Target, id: KernelId) -> KernelKey {
+fn kernel_entry_key(epoch: &str, target: CodegenTarget, id: KernelId) -> KernelKey {
     KernelKey {
         name: format!("k{epoch}-{id}.{}", target.output_ext()),
         id,
@@ -606,20 +606,20 @@ pub struct CachedArtifact {
 pub struct KernelCache {
     dir: Option<PathBuf>,
     epoch: String,
-    target: Target,
+    target: CodegenTarget,
 }
 
 impl KernelCache {
     /// The cache under the shared persistent root for `target` (see `kernel_cache_root`), or a disabled
     /// cache when that root cannot be a safe, private directory. The tools and the root come from the process
     /// environment ([`Toolchain::from_env`], [`CacheEnv::from_env`]).
-    pub fn open(target: Target) -> Self {
+    pub fn open(target: CodegenTarget) -> Self {
         Self::open_in(target, &Toolchain::from_env(), &CacheEnv::from_env())
     }
 
     /// [`Self::open`] for explicit `toolchain` and `env`: the epoch folds in `toolchain`'s tool for `target`
     /// and the root is searched where `env` says.
-    pub fn open_in(target: Target, toolchain: &Toolchain, env: &CacheEnv) -> Self {
+    pub fn open_in(target: CodegenTarget, toolchain: &Toolchain, env: &CacheEnv) -> Self {
         Self {
             dir: kernel_cache_root(cache_kind(target), target, toolchain, env),
             epoch: epoch_with(target, toolchain),
@@ -628,11 +628,11 @@ impl KernelCache {
     }
 
     /// The cache rooted at an explicit directory instead of the shared one, keyed by `target`'s epoch.
-    pub fn at(dir: impl Into<PathBuf>, target: Target) -> Self {
+    pub fn at(dir: impl Into<PathBuf>, target: CodegenTarget) -> Self {
         Self::with_epoch(dir.into(), epoch(target), target)
     }
 
-    fn with_epoch(dir: PathBuf, epoch: String, target: Target) -> Self {
+    fn with_epoch(dir: PathBuf, epoch: String, target: CodegenTarget) -> Self {
         Self {
             dir: Some(dir),
             epoch,
@@ -741,11 +741,11 @@ impl KernelCache {
         &self,
         body: &Body,
         max_artifact_bytes: NonZeroU64,
-    ) -> Result<Vec<u8>, CompileError> {
+    ) -> Result<Vec<u8>, CodegenError> {
         let work = self.work_dir(&self.key(body))?;
         let scratch = work.path().join("out");
         compile(body, self.target, &scratch)?;
-        read_bounded(&scratch, max_artifact_bytes.get())?.map_err(CompileError::from)
+        read_bounded(&scratch, max_artifact_bytes.get())?.map_err(CodegenError::from)
     }
 
     /// The artifact for `key`: a verified hit, else `build`'s output, stored before it is returned. A hit
@@ -777,7 +777,7 @@ impl KernelCache {
         &self,
         body: &Body,
         max_artifact_bytes: NonZeroU64,
-    ) -> Result<CompiledArtifact, CompileError> {
+    ) -> Result<CompiledArtifact, CodegenError> {
         let target = Backend::try_from(self.target)?;
         let key = self.key(body);
         let artifact = self.load_or_build(&key, max_artifact_bytes, || {
@@ -884,7 +884,7 @@ mod tests {
     }
 
     /// [`KernelCache::open_in`] with no tool configured and the cache under `dir`.
-    fn open_under(dir: &Path, target: Target) -> KernelCache {
+    fn open_under(dir: &Path, target: CodegenTarget) -> KernelCache {
         KernelCache::open_in(target, &bare_toolchain(), &cache_dir_env(dir))
     }
 
@@ -908,7 +908,7 @@ mod tests {
 
         let dir = kernel_cache_root(
             "rocm",
-            Target::AmdGcn(AmdArch::gfx1151()),
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             &bare_toolchain(),
             &env,
         )
@@ -933,7 +933,7 @@ mod tests {
 
         let dir = kernel_cache_root(
             "rocm",
-            Target::AmdGcn(AmdArch::gfx1151()),
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             &bare_toolchain(),
             &env,
         )
@@ -966,7 +966,7 @@ mod tests {
         // nothing else reads or writes the environment while this one does.
         unsafe { std::env::set_var("TMPDIR", &temp) };
 
-        let cache = open_under(&impossible, Target::Nvptx);
+        let cache = open_under(&impossible, CodegenTarget::Nvptx);
         let compiled = cache.load_or_compile(&sample_body("unwritable_cache"), ROOMY);
 
         match outer_temp {
@@ -997,7 +997,7 @@ mod tests {
     fn no_cache_location_in_the_environment_disables_the_cache() {
         let root = kernel_cache_root(
             "rocm",
-            Target::AmdGcn(AmdArch::gfx1151()),
+            CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             &bare_toolchain(),
             &CacheEnv::from_env_with(|_| None),
         );
@@ -1016,7 +1016,7 @@ mod tests {
             .unwrap();
         let env = cache_dir_env(&base);
         let toolchain = bare_toolchain();
-        let target = Target::AmdGcn(AmdArch::gfx1151());
+        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
 
         let dir = kernel_cache_root("rocm", target, &toolchain, &env)
             .expect("an existing own directory is usable");
@@ -1034,7 +1034,7 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, base.join("ptx")).unwrap();
         assert_eq!(
-            kernel_cache_root("ptx", Target::Nvptx, &toolchain, &env),
+            kernel_cache_root("ptx", CodegenTarget::Nvptx, &toolchain, &env),
             None,
             "a symlinked kind directory is not the user's own"
         );
@@ -1055,7 +1055,7 @@ mod tests {
             assert_eq!(
                 kernel_cache_root(
                     "rocm",
-                    Target::AmdGcn(AmdArch::gfx1151()),
+                    CodegenTarget::AmdGcn(AmdArch::gfx1151()),
                     &bare_toolchain(),
                     &env
                 ),
@@ -1063,7 +1063,7 @@ mod tests {
                 "POOT_KERNEL_CACHE={value}"
             );
             assert!(
-                KernelCache::open_in(Target::SpirvVulkan, &bare_toolchain(), &env)
+                KernelCache::open_in(CodegenTarget::SpirvVulkan, &bare_toolchain(), &env)
                     .dir()
                     .is_none(),
                 "POOT_KERNEL_CACHE={value}"
@@ -1077,7 +1077,7 @@ mod tests {
 
     #[test]
     fn epoch_changes_when_amd_clang_path_changes() {
-        let target = Target::AmdGcn(AmdArch::gfx1151());
+        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
 
         let epoch_a = epoch_with(
             target,
@@ -1096,7 +1096,7 @@ mod tests {
 
     #[test]
     fn epoch_changes_when_device_libs_change() {
-        let target = Target::AmdGcn(AmdArch::gfx1151());
+        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
 
         let epoch_unset = epoch_with(target, &bare_toolchain());
         let epoch_set = epoch_with(
@@ -1114,8 +1114,11 @@ mod tests {
     fn epoch_changes_when_llc_args_change() {
         // `llc_args()` for AmdGcn embeds `-mcpu=<mcpu>`, so two archs differ in the folded-in flags.
         let toolchain = bare_toolchain();
-        let epoch_1151 = epoch_with(Target::AmdGcn(AmdArch::gfx1151()), &toolchain);
-        let epoch_1100 = epoch_with(Target::AmdGcn(AmdArch::new("gfx1100", 32)), &toolchain);
+        let epoch_1151 = epoch_with(CodegenTarget::AmdGcn(AmdArch::gfx1151()), &toolchain);
+        let epoch_1100 = epoch_with(
+            CodegenTarget::AmdGcn(AmdArch::new("gfx1100", 32)),
+            &toolchain,
+        );
 
         assert_ne!(
             epoch_1151, epoch_1100,
@@ -1154,7 +1157,7 @@ mod tests {
         body
     }
 
-    const TARGETS: [Target; 2] = [Target::SpirvVulkan, Target::Nvptx];
+    const TARGETS: [CodegenTarget; 2] = [CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx];
 
     /// SC-001: an entry written under one codegen epoch is a miss under another, for the wgpu (SPIR-V) and
     /// the PTX key paths, even from the same directory.
@@ -1223,7 +1226,8 @@ mod tests {
     fn corrupted_entry_is_rebuilt_not_loaded() {
         let dir = unique_tmp("corrupt-entry");
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), Target::Nvptx);
+        let cache =
+            KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let key = cache.key(&sample_body("corrupt_entry"));
         cache.store(&key, b"good artifact").unwrap();
         let path = dir.join(key.as_str());
@@ -1241,7 +1245,7 @@ mod tests {
         let rebuilt = cache
             .load_or_build(&key, ROOMY, || {
                 builds += 1;
-                Ok::<_, CompileError>(b"rebuilt artifact".to_vec())
+                Ok::<_, CodegenError>(b"rebuilt artifact".to_vec())
             })
             .unwrap();
         assert!(rebuilt.built, "a corrupted entry must rebuild");
@@ -1253,7 +1257,7 @@ mod tests {
         );
 
         let hit = cache
-            .load_or_build(&key, ROOMY, || -> Result<Vec<u8>, CompileError> {
+            .load_or_build(&key, ROOMY, || -> Result<Vec<u8>, CodegenError> {
                 panic!("a verified hit must not rebuild")
             })
             .unwrap();
@@ -1273,8 +1277,10 @@ mod tests {
     fn entry_moved_to_another_key_is_a_miss() {
         let dir = unique_tmp("moved-entry");
         let _ = std::fs::remove_dir_all(&dir);
-        let old = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), Target::Nvptx);
-        let new = KernelCache::with_epoch(dir.clone(), "0000000000000002".into(), Target::Nvptx);
+        let old =
+            KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
+        let new =
+            KernelCache::with_epoch(dir.clone(), "0000000000000002".into(), CodegenTarget::Nvptx);
         let body = sample_body("moved_entry");
         old.store(&old.key(&body), b"artifact").unwrap();
         std::fs::copy(
@@ -1295,8 +1301,8 @@ mod tests {
         let dir = unique_tmp("target-in-key");
         let body = sample_body("target_in_key");
         let epoch = "0000000000000001";
-        let gfx1100 = Target::AmdGcn(AmdArch::new("gfx1100", 32));
-        let gfx1151 = Target::AmdGcn(AmdArch::gfx1151());
+        let gfx1100 = CodegenTarget::AmdGcn(AmdArch::new("gfx1100", 32));
+        let gfx1151 = CodegenTarget::AmdGcn(AmdArch::gfx1151());
         let first = KernelCache::with_epoch(dir.clone(), epoch.into(), gfx1100);
         let second = KernelCache::with_epoch(dir.clone(), epoch.into(), gfx1151);
         assert_eq!(
@@ -1309,8 +1315,8 @@ mod tests {
         assert_ne!(first.key(&body), second.key(&body));
         let other = first.key(&sample_body("some_other_kernel"));
         assert_ne!(first.key(&body).id(), other.id());
-        let gfx1100 = KernelId::of(&body, Target::AmdGcn(AmdArch::new("gfx1100", 32)));
-        let gfx1151 = KernelId::of(&body, Target::AmdGcn(AmdArch::gfx1151()));
+        let gfx1100 = KernelId::of(&body, CodegenTarget::AmdGcn(AmdArch::new("gfx1100", 32)));
+        let gfx1151 = KernelId::of(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151()));
         assert_ne!(gfx1100, gfx1151, "an AMD arch is part of the target");
     }
 
@@ -1322,7 +1328,8 @@ mod tests {
         let dir = unique_tmp("foreign-id");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cache = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), Target::Nvptx);
+        let cache =
+            KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let key = cache.key(&sample_body("wanted"));
         let foreign = cache.key(&sample_body("foreign")).id();
         assert_ne!(foreign, key.id());
@@ -1350,23 +1357,24 @@ mod tests {
     fn an_artifact_over_the_limit_is_refused_before_it_is_published() {
         let dir = unique_tmp("artifact-limit");
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), Target::Nvptx);
+        let cache =
+            KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let fits = cache.key(&sample_body("artifact_fits"));
         let over = cache.key(&sample_body("artifact_over"));
 
         let artifact = cache
-            .load_or_build(&fits, limit(64), || Ok::<_, CompileError>(vec![7u8; 64]))
+            .load_or_build(&fits, limit(64), || Ok::<_, CodegenError>(vec![7u8; 64]))
             .expect("64 bytes fit a 64-byte limit");
         assert!(artifact.built);
         assert_eq!(load(&cache, &fits).as_deref(), Some(&[7u8; 64][..]));
 
         let refused = cache
-            .load_or_build(&over, limit(64), || Ok::<_, CompileError>(vec![7u8; 65]))
+            .load_or_build(&over, limit(64), || Ok::<_, CodegenError>(vec![7u8; 65]))
             .unwrap_err();
         assert!(
             matches!(
                 refused,
-                CompileError::ArtifactTooLarge(ArtifactTooLarge {
+                CodegenError::ArtifactTooLarge(ArtifactTooLarge {
                     bytes: 65,
                     limit: 64
                 })
@@ -1389,7 +1397,8 @@ mod tests {
     fn an_oversize_cached_entry_is_refused_and_not_rebuilt() {
         let dir = unique_tmp("artifact-oversize-entry");
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), Target::Nvptx);
+        let cache =
+            KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let key = cache.key(&sample_body("artifact_oversize_entry"));
         cache.store(&key, &[9u8; 65]).unwrap();
 
@@ -1403,7 +1412,7 @@ mod tests {
         let mut builds = 0;
         let refused = cache.load_or_build(&key, limit(64), || {
             builds += 1;
-            Ok::<_, CompileError>(vec![9u8; 4])
+            Ok::<_, CodegenError>(vec![9u8; 4])
         });
         assert!(refused.is_err());
         assert_eq!(
@@ -1428,7 +1437,8 @@ mod tests {
     fn a_compiled_artifact_over_the_limit_is_refused_and_its_scratch_removed() {
         let dir = unique_tmp("artifact-compile-limit");
         let _ = std::fs::remove_dir_all(&dir);
-        let cache = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), Target::Nvptx);
+        let cache =
+            KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let body = sample_body("artifact_compile_limit");
         let whole = cache
             .compile_body(&body, ROOMY)
@@ -1437,7 +1447,7 @@ mod tests {
             .compile_body(&body, limit(whole.len() as u64 - 1))
             .unwrap_err();
         assert!(
-            matches!(refused, CompileError::ArtifactTooLarge(over) if over.limit == whole.len() as u64 - 1),
+            matches!(refused, CodegenError::ArtifactTooLarge(over) if over.limit == whole.len() as u64 - 1),
             "{refused}"
         );
         let leftovers = std::fs::read_dir(&dir).unwrap().count();
@@ -1450,7 +1460,7 @@ mod tests {
         let want = unique_tmp("scratch-parent");
         let _ = std::fs::remove_dir_all(&want);
 
-        let target = Target::AmdGcn(AmdArch::gfx1151());
+        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
         let dir = kernel_cache_root("rocm", target, &bare_toolchain(), &cache_dir_env(&want))
             .expect("an explicit, creatable directory");
         let artifact_path = crate::artifact_path(&dir, "some_kernel_abc123", target);
@@ -1502,8 +1512,12 @@ mod tests {
     fn scratch_names_are_exactly_what_the_compiler_and_the_cache_write() {
         let artifact = Path::new("/cache/kernel_ab12.hsaco");
         let (ll, tmp) = crate::compile_scratch_paths(artifact, 4242, 7);
-        let cache = KernelCache::at("/cache", Target::SpirvVulkan);
-        let key = kernel_entry_key("0123456789abcdef", Target::SpirvVulkan, KernelId([9; 16]));
+        let cache = KernelCache::at("/cache", CodegenTarget::SpirvVulkan);
+        let key = kernel_entry_key(
+            "0123456789abcdef",
+            CodegenTarget::SpirvVulkan,
+            KernelId([9; 16]),
+        );
         for scratch in [
             ll,
             tmp,
@@ -1673,7 +1687,7 @@ mod tests {
             .collect();
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        let target = Target::AmdGcn(AmdArch::gfx1151());
+        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
         let cache = open_under(&base, target);
 
         std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1689,7 +1703,7 @@ mod tests {
         let body = sample_body("prune_failure");
         let key = cache.key(&body);
         let built = cache
-            .load_or_build(&key, ROOMY, || Ok::<_, CompileError>(b"artifact".to_vec()))
+            .load_or_build(&key, ROOMY, || Ok::<_, CodegenError>(b"artifact".to_vec()))
             .unwrap();
         assert!(built.built);
         assert_eq!(
@@ -1711,7 +1725,7 @@ mod tests {
         }
         let used = make_epoch(&root, "used", 30 * DAY, now);
         make_epoch(&root, "unused", 30 * DAY, now);
-        let cache = KernelCache::at(&used, Target::SpirvVulkan);
+        let cache = KernelCache::at(&used, CodegenTarget::SpirvVulkan);
         let key = cache.key(&sample_body("refreshed"));
         cache.store(&key, b"artifact").unwrap();
         set_mtime(&root.join("used/EPOCH"), now - 30 * DAY);
@@ -1733,7 +1747,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let now = SystemTime::now();
         let arch = make_epoch(&root, "used", Duration::ZERO, now);
-        let cache = KernelCache::at(&arch, Target::SpirvVulkan);
+        let cache = KernelCache::at(&arch, CodegenTarget::SpirvVulkan);
         let key = cache.key(&sample_body("interval"));
         cache.store(&key, b"artifact").unwrap();
         let sidecar = root.join("used/EPOCH");

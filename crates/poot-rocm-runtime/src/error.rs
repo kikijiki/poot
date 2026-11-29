@@ -49,15 +49,22 @@ pub enum RocmError {
     QueueWaitTimeout(u64, &'static str),
     /// An earlier bounded wait timed out, so its packet may still be in flight and its resources were
     /// leaked instead of freed. The context refuses every later submission before touching the queue.
+    /// A context whose device reported a fault refuses with [`RocmError::DeviceLost`] instead.
     #[error("{op} refused: an earlier GPU wait timed out, so this ROCm context is poisoned")]
     ContextPoisoned {
         /// The runtime entry point that refused.
         op: &'static str,
     },
     /// The device reported a fault and is gone: a queue error, a GPU memory fault or a reset. The
-    /// context is poisoned by this error; every later call is [`RocmError::ContextPoisoned`].
-    #[error("the GPU device was lost: {0}")]
-    DeviceLost(DeviceFault),
+    /// context is poisoned. The call that finds the loss, and every later call the context refuses,
+    /// returns this error with a report built at that call.
+    #[error("the GPU device was lost: {fault}; {in_flight}")]
+    DeviceLost {
+        /// What the device reported first.
+        fault: DeviceFault,
+        /// The dispatches not proven complete.
+        in_flight: Box<crate::InFlightReport>,
+    },
     /// A dispatch whose grid or workgroup size no well-formed AQL packet can carry, refused before any
     /// ring slot was reserved.
     #[error("{op} refused dispatch {dispatch} (grid {grid:?}, workgroup {block:?}): {violation}")]

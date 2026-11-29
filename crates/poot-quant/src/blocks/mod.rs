@@ -12,7 +12,7 @@
 //! ggml's dequantizer loop walks it; a layout whose loops differ over stretches of the block (`TQ1_0`) is one
 //! segment per stretch (`piecewise!`).
 
-use crate::format::{BlockLayout, Digit, FieldEncoding, FloatFormat, Segment, Storage};
+use crate::format::{BlockLayout, Digit, FieldEncoding, FloatFormat, OperandStorage, Segment};
 
 /// Values in a K-quant super-block (`QK_K`).
 pub(crate) const QK_K: usize = 256;
@@ -74,8 +74,8 @@ const fn blocks(
     values: usize,
     bytes: usize,
     fields: &'static [crate::format::BlockField],
-) -> Storage {
-    Storage::Blocks(BlockLayout {
+) -> OperandStorage {
+    OperandStorage::Blocks(BlockLayout {
         values,
         bytes,
         fields,

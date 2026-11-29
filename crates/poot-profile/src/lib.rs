@@ -9,6 +9,7 @@ mod roofline;
 mod timing;
 pub use roofline::{Ceiling, Fit, GB, Roofline};
 pub use timing::{
-    BuildIdentity, DeviceCoverage, DeviceWindow, DispatchTiming, EntryCounters, HostTiming, Mark,
-    MeasuredDevice, OpBucket, Report, StepTiming, TimingSnapshot, WindowReport,
+    DeviceCoverage, DeviceWindow, DispatchTiming, EntryCounters, HostTiming, Mark,
+    MeasuredDeviceCoverage, OpBucket, ProfileBuild, Report, StageBucket, StageTiming, StepTiming,
+    TimingSnapshot, WindowReport,
 };

@@ -49,9 +49,10 @@ fn a_non_streaming_request_whose_client_hangs_up_is_released_within_one_step() {
     let result = result_rx
         .recv_timeout(Duration::from_secs(60))
         .expect("submit never returned: the hang-up was ignored and the request kept running");
-    assert_eq!(
-        result.expect_err("a hung-up client cancels"),
-        GenerationError::ClientCancelled
+    let error = result.expect_err("a hung-up client cancels");
+    assert!(
+        matches!(error, GenerationError::ClientCancelled),
+        "{error:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(60);
     let release = loop {
@@ -109,7 +110,10 @@ fn a_cancel_during_a_step_releases_after_that_step_commits_and_before_the_next()
     tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
     drop(tx);
     let metrics = test_metrics("cancel-order");
-    assert_eq!(run_engine(&mut engine, &rx, &metrics), Exit::Shutdown);
+    assert!(matches!(
+        run_engine(&mut engine, &rx, &metrics),
+        Exit::Shutdown
+    ));
     let events = engine.events();
     let third_step = events
         .iter()
@@ -299,7 +303,10 @@ fn a_panicking_step_makes_health_dead_with_the_reason_and_fails_the_request() {
         |_, _| GenerationControl::Continue(()),
     )
     .expect_err("the request cannot finish");
-    assert_eq!(error, GenerationError::ReplyChannelClosed);
+    assert!(
+        matches!(error, GenerationError::ReplyChannelClosed),
+        "{error:?}"
+    );
     let state = wait_for_death(&health);
     let EngineState::Dead(Death::Panicked(reason)) = &state else {
         panic!("the engine must be dead after a panic: {state:?}");
@@ -327,7 +334,7 @@ fn a_panicking_step_makes_health_dead_with_the_reason_and_fails_the_request() {
 fn a_faulting_step_fails_every_request_and_marks_the_engine_dead_with_the_fault() {
     let engine = RecordingEngine::new(1).on_step(|step, _| {
         if step == 2 {
-            return Err(EngineError::Fault("device lost".into()));
+            return Err(faulted("device lost"));
         }
         Ok(())
     });
@@ -351,7 +358,7 @@ fn a_faulting_step_fails_every_request_and_marks_the_engine_dead_with_the_fault(
     assert_eq!(metrics.requests_errored.load(Ordering::Relaxed), 2);
     assert_eq!(
         health.state(),
-        EngineState::Dead(Death::Fault("step: device lost".into()))
+        EngineState::Dead(Death::Fault("step: host sync refused: device lost".into()))
     );
     let (_, body) = health_over_http(&health);
     assert_eq!(body["status"], "dead", "{body}");
@@ -366,7 +373,7 @@ fn a_faulting_step_fails_every_request_and_marks_the_engine_dead_with_the_fault(
 fn a_refused_step_fails_its_requests_and_the_engine_keeps_serving() {
     let mut engine = RecordingEngine::new(2).on_step(|step, _| {
         if step == 1 {
-            return Err(refused("no prepared entry for 2 rows"));
+            return Err(refused());
         }
         Ok(())
     });
@@ -391,13 +398,13 @@ fn a_refused_step_fails_its_requests_and_the_engine_keeps_serving() {
     drop(tx);
     let exit = run_engine(&mut engine, &thread_rx, &metrics);
     let late = sender.join().unwrap();
-    assert_eq!(exit, Exit::Shutdown);
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
     for request in &first_wave {
         let GenEvent::Failed(failure) = outcome(request).1 else {
             panic!("the refused step's requests fail");
         };
         assert!(
-            failure.to_string().contains("no prepared entry"),
+            failure.to_string().contains("at least one row"),
             "{failure}"
         );
     }
@@ -433,7 +440,7 @@ fn a_refused_step_fails_its_requests_and_the_engine_keeps_serving() {
 fn a_fault_commits_nothing_releases_nothing_and_leaves_the_poison_in_place() {
     let engine = RecordingEngine::new(2).on_step(|step, _| {
         if step == 2 {
-            return Err(EngineError::Fault("the device is poisoned".into()));
+            return Err(faulted("the device is poisoned"));
         }
         Ok(())
     });
@@ -487,10 +494,10 @@ fn a_step_whose_results_do_not_match_its_rows_is_a_fault_and_commits_nothing() {
         fn eos(&self) -> &std::collections::BTreeSet<u32> {
             self.0.eos()
         }
-        fn decode(&self, tokens: &[u32]) -> anyhow::Result<String> {
+        fn decode(&self, tokens: &[u32]) -> Result<String, poot_text::TextError> {
             self.0.decode(tokens)
         }
-        fn piece(&self, tokens: &[u32], gen_start: usize) -> anyhow::Result<String> {
+        fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, poot_text::TextError> {
             self.0.piece(tokens, gen_start)
         }
         fn open(&mut self, request: OpenRequest<'_>) -> Result<Opening<FakeSeq>, EngineError> {
@@ -543,7 +550,7 @@ fn a_step_whose_results_do_not_match_its_rows_is_a_fault_and_commits_nothing() {
     let metrics = test_metrics("mismatch");
     let exit = run_engine(&mut engine, &rx, &metrics);
     assert!(
-        matches!(&exit, Exit::Fault(reason) if reason.contains("do not match its rows")),
+        matches!(&exit, Exit::Fault(fault) if matches!(fault.cause, EngineError::StepMismatch)),
         "{exit:?}"
     );
     assert!(
@@ -587,7 +594,8 @@ fn a_failed_release_tells_the_client_the_fault_before_the_loop_stops() {
     engine.release_error = Some("device lost in release".into());
     let (exit, _metrics, submitted) = serve(&mut engine, vec![JobSpec::new("ab", 1)]);
     assert!(
-        matches!(&exit, Exit::Fault(reason) if reason.contains("device lost in release")),
+        matches!(&exit, Exit::Fault(fault) if fault.call == EngineCall::Release
+            && fault.to_string().contains("device lost in release")),
         "{exit:?}"
     );
     let GenEvent::Failed(failure) = outcome(&submitted[0]).1 else {
@@ -608,12 +616,7 @@ fn a_failed_release_tells_the_client_the_fault_before_the_loop_stops() {
 fn an_encode_step_failing_with_the_engine_intact_fails_only_its_request() {
     let engine = RecordingEngine::new(1);
     let mut engine = engine;
-    engine.on_encode = Box::new(|_| {
-        Err(EngineError::Refused {
-            class: poot_llm::driver::error::FailureClass::Step,
-            reason: "encode step failed, executable reset".into(),
-        })
-    });
+    engine.on_encode = Box::new(|_| Err(step_failed("the encode step")));
     let health = EngineHealth::serving_for_test("fake", 1, 64);
     let (tx, rx) = mpsc::channel::<EngineMsg>();
     let metrics = Arc::new(test_metrics("encode-step"));

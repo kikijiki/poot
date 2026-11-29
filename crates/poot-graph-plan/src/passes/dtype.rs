@@ -1,4 +1,4 @@
-use super::{EditError, Eqn, Graph, OpKind, Operand, dce, with_eqns};
+use super::{Atom, EditError, Eqn, Graph, OpKind, dce, with_eqns};
 use poot_graph_ir::ValueTable;
 
 /// A `Transpose` is a pure data no-op (the row-major flat buffer is unchanged) iff its non-unit input dims
@@ -49,7 +49,7 @@ pub fn collapse_reshape_chains(g: &Graph) -> Result<Graph, EditError> {
             if !matches!(e.op, OpKind::Reshape { .. }) {
                 return e.clone();
             }
-            let Operand::Value(orig) = e.inputs[0] else {
+            let Atom::Value(orig) = e.inputs[0] else {
                 return e.clone();
             };
             // chase through producing reshapes to the earliest equivalent source operand.
@@ -60,14 +60,14 @@ pub fn collapse_reshape_chains(g: &Graph) -> Result<Graph, EditError> {
                     Some(p) if is_reshape(p) => {
                         src = g.eqns()[p].inputs[0];
                         match src {
-                            Operand::Value(v) => cur = v,
-                            Operand::Lit(_) => break,
+                            Atom::Value(v) => cur = v,
+                            Atom::Lit(_) => break,
                         }
                     }
                     _ => break,
                 }
             }
-            if matches!(src, Operand::Value(s) if s == orig) {
+            if matches!(src, Atom::Value(s) if s == orig) {
                 return e.clone(); // no producing reshape to skip
             }
             Eqn {
@@ -96,7 +96,7 @@ pub fn elide_noop_transposes(g: &Graph) -> Result<Graph, EditError> {
         .iter()
         .map(|e| {
             if let OpKind::Transpose { perm } = &e.op
-                && let Operand::Value(v) = e.inputs[0]
+                && let Atom::Value(v) = e.inputs[0]
                 && transpose_is_noop(&g.aval(v).shape, perm)
             {
                 return Eqn {

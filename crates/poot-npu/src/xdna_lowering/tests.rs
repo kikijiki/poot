@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use crate::aie_kernel_handle;
-use poot_codegen::{KernelCache, Target as CodegenTarget};
+use poot_codegen::{CodegenTarget, KernelCache};
 use poot_graph_ir::op::RedOp;
 use poot_graph_ir::{Builder, Graph, TensorType};
 use poot_graph_plan::test_support::roomy_body_limits;
@@ -85,7 +85,8 @@ fn add_graph(a_shape: Vec<usize>, b_shape: Vec<usize>, dtype: DType) -> Graph {
     graph_of(|b| {
         let x = b.constant("a", TensorType::new(a_shape, dtype)).unwrap();
         let y = b.constant("b", TensorType::new(b_shape, dtype)).unwrap();
-        b.binary(poot_graph_ir::BinOp::Add, x, y).unwrap()
+        b.binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+            .unwrap()
     })
 }
 
@@ -203,9 +204,9 @@ fn plan_eqn_plans_a_unary_f32_under_its_numerical_contract() {
     };
     let mut keys = Vec::new();
     for (op, id) in [
-        (poot_graph_ir::UnOp::Exp, "f32-exp-software-v1"),
-        (poot_graph_ir::UnOp::Tanh, "f32-tanh-software-v1"),
-        (poot_graph_ir::UnOp::Neg, "f32-neg-v1"),
+        (poot_graph_ir::ElementwiseUnOp::Exp, "f32-exp-software-v1"),
+        (poot_graph_ir::ElementwiseUnOp::Tanh, "f32-tanh-software-v1"),
+        (poot_graph_ir::ElementwiseUnOp::Neg, "f32-neg-v1"),
     ] {
         let planned = plan_aie(&unary(op)).unwrap();
         let KernelChoice::Serialized {

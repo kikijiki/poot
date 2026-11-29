@@ -8,7 +8,7 @@ use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_vulkan_device::VulkanDevice;
 
-/// SC-001. Mutation: give `Context::alloc_storage` an unrounded `byte_len`; `vkCmdCopyBuffer` of a 6-byte range is invalid under the validation layer.
+/// SC-001. Mutation: give `VulkanContext::alloc_storage` an unrounded `byte_len`; `vkCmdCopyBuffer` of a 6-byte range is invalid under the validation layer.
 #[test]
 fn copy_of_an_odd_byte_length_is_exact_on_vulkan() {
     let Some(mut device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
@@ -18,7 +18,7 @@ fn copy_of_an_odd_byte_length_is_exact_on_vulkan() {
 }
 
 /// A copy reads its source from the byte offset it is given, never from the first byte. Mutation: bind the copy's
-/// source at byte 0 in `Context::record_copy` (ignore `src_offset`): the destination holds the first bytes of the source.
+/// source at byte 0 in `VulkanContext::record_copy` (ignore `src_offset`): the destination holds the first bytes of the source.
 #[test]
 fn copy_from_an_offset_reads_the_source_window_on_vulkan() {
     let Some(mut device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
@@ -28,7 +28,7 @@ fn copy_from_an_offset_reads_the_source_window_on_vulkan() {
 }
 
 /// A copy whose source window ends past the source is a device error at record time, not at replay.
-/// Mutation: drop the window check (`byte_len` comparison in `Context::record_copy`).
+/// Mutation: drop the window check (`byte_len` comparison in `VulkanContext::record_copy`).
 #[test]
 fn copy_window_past_the_source_is_refused_on_vulkan() {
     let Some(mut device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {

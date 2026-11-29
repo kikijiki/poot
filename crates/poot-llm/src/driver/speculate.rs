@@ -72,8 +72,8 @@ use super::lora::GenerationId;
 use super::sequences::Serving;
 use super::snapshot::copy_rows;
 use super::step::{Lane, Readback, RowPlan, SeqId, StepRow};
-use super::suffix::Head;
-use super::{Driver, EntryKey, ModelRole, Program, ServingShapes, StateResidency, window_wall};
+use super::suffix::EntrySuffix;
+use super::{Driver, EntryKey, ModelRole, ProgramRole, ServingShapes, StateResidency, window_wall};
 use crate::core::sampler::{Sampler, SamplerFault};
 use poot_text::TextCodec;
 
@@ -629,13 +629,13 @@ impl Driver<Serving> {
         EntryKey {
             chain: 0,
             role,
-            program: Program::Step,
+            program: ProgramRole::Step,
             shape: self
                 .settings
                 .step_shape(NonZeroUsize::MIN, NonZeroUsize::MIN)
                 .with_kv(kv)
                 .with_hidden(self.hidden_of(role)),
-            head: Head::GREEDY,
+            head: EntrySuffix::GREEDY,
             adapters,
             carried: InputSet::EMPTY,
         }
@@ -679,11 +679,11 @@ impl Driver<Serving> {
             return Ok(());
         }
         let recurrent = self.ledger.residency == StateResidency::Recurrent;
-        let sampled = shapes.heads.iter().any(|&head| head != Head::GREEDY);
-        let heads: &[Head] = if sampled {
-            &[Head::GREEDY, Head::Logits]
+        let sampled = shapes.heads.iter().any(|&head| head != EntrySuffix::GREEDY);
+        let heads: &[EntrySuffix] = if sampled {
+            &[EntrySuffix::GREEDY, EntrySuffix::Logits]
         } else {
-            &[Head::GREEDY]
+            &[EntrySuffix::GREEDY]
         };
         for adapters in std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some)) {
             if recurrent {
@@ -694,10 +694,10 @@ impl Driver<Serving> {
             let (capacity, kv_dtype) = (self.settings.options.capacity, self.settings.kv_dtype);
             let hidden = self.hidden_of(ModelRole::Target);
             for &rows in shapes.rows {
-                let key = |width: usize, logits: LogitRows, head: Head| EntryKey {
+                let key = |width: usize, logits: LogitRows, head: EntrySuffix| EntryKey {
                     chain: 0,
                     role: ModelRole::Target,
-                    program: Program::Step,
+                    program: ProgramRole::Step,
                     shape: StepShape::new(
                         rows,
                         NonZeroUsize::new(width).expect("a width is at least one"),
@@ -713,7 +713,7 @@ impl Driver<Serving> {
                 };
                 if recurrent {
                     for width in 1..=speculation.k.get() {
-                        self.prepared(key(width, LogitRows::Last, Head::GREEDY))?;
+                        self.prepared(key(width, LogitRows::Last, EntrySuffix::GREEDY))?;
                     }
                     for width in 2..=speculation.k.get() {
                         for &head in heads {
@@ -769,7 +769,7 @@ impl Driver<Serving> {
                 self.prepared(EntryKey {
                     chain: 0,
                     role: ModelRole::Mtp,
-                    program: Program::Draft,
+                    program: ProgramRole::Draft,
                     shape: self
                         .settings
                         .step_shape(
@@ -778,7 +778,7 @@ impl Driver<Serving> {
                         )
                         .with_kv(kv)
                         .with_hidden(hidden),
-                    head: Head::GREEDY,
+                    head: EntrySuffix::GREEDY,
                     adapters: None,
                     carried: InputSet::EMPTY,
                 })?;
@@ -930,7 +930,7 @@ impl Driver<Serving> {
                 group.len(),
                 width,
                 (false, InputSet::EMPTY),
-                Some(Head::GREEDY),
+                Some(EntrySuffix::GREEDY),
                 adapter,
             )?;
             let started = self
@@ -1040,8 +1040,8 @@ impl Driver<Serving> {
         pick: Option<DraftPick>,
     ) -> Result<Option<DraftOut>, DriverError> {
         let head = match pick {
-            Some(DraftPick::Distribution) => Head::Logits,
-            _ => Head::GREEDY,
+            Some(DraftPick::Distribution) => EntrySuffix::Logits,
+            _ => EntrySuffix::GREEDY,
         };
         let plan = RowPlan {
             feed: vec![token],
@@ -1100,7 +1100,7 @@ impl Driver<Serving> {
             prefilled.len(),
             width,
             (false, InputSet::EMPTY),
-            Some(Head::GREEDY),
+            Some(EntrySuffix::GREEDY),
             None,
         )?;
         let mut idle: Vec<Sampler> = prefilled.iter().map(|_| Sampler::greedy()).collect();
@@ -1149,7 +1149,7 @@ impl Driver<Serving> {
             seqs.len(),
             width,
             (false, InputSet::EMPTY),
-            Some(Head::GREEDY),
+            Some(EntrySuffix::GREEDY),
             None,
         )?;
         let mut idle: Vec<Sampler> = seqs.iter().map(|_| Sampler::greedy()).collect();

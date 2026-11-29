@@ -51,7 +51,7 @@ pub(crate) fn coverage(
     dispatches: &[Dispatch],
 ) -> u64 {
     let value = match (dispatches.iter().all(writes_in_place), eqn.inputs.get(1)) {
-        (true, Some(poot_graph_ir::Operand::Value(update))) => *update,
+        (true, Some(poot_graph_ir::Atom::Value(update))) => *update,
         _ => eqn.out,
     };
     program

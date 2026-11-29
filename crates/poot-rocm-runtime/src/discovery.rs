@@ -35,6 +35,10 @@ pub(crate) struct GpuPicker<'a> {
     pub(crate) picked: Option<hsa_agent_t>,
 }
 
+/// The runtime drives one GPU: the first HSA GPU agent listed, with no ordinal selection, whatever
+/// else the host holds. It has no peer copies or cross-device events, so the ROCm device reports no
+/// group support (`poot_executor::Device::group_support`), and a multi-device placement on ROCm is
+/// refused with the missing peer-copy capability before any GPU opens.
 impl GpuPicker<'_> {
     /// # Safety
     ///

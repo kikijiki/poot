@@ -1,27 +1,33 @@
 //! Safetensors header helpers shared by the single-file and sharded readers: dtype-string parsing, header
-//! length bounds and the missing-field error.
+//! length bounds and the per-tensor refusal.
 
-use super::LoadError;
+use super::CheckpointLoadError;
+use crate::error::{ContainerFault, TensorFault};
 use poot_tensor::DType;
 
-pub(crate) fn miss(name: &str, field: &str) -> LoadError {
-    LoadError::SafeTensors(format!("{name}: missing {field}"))
+pub(crate) fn tensor_fault(name: &str, reason: TensorFault) -> CheckpointLoadError {
+    CheckpointLoadError::Tensor {
+        tensor: name.to_string(),
+        reason,
+    }
 }
 
-pub(crate) fn checked_header_end(header_len: u64, file_len: usize) -> Result<usize, LoadError> {
-    let header_len = usize::try_from(header_len)
-        .map_err(|_| LoadError::SafeTensors("header length out of range".into()))?;
-    8usize
+pub(crate) fn checked_header_end(
+    header_len: u64,
+    file_len: usize,
+) -> Result<usize, CheckpointLoadError> {
+    let header_len = usize::try_from(header_len).map_err(|_| ContainerFault::HeaderLength)?;
+    Ok(8usize
         .checked_add(header_len)
         .filter(|&end| end <= file_len)
-        .ok_or_else(|| LoadError::SafeTensors("header length out of range".into()))
+        .ok_or(ContainerFault::HeaderLength)?)
 }
 
 /// Parse a safetensors header `dtype` string into `poot_quant`'s [`DType`] (card 540a moved
 /// the enum there so a stored tensor's dtype is one type both crates use). A string that names no
 /// dtype this crate recognizes is a typed error, never a silent `None` (SC-001).
-pub(crate) fn parse_dtype(dtype: &str) -> Result<DType, LoadError> {
-    DType::parse(dtype).map_err(|_| LoadError::UnknownCheckpointDtype {
+pub(crate) fn parse_dtype(dtype: &str) -> Result<DType, CheckpointLoadError> {
+    DType::parse(dtype).map_err(|_| CheckpointLoadError::UnknownCheckpointDtype {
         name: dtype.to_string(),
     })
 }
@@ -65,7 +71,7 @@ mod tests {
     fn parse_of_an_unrecognized_dtype_string_is_a_typed_error() {
         assert!(matches!(
             parse_dtype("COMPLEX64"),
-            Err(LoadError::UnknownCheckpointDtype { name }) if name == "COMPLEX64"
+            Err(CheckpointLoadError::UnknownCheckpointDtype { name }) if name == "COMPLEX64"
         ));
     }
 }

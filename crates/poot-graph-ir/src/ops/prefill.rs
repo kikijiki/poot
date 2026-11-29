@@ -1,6 +1,9 @@
 #[cfg(any(test, feature = "test-support"))]
 use super::repeat_kv;
-use super::{BinOp, Builder, BuilderError, DType, RedOp, Requirement, Scalar, Traced, UnOp};
+use super::{
+    Builder, BuilderError, DType, ElementwiseBinOp, ElementwiseUnOp, RedOp, Requirement, Scalar,
+    Traced,
+};
 #[cfg(any(test, feature = "test-support"))]
 use super::{rope_partial, softcap};
 
@@ -46,7 +49,7 @@ pub fn attention_prefill(
 /// `None` is byte-identical to [`attention_prefill`] (no extra eqns). One definition.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the test-support prefill oracle in `attention_masked_softcap`'s argument order, so the two read the same at a call site; eight arguments of distinct types, a struct would only rename them"
+    reason = "the test-support prefill oracle in `MaskedAttention::new`'s argument order plus the softcap; eight arguments of distinct types"
 )]
 #[cfg(any(test, feature = "test-support"))]
 pub fn attention_prefill_softcap(
@@ -63,18 +66,18 @@ pub fn attention_prefill_softcap(
     let v = repeat_kv(b, v, n_rep)?;
     let kt = b.transpose(k, vec![0, 1, 3, 2])?; // [1,Hq,D,L]
     let scores = b.matmul(q, kt)?; // [1,Hq,L,L]
-    let scores = b.binary_scalar(BinOp::Mul, scores, Scalar::F32(scale))?;
+    let scores = b.binary_scalar(ElementwiseBinOp::Mul, scores, Scalar::F32(scale))?;
     let scores = match attn_logit_softcap {
         Some(c) => softcap(b, scores, c)?,
         None => scores,
     };
-    let scores = b.binary(BinOp::Add, scores, mask)?; // causal mask, broadcast over Hq
+    let scores = b.binary(ElementwiseBinOp::Add, scores, mask)?; // causal mask, broadcast over Hq
     let last = b.aval(scores)?.rank() - 1;
     let m = b.reduce(RedOp::Max, scores, last, true)?;
-    let shifted = b.binary(BinOp::Sub, scores, m)?;
-    let e = b.unary(UnOp::Exp, shifted)?;
+    let shifted = b.binary(ElementwiseBinOp::Sub, scores, m)?;
+    let e = b.unary(ElementwiseUnOp::Exp, shifted)?;
     let denom = b.reduce(RedOp::Sum, e, last, true)?;
-    let p = b.binary(BinOp::Div, e, denom)?;
+    let p = b.binary(ElementwiseBinOp::Div, e, denom)?;
     b.matmul(p, v) // [1,Hq,L,D]
 }
 
@@ -82,9 +85,9 @@ pub fn attention_prefill_softcap(
 pub fn softmax(b: &Builder, x: Traced) -> Result<Traced, BuilderError> {
     let last = b.aval(x)?.rank() - 1;
     let m = b.reduce(RedOp::Max, x, last, true)?; // [.., 1]
-    let e = b.unary(UnOp::Exp, b.binary(BinOp::Sub, x, m)?)?; // [.., W]
+    let e = b.unary(ElementwiseUnOp::Exp, b.binary(ElementwiseBinOp::Sub, x, m)?)?; // [.., W]
     let denom = b.reduce(RedOp::Sum, e, last, true)?; // [.., 1]
-    b.binary(BinOp::Div, e, denom)
+    b.binary(ElementwiseBinOp::Div, e, denom)
 }
 
 /// The additive value that hides a key from a query. Every attention mask in the workspace adds this
@@ -109,7 +112,7 @@ pub const MASK_HIDDEN: f32 = -1.0e9;
 /// persistent `[.., cap, ..]` KV cache written at its absolute position (so column `j` holds the token
 /// written at position `j`). A `Cast(I32 -> F32)` plus a signed `Ge` compare against `iota(cap)`, not a
 /// gather: `pos` is cast once to F32 ([`Builder::cast`] lowers `I32 -> F32` on every backend) and
-/// compared against `iota(cap)` ([`Builder::iota`], card 558a) with [`BinOp::Ge`].
+/// compared against `iota(cap)` ([`Builder::iota`], card 558a) with [`ElementwiseBinOp::Ge`].
 pub fn causal_mask_from_pos(
     b: &Builder,
     pos: Traced,
@@ -117,8 +120,8 @@ pub fn causal_mask_from_pos(
     window: Option<usize>,
 ) -> Result<Traced, BuilderError> {
     let (visible, ..) = mask_visibility(b, pos, cap, window)?;
-    let bias = b.binary_scalar(BinOp::Sub, visible, Scalar::F32(1.0))?; // 0.0 visible, -1.0 masked
-    b.binary_scalar(BinOp::Mul, bias, Scalar::F32(-MASK_HIDDEN)) // 0.0 visible, MASK_HIDDEN masked
+    let bias = b.binary_scalar(ElementwiseBinOp::Sub, visible, Scalar::F32(1.0))?; // 0.0 visible, -1.0 masked
+    b.binary_scalar(ElementwiseBinOp::Mul, bias, Scalar::F32(-MASK_HIDDEN)) // 0.0 visible, MASK_HIDDEN masked
 }
 
 /// [`causal_mask_from_pos`] plus a per-head ALiBi (Press et al.) linear-distance bias, for the
@@ -138,15 +141,18 @@ pub fn alibi_mask_from_pos(
 ) -> Result<Traced, BuilderError> {
     let (visible, pos_col, keys_row) = mask_visibility(b, pos, cap, window)?;
     let base = b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, visible, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, visible, Scalar::F32(1.0))?,
         Scalar::F32(-MASK_HIDDEN),
     )?; // [rows,1,tokens,cap]: 0.0 visible, MASK_HIDDEN masked
-    let distance = b.binary(BinOp::Sub, pos_col, keys_row)?; // [rows,1,tokens,cap] = pos[r,i] - j
-    let neg_slopes = b.reshape(b.unary(UnOp::Neg, slopes)?, vec![1, n_heads, 1, 1])?;
-    let term = b.binary(BinOp::Mul, neg_slopes, distance)?; // [rows,n_heads,tokens,cap]
-    let term = b.binary(BinOp::Mul, term, visible)?; // zeroed wherever masked
-    b.binary(BinOp::Add, base, term) // base broadcasts over the n_heads axis
+    let distance = b.binary(ElementwiseBinOp::Sub, pos_col, keys_row)?; // [rows,1,tokens,cap] = pos[r,i] - j
+    let neg_slopes = b.reshape(
+        b.unary(ElementwiseUnOp::Neg, slopes)?,
+        vec![1, n_heads, 1, 1],
+    )?;
+    let term = b.binary(ElementwiseBinOp::Mul, neg_slopes, distance)?; // [rows,n_heads,tokens,cap]
+    let term = b.binary(ElementwiseBinOp::Mul, term, visible)?; // zeroed wherever masked
+    b.binary(ElementwiseBinOp::Add, base, term) // base broadcasts over the n_heads axis
 }
 
 /// Shared visibility core of [`causal_mask_from_pos`]/[`alibi_mask_from_pos`]: `1.0`/`0.0` visibility
@@ -174,14 +180,15 @@ fn mask_visibility(
     let pos_col = b.reshape(pos_f, vec![rows, 1, tokens, 1])?; // query abs pos, broadcasts over cap
     let keys = b.iota(cap)?; // [cap] f32: 0..cap-1
     let keys_row = b.reshape(keys, vec![1, 1, 1, cap])?; // key abs pos, broadcasts over rows/tokens
-    let visible = b.binary(BinOp::Ge, pos_col, keys_row)?; // [rows,1,tokens,cap]: j <= pos
+    let visible = b.binary(ElementwiseBinOp::Ge, pos_col, keys_row)?; // [rows,1,tokens,cap]: j <= pos
     let visible = match window {
         None => visible,
         Some(w) => {
             // also require pos - j < w, i.e. j > pos - w, i.e. j >= pos - (w - 1).
-            let lower_bound = b.binary_scalar(BinOp::Sub, pos_col, Scalar::F32((w - 1) as f32))?;
-            let in_window = b.binary(BinOp::Ge, keys_row, lower_bound)?;
-            b.binary(BinOp::Mul, visible, in_window)?
+            let lower_bound =
+                b.binary_scalar(ElementwiseBinOp::Sub, pos_col, Scalar::F32((w - 1) as f32))?;
+            let in_window = b.binary(ElementwiseBinOp::Ge, keys_row, lower_bound)?;
+            b.binary(ElementwiseBinOp::Mul, visible, in_window)?
         }
     };
     Ok((visible, pos_col, keys_row))

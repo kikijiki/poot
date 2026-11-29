@@ -1,4 +1,4 @@
-use super::{Graph, OpKind, Operand, ValueId, ValueTable};
+use super::{Atom, Graph, OpKind, ValueId, ValueTable};
 /// Peak transient activation bytes the graph needs, by a liveness sweep over the topologically ordered
 /// eqns. Transient values are those produced by an eqn; graph inputs (weights/consts/slots) are
 /// persistent and excluded, so this measures the activation working set that fusion and flash
@@ -22,7 +22,7 @@ pub fn peak_transient_bytes(g: &Graph) -> usize {
     }
     for (i, e) in g.eqns().iter().enumerate() {
         for o in &e.inputs {
-            if let Operand::Value(v) = o
+            if let Atom::Value(v) = o
                 && born[*v]
             {
                 last_use[*v] = i;

@@ -52,7 +52,7 @@ Accessors after load: `handle.config()` (family, vocabulary, positions, end-of-s
 
 ## Generate
 
-`Driver::new` runs one model on one device. `Driver::placed` runs it over a `Coordinator` of several (the `ptx` backend's `open_group`) as a layer pipeline or tensor-parallel group, each device fitted against its own memory by `capacity::Planner::new(handle, targets, placement)`.
+`Driver::new` runs one model on one device. `Driver::placed` runs it over a device group (what `open_group` returns for a backend whose devices copy to one another, today `ptx`) as a layer pipeline or tensor-parallel group, each device fitted against its own memory by `capacity::Planner::new(handle, targets, placement)`.
 
 `open_executor` takes `Wgpu`, `Rocm`, `Ptx`, `Vulkan` (raw Vulkan) or `Auto`: PTX if a CUDA device opens, else ROCm, else wgpu. `Auto` never picks `Vulkan`. Then generate:
 
@@ -61,8 +61,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Layout,
-    PreparedSetLimits, open_executor,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
+    GenerateRequest, PreparedSetLimits, open_executor,
 };
 use poot_llm::{GenerationControl, Sampler};
 
@@ -101,7 +101,7 @@ let options = DriverOptions {
 let executor = open_executor(BackendChoice::Auto)?;
 // or `prepare(&shapes)`: the Serving driver is the one that generates
 let mut driver = Driver::new(Arc::clone(&handle), executor, options)?
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
 let generation = driver.generate(
     GenerateRequest {
         prompt: handle.text().encode("The capital of France is")?,

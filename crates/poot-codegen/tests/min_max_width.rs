@@ -3,7 +3,7 @@
 //! `llc` rejects (and an `f64` max silently narrowed to the wrong overload). These tests read the emitted IR, so they
 //! need no toolchain.
 
-use poot_codegen::{Target, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, emit_llvm_ir};
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place, ProjectionElem,
     Rvalue, Statement, Terminator, Ty,
@@ -98,15 +98,15 @@ fn usize_kernel(op: BinOp) -> Body {
     Body::new("min_max_usize", 1, locals, vec![entry, body])
 }
 
-fn targets() -> [Target; 3] {
+fn targets() -> [CodegenTarget; 3] {
     [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(poot_target::AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
     ]
 }
 
-fn assert_intrinsic(ir: &str, target: Target, intrinsic: &str, llvm_ty: &str) {
+fn assert_intrinsic(ir: &str, target: CodegenTarget, intrinsic: &str, llvm_ty: &str) {
     let declare = format!("declare {llvm_ty} @{intrinsic}({llvm_ty}, {llvm_ty})");
     assert!(
         ir.contains(&declare),
@@ -138,7 +138,7 @@ fn integer_min_max_name_the_operand_width() {
 #[test]
 fn usize_min_max_follow_the_target_pointer_width() {
     for target in targets() {
-        let width = if target == Target::SpirvVulkan {
+        let width = if target == CodegenTarget::SpirvVulkan {
             "i32"
         } else {
             "i64"
@@ -154,8 +154,8 @@ fn usize_min_max_follow_the_target_pointer_width() {
 fn float_min_max_name_the_operand_width() {
     for (ty, llvm_ty, suffix) in [(Ty::F32, "float", "f32"), (Ty::F64, "double", "f64")] {
         for target in [
-            Target::Nvptx,
-            Target::AmdGcn(poot_target::AmdArch::gfx1151()),
+            CodegenTarget::Nvptx,
+            CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
         ] {
             for (op, name) in [(BinOp::Min, "minnum"), (BinOp::Max, "maxnum")] {
                 let ir = emit_llvm_ir(&elementwise_kernel(&ty, op), target).unwrap();

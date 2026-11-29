@@ -26,26 +26,29 @@ mod coordinator;
 mod device;
 mod engine;
 mod error;
+mod handle;
 mod host_memory;
 mod kernel_registers;
 mod lanes;
 mod shared_kernels;
+mod step;
 mod timing;
 
 pub use coordinator::{
-    Coordinator, CoordinatorCounters, CoordinatorError, DeviceCounters, DeviceSupport,
-    ScheduleError, SupportActual, SupportPlan,
+    Coordinator, CoordinatorCounters, CoordinatorError, DeviceCounters, DeviceGroup, DeviceSupport,
+    GroupSupport, SupportActual, SupportPlan,
 };
 pub use device::{
     Arg, Collectives, CompiledRegion, CopyKernel, CopyKernelSink, CopyMechanism, Device,
-    DeviceTime, Dispatch, DispatchDeviceTime, FlushPolicy, LaunchKind, MeasuredDeviceTime,
+    DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, LaunchKind, MeasuredDeviceTime,
     NativeCounters, RegionLoadError, RegionLoader, SupportBound, WeightUpload, write_slice,
 };
 pub use engine::Engine;
 pub use error::{
-    BindError, ChainError, DeviceError, DispatchError, ExecError, LoadError, PlanInvalid,
-    SourceCut, StateSchema, TargetMismatch, Unsupported, ValueUse,
+    BindError, ChainError, DeviceError, DeviceLoadError, DispatchError, ExecError, PlanInvalid,
+    SourceCut, StateSchema, TargetMismatch, UnsupportedProgram, ValueUse,
 };
+pub use handle::{EntryId, ExecutableId};
 pub use host_memory::{HostMemory, LoadMemory};
 pub use kernel_registers::{KernelRegisters, KernelRegistersError, device_facts};
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
@@ -64,41 +67,6 @@ use poot_graph_plan::{
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 use std::sync::Arc;
-
-/// One executable (weights plus entries) inside one executor. Not a heap address: engine-owned,
-/// behind a typed handle (spike-546 F1 - an object-safe `Executor` cannot hand out a generic
-/// `Executable<D>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ExecutableId(usize);
-
-/// One entry program of an executable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct EntryId(usize);
-
-impl ExecutableId {
-    pub(crate) fn new(index: usize) -> Self {
-        Self(index)
-    }
-    pub(crate) fn index(self) -> usize {
-        self.0
-    }
-}
-
-impl EntryId {
-    pub(crate) fn new(index: usize) -> Self {
-        Self(index)
-    }
-    pub(crate) fn index(self) -> usize {
-        self.0
-    }
-    /// This entry's opaque identity for [`poot_profile::TimingSnapshot`]/[`poot_profile::Report`]
-    /// (Card 552): a caller that knows which entry is semantically "decode" versus "prefill" (the
-    /// bench runner, a future driver) uses this value as the `entries` filter in
-    /// `Report::window`. `poot-profile` assigns it no further meaning.
-    pub fn raw(self) -> u64 {
-        self.0 as u64
-    }
-}
 
 /// Which carried state [`Executor::reset_state`] zeroes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,20 +452,9 @@ pub struct DeviceMemory {
 pub trait Executor {
     /// The devices and targets this executor drives.
     fn target_set(&self) -> TargetSet;
-    /// Each device's own free memory and live bytes by role, in rank order. The default is the one
-    /// device of a single-device executor, from [`Executor::free_memory_bytes`] and its counters; an
-    /// executor over several devices reports each of them.
-    fn device_memory(&self) -> Vec<DeviceMemory> {
-        let targets = self.target_set();
-        let &[(device, _)] = targets.devices() else {
-            unreachable!("an executor over several devices reports each device's memory itself")
-        };
-        vec![DeviceMemory {
-            device,
-            free_bytes: self.free_memory_bytes(),
-            live: self.stats().memory,
-        }]
-    }
+    /// Each device's own free memory and live bytes by role, in rank order: one entry for each device
+    /// of [`Self::target_set`].
+    fn device_memory(&self) -> Vec<DeviceMemory>;
     /// Device memory this executor's device could still allocate right now ([`Device::free_memory_bytes`]),
     /// read live; `None` where the runtime cannot say. Admission asks again at each decision instead of
     /// trusting the figure the device reported when it opened.

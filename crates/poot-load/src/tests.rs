@@ -165,7 +165,7 @@ fn load_and_load_bytes_agree_on_the_same_archive() {
 
 #[test]
 fn safetensors_rejects_malformed_header_instead_of_panicking() {
-    // A .safetensors is an untrusted file; a crafted header must yield a LoadError, never a
+    // A .safetensors is an untrusted file; a crafted header must yield a CheckpointLoadError, never a
     // panic on a slice, index, or unwrap.
     let blob = |header: serde_json::Value, data: &[u8]| -> Vec<u8> {
         let hb = serde_json::to_vec(&header).unwrap();
@@ -559,7 +559,9 @@ fn fp8_weight_without_a_recognized_scale_sibling_is_refused() {
         ]),
     ] {
         match pack_quantized_linears(&store, fp8) {
-            Err(LoadError::QuantizedLinearLayout { tensor, .. }) => assert_eq!(tensor, "l.weight"),
+            Err(CheckpointLoadError::QuantizedLinearLayout { tensor, .. }) => {
+                assert_eq!(tensor, "l.weight")
+            }
             Err(other) => panic!("expected a typed layout refusal, got {other:?}"),
             Ok(packed) => panic!(
                 "unscaled F8_E4M3 codes passed through: l.weight is {:?}",
@@ -654,7 +656,7 @@ fn e4m3_weights_that_are_not_ple_table_shards_stay_refused() {
                 .collect(),
         );
         match pack_quantized_linears(&store, fp8) {
-            Err(LoadError::QuantizedLinearLayout { tensor, .. }) => {
+            Err(CheckpointLoadError::QuantizedLinearLayout { tensor, .. }) => {
                 assert_eq!(tensor, refused, "{what}")
             }
             other => panic!("{what}: expected a typed layout refusal, got {other:?}"),
@@ -683,10 +685,15 @@ fn an_hf_block_fp8_quantization_config_is_the_fp8_scheme() {
         .expect("a quantization_config names a scheme");
     assert_eq!(scheme.kind, QuantKind::Fp8);
     match crate::config::quant_scheme(&config(serde_json::json!([64, 64]))) {
-        Err(LoadError::SafeTensors(message)) => assert!(
-            message.contains("weight_block_size"),
-            "the refusal names the field: {message}"
-        ),
+        Err(CheckpointLoadError::QuantConfig(crate::error::QuantConfigFault::Fp8BlockSize(
+            block,
+        ))) => {
+            assert_eq!(
+                block,
+                Some([64, 64]),
+                "the refusal carries the block it refused"
+            )
+        }
         other => panic!("expected a typed refusal of a 64x64 block, got {other:?}"),
     }
 }
@@ -718,7 +725,7 @@ fn block_fp8_linear_packs_and_refuses_a_nan_e8m0_scale() {
     }
     assert!(matches!(
         pack_quantized_linears(&store(0xff), fp8),
-        Err(LoadError::QuantizedLinearPayload {
+        Err(CheckpointLoadError::QuantizedLinearPayload {
             ref linear,
             source: poot_quant::PackedWeightError::NonFiniteField { .. },
         }) if linear == "l.weight"
@@ -757,14 +764,14 @@ fn malformed_quantized_linears_are_refused_by_tensor_name() {
             },
         )
     };
-    let tensor_of = |result: Result<WeightStore, LoadError>| match result {
-        Err(LoadError::QuantizedLinearLayout { tensor, .. }) => tensor,
+    let tensor_of = |result: Result<WeightStore, CheckpointLoadError>| match result {
+        Err(CheckpointLoadError::QuantizedLinearLayout { tensor, .. }) => tensor,
         other => panic!("expected a typed layout refusal, got {other:?}"),
     };
     assert!(gptq(8, vec![1, 8], 8).is_ok());
     assert!(matches!(
         gptq(0, vec![1, 8], 8),
-        Err(LoadError::InvalidQuantConfig {
+        Err(CheckpointLoadError::InvalidQuantConfig {
             field: "group_size",
             value: 0
         })
@@ -790,7 +797,7 @@ fn malformed_quantized_linears_are_refused_by_tensor_name() {
     };
     assert!(matches!(
         awq(0),
-        Err(LoadError::InvalidQuantConfig {
+        Err(CheckpointLoadError::InvalidQuantConfig {
             field: "group_size",
             value: 0
         })
@@ -819,7 +826,7 @@ fn malformed_quantized_linears_are_refused_by_tensor_name() {
                 group_size: 0,
             }
         ),
-        Err(LoadError::Fp8AmbiguousScale { ref first, ref second, .. })
+        Err(CheckpointLoadError::Fp8AmbiguousScale { ref first, ref second, .. })
             if first == "l.weight_scale" && second == "l.weight_scale_inv"
     ));
 }
@@ -986,7 +993,7 @@ fn an_ill_formed_mxfp4_stack_is_refused_naming_the_tensor() {
     ];
     for (what, tensors, refused) in cases {
         match pack_quantized_linears(&store_of(tensors), mxfp4) {
-            Err(LoadError::QuantizedLinearLayout { tensor, .. }) => {
+            Err(CheckpointLoadError::QuantizedLinearLayout { tensor, .. }) => {
                 assert_eq!(tensor, refused, "{what}")
             }
             other => panic!("{what}: expected a typed layout refusal, got {other:?}"),

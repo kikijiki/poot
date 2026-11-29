@@ -1,6 +1,6 @@
 //! Card 144 / spec 134 P0.75: real dispatch (not just static llc/spirv-val) of the
 //! mixed-scalar+vec4-binding SPIR-V shapes from
-//! `tests/fixtures/dispatch_probe/`, through `poot_wgpu_runtime::Context` on RADV
+//! `tests/fixtures/dispatch_probe/`, through `poot_wgpu_runtime::WgpuContext` on RADV
 //! with readback checks. (Case 1, the vec4-load shape, lives in `src/tests.rs`'s
 //! `vec4_probe_tests`: it needs `KernelBuffer::read_write_f32`, `pub(crate)` only.)
 //!
@@ -26,7 +26,7 @@ use poot_runtime_common::device_skip::open_or_skip;
 use poot_target::ArgAccess;
 use poot_target::ElementKind;
 use poot_test_util::toolchain::require_tools;
-use poot_wgpu_runtime::{Context, DeviceBuffer};
+use poot_wgpu_runtime::{WgpuBuffer, WgpuContext};
 
 /// Wrap hand-written raw-LLVM-IR SPIR-V (not `poot_kernel_ir::Body` + `poot_codegen`, see the module
 /// doc) as a dispatchable [`CompiledKernel`] (card 608's sanctioned "imported kernel" escape hatch: these
@@ -58,7 +58,7 @@ fn probe_dir() -> PathBuf {
 }
 
 /// Compile raw SPIR-V-target LLVM IR text to a `.spv` via system `llc` (same flags as
-/// `poot_codegen::Target::SpirvVulkan::llc_args()`), then validate it with `spirv-val`. Panics with the
+/// `poot_codegen::CodegenTarget::SpirvVulkan::llc_args()`), then validate it with `spirv-val`. Panics with the
 /// tool's stderr on failure (a hard gate, not a skip; the caller already required `llc` and `spirv-val`).
 fn compile_and_validate(ll_source: &str, tag: &str) -> Vec<u8> {
     let dir = probe_dir();
@@ -149,7 +149,7 @@ fn mixed_scalar_vec4_one_binding_is_rejected_by_spirv_val() {
 
 /// Case 2, positive half (P1 fallback design): the same GPU buffer bound at two binding indices,
 /// binding 0 as scalar `[0 x float]` and binding 1 as vec4 `[0 x <4 x float>]`
-/// (`C2_mixed_scalar_vec4_two_bindings_WORKS.ll`), via `submit_once` with the same `DeviceBuffer` as
+/// (`C2_mixed_scalar_vec4_two_bindings_WORKS.ll`), via `submit_once` with the same `WgpuBuffer` as
 /// both `ins` entries; the result goes to a separate `out` (binding 2), because an input slot is
 /// read-only and WebGPU forbids a writable view of a buffer another binding reads. poot_wgpu_runtime's
 /// binding API already supports one logical buffer with two typed views; only poot-codegen needs
@@ -157,7 +157,7 @@ fn mixed_scalar_vec4_one_binding_is_rejected_by_spirv_val() {
 #[test]
 fn mixed_scalar_vec4_two_bindings_alias_one_buffer_runs_on_gpu() {
     require_tools(&["llc", "spirv-val"]);
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let ll = include_str!("fixtures/dispatch_probe/C2_mixed_scalar_vec4_two_bindings_WORKS.ll");
@@ -166,8 +166,8 @@ fn mixed_scalar_vec4_two_bindings_alias_one_buffer_runs_on_gpu() {
     // layout: [0..4) vec4 "body", [4] scalar "tail"; padded to 8 so the buffer is a vec4 multiple. The
     // result lands in a separate one-word output.
     let data = [10.0f32, 20.0, 30.0, 40.0, 50.0, 0.0, 0.0, 0.0];
-    let shared: DeviceBuffer = ctx.upload_f32(&data);
-    let result: DeviceBuffer = ctx.upload_f32(&[0.0]);
+    let shared: WgpuBuffer = ctx.upload_f32(&data);
+    let result: WgpuBuffer = ctx.upload_f32(&[0.0]);
     let kernel = kernel_from_spv(
         &spv,
         vec![
@@ -201,16 +201,16 @@ fn mixed_scalar_vec4_two_bindings_alias_one_buffer_runs_on_gpu() {
 /// and the dispatch passed, which WebGPU's writable-aliasing rule forbids.
 ///
 /// Mutation (red): declare every data slot writable again in the cached pipeline's layout
-/// (`storage_entry(i, false)` in `Context::cached_pipeline`); the dispatch no longer panics.
+/// (`storage_entry(i, false)` in `WgpuContext::cached_pipeline`); the dispatch no longer panics.
 #[test]
 fn an_input_bound_as_the_output_of_one_dispatch_is_a_validation_error_on_gpu() {
     require_tools(&["llc", "spirv-val"]);
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let ll = include_str!("fixtures/dispatch_probe/C2_mixed_scalar_vec4_two_bindings_WORKS.ll");
     let spv = compile_and_validate(ll, "c2_input_as_output");
-    let shared: DeviceBuffer = ctx.upload_f32(&[10.0f32, 20.0, 30.0, 40.0, 50.0, 0.0, 0.0, 0.0]);
+    let shared: WgpuBuffer = ctx.upload_f32(&[10.0f32, 20.0, 30.0, 40.0, 50.0, 0.0, 0.0, 0.0]);
     let kernel = kernel_from_spv(
         &spv,
         vec![

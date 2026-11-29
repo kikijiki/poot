@@ -23,10 +23,10 @@ use std::sync::Arc;
 
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{
-    Device, Dispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats, HostSync,
-    NoSync, StateScope, StepInputs, StepOutputs,
+    Device, DeviceDispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats,
+    HostSync, NoSync, StateScope, StepInputs, StepOutputs,
 };
-use poot_graph_ir::{BinOp, Builder, Graph, Slot, SlotKey, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
     staged::ExpertPlacement, staged::StagedProgram, staged::TargetSet,
@@ -36,10 +36,10 @@ use poot_llm::driver::block_table::BLOCK_SIZE;
 use poot_llm::driver::error::{DriverError, InvalidRequest, SpeculationRefusal, Unsupported};
 use poot_llm::driver::speculate::{SpeculationStats, propose_lookup, spec_sample_round};
 use poot_llm::driver::{
-    AdapterRef, Admission, BackendChoice, DraftPolicy, Driver, DriverOptions, Feature, Head,
-    Incompatible, Layout, LoadOptions, ModelHandle, PoolShape, PreparedSetLimits, Release,
-    RowResult, RowSpeculation, RowWork, SeqId, SeqRequest, Serving, ServingShapes, State, StepRow,
-    Unprepared, Warm, open_executor, program_retention,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
+    EntrySuffix, Feature, Incompatible, LoadOptions, ModelHandle, PoolShape, PreparedSetLimits,
+    Release, RowResult, RowSpeculation, RowWork, SeqId, SeqRequest, Serving, ServingShapes, State,
+    StepRow, Unprepared, Warm, open_executor, program_retention,
 };
 use poot_models::components::standard::Step;
 use poot_models::io::{ModelSchema, ProgramId, ProgramSpec, StateSpec};
@@ -256,7 +256,7 @@ impl Model for Recurrentish {
             DType::F32,
         )?;
         let pos = b.cast(b.slice(step.pos(), 1, first, n)?, DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         let dims = vec![rows, 4];
         let state = b.state_input(
             "toy.state",
@@ -265,7 +265,7 @@ impl Model for Recurrentish {
         )?;
         // The state folds the step's last token, whatever width the step has.
         let last = b.slice(seed, 1, out - 1, out)?;
-        let folded = b.binary(BinOp::Add, state, b.broadcast(last, dims)?)?;
+        let folded = b.binary(ElementwiseBinOp::Add, state, b.broadcast(last, dims)?)?;
         step.carry(state, folded);
         let logits = b.broadcast(b.reshape(seed, vec![rows, out, 1])?, vec![rows, out, VOCAB])?;
         Ok(step.finish(b, logits)?)
@@ -359,7 +359,7 @@ impl Device for FakeDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -404,9 +404,9 @@ impl Device for FakeDevice {
 
 fn contiguous() -> ServingShapes<'static> {
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
@@ -589,11 +589,11 @@ fn serve(
     prompt: &[u32],
     new: usize,
     sampler: &mut Sampler,
-    heads: &[Head],
+    heads: &[EntrySuffix],
 ) -> Served {
     driver
         .extend(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
             heads,
             warm: Warm::Prompts(&[prompt.len()]),
@@ -691,23 +691,23 @@ fn assert_greedy_lookup_equals_off(
     let Some(off) = device_driver(&handle, choice, backend, DraftPolicy::Off) else {
         return;
     };
-    let mut off = off.serve(Layout::Contiguous);
+    let mut off = off.serve(AdmittedKvLayout::Contiguous);
     let reference = serve(
         &mut off,
         prompt,
         NEW_TOKENS,
         &mut Sampler::greedy(),
-        &[Head::GREEDY],
+        &[EntrySuffix::GREEDY],
     );
     let mut driver = device_driver(&handle, choice, backend, lookup(1))
         .expect("the device opened a moment ago")
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let served = serve(
         &mut driver,
         prompt,
         NEW_TOKENS,
         &mut Sampler::greedy(),
-        &[Head::GREEDY],
+        &[EntrySuffix::GREEDY],
     );
     assert_eq!(
         served.tokens, reference.tokens,
@@ -875,6 +875,9 @@ impl Executor for Probed {
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
         self.inner.device_options(limits)
+    }
+    fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {
+        self.inner.device_memory()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
@@ -1090,9 +1093,9 @@ fn open_prefilled(driver: &mut Driver<Serving>, prompt: &[u32], max_new: usize) 
 
 fn prepare_for(probing: Probing, prompt_len: usize) -> Probing<Serving> {
     probing.prepare(&ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Prompts(&[prompt_len]),
         windows: &[],
         adapters: &[],
@@ -1325,9 +1328,9 @@ fn paged_probing_driver(
     let probing = probing_driver(family, handle, choice, backend, policy, kv, None)?;
     let lens: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
     Some(probing.prepare(&ServingShapes {
-        layout: Layout::Paged(pool),
+        layout: AdmittedKvLayout::Paged(pool),
         rows: &[nz(2)],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Prompts(&lens),
         windows: &[],
         adapters: &[],
@@ -1618,7 +1621,7 @@ fn assert_sampled_lookup_matches_the_host_replay(
     let Some(driver) = device_driver(&handle, choice, backend, lookup(1)) else {
         return;
     };
-    let mut driver = driver.serve(Layout::Contiguous);
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
     assert_runs_the_oracles_program(&driver);
     let (reference, restoring) = sampled_reference(family, &SAMPLED_PROMPT, NEW_TOKENS, SEED);
     assert!(
@@ -1626,9 +1629,9 @@ fn assert_sampled_lookup_matches_the_host_replay(
         "the replay has no round that restores: the prompt proves nothing"
     );
     let mut sampler = Sampler::new(1.0, 0, 1.0, SEED);
-    let heads = [Head::Sample(poot_blocks::sampling::SampleSpec::draw(
-        poot_graph_ir::op::SampleRule::Gumbel,
-    ))];
+    let heads = [EntrySuffix::Sample(
+        poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Gumbel),
+    )];
     let served = serve(
         &mut driver,
         &SAMPLED_PROMPT,
@@ -1776,11 +1779,11 @@ fn measure_cost(family: FamilyKey, label: &str, choice: BackendChoice, backend: 
     let Some(off) = device_driver(&handle, choice, backend, DraftPolicy::Off) else {
         return;
     };
-    let mut off = off.with_phase_timing().serve(Layout::Contiguous);
+    let mut off = off.with_phase_timing().serve(AdmittedKvLayout::Contiguous);
     let mut on = device_driver(&handle, choice, backend, lookup(1))
         .expect("the device opened a moment ago")
         .with_phase_timing()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     for prompt in cost_prompts() {
         let (reference, off_rate, _, _) = timed_generate(&mut off, &prompt);
         let (tokens, on_rate, spec, rollback) = timed_generate(&mut on, &prompt);

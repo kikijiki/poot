@@ -17,7 +17,7 @@ use super::graph::{
     CaptureRetention, ModuleConstruction, PtxEvent, PtxGraphExec, PtxSpan, PtxSyncEvent,
     create_event_pair, instantiate_graph,
 };
-use super::owner::{NativeCounters, OwnerCounters, PtxOwner, construct_owner};
+use super::owner::{OwnerCounters, PtxNativeCounters, PtxOwner, construct_owner};
 use super::upload::UploadRing;
 use poot_runtime_common::{checked_byte_range, checked_copy};
 
@@ -155,7 +155,6 @@ fn caps_from_attributes(total_memory: u64, attrs: &CudaAttributes) -> poot_targe
         e4m3_storage: poot_target::E4m3Storage::Native,
         native_two_byte_floats: true,
         rounding_conversions: poot_target::RoundingConversions::F16,
-        peer_transport: true,
         // `cuMemAlloc` returns 256-byte aligned memory and the address is a raw pointer: no API rule, so the
         // kernel floor governs.
         storage_offset_align: poot_target::RAW_POINTER_BINDING_ALIGN,
@@ -175,7 +174,12 @@ impl PtxContext {
     /// Like [`PtxContext::new`], but [`PtxContext::launch_timed`] brackets every graph replay with one
     /// CUDA event pair (Card 552 SC-006): the executor contract's device-span timing.
     pub fn new_with_device_timing() -> Result<Self, PtxError> {
-        let mut ctx = Self::open(0)?;
+        Self::open_with_device_timing(0)
+    }
+
+    /// [`Self::open`] with the device timing of [`Self::new_with_device_timing`].
+    pub fn open_with_device_timing(ordinal: usize) -> Result<Self, PtxError> {
+        let mut ctx = Self::open(ordinal)?;
         ctx.device_timing = true;
         Ok(ctx)
     }
@@ -665,7 +669,7 @@ impl PtxContext {
 
     /// The native resources this context has created and the graph launches it has issued so far. A warm
     /// replay changes none of the creation counts.
-    pub fn native_counters(&self) -> NativeCounters {
+    pub fn native_counters(&self) -> PtxNativeCounters {
         self.owner.counters.snapshot()
     }
 
@@ -914,7 +918,7 @@ impl PtxContext {
 
     /// A zero-filled device buffer holding `elems` native elements of `storage`, charged to `role`
     /// (Card 547a: the storage-typed, role-typed allocation the executor contract's memory service
-    /// needs, instead of one allocator per dtype; mirrors `poot_wgpu_runtime::Context::alloc_storage`).
+    /// needs, instead of one allocator per dtype; mirrors `poot_wgpu_runtime::WgpuContext::alloc_storage`).
     pub fn alloc_storage(
         &self,
         role: BufferRole,
@@ -926,7 +930,7 @@ impl PtxContext {
     }
 
     /// Overwrite `len` bytes of `buf` from byte `offset`, dtype-agnostic (Card 547a: mirrors
-    /// `poot_wgpu_runtime::Context::write_with`). `fill(range, out)` gets consecutive destination ranges
+    /// `poot_wgpu_runtime::WgpuContext::write_with`). `fill(range, out)` gets consecutive destination ranges
     /// covering `offset..offset + len` (at most [`poot_runtime_common::UPLOAD_CHUNK_BYTES`] each) and writes every byte of `out`,
     /// a pinned slot of the upload ring that is copied to the device asynchronously on this context's
     /// stream while the next is filled. The copies may still be running on return: the stream orders every
@@ -956,7 +960,7 @@ impl PtxContext {
     }
 
     /// Read the first `out.len()` bytes of `buf`, dtype-agnostic (Card 547a: mirrors
-    /// `poot_wgpu_runtime::Context::read_bytes`). Syncs the stream first so pending writes have completed.
+    /// `poot_wgpu_runtime::WgpuContext::read_bytes`). Syncs the stream first so pending writes have completed.
     pub fn read_bytes(&self, buf: &PtxBuffer, out: &mut [u8]) -> Result<(), PtxError> {
         self.refuse_during_capture("read_bytes")?;
         let _range = checked_byte_range("read_bytes", buf, 0, out.len())?;

@@ -15,7 +15,7 @@
 
 use std::num::NonZeroUsize;
 
-use poot_graph_ir::{Graph, OpKind, Operand, ValueId};
+use poot_graph_ir::{Atom, Graph, OpKind, ValueId};
 use poot_graph_plan::test_support::gpu_caps_mut;
 use poot_graph_plan::{
     CompileError, CompileLimits, CompileOptions, LegalizeError, Target, WeightFormats,
@@ -76,10 +76,10 @@ fn embedding() -> String {
     WeightId::model(WeightRole::Embed).const_name()
 }
 
-/// `Operand` carries no `PartialEq`, so read an operand's value id instead of comparing operands.
+/// `Atom` carries no `PartialEq`, so read an operand's value id instead of comparing operands.
 fn operand_value(eqn: &poot_graph_ir::Eqn, position: usize) -> Option<ValueId> {
     match eqn.inputs.get(position) {
-        Some(Operand::Value(value)) => Some(*value),
+        Some(Atom::Value(value)) => Some(*value),
         _ => None,
     }
 }
@@ -478,7 +478,7 @@ fn qwen35_decode_plans_few_slices() {
             .filter(|(eqn, plan)| {
                 matches!(eqn.op, OpKind::Transpose { .. })
                     && matches!(plan, poot_graph_plan::Plan::Dispatches(_))
-                    && matches!(&eqn.inputs[0], Operand::Value(v) if planned.consts().contains(v))
+                    && matches!(&eqn.inputs[0], Atom::Value(v) if planned.consts().contains(v))
             })
             .count();
         assert_eq!(

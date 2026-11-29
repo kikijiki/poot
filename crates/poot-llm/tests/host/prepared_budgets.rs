@@ -10,16 +10,16 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use poot_executor::{
-    Device, DeviceError, Dispatch, Engine, EntryId, ExecError, ExecutableId, Executor,
-    ExecutorStats, HostSync, LoadError, StateScope, StepInputs, StepOutputs,
+    Device, DeviceDispatch, DeviceError, DeviceLoadError, Engine, EntryId, ExecError, ExecutableId,
+    Executor, ExecutorStats, HostSync, StateScope, StepInputs, StepOutputs,
 };
-use poot_graph_ir::{BinOp, Graph, Slot, StateRole, TensorType};
+use poot_graph_ir::{ElementwiseBinOp, Graph, Slot, StateRole, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, staged::StagedProgram, staged::TargetSet,
 };
 use poot_llm::driver::error::{DriverError, PreparedSetRefusal, Unsupported};
 use poot_llm::driver::{
-    Driver, DriverOptions, GenerateRequest, Head, Layout, ModelHandle, PoolShape,
+    AdmittedKvLayout, Driver, DriverOptions, EntrySuffix, GenerateRequest, ModelHandle, PoolShape,
     PreparedSetLimits, Retention, Serving, ServingShapes, SharedOwner, State, Unprepared, Warm,
 };
 use poot_llm::{GenerationControl, Sampler};
@@ -111,7 +111,7 @@ impl Model for Tiny {
             DType::F32,
         )?;
         let pos = b.cast(b.slice(step.pos(), 1, first, n)?, DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         if self.recurrent {
             let dims = vec![rows, 4];
             let state = b.state_input(
@@ -119,7 +119,7 @@ impl Model for Tiny {
                 TensorType::f32(dims.clone()),
                 StateRole::Recurrent,
             )?;
-            let folded = b.binary(BinOp::Add, state, b.broadcast(seed, dims)?)?;
+            let folded = b.binary(ElementwiseBinOp::Add, state, b.broadcast(seed, dims)?)?;
             step.carry(state, folded);
         }
         let logits = b.broadcast(b.reshape(seed, vec![rows, out, 1])?, vec![rows, out, VOCAB])?;
@@ -276,7 +276,7 @@ impl Device for FakeDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -361,6 +361,9 @@ impl Executor for Wrapped {
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
         self.inner.device_options(limits)
+    }
+    fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {
+        self.inner.device_memory()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
@@ -571,7 +574,7 @@ impl Rig<Unprepared> {
     }
 
     /// Serves `layout` with nothing prepared: what `generate` prepares for its request.
-    fn serve(self, layout: Layout) -> Rig<Serving> {
+    fn serve(self, layout: AdmittedKvLayout) -> Rig<Serving> {
         let Rig {
             driver,
             asked,
@@ -587,9 +590,9 @@ impl Rig<Unprepared> {
     }
 }
 
-fn contiguous(heads: &[Head]) -> ServingShapes<'_> {
+fn contiguous(heads: &[EntrySuffix]) -> ServingShapes<'_> {
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
         heads,
         warm: Warm::Admitted,
@@ -668,7 +671,7 @@ fn the_third_distinct_owner_is_refused_by_count_and_the_first_two_keep_serving()
         charge: one_kernel_per_extent,
         ..RigOptions::default()
     });
-    let (rig, err) = rig.prepare_refused(&contiguous(&[Head::GREEDY]));
+    let (rig, err) = rig.prepare_refused(&contiguous(&[EntrySuffix::GREEDY]));
     assert!(
         matches!(
             err,
@@ -680,7 +683,7 @@ fn the_third_distinct_owner_is_refused_by_count_and_the_first_two_keep_serving()
     assert_eq!(rig.driver.retained_bytes(), 64);
     // The first admitted piece is the full chunk: a 4-token prompt replays it.
     let before = rig.driver.stats().compiles;
-    let mut rig = rig.serve(Layout::Contiguous);
+    let mut rig = rig.serve(AdmittedKvLayout::Contiguous);
     generate(&mut rig, request(&[1; 4], 1));
     assert_eq!(rig.driver.stats().compiles, before);
 }
@@ -695,7 +698,7 @@ fn the_second_owner_is_refused_by_bytes_without_moving_the_counters() {
         charge: one_kernel_per_extent,
         ..RigOptions::default()
     });
-    let (rig, err) = rig.prepare_refused(&contiguous(&[Head::GREEDY]));
+    let (rig, err) = rig.prepare_refused(&contiguous(&[EntrySuffix::GREEDY]));
     assert!(
         matches!(
             err,
@@ -728,7 +731,7 @@ fn a_shared_owner_is_charged_once_and_private_bytes_separately() {
         },
         ..RigOptions::default()
     });
-    let heads = [Head::GREEDY, Head::Logits];
+    let heads = [EntrySuffix::GREEDY, EntrySuffix::Logits];
     let rig = rig.prepare(&contiguous(&heads));
     assert_eq!(rig.driver.prepared_entries(), 6);
     assert_eq!(rig.driver.retained_bytes(), 3 * 32 + 6 * 8);
@@ -765,7 +768,7 @@ fn one_kernel_shared_by_every_entry_is_charged_once() {
         charge: one_shared_kernel,
         ..RigOptions::default()
     });
-    let rig = rig.prepare(&contiguous(&[Head::GREEDY]));
+    let rig = rig.prepare(&contiguous(&[EntrySuffix::GREEDY]));
     assert_eq!(rig.driver.prepared_entries(), 3);
     assert_eq!(rig.driver.retained_bytes(), 32 + 3 * 8);
 }
@@ -784,7 +787,7 @@ fn a_failed_load_after_reservation_leaves_the_counters_where_they_were() {
         },
         ..RigOptions::default()
     });
-    let mut rig = rig.prepare(&contiguous(&[Head::GREEDY]));
+    let mut rig = rig.prepare(&contiguous(&[EntrySuffix::GREEDY]));
     let held = (
         rig.driver.prepared_entries(),
         rig.driver.retained_bytes(),
@@ -793,7 +796,7 @@ fn a_failed_load_after_reservation_leaves_the_counters_where_they_were() {
 
     // A new schema (the logits head): the load of its first entry fails.
     rig.asked.borrow_mut().fail_add = true;
-    let heads = [Head::GREEDY, Head::Logits];
+    let heads = [EntrySuffix::GREEDY, EntrySuffix::Logits];
     let err = rig.driver.extend(&contiguous(&heads)).unwrap_err();
     assert!(matches!(err, DriverError::Device(_)), "{err:?}");
     assert_eq!(
@@ -838,17 +841,17 @@ fn an_artifact_over_the_program_limit_fails_the_load_and_holds_nothing() {
         },
         ..RigOptions::default()
     });
-    let (rig, err) = rig.prepare_refused(&contiguous(&[Head::GREEDY]));
+    let (rig, err) = rig.prepare_refused(&contiguous(&[EntrySuffix::GREEDY]));
     let DriverError::Device(ExecError::Load(load)) = &err else {
         panic!("expected a load refusal, got {err:?}");
     };
-    let LoadError::Codegen { source, .. } = &**load else {
+    let DeviceLoadError::Codegen { source, .. } = &**load else {
         panic!("expected a codegen load error, got {load:?}");
     };
     assert!(
         matches!(
             source,
-            poot_codegen::CompileError::ArtifactTooLarge(over) if over.limit == 1 && over.bytes > 1
+            poot_codegen::CodegenError::ArtifactTooLarge(over) if over.limit == 1 && over.bytes > 1
         ),
         "{source:?}"
     );
@@ -859,7 +862,7 @@ fn an_artifact_over_the_program_limit_fails_the_load_and_holds_nothing() {
     );
 
     let roomy = self::rig(RigOptions::default());
-    let roomy = roomy.prepare(&contiguous(&[Head::GREEDY]));
+    let roomy = roomy.prepare(&contiguous(&[EntrySuffix::GREEDY]));
     assert_eq!(roomy.driver.prepared_entries(), 3);
 }
 
@@ -871,11 +874,11 @@ fn an_artifact_over_the_program_limit_fails_the_load_and_holds_nothing() {
 #[test]
 fn a_new_schema_compiles_once_and_a_warmed_set_never_compiles_again() {
     let rig = rig(RigOptions::default());
-    let mut rig = rig.prepare(&contiguous(&[Head::GREEDY]));
+    let mut rig = rig.prepare(&contiguous(&[EntrySuffix::GREEDY]));
     let greedy = rig.driver.stats();
     assert_eq!((greedy.compiles, rig.driver.prepared_entries()), (3, 3));
 
-    let heads = [Head::GREEDY, Head::Logits];
+    let heads = [EntrySuffix::GREEDY, EntrySuffix::Logits];
     rig.driver.extend(&contiguous(&heads)).unwrap();
     let both = rig.driver.stats();
     assert_eq!(
@@ -942,9 +945,9 @@ fn a_step_above_the_trace_limit_is_refused_before_the_family_traces_it() {
     };
     let at_limit = shapes(&window(4));
     let mut rig = rig.prepare(&ServingShapes {
-        layout: Layout::Paged(pool),
+        layout: AdmittedKvLayout::Paged(pool),
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Prompts(&[]),
         windows: &at_limit,
         adapters: &[],
@@ -956,9 +959,9 @@ fn a_step_above_the_trace_limit_is_refused_before_the_family_traces_it() {
     let err = rig
         .driver
         .extend(&ServingShapes {
-            layout: Layout::Paged(pool),
+            layout: AdmittedKvLayout::Paged(pool),
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Prompts(&[]),
             windows: &over,
             adapters: &[],
@@ -1004,7 +1007,7 @@ fn a_prompt_over_the_trace_limit_runs_as_legal_chunks_on_one_continuing_state() 
         max_trace_tokens: 4,
         ..RigOptions::default()
     })
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     generate(&mut rig, request(&[1; 6], 1));
     let asked = rig.asked.borrow();
     let shapes: Vec<usize> = asked
@@ -1094,11 +1097,11 @@ fn qwen2_rig(trace: poot_graph_ir::TraceLimits) -> Qwen2Rig {
 
 fn decode_only() -> ServingShapes<'static> {
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
         // Raw logits: no sampling suffix extends the traced graph, so the trace limits bind the
         // family's graph alone.
-        heads: &[Head::Logits],
+        heads: &[EntrySuffix::Logits],
         warm: Warm::Prompts(&[]),
         windows: &[],
         adapters: &[],

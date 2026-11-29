@@ -22,7 +22,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::{AttnRole, ExpertProj, NormRole, WeightMap, WeightRole};
 
 use crate::components::attention::{AttentionParams, AttentionWeights, QkNorm, attention};
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::gdn::{GdnParams, GdnWeights, gdn};
 use crate::components::gdn_names::{GdnTable, nextn_field, trunk_layers};
 use crate::components::linear::WeightError;
@@ -63,29 +63,34 @@ const SPEC: DenseSpec = DenseSpec {
 };
 
 /// The per-expert FFN width, not the (unused) dense layers' `intermediate_size`.
-const EXPERT_INTER: Field = Field::new(
+const EXPERT_INTER: ConfigField = ConfigField::new(
     "moe_intermediate_size",
     "qwen35moe.expert_feed_forward_length",
 );
-const SHARED_INTER: Field = Field::new(
+const SHARED_INTER: ConfigField = ConfigField::new(
     "shared_expert_intermediate_size",
     "qwen35moe.expert_shared_feed_forward_length",
 );
-const EXPERTS: Field = Field::new("num_experts", "qwen35moe.expert_count");
-const TOP_K: Field = Field::new("num_experts_per_tok", "qwen35moe.expert_used_count");
-const NORM_TOPK_PROB: Field = Field::new("norm_topk_prob", "qwen35moe.expert_weights_norm");
-const KEY_HEADS: Field = Field::new("linear_num_key_heads", "qwen35moe.ssm.group_count");
-const VALUE_HEADS: Field = Field::new("linear_num_value_heads", "qwen35moe.ssm.time_step_rank");
-const KEY_HEAD_DIM: Field = Field::new("linear_key_head_dim", "qwen35moe.ssm.state_size");
-const VALUE_HEAD_DIM: Field = Field::hf("linear_value_head_dim");
-const CONV_KERNEL: Field = Field::new("linear_conv_kernel_dim", "qwen35moe.ssm.conv_kernel");
-const INNER_SIZE: Field = Field::new("", "qwen35moe.ssm.inner_size");
-const INTERVAL: Field = Field::new(
+const EXPERTS: ConfigField = ConfigField::new("num_experts", "qwen35moe.expert_count");
+const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "qwen35moe.expert_used_count");
+const NORM_TOPK_PROB: ConfigField =
+    ConfigField::new("norm_topk_prob", "qwen35moe.expert_weights_norm");
+const KEY_HEADS: ConfigField =
+    ConfigField::new("linear_num_key_heads", "qwen35moe.ssm.group_count");
+const VALUE_HEADS: ConfigField =
+    ConfigField::new("linear_num_value_heads", "qwen35moe.ssm.time_step_rank");
+const KEY_HEAD_DIM: ConfigField =
+    ConfigField::new("linear_key_head_dim", "qwen35moe.ssm.state_size");
+const VALUE_HEAD_DIM: ConfigField = ConfigField::hf("linear_value_head_dim");
+const CONV_KERNEL: ConfigField =
+    ConfigField::new("linear_conv_kernel_dim", "qwen35moe.ssm.conv_kernel");
+const INNER_SIZE: ConfigField = ConfigField::new("", "qwen35moe.ssm.inner_size");
+const INTERVAL: ConfigField = ConfigField::new(
     "full_attention_interval",
     "qwen35moe.full_attention_interval",
 );
-const ROTARY_DIM: Field = Field::new("", "qwen35moe.rope.dimension_count");
-const NEXTN_LAYERS: Field = nextn_field!("qwen35moe");
+const ROTARY_DIM: ConfigField = ConfigField::new("", "qwen35moe.rope.dimension_count");
+const NEXTN_LAYERS: ConfigField = nextn_field!("qwen35moe");
 
 /// One layer's mixer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,13 +129,13 @@ impl Qwen3NextParams {
         let hf = matches!(raw, RawConfig::HfJson { .. });
         if hf {
             for unsupported in ["attention_bias", "use_sliding_window"] {
-                if fields.flag(Field::hf(unsupported), false)? {
+                if fields.flag(ConfigField::hf(unsupported), false)? {
                     return Err(fields.error(unsupported, ConfigReason::Unsupported));
                 }
             }
             // Every layer routes: a dense fallback layer has no tensors this family maps.
             if fields
-                .opt_u64(Field::hf("decoder_sparse_step"))?
+                .opt_u64(ConfigField::hf("decoder_sparse_step"))?
                 .unwrap_or(1)
                 != 1
             {
@@ -157,7 +162,7 @@ impl Qwen3NextParams {
             .map_err(|e| e.for_family(FAMILY))?;
         let rotary = match raw {
             RawConfig::HfJson { .. } => {
-                let factor = fields.float(Field::hf("partial_rotary_factor"), 0.25)?;
+                let factor = fields.float(ConfigField::hf("partial_rotary_factor"), 0.25)?;
                 if !(factor.is_finite() && factor > 0.0 && factor <= 1.0) {
                     return Err(
                         fields.error("partial_rotary_factor", ConfigReason::NotFinitePositive)

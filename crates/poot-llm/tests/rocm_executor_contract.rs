@@ -14,9 +14,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_executor::{Arg, Device, Dispatch, Engine, Executor, ExecutorStats, NoSync, StepInputs};
+use poot_executor::{
+    Arg, Device, DeviceDispatch, Engine, Executor, ExecutorStats, NoSync, StepInputs,
+};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
-use poot_graph_ir::{BinOp, Builder, Graph, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, StateRole, TensorType};
 use poot_graph_plan::ProbeKernel;
 use poot_graph_plan::test_support::{gpu_backend, gpu_caps};
 use poot_kernel_ir::Body;
@@ -354,7 +356,9 @@ fn oracle_decode_step(
                     )),
                 }
             }
-            poot_graph_ir::Storage::Computed(computed) => Value::from(computed.tensor()),
+            poot_graph_ir::Storage::Computed(computed) => {
+                Value::from(computed.tensor().expect("a typed constant is exact"))
+            }
             other => panic!("decode fixture has no {other:?} input kind"),
         };
         inputs.insert(id, value);
@@ -520,7 +524,7 @@ fn wait_timeout_is_typed_construction_state_not_an_env_read() {
 
 /// SC-008: a two-phase state commit (a swap-plus-increment with no in-place-donatable state, mirrors
 /// `poot-wgpu-device`'s own fixture) matches the oracle on ROCm through the generated copy kernel. Mutation:
-/// drop the `device.copy(at(entry.output), at(preserve))` snapshot call in `Engine::walk` (shared
+/// drop the `device.copy(at(entry.output), at(preserve))` snapshot call in `Execution::walk` (shared
 /// code, already proven by Card 546a) - for this row's ROCm-specific teeth, the mutation applied was
 /// `RocmDevice::copy` returning `Ok(())` without dispatching the copy kernel (the commit silently
 /// no-ops): both states and the output then stayed zero forever instead of growing, and restoring
@@ -541,9 +545,9 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps_on_rocm() {
         .state_input("s", TensorType::f32(vec![4]), StateRole::Recurrent)
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![4])).unwrap();
-    let output = b.binary(BinOp::Add, a, s).unwrap();
-    let new_a = b.binary(BinOp::Add, s, bias).unwrap();
-    let new_s = b.binary(BinOp::Add, a, bias).unwrap();
+    let output = b.binary(ElementwiseBinOp::Add, a, s).unwrap();
+    let new_a = b.binary(ElementwiseBinOp::Add, s, bias).unwrap();
+    let new_s = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, new_a), (s, new_s)]))
         .unwrap();
@@ -609,7 +613,7 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps_on_rocm() {
 /// every GDN layer) plans as a view, and the commit copies it from the window's byte offset: the state evolves as the
 /// oracle says over four steps. `ext = concat(s, s + bias)` is `[8, 16]`, the next state is its rows 3 to 7 (192 bytes
 /// in, straddling both parts so no pass folds it), and the result reads `ext` whole. Mutation: commit from byte 0
-/// (`Commit::src_offset` is `0` in `Engine::load_entry`): the state never moves off its first value, and the third
+/// (`Commit::src_offset` is `0` in `EntryLoader::load_entry`): the state never moves off its first value, and the third
 /// row of the result stays equal to the first.
 #[test]
 fn a_state_window_commits_from_its_offset_on_rocm() {
@@ -624,10 +628,12 @@ fn a_state_window_commits_from_its_offset_on_rocm() {
         .state_input("s", TensorType::f32(vec![4, 16]), StateRole::Recurrent)
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![4, 16])).unwrap();
-    let x = b.binary(poot_graph_ir::BinOp::Add, s, bias).unwrap();
+    let x = b
+        .binary(poot_graph_ir::ElementwiseBinOp::Add, s, bias)
+        .unwrap();
     let ext = b.concat(0, &[s, x]).unwrap();
     let next = b.slice(ext, 0, 3, 7).unwrap();
-    let output = b.unary(poot_graph_ir::UnOp::Neg, ext).unwrap();
+    let output = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, ext).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(output).with_state(&[(s, next)]))
         .unwrap();
@@ -801,7 +807,7 @@ fn a_timed_out_dispatch_through_the_device_trait_retains_its_allocations_and_poi
     // A real dispatch, deliberately sized to run far longer than the 2s bound (a finite busy-spin,
     // not a fake/forged state): the production path proves the timeout for real, on real hardware,
     // through `RocmDevice`'s own `Device` methods - never a private `RocmContext`/queue internal.
-    let codegen_target = poot_codegen::Target::AmdGcn(arch);
+    let codegen_target = poot_codegen::CodegenTarget::AmdGcn(arch);
     let body: Body = ProbeKernel::SpinBusy.body().clone();
     let artifact = poot_codegen::KernelCache::open(codegen_target)
         .load_or_compile(
@@ -833,7 +839,7 @@ fn a_timed_out_dispatch_through_the_device_trait_retains_its_allocations_and_poi
 
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &n_buf,

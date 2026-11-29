@@ -12,7 +12,7 @@ use super::{
 use crate::budget::{AllocationSite, Charge, HeldCharge};
 use crate::error::{BuilderCollection, BuilderError};
 use crate::graph::{
-    Eqn, Graph, Identity, LayerIndex, Operand, Storage, ValueId, ValueMeta, ValueTable,
+    Atom, Eqn, Graph, Identity, LayerIndex, Storage, ValueId, ValueMeta, ValueTable,
 };
 use crate::op::OpKind;
 use crate::types::TensorType;
@@ -369,7 +369,7 @@ impl BuilderAppendPlan {
     /// can stage a composite directly. A tracer must not use it for a composite: tracers state primitives
     /// and `ops::` compositions, and `compile`'s passes form the composites. The guard is the corpus check
     /// `every_corpus_trace_is_primitive_before_compile` (`poot-graph-plan`'s plan-summary test).
-    pub fn equation(&mut self, op: OpKind, operands: Vec<Operand>) -> Result<Traced, BuilderError> {
+    pub fn equation(&mut self, op: OpKind, operands: Vec<Atom>) -> Result<Traced, BuilderError> {
         self.equation_named(op, operands, None)
     }
 
@@ -378,7 +378,7 @@ impl BuilderAppendPlan {
     pub fn equation_named(
         &mut self,
         op: OpKind,
-        operands: Vec<Operand>,
+        operands: Vec<Atom>,
         name: Option<String>,
     ) -> Result<Traced, BuilderError> {
         let equation = self.equations.len();
@@ -786,7 +786,7 @@ impl Builder {
         for (equation, eqn) in plan.equations.iter().enumerate() {
             let operation = eqn.op.name();
             for operand in &eqn.inputs {
-                let Operand::Value(value) = operand else {
+                let Atom::Value(value) = operand else {
                     continue;
                 };
                 if g.values().contains(*value) {

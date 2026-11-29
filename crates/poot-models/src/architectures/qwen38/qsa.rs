@@ -40,7 +40,7 @@
 
 use std::num::NonZeroU32;
 
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, StateRole, TensorType, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, StateRole, TensorType, Traced, ops};
 use poot_weights::{QsaRole, WeightId, WeightMap, WeightRole};
 
 use crate::components::attention::{BlockSelection, first_writes};
@@ -226,7 +226,7 @@ fn block_keys(
     let raw = b.reshape(linear(b, x, &w.k, None)?, vec![rows, 1, t, dim])?;
     let zeros = b.broadcast(
         b.reshape(
-            b.binary_scalar(BinOp::Mul, b.iota(1)?, Scalar::F32(0.0))?,
+            b.binary_scalar(ElementwiseBinOp::Mul, b.iota(1)?, Scalar::F32(0.0))?,
             vec![1, 1, 1, 1],
         )?,
         vec![1, 1, span, dim],
@@ -247,25 +247,26 @@ fn block_keys(
             })
         };
         // Where the row's first position falls in its block, and the index of that block.
-        let skew = b.binary_scalar(BinOp::And, first, Scalar::I32(ratio_i32 - 1))?;
-        let first_block = b.binary_scalar(BinOp::Shr, first, Scalar::I32(p.shift as i32))?;
+        let skew = b.binary_scalar(ElementwiseBinOp::And, first, Scalar::I32(ratio_i32 - 1))?;
+        let first_block =
+            b.binary_scalar(ElementwiseBinOp::Shr, first, Scalar::I32(p.shift as i32))?;
 
         // The raw keys the span pools. Span offset `i` below the skew reads tail slot `i`; at or past it
         // reads this step's key `i - skew`, which sits at `ratio + i - skew` after the tail.
         let sources = b.concat(2, &[part(tail_in)?, part(raw)?, zeros])?;
         let skew_wide = spread(b, skew, span)?;
         let in_tail = b.binary(
-            BinOp::Ge,
+            ElementwiseBinOp::Ge,
             skew_wide,
-            b.binary_scalar(BinOp::Add, offset_in_span, Scalar::I32(1))?,
+            b.binary_scalar(ElementwiseBinOp::Add, offset_in_span, Scalar::I32(1))?,
         )?;
         let from = b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             offset_in_span,
             b.binary(
-                BinOp::Mul,
-                b.binary_scalar(BinOp::Sub, skew_wide, Scalar::I32(ratio_i32))?,
-                b.binary_scalar(BinOp::Sub, in_tail, Scalar::I32(1))?,
+                ElementwiseBinOp::Mul,
+                b.binary_scalar(ElementwiseBinOp::Sub, skew_wide, Scalar::I32(ratio_i32))?,
+                b.binary_scalar(ElementwiseBinOp::Sub, in_tail, Scalar::I32(1))?,
             )?,
         )?;
         let span_keys = b.gather(sources, 2, from)?; // [1, 1, span, dim]
@@ -278,13 +279,21 @@ fn block_keys(
             true,
         )?;
         let pooled = b.reshape(
-            b.binary_scalar(BinOp::Mul, summed, Scalar::F32(1.0 / ratio as f32))?,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                summed,
+                Scalar::F32(1.0 / ratio as f32),
+            )?,
             vec![1, 1, touched, dim],
         )?;
         let block_pos = b.reshape(
             b.binary_scalar(
-                BinOp::Mul,
-                b.binary(BinOp::Add, spread(b, first_block, touched)?, touched_ids)?,
+                ElementwiseBinOp::Mul,
+                b.binary(
+                    ElementwiseBinOp::Add,
+                    spread(b, first_block, touched)?,
+                    touched_ids,
+                )?,
                 Scalar::I32(ratio_i32),
             )?,
             vec![1, touched],
@@ -297,19 +306,31 @@ fn block_keys(
         // The write is `touched` blocks long, so a step that ends at the capacity slides it left to stay
         // in bounds; the blocks it then covers before `first_block` are copied unchanged.
         let start = b.binary(
-            BinOp::Sub,
+            ElementwiseBinOp::Sub,
             first_block,
             b.binary_scalar(
-                BinOp::Max,
-                b.binary_scalar(BinOp::Sub, first_block, Scalar::I32((nb - touched) as i32))?,
+                ElementwiseBinOp::Max,
+                b.binary_scalar(
+                    ElementwiseBinOp::Sub,
+                    first_block,
+                    Scalar::I32((nb - touched) as i32),
+                )?,
                 Scalar::I32(0),
             )?,
         )?;
-        let blocks = b.binary(BinOp::Add, spread(b, start, touched)?, touched_ids)?;
-        let ahead = b.binary(BinOp::Sub, blocks, spread(b, first_block, touched)?)?;
+        let blocks = b.binary(
+            ElementwiseBinOp::Add,
+            spread(b, start, touched)?,
+            touched_ids,
+        )?;
+        let ahead = b.binary(
+            ElementwiseBinOp::Sub,
+            blocks,
+            spread(b, first_block, touched)?,
+        )?;
         let is_new = b.broadcast(
             b.reshape(
-                b.binary_scalar(BinOp::Ge, ahead, Scalar::I32(0))?,
+                b.binary_scalar(ElementwiseBinOp::Ge, ahead, Scalar::I32(0))?,
                 vec![1, 1, touched, 1],
             )?,
             vec![1, 1, touched, dim],
@@ -320,7 +341,7 @@ fn block_keys(
             b.gather(
                 block_k,
                 2,
-                b.binary_scalar(BinOp::Max, ahead, Scalar::I32(0))?,
+                b.binary_scalar(ElementwiseBinOp::Max, ahead, Scalar::I32(0))?,
             )?,
             b.gather(cache, 2, blocks)?,
         )?;
@@ -329,16 +350,16 @@ fn block_keys(
         // Tail slot `j` takes the latest position of residue `j` below the step's end, if the step
         // wrote one (`reached >= 0`: its key sits `reached` after the step's first); else it keeps its key.
         let end_residue = b.binary_scalar(
-            BinOp::And,
-            b.binary_scalar(BinOp::Add, skew, Scalar::I32((t - 1) as i32))?,
+            ElementwiseBinOp::And,
+            b.binary_scalar(ElementwiseBinOp::Add, skew, Scalar::I32((t - 1) as i32))?,
             Scalar::I32(ratio_i32 - 1),
         )?;
         let behind = b.binary_scalar(
-            BinOp::And,
+            ElementwiseBinOp::And,
             b.binary(
-                BinOp::Sub,
+                ElementwiseBinOp::Sub,
                 b.binary_scalar(
-                    BinOp::Add,
+                    ElementwiseBinOp::Add,
                     spread(b, end_residue, ratio)?,
                     Scalar::I32(ratio_i32),
                 )?,
@@ -347,20 +368,20 @@ fn block_keys(
             Scalar::I32(ratio_i32 - 1),
         )?;
         let reached = b.binary_scalar(
-            BinOp::Mul,
-            b.binary_scalar(BinOp::Sub, behind, Scalar::I32((t - 1) as i32))?,
+            ElementwiseBinOp::Mul,
+            b.binary_scalar(ElementwiseBinOp::Sub, behind, Scalar::I32((t - 1) as i32))?,
             Scalar::I32(-1),
         )?;
-        let wrote = b.binary_scalar(BinOp::Ge, reached, Scalar::I32(0))?;
+        let wrote = b.binary_scalar(ElementwiseBinOp::Ge, reached, Scalar::I32(0))?;
         let tail_from = b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             slot,
             b.binary(
-                BinOp::Mul,
+                ElementwiseBinOp::Mul,
                 wrote,
                 b.binary(
-                    BinOp::Sub,
-                    b.binary_scalar(BinOp::Add, reached, Scalar::I32(ratio_i32))?,
+                    ElementwiseBinOp::Sub,
+                    b.binary_scalar(ElementwiseBinOp::Add, reached, Scalar::I32(ratio_i32))?,
                     slot,
                 )?,
             )?,
@@ -429,7 +450,7 @@ fn query(
 fn block_scores(b: &Builder, q: Traced, block_k: Traced, dim: usize) -> Result<Traced, TraceError> {
     let dots = b.matmul(q, b.transpose(block_k, vec![0, 1, 3, 2])?)?; // [rows, heads, tokens, blocks]
     Ok(b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.reduce(RedOp::Sum, ops::relu(b, dots)?, 1, true)?,
         Scalar::F32(1.0 / (dim as f32).sqrt()),
     )?)

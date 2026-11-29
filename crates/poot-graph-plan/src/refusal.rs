@@ -8,9 +8,9 @@ use std::fmt;
 use poot_kernelgen::BodyLimits;
 use poot_target::TargetId;
 
-use crate::{CollectiveKind, PlanError};
+use crate::PlanError;
 use poot_graph_ir::op::{FusedOp, OpKind};
-use poot_graph_ir::{Eqn, Operand, ValueId};
+use poot_graph_ir::{Atom, Eqn, ValueId};
 use poot_tensor::DType;
 
 /// One equation the planner cannot lower for one target.
@@ -51,10 +51,11 @@ pub enum Capability {
     /// between stage programs: `compile_staged` places the transfer between them, so no stage program
     /// holds one.
     CollectiveInStage,
-    /// The target set lacks the cross-device operation a stage cut needs: the refused equation produces a
-    /// value that crosses devices, and no link row admits `kind` between its producer's and consumer's
-    /// devices. Raised before any stage compile or device call.
-    Collective(CollectiveKind),
+    /// The devices copy no values to one another. A stage cut between them needs it: the refused equation
+    /// produces a value that crosses devices ([`crate::staged::TargetSet::with_peer_copies`]), raised
+    /// before any stage compile or device call. Opening a multi-device group over a backend whose devices
+    /// have no collectives is refused with the same capability.
+    PeerCopy,
     /// The op lowers through imported-kernel production planning (the packed-block-float and production
     /// plan routes), never the generic per-equation planner.
     ImportedKernelPlanning,
@@ -405,8 +406,8 @@ impl RefusalDtypes {
                 .inputs
                 .iter()
                 .map(|operand| match operand {
-                    Operand::Value(id) => g.aval(*id).dtype,
-                    Operand::Lit(scalar) => scalar.dtype(),
+                    Atom::Value(id) => g.aval(*id).dtype,
+                    Atom::Lit(scalar) => scalar.dtype(),
                 })
                 .collect(),
             output: g.aval(eqn.out).dtype,
@@ -568,9 +569,8 @@ impl fmt::Display for Capability {
             Capability::CollectiveInStage => f.write_str(
                 "a collective is a cut between stage programs, never an equation inside one",
             ),
-            Capability::Collective(kind) => write!(
-                f,
-                "the target set has no link that performs {kind:?} between the devices this value crosses"
+            Capability::PeerCopy => f.write_str(
+                "the devices copy no values to one another, so none can cross between them",
             ),
             Capability::ImportedKernelPlanning => f.write_str(
                 "the op lowers through imported-kernel production planning, not the generic planner",

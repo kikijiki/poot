@@ -144,12 +144,12 @@ impl KernelChoice {
     }
 
     /// The plan key of a dispatch that runs this choice on `target`: the hex of its [`Self::digest`].
-    pub(crate) fn key(&self, target: poot_codegen::Target) -> String {
+    pub(crate) fn key(&self, target: poot_codegen::CodegenTarget) -> String {
         self.digest(target).to_string()
     }
 
     /// The digest of this choice's canonical encoding for `target`'s codegen epoch.
-    fn digest(&self, target: poot_codegen::Target) -> ChoiceDigest {
+    fn digest(&self, target: poot_codegen::CodegenTarget) -> ChoiceDigest {
         // The epoch, then the target itself, not only the flags the epoch folds in: two targets may share an
         // epoch's flags. The choice follows as its typed fields ([`encoding_digest`]).
         ChoiceDigest(encoding_digest(&(
@@ -287,7 +287,7 @@ fn single_plan(dispatch: Dispatch) -> Result<Plan, PlanError> {
 /// A generation request, run for one target: the body, its launch and the choice that names them.
 struct Built {
     body: Body,
-    launch: poot_kernelgen::Launch,
+    launch: poot_kernelgen::KernelLaunch,
     choice: KernelChoice,
     key: String,
     label: String,
@@ -322,7 +322,7 @@ impl Built {
 
 /// Generate `request` for `backend`. With `longest`, the longest element count the plan binds to any param of the
 /// dispatch, the body runs 32-bit index math ([`IndexWidth::U32`]) where the target lowers it
-/// (`poot_codegen::Capability::narrow_index`) and the generator's index bound keeps every index of a binding that
+/// (`poot_codegen::CodegenSupport::narrow_index`) and the generator's index bound keeps every index of a binding that
 /// long within the 32-bit range ([`poot_kernelgen::index_bound`], POOT-1405): the planner's proof, which the
 /// runtime checks again against the lengths it binds. The narrowed body is a different kernel, so its key says so.
 fn build(
@@ -381,7 +381,7 @@ fn build_serialized(
         .zip(dims)
         .map(|(access, dims)| access.over(dims))
         .collect();
-    let launch = poot_kernelgen::Launch {
+    let launch = poot_kernelgen::KernelLaunch {
         grid: [1, 1, 1],
         meta: None,
     };
@@ -433,7 +433,7 @@ fn build_aie_contraction(
             .over(dims)
         })
         .collect();
-    let launch = poot_kernelgen::Launch {
+    let launch = poot_kernelgen::KernelLaunch {
         grid: [1, 1, 1],
         meta: None,
     };
@@ -697,9 +697,9 @@ fn imported_choice(
 mod tests {
     use crate::planner::{Graph, OpKind};
     use crate::types::DispatchPlanError;
-    use poot_graph_ir::{AttentionAttrs, Builder, TensorType};
+    use poot_graph_ir::{AttentionAttrs, Builder, KeyLayout, TensorType};
     use poot_kernelgen::{
-        AttentionSchedule, AttentionSink, AttentionSpec, KeyBound, KeyLayout, KeyWalk, MaskKind,
+        AttentionSchedule, AttentionSink, AttentionSpec, KeyBound, KeyWalk, MaskKind,
         ScoreTransform,
     };
     use poot_tensor::DType;
@@ -814,7 +814,7 @@ mod tests {
             .equation(
                 OpKind::Attention(AttentionAttrs::new(1, 0.5, None)),
                 [q, k, v, mask]
-                    .map(|operand| poot_graph_ir::Operand::Value(operand.id()))
+                    .map(|operand| poot_graph_ir::Atom::Value(operand.id()))
                     .to_vec(),
             )
             .expect("stage the flash decode");
@@ -921,11 +921,11 @@ mod tests {
     fn every_request_family_has_a_field_that_changes_the_digest() {
         use poot_kernel_ir::{BinOp, Ty};
         use poot_kernelgen::{
-            CastSpec, ContractionSpec, Fold, FusedInput, FusedKernel, FusedScalarOp, FusedStep,
+            CastSpec, ContractionSpec, Fold, FusedInput, FusedKernel, FusedScalarOp, LaneStorage,
             LeafId, LeafTy, MatmulShapes, MovementOp, MovementSpec, PackedContraction,
             PackedKernelOp, PackedKernelSpec, PackedRequest, PointwiseForm, PointwiseSpec,
-            RopeSpec, RowKernel, RowOp, RowSpec, RowValue, ScanKernel, ScanSpec, Schedule, StepId,
-            Storage, TopKSpec, ViewOperand,
+            RopeKernelSpec, RowKernel, RowOp, RowSpec, RowValue, ScalarStep, ScanKernel, ScanSpec,
+            Schedule, StepId, TopKSpec, ViewOperand,
         };
         use poot_quant::format::WeightFormat;
 
@@ -936,7 +936,7 @@ mod tests {
         };
         let fused = |literal: f32| FusedKernel {
             leaf_tys: vec![LeafTy::F32; 1],
-            steps: vec![FusedStep {
+            steps: vec![ScalarStep {
                 op: FusedScalarOp::Binary(BinOp::Add),
                 inputs: vec![FusedInput::Leaf(LeafId::new(0)), FusedInput::Lit(literal)],
             }],
@@ -1012,7 +1012,7 @@ mod tests {
         };
         let transpose = |perm: Vec<usize>| {
             KernelRequest::Movement(MovementSpec::new(
-                Storage::Elements { carrier: Ty::F32 },
+                LaneStorage::Elements { carrier: Ty::F32 },
                 vec![2, 3],
                 MovementOp::Copy {
                     source: vec![3, 2],
@@ -1071,7 +1071,7 @@ mod tests {
         let cast =
             |numel: usize| KernelRequest::Cast(CastSpec::F32ToBf16 { numel }, Workgroup::Narrow);
         let rope = |rot: usize| {
-            KernelRequest::Rope(RopeSpec {
+            KernelRequest::Rope(RopeKernelSpec {
                 dt: Ty::F32,
                 x_shape: vec![1, 4],
                 cos_shape: vec![1, 2],
@@ -1143,8 +1143,8 @@ mod tests {
     fn literal_request(literal: f32) -> KernelRequest {
         use poot_kernel_ir::BinOp;
         use poot_kernelgen::{
-            Fold, FusedInput, FusedKernel, FusedScalarOp, FusedStep, LeafId, LeafTy, PointwiseForm,
-            PointwiseSpec, StepId, ViewOperand,
+            Fold, FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, PointwiseForm,
+            PointwiseSpec, ScalarStep, StepId, ViewOperand,
         };
         KernelRequest::Pointwise(PointwiseSpec {
             out_shape: vec![4],
@@ -1155,7 +1155,7 @@ mod tests {
             }],
             kernel: FusedKernel {
                 leaf_tys: vec![LeafTy::F32; 1],
-                steps: vec![FusedStep {
+                steps: vec![ScalarStep {
                     op: FusedScalarOp::Binary(BinOp::Add),
                     inputs: vec![FusedInput::Leaf(LeafId::new(0)), FusedInput::Lit(literal)],
                 }],

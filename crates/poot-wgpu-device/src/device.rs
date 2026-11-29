@@ -11,14 +11,14 @@
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, Device, DeviceTime, Dispatch, DispatchDeviceTime, FlushPolicy, LaunchKind,
+    Arg, Device, DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, LaunchKind,
     MeasuredDeviceTime,
 };
 use poot_graph_plan::Target;
 use poot_runtime_common::{BufferRole, DeviceIdentity};
 use poot_target::{Backend, BufferStorage, TargetId};
 use poot_wgpu_runtime::{
-    Binding, CachedDispatch, Context, ContextOptions, DeviceBuffer, RuntimeError,
+    CachedDispatch, WgpuBuffer, WgpuContext, WgpuContextOptions, WgpuError, WgpuKernelArg,
 };
 use std::num::NonZeroUsize;
 
@@ -38,9 +38,9 @@ enum Recorded {
     /// splits a long run into several `submit_cached` calls once either of its [`FlushPolicy`] bounds is hit.
     Dispatches(Vec<(CachedDispatch, u64)>),
     Copy {
-        src: DeviceBuffer,
+        src: WgpuBuffer,
         src_offset: u64,
-        dst: DeviceBuffer,
+        dst: WgpuBuffer,
     },
 }
 
@@ -49,11 +49,11 @@ pub struct WgpuRecording {
     items: Vec<Recorded>,
 }
 
-/// The wgpu [`Device`]: owns one [`Context`], buffers each step as a re-encode list of cached dispatches
+/// The wgpu [`Device`]: owns one [`WgpuContext`], buffers each step as a re-encode list of cached dispatches
 /// and submits it on `replay`. Single-threaded like the contract; see the module docs for the recording
 /// model.
 pub struct WgpuDevice {
-    ctx: Context,
+    ctx: WgpuContext,
     /// How a long run of dispatches is cut into submits; `None` on a device with no watchdog budget, whose
     /// stage is one submit. Derived from the context's caps once, at open.
     flush: Option<FlushPolicy>,
@@ -64,27 +64,25 @@ pub struct WgpuDevice {
 impl WgpuDevice {
     /// A device in counters-only mode: replays request no timestamps and [`Device::device_time`] is
     /// `Unknown`. Fails with the runtime's adapter or device-init error when no adapter can be opened.
-    pub fn new() -> Result<Self, RuntimeError> {
-        Self::new_with_options(ContextOptions::default())
+    pub fn new() -> Result<Self, WgpuError> {
+        Self::new_with_options(WgpuContextOptions::default())
     }
 
-    /// [`Self::new`] with explicit runtime [`ContextOptions`]: the bound on every wait for the device.
-    pub fn new_with_options(options: ContextOptions) -> Result<Self, RuntimeError> {
-        Self::from_context(Context::new_with_options(options)?)
+    /// [`Self::new`] with explicit runtime [`WgpuContextOptions`]: the bound on every wait for the device.
+    pub fn new_with_options(options: WgpuContextOptions) -> Result<Self, WgpuError> {
+        Self::from_context(WgpuContext::new_with_options(options)?)
     }
 
     /// Like [`Self::new`], but every replay requests per-dispatch timestamps (Card 552), so
     /// [`Device::device_time`] is `Measured` on an adapter with `TIMESTAMP_QUERY` (see
     /// [`Self::has_device_timestamps`]). `max_in_flight_queries` bounds the un-drained readback resources.
-    pub fn new_with_device_timing(
-        max_in_flight_queries: NonZeroUsize,
-    ) -> Result<Self, RuntimeError> {
-        Self::from_context(Context::new_with_device_timing(
+    pub fn new_with_device_timing(max_in_flight_queries: NonZeroUsize) -> Result<Self, WgpuError> {
+        Self::from_context(WgpuContext::new_with_device_timing(
             max_in_flight_queries.get(),
         )?)
     }
 
-    fn from_context(ctx: Context) -> Result<Self, RuntimeError> {
+    fn from_context(ctx: WgpuContext) -> Result<Self, WgpuError> {
         let flush = FlushPolicy::of(&ctx.device_caps());
         Ok(Self {
             ctx,
@@ -110,11 +108,11 @@ impl WgpuDevice {
     }
 
     /// Diagnostic counters of the underlying context (bind groups, pipelines, submits).
-    pub fn context(&self) -> &Context {
+    pub fn context(&self) -> &WgpuContext {
         &self.ctx
     }
 
-    fn submit(&self, item: &Recorded) -> Result<(), RuntimeError> {
+    fn submit(&self, item: &Recorded) -> Result<(), WgpuError> {
         match item {
             Recorded::Dispatches(dispatches) => self.submit_chunked(dispatches),
             Recorded::Copy {
@@ -134,11 +132,11 @@ impl WgpuDevice {
     /// issues as several real submits there, never one past-watchdog submission.
     ///
     /// Card 552: always the one `submit_cached` method - whether it requests per-dispatch
-    /// timestamps is `Context::device_timing`'s own decision, and the dispatch-index each chunk's
-    /// records start at is `Context`'s own running counter (reset once per step by
-    /// `Context::discard_device_timing`, called from `Self::begin_step` below), not a parameter this
+    /// timestamps is `WgpuContext::device_timing`'s own decision, and the dispatch-index each chunk's
+    /// records start at is `WgpuContext`'s own running counter (reset once per step by
+    /// `WgpuContext::discard_device_timing`, called from `Self::begin_step` below), not a parameter this
     /// loop threads through.
-    fn submit_chunked(&self, dispatches: &[(CachedDispatch, u64)]) -> Result<(), RuntimeError> {
+    fn submit_chunked(&self, dispatches: &[(CachedDispatch, u64)]) -> Result<(), WgpuError> {
         let Some(policy) = self.flush else {
             let refs: Vec<&CachedDispatch> = dispatches.iter().map(|(d, _)| d).collect();
             return self.ctx.submit_cached(&refs).map(drop);
@@ -164,7 +162,7 @@ impl WgpuDevice {
         Ok(())
     }
 
-    fn push(&mut self, item: Recorded) -> Result<(), RuntimeError> {
+    fn push(&mut self, item: Recorded) -> Result<(), WgpuError> {
         let items = self.open.as_mut().expect("dispatch outside begin/finish");
         match (items.last_mut(), item) {
             (Some(Recorded::Dispatches(run)), Recorded::Dispatches(mut more)) => {
@@ -177,10 +175,10 @@ impl WgpuDevice {
 }
 
 impl Device for WgpuDevice {
-    type Buffer = DeviceBuffer;
+    type Buffer = WgpuBuffer;
     type Kernel = WgpuKernel;
     type Recording = WgpuRecording;
-    type Error = RuntimeError;
+    type Error = WgpuError;
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         self.ctx.memory_topology()
@@ -217,15 +215,11 @@ impl Device for WgpuDevice {
         role: BufferRole,
         storage: BufferStorage,
         elems: usize,
-    ) -> Result<DeviceBuffer, RuntimeError> {
+    ) -> Result<WgpuBuffer, WgpuError> {
         self.ctx.alloc_storage(role, storage, elems)
     }
 
-    fn view(
-        &self,
-        buffer: &DeviceBuffer,
-        storage: BufferStorage,
-    ) -> Result<DeviceBuffer, RuntimeError> {
+    fn view(&self, buffer: &WgpuBuffer, storage: BufferStorage) -> Result<WgpuBuffer, WgpuError> {
         buffer.view(storage)
     }
 
@@ -233,18 +227,14 @@ impl Device for WgpuDevice {
         buffer.elem_count()
     }
 
-    fn load_kernel(
-        &mut self,
-        key: &str,
-        kernel: CompiledKernel,
-    ) -> Result<WgpuKernel, RuntimeError> {
+    fn load_kernel(&mut self, key: &str, kernel: CompiledKernel) -> Result<WgpuKernel, WgpuError> {
         Ok(WgpuKernel {
             key: key.to_string(),
             kernel,
         })
     }
 
-    fn begin(&mut self) -> Result<(), RuntimeError> {
+    fn begin(&mut self) -> Result<(), WgpuError> {
         // Always opens a recording (see the module doc): the
         // contract's own restriction to Replay is enforced at `Engine::add_entry`, not here.
         assert!(self.open.is_none(), "begin inside an open step");
@@ -252,31 +242,31 @@ impl Device for WgpuDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), RuntimeError> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), WgpuError> {
         // A thread-grid device: an AIE or NPU invocation has no grid to run, and its kernel was never loadable here.
         let (threads, workgroup) = match d.launch {
             LaunchKind::Grid { threads, workgroup } => (threads, workgroup),
             LaunchKind::Aie(invocation) => {
-                return Err(RuntimeError::WrongKernelTarget {
+                return Err(WgpuError::WrongKernelTarget {
                     actual: TargetId::Aie(invocation.target()),
                 });
             }
             LaunchKind::VpuGraph(invocation) => {
-                return Err(RuntimeError::WrongKernelTarget {
+                return Err(WgpuError::WrongKernelTarget {
                     actual: TargetId::Vpu(invocation.target()),
                 });
             }
         };
         // Card 547b: each argument's own logical element count from the plan, never the bound buffer's
         // capacity, and the byte offset the plan bound it at.
-        fn binding<'a>(a: &Arg<'a, WgpuDevice>) -> Binding<'a> {
-            Binding {
+        fn binding<'a>(a: &Arg<'a, WgpuDevice>) -> WgpuKernelArg<'a> {
+            WgpuKernelArg {
                 buffer: a.buffer,
                 offset: a.offset,
                 elems: a.elems,
             }
         }
-        let inputs: Vec<Binding<'_>> = d.inputs.iter().map(binding).collect();
+        let inputs: Vec<WgpuKernelArg<'_>> = d.inputs.iter().map(binding).collect();
         let cached = self.ctx.build_cached_dispatch(
             &d.kernel.key,
             &d.kernel.key,
@@ -291,10 +281,10 @@ impl Device for WgpuDevice {
 
     fn copy(
         &mut self,
-        src: &DeviceBuffer,
+        src: &WgpuBuffer,
         src_offset: u64,
-        dst: &DeviceBuffer,
-    ) -> Result<(), RuntimeError> {
+        dst: &WgpuBuffer,
+    ) -> Result<(), WgpuError> {
         // Refused at record time, like every device: a copy that does not fit never reaches a replay.
         self.ctx.copy_bytes(dst, src, src_offset)?;
         self.push(Recorded::Copy {
@@ -304,7 +294,7 @@ impl Device for WgpuDevice {
         })
     }
 
-    fn finish(&mut self) -> Result<WgpuRecording, RuntimeError> {
+    fn finish(&mut self) -> Result<WgpuRecording, WgpuError> {
         let items = self.open.take().expect("finish without begin");
         Ok(WgpuRecording { items })
     }
@@ -313,12 +303,12 @@ impl Device for WgpuDevice {
     /// step - one that failed after registering some but before `device_time()` ever drained it -
     /// before this step's replays register anything new. `Engine::step` calls this once per step,
     /// ahead of the first of its per-stage replays, which then accumulate into one step's timing.
-    fn begin_step(&mut self) -> Result<(), RuntimeError> {
+    fn begin_step(&mut self) -> Result<(), WgpuError> {
         self.ctx.discard_device_timing();
         Ok(())
     }
 
-    fn replay(&mut self, recording: &WgpuRecording) -> Result<(), RuntimeError> {
+    fn replay(&mut self, recording: &WgpuRecording) -> Result<(), WgpuError> {
         recording
             .items
             .iter()
@@ -327,19 +317,19 @@ impl Device for WgpuDevice {
 
     fn write_with(
         &mut self,
-        dst: &DeviceBuffer,
+        dst: &WgpuBuffer,
         offset: usize,
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), WgpuError> {
         self.ctx.write_with(dst, offset, len, fill)
     }
 
-    fn read(&mut self, src: &DeviceBuffer, out: &mut [u8]) -> Result<(), RuntimeError> {
+    fn read(&mut self, src: &WgpuBuffer, out: &mut [u8]) -> Result<(), WgpuError> {
         self.ctx.read_bytes(src, out)
     }
 
-    fn synchronize(&mut self) -> Result<(), RuntimeError> {
+    fn synchronize(&mut self) -> Result<(), WgpuError> {
         self.ctx.flush_faults_and_wait()
     }
 
@@ -362,7 +352,7 @@ impl Device for WgpuDevice {
         }
     }
 
-    fn abort(&mut self) -> Result<(), RuntimeError> {
+    fn abort(&mut self) -> Result<(), WgpuError> {
         // Recording never touches the device (see the module doc); an eager walk's already-submitted
         // dispatches cannot be undone, but wgpu raises no device-level "unrecoverable" signal at this
         // granularity, so dropping the attempted recording's buffered metadata is always a safe,
@@ -377,9 +367,9 @@ impl Device for WgpuDevice {
         Ok(())
     }
 
-    fn classify_fault(&self, error: &RuntimeError) -> Option<(String, u32)> {
+    fn classify_fault(&self, error: &WgpuError) -> Option<(String, u32)> {
         match error {
-            RuntimeError::KernelAssertFailed { kernel, code } => Some((kernel.clone(), *code)),
+            WgpuError::KernelAssertFailed { kernel, code } => Some((kernel.clone(), *code)),
             _ => None,
         }
     }

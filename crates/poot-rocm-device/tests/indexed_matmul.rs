@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_executor::{Device, Engine};
-use poot_graph_ir::op::BinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
 use poot_graph_ir::{Builder, Graph, Storage, TensorType, ValueId};
 use poot_rocm_device::device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
@@ -114,7 +114,7 @@ fn program(ids: &[i32], gate: Option<Vec<f32>>) -> Program {
         let gate_t = b.constant("gate", TensorType::f32(vec![m])).unwrap();
         inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
         let column = b.reshape(gate_t, vec![m, 1]).unwrap();
-        out = b.binary(BinOp::Mul, out, column).unwrap();
+        out = b.binary(ElementwiseBinOp::Mul, out, column).unwrap();
     }
     Program {
         graph: b.finish(out).unwrap(),
@@ -165,7 +165,11 @@ fn checkpoint_program_gated(ids: &[i32], gate: Option<Vec<f32>>) -> Program {
         let gate_t = b.constant("gate", TensorType::f32(vec![m])).unwrap();
         inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
         out = b
-            .binary(BinOp::Mul, out, b.reshape(gate_t, vec![m, 1]).unwrap())
+            .binary(
+                ElementwiseBinOp::Mul,
+                out,
+                b.reshape(gate_t, vec![m, 1]).unwrap(),
+            )
             .unwrap();
     }
     Program {
@@ -384,7 +388,11 @@ fn bf16_program(ids: &[i32], checkpoint_order: bool, gate: Option<Vec<f32>>) -> 
         let gate_t = b.constant("gate", TensorType::f32(vec![m])).unwrap();
         inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
         out = b
-            .binary(BinOp::Mul, out, b.reshape(gate_t, vec![m, 1]).unwrap())
+            .binary(
+                ElementwiseBinOp::Mul,
+                out,
+                b.reshape(gate_t, vec![m, 1]).unwrap(),
+            )
             .unwrap();
     }
     Program {

@@ -58,7 +58,8 @@ pub(crate) fn attention_reference_keys(
         sinks,
         positions,
     } = extras;
-    use poot_kernelgen::{KeyLayout, MaskKind, ScoreTransform};
+    use poot_graph_ir::KeyLayout;
+    use poot_kernelgen::{MaskKind, ScoreTransform};
     let (hq, lq, lk, dk, dv) = (spec.hq, spec.lq, spec.lk, spec.dk, spec.dv);
     let hkv = hq / spec.n_rep;
     let shared_dim = match spec.key {
@@ -87,6 +88,7 @@ pub(crate) fn attention_reference_keys(
             // Row `t` of this head's keys and of its values: the dense plane, or the pool row of its slot.
             let key_at = |t: usize| match (read, spec.key) {
                 (Some(read), KeyLayout::Paged { block }) => {
+                    let block = block.get();
                     let first = read[b * (lk / block) + t / block] as usize * block;
                     (first + t % block) * hkv + kv_head
                 }

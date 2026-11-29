@@ -20,7 +20,7 @@ const EXPECTED_OPS: Record<string, string[]> = {
 
 // The variants of poot-graph-ir's `OpKind`, read from the source, so an op added to the IR cannot go unlisted.
 function opKindVariants(): string[] {
-  const source = readFileSync(join(import.meta.dir, "../../../../crates/poot-graph-ir/src/op.rs"), "utf8");
+  const source = readFileSync(join(import.meta.dir, "../../../../crates/poot-graph-ir/src/op/kind.rs"), "utf8");
   const start = source.indexOf("pub enum OpKind {");
   const end = source.indexOf("\n}\n", start);
   return [...source.slice(start, end).matchAll(/^    ([A-Z][A-Za-z0-9]*)/gm)].map((m) => m[1]);

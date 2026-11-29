@@ -4,14 +4,14 @@
 
 use std::collections::BTreeSet;
 
-use poot_quant::format::{FieldEncoding, OperandRole, Storage, WeightFormat};
+use poot_quant::format::{FieldEncoding, OperandRole, OperandStorage, WeightFormat};
 use poot_quant::test_support::formats::GGUF_FORMATS;
 use poot_quant::test_support::packed::every_field_blocks;
 
 /// The quantized GGUF formats: every listed block format with a `Scale` operand (the dense dtypes have none).
 fn quantized_formats() -> impl Iterator<Item = WeightFormat> {
     GGUF_FORMATS.into_iter().filter(|format| {
-        matches!(format.descriptor().storage, Storage::Blocks(layout)
+        matches!(format.descriptor().storage, OperandStorage::Blocks(layout)
             if layout.field(OperandRole::Scale).is_some())
     })
 }
@@ -63,7 +63,7 @@ fn read_field(block: &[u8], field: &poot_quant::format::Field, index: u32) -> u3
 #[test]
 fn the_fixture_reaches_every_value_of_every_field() {
     for format in GGUF_FORMATS {
-        let Storage::Blocks(layout) = format.descriptor().storage else {
+        let OperandStorage::Blocks(layout) = format.descriptor().storage else {
             panic!("{format:?} is listed as a GGUF block format");
         };
         if layout.field(OperandRole::Scale).is_none() {

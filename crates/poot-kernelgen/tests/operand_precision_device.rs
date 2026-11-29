@@ -10,15 +10,15 @@ use poot_eval::round_to_fragment;
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_kernelgen as kg;
 use poot_target::{Backend, BufferStorage};
-use poot_wgpu_runtime::{Context, KernelBuffer};
+use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
 /// One `K = 16` staging round: a probe row `[x, 0, ..]` fills it, so no tail slot is masked.
 const STAGE: usize = 16;
 
-fn ctx() -> Option<Context> {
+fn ctx() -> Option<WgpuContext> {
     poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        WgpuContext::new(),
     )
 }
 
@@ -54,7 +54,7 @@ fn probes() -> Vec<f32> {
 
 /// `precision` staged by the register-tiled GEMM on wgpu: `out[i] = narrow(x_i) * 1` for the probe rows `[x, 0, ..]`
 /// against the weight row `[1, 0, ..]`.
-fn staged_on_wgpu(ctx: &Context, precision: OperandPrecision, probes: &[f32]) -> Vec<f32> {
+fn staged_on_wgpu(ctx: &WgpuContext, precision: OperandPrecision, probes: &[f32]) -> Vec<f32> {
     let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
     let m = probes.len();
     let schedule = kg::RegisterTiling::choose(
@@ -102,7 +102,7 @@ fn staged_on_wgpu(ctx: &Context, precision: OperandPrecision, probes: &[f32]) ->
         .join("poot-kernelgen-test")
         .join("operand_precision_device");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, "staged", poot_codegen::Target::SpirvVulkan);
+    let out = poot_codegen::artifact_path(&dir, "staged", poot_codegen::CodegenTarget::SpirvVulkan);
     let artifact = compile_kernel(&generated.body, Backend::SpirvVulkan, &out).expect("compile");
     let kernel = poot_codegen::kernel_handle(&generated.body, &artifact).unwrap();
 

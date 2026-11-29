@@ -29,6 +29,7 @@ poot-runtime-common.workspace = true
 poot-profile.workspace = true
 bytemuck.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 # This crate's own `tests/*.rs` binaries read the gated counters through this self edge (ADR-0113).
@@ -40,6 +41,8 @@ poot-quant = { workspace = true, features = ["test-support"] }
 poot-weights = { workspace = true, features = ["test-support"] }
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 poot-codegen = { workspace = true, features = ["test-support"] }
+# The row that reads the log of a failed `Device::abort`.
+tracing-subscriber.workspace = true
 # SC-024's two-distinct-bodies-same-display-key fixture: ready-made Body constructors, nothing else.
 poot-test-util.workspace = true
 

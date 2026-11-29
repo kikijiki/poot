@@ -764,9 +764,10 @@ pub(super) fn tiled_body(
         KeyLayout::Single | KeyLayout::Paged { .. } => None,
     };
     let read = match key {
-        KeyLayout::Paged { block } => {
-            Some((next_param(ld(slice_dtype(Ty::I32, false), false)), block))
-        }
+        KeyLayout::Paged { block } => Some((
+            next_param(ld(slice_dtype(Ty::I32, false), false)),
+            block.get(),
+        )),
         KeyLayout::Single | KeyLayout::Split { .. } => None,
     };
     let len = match bound {

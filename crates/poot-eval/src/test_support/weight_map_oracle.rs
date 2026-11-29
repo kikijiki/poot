@@ -40,7 +40,7 @@ pub fn eval_mapped(
         let meta = g.meta(id);
         let value: Value = match meta.storage {
             Storage::State => continue,
-            Storage::Computed(c) => c.tensor().into(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact").into(),
             Storage::Slot(_) => {
                 let key = meta.slot_key().expect("a builder slot has a key");
                 let (_, tensor) = slots
@@ -161,7 +161,7 @@ pub fn oracle_for<'a>(
                         .or_insert_with(|| zero_state(&meta.aval))
                         .clone(),
                 ),
-                Storage::Computed(c) => Value::from(c.tensor()),
+                Storage::Computed(c) => Value::from(c.tensor().expect("a typed constant is exact")),
                 Storage::Slot(_) => {
                     let key = meta.slot_key().unwrap();
                     let v = step.iter().find(|v| &v.key == key).unwrap();

@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use super::FAMILY;
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::dsa::PooledDsaParams;
 use crate::components::ffn::Glu;
 use crate::components::kda::KdaParams;
@@ -129,8 +129,8 @@ impl Glm53Config {
         };
         let fields = Fields::new(&raw, FAMILY);
         let param = |e: ParamError| e.for_family(FAMILY);
-        let count = |key: &'static str| fields.count(Field::hf(key), None);
-        let float = |key: &'static str, default: f32| fields.float(Field::hf(key), default);
+        let count = |key: &'static str| fields.count(ConfigField::hf(key), None);
+        let float = |key: &'static str, default: f32| fields.float(ConfigField::hf(key), default);
 
         // What the tracer does not implement is refused by name, not assumed.
         let require = |key: &'static str, accepted: &[&str]| -> Result<(), ModelError> {
@@ -150,7 +150,7 @@ impl Glm53Config {
             ("attention_bias", false),
         ] {
             if fields
-                .opt_bool(Field::hf(key))?
+                .opt_bool(ConfigField::hf(key))?
                 .is_some_and(|v| v != supported)
             {
                 return Err(fields.error(key, ConfigReason::Unsupported));
@@ -172,7 +172,7 @@ impl Glm53Config {
 
         let kinds = layer_kinds(&fields, &text, layers)?;
         let mtp_count = fields
-            .opt_u64(Field::hf("num_nextn_predict_layers"))?
+            .opt_u64(ConfigField::hf("num_nextn_predict_layers"))?
             .map_or(Ok(0), |n| {
                 usize::try_from(n)
                     .map_err(|_| fields.error("num_nextn_predict_layers", ConfigReason::WrongType))
@@ -224,7 +224,7 @@ impl Glm53Config {
         let dsa = has(Mixer::Dsa)
             .then(|| -> Result<PooledDsaParams, ModelError> {
                 if fields
-                    .opt_u64(Field::hf("qk_rope_head_dim"))?
+                    .opt_u64(ConfigField::hf("qk_rope_head_dim"))?
                     .is_some_and(|d| d != 0)
                 {
                     return Err(fields.error("qk_rope_head_dim", ConfigReason::Unsupported));
@@ -268,11 +268,11 @@ impl Glm53Config {
             .transpose()?;
         let moe = has_ffn(Ffn::Sparse)
             .then(|| -> Result<MoeParams, ModelError> {
-                let renormalize = fields.flag(Field::hf("norm_topk_prob"), true)?;
+                let renormalize = fields.flag(ConfigField::hf("norm_topk_prob"), true)?;
                 let inter = count("moe_intermediate_size")?;
-                let shared = fields.count(Field::hf("n_shared_experts"), Some(1))?;
-                let groups = fields.count(Field::hf("n_group"), Some(1))?;
-                let keep = fields.count(Field::hf("topk_group"), Some(1))?;
+                let shared = fields.count(ConfigField::hf("n_shared_experts"), Some(1))?;
+                let groups = fields.count(ConfigField::hf("n_group"), Some(1))?;
+                let keep = fields.count(ConfigField::hf("topk_group"), Some(1))?;
                 let mut params = MoeParams::new(
                     FAMILY,
                     width,
@@ -301,7 +301,7 @@ impl Glm53Config {
             max_positions,
             layers: kinds,
             mtp,
-            tied_head: fields.flag(Field::hf("tie_word_embeddings"), false)?,
+            tied_head: fields.flag(ConfigField::hf("tie_word_embeddings"), false)?,
             norm,
             mhc,
             kda,
@@ -347,7 +347,7 @@ fn layer_kinds(
         .ok_or(fields.error("layer_types", ConfigReason::Missing))?;
     let ffns = layer_strings(fields, text, "mlp_layer_types", layers)?;
     let dense_leading = fields
-        .opt_u64(Field::hf("first_k_dense_replace"))?
+        .opt_u64(ConfigField::hf("first_k_dense_replace"))?
         .map_or(Ok(0), |n| {
             usize::try_from(n)
                 .ok()

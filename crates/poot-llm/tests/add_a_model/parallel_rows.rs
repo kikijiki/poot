@@ -18,8 +18,8 @@ use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, WeightFormats, bind_packed_weights, compile,
 };
 use poot_llm::driver::{
-    BackendChoice, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions, ModelHandle,
-    open_executor,
+    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, LoadOptions,
+    ModelHandle, open_executor,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::{Model, StepSpec};
@@ -172,7 +172,7 @@ fn the_driver_prepares_and_generates_the_parallel_family_with_no_family_branch()
     let options: DriverOptions = driver_options(4, 64);
     let mut driver = Driver::new(Arc::new(load(&dir)), Box::new(executor), options)
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let generation = driver
         .generate(request(), &mut |_: u32, _: &str| {
             GenerationControl::Continue(())
@@ -200,7 +200,7 @@ fn assert_generate_matches_the_oracle(choice: BackendChoice, backend: DeviceBack
     assert_eq!(oracle, PINNED);
     let mut driver = Driver::new(Arc::new(load(&dir)), executor, driver_options(8, 64))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     assert_runs_the_oracles_program(&driver);
     let generation = driver
         .generate(request(), &mut |_: u32, _: &str| {

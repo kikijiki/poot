@@ -32,14 +32,14 @@ use poot_quant::weights::WeightStore;
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightMap, WeightRole};
 
 use crate::components::attention::AttentionParams;
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::ffn::Gelu;
 use crate::components::norm::{NormKind, NormParams};
 use crate::components::rope::RopeParams;
 use crate::components::standard::{LayerParams, StackParams};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::GGUF_BLOOM;
-use crate::names::{FusedDims, NameRow, Presence, Source, family_weights_fused};
+use crate::names::{FusedDims, NameRow, Presence, TensorSource, family_weights_fused};
 use crate::registry::{ConfigSource, FamilyEntry, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 use std::sync::Arc;
@@ -66,32 +66,32 @@ macro_rules! hf_rows {
         &[
             NameRow {
                 role: WeightRole::Embed,
-                source: Source::Tensor(concat!($p, "word_embeddings.weight")),
+                source: TensorSource::Tensor(concat!($p, "word_embeddings.weight")),
                 presence: Presence::Required,
             },
             NameRow {
                 role: WeightRole::EmbedNorm,
-                source: Source::Tensor(concat!($p, "word_embeddings_layernorm.weight")),
+                source: TensorSource::Tensor(concat!($p, "word_embeddings_layernorm.weight")),
                 presence: Presence::Required,
             },
             NameRow {
                 role: WeightRole::EmbedNormBias,
-                source: Source::Tensor(concat!($p, "word_embeddings_layernorm.bias")),
+                source: TensorSource::Tensor(concat!($p, "word_embeddings_layernorm.bias")),
                 presence: Presence::Required,
             },
             NameRow {
                 role: WeightRole::FinalNorm,
-                source: Source::Tensor(concat!($p, "ln_f.weight")),
+                source: TensorSource::Tensor(concat!($p, "ln_f.weight")),
                 presence: Presence::Required,
             },
             NameRow {
                 role: WeightRole::FinalNormBias,
-                source: Source::Tensor(concat!($p, "ln_f.bias")),
+                source: TensorSource::Tensor(concat!($p, "ln_f.bias")),
                 presence: Presence::Required,
             },
             NameRow {
                 role: WeightRole::Head,
-                source: Source::Linear("lm_head"),
+                source: TensorSource::Linear("lm_head"),
                 presence: Presence::TiedTo(WeightRole::Embed),
             },
             linear_row(
@@ -164,7 +164,7 @@ const HF_ROWS_BARE: &[NameRow] = hf_rows!("");
 const fn linear_row(role: WeightRole, prefix: &'static str, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear { prefix, stem },
+        source: TensorSource::LayerLinear { prefix, stem },
         presence: Presence::Required,
     }
 }
@@ -172,7 +172,7 @@ const fn linear_row(role: WeightRole, prefix: &'static str, stem: &'static str) 
 const fn tensor_row(role: WeightRole, prefix: &'static str, suffix: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor { prefix, suffix },
+        source: TensorSource::LayerTensor { prefix, suffix },
         presence: Presence::Required,
     }
 }
@@ -183,7 +183,7 @@ const HEADS_HF: [&str; 2] = ["n_head", "num_attention_heads"];
 const LAYERS_HF: [&str; 2] = ["n_layer", "num_hidden_layers"];
 
 /// The field of `aliases` an HF config sets (the first alias when none is set).
-fn hf_alias(fields: &Fields<'_>, aliases: [&'static str; 2], gguf: &'static str) -> Field {
+fn hf_alias(fields: &Fields<'_>, aliases: [&'static str; 2], gguf: &'static str) -> ConfigField {
     let set = |key: &str| match fields.raw() {
         RawConfig::HfJson { config, .. } => config.get(key).is_some_and(|v| !v.is_null()),
         RawConfig::Gguf(_) => false,
@@ -193,12 +193,13 @@ fn hf_alias(fields: &Fields<'_>, aliases: [&'static str; 2], gguf: &'static str)
     } else {
         aliases[1]
     };
-    Field::new(hf, gguf)
+    ConfigField::new(hf, gguf)
 }
 
-const EPS: Field = Field::new("layer_norm_epsilon", "bloom.attention.layer_norm_epsilon");
-const MAX_POSITIONS: Field = Field::new("seq_length", "bloom.context_length");
-const FFN: Field = Field::new("", "bloom.feed_forward_length");
+const EPS: ConfigField =
+    ConfigField::new("layer_norm_epsilon", "bloom.attention.layer_norm_epsilon");
+const MAX_POSITIONS: ConfigField = ConfigField::new("seq_length", "bloom.context_length");
+const FFN: ConfigField = ConfigField::new("", "bloom.feed_forward_length");
 
 /// bloom's typed config: every value checked once, here, so tracing cannot fail on it.
 pub(crate) struct Bloom;

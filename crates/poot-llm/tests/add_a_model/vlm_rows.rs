@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use poot_executor::{Engine, Executor};
 use poot_llm::driver::error::DriverError;
-use poot_llm::driver::{Driver, DriverOptions, GenerateRequest, Layout, LoadOptions, ModelHandle};
+use poot_llm::driver::{
+    AdmittedKvLayout, Driver, DriverOptions, GenerateRequest, LoadOptions, ModelHandle,
+};
 use poot_llm::{FrontEndSession, GenerationControl, Sampler};
 use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Image, Media, TowerId};
 use poot_models::registry::Registry;
@@ -143,7 +145,7 @@ fn the_lowered_images_tags_are_what_the_driver_binds() {
     };
     let mut driver = Driver::new(handle, Box::new(executor), driver_options(6, 64))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let generation = driver
         .generate_with_inputs(
             GenerateRequest {

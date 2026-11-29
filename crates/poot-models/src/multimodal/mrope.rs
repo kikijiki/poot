@@ -7,7 +7,7 @@
 //! timing, or inspect vision embeddings.
 
 use crate::architectures::qwen2::model::VL_FAMILY;
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::model::{ConfigReason, ModelError};
 use crate::registry::RawConfig;
 
@@ -129,15 +129,15 @@ impl MropeConfigMetadata {
     /// The marker ids and temporal token rate of the checkpoint `raw` describes.
     pub(crate) fn from_raw(raw: &RawConfig<'_>) -> Result<Self, MropeConfigMetadataError> {
         let fields = Fields::new(raw, VL_FAMILY);
-        let id = |field: Field| {
+        let id = |field: ConfigField| {
             fields
                 .token(field)?
                 .ok_or_else(|| fields.error(field.hf, ConfigReason::Missing))
         };
         let special_token_ids = MropeSpecialTokenIds::try_new(
-            id(Field::hf("vision_start_token_id"))?,
-            id(Field::hf("image_token_id"))?,
-            id(Field::hf("video_token_id"))?,
+            id(ConfigField::hf("vision_start_token_id"))?,
+            id(ConfigField::hf("image_token_id"))?,
+            id(ConfigField::hf("video_token_id"))?,
         )?;
         let rate = match raw {
             RawConfig::HfJson { config, .. } => config

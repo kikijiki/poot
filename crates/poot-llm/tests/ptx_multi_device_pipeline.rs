@@ -16,10 +16,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use poot_executor::{
-    Collectives, Coordinator, CoordinatorCounters, Device, DeviceTime, Dispatch, Engine, ExecError,
-    Executor, NativeCounters, NoSync, SupportBound,
+    Collectives, Coordinator, CoordinatorCounters, Device, DeviceDispatch, DeviceTime, Engine,
+    ExecError, Executor, NativeCounters, NoSync, SupportBound,
 };
-use poot_executor_parity::token_step::{Step, decode_steps};
+use poot_executor_parity::token_step::{TokenStep, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{IndexRange, Slot};
 use poot_graph_plan::test_support::compile_single;
@@ -45,7 +45,7 @@ const CAPACITY: usize = 32;
 
 /// Token-by-token decode of `ids` from position 0, refusing a run that would leave the traced
 /// capacity (a position past it is rejected at bind, and the row would test the rejection).
-fn decode(ids: &[i32]) -> Vec<Step> {
+fn decode(ids: &[i32]) -> Vec<TokenStep> {
     assert!(
         ids.len() <= CAPACITY,
         "{} steps exceed the traced capacity {CAPACITY}",
@@ -109,6 +109,7 @@ fn targets(first: Target, second: Target) -> TargetSet {
         ),
     ])
     .unwrap()
+    .with_peer_copies()
 }
 
 /// `model`'s decode logits for `steps` on one device, all stages of `placement` on device 0, and the numerics
@@ -116,7 +117,7 @@ fn targets(first: Target, second: Target) -> TargetSet {
 fn single_device(
     device: PtxDevice,
     mapped: &MappedModel,
-    steps: &[Step],
+    steps: &[TokenStep],
     after_layers: &[usize],
 ) -> (Vec<Vec<f32>>, Tier2Class) {
     let target = device.target();
@@ -167,7 +168,7 @@ struct Pipelined<D: Collectives> {
 fn pipelined<D: Collectives>(
     devices: Vec<(DeviceId, D)>,
     mapped: &MappedModel,
-    steps: &[Step],
+    steps: &[TokenStep],
     after_layers: &[usize],
     placement: &[u32],
 ) -> Pipelined<D> {
@@ -177,7 +178,8 @@ fn pipelined<D: Collectives>(
             .map(|(id, device)| (*id, device.target(), device.memory_topology()))
             .collect(),
     )
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let mut coordinator = Coordinator::new(devices).unwrap();
     let exe = coordinator
         .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
@@ -418,7 +420,7 @@ fn rank_zero_to_rank_one_to_rank_zero_never_consumes_a_prior_generation_on_ptx()
         );
     }
     let counters = coordinator.counters();
-    assert_eq!(counters.steps, 24);
+    assert_eq!(coordinator.stats().timing.cumulative(entry.raw()).steps, 24);
     for (before, after) in prepared.devices.iter().zip(&counters.devices) {
         assert_eq!(
             (
@@ -527,7 +529,7 @@ impl Device for FailingFinish {
         self.inner.begin()
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), PtxGpuError> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), PtxGpuError> {
         let inputs: Vec<poot_executor::Arg<'_, PtxDevice>> = d
             .inputs
             .iter()
@@ -537,7 +539,7 @@ impl Device for FailingFinish {
                 elems: arg.elems,
             })
             .collect();
-        self.inner.dispatch(Dispatch {
+        self.inner.dispatch(DeviceDispatch {
             kernel: d.kernel,
             inputs: &inputs,
             output: poot_executor::Arg {

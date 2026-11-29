@@ -7,7 +7,7 @@
 
 use crate::passes::{CutSite, StageAssignment, split_stages};
 use poot_graph_ir::{
-    BinOp, Builder, Graph, IndexRange, Slot, StateRole, TensorType,
+    Builder, ElementwiseBinOp, Graph, IndexRange, Slot, StateRole, TensorType,
     ops::{attention_masked, causal_mask_from_pos, rmsnorm, silu},
 };
 use poot_tensor::DType;
@@ -129,17 +129,19 @@ pub(crate) fn layered_decode(layers: usize) -> Graph {
         let o = b
             .matmul(attended, weight("wo", vec![HIDDEN, HIDDEN]))
             .unwrap();
-        x = b.binary(BinOp::Add, x, o).unwrap();
+        x = b.binary(ElementwiseBinOp::Add, x, o).unwrap();
 
         let mlp_norm = weight("mlp_norm", vec![HIDDEN]);
         let h = rmsnorm(&b, x, mlp_norm, 1e-6).unwrap();
         let gate = b.matmul(h, weight("gate", vec![HIDDEN, INTER])).unwrap();
         let up = b.matmul(h, weight("up", vec![HIDDEN, INTER])).unwrap();
-        let gated = b.binary(BinOp::Mul, silu(&b, gate).unwrap(), up).unwrap();
+        let gated = b
+            .binary(ElementwiseBinOp::Mul, silu(&b, gate).unwrap(), up)
+            .unwrap();
         let down = b
             .matmul(gated, weight("down", vec![INTER, HIDDEN]))
             .unwrap();
-        x = b.binary(BinOp::Add, x, down).unwrap();
+        x = b.binary(ElementwiseBinOp::Add, x, down).unwrap();
     }
     let final_norm = b
         .constant("final_norm", TensorType::f32(vec![HIDDEN]))

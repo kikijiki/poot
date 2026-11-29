@@ -5,7 +5,7 @@
 //! Everything a request asks of its sampler runs in that suffix (POOT-1268): the draw, the penalties and
 //! logit bias read from a per-sequence history kept on the device, a guided-decoding mask, and top-n
 //! logprobs. [`with_head`] appends the suffix via `Builder::resume` + `sample_head`
-//! (`poot_blocks::sampling`); [`Head`] names which suffix (if any) a compiled decode entry carries;
+//! (`poot_blocks::sampling`); [`EntrySuffix`] names which suffix (if any) a compiled decode entry carries;
 //! [`need_of`] and [`narrowest`] pick, from a step's rows, the prepared head that covers all of them;
 //! [`DrawRow`] derives one device row's seed, knobs and top-k from a [`Sampler`]'s knobs; [`read_pick`]
 //! turns the suffix's readback into a token (and its logprobs) or Card 601's typed fault. The host draw is
@@ -27,21 +27,21 @@ use crate::core::sampler::{Sampler, SamplerFault, TokenLogprob};
 /// or the VLM caption path - never a sampling suffix. `Sample(spec)` is [`with_head`]'s appended
 /// suffix, read back through [`read_pick`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Head {
+pub enum EntrySuffix {
     /// The raw logits graph, with no sampling suffix.
     Logits,
     /// The graph with the sampling suffix of this spec appended.
     Sample(SampleSpec),
 }
 
-impl Head {
+impl EntrySuffix {
     /// The suffix of a greedy request: the on-device argmax.
-    pub const GREEDY: Head = Head::Sample(SampleSpec::draw(SampleRule::Greedy));
+    pub const GREEDY: EntrySuffix = EntrySuffix::Sample(SampleSpec::draw(SampleRule::Greedy));
 
     /// The narrowest head that serves `sampler`'s request exactly.
     #[must_use]
-    pub fn serving(sampler: &Sampler) -> Head {
-        Head::Sample(need_of(sampler))
+    pub fn serving(sampler: &Sampler) -> EntrySuffix {
+        EntrySuffix::Sample(need_of(sampler))
     }
 }
 
@@ -66,17 +66,17 @@ fn pool_rows(shape: StepShape) -> NonZeroUsize {
 /// step carries into the next step's token slot.
 pub(crate) fn with_head(
     g: Graph,
-    head: Head,
+    head: EntrySuffix,
     shape: StepShape,
     limits: TraceLimits,
 ) -> Result<HeadGraph, BuilderError> {
     match head {
-        Head::Logits => Ok(HeadGraph {
+        EntrySuffix::Logits => Ok(HeadGraph {
             graph: g,
             late: None,
             picked: None,
         }),
-        Head::Sample(spec) => {
+        EntrySuffix::Sample(spec) => {
             let Resumed { builder, outputs } = Builder::resume(g, limits)?;
             let pool = (spec.adjust != Adjust::None).then(|| pool_rows(shape));
             let raw = outputs.result;

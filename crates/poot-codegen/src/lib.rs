@@ -1,11 +1,11 @@
 //! poot-codegen: lower a [`poot_kernel_ir::Body`] to target code. The body is emitted as target-shaped
 //! textual LLVM IR, then the selected toolchain produces SPIR-V for wgpu/raw Vulkan, PTX for NVIDIA,
-//! HSACO for AMDGPU/ROCm, or an AIE core object for AMD XDNA2. [`Target`] names all four paths; individual
+//! HSACO for AMDGPU/ROCm, or an AIE core object for AMD XDNA2. [`CodegenTarget`] names all four paths; individual
 //! IR operations can have narrower target support.
 //!
 //! # The NPU paths
 //!
-//! The AIE core is a [`Target`] like the GPU ones: a sequential body compiled by Peano to a core object. The
+//! The AIE core is a [`CodegenTarget`] like the GPU ones: a sequential body compiled by Peano to a core object. The
 //! recipe that places such cores on tiles, the IRON link that makes one loadable artifact and everything
 //! about the Intel NPU's vendor graphs are the NPU's (`poot-npu`, `poot-npu-artifacts`): [`KernelCode`] only
 //! carries their artifact types as the payload of its `Aie` and `Vpu` variants.
@@ -57,7 +57,7 @@ pub use spirv_postprocess::NoContractionError;
 
 /// A codegen backend target.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Target {
+pub enum CodegenTarget {
     /// SPIR-V for Vulkan/wgpu (triple `spirv-unknown-vulkan1.3-compute`, carried in the IR text).
     SpirvVulkan,
     /// PTX for NVIDIA/cudarc (triple `nvptx64-nvidia-cuda`).
@@ -75,20 +75,20 @@ pub enum Target {
     ///
     /// Carries an [`AmdArch`] descriptor (gfx code + wavefront + tensor-core family, defined in
     /// `poot-target`, card 522 review) so codegen follows the detected device (spec 120). The payload is
-    /// `Copy`, so `Target` stays `Copy`.
+    /// `Copy`, so `CodegenTarget` stays `Copy`.
     AmdGcn(AmdArch),
 }
 
 /// What this target's codegen can lower today, a query the planner reads instead of restating a
 /// per-backend match by hand (card 522, R468-014, R469-022).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Capability {
+pub struct CodegenSupport {
     /// A strided (non-row-major) value operand can be read directly by a kernel body, with no
     /// materialize copy first (spec 132's `compute_views`). The AIE core has no view-capable kernel
     /// bodies today (R469-022): strided reads there still materialize. NVPTX's kernel bodies for every
     /// layout-reading op kind (`operand_demand` in `poot-graph-plan/src/planner.rs`) are the same backend-neutral
     /// `poot-kernelgen` bodies wgpu/ROCm already read strided operands through, compiled for
-    /// `Target::Nvptx` like any other kernel; `false` here just meant PTX paid an extra materialize copy
+    /// `CodegenTarget::Nvptx` like any other kernel; `false` here just meant PTX paid an extra materialize copy
     /// for no codegen reason (R-546-9, card 549).
     pub strided_views: bool,
     /// A kernel body may read one buffer param both with [`poot_kernel_ir::Rvalue::VectorLoad`] (into a `Ty::Vec`,
@@ -115,29 +115,29 @@ pub struct Capability {
     pub subgroup_shuffle: bool,
 }
 
-/// The capability query for `target`. See [`Capability`]'s fields for what each one means and why it
+/// The capability query for `target`. See [`CodegenSupport`]'s fields for what each one means and why it
 /// differs by target.
-pub fn capability(target: Target) -> Capability {
+pub fn capability(target: CodegenTarget) -> CodegenSupport {
     match target {
-        Target::SpirvVulkan => Capability {
+        CodegenTarget::SpirvVulkan => CodegenSupport {
             strided_views: true,
             mixed_vector_reads: false,
             narrow_index: false,
             subgroup_shuffle: true,
         },
-        Target::AmdGcn(_) => Capability {
+        CodegenTarget::AmdGcn(_) => CodegenSupport {
             strided_views: true,
             mixed_vector_reads: false,
             narrow_index: false,
             subgroup_shuffle: true,
         },
-        Target::Nvptx => Capability {
+        CodegenTarget::Nvptx => CodegenSupport {
             strided_views: true,
             mixed_vector_reads: true,
             narrow_index: true,
             subgroup_shuffle: true,
         },
-        Target::AieCore => Capability {
+        CodegenTarget::AieCore => CodegenSupport {
             strided_views: false,
             mixed_vector_reads: false,
             narrow_index: false,
@@ -146,16 +146,16 @@ pub fn capability(target: Target) -> Capability {
     }
 }
 
-impl Target {
+impl CodegenTarget {
     /// The `llc` arguments for this target (the triple for SPIR-V is carried in the IR `target triple`).
     pub fn llc_args(&self) -> Vec<String> {
         match self {
             // sm_80 (Ampere): bf16 tensor cores (wmma m16n16k16 bf16) need sm_80+ (spec 025). The driver
             // JITs sm_80 PTX for every pod GPU poot targets (RTX 3090/A5000 = sm_86, 4090 = sm_89).
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 vec!["-mtriple=nvptx64-nvidia-cuda".into(), "-mcpu=sm_80".into()]
             }
-            Target::SpirvVulkan => vec![
+            CodegenTarget::SpirvVulkan => vec![
                 "-O0".into(),
                 "-filetype=obj".into(),
                 // `--spirv-ext` does not accumulate across repeated occurrences (a later flag replaces the
@@ -174,7 +174,7 @@ impl Target {
             // by C symbol via `external_func(..., link_with=...)`. aie2p Peano is reported -O0-stable-only
             // (llvm-aie #315), but the scalar kernel lowers cleanly at -O1 (spec 057 open question). `llc`
             // here is the Peano binary (`$POOT_AIE_LLC` / `$POOT_LLC`), not the system llc.
-            Target::AieCore => vec![
+            CodegenTarget::AieCore => vec![
                 "--march=aie2p".into(),
                 "-O1".into(),
                 "--filetype=obj".into(),
@@ -187,7 +187,7 @@ impl Target {
             // relocatable that fails to load with HSA_STATUS_ERROR_INVALID_CODE_OBJECT. This is the flow
             // `hipcc` / `amdclang` use. Device libs (ockl, oclc_*) are auto-linked via
             // `--rocm-device-lib-path=<amdgcn/bitcode>` (see run_llc).
-            Target::AmdGcn(arch) => vec![
+            CodegenTarget::AmdGcn(arch) => vec![
                 // -O2 is the standard opt level for HSACO.
                 "-target".into(),
                 "amdgcn-amd-amdhsa".into(),
@@ -201,11 +201,11 @@ impl Target {
     }
     fn output_ext(&self) -> &'static str {
         match self {
-            Target::Nvptx => "ptx",
-            Target::SpirvVulkan => "spv",
-            Target::AieCore => "o",
+            CodegenTarget::Nvptx => "ptx",
+            CodegenTarget::SpirvVulkan => "spv",
+            CodegenTarget::AieCore => "o",
             // ELF (`e_machine = EM_AMDGPU`); `.hsaco` distinguishes it from the AIE `.o`.
-            Target::AmdGcn(_) => "hsaco",
+            CodegenTarget::AmdGcn(_) => "hsaco",
         }
     }
 }
@@ -228,7 +228,7 @@ pub enum EmitError {
 
 /// Why compiling a kernel body to a loadable artifact failed.
 #[derive(Debug, thiserror::Error)]
-pub enum CompileError {
+pub enum CodegenError {
     /// The body could not be emitted; no external tool ran.
     #[error(transparent)]
     Emit(#[from] EmitError),
@@ -244,7 +244,7 @@ pub enum CompileError {
     )]
     ToolchainMissing {
         /// The target the toolchain was required for.
-        target: Target,
+        target: CodegenTarget,
         /// Name of the environment variable that should name the tool.
         variable: &'static str,
     },
@@ -252,7 +252,7 @@ pub enum CompileError {
     #[error("llc failed for {target:?} (status {status}):\n{stderr}")]
     Llc {
         /// The target `llc` was compiling for.
-        target: Target,
+        target: CodegenTarget,
         /// `llc`'s exit status as the process library renders it (an exit code or the terminating signal).
         status: String,
         /// `llc`'s captured standard error.
@@ -278,9 +278,9 @@ pub enum CompileError {
 /// `POOT_AMD_CLANG` with `POOT_ROCM_DEVICE_LIBS` (AMDGCN, which has no fallback).
 pub fn compile(
     body: &poot_kernel_ir::Body,
-    target: Target,
+    target: CodegenTarget,
     out: &Path,
-) -> Result<String, CompileError> {
+) -> Result<String, CodegenError> {
     compile_with(body, target, out, &Toolchain::from_env())
 }
 
@@ -332,27 +332,29 @@ impl Toolchain {
         self.aie_iron.as_deref()
     }
 
-    /// The one binary that lowers `target`, or [`CompileError::ToolchainMissing`] when it is not configured.
-    fn binary(&self, target: Target) -> Result<&str, CompileError> {
+    /// The one binary that lowers `target`, or [`CodegenError::ToolchainMissing`] when it is not configured.
+    fn binary(&self, target: CodegenTarget) -> Result<&str, CodegenError> {
         match target {
             // AIE core uses Peano (llvm-aie), a separate llc fork from the system LLVM that lowers SPIR-V/PTX
             // (a manylinux binary run via an FHS wrapper on NixOS). The system llc has no `aie2p` backend, so
             // there is no fallback.
-            Target::AieCore => self
-                .aie_llc
-                .as_deref()
-                .ok_or(CompileError::ToolchainMissing {
-                    target,
-                    variable: "POOT_AIE_LLC",
-                }),
-            Target::AmdGcn(_) => self
-                .amd_clang
-                .as_deref()
-                .ok_or(CompileError::ToolchainMissing {
-                    target,
-                    variable: "POOT_AMD_CLANG",
-                }),
-            Target::Nvptx | Target::SpirvVulkan => Ok(&self.llc),
+            CodegenTarget::AieCore => {
+                self.aie_llc
+                    .as_deref()
+                    .ok_or(CodegenError::ToolchainMissing {
+                        target,
+                        variable: "POOT_AIE_LLC",
+                    })
+            }
+            CodegenTarget::AmdGcn(_) => {
+                self.amd_clang
+                    .as_deref()
+                    .ok_or(CodegenError::ToolchainMissing {
+                        target,
+                        variable: "POOT_AMD_CLANG",
+                    })
+            }
+            CodegenTarget::Nvptx | CodegenTarget::SpirvVulkan => Ok(&self.llc),
         }
     }
 }
@@ -360,10 +362,10 @@ impl Toolchain {
 /// [`compile`] with an explicit `toolchain` instead of the process environment's.
 pub fn compile_with(
     body: &poot_kernel_ir::Body,
-    target: Target,
+    target: CodegenTarget,
     out: &Path,
     toolchain: &Toolchain,
-) -> Result<String, CompileError> {
+) -> Result<String, CodegenError> {
     let ir = emit::emit_llvm_ir(body, target)?;
 
     // The `.ll` scratch and the object llc writes must be unique across all concurrent compiles in this
@@ -387,7 +389,7 @@ pub fn compile_with(
         let _ = std::fs::remove_file(&tmp_out);
         return Err(e);
     }
-    if target == Target::SpirvVulkan
+    if target == CodegenTarget::SpirvVulkan
         && let Err(e) = fixup_spirv_barriers(&tmp_out)
     {
         let _ = std::fs::remove_file(&tmp_out);
@@ -428,7 +430,7 @@ fn compile_scratch_paths(
 /// `__spirv_CooperativeMatrix{Load,Store,MulAdd}KHR`/`__spirv_CompositeConstruct` stub calls become real
 /// instructions), and the `NoContraction` decoration (card 628: the marker calls `emit::emit_llvm_ir` wraps each
 /// `Rvalue::BinaryOpNoContract` in - see `spirv_postprocess::fix_no_contraction`). No-op for a module with none of these.
-fn fixup_spirv_barriers(spv_path: &Path) -> Result<(), CompileError> {
+fn fixup_spirv_barriers(spv_path: &Path) -> Result<(), CodegenError> {
     let bytes = std::fs::read(spv_path)?;
     // SPIR-V is a stream of little-endian 32-bit words.
     if bytes.len() % 4 != 0 {
@@ -457,26 +459,26 @@ fn fixup_spirv_barriers(spv_path: &Path) -> Result<(), CompileError> {
 /// fails to load with HSA_STATUS_ERROR_INVALID_CODE_OBJECT (card 106b), so a missing clang is an error and not a
 /// silent fallback to an object that cannot run.
 fn tool_command(
-    target: Target,
+    target: CodegenTarget,
     toolchain: &Toolchain,
     ll: &Path,
     out: &Path,
-) -> Result<Command, CompileError> {
+) -> Result<Command, CodegenError> {
     let mut cmd = Command::new(toolchain.binary(target)?);
     cmd.args(target.llc_args());
     // AMDGCN: auto-link device libs via `--rocm-device-lib-path=<amdgcn/bitcode>` (POOT_ROCM_DEVICE_LIBS, set by
     // the flake's shellHook). Not `--rocm-path`, which expects the parent of `amdgcn/`.
-    if let (Target::AmdGcn(_), Some(libs)) = (target, &toolchain.rocm_device_libs) {
+    if let (CodegenTarget::AmdGcn(_), Some(libs)) = (target, &toolchain.rocm_device_libs) {
         cmd.arg(format!("--rocm-device-lib-path={libs}"));
     }
     cmd.arg(ll).arg("-o").arg(out);
     Ok(cmd)
 }
 
-fn run_tool(mut tool: Command, target: Target) -> Result<(), CompileError> {
+fn run_tool(mut tool: Command, target: CodegenTarget) -> Result<(), CodegenError> {
     let output = tool.output()?;
     if !output.status.success() {
-        return Err(CompileError::Llc {
+        return Err(CodegenError::Llc {
             target,
             status: output.status.to_string(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -499,7 +501,7 @@ pub const NVPTX_COMPILE_ONLY_FIXTURES: &[&str] = &[
 ];
 
 /// Convenience: a default artifact path next to `dir` named `<kernel>.<ext>`.
-pub fn artifact_path(dir: &Path, kernel: &str, target: Target) -> std::path::PathBuf {
+pub fn artifact_path(dir: &Path, kernel: &str, target: CodegenTarget) -> std::path::PathBuf {
     dir.join(format!("{kernel}.{}", target.output_ext()))
 }
 
@@ -516,7 +518,7 @@ mod arch_tests {
         let arch = AmdArch::from_isa_name("amdgcn-amd-amdhsa--gfx1100", 32).unwrap();
         assert_eq!(arch.mcpu(), "gfx1100");
         assert_eq!(arch.wave, 32);
-        let args = Target::AmdGcn(arch).llc_args();
+        let args = CodegenTarget::AmdGcn(arch).llc_args();
         assert!(
             args.iter().any(|a| a == "-mcpu=gfx1100"),
             "llc args must carry -mcpu=gfx1100, got {args:?}"
@@ -533,7 +535,7 @@ mod arch_tests {
     fn amdgcn_compile_without_the_amd_clang_is_a_typed_toolchain_error() {
         let dir = std::env::temp_dir().join(format!("poot-amd-toolchain-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let target = Target::AmdGcn(AmdArch::gfx1151());
+        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
         let out = artifact_path(&dir, "add", target);
         // An environment with no variables set at all: the seam that maps the environment into the toolchain
         // decides that AMDGCN has no tool.
@@ -547,7 +549,7 @@ mod arch_tests {
         let Err(err) = result else {
             panic!("compile succeeded without POOT_AMD_CLANG")
         };
-        let CompileError::ToolchainMissing {
+        let CodegenError::ToolchainMissing {
             target: t,
             variable,
         } = &err
@@ -585,16 +587,19 @@ mod arch_tests {
         };
         let toolchain = Toolchain::from_env_with(env);
         let binary = |target| toolchain.binary(target).unwrap().to_string();
-        assert_eq!(binary(Target::AmdGcn(AmdArch::gfx1151())), "/opt/amd/clang");
-        assert_eq!(binary(Target::AieCore), "/opt/peano/llc");
-        assert_eq!(binary(Target::SpirvVulkan), "llc");
-        assert_eq!(binary(Target::Nvptx), "llc");
+        assert_eq!(
+            binary(CodegenTarget::AmdGcn(AmdArch::gfx1151())),
+            "/opt/amd/clang"
+        );
+        assert_eq!(binary(CodegenTarget::AieCore), "/opt/peano/llc");
+        assert_eq!(binary(CodegenTarget::SpirvVulkan), "llc");
+        assert_eq!(binary(CodegenTarget::Nvptx), "llc");
 
         let bare = Toolchain::from_env_with(|_| None);
         assert!(matches!(
-            bare.binary(Target::AieCore),
-            Err(CompileError::ToolchainMissing {
-                target: Target::AieCore,
+            bare.binary(CodegenTarget::AieCore),
+            Err(CodegenError::ToolchainMissing {
+                target: CodegenTarget::AieCore,
                 variable: "POOT_AIE_LLC"
             })
         ));

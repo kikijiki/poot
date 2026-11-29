@@ -202,7 +202,7 @@ fn run_once_matches_a_hand_computed_elementwise_add() {
     use poot_eval::test_support::StepFixture;
     use poot_executor_parity::ConstFixture;
     use poot_graph_ir::builder::Builder;
-    use poot_graph_ir::op::BinOp;
+    use poot_graph_ir::op::ElementwiseBinOp;
     use poot_graph_ir::{Slot, TensorType};
 
     let Some(device) = wgpu() else {
@@ -216,7 +216,7 @@ fn run_once_matches_a_hand_computed_elementwise_add() {
     let x = b
         .slot(Slot::Activation, TensorType::f32(vec![2, 2]))
         .unwrap();
-    let out = b.binary(BinOp::Add, w, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, w, x).unwrap();
     let g = b.finish(out).unwrap();
     let slot_key = g
         .meta(x.id())
@@ -243,7 +243,7 @@ fn run_once_matches_a_hand_computed_elementwise_add() {
 /// and the oracle's, bit for bit: a NaN or an infinity in the unselected branch stays out, and a NaN payload,
 /// an infinity or `-0.0` in the selected one passes through.
 /// Mutation: emit the arithmetic form `if_false + cond * (if_true - if_false)` in `emit_select`
-/// (`poot-kernelgen`'s `fused.rs`), with a fresh `POOT_KERNEL_CACHE_DIR`; every row goes red.
+/// (`poot-kernelgen`'s `fused/integer.rs`), with a fresh `POOT_KERNEL_CACHE_DIR`; every row goes red.
 #[test]
 fn select_is_bitwise_on_wgpu() {
     let Some(device) = wgpu() else {
@@ -597,7 +597,7 @@ fn a_grouped_moe_prefill_keeps_every_row_on_wgpu() {
 /// POOT-1456 SC-7: a norm, its per-row scale and three narrowed projections of the scaled activation run as one
 /// row kernel writing the activation and its scale (a side output) on wgpu, and every step's output is bit for bit
 /// that of the same block planned as a norm, a scale and a divide kernel; under the exact policy too. The fused
-/// block also matches the CPU oracle of the declared semantics. Mutation: in `Engine::load_entry` bind no side
+/// block also matches the CPU oracle of the declared semantics. Mutation: in `EntryLoader::load_entry` bind no side
 /// writes (skip `inputs.extend(sides..)`); the device refuses the dispatch (`kernel argument count mismatch: schema
 /// declares 4, dispatch bound 3`).
 #[test]

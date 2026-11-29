@@ -64,8 +64,9 @@ pub fn wide_grid_fixture() -> Fixture {
         .unwrap();
     let out = b
         .binary(
-            poot_graph_ir::BinOp::Add,
-            b.binary(poot_graph_ir::BinOp::Mul, x, y).unwrap(),
+            poot_graph_ir::ElementwiseBinOp::Add,
+            b.binary(poot_graph_ir::ElementwiseBinOp::Mul, x, y)
+                .unwrap(),
             x,
         )
         .unwrap();

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::BinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::ops::silu;
 use poot_graph_ir::{Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, TensorType, ValueId};
@@ -115,14 +115,18 @@ fn blocks(layers: usize, extra_reader: bool) -> (Graph, HashMap<ValueId, Value>)
         let q = b.matmul(h, wq).unwrap();
         let gate = silu(&b, b.matmul(h, wg).unwrap()).unwrap();
         let act = b
-            .binary(BinOp::Mul, gate, b.matmul(h, wu).unwrap())
+            .binary(ElementwiseBinOp::Mul, gate, b.matmul(h, wu).unwrap())
             .unwrap();
         let down = b.matmul(act, wd).unwrap();
         out = b
-            .binary(BinOp::Add, b.binary(BinOp::Add, x, q).unwrap(), down)
+            .binary(
+                ElementwiseBinOp::Add,
+                b.binary(ElementwiseBinOp::Add, x, q).unwrap(),
+                down,
+            )
             .unwrap();
         if extra_reader {
-            out = b.binary(BinOp::Add, out, h).unwrap();
+            out = b.binary(ElementwiseBinOp::Add, out, h).unwrap();
         }
     }
     (b.finish(out).unwrap(), inputs)

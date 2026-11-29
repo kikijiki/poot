@@ -121,7 +121,7 @@ fn workgroup_compare_exchange_smoke(name: &str) -> Body {
 
 #[cfg(test)]
 mod tests {
-    use poot_codegen::{Target, compile};
+    use poot_codegen::{CodegenTarget, compile};
     use poot_wgpu_runtime::KernelBuffer;
 
     use super::*;
@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn workgroup_local_atomic_is_ordered_at_workgroup_scope() {
         let body = workgroup_atomic_add_smoke("wgatom_scope");
-        let lds_atomic = |target: Target| {
+        let lds_atomic = |target: CodegenTarget| {
             let ir = poot_codegen::emit_llvm_ir(&body, target).unwrap();
             ir.lines()
                 .find(|line| line.contains("atomicrmw") && line.contains("addrspace(3)"))
@@ -143,9 +143,12 @@ mod tests {
                 .to_string()
         };
         for (target, scope) in [
-            (Target::SpirvVulkan, "workgroup"),
-            (Target::Nvptx, "block"),
-            (Target::AmdGcn(poot_target::AmdArch::gfx1151()), "workgroup"),
+            (CodegenTarget::SpirvVulkan, "workgroup"),
+            (CodegenTarget::Nvptx, "block"),
+            (
+                CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
+                "workgroup",
+            ),
         ] {
             let line = lds_atomic(target);
             assert!(
@@ -216,7 +219,7 @@ mod tests {
         let dir = std::env::temp_dir()
             .join("poot-kernelgen-unit-test")
             .join("atomctr_val");
-        let spv_path = poot_codegen::artifact_path(&dir, "atomctr_val", Target::SpirvVulkan);
+        let spv_path = poot_codegen::artifact_path(&dir, "atomctr_val", CodegenTarget::SpirvVulkan);
         if which("spirv-val") {
             let v = std::process::Command::new("spirv-val")
                 .arg("--target-env")
@@ -251,8 +254,8 @@ mod tests {
             .join("poot-kernelgen-unit-test")
             .join("wgcas_spv_reject");
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, "wgcas", Target::SpirvVulkan);
-        let err = compile(&body, Target::SpirvVulkan, &out);
+        let out = poot_codegen::artifact_path(&dir, "wgcas", CodegenTarget::SpirvVulkan);
+        let err = compile(&body, CodegenTarget::SpirvVulkan, &out);
         assert!(
             err.is_err(),
             "workgroup-local compare-exchange on SpirvVulkan must be a named rejection, not a \

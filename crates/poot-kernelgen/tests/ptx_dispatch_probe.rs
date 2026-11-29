@@ -1,6 +1,6 @@
 //! Card 530 (owner PTX is first class, not compile-only-verified): real NVIDIA dispatch of
 //! `wmma_tile` (the target-neutral single 16x16x16 fragment tile, F16 operands / F32 accumulate), compiled
-//! to real PTX (`poot_codegen::compile`, `Target::Nvptx`) and run via `poot_ptx_runtime::PtxContext`'s
+//! to real PTX (`poot_codegen::compile`, `CodegenTarget::Nvptx`) and run via `poot_ptx_runtime::PtxContext`'s
 //! `dispatch_dev`. The NVPTX sibling of `poot-kernelgen`'s `coopmat_dispatch_probe` (wgpu/RADV coopmat) and
 //! `poot-rocm-device`'s `tests::resident::probe_*_wmma_rocm` (ROCm WMMA): all three exercise the same fragment
 //! op lowered to a different target and compare against the same CPU oracle.
@@ -10,7 +10,7 @@
 //! `just test-device-ptx` and the PTX pod runs), so this test never reports a skip as a
 //! pass on a lane that was supposed to run it.
 
-use poot_codegen::{Target, artifact_path, compile_kernel};
+use poot_codegen::{CodegenTarget, artifact_path, compile_kernel};
 use poot_kernelgen as kg;
 use poot_ptx_runtime::PtxContext;
 
@@ -38,7 +38,7 @@ fn wmma_tile_dispatches_and_matches_cpu_on_ptx() {
     let body = poot_kernel_ir::test_support::wmma_tile("k");
     let dir = std::env::temp_dir().join("poot-ptx-wmma-dispatch-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = artifact_path(&dir, "wmma_tile_ptx", Target::Nvptx);
+    let out = artifact_path(&dir, "wmma_tile_ptx", CodegenTarget::Nvptx);
     let artifact = compile_kernel(&body, poot_target::Backend::Nvptx, &out)
         .expect("wmma_tile must compile to PTX");
     let kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();
@@ -132,7 +132,7 @@ fn run_attention_over_keys_on_ptx(
     let body = generated.body;
     let dir = std::env::temp_dir().join("poot-ptx-attention-dispatch-probe");
     std::fs::create_dir_all(&dir).unwrap();
-    let out_path = artifact_path(&dir, name, Target::Nvptx);
+    let out_path = artifact_path(&dir, name, CodegenTarget::Nvptx);
     let artifact = compile_kernel(&body, poot_target::Backend::Nvptx, &out_path)
         .expect("the attention kernel must compile to PTX");
     let kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();
@@ -192,7 +192,7 @@ fn attention_spec(
         lk,
         dk: d,
         dv: d,
-        key: kg::KeyLayout::Single,
+        key: poot_graph_ir::KeyLayout::Single,
         score,
         mask,
         bound: kg::KeyBound::Static,
@@ -388,7 +388,7 @@ fn attention_split_key_and_live_bound_match_cpu_on_ptx() {
         lk,
         dk,
         dv,
-        key: kg::KeyLayout::Split { shared_dim: shared },
+        key: poot_graph_ir::KeyLayout::Split { shared_dim: shared },
         score: kg::ScoreTransform::ScaleSoftcap {
             scale_bits: 0.07f32.to_bits(),
             cap_bits: 30.0f32.to_bits(),

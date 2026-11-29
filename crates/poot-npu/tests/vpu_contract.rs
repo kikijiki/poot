@@ -13,7 +13,7 @@ mod vpu_common;
 
 use std::time::Duration;
 
-use poot_executor::{Arg, Device, Dispatch, LaunchKind};
+use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
 use poot_l0_runtime::L0Error;
 use poot_npu::vpu_kernel_handle;
 use poot_npu::{VpuConfig, VpuDevice, VpuError};
@@ -151,7 +151,7 @@ fn a_dispatch_that_is_not_the_graphs_abi_is_refused_before_it_runs() {
 
     device.begin().unwrap();
     let mut dispatch = |launch: LaunchKind, inputs: &[Arg<'_, VpuDevice>], output| {
-        device.dispatch(Dispatch {
+        device.dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs,
             output,
@@ -283,7 +283,7 @@ fn a_replay_that_misses_its_deadline_poisons_the_device() {
     device.begin().unwrap();
     let n = elems;
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[
                 Arg {
@@ -538,7 +538,7 @@ fn an_argument_a_recorded_execution_writes_is_range_checked_as_its_result() {
     device.begin().unwrap();
     for (input, output) in [(&a, &mid), (&mid, &out)] {
         device
-            .dispatch(Dispatch {
+            .dispatch(DeviceDispatch {
                 kernel: &kernel,
                 inputs: &[Arg {
                     buffer: input,
@@ -633,7 +633,7 @@ fn a_constant_is_range_checked_at_its_upload_and_not_on_every_replay() {
 
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &[Arg {
                 buffer: &weight,

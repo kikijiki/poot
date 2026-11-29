@@ -9,7 +9,7 @@ use poot_target::dram_channels::DramChannels;
 use poot_target::{MemoryDomain, MemoryTopology};
 use poot_wgpu_device::device::WgpuDevice;
 
-/// Mutation: make `Context::memory_topology` report `MemoryDomain::Local`; this row goes red on the iGPU.
+/// Mutation: make `WgpuContext::memory_topology` report `MemoryDomain::Local`; this row goes red on the iGPU.
 #[test]
 fn the_unified_memory_adapter_reports_the_host_domain_on_wgpu() {
     let Some(device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {

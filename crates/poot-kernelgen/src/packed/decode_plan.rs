@@ -9,8 +9,8 @@
 
 use poot_kernel_ir::{BinOp, ConstantTableDecl, Local, Rvalue, Ty};
 use poot_quant::format::{
-    BitLayout, BlockLayout, Field, FieldEncoding, FormatDescriptor, MinSign, OperandRole, Piece,
-    Segment, Storage, WeightFormat,
+    BitLayout, BlockLayout, Field, FieldEncoding, FormatDescriptor, MinSign, OperandRole,
+    OperandStorage, Piece, Segment, WeightFormat,
 };
 
 use super::family::{Codes, Family, Position};
@@ -51,7 +51,7 @@ fn reject(format: WeightFormat, reason: &'static str) -> KernelGenError {
 impl DecodePlan {
     pub(crate) fn of(descriptor: &FormatDescriptor) -> Result<Self, KernelGenError> {
         let format = descriptor.format;
-        let Storage::Blocks(layout) = descriptor.storage else {
+        let OperandStorage::Blocks(layout) = descriptor.storage else {
             return Err(reject(format, "planar storage (card 542c's front end)"));
         };
         let Some(codes) = layout.field(OperandRole::Codes) else {
@@ -1443,7 +1443,7 @@ mod tests {
         let blocks = 4;
         for format in [WeightFormat::Iq1_S, WeightFormat::Iq1_M] {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 unreachable!("a GGUF block format")
             };
             let bytes = &every_field_blocks(format)[..blocks * layout.bytes];

@@ -29,11 +29,11 @@ use poot_weights::{
     AttnRole, DsaRole, ExpertProj, FfnRole, MlaRole, NormRole, WeightMap, WeightRole,
 };
 
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::dsa::{DsaParams, DsaWeights, dsa_select};
 use crate::components::ffn::{GatedFfnWeights, gated_ffn};
 use crate::components::linear::WeightError;
-use crate::components::mla::{KvForm, MlaParams, MlaWeights, Selection, mla};
+use crate::components::mla::{KvForm, MlaParams, MlaWeights, SelectorView, mla};
 use crate::components::moe::{self, MoeParams, MoeWeights};
 use crate::components::norm::NormParams;
 use crate::components::rope::RopeParams;
@@ -48,7 +48,7 @@ use crate::model::{
     WiringError,
 };
 use crate::names::{
-    ExpertNames, FusedDims, MoeLayers, MoeNames, NameRow, Presence, SharedNames, Source,
+    ExpertNames, FusedDims, MoeLayers, MoeNames, NameRow, Presence, SharedNames, TensorSource,
     family_weights_routed,
 };
 use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
@@ -145,41 +145,41 @@ pub(crate) struct DeepseekConfig {
     pub shared: bool,
 }
 
-const fn field(hf: &'static str, gguf: &'static str) -> Field {
-    Field::new(hf, gguf)
+const fn field(hf: &'static str, gguf: &'static str) -> ConfigField {
+    ConfigField::new(hf, gguf)
 }
 
-const HEADS: Field = field("num_attention_heads", "deepseek2.attention.head_count");
-const Q_RANK: Field = field("q_lora_rank", "deepseek2.attention.q_lora_rank");
-const KV_RANK: Field = field("kv_lora_rank", "deepseek2.attention.kv_lora_rank");
-const NOPE: Field = field("qk_nope_head_dim", "");
-const ROPE_DIM: Field = field("qk_rope_head_dim", "deepseek2.rope.dimension_count");
-const KEY_LENGTH: Field = field("", "deepseek2.attention.key_length_mla");
-const V_DIM: Field = field("v_head_dim", "deepseek2.attention.value_length_mla");
-const WIDTH: Field = field("hidden_size", "deepseek2.embedding_length");
-const LAYERS: Field = field("num_hidden_layers", "deepseek2.block_count");
-const EPS: Field = field("rms_norm_eps", "deepseek2.attention.layer_norm_rms_epsilon");
-const MAX_POSITIONS: Field = field("max_position_embeddings", "deepseek2.context_length");
-const THETA: Field = field("rope_theta", "deepseek2.rope.freq_base");
-const DENSE_INTER: Field = field("intermediate_size", "deepseek2.feed_forward_length");
-const MOE_INTER: Field = field(
+const HEADS: ConfigField = field("num_attention_heads", "deepseek2.attention.head_count");
+const Q_RANK: ConfigField = field("q_lora_rank", "deepseek2.attention.q_lora_rank");
+const KV_RANK: ConfigField = field("kv_lora_rank", "deepseek2.attention.kv_lora_rank");
+const NOPE: ConfigField = field("qk_nope_head_dim", "");
+const ROPE_DIM: ConfigField = field("qk_rope_head_dim", "deepseek2.rope.dimension_count");
+const KEY_LENGTH: ConfigField = field("", "deepseek2.attention.key_length_mla");
+const V_DIM: ConfigField = field("v_head_dim", "deepseek2.attention.value_length_mla");
+const WIDTH: ConfigField = field("hidden_size", "deepseek2.embedding_length");
+const LAYERS: ConfigField = field("num_hidden_layers", "deepseek2.block_count");
+const EPS: ConfigField = field("rms_norm_eps", "deepseek2.attention.layer_norm_rms_epsilon");
+const MAX_POSITIONS: ConfigField = field("max_position_embeddings", "deepseek2.context_length");
+const THETA: ConfigField = field("rope_theta", "deepseek2.rope.freq_base");
+const DENSE_INTER: ConfigField = field("intermediate_size", "deepseek2.feed_forward_length");
+const MOE_INTER: ConfigField = field(
     "moe_intermediate_size",
     "deepseek2.expert_feed_forward_length",
 );
-const EXPERTS: Field = field("n_routed_experts", "deepseek2.expert_count");
-const SHARED: Field = field("n_shared_experts", "deepseek2.expert_shared_count");
-const TOP_K: Field = field("num_experts_per_tok", "deepseek2.expert_used_count");
-const FIRST_DENSE: Field = field(
+const EXPERTS: ConfigField = field("n_routed_experts", "deepseek2.expert_count");
+const SHARED: ConfigField = field("n_shared_experts", "deepseek2.expert_shared_count");
+const TOP_K: ConfigField = field("num_experts_per_tok", "deepseek2.expert_used_count");
+const FIRST_DENSE: ConfigField = field(
     "first_k_dense_replace",
     "deepseek2.leading_dense_block_count",
 );
-const GROUPS: Field = field("n_group", "deepseek2.expert_group_count");
-const GROUP_TOP: Field = field("topk_group", "deepseek2.expert_group_used_count");
-const SCALE: Field = field("routed_scaling_factor", "deepseek2.expert_weights_scale");
-const NORM_TOPK: Field = field("norm_topk_prob", "deepseek2.expert_weights_norm");
-const INDEX_HEADS: Field = Field::hf("index_n_heads");
-const INDEX_DIM: Field = Field::hf("index_head_dim");
-const INDEX_TOPK: Field = Field::hf("index_topk");
+const GROUPS: ConfigField = field("n_group", "deepseek2.expert_group_count");
+const GROUP_TOP: ConfigField = field("topk_group", "deepseek2.expert_group_used_count");
+const SCALE: ConfigField = field("routed_scaling_factor", "deepseek2.expert_weights_scale");
+const NORM_TOPK: ConfigField = field("norm_topk_prob", "deepseek2.expert_weights_norm");
+const INDEX_HEADS: ConfigField = ConfigField::hf("index_n_heads");
+const INDEX_DIM: ConfigField = ConfigField::hf("index_head_dim");
+const INDEX_TOPK: ConfigField = ConfigField::hf("index_topk");
 
 /// `llama.cpp`'s `LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX` and `_SIGMOID`.
 const GATING_SOFTMAX: u64 = 1;
@@ -223,11 +223,11 @@ impl DeepseekConfig {
         }
         let eps = fields.float(EPS, 1e-6)?;
         let theta = fields.float(THETA, 10_000.0)?;
-        if fields.flag(Field::hf("attention_bias"), false)? {
+        if fields.flag(ConfigField::hf("attention_bias"), false)? {
             return Err(fields.error("attention_bias", ConfigReason::Unsupported));
         }
         if fields
-            .opt_u64(Field::hf("moe_layer_freq"))?
+            .opt_u64(ConfigField::hf("moe_layer_freq"))?
             .is_some_and(|f| f != 1)
         {
             return Err(fields.error("moe_layer_freq", ConfigReason::Unsupported));
@@ -347,7 +347,7 @@ impl DeepseekConfig {
 fn routing(fields: &Fields<'_>, kind: Kind) -> Result<Routing, ModelError> {
     let scale = fields.float(SCALE, 1.0)?;
     let renormalize = fields.flag(NORM_TOPK, kind.scoring == Scoring::Sigmoid)?;
-    let count = |field: Field, default: usize| -> Result<usize, ModelError> {
+    let count = |field: ConfigField, default: usize| -> Result<usize, ModelError> {
         fields.opt_u64(field)?.map_or(Ok(default), |n| {
             usize::try_from(n).map_err(|_| fields.error(fields.key(field), ConfigReason::WrongType))
         })
@@ -375,16 +375,17 @@ fn routing(fields: &Fields<'_>, kind: Kind) -> Result<Routing, ModelError> {
             (scoring, grouped)
         }
         RawConfig::Gguf(_) => {
-            let scoring = match fields.opt_u64(Field::new("", "deepseek2.expert_gating_func"))? {
-                None => kind.scoring,
-                Some(GATING_SOFTMAX) => Scoring::Softmax,
-                Some(GATING_SIGMOID) => Scoring::Sigmoid,
-                Some(_) => {
-                    return Err(
-                        fields.error("deepseek2.expert_gating_func", ConfigReason::Unsupported)
-                    );
-                }
-            };
+            let scoring =
+                match fields.opt_u64(ConfigField::new("", "deepseek2.expert_gating_func"))? {
+                    None => kind.scoring,
+                    Some(GATING_SOFTMAX) => Scoring::Softmax,
+                    Some(GATING_SIGMOID) => Scoring::Sigmoid,
+                    Some(_) => {
+                        return Err(
+                            fields.error("deepseek2.expert_gating_func", ConfigReason::Unsupported)
+                        );
+                    }
+                };
             (scoring, true)
         }
     };
@@ -575,7 +576,7 @@ const GGUF_PREFIX: &str = "blk.";
 const fn row_linear(prefix: &'static str, role: WeightRole, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear { prefix, stem },
+        source: TensorSource::LayerLinear { prefix, stem },
         presence: Presence::Required,
     }
 }
@@ -583,7 +584,7 @@ const fn row_linear(prefix: &'static str, role: WeightRole, stem: &'static str) 
 const fn row_tensor(prefix: &'static str, role: WeightRole, suffix: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor { prefix, suffix },
+        source: TensorSource::LayerTensor { prefix, suffix },
         presence: Presence::Required,
     }
 }
@@ -593,17 +594,17 @@ const fn row_tensor(prefix: &'static str, role: WeightRole, suffix: &'static str
 const HF_BASE: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("model.embed_tokens.weight"),
+        source: TensorSource::Tensor("model.embed_tokens.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("model.norm.weight"),
+        source: TensorSource::Tensor("model.norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("lm_head"),
+        source: TensorSource::Linear("lm_head"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     row_tensor(
@@ -698,17 +699,17 @@ pub(crate) const HF_DSA: &[NameRow] = &[
 const GGUF_BASE: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("token_embd.weight"),
+        source: TensorSource::Tensor("token_embd.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("output_norm.weight"),
+        source: TensorSource::Tensor("output_norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("output"),
+        source: TensorSource::Linear("output"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     row_tensor(
@@ -973,8 +974,9 @@ impl Model for Deepseek {
                 &p.layer,
                 |b, h| match (&layer.dsa, &p.dsa) {
                     (Some(w), Some(dsa)) => {
-                        let select =
-                            |b: &Builder, sel: Selection| dsa_select(b, &step, l, h, sel, w, dsa);
+                        let select = |b: &Builder, sel: SelectorView| {
+                            dsa_select(b, &step, l, h, sel, w, dsa)
+                        };
                         mla(b, &step, l, h, &layer.mla, &p.mla, Some(&select))
                     }
                     _ => mla(b, &step, l, h, &layer.mla, &p.mla, None),

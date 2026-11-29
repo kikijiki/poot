@@ -6,7 +6,7 @@ use poot_weights::{WeightId, WeightMap, WeightRole};
 
 use super::linear::{Weight, WeightError};
 use crate::io::{
-    InputId, InputValue, Layout, PadValue, Per, RequestForm, RequestInput, RequestInputs,
+    InputId, InputValue, PadValue, Per, PositionLayout, RequestForm, RequestInput, RequestInputs,
     TokenValues, ValueError,
 };
 use crate::model::TraceError;
@@ -61,7 +61,7 @@ pub fn embeds_input(width: usize) -> RequestInput {
             DType::F32,
             Per::Token {
                 width,
-                layout: Layout::TokenMajor,
+                layout: PositionLayout::TokenMajor,
                 presence: Some(SlotKey::new(Slot::Activation, Some(EMBEDS_AT_TAG))),
             },
             PadValue::F32(0.0),

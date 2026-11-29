@@ -60,9 +60,9 @@ use poot_llm::driver::error::DriverError;
 use poot_llm::driver::identity::{resident_precision, RunIdentity};
 use poot_llm::driver::MatmulPrecision;
 use poot_llm::driver::{
-    open_executor, open_timed_executor, BackendChoice, Driver, DriverOptions, DriverStats,
-    GenerateRequest, Head, Layout, ModelHandle, PhaseTiming, PreparedSetLimits, Serving,
-    ServingShapes, Warm,
+    open_executor, open_timed_executor, AdmittedKvLayout, BackendChoice, Driver, DriverOptions,
+    DriverStats, EntrySuffix, GenerateRequest, ModelHandle, PhaseTiming, PreparedSetLimits,
+    Serving, ServingShapes, Warm,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::KvDtype;
@@ -797,9 +797,9 @@ impl DriverCell {
         .with_range_check(self.recipe.check_ranges);
         // Every entry the workload's prompts plan to is compiled and added before the first timed token.
         let shapes = ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Prompts(&workload.prompts),
             windows: &[],
             adapters: &[],
@@ -2080,7 +2080,7 @@ mod tests {
     fn window(sum: Option<Duration>, span: Option<Duration>) -> poot_profile::WindowReport {
         poot_profile::WindowReport {
             target: poot_target::TargetId::Gpu(poot_target::Backend::Nvptx),
-            build: poot_profile::BuildIdentity::current(),
+            build: poot_profile::ProfileBuild::current(),
             entries: vec![0],
             steps: 1,
             host: poot_profile::HostTiming::default(),
@@ -2091,6 +2091,7 @@ mod tests {
             detail: poot_runtime_common::Coverage::Unavailable,
             buckets: Default::default(),
             labelled: Default::default(),
+            stages: Default::default(),
             perturbed: false,
         }
     }

@@ -100,7 +100,7 @@ pub fn device_facts<D: crate::Device + ?Sized>(
     limits: poot_graph_plan::CompileLimits,
 ) -> poot_graph_plan::DeviceFacts {
     let register_feedback = device.kernel_registers().and_then(|registers| {
-        let kernels = poot_codegen::Target::try_from(device.target().id())
+        let kernels = poot_codegen::CodegenTarget::try_from(device.target().id())
             .ok()
             .map(KernelCache::open)?;
         Some(register_feedback(

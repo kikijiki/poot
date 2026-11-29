@@ -9,7 +9,7 @@ use poot_graph_ir::ops::{
     DeltaRuleInputs, SsdInputs, delta_rule_chunked, lower_triangle, ssd_chunk,
 };
 use poot_graph_ir::test_support::scan::{ScanFixture, ScanInputs};
-use poot_graph_ir::{Builder, OpKind, Operand, ScanAttrs, ScanFamily, StateRole, TensorType};
+use poot_graph_ir::{Atom, Builder, OpKind, ScanAttrs, ScanFamily, StateRole, TensorType};
 use poot_tensor::HostTensor;
 use poot_test_util::assert_close;
 
@@ -67,8 +67,8 @@ fn y_and_s_out_are_distinct_typed_projections_of_one_packed_result() {
             .inputs
             .iter()
             .map(|operand| match operand {
-                Operand::Value(id) => scan.graph.aval(*id).clone(),
-                Operand::Lit(scalar) => scalar.ty(),
+                Atom::Value(id) => scan.graph.aval(*id).clone(),
+                Atom::Lit(scalar) => scalar.ty(),
             })
             .collect();
         let layout = attrs.layout(&types).unwrap();
@@ -83,7 +83,7 @@ fn y_and_s_out_are_distinct_typed_projections_of_one_packed_result() {
                 .find(|e| e.out == value)
                 .expect("produced");
             assert!(
-                matches!(eqn.inputs[..], [Operand::Value(id)] if id == scans[0].out),
+                matches!(eqn.inputs[..], [Atom::Value(id)] if id == scans[0].out),
                 "a projection of the scan: {:?}",
                 eqn.inputs
             );

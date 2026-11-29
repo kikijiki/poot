@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::Value;
 use poot_graph_ir::{
-    BinOp, Builder, Graph, IndexRange, Slot, StateRole, Storage, TensorType, ValueId,
+    Builder, ElementwiseBinOp, Graph, IndexRange, Slot, StateRole, Storage, TensorType, ValueId,
 };
 use poot_tensor::HostTensor;
 
@@ -122,7 +122,7 @@ fn build(kind: Use) -> Graph {
     } else {
         let q = b.cast(idx, DType::F32).unwrap();
         b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             rows,
             b.broadcast(b.reshape(q, vec![t, 1]).unwrap(), vec![t, WIDTH])
                 .unwrap(),
@@ -168,7 +168,7 @@ impl I32SlotGatherVariant {
                     (Storage::State, _) => {
                         HostTensor::f32(vec![CACHE_ROWS, WIDTH], self.cache.clone())
                     }
-                    (Storage::Computed(c), _) => c.tensor(),
+                    (Storage::Computed(c), _) => c.tensor().expect("a typed constant is exact"),
                     other => panic!("{}: unexpected input v{id}: {other:?}", self.name),
                 };
                 (id, Value::from(tensor))

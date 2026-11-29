@@ -19,7 +19,7 @@ fn the_loop_clamps_prefill_rows_to_the_step_budget() {
         JobSpec::new("cccc", 1),
     ];
     let (exit, _metrics, submitted) = serve(&mut engine, specs);
-    assert_eq!(exit, Exit::Shutdown);
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
     let steps: Vec<usize> = engine
         .events()
         .into_iter()
@@ -45,9 +45,8 @@ fn the_loop_opens_no_more_sequences_than_rows_and_serves_the_whole_queue() {
     let mut engine = RecordingEngine::new(2).picking(|_, committed| vec![committed as u32 + 1]);
     let specs = (0..5).map(|i| JobSpec::new(&format!("p{i}"), 3)).collect();
     let (exit, metrics, submitted) = serve(&mut engine, specs);
-    assert_eq!(
-        exit,
-        Exit::Shutdown,
+    assert!(
+        matches!(exit, Exit::Shutdown),
         "the closed queue ends the loop once it is served"
     );
     assert_eq!(peak_open(&engine.events()), 2);
@@ -78,7 +77,7 @@ fn a_request_with_no_room_waits_for_a_running_one_to_finish() {
         &mut engine,
         vec![JobSpec::new("first", 2), JobSpec::new("second", 2)],
     );
-    assert_eq!(exit, Exit::Shutdown);
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
     let events = engine.events();
     let second_open = events
         .iter()
@@ -158,7 +157,7 @@ fn an_idle_loop_serves_a_late_job_and_ends_when_the_queue_closes() {
         .expect("the late job is served");
     assert!(matches!(terminal, GenEvent::Done(..)));
     drop(tx);
-    assert_eq!(thread.join().unwrap(), Exit::Shutdown);
+    assert!(matches!(thread.join().unwrap(), Exit::Shutdown));
 }
 
 /// `schedule_prefill_admissions` is the pure `max_num_batched_tokens` decision behind the loop's prefill rows (deferred rows retry on a later step).
@@ -236,7 +235,7 @@ fn the_loop_counts_the_drivers_accepted_drafts_not_the_tokens_a_round_returned()
         accepted: 2,
     });
     let (exit, metrics, submitted) = serve(&mut engine, vec![JobSpec::new("ab", 7)]);
-    assert_eq!(exit, Exit::Shutdown);
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
     let GenEvent::Done(completion) = outcome(&submitted[0]).1 else {
         panic!("the request completes");
     };
@@ -285,7 +284,7 @@ fn serve_with_admin_jobs(
     }
     drop(tx);
     let metrics = test_metrics("admin-bound");
-    assert_eq!(run_engine(engine, &rx, &metrics), Exit::Shutdown);
+    assert!(matches!(run_engine(engine, &rx, &metrics), Exit::Shutdown));
     replies
 }
 
@@ -416,7 +415,10 @@ fn encode_and_admin_jobs_alternate_when_both_wait() {
     }
     drop(tx);
     let metrics = test_metrics("alternate");
-    assert_eq!(run_engine(&mut engine, &rx, &metrics), Exit::Shutdown);
+    assert!(matches!(
+        run_engine(&mut engine, &rx, &metrics),
+        Exit::Shutdown
+    ));
     let classes: Vec<bool> = engine
         .events()
         .iter()

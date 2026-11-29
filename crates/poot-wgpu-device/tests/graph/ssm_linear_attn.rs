@@ -329,7 +329,7 @@ fn mamba2_block_gpu_matches_cpu() {
     // cache and SSM state.
     use poot_blocks::conv::causal_conv1d_decode;
     use poot_blocks::recurrence::ssd_step;
-    use poot_graph_ir::op::BinOp;
+    use poot_graph_ir::op::ElementwiseBinOp;
     use poot_graph_ir::ops::{SsdInputs, linear, softplus};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -412,11 +412,15 @@ fn mamba2_block_gpu_matches_cpu() {
         .unwrap();
         let zheads = b.reshape(z, vec![1, hq, 1, pdim]).unwrap();
         let ygated = b
-            .binary(BinOp::Mul, y, poot_graph_ir::ops::silu(&b, zheads).unwrap())
+            .binary(
+                ElementwiseBinOp::Mul,
+                y,
+                poot_graph_ir::ops::silu(&b, zheads).unwrap(),
+            )
             .unwrap();
         let yflat = b.reshape(ygated, vec![1, 1, ch]).unwrap();
         let out = linear(&b, yflat, cwout, None).unwrap();
-        let result = b.binary(BinOp::Add, x, out).unwrap();
+        let result = b.binary(ElementwiseBinOp::Add, x, out).unwrap();
         let g = b
             .finish(match pick {
                 0 => result,

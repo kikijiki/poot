@@ -13,7 +13,7 @@ use crate::decode::scalar::ScalarError;
 use crate::families::{float, integer};
 use crate::format::{
     BlockField, BlockLayout, Field, FieldEncoding, FloatFormat, FormatDescriptor, MinSign,
-    OperandRole, Storage, ValueMap, WeightFormat,
+    OperandRole, OperandStorage, ValueMap, WeightFormat,
 };
 use crate::scalar::{float_to_f32, half_step_to_f32, signed_power_of_two_to_f32};
 
@@ -317,7 +317,7 @@ type Slots = [[f32; MAX_SLOTS]; 5];
 
 impl<const N: usize> ConstPlan<N> {
     pub(crate) const fn compile(descriptor: FormatDescriptor) -> Self {
-        let Storage::Blocks(layout) = descriptor.storage else {
+        let OperandStorage::Blocks(layout) = descriptor.storage else {
             panic!("only block formats have a const plan");
         };
         assert!(
@@ -505,7 +505,7 @@ macro_rules! with_plan {
 
 /// Check that `bytes` hold `values` values of `format`'s whole blocks.
 fn check_blocks(format: WeightFormat, bytes: &[u8], values: usize) -> Result<(), ScalarError> {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         return Err(DecodeError::WrongStorage { format }.into());
     };
     if !values.is_multiple_of(layout.values)
@@ -541,7 +541,7 @@ impl FormatDescriptor {
 /// A dense format: every one-value block is one little-endian float of the codes field's format.
 fn decode_dense(format: WeightFormat, bytes: &[u8], out: &mut [f32]) -> Result<(), ScalarError> {
     let descriptor = format.descriptor();
-    let Storage::Blocks(layout) = descriptor.storage else {
+    let OperandStorage::Blocks(layout) = descriptor.storage else {
         return Err(DecodeError::WrongStorage { format }.into());
     };
     let codes = layout
@@ -600,7 +600,7 @@ mod tests {
     fn the_block_plan_decodes_every_format_as_the_interpreter() {
         for format in GGUF_FORMATS {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 unreachable!()
             };
             let mut refused = 0;
@@ -638,7 +638,7 @@ mod tests {
     fn the_block_plan_decodes_every_field_fixture_as_the_interpreter() {
         for format in GGUF_FORMATS {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 panic!("{format:?} is listed as a GGUF block format");
             };
             let bytes = crate::test_support::packed::every_field_blocks(format);

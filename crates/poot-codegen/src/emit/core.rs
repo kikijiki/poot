@@ -1,8 +1,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, BTreeSet, BlockId, Body, EmitError, Emitter, Local,
-    MemoryOrdering, MemoryScope, Operand, Place, Statement, Target, Terminator, Ty, align_of,
+    AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, BTreeSet, BlockId, Body, CodegenTarget, EmitError,
+    Emitter, Local, MemoryOrdering, MemoryScope, Operand, Place, Statement, Terminator, Ty,
+    align_of,
 };
 
 /// The LLVM integer type of `usize` on `target`: `i32` on SPIR-V for Vulkan and the AIE core, `i64` on NVPTX,
@@ -10,15 +11,15 @@ use super::{
 /// Every element, word and bit offset a kernel computes in `usize` is this wide, so a `u32` here wraps a
 /// bit offset past `u32::MAX` (a packed source past 512 MiB). The planner reads the same fact as
 /// [`poot_target::Backend::index_bits`], and a test keeps the two equal.
-pub(super) fn usize_llty_of(target: Target) -> &'static str {
+pub(super) fn usize_llty_of(target: CodegenTarget) -> &'static str {
     match target {
-        Target::SpirvVulkan | Target::AieCore => "i32",
-        Target::Nvptx | Target::AmdGcn(_) => "i64",
+        CodegenTarget::SpirvVulkan | CodegenTarget::AieCore => "i32",
+        CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) => "i64",
     }
 }
 
 impl<'a> Emitter<'a> {
-    pub(super) fn new(body: &'a Body, target: Target, error_accum: Option<Local>) -> Self {
+    pub(super) fn new(body: &'a Body, target: CodegenTarget, error_accum: Option<Local>) -> Self {
         Emitter {
             body,
             target,
@@ -52,8 +53,8 @@ impl<'a> Emitter<'a> {
             // not implement (spec 024 probe). Reject with a diagnostic instead of an opaque llc error; the
             // SPIR-V/wgpu path stays f32/f16.
             Ty::BF16 => match self.target {
-                Target::Nvptx => "bfloat".into(),
-                Target::SpirvVulkan => {
+                CodegenTarget::Nvptx => "bfloat".into(),
+                CodegenTarget::SpirvVulkan => {
                     return Err(EmitError::Unsupported(
                         "bf16 compute is NVPTX-only (SPIR-V needs SPV_KHR_bfloat16, unsupported on the Arc)"
                             .into(),
@@ -61,10 +62,10 @@ impl<'a> Emitter<'a> {
                 }
                 // The AIE core loads, stores and converts bf16 (Peano's scalar `fptrunc` is the vector unit's
                 // conversion, which rounds as `AIE_CORE_PROLOGUE` set it).
-                Target::AieCore => "bfloat".into(),
+                CodegenTarget::AieCore => "bfloat".into(),
                 // AMDGPU (gfx1151) supports bf16 via WMMA (card 110). The backend accepts `bfloat` on GFX11+; ocml bf16
                 // arithmetic is absent, but WMMA does not need it.
-                Target::AmdGcn(_) => "bfloat".into(),
+                CodegenTarget::AmdGcn(_) => "bfloat".into(),
             },
             Ty::F32 => "float".into(),
             Ty::F64 => "double".into(),
@@ -72,11 +73,11 @@ impl<'a> Emitter<'a> {
             // `spirv_buf`), NVPTX (`ld.global.v4`) and AMDGCN (`global_load_dwordx4`); the AIE core has no vector types, so
             // an un-lowered vector rvalue is rejected by name instead of reaching its llc.
             Ty::Vec { elem, lanes } => match self.target {
-                Target::SpirvVulkan | Target::Nvptx | Target::AmdGcn(_) => {
+                CodegenTarget::SpirvVulkan | CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) => {
                     let inner = self.scalar_llty(elem)?;
                     format!("<{lanes} x {inner}>")
                 }
-                Target::AieCore => {
+                CodegenTarget::AieCore => {
                     return Err(EmitError::Unsupported(format!(
                         "Ty::Vec{{elem={elem:?}, lanes={lanes}}} on {:?}: vector codegen lowers on \
                          SpirvVulkan, NVPTX and AMDGCN only (spec 134 P1)",
@@ -89,7 +90,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The body's `usize` type: the target's own ([`usize_llty_of`]), or i32 for a body the planner narrowed on
-    /// a target that lowers that ([`crate::Capability::narrow_index`]).
+    /// a target that lowers that ([`crate::CodegenSupport::narrow_index`]).
     pub(super) fn usize_llty(&self) -> &'static str {
         if self.narrowed() {
             "i32"
@@ -113,8 +114,8 @@ impl<'a> Emitter<'a> {
     /// correctly.
     pub(super) fn atomic_syncscope(&self) -> &'static str {
         match self.target {
-            Target::SpirvVulkan => "syncscope(\"device\") ",
-            Target::Nvptx | Target::AmdGcn(_) | Target::AieCore => "",
+            CodegenTarget::SpirvVulkan => "syncscope(\"device\") ",
+            CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::AieCore => "",
         }
     }
 
@@ -124,8 +125,8 @@ impl<'a> Emitter<'a> {
     /// `MemoryScope::Workgroup`. AieCore keeps the default scope, as for every other atomic on it.
     pub(super) fn workgroup_atomic_syncscope(&self) -> String {
         match self.target {
-            Target::AieCore => String::new(),
-            Target::Nvptx | Target::AmdGcn(_) | Target::SpirvVulkan => {
+            CodegenTarget::AieCore => String::new(),
+            CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::SpirvVulkan => {
                 format!(
                     "syncscope(\"{}\") ",
                     self.fence_syncscope(MemoryScope::Workgroup)
@@ -142,7 +143,7 @@ impl<'a> Emitter<'a> {
     ///   `fence.acq_rel.gpu`, tighter than the unscoped default (`fence.acq_rel.sys`: host + every peer device), so
     ///   every NVPTX fence gets an explicit syncscope.
     /// - AMDGCN uses `"workgroup"` for the LDS-fence-before-barrier idiom (see the `Barrier` terminator's
-    ///   `Target::AmdGcn` arm); the device-scope name is `"agent"` (card 106's ROCm HSA precedent). On a single-GPU
+    ///   `CodegenTarget::AmdGcn` arm); the device-scope name is `"agent"` (card 106's ROCm HSA precedent). On a single-GPU
     ///   gfx1151 it lowers to the same `buffer_gl1_inv`+`buffer_gl0_inv` pair as the unscoped default.
     /// - SpirvVulkan: `"workgroup"` makes the backend emit `OpMemoryBarrier`'s Memory Scope as `Workgroup` (2) and
     ///   `"device"` as `Device` (1). Without a syncscope the scope operand is `OpConstantNull` = `CrossDevice` (0),
@@ -151,14 +152,14 @@ impl<'a> Emitter<'a> {
     ///   syncscope.
     pub(super) fn fence_syncscope(&self, scope: MemoryScope) -> &'static str {
         match (self.target, scope) {
-            (Target::Nvptx, MemoryScope::Workgroup) => "block",
-            (Target::Nvptx, MemoryScope::Device) => "device",
-            (Target::AmdGcn(_), MemoryScope::Workgroup) => "workgroup",
-            (Target::AmdGcn(_), MemoryScope::Device) => "agent",
-            (Target::SpirvVulkan, MemoryScope::Workgroup) => "workgroup",
-            (Target::SpirvVulkan, MemoryScope::Device) => "device",
+            (CodegenTarget::Nvptx, MemoryScope::Workgroup) => "block",
+            (CodegenTarget::Nvptx, MemoryScope::Device) => "device",
+            (CodegenTarget::AmdGcn(_), MemoryScope::Workgroup) => "workgroup",
+            (CodegenTarget::AmdGcn(_), MemoryScope::Device) => "agent",
+            (CodegenTarget::SpirvVulkan, MemoryScope::Workgroup) => "workgroup",
+            (CodegenTarget::SpirvVulkan, MemoryScope::Device) => "device",
             // AieCore never reaches here - Statement::Fence rejects it before calling this.
-            (Target::AieCore, _) => "singlethread",
+            (CodegenTarget::AieCore, _) => "singlethread",
         }
     }
 
@@ -229,7 +230,7 @@ impl<'a> Emitter<'a> {
 
     pub(super) fn emit_header(&mut self) {
         match self.target {
-            Target::SpirvVulkan => {
+            CodegenTarget::SpirvVulkan => {
                 self.out.push_str(
                     "target datalayout = \"e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-n8:16:32:64-G10\"\n",
                 );
@@ -250,13 +251,13 @@ impl<'a> Emitter<'a> {
                 }
                 self.out.push('\n');
             }
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 self.out
                     .push_str("target triple = \"nvptx64-nvidia-cuda\"\n\n");
             }
             // AIE core: no datalayout/triple in the IR text; Peano supplies them from `--march=aie2p` (plain scalar IR
             // with no triple lowers cleanly). A comment marks the target.
-            Target::AieCore => {
+            CodegenTarget::AieCore => {
                 self.out
                     .push_str("; poot AIE-core kernel (lowered by Peano, llc --march=aie2p)\n\n");
             }
@@ -264,7 +265,7 @@ impl<'a> Emitter<'a> {
             // `-mtriple=amdgcn-amd-amdhsa`). The `A5` and `G1` tokens set the alloca and global address spaces; without a
             // datalayout the backend rejects pointer GEPs that lack a datalayout-compliant element stride. The triple is
             // matched in `llc_args()`.
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 self.out.push_str("target datalayout = \"e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9\"\n");
                 self.out
                     .push_str("target triple = \"amdgcn-amd-amdhsa\"\n\n");
@@ -279,7 +280,7 @@ impl<'a> Emitter<'a> {
         if self.body.workgroup_locals.is_empty() {
             return Ok(());
         }
-        if self.target == Target::AieCore {
+        if self.target == CodegenTarget::AieCore {
             return Err(EmitError::Unsupported(
                 "workgroup-local (LDS) memory on AIE-core: a single AIE core has no shared workgroup \
                  memory; tile staging is the IRON harness's L1/L2 ObjectFifo job, not the kernel's".into(),
@@ -288,7 +289,7 @@ impl<'a> Emitter<'a> {
         // AMDGPU LLVM rejects `zeroinitializer` for addrspace(3) (LDS) globals ("unsupported initializer for address
         // space"), so use `undef` there; SPIR-V and NVPTX accept zeroinitializer.
         let init = match self.target {
-            Target::AmdGcn(_) => "undef",
+            CodegenTarget::AmdGcn(_) => "undef",
             _ => "zeroinitializer",
         };
         for (i, decl) in self.body.workgroup_locals.iter().enumerate() {
@@ -314,10 +315,10 @@ impl<'a> Emitter<'a> {
     /// `.global` read is a parallel `ld.global.nc` through the L1/texture path.
     pub(super) fn constant_table_addrspace(&self) -> Result<u32, EmitError> {
         match self.target {
-            Target::AmdGcn(_) => Ok(4),
-            Target::Nvptx => Ok(1),
-            Target::SpirvVulkan => Ok(10),
-            Target::AieCore => Err(EmitError::Unsupported(
+            CodegenTarget::AmdGcn(_) => Ok(4),
+            CodegenTarget::Nvptx => Ok(1),
+            CodegenTarget::SpirvVulkan => Ok(10),
+            CodegenTarget::AieCore => Err(EmitError::Unsupported(
                 "constant tables on AIE-core: a single AIE core reads its operands from the tile's \
                  L1 buffers, not from module constants"
                     .into(),
@@ -335,7 +336,7 @@ impl<'a> Emitter<'a> {
         // Vulkan's Private storage class is a variable, not a constant, in SPIR-V; the others are
         // read-only constants.
         let kind = match self.target {
-            Target::SpirvVulkan => "global",
+            CodegenTarget::SpirvVulkan => "global",
             _ => "constant",
         };
         for (i, table) in self.body.constant_tables.iter().enumerate() {
@@ -358,10 +359,10 @@ impl<'a> Emitter<'a> {
 
     pub(super) fn emit_signature(&mut self) {
         match self.target {
-            Target::SpirvVulkan => {
+            CodegenTarget::SpirvVulkan => {
                 self.out.push_str("define void @main() #0 {\n");
             }
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 let mut args = Vec::new();
                 for p in self.body.params() {
                     args.push(format!("ptr addrspace(1) %p{}, i64 %n{}", p.index, p.index));
@@ -380,7 +381,7 @@ impl<'a> Emitter<'a> {
             // AIE core: a plain `extern "C"`-shape function the IRON harness links by symbol name, with flat `ptr` args
             // (default addrspace), i32 lengths (32-bit core), and no `ptx_kernel` cc. IRON's `external_func` binds the
             // ObjectFifo-acquired buffers to it (bare-pointer ABI).
-            Target::AieCore => {
+            CodegenTarget::AieCore => {
                 let mut args = Vec::new();
                 for p in self.body.params() {
                     args.push(format!("ptr %p{}, i32 %n{}", p.index, p.index));
@@ -398,7 +399,7 @@ impl<'a> Emitter<'a> {
             // metadata (M2). M1 handles only the elementwise add case (3 slices of `ptr addrspace(1)` + `i64` length).
             // The `amdgpu_kernel` calling conv marks the symbol as an HSA kernel (`STT_AMDGPU_HSA_KERNEL` after
             // lowering).
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 let mut args = Vec::new();
                 for p in self.body.params() {
                     args.push(format!("ptr addrspace(1) %p{}, i64 %n{}", p.index, p.index));
@@ -428,12 +429,12 @@ impl<'a> Emitter<'a> {
 
     pub(super) fn emit_entry(&mut self, w: &mut String) -> Result<(), EmitError> {
         w.push_str("entry:\n");
-        if self.target == Target::AieCore {
+        if self.target == CodegenTarget::AieCore {
             let _ = writeln!(w, "  {AIE_CORE_PROLOGUE}");
             self.declares.insert(AIE_CORE_PROLOGUE_DECL.to_string());
         }
         // SPIR-V: bind a resource handle for each slice param (and the length buffer if used).
-        if self.target == Target::SpirvVulkan {
+        if self.target == CodegenTarget::SpirvVulkan {
             for p in self.body.params() {
                 let elem = self.param_bind_ty(p)?;
                 let (bufty, mangle) = self.spirv_buf(&elem, self.param_writable(p))?;
@@ -509,14 +510,14 @@ impl<'a> Emitter<'a> {
             // backend crashes on a dynamically-indexed private array (poot-legacy spec-076), so such a kernel is
             // NVPTX-only; reject it on SpirvVulkan with a named diagnostic.
             if let Ty::Array { elem, len } = &decl.ty {
-                if matches!(self.target, Target::SpirvVulkan) {
+                if matches!(self.target, CodegenTarget::SpirvVulkan) {
                     return Err(EmitError::Unsupported(format!(
                         "private array local _{idx} ([{len} x _]): the LLVM SPIR-V backend crashes on a \
                          dynamically-indexed private array (poot-legacy spec-076); this kernel is NVPTX-only"
                     )));
                 }
                 let elem_llty = self.scalar_llty(elem)?;
-                if matches!(self.target, Target::AmdGcn(_)) {
+                if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                     // AMDGPU IR requires allocas in addrspace(5) (private); the verifier rejects unadorned `alloca`s during
                     // `llvm-as`, so the alloca text needs the explicit space.
                     let _ = writeln!(w, "  %l{idx} = alloca [{len} x {elem_llty}], addrspace(5)");
@@ -528,7 +529,7 @@ impl<'a> Emitter<'a> {
             // A matrix-fragment handle (card 530) gets its real register-group aggregate/vector alloca type
             // here too, via `local_llty` (see its doc) - the same type `load_place`/`store_place` use.
             let llty = self.local_llty(l)?;
-            if matches!(self.target, Target::AmdGcn(_)) {
+            if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                 let _ = writeln!(w, "  %l{} = alloca {llty}, addrspace(5)", idx);
             } else {
                 let _ = writeln!(w, "  %l{} = alloca {llty}", idx);
@@ -663,7 +664,7 @@ impl<'a> Emitter<'a> {
             // `fence_syncscope`); an explicit `syncscope("device")` already emits a valid `Device` scope, so no SPIR-V
             // postprocess rewrite is needed (spec 138 FR-008, as for `atomic_syncscope`).
             Statement::Fence { scope, ordering } => {
-                if self.target == Target::AieCore {
+                if self.target == CodegenTarget::AieCore {
                     return Err(EmitError::Unsupported(
                         "memory fence on AIE-core: a single AIE core has no other core to fence \
                          against (the kernel must be a sequential loop; data movement is the IRON \
@@ -685,7 +686,7 @@ impl<'a> Emitter<'a> {
             // (NVPTX's `ptxas` schedules the PTX itself, a SPIR-V driver its own ISA, the AIE core runs one scalar
             // loop), and the boundary changes no value, so they emit nothing.
             Statement::SchedulingBoundary => {
-                if matches!(self.target, Target::AmdGcn(_)) {
+                if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                     self.declares
                         .insert("declare void @llvm.amdgcn.sched.barrier(i32 immarg)".into());
                     let _ = writeln!(w, "  call void @llvm.amdgcn.sched.barrier(i32 0)");
@@ -704,7 +705,7 @@ impl<'a> Emitter<'a> {
             Terminator::Goto { target } => {
                 // A branch to an earlier block closes a loop. AMDGCN: where the generator unrolled the body
                 // itself, tell LLVM not to unroll it again (`Unrolling::Generator`).
-                let owns_unrolling = matches!(self.target, Target::AmdGcn(_))
+                let owns_unrolling = matches!(self.target, CodegenTarget::AmdGcn(_))
                     && self.body.unrolling == poot_kernel_ir::Unrolling::Generator;
                 if owns_unrolling && target.index <= self.block {
                     self.loops_not_unrolled = true;
@@ -781,7 +782,7 @@ impl<'a> Emitter<'a> {
                 // Workgroup-scope control + memory barrier. SPIR-V: OpControlBarrier via the spv intrinsic; NVPTX: bar.sync 0
                 // via the nvvm intrinsic.
                 match self.target {
-                    Target::SpirvVulkan => {
+                    CodegenTarget::SpirvVulkan => {
                         // The barrier must be `convergent` (attr group #1): otherwise LLVM's SPIR-V backend mis-places it relative to
                         // loop merge blocks, so a barrier inside a loop (e.g. the per-k-chunk barrier of a tiled GEMM) hangs or faults
                         // the GPU. Not a `tail` call: a barrier is never in tail position (a branch follows) and `tail` confuses the
@@ -795,14 +796,14 @@ impl<'a> Emitter<'a> {
                             "  call void @llvm.spv.group.memory.barrier.with.group.sync() #1"
                         );
                     }
-                    Target::Nvptx => {
+                    CodegenTarget::Nvptx => {
                         self.declares
                             .insert("declare void @llvm.nvvm.barrier0()".into());
                         let _ = writeln!(w, "  call void @llvm.nvvm.barrier0()");
                     }
                     // A single AIE core has no workgroup to synchronize; a barrier is a GPU/SPMD construct. Reject by name:
                     // an AIE kernel must be a barrier-free sequential loop.
-                    Target::AieCore => {
+                    CodegenTarget::AieCore => {
                         return Err(EmitError::Unsupported(
                             "workgroup Barrier on AIE-core: a single AIE core has no workgroup to \
                              synchronize (the kernel must be a sequential loop; data movement is the \
@@ -824,7 +825,7 @@ impl<'a> Emitter<'a> {
                     // Scoped (card 176): the release waitcnt is pointless with no cross-wave LDS to protect, so emit it only when
                     // the kernel uses LDS (`workgroup_locals`) and the workgroup spans more than one wave (>32 threads on
                     // wave32). Otherwise a bare barrier is correct and fastest.
-                    Target::AmdGcn(_) => {
+                    CodegenTarget::AmdGcn(_) => {
                         self.declares
                             .insert("declare void @llvm.amdgcn.s.barrier()".into());
                         let threads: u32 = self.body.workgroup_size.iter().product();
@@ -849,18 +850,18 @@ impl<'a> Emitter<'a> {
             // has no trap instruction), so a `Trap` surviving to emission on that target is an internal
             // error, not a legitimate shape to lower.
             Terminator::Trap { code: _ } => match self.target {
-                Target::AmdGcn(_) | Target::Nvptx => {
+                CodegenTarget::AmdGcn(_) | CodegenTarget::Nvptx => {
                     self.declares.insert("declare void @llvm.trap()".into());
                     let _ = writeln!(w, "  call void @llvm.trap()");
                     w.push_str("  unreachable\n");
                     Ok(())
                 }
-                Target::SpirvVulkan => Err(EmitError::Unsupported(
+                CodegenTarget::SpirvVulkan => Err(EmitError::Unsupported(
                     "internal error: a Trap terminator reached SpirvVulkan emission; debranch_traps_for_spirv \
                      should have removed every one (card 531c)"
                         .into(),
                 )),
-                Target::AieCore => Err(EmitError::Unsupported(
+                CodegenTarget::AieCore => Err(EmitError::Unsupported(
                     "Assert/Unreachable trap on AIE-core: not in the AIE-core PoC subset".into(),
                 )),
             },
@@ -875,7 +876,7 @@ impl<'a> Emitter<'a> {
 #[cfg(test)]
 mod usize_width_tests {
     use super::usize_llty_of;
-    use crate::Target;
+    use crate::CodegenTarget;
     use poot_target::{AmdArch, Backend};
 
     /// POOT-1317: the width the planner refuses a packed source against ([`Backend::index_bits`]) is the
@@ -890,7 +891,7 @@ mod usize_width_tests {
             Backend::SpirvVulkan,
             Backend::AmdGcn(AmdArch::gfx1151()),
         ] {
-            let emitted = match usize_llty_of(Target::from(backend)) {
+            let emitted = match usize_llty_of(CodegenTarget::from(backend)) {
                 "i32" => 32,
                 "i64" => 64,
                 other => panic!("{backend:?}: usize lowers to {other}"),

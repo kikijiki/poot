@@ -66,7 +66,7 @@ fn trace(tokens: usize, cap: usize) -> poot_graph_ir::Graph {
 /// The decode/prefill graph, stopped at the final RMSNorm (no lm_head matmul): the dense embed gather always
 /// emits, so the table has no reader but the gather.
 fn without_lm_head(g: poot_graph_ir::Graph) -> poot_graph_ir::Graph {
-    use poot_graph_ir::{OpKind, Operand};
+    use poot_graph_ir::{Atom, OpKind};
     let out_eqn = g
         .eqns()
         .iter()
@@ -77,7 +77,7 @@ fn without_lm_head(g: poot_graph_ir::Graph) -> poot_graph_ir::Graph {
         "expected the traced graph to end in the lm_head MatMul, found {:?}",
         out_eqn.op
     );
-    let Operand::Value(hidden) = out_eqn.inputs[0] else {
+    let Atom::Value(hidden) = out_eqn.inputs[0] else {
         panic!("lm_head MatMul's first operand must be a value")
     };
     let g =
@@ -90,8 +90,8 @@ fn without_lm_head(g: poot_graph_ir::Graph) -> poot_graph_ir::Graph {
         .iter()
         .flat_map(|e| {
             e.inputs.iter().filter_map(|&o| match o {
-                Operand::Value(v) => Some(v),
-                Operand::Lit(_) => None,
+                Atom::Value(v) => Some(v),
+                Atom::Lit(_) => None,
             })
         })
         .chain(std::iter::once(g.result()))
@@ -141,7 +141,9 @@ fn hosted_hidden_equals_unhosted(tokens: &[i32], pos: i32, cap: usize) -> usize 
             ),
             Storage::Slot(other) => unreachable!("unexpected slot {other:?}"),
             Storage::Const => di.insert(id, Value::from(weight(&m.name().unwrap(), &m.aval.shape))),
-            Storage::Computed(computed) => Some(Value::from(computed.tensor())),
+            Storage::Computed(computed) => Some(Value::from(
+                computed.tensor().expect("a typed constant is exact"),
+            )),
             Storage::State => None,
             Storage::Device => unreachable!(),
         };

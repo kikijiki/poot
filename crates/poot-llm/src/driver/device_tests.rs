@@ -24,9 +24,9 @@ use crate::core::sampler::Sampler;
 use crate::driver::caps::PrepareRefused;
 use crate::driver::error::{DriverError, InvalidOptions, InvalidRequest, PreparedSetRefusal};
 use crate::driver::{
-    AdapterRef, Admission, BackendChoice, Driver, DriverOptions, GenerateRequest, Head, Layout,
-    ModelHandle, PoolShape, PrefixOutcome, PrefixSkip, PreparedSetLimits, Release, RowWork, SeqId,
-    SeqRequest, Serving, ServingShapes, State, StepRow, Warm, open_executor,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, Driver, DriverOptions, EntrySuffix,
+    GenerateRequest, ModelHandle, PoolShape, PrefixOutcome, PrefixSkip, PreparedSetLimits, Release,
+    RowWork, SeqId, SeqRequest, Serving, ServingShapes, State, StepRow, Warm, open_executor,
 };
 use poot_test_util::per_backend;
 use poot_text::{ChatTemplate, TextCodec};
@@ -218,7 +218,7 @@ fn driver(
     chunk: usize,
     capacity: usize,
 ) -> Option<Driver<Serving>> {
-    Some(bare_driver(choice, handle, chunk, capacity)?.serve(Layout::Contiguous))
+    Some(bare_driver(choice, handle, chunk, capacity)?.serve(AdmittedKvLayout::Contiguous))
 }
 
 /// A driver serving the contiguous layout for a row held to an independent f32 reference's literals within a
@@ -237,7 +237,7 @@ fn reference_driver(
     };
     let driver = Driver::new(Arc::clone(handle), executor, exact)
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     assert_runs_the_oracles_program(&driver, KvDtype::F32);
     Some(driver)
 }
@@ -1408,7 +1408,7 @@ fn pooled_mixtral_decodes_the_recorded_tokens_with_evictions(choice: BackendChoi
         .unwrap()
         .with_expert_pool(nz(MIXTRAL_POOL_ROWS))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let got = generate(&mut driver, recorded.prompt, 24, Sampler::greedy());
     assert_eq!(got, recorded.tokens, "pooled Mixtral on {choice:?}");
     let counters = driver.stats().residency;
@@ -1451,12 +1451,12 @@ fn pooled_mixtral_interleaves_chunks_prompts_and_resets(choice: BackendChoice) {
     };
     let mut plain = Driver::new(Arc::clone(&handle), plain_executor, options(8, CAPACITY))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let mut pooled = Driver::new(handle, pooled_executor, options(8, CAPACITY))
         .unwrap()
         .with_expert_pool(nz(MIXTRAL_POOL_ROWS))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let long: Vec<u32> = (0..20).map(|i| PROMPT[i % PROMPT.len()]).collect();
     let short: Vec<u32> = PROMPT.to_vec();
     let round =
@@ -1506,9 +1506,9 @@ fn oversized_chunk_driver(executor: Box<dyn poot_executor::Executor>, family: &s
 /// Admit every prompt piece of the contiguous layout: the full chunk first.
 fn prepare_admitted(driver: Driver) -> Result<Driver<Serving>, Box<PrepareRefused>> {
     driver.prepare(&ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
@@ -1711,7 +1711,7 @@ fn an_unregistered_family_is_refused_before_any_tensor_is_read() {
 /// goes red.
 #[test]
 fn an_unreadable_or_malformed_config_is_attributed_to_its_path() {
-    use crate::driver::error::LoadError;
+    use crate::driver::error::ModelLoadError;
     let registry = Registry::builtin().unwrap();
     let load = |dir: &std::path::Path| {
         ModelHandle::load(dir, &registry, &crate::driver::LoadOptions::default())
@@ -1720,12 +1720,12 @@ fn an_unreadable_or_malformed_config_is_attributed_to_its_path() {
     std::fs::create_dir_all(&dir).unwrap();
     let config = dir.join("config.json");
     match load(&dir) {
-        Err(DriverError::Load(LoadError::Io { path, .. })) => assert_eq!(path, config),
+        Err(DriverError::Load(ModelLoadError::Io { path, .. })) => assert_eq!(path, config),
         other => panic!("expected the missing config named by path, got {other:?}"),
     }
     std::fs::write(&config, r#"{"model_type": "tiny", "hidden_size": "#).unwrap();
     match load(&dir) {
-        Err(DriverError::Load(LoadError::Json { path, .. })) => assert_eq!(path, config),
+        Err(DriverError::Load(ModelLoadError::Json { path, .. })) => assert_eq!(path, config),
         other => panic!("expected the malformed config named by path, got {other:?}"),
     }
 }
@@ -1737,7 +1737,7 @@ fn an_unreadable_or_malformed_config_is_attributed_to_its_path() {
 /// row goes red.
 #[test]
 fn a_config_repeating_a_rope_key_is_refused_by_model_handle_load() {
-    use crate::driver::error::LoadError;
+    use crate::driver::error::ModelLoadError;
     let registry = Registry::builtin().unwrap();
     let dir = poot_test_util::unique_temp_path("poot_card1077_duplicate_key");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1762,7 +1762,7 @@ fn a_config_repeating_a_rope_key_is_refused_by_model_handle_load() {
         std::fs::write(&config, text).unwrap();
         let loaded = ModelHandle::load(&dir, &registry, &crate::driver::LoadOptions::default());
         match loaded {
-            Err(DriverError::Load(LoadError::Json { path, source })) => {
+            Err(DriverError::Load(ModelLoadError::Json { path, source })) => {
                 assert_eq!(path, config);
                 assert!(
                     source
@@ -2568,28 +2568,28 @@ fn packed_checkpoints_load_as_stored_through_the_registry(choice: BackendChoice)
     };
     let mut fp8_driver = Driver::new(Arc::clone(&fp8), first, options(8, CAPACITY))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let mut dense_driver = Driver::new(
         Arc::clone(&dense),
         open(choice).unwrap(),
         options(8, CAPACITY),
     )
     .unwrap()
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     let mut granite_driver = Driver::new(
         Arc::clone(&granite),
         open(choice).unwrap(),
         options(8, CAPACITY),
     )
     .unwrap()
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     let mut granite_twin_driver = Driver::new(
         Arc::clone(&granite_twin),
         open(choice).unwrap(),
         options(8, CAPACITY),
     )
     .unwrap()
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     let got = generate(&mut fp8_driver, &PROMPT, 16, Sampler::greedy());
     let want = generate(&mut dense_driver, &PROMPT, 16, Sampler::greedy());
     assert_eq!(
@@ -2715,15 +2715,15 @@ fn packed_gguf_generates_like_its_dense_twin(
             drivers.next().unwrap(),
         );
         let (mut packed, mut twin) = (
-            packed.serve(Layout::Contiguous),
-            twin.serve(Layout::Contiguous),
+            packed.serve(AdmittedKvLayout::Contiguous),
+            twin.serve(AdmittedKvLayout::Contiguous),
         );
         assert_same_trace(case.arch, &mut packed, &mut twin, &long, 16);
         let want = generate(&mut twin, &long, 16, Sampler::greedy());
 
         // Two sequences through the paged pool: the batched decode graph.
         let want_short = generate(&mut twin, &short, 12, Sampler::greedy());
-        let mut paged = prepare_serving(paged, pool_shape(8, 4), &[2], &[Head::GREEDY], &[]);
+        let mut paged = prepare_serving(paged, pool_shape(8, 4), &[2], &[EntrySuffix::GREEDY], &[]);
         let mut lanes = vec![
             Lane::open(&mut paged, &long, 16, Sampler::greedy()).0,
             Lane::open(&mut paged, &short, 12, Sampler::greedy()).0,
@@ -2815,7 +2815,7 @@ mod checkpoint {
         let mut drivers = vec![
             Driver::new(Arc::clone(&handle), first, options(chunks[0], 64))
                 .unwrap()
-                .serve(Layout::Contiguous),
+                .serve(AdmittedKvLayout::Contiguous),
         ];
         drivers.push(
             Driver::new(
@@ -2824,7 +2824,7 @@ mod checkpoint {
                 options(chunks[1], 64),
             )
             .unwrap()
-            .serve(Layout::Contiguous),
+            .serve(AdmittedKvLayout::Contiguous),
         );
         for (chunk, driver) in chunks.iter().zip(&mut drivers) {
             let got = generate(driver, prompt, 24, Sampler::greedy());
@@ -2841,7 +2841,7 @@ mod checkpoint {
         };
         let mut driver = Driver::new(Arc::clone(&handle), executor, options(8, 64))
             .unwrap()
-            .serve(Layout::Contiguous);
+            .serve(AdmittedKvLayout::Contiguous);
         let prompt = "The capital of France is";
         let ids = handle.text().encode(prompt).unwrap();
         let tokens = generate(&mut driver, &ids, 10, Sampler::greedy());
@@ -2870,7 +2870,7 @@ mod checkpoint {
         let mut drivers = vec![
             Driver::new(Arc::clone(&handle), first, options(8, exact))
                 .unwrap()
-                .serve(Layout::Contiguous),
+                .serve(AdmittedKvLayout::Contiguous),
         ];
         drivers.push(
             Driver::new(
@@ -2879,7 +2879,7 @@ mod checkpoint {
                 options(8, 10 * exact),
             )
             .unwrap()
-            .serve(Layout::Contiguous),
+            .serve(AdmittedKvLayout::Contiguous),
         );
         let runs: Vec<Vec<u32>> = drivers
             .iter_mut()
@@ -2934,7 +2934,7 @@ mod checkpoint {
         };
         let mut driver = Driver::new(Arc::clone(&handle), executor, options(8, 64))
             .unwrap()
-            .serve(Layout::Contiguous);
+            .serve(AdmittedKvLayout::Contiguous);
         let prompt = "The capital of France is";
         let ids = handle.text().encode(prompt).unwrap();
         let tokens = generate(&mut driver, &ids, 8, Sampler::greedy());
@@ -2953,7 +2953,7 @@ mod checkpoint {
         Some(
             Driver::new(Arc::clone(handle), executor, options(8, 128))
                 .unwrap()
-                .serve(Layout::Contiguous),
+                .serve(AdmittedKvLayout::Contiguous),
         )
     }
 
@@ -3345,7 +3345,7 @@ mod checkpoint {
         limits.prepared.max_retained_bytes = NonZeroU64::new(1 << 38).unwrap();
         let mut driver = Driver::new(Arc::clone(&handle), executor, limits)
             .unwrap()
-            .serve(Layout::Contiguous);
+            .serve(AdmittedKvLayout::Contiguous);
         // The receipt's caller scores the oracle over the cache this driver runs.
         assert_runs_the_oracles_program(&driver, driver_kv(&handle));
         let generated = driver
@@ -3749,7 +3749,7 @@ fn pool_shape(blocks: usize, max_seqs: usize) -> PoolShape {
 
 /// A contiguous-layout driver generating one sequence alone, the reference the batched rows equal.
 fn solo_driver(choice: BackendChoice, handle: &Arc<ModelHandle>) -> Option<Driver<Serving>> {
-    Some(serving_driver(choice, handle)?.serve(Layout::Contiguous))
+    Some(serving_driver(choice, handle)?.serve(AdmittedKvLayout::Contiguous))
 }
 
 /// Prepare the serving shapes the rows draw from.
@@ -3757,14 +3757,14 @@ fn prepare_serving(
     driver: Driver,
     pool: PoolShape,
     rows: &[usize],
-    heads: &[Head],
+    heads: &[EntrySuffix],
     windows: &[usize],
 ) -> Driver<Serving> {
     let rows: Vec<_> = rows.iter().map(|&r| nz(r)).collect();
     let windows: Vec<_> = windows.iter().map(|&w| nz(w)).collect();
     driver
         .prepare(&ServingShapes {
-            layout: Layout::Paged(pool),
+            layout: AdmittedKvLayout::Paged(pool),
             rows: &rows,
             heads,
             warm: Warm::Admitted,
@@ -3918,7 +3918,7 @@ fn mixed_step_matches_generate_of(
             "{family}: the solo runs equal the recorded tokens"
         );
     }
-    let mut driver = prepare_serving(driver, pool_shape(8, 4), &[3], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool_shape(8, 4), &[3], &[EntrySuffix::GREEDY], &[]);
     let mut lanes: Vec<Lane> = prompts
         .iter()
         .map(|p| Lane::open(&mut driver, p, SERVING_MAX_NEW, Sampler::greedy()).0)
@@ -4060,7 +4060,7 @@ fn readmit_matches_generate(choice: BackendChoice, family: &str) {
     let want_long = solo(&mut reference, long_prompt, SERVING_MAX_NEW);
     let want_short = solo(&mut reference, short_prompt, short_new);
     let want_third = solo(&mut reference, third_prompt, SERVING_MAX_NEW);
-    let mut driver = prepare_serving(driver, pool_shape(8, 2), &[2], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool_shape(8, 2), &[2], &[EntrySuffix::GREEDY], &[]);
     // The long sequence takes slot 0 and the short one slot 1: the slot that is recycled is not the
     // first, so the row a re-admission zeroes is not the row (or the KV pool position) 0.
     let mut lanes = vec![
@@ -4146,7 +4146,7 @@ fn prefix_reuse_hits_and_matches_the_unshared_run(choice: BackendChoice) {
         generate(&mut reference, &b, 4, Sampler::greedy()),
     );
     // Six blocks: A (39 positions) takes three, C (54) takes four of what remains.
-    let mut driver = prepare_serving(driver, pool_shape(6, 2), &[1], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool_shape(6, 2), &[1], &[EntrySuffix::GREEDY], &[]);
     let run = |driver: &mut Driver<Serving>, prompt: &[u32]| {
         let (lane, reused) = Lane::open(driver, prompt, 4, Sampler::greedy());
         let mut lanes = [lane];
@@ -4197,7 +4197,7 @@ fn commit_keeps_fewer_than_returned(choice: BackendChoice) {
         return;
     };
     let want = generate(&mut reference, &MEDIUM, 8, Sampler::greedy());
-    let mut driver = prepare_serving(driver, pool_shape(4, 1), &[1], &[Head::GREEDY], &[2]);
+    let mut driver = prepare_serving(driver, pool_shape(4, 1), &[1], &[EntrySuffix::GREEDY], &[2]);
     let (lane, _) = Lane::open(&mut driver, &MEDIUM, 8, Sampler::greedy());
     let mut lanes = [lane];
     while lanes[0].out.is_empty() {
@@ -4305,12 +4305,12 @@ fn a_tied_decode_chains_and_equals_stepwise_decode(choice: BackendChoice) {
     let want_penalized = generate(&mut reference, &SHORT, max_new, penalized());
 
     let heads = [
-        Head::GREEDY,
-        Head::Sample(SampleSpec::draw(SampleRule::Greedy).adjusted()),
+        EntrySuffix::GREEDY,
+        EntrySuffix::Sample(SampleSpec::draw(SampleRule::Greedy).adjusted()),
     ];
     let rows = [nz(2)];
     let shapes = ServingShapes {
-        layout: Layout::Paged(pool_shape(8, 2)),
+        layout: AdmittedKvLayout::Paged(pool_shape(8, 2)),
         rows: &rows,
         heads: &heads,
         warm: Warm::Admitted,
@@ -4375,10 +4375,10 @@ fn a_chain_over_a_hosted_gather_is_refused_at_prepare(choice: BackendChoice) {
     let Some(driver) = serving_driver(choice, &handle) else {
         return;
     };
-    let heads = [Head::GREEDY];
+    let heads = [EntrySuffix::GREEDY];
     let rows = [nz(1)];
     let shapes = |chain| ServingShapes {
-        layout: Layout::Paged(pool_shape(8, 2)),
+        layout: AdmittedKvLayout::Paged(pool_shape(8, 2)),
         rows: &rows,
         heads: &heads,
         warm: Warm::Admitted,
@@ -4469,8 +4469,8 @@ fn a_guided_row_takes_the_adjusted_head_for_the_whole_step(choice: BackendChoice
         pool_shape(8, 2),
         &[2],
         &[
-            Head::GREEDY,
-            Head::Sample(SampleSpec::draw(SampleRule::Greedy).guided()),
+            EntrySuffix::GREEDY,
+            EntrySuffix::Sample(SampleSpec::draw(SampleRule::Greedy).guided()),
         ],
         &[],
     );
@@ -4676,7 +4676,7 @@ fn overflow_refusal(choice: BackendChoice, range_check: bool) -> Option<DriverEr
     .with_range_check(range_check);
     let mut driver = Driver::new(handle, executor, options)
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     Some(
         driver
             .generate(
@@ -5201,7 +5201,7 @@ fn minimax_three_positions_match_the_reference(choice: BackendChoice) {
     };
     let mut driver = Driver::new(Arc::clone(&handle), executor, exact)
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let (tokens, logprobs) = generate_traced(&mut driver, &PROMPT3, 3);
     assert_eq!(tokens, TOKENS, "minimax_m2 on {choice:?}");
     for (step, (got, want)) in logprobs.iter().zip(LOGPROBS).enumerate() {
@@ -6236,13 +6236,13 @@ fn smolvlm_batched_paged_embeds_match_single_row_runs(choice: BackendChoice) {
     assert_ne!(want[0], want[1], "the image rows reach the logits");
 
     let pool = pool_shape(20, 5);
-    let mut driver = prepare_serving(driver, pool, &[5], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool, &[5], &[EntrySuffix::GREEDY], &[]);
     driver
         .prepare_carried(
             &ServingShapes {
-                layout: Layout::Paged(pool),
+                layout: AdmittedKvLayout::Paged(pool),
                 rows: &[nz(5)],
-                heads: &[Head::GREEDY],
+                heads: &[EntrySuffix::GREEDY],
                 warm: Warm::Admitted,
                 windows: &[],
                 adapters: &[],
@@ -6291,10 +6291,10 @@ fn smolvlm_front_end_requests_served_batched_equal_single_row_captions(choice: B
     let driver = Driver::new(Arc::clone(&handle), batched, options(16, 128)).unwrap();
     let mut single = Driver::new(Arc::clone(&handle), single, options(16, 128))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let mut reference = Driver::new(Arc::clone(&handle), reference, options(16, 128))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
 
     let max_new = 6;
     let (black, white, quadrant, small) = (
@@ -6338,13 +6338,13 @@ fn smolvlm_front_end_requests_served_batched_equal_single_row_captions(choice: B
     assert_eq!(lengths.len(), 4, "four prompt lengths share the batch");
 
     let pool = pool_shape(24, 4);
-    let mut driver = prepare_serving(driver, pool, &[4], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool, &[4], &[EntrySuffix::GREEDY], &[]);
     driver
         .prepare_carried(
             &ServingShapes {
-                layout: Layout::Paged(pool),
+                layout: AdmittedKvLayout::Paged(pool),
                 rows: &[nz(4)],
-                heads: &[Head::GREEDY],
+                heads: &[EntrySuffix::GREEDY],
                 warm: Warm::Admitted,
                 windows: &[],
                 adapters: &[],
@@ -6410,13 +6410,13 @@ fn paged_embeds_prompts_neither_reuse_nor_register_prefix_blocks(choice: Backend
     let want_plain = generate(&mut reference, &prompt, max_new, Sampler::greedy());
 
     let pool = pool_shape(12, 2);
-    let mut driver = prepare_serving(driver, pool, &[1], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool, &[1], &[EntrySuffix::GREEDY], &[]);
     driver
         .prepare_carried(
             &ServingShapes {
-                layout: Layout::Paged(pool),
+                layout: AdmittedKvLayout::Paged(pool),
                 rows: &[nz(1)],
-                heads: &[Head::GREEDY],
+                heads: &[EntrySuffix::GREEDY],
                 warm: Warm::Admitted,
                 windows: &[],
                 adapters: &[],
@@ -6865,7 +6865,7 @@ fn paged_four_rows_equal_the_recorded_literals(choice: BackendChoice) {
     let Some(driver) = serving_driver(choice, &handle) else {
         return;
     };
-    let mut driver = prepare_serving(driver, pool_shape(16, 4), &[4], &[Head::GREEDY], &[]);
+    let mut driver = prepare_serving(driver, pool_shape(16, 4), &[4], &[EntrySuffix::GREEDY], &[]);
     let prompts: [&[u32]; 4] = [&LONG, &MEDIUM, &SHORT, &PROMPT];
     let mut lanes: Vec<Lane> = prompts
         .iter()
@@ -7234,8 +7234,8 @@ fn adapter_generation_replacement_is_isolated_and_freed(
         let (rows, heads) = (
             [nz(1)],
             [
-                Head::GREEDY,
-                Head::Sample(SampleSpec::draw(SampleRule::Greedy).with_logprobs(5)),
+                EntrySuffix::GREEDY,
+                EntrySuffix::Sample(SampleSpec::draw(SampleRule::Greedy).with_logprobs(5)),
             ],
         );
         (pool, rows, heads, adapters.to_vec())
@@ -7244,7 +7244,7 @@ fn adapter_generation_replacement_is_isolated_and_freed(
         let (pool, rows, heads, adapters) = shapes(adapters);
         driver
             .prepare(&ServingShapes {
-                layout: Layout::Paged(pool),
+                layout: AdmittedKvLayout::Paged(pool),
                 rows: &rows,
                 heads: &heads,
                 warm: Warm::Prompts(&[prompt.len()]),
@@ -7259,7 +7259,7 @@ fn adapter_generation_replacement_is_isolated_and_freed(
         let (pool, rows, heads, adapters) = shapes(adapters);
         driver
             .extend(&ServingShapes {
-                layout: Layout::Paged(pool),
+                layout: AdmittedKvLayout::Paged(pool),
                 rows: &rows,
                 heads: &heads,
                 warm: Warm::Prompts(&[prompt.len()]),
@@ -7796,7 +7796,7 @@ fn qwen25_vl_image_prompt_first_step_matches_the_cpu_oracle(choice: BackendChoic
     };
     let mut text = Driver::new(Arc::clone(&handle), text, exact)
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let prepared =
         [&first, &second].map(|image| qwen_vl_lower(&handle, &mut towers, image).unwrap());
     assert_eq!(towers.checked, 2, "each image's tower row was checked");
@@ -8007,7 +8007,9 @@ fn a_generations_phase_timings_partition_the_engine_wall_wgpu() {
     let Some(driver) = bare_driver(BackendChoice::Wgpu, &handle, 4, CAPACITY) else {
         return;
     };
-    let mut driver = driver.with_phase_timing().serve(Layout::Contiguous);
+    let mut driver = driver
+        .with_phase_timing()
+        .serve(AdmittedKvLayout::Contiguous);
     let mark = driver.executor_stats().timing.mark();
     let generation = driver
         .generate(

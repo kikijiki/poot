@@ -15,13 +15,13 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use poot_graph_ir::{BinOp, Builder, Graph, Slot, SlotKey, TensorType, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Slot, SlotKey, TensorType, Traced};
 use poot_quant::weights::WeightStore;
 use poot_tensor::DType;
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightId, WeightMap, WeightRole};
 
 use crate::architectures::bert::{Projection, bidirectional_attention};
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::ffn::{Gelu, PlainMlpWeights, plain_mlp};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::{NormKind, NormParams, NormWeights, norm_with};
@@ -34,7 +34,7 @@ use crate::model::{
     ConfigReason, FamilyKey, Model, ModelConfig, ModelError, ModelOutput, ShapeReason, StepSpec,
     TraceError,
 };
-use crate::names::{NameRow, Presence, Source, family_weights};
+use crate::names::{NameRow, Presence, TensorSource, family_weights};
 use crate::registry::RawConfig;
 use poot_text::{ChatFormat, HermesToolCodec};
 
@@ -51,7 +51,7 @@ pub(crate) const PIXELS_TAG: &str = "pixels";
 const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::Tensor(name),
+        source: TensorSource::Tensor(name),
         presence: Presence::Required,
     }
 }
@@ -59,7 +59,7 @@ const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
 const fn linear_row(role: WeightRole, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: "model.vision_model.encoder.layers.",
             stem,
         },
@@ -70,7 +70,7 @@ const fn linear_row(role: WeightRole, stem: &'static str) -> NameRow {
 const fn layer_row(role: WeightRole, suffix: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor {
+        source: TensorSource::LayerTensor {
             prefix: "model.vision_model.encoder.layers.",
             suffix,
         },
@@ -124,16 +124,16 @@ const HF_ROWS: &[NameRow] = &[
     layer_row(WeightRole::Ffn(FfnRole::DownBias), ".mlp.fc2.bias"),
 ];
 
-const WIDTH: Field = Field::hf("hidden_size");
-const HEADS: Field = Field::hf("num_attention_heads");
-const LAYERS: Field = Field::hf("num_hidden_layers");
-const INTER: Field = Field::hf("intermediate_size");
-const IMAGE_SIZE: Field = Field::hf("image_size");
-const PATCH_SIZE: Field = Field::hf("patch_size");
-const CHANNELS: Field = Field::hf("num_channels");
-const EPS: Field = Field::hf("layer_norm_eps");
-const SCALE: Field = Field::hf("scale_factor");
-const TEXT_WIDTH: Field = Field::hf("text_hidden_size");
+const WIDTH: ConfigField = ConfigField::hf("hidden_size");
+const HEADS: ConfigField = ConfigField::hf("num_attention_heads");
+const LAYERS: ConfigField = ConfigField::hf("num_hidden_layers");
+const INTER: ConfigField = ConfigField::hf("intermediate_size");
+const IMAGE_SIZE: ConfigField = ConfigField::hf("image_size");
+const PATCH_SIZE: ConfigField = ConfigField::hf("patch_size");
+const CHANNELS: ConfigField = ConfigField::hf("num_channels");
+const EPS: ConfigField = ConfigField::hf("layer_norm_eps");
+const SCALE: ConfigField = ConfigField::hf("scale_factor");
+const TEXT_WIDTH: ConfigField = ConfigField::hf("text_hidden_size");
 
 /// The tower's typed config: every value checked once, here, so tracing cannot fail on it.
 #[derive(Clone, Debug, PartialEq)]
@@ -417,7 +417,7 @@ impl Model for Idefics3Vision {
         )?;
         let embedded = b.matmul(patches, b.transpose(conv, vec![1, 0])?)?;
         let embedded = b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             embedded,
             b.broadcast(
                 self.patch_bias.declare_f32(&b)?,
@@ -428,7 +428,7 @@ impl Model for Idefics3Vision {
             self.positions.declare_f32(&b)?,
             vec![rows, grid * grid, p.width],
         )?;
-        let mut x = b.binary(BinOp::Add, embedded, positions)?;
+        let mut x = b.binary(ElementwiseBinOp::Add, embedded, positions)?;
         for (l, layer) in self.layers.iter().enumerate() {
             let _scope = b.layer_scope(l);
             let attn = bidirectional_attention(
@@ -438,14 +438,14 @@ impl Model for Idefics3Vision {
                 (p.heads, p.head_dim),
                 None,
             )?;
-            x = b.binary(BinOp::Add, x, attn)?;
+            x = b.binary(ElementwiseBinOp::Add, x, attn)?;
             let ffn = plain_mlp(
                 &b,
                 norm_with(&b, x, &layer.norms.ffn, p.norm)?,
                 &layer.ffn,
                 p.gelu,
             )?;
-            x = b.binary(BinOp::Add, x, ffn)?;
+            x = b.binary(ElementwiseBinOp::Add, x, ffn)?;
         }
         let features = norm_with(&b, x, &self.post_norm, p.norm)?;
         let shuffled = pixel_shuffle(&b, features, grid, p.width, p.scale)?;

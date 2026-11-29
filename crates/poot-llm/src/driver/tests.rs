@@ -13,10 +13,10 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use poot_executor::{
-    Device, Dispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats, HostSync,
-    StateScope, StepInputs, StepOutputs,
+    Device, DeviceDispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats,
+    HostSync, StateScope, StepInputs, StepOutputs,
 };
-use poot_graph_ir::{BinOp, Graph, Slot, SlotKey, StateRole, TensorType};
+use poot_graph_ir::{ElementwiseBinOp, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{CompileOptions, Target, staged::StagedProgram, staged::TargetSet};
 use poot_models::components::embed::{EMBEDS, embeds_input};
 use poot_models::components::linear::{Weight, linear};
@@ -44,12 +44,12 @@ use tokenizers::models::wordlevel::WordLevel;
 use crate::GenerationControl;
 use crate::core::sampler::{Sampler, SamplerFault};
 use crate::driver::error::{
-    DriverError, InvalidOptions, InvalidRequest, LoadError, PreparedSetRefusal, Unsupported,
+    DriverError, InvalidOptions, InvalidRequest, ModelLoadError, PreparedSetRefusal, Unsupported,
 };
 use crate::driver::{
-    Driver, DriverOptions, Feature, FinishReason, GenerateRequest, Generation, Head, Incompatible,
-    Layout, LoadOptions, ModelHandle, PreparedSetLimits, Retention, Serving, ServingShapes, State,
-    Unprepared, Warm,
+    AdmittedKvLayout, Driver, DriverOptions, EntrySuffix, Feature, FinishReason, GenerateRequest,
+    Generation, Incompatible, LoadOptions, ModelHandle, PreparedSetLimits, Retention, Serving,
+    ServingShapes, State, Unprepared, Warm,
 };
 use poot_text::{ChatTemplate, ChatTemplateError, ChatTemplateOverride, TextCodec};
 
@@ -226,14 +226,14 @@ impl Model for Tiny {
             DType::F32,
         )?;
         let pos = b.cast(b.slice(step.pos(), 1, first, n)?, DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         match self.variant {
             Variant::Plain | Variant::Rows => {}
             Variant::Recurrent => {
                 let state = step.recurrent_state(&b, "toy.state", DType::F32, &[4])?;
                 // The last position's seed, whatever width the step has.
                 let spread = b.broadcast(b.slice(seed, 1, out - 1, out)?, vec![rows, 4])?;
-                let folded = b.binary(BinOp::Add, state.current(), spread)?;
+                let folded = b.binary(ElementwiseBinOp::Add, state.current(), spread)?;
                 step.carry_recurrent(&b, state, folded)?;
             }
             Variant::BadRowAxis => {
@@ -244,7 +244,7 @@ impl Model for Tiny {
                     StateRole::Recurrent,
                 )?;
                 let spread = b.broadcast(b.reshape(seed, vec![1, rows])?, dims)?;
-                let folded = b.binary(BinOp::Add, state, spread)?;
+                let folded = b.binary(ElementwiseBinOp::Add, state, spread)?;
                 step.carry(state, folded);
             }
             Variant::Lora | Variant::Sectioned => {}
@@ -254,7 +254,7 @@ impl Model for Tiny {
                     TensorType::f32(vec![rows, 2, shape.capacity.get(), 4]),
                     StateRole::Positional { axis: 2 },
                 )?;
-                step.carry(cache, b.binary(BinOp::Mul, cache, cache)?);
+                step.carry(cache, b.binary(ElementwiseBinOp::Mul, cache, cache)?);
             }
         }
         let mut logits =
@@ -263,7 +263,7 @@ impl Model for Tiny {
             let q = Weight::new(&self.weights, tiny_projection(), &[VOCAB, 4])
                 .expect("the lora variant's store holds its projection");
             let inputs = b.broadcast(b.reshape(seed, vec![rows, out, 1])?, vec![rows, out, 4])?;
-            logits = b.binary(BinOp::Add, logits, linear(&b, inputs, &q, None)?)?;
+            logits = b.binary(ElementwiseBinOp::Add, logits, linear(&b, inputs, &q, None)?)?;
         }
         // The request inputs the step reads reach its logits, so their slots stay live in the graph.
         let mut seen = Vec::new();
@@ -284,7 +284,7 @@ impl Model for Tiny {
         for column in seen {
             let column = b.slice(column, 1, first, n)?;
             let spread = b.broadcast(column, vec![rows, out, VOCAB])?;
-            logits = b.binary(BinOp::Add, logits, spread)?;
+            logits = b.binary(ElementwiseBinOp::Add, logits, spread)?;
         }
         Ok(step.finish(b, logits)?)
     }
@@ -575,21 +575,21 @@ type EntrySlots = (Vec<String>, (DType, Vec<usize>));
 type Shared = Rc<RefCell<World>>;
 
 #[derive(Clone)]
-struct FakeBuffer {
+pub(super) struct FakeBuffer {
     id: usize,
     role: BufferRole,
     /// The native element capacity the buffer was allocated with.
     elems: usize,
 }
 
-struct FakeDevice {
+pub(super) struct FakeDevice {
     world: Shared,
     memory: poot_runtime_common::MemoryCounters,
 }
 
 #[derive(Debug, thiserror::Error)]
 #[error("fake device error")]
-struct FakeError;
+pub(super) struct FakeError;
 
 /// The values of a slot buffer, in the lane the plan stored it in: an index slot (`Slot::Pos`) the
 /// planner reads as f32 arrives as f32 words, an I32 one as I32 words.
@@ -683,7 +683,7 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
 
@@ -828,6 +828,9 @@ impl Executor for Counting {
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
         self.inner.device_options(limits)
+    }
+    fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {
+        self.inner.device_memory()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
@@ -1029,7 +1032,7 @@ impl Rig {
     /// The rig serving the contiguous layout, nothing prepared: a request prepares what it needs.
     fn serve(self) -> Rig<Serving> {
         Rig {
-            driver: self.driver.serve(Layout::Contiguous),
+            driver: self.driver.serve(AdmittedKvLayout::Contiguous),
             world: self.world,
         }
     }
@@ -1280,7 +1283,7 @@ fn a_returned_executor_serves_a_driver_of_another_capacity() {
     let mut second = Rig {
         driver: Driver::new(handle, executor, options)
             .unwrap()
-            .serve(Layout::Contiguous),
+            .serve(AdmittedKvLayout::Contiguous),
         world: first.world,
     };
     let after = run(&mut second, request(&[5, 6], 3, Sampler::greedy())).unwrap();
@@ -1644,7 +1647,10 @@ fn a_prepared_set_replays_without_compiling() {
     };
     let rig = build_rig(options, logits_script(vec![favoring(1), favoring(2)])).unwrap();
     let mut rig = rig
-        .prepare(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .prepare(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap();
     let warmed = rig.driver.stats();
     let entries = rig.driver.prepared_entries();
@@ -1683,7 +1689,10 @@ fn the_entry_limit_refuses_the_third_and_keeps_the_first_two() {
     let rig = build_rig(options, logits_script(vec![favoring(1)])).unwrap();
     let refused = rig
         .driver
-        .prepare(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .prepare(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap_err();
     let err = refused.error;
     assert!(
@@ -1695,7 +1704,7 @@ fn the_entry_limit_refuses_the_third_and_keeps_the_first_two() {
     );
     // the refusal gives the driver back with the two entries it prepared.
     let mut rig = Rig {
-        driver: refused.driver.serve(Layout::Contiguous),
+        driver: refused.driver.serve(AdmittedKvLayout::Contiguous),
         world: rig.world,
     };
     assert_eq!(rig.driver.prepared_entries(), 2);
@@ -1732,7 +1741,10 @@ fn the_byte_limit_refuses_the_second_without_moving_the_counters() {
     let rig = build_rig(options, logits_script(vec![favoring(1)])).unwrap();
     let refused = rig
         .driver
-        .prepare(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .prepare(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap_err();
     let (err, driver) = (refused.error, refused.driver);
     assert!(
@@ -2006,7 +2018,7 @@ fn an_integrity_manifest_pins_the_weights_file() {
     assert!(
         matches!(
             err,
-            DriverError::Load(LoadError::Integrity(
+            DriverError::Load(ModelLoadError::Integrity(
                 poot_load::packed_safetensors::PackedSafetensorsError::DigestMismatch { ref file }
             )) if file == "model.safetensors"
         ),
@@ -2038,7 +2050,7 @@ fn a_manifest_pins_the_tokenizer_and_the_config_not_only_the_weights() {
     assert!(
         matches!(
             err,
-            DriverError::Load(LoadError::Integrity(
+            DriverError::Load(ModelLoadError::Integrity(
                 poot_load::packed_safetensors::PackedSafetensorsError::ArtifactChanged { ref file }
                     | poot_load::packed_safetensors::PackedSafetensorsError::DigestMismatch { ref file }
             )) if file == "tokenizer.json"
@@ -2059,7 +2071,7 @@ fn a_manifest_pins_the_tokenizer_and_the_config_not_only_the_weights() {
         };
         let err = ModelHandle::load(&dir, &registry, &options).unwrap_err();
         assert!(
-            matches!(&err, DriverError::Load(LoadError::Unpinned { file }) if file == left_out),
+            matches!(&err, DriverError::Load(ModelLoadError::Unpinned { file }) if file == left_out),
             "{left_out}: {err:?}"
         );
     }
@@ -2153,7 +2165,7 @@ fn an_unusable_chat_template_is_refused_at_load() {
         )
         .unwrap_err();
         match err {
-            DriverError::Load(LoadError::ChatTemplate(error)) => error,
+            DriverError::Load(ModelLoadError::ChatTemplate(error)) => error,
             other => panic!("not a chat template refusal: {other:?}"),
         }
     };
@@ -2213,7 +2225,7 @@ fn a_template_that_fails_to_render_is_an_error_not_a_fallback() {
 }
 
 /// A refused chat template fails the load before any weight file is read. The checkpoint's weights file
-/// is not a safetensors file, so a load that reached it would fail as `LoadError::Weights`; the
+/// is not a safetensors file, so a load that reached it would fail as `ModelLoadError::Weights`; the
 /// template's own typed refusal is what comes back. Mutation: swallow the refusal at the top of
 /// `ModelHandle::load` (`check().ok()`); the load reaches the weights and the error is `Weights`.
 #[test]
@@ -2232,7 +2244,7 @@ fn a_refused_chat_template_fails_the_load_before_the_weights_are_read() {
     assert!(
         matches!(
             err,
-            DriverError::Load(LoadError::ChatTemplate(
+            DriverError::Load(ModelLoadError::ChatTemplate(
                 ChatTemplateError::UnknownBuiltin { .. }
             ))
         ),
@@ -2254,7 +2266,7 @@ fn a_wrong_pin_is_refused_before_any_tensor_is_read() {
         pinned_hf_directory("driver_integrity_unread", Some(garbage), Some(&wrong));
     let control = ModelHandle::load(&dir, &registry, &LoadOptions::default()).unwrap_err();
     assert!(
-        matches!(control, DriverError::Load(LoadError::Weights(_))),
+        matches!(control, DriverError::Load(ModelLoadError::Weights(_))),
         "without a manifest the file is read and fails to parse: {control:?}"
     );
     let pinned = LoadOptions {
@@ -2263,7 +2275,7 @@ fn a_wrong_pin_is_refused_before_any_tensor_is_read() {
     };
     let err = ModelHandle::load(&dir, &registry, &pinned).unwrap_err();
     assert!(
-        matches!(err, DriverError::Load(LoadError::Integrity(_))),
+        matches!(err, DriverError::Load(ModelLoadError::Integrity(_))),
         "the pin is checked before the parse: {err:?}"
     );
 }
@@ -2289,7 +2301,7 @@ fn a_manifest_that_does_not_pin_the_gguf_is_refused() {
     .unwrap();
     let control = ModelHandle::load(&gguf, &registry, &LoadOptions::default()).unwrap_err();
     assert!(
-        matches!(control, DriverError::Load(LoadError::Weights(_))),
+        matches!(control, DriverError::Load(ModelLoadError::Weights(_))),
         "{control:?}"
     );
     let pinned = LoadOptions {
@@ -2298,7 +2310,7 @@ fn a_manifest_that_does_not_pin_the_gguf_is_refused() {
     };
     let err = ModelHandle::load(&gguf, &registry, &pinned).unwrap_err();
     assert!(
-        matches!(&err, DriverError::Load(LoadError::Unpinned { file }) if file == "model.gguf"),
+        matches!(&err, DriverError::Load(ModelLoadError::Unpinned { file }) if file == "model.gguf"),
         "{err:?}"
     );
 }
@@ -2318,7 +2330,7 @@ fn an_unpinned_shard_is_refused() {
     };
     let err = ModelHandle::load(&dir, &registry, &pinned).unwrap_err();
     assert!(
-        matches!(&err, DriverError::Load(LoadError::Unpinned { file }) if file == "model-extra.safetensors"),
+        matches!(&err, DriverError::Load(ModelLoadError::Unpinned { file }) if file == "model-extra.safetensors"),
         "{err:?}"
     );
 }
@@ -2443,7 +2455,7 @@ fn a_gguf_pin_is_checked_against_the_mapped_file() {
     assert!(
         matches!(
             err,
-            DriverError::Load(LoadError::Integrity(PackedSafetensorsError::DigestMismatch { ref file }))
+            DriverError::Load(ModelLoadError::Integrity(PackedSafetensorsError::DigestMismatch { ref file }))
                 if file == "model.gguf"
         ),
         "{err:?}"
@@ -2452,7 +2464,7 @@ fn a_gguf_pin_is_checked_against_the_mapped_file() {
     assert!(
         matches!(
             err,
-            DriverError::Load(LoadError::Integrity(PackedSafetensorsError::ArtifactChanged { ref file }))
+            DriverError::Load(ModelLoadError::Integrity(PackedSafetensorsError::ArtifactChanged { ref file }))
                 if file == "model.gguf"
         ),
         "{err:?}"
@@ -2513,7 +2525,7 @@ fn a_pin_is_checked_over_the_mapping_not_the_path() {
     assert!(
         matches!(
             err,
-            LoadError::Integrity(PackedSafetensorsError::DigestMismatch { ref file })
+            ModelLoadError::Integrity(PackedSafetensorsError::DigestMismatch { ref file })
                 if file == "model.safetensors"
         ),
         "{err:?}"
@@ -2571,15 +2583,15 @@ fn phase_timing_is_reported_only_when_asked_for() {
 
 /// POOT-1347: the first turn of a driver prepared for `ServingShapes::turn` compiles no entry and retains no
 /// byte: what a device was fitted for is what the turn allocates. Mutation: make `ServingShapes::turn`
-/// ignore its heads (`heads: &[Head::Logits]`); the turn's extension compiles the logits head's entries and
+/// ignore its heads (`heads: &[EntrySuffix::Logits]`); the turn's extension compiles the logits head's entries and
 /// the compile count moves (3 to 6).
 #[test]
 fn a_driver_prepared_for_the_turn_shapes_adds_nothing_on_its_first_turn() {
-    let heads = [Head::GREEDY];
+    let heads = [EntrySuffix::GREEDY];
     let mut rig = build_rig(RigOptions::default(), logits_script(vec![favoring(1)]))
         .unwrap()
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
             heads: &heads,
             warm: Warm::Admitted,
@@ -2725,12 +2737,12 @@ pub(super) fn witness_resume_paged() -> DriverError {
     let mut paged = build_rig(RigOptions::default(), logits_script(vec![favoring(1)]))
         .unwrap()
         .prepare(&ServingShapes {
-            layout: Layout::Paged(crate::driver::PoolShape {
+            layout: AdmittedKvLayout::Paged(crate::driver::PoolShape {
                 blocks: nz(4),
                 max_seqs: nz(1),
             }),
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Admitted,
             windows: &[],
             adapters: &[],
@@ -2761,7 +2773,10 @@ pub(super) fn witness_recurrent_draft_model() -> DriverError {
         logits_script(vec![favoring(1)]),
     )
     .unwrap()
-    .prepare(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+    .prepare(&ServingShapes::turn(
+        AdmittedKvLayout::Contiguous,
+        &[EntrySuffix::GREEDY],
+    ))
     .map(|_| ())
     .expect_err("a draft model with recurrent state is refused")
 }
@@ -2816,6 +2831,30 @@ fn a_failed_run_with_nothing_else_open_recovers_its_executables() {
     rig.world.borrow_mut().fail_synchronize = false;
     run(&mut rig, request(&[1, 2], 2, Sampler::greedy()))
         .expect("the executable was reset by the failed run's recovery");
+}
+
+/// POOT-1659: a device lost during a run (the abort fails too, so the engine poisons and the recovery's
+/// reset is refused) reports the step's own error, which holds what the backend said, not the reset's
+/// `Poisoned`. A later run reports `Poisoned`. Mutation: answer the reset's error in `recover_after`; the
+/// first run reads `Poisoned`.
+#[test]
+fn a_device_lost_during_a_run_reports_the_steps_own_error() {
+    let mut rig = rig_default(logits_script(vec![favoring(1)]));
+    {
+        let mut world = rig.world.borrow_mut();
+        world.fail_synchronize = true;
+        world.fail_abort = true;
+    }
+    let lost = run(&mut rig, request(&[1, 2], 2, Sampler::greedy()));
+    assert!(
+        matches!(lost, Err(DriverError::Device(ExecError::Device(_)))),
+        "got {lost:?}"
+    );
+    let later = run(&mut rig, request(&[1, 2], 2, Sampler::greedy()));
+    assert!(
+        matches!(later, Err(DriverError::Device(ExecError::Poisoned))),
+        "got {later:?}"
+    );
 }
 
 /// A pooled driver pages the graphs that have routed experts and keeps every other graph resident: a

@@ -29,7 +29,9 @@
 
 use crate::components::u64_hash::{u64_mul_i32_const, u64_rem_u32, u64_xor};
 use poot_graph_ir::ops::{self, sigmoid, silu};
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, UnOp, ValidationId};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, RedOp, Scalar, Traced, ValidationId,
+};
 use poot_tensor::DType;
 use poot_weights::{PleRole, WeightId, WeightMap, WeightRole};
 
@@ -528,11 +530,13 @@ impl Table {
                 for shard in shards {
                     // The shard-local row, and whether this shard does not own it: an unsigned
                     // compare sees a negative local row as past the end.
-                    let local = b.binary_scalar(BinOp::Sub, ids, Scalar::I32(shard.start))?;
-                    let foreign = b.binary_scalar(BinOp::GeU, local, Scalar::I32(shard.rows))?;
-                    let owned = b.binary_scalar(BinOp::Xor, foreign, Scalar::I32(1))?;
+                    let local =
+                        b.binary_scalar(ElementwiseBinOp::Sub, ids, Scalar::I32(shard.start))?;
+                    let foreign =
+                        b.binary_scalar(ElementwiseBinOp::GeU, local, Scalar::I32(shard.rows))?;
+                    let owned = b.binary_scalar(ElementwiseBinOp::Xor, foreign, Scalar::I32(1))?;
                     // A foreign id reads row 0, which every shard has.
-                    let row = b.binary(BinOp::Mul, local, owned)?;
+                    let row = b.binary(ElementwiseBinOp::Mul, local, owned)?;
                     let rows = widen(b.gather(shard.weight.declare(b)?, 0, row)?)?;
                     picked = Some(match picked {
                         None => rows,
@@ -547,7 +551,7 @@ impl Table {
                 }
                 let picked = picked.ok_or(WiringError::TableWithoutShards)?;
                 let scale = b.broadcast(scale.declare_f32(b)?, b.aval(picked)?.shape)?;
-                Ok(b.binary(BinOp::Mul, picked, scale)?)
+                Ok(b.binary(ElementwiseBinOp::Mul, picked, scale)?)
             }
         }
     }
@@ -574,13 +578,15 @@ pub fn grouped_norm(
         shape.clone(),
     )?;
     let scale = match norm.kind() {
-        NormKind::RmsPlusOne => {
-            b.binary_scalar(BinOp::Add, scale.declare_f32(b)?, Builder::f32(1.0))?
-        }
+        NormKind::RmsPlusOne => b.binary_scalar(
+            ElementwiseBinOp::Add,
+            scale.declare_f32(b)?,
+            Builder::f32(1.0),
+        )?,
         NormKind::Rms => scale.declare_f32(b)?,
         NormKind::Layer => return Err(WiringError::GroupedLayerNorm.into()),
     };
-    Ok(b.binary(BinOp::Mul, normed, b.broadcast(scale, shape)?)?)
+    Ok(b.binary(ElementwiseBinOp::Mul, normed, b.broadcast(scale, shape)?)?)
 }
 
 /// The hash ids of one row's `tokens` (`[t]` I32, every id in range) from its `history`
@@ -597,7 +603,7 @@ fn row_ids(
 
     // The decoded history, then the tokens: `H = previous_context ++ tokens`. A zero state decodes
     // as an end-of-sequence prefix.
-    let decoded = b.binary_scalar(BinOp::Xor, history, eos)?;
+    let decoded = b.binary_scalar(ElementwiseBinOp::Xor, history, eos)?;
     let h = b.concat(0, &[decoded, tokens])?;
     let s0 = b.slice(h, 0, ctx, ctx + t)?;
     let s1 = b.slice(h, 0, ctx - 1, ctx - 1 + t)?;
@@ -607,13 +613,13 @@ fn row_ids(
     let s2 = if p.spec.ngram_size >= 3 {
         let behind = b.slice(h, 0, ctx - 2, ctx - 2 + t)?;
         let eos_like = b.binary_scalar(
-            BinOp::Or,
-            b.binary_scalar(BinOp::And, s1, Scalar::I32(0))?,
+            ElementwiseBinOp::Or,
+            b.binary_scalar(ElementwiseBinOp::And, s1, Scalar::I32(0))?,
             eos,
         )?;
-        let ge = b.binary_scalar(BinOp::GeU, s1, eos)?;
-        let le = b.binary(BinOp::GeU, eos_like, s1)?;
-        Some(b.select(b.binary(BinOp::And, ge, le)?, eos_like, behind)?)
+        let ge = b.binary_scalar(ElementwiseBinOp::GeU, s1, eos)?;
+        let le = b.binary(ElementwiseBinOp::GeU, eos_like, s1)?;
+        Some(b.select(b.binary(ElementwiseBinOp::And, ge, le)?, eos_like, behind)?)
     } else {
         None
     };
@@ -637,13 +643,17 @@ fn row_ids(
                 mixed3.ok_or(WiringError::NgramOrderThree)?
             };
             let rem = u64_rem_u32(b, mixed, p.tables.head_vocab[head])?;
-            let id = b.binary_scalar(BinOp::Add, rem, Scalar::I32(p.tables.head_offset[head]))?;
+            let id = b.binary_scalar(
+                ElementwiseBinOp::Add,
+                rem,
+                Scalar::I32(p.tables.head_offset[head]),
+            )?;
             Ok::<_, TraceError>(b.reshape(id, vec![t, 1])?)
         })
         .collect::<Result<_, TraceError>>()?;
 
     // The next history is the last `context` entries of `H`, re-encoded.
-    let next = b.binary_scalar(BinOp::Xor, b.slice(h, 0, t, t + ctx)?, eos)?;
+    let next = b.binary_scalar(ElementwiseBinOp::Xor, b.slice(h, 0, t, t + ctx)?, eos)?;
     Ok((b.concat(1, &columns)?, next))
 }
 
@@ -703,36 +713,44 @@ pub fn ple(
     let dot = b.reduce(
         RedOp::Sum,
         b.binary(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             b.reshape(key, grouped.clone())?,
             b.reshape(query, grouped)?,
         )?,
         3,
         true,
     )?; // [rows, tokens, streams, 1]
-    let gate = b.binary_scalar(BinOp::Mul, dot, Scalar::F32(1.0 / (width as f32).sqrt()))?;
+    let gate = b.binary_scalar(
+        ElementwiseBinOp::Mul,
+        dot,
+        Scalar::F32(1.0 / (width as f32).sqrt()),
+    )?;
 
     // `sign(gate) * sqrt(max(|gate|, 1e-6))`. The IR has no `Abs` or `Sign`: `|g| = max(g, -g)`, and
     // `sign(g) = [g >= 0] - [-g >= 0]`, which is zero at zero as `torch.sign` is (both terms fire
     // there and cancel). Deriving the sign as `g / max(|g|, 1e-6)` would decay to zero for
     // `0 < |g| < 1e-6` where the reference saturates at one.
-    let negated = b.unary(UnOp::Neg, gate)?;
+    let negated = b.unary(ElementwiseUnOp::Neg, gate)?;
     let magnitude = b.unary(
-        UnOp::Sqrt,
+        ElementwiseUnOp::Sqrt,
         b.binary_scalar(
-            BinOp::Max,
-            b.binary(BinOp::Max, gate, negated)?,
+            ElementwiseBinOp::Max,
+            b.binary(ElementwiseBinOp::Max, gate, negated)?,
             Scalar::F32(1e-6),
         )?,
     )?;
     let sign = b.binary(
-        BinOp::Sub,
-        b.binary_scalar(BinOp::Ge, gate, Scalar::F32(0.0))?,
-        b.binary_scalar(BinOp::Ge, negated, Scalar::F32(0.0))?,
+        ElementwiseBinOp::Sub,
+        b.binary_scalar(ElementwiseBinOp::Ge, gate, Scalar::F32(0.0))?,
+        b.binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(0.0))?,
     )?;
-    let gate = sigmoid(b, b.binary(BinOp::Mul, magnitude, sign)?)?;
+    let gate = sigmoid(b, b.binary(ElementwiseBinOp::Mul, magnitude, sign)?)?;
     let gated = b.reshape(
-        b.binary(BinOp::Mul, gate, b.reshape(value, vec![rows, t, 1, width])?)?,
+        b.binary(
+            ElementwiseBinOp::Mul,
+            gate,
+            b.reshape(value, vec![rows, t, 1, width])?,
+        )?,
         vec![rows, t, stream],
     )?;
 
@@ -745,7 +763,7 @@ pub fn ple(
         &w.conv,
         &p.conv,
     )?;
-    Ok(b.binary(BinOp::Add, gated, silu(b, conv)?)?)
+    Ok(b.binary(ElementwiseBinOp::Add, gated, silu(b, conv)?)?)
 }
 
 /// Plain-loop references of the PLE layer, in f64: the hash with its own table derivation and the

@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::graph::{EditError, Eqn, Graph, Operand, ValueId};
+use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, ValueId};
 use poot_graph_ir::op::OpKind;
 
 use super::with_eqns;
@@ -41,11 +41,11 @@ pub fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
     for eqn in g.eqns() {
         let mut eqn = eqn.clone();
         for input in &mut eqn.inputs {
-            if let Operand::Value(value) = input {
+            if let Atom::Value(value) = input {
                 *value = forwarded.get(value).copied().unwrap_or(*value);
             }
         }
-        if let (OpKind::Slice { axis, start, end }, [Operand::Value(source)]) =
+        if let (OpKind::Slice { axis, start, end }, [Atom::Value(source)]) =
             (&eqn.op, eqn.inputs.as_slice())
             && let Some(concat) = concats.get(source)
             && let OpKind::Concat { axis: concat_axis } = concat.op
@@ -60,7 +60,7 @@ pub fn slice_of_concat(g: &Graph) -> Result<Graph, EditError> {
                     start: start - from,
                     end: end - from,
                 };
-                eqn.inputs = vec![Operand::Value(part)];
+                eqn.inputs = vec![Atom::Value(part)];
             } else if !pinned.contains(&eqn.out) {
                 forwarded.insert(eqn.out, part);
                 continue;
@@ -80,7 +80,7 @@ fn part_containing(
 ) -> Option<(ValueId, usize)> {
     let mut from = 0;
     for input in &concat.inputs {
-        let Operand::Value(part) = input else {
+        let Atom::Value(part) = input else {
             return None;
         };
         let to = from + g.aval(*part).shape[axis];

@@ -4,7 +4,9 @@
 use std::num::NonZeroUsize;
 
 use poot_quant::decode::scalar::ScalarError;
-use poot_quant::format::{GroupMap, OperandRole, PlanarRole, ScaleEncoding, Storage, WeightFormat};
+use poot_quant::format::{
+    GroupMap, OperandRole, OperandStorage, PlanarRole, ScaleEncoding, WeightFormat,
+};
 use poot_quant::test_support::formats::{GGUF_FORMATS, packed_block_formats, packed_formats};
 use poot_quant::{
     LogicalAxis, PackedPayload, PackedWeight, PackedWeightError, SourceRole, StoredBytes,
@@ -83,8 +85,8 @@ fn packed_weight_try_new_rejects_a_dense_format() {
 fn packed_weight_try_new_accepts_every_named_scheme() {
     for format in packed_formats() {
         let block_values = match format.descriptor().storage {
-            poot_quant::format::Storage::Blocks(layout) => layout.values,
-            poot_quant::format::Storage::Planar(_) => 1,
+            poot_quant::format::OperandStorage::Blocks(layout) => layout.values,
+            poot_quant::format::OperandStorage::Planar(_) => 1,
         };
         let shape = [8, block_values.max(256)];
         assert!(
@@ -671,7 +673,7 @@ fn decode_row_matches_the_scalar_decoder_bit_for_bit() {
         let mut reference = vec![0.0f32; shape[1]];
         for r in 0..shape[0] {
             payload.decode_row(r, &mut row).unwrap();
-            if let Storage::Blocks(_) = descriptor.storage {
+            if let OperandStorage::Blocks(_) = descriptor.storage {
                 let [_, row_bytes] = payload.weight().source_shape(SourceRole::Blocks);
                 let bytes = &payload.bytes(SourceRole::Blocks)[r * row_bytes..(r + 1) * row_bytes];
                 descriptor.decode_blocks(bytes, &mut reference).unwrap();

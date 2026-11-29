@@ -10,7 +10,7 @@
 //! The weights are positive after the gate and up (negative) signs, so no sum cancels to a finite value by
 //! accident: the infinity of an overflowed activation survives to the output.
 
-use poot_graph_ir::op::BinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
 use poot_graph_ir::{
     Builder, FragmentDtype, MatmulPrecision, OpKind, OperandPrecision, TensorType, Traced,
 };
@@ -48,11 +48,13 @@ fn block(name: &'static str, m: usize, norm_scale: f32) -> Fixture {
     let h = poot_graph_ir::ops::rmsnorm(&b, x, norm, 1e-6).unwrap();
     let q = matmul(h, wq);
     let gate = poot_graph_ir::ops::silu(&b, matmul(h, wg)).unwrap();
-    let act = b.binary(BinOp::Mul, gate, matmul(h, wu)).unwrap();
+    let act = b
+        .binary(ElementwiseBinOp::Mul, gate, matmul(h, wu))
+        .unwrap();
     let out = b
         .binary(
-            BinOp::Add,
-            b.binary(BinOp::Add, x, q).unwrap(),
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, x, q).unwrap(),
             matmul(act, wd),
         )
         .unwrap();

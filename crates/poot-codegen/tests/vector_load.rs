@@ -7,13 +7,13 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, compile, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, compile, emit_llvm_ir};
 use poot_kernel_ir::test_support::{u32_vector_load_kernel, u32_vector_load_mixed_kernel};
 use poot_kernel_ir::{Body, Rvalue, Statement};
 use poot_test_util::toolchain::{require_amd_clang, require_tools};
 
-fn amd() -> Target {
-    Target::AmdGcn(poot_target::AmdArch::gfx1151())
+fn amd() -> CodegenTarget {
+    CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151())
 }
 
 fn out_dir(tag: &str) -> PathBuf {
@@ -22,7 +22,7 @@ fn out_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn ir(body: &Body, target: Target) -> String {
+fn ir(body: &Body, target: CodegenTarget) -> String {
     emit_llvm_ir(body, target).unwrap_or_else(|e| panic!("{target:?}: {e}"))
 }
 
@@ -50,7 +50,7 @@ fn scalar_input_reads(ir: &str) -> usize {
 
 #[test]
 fn nvptx_and_amdgcn_load_the_vector_through_the_params_pointer_at_the_proven_alignment() {
-    for target in [Target::Nvptx, amd()] {
+    for target in [CodegenTarget::Nvptx, amd()] {
         let wide = ir(&u32_vector_load_kernel(), target);
         assert_eq!(
             count(&wide, "load <4 x i32>, ptr addrspace(1)"),
@@ -97,8 +97,8 @@ fn nvptx_issues_one_vector_instruction_per_aligned_vector_load() {
     require_tools(&["llc"]);
     let dir = out_dir("vector-load-nvptx");
     let ptx = |body: &Body, name: &str| {
-        let out = poot_codegen::artifact_path(&dir, name, Target::Nvptx);
-        compile(body, Target::Nvptx, &out).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::Nvptx);
+        compile(body, CodegenTarget::Nvptx, &out).unwrap_or_else(|e| panic!("{name}: {e}"));
         std::fs::read_to_string(&out).unwrap()
     };
     let wide = ptx(&u32_vector_load_kernel(), "u32_vector_load");
@@ -117,7 +117,7 @@ fn nvptx_issues_one_vector_instruction_per_aligned_vector_load() {
 #[test]
 fn spirv_binds_a_vector_only_param_as_a_vector_resource_and_reads_any_other_as_scalars() {
     let vector_resource = "[0 x <4 x i32>]";
-    let wide = ir(&u32_vector_load_kernel(), Target::SpirvVulkan);
+    let wide = ir(&u32_vector_load_kernel(), CodegenTarget::SpirvVulkan);
     assert!(
         wide.contains(vector_resource) && wide.contains("lshr i32"),
         "a vector-only, whole-vector-aligned param is a vector resource read by group\n{wide}"
@@ -129,7 +129,7 @@ fn spirv_binds_a_vector_only_param_as_a_vector_resource_and_reads_any_other_as_s
     );
 
     // The same param also read as a u32x2 and a scalar cannot be one vector resource: its lanes are scalar loads.
-    let mixed = ir(&u32_vector_load_mixed_kernel(), Target::SpirvVulkan);
+    let mixed = ir(&u32_vector_load_mixed_kernel(), CodegenTarget::SpirvVulkan);
     assert!(!mixed.contains(vector_resource), "{mixed}");
     assert!(!mixed.contains("[0 x <2 x i32>]"), "{mixed}");
     assert_eq!(
@@ -139,7 +139,10 @@ fn spirv_binds_a_vector_only_param_as_a_vector_resource_and_reads_any_other_as_s
     );
 
     // A load that proves less than a whole vector cannot divide into a group index either.
-    let narrow = ir(&claiming(u32_vector_load_kernel(), 4), Target::SpirvVulkan);
+    let narrow = ir(
+        &claiming(u32_vector_load_kernel(), 4),
+        CodegenTarget::SpirvVulkan,
+    );
     assert!(!narrow.contains(vector_resource), "{narrow}");
     assert_eq!(scalar_input_reads(&narrow), 4, "{narrow}");
 }
@@ -156,8 +159,8 @@ fn the_vulkan_modules_validate() {
             "u32_vector_load_lane",
         ),
     ] {
-        let out = poot_codegen::artifact_path(&dir, name, Target::SpirvVulkan);
-        compile(&body, Target::SpirvVulkan, &out).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = poot_codegen::artifact_path(&dir, name, CodegenTarget::SpirvVulkan);
+        compile(&body, CodegenTarget::SpirvVulkan, &out).unwrap_or_else(|e| panic!("{name}: {e}"));
         let val = Command::new("spirv-val")
             .args(["--target-env", "vulkan1.3"])
             .arg(&out)
@@ -188,6 +191,6 @@ fn the_amdgcn_modules_compile() {
 
 #[test]
 fn the_aie_core_refuses_a_vector_load_by_name() {
-    let error = emit_llvm_ir(&u32_vector_load_kernel(), Target::AieCore).unwrap_err();
+    let error = emit_llvm_ir(&u32_vector_load_kernel(), CodegenTarget::AieCore).unwrap_err();
     assert!(error.to_string().contains("Ty::Vec"), "{error}");
 }

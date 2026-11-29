@@ -160,7 +160,11 @@ fn run_mlp(act: ActivationFn) -> (Vec<u32>, Vec<u32>) {
     let gate = b.constant("gate", TensorType::f32(vec![1, 1, 32])).unwrap();
     let up = b.constant("up", TensorType::f32(vec![1, 1, 32])).unwrap();
     let out = b
-        .binary(poot_graph_ir::BinOp::Mul, act(&b, gate).unwrap(), up)
+        .binary(
+            poot_graph_ir::ElementwiseBinOp::Mul,
+            act(&b, gate).unwrap(),
+            up,
+        )
         .unwrap();
     let (gi, ui) = (gate.id(), up.id());
     let g = b.finish(out).unwrap();

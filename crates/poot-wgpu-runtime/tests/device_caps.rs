@@ -1,13 +1,13 @@
-//! SC-004 (card 522): `Context::device_caps` compares field-for-field against a direct wgpu adapter
-//! query taken independently of `Context::new`, not by re-reading the same cached struct fields. A missing
+//! SC-004 (card 522): `WgpuContext::device_caps` compares field-for-field against a direct wgpu adapter
+//! query taken independently of `WgpuContext::new`, not by re-reading the same cached struct fields. A missing
 //! device is a `POOT-SKIP`, and a failure when `POOT_REQUIRE_WGPU` requires it.
 
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::{open_or_skip, skip_unsupported};
-use poot_wgpu_runtime::Context;
+use poot_wgpu_runtime::WgpuContext;
 
-/// The same adapter selection `Context::new_async` makes (same power preference), queried directly
-/// instead of through a `Context`, so this is an independent confirmation of what the device reports.
+/// The same adapter selection `WgpuContext::new_async` makes (same power preference), queried directly
+/// instead of through a `WgpuContext`, so this is an independent confirmation of what the device reports.
 async fn raw_adapter() -> Option<wgpu::Adapter> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -23,7 +23,7 @@ async fn raw_adapter() -> Option<wgpu::Adapter> {
 
 #[test]
 fn wgpu_device_caps_matches_a_direct_adapter_query() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let Some(adapter) = pollster::block_on(raw_adapter()) else {
@@ -84,7 +84,7 @@ fn wgpu_device_caps_matches_a_direct_adapter_query() {
     // The matrix units are measured from `VK_KHR_cooperative_matrix` (via wgpu's own adapter-level
     // query), never parsed from the adapter's device-name string (card 522 review). Re-derive
     // independently from a fresh adapter query so hardcoded units would disagree.
-    // `Context::new_async` requests the cooperative-matrix feature exactly when the adapter advertises
+    // `WgpuContext::new_async` requests the cooperative-matrix feature exactly when the adapter advertises
     // it, so that feature is granted iff advertised; without it no unit is reported.
     let coopmat_granted = adapter
         .features()

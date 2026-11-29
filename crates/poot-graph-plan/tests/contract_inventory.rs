@@ -8,7 +8,7 @@
 //! Mutation: re-add `prepare_target_graph` behind `#[cfg(test)]` anywhere in the workspace; `deleted_contracts_stay_deleted`
 //! goes red naming the file.
 //!
-//! POOT-1249 SC-005 mutation: re-add an `Unimplemented(&'static str)` variant to `poot_executor::LoadError`;
+//! POOT-1249 SC-005 mutation: re-add an `Unimplemented(&'static str)` variant to `poot_executor::DeviceLoadError`;
 //! `deleted_contracts_stay_deleted` goes red naming `error.rs` and the line.
 
 use std::path::{Path, PathBuf};

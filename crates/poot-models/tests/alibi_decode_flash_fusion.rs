@@ -116,7 +116,7 @@ fn bind(
                 (0..numel as i32).map(|i| first_pos + i).collect(),
             ),
             Storage::Slot(other) => panic!("unexpected slot {other:?}"),
-            Storage::Computed(c) => c.tensor(),
+            Storage::Computed(c) => c.tensor().expect("a typed constant is exact"),
             Storage::Const if m.name().as_deref() == Some(SLOPES) => {
                 HostTensor::f32(m.aval.shape.clone(), slopes.expect("bound slopes").to_vec())
             }

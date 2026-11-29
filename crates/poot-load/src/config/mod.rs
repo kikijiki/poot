@@ -2,24 +2,27 @@
 //!
 //! The serde shape of the block lives in [`quant`]; model hyperparameters are not read here.
 
-use super::LoadError;
+use super::CheckpointLoadError;
+use crate::error::QuantConfigFault;
 pub mod quant;
 pub use quant::{QuantConfig, QuantKind, QuantScheme};
 impl QuantConfig {
     /// The quantization scheme this block names: GPTQ 4-bit sym/no act-order, AWQ 4-bit GEMM (specs
     /// 019-020) or compressed-tensors float-quantized FP8. Errors on unsupported variants.
-    pub fn scheme(&self) -> Result<QuantScheme, LoadError> {
+    pub fn scheme(&self) -> Result<QuantScheme, CheckpointLoadError> {
         let group_size = self.group_size.unwrap_or(128);
         match self.quant_method.as_str() {
             "gptq" => {
                 if self.bits != Some(4) || self.desc_act == Some(true) || self.sym == Some(false) {
-                    return Err(LoadError::SafeTensors(format!(
-                        "unsupported GPTQ variant (bits={:?} desc_act={:?} sym={:?}); only 4-bit sym no-act-order",
-                        self.bits, self.desc_act, self.sym
-                    )));
+                    return Err(QuantConfigFault::Gptq {
+                        bits: self.bits,
+                        desc_act: self.desc_act,
+                        sym: self.sym,
+                    }
+                    .into());
                 }
                 if let Some(format) = self.checkpoint_format.as_deref().filter(|f| *f != "gptq") {
-                    return Err(LoadError::UnsupportedQuantConfig {
+                    return Err(CheckpointLoadError::UnsupportedQuantConfig {
                         field: "checkpoint_format",
                         value: format.to_string(),
                     });
@@ -31,13 +34,14 @@ impl QuantConfig {
             }
             "awq" => {
                 if self.bits != Some(4) || self.version.as_deref() != Some("gemm") {
-                    return Err(LoadError::SafeTensors(format!(
-                        "unsupported AWQ variant (bits={:?} version={:?}); only 4-bit gemm",
-                        self.bits, self.version
-                    )));
+                    return Err(QuantConfigFault::Awq {
+                        bits: self.bits,
+                        version: self.version.clone(),
+                    }
+                    .into());
                 }
                 if self.zero_point == Some(false) {
-                    return Err(LoadError::UnsupportedQuantConfig {
+                    return Err(CheckpointLoadError::UnsupportedQuantConfig {
                         field: "zero_point",
                         value: "false".to_string(),
                     });
@@ -49,10 +53,9 @@ impl QuantConfig {
             }
             "compressed-tensors" => {
                 if self.format.as_deref() != Some("float-quantized") {
-                    return Err(LoadError::SafeTensors(format!(
-                        "unsupported compressed-tensors format {:?}; only float-quantized (FP8)",
-                        self.format
-                    )));
+                    return Err(
+                        QuantConfigFault::CompressedTensorsFormat(self.format.clone()).into(),
+                    );
                 }
                 Ok(QuantScheme {
                     kind: QuantKind::Fp8,
@@ -63,10 +66,7 @@ impl QuantConfig {
             // per 128x128 block, the one block `poot_quant`'s `E4m3Block128` describes.
             "fp8" => {
                 if self.weight_block_size != Some([128, 128]) {
-                    return Err(LoadError::SafeTensors(format!(
-                        "unsupported fp8 weight_block_size {:?}; only [128, 128]",
-                        self.weight_block_size
-                    )));
+                    return Err(QuantConfigFault::Fp8BlockSize(self.weight_block_size).into());
                 }
                 Ok(QuantScheme {
                     kind: QuantKind::Fp8,
@@ -79,9 +79,7 @@ impl QuantConfig {
                 kind: QuantKind::Mxfp4,
                 group_size,
             }),
-            other => Err(LoadError::SafeTensors(format!(
-                "unsupported quant_method {other:?} (gptq, awq, compressed-tensors, fp8, mxfp4 today)"
-            ))),
+            other => Err(QuantConfigFault::Method(other.to_string()).into()),
         }
     }
 }
@@ -89,12 +87,14 @@ impl QuantConfig {
 /// The quantization scheme of an HF checkpoint whose raw `config.json` is `config`, `None` when it has
 /// no `quantization_config`: read without parsing a family's config, so any family's loader packs its
 /// quantized linears the same way.
-pub fn quant_scheme(config: &serde_json::Value) -> Result<Option<QuantScheme>, LoadError> {
+pub fn quant_scheme(
+    config: &serde_json::Value,
+) -> Result<Option<QuantScheme>, CheckpointLoadError> {
     config
         .get("quantization_config")
         .map(|block| {
             serde_json::from_value::<QuantConfig>(block.clone())
-                .map_err(|e| LoadError::SafeTensors(format!("quantization_config: {e}")))?
+                .map_err(QuantConfigFault::Parse)?
                 .scheme()
         })
         .transpose()
@@ -104,15 +104,15 @@ pub fn quant_scheme(config: &serde_json::Value) -> Result<Option<QuantScheme>, L
 mod tests {
     use super::*;
 
-    fn scheme_of(block: serde_json::Value) -> Result<QuantScheme, LoadError> {
+    fn scheme_of(block: serde_json::Value) -> Result<QuantScheme, CheckpointLoadError> {
         // Through the production entry: a whole `config.json` with a `quantization_config` block.
         quant_scheme(&serde_json::json!({"quantization_config": block}))
             .map(|scheme| scheme.expect("the block names a scheme"))
     }
 
-    fn refused(result: Result<QuantScheme, LoadError>, field: &str, value: &str) {
+    fn refused(result: Result<QuantScheme, CheckpointLoadError>, field: &str, value: &str) {
         match result {
-            Err(LoadError::UnsupportedQuantConfig { field: f, value: v }) => {
+            Err(CheckpointLoadError::UnsupportedQuantConfig { field: f, value: v }) => {
                 assert_eq!((f, v.as_str()), (field, value));
             }
             other => panic!("expected a refusal naming {field} = {value}, got {other:?}"),

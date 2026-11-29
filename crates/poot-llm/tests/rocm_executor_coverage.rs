@@ -262,7 +262,7 @@ fn a_one_dispatch_grid_past_255_workgroups_matches_the_oracle_on_rocm() {
 /// of order one.
 ///
 /// Mutation: swap two `SourceRole`s in the engine's packed bind (the W9 role swap: `weight_buffer` in
-/// `poot-executor`'s `engine.rs` reads the zero-point component for a scale source and the scale for a
+/// `poot-executor`'s `engine/residency.rs` reads the zero-point component for a scale source and the scale for a
 /// zero-point source); the AWQ rows go red (the swapped component has the wrong length, so `add_entry`
 /// refuses it).
 #[test]

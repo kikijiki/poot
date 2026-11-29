@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::{BinOp, Builder, Scalar, TensorType, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Scalar, TensorType};
 use poot_tensor::DType;
 use poot_tensor::HostTensor;
 
@@ -24,17 +24,19 @@ fn fuse_preserves_the_exact_i32_bit_select_chain() {
     let y = b
         .constant("y", TensorType::new(vec![4], DType::I32))
         .unwrap();
-    let and = b.binary(BinOp::And, x, y).unwrap();
-    let or = b.binary(BinOp::Or, x, y).unwrap();
-    let xor = b.binary(BinOp::Xor, x, y).unwrap();
-    let shl = b.binary_scalar(BinOp::Shl, x, Scalar::I32(33)).unwrap();
-    let shr = b.binary(BinOp::Shr, x, y).unwrap();
-    let not = b.unary(UnOp::Not, x).unwrap();
+    let and = b.binary(ElementwiseBinOp::And, x, y).unwrap();
+    let or = b.binary(ElementwiseBinOp::Or, x, y).unwrap();
+    let xor = b.binary(ElementwiseBinOp::Xor, x, y).unwrap();
+    let shl = b
+        .binary_scalar(ElementwiseBinOp::Shl, x, Scalar::I32(33))
+        .unwrap();
+    let shr = b.binary(ElementwiseBinOp::Shr, x, y).unwrap();
+    let not = b.unary(ElementwiseUnOp::Not, x).unwrap();
     let selected = b.select(and, or, xor).unwrap();
     // Every intermediate feeds the output, so each op is live in the region `fuse` rewrites.
     let mut out = selected;
     for term in [shl, shr, not] {
-        out = b.binary(BinOp::Or, out, term).unwrap();
+        out = b.binary(ElementwiseBinOp::Or, out, term).unwrap();
     }
     let g = b.finish(out).unwrap();
 

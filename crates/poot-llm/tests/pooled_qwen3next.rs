@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::driver::{
-    AdapterRef, Admission, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
-    Head, Layout, LoadOptions, ModelHandle, PoolShape, PreparedSetLimits, Release,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
+    EntrySuffix, GenerateRequest, LoadOptions, ModelHandle, PoolShape, PreparedSetLimits, Release,
     ResidencyCounters, RowWork, SeqId, SeqRequest, Serving, ServingShapes, StepRow, Warm,
     open_executor, program_retention,
 };
@@ -204,12 +204,12 @@ fn pooled_qwen3next_decodes_the_unpooled_tokens_with_evictions(choice: BackendCh
     };
     let mut plain = Driver::new(Arc::clone(&handle), plain_executor, options(8))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let mut pooled = Driver::new(handle, pooled_executor, options(8))
         .unwrap()
         .with_expert_pool(nz(POOL_ROWS))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     assert_eq!(
         generate(&mut plain, &PROMPT, RECORDED.len()),
         RECORDED,
@@ -327,19 +327,19 @@ fn pooled_qwen3next_keeps_each_state_row_across_alternating_steps(choice: Backen
     };
     let mut solo = Driver::new(Arc::clone(&handle), solo_executor, options(4))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let pooled = Driver::new(handle, pooled_executor, options(4))
         .unwrap()
         .with_expert_pool(nz(POOL_ROWS))
         .unwrap();
     let mut pooled = pooled
         .prepare(&ServingShapes {
-            layout: Layout::Paged(PoolShape {
+            layout: AdmittedKvLayout::Paged(PoolShape {
                 blocks: nz(8),
                 max_seqs: nz(2),
             }),
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Admitted,
             windows: &[],
             adapters: &[],

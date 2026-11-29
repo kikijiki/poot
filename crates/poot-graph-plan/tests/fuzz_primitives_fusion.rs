@@ -5,7 +5,7 @@
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::Builder;
-use poot_graph_ir::op::{BinOp, OpKind, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind};
 use poot_graph_ir::types::TensorType;
 use poot_graph_plan::{cse, fuse};
 use poot_tensor::HostTensor;
@@ -60,20 +60,20 @@ fn fused_equals_unfused_elementwise_chain_all_fusable() {
             if rng().is_multiple_of(2) {
                 // unary: all five are in is_fusable.
                 let op = match rng() % 5 {
-                    0 => UnOp::Neg,
-                    1 => UnOp::Exp,
-                    2 => UnOp::Log,
-                    3 => UnOp::Sqrt,
-                    _ => UnOp::Tanh,
+                    0 => ElementwiseUnOp::Neg,
+                    1 => ElementwiseUnOp::Exp,
+                    2 => ElementwiseUnOp::Log,
+                    3 => ElementwiseUnOp::Sqrt,
+                    _ => ElementwiseUnOp::Tanh,
                 };
                 acc = b.unary(op, acc).unwrap();
             } else {
                 // binary: acc is the left operand (single-use); x0/x1 are the right leaf.
                 let other = if rng().is_multiple_of(2) { x0 } else { x1 };
                 let op = match rng() % 3 {
-                    0 => BinOp::Add,
-                    1 => BinOp::Sub,
-                    _ => BinOp::Mul,
+                    0 => ElementwiseBinOp::Add,
+                    1 => ElementwiseBinOp::Sub,
+                    _ => ElementwiseBinOp::Mul,
                 };
                 acc = b.binary(op, acc, other).unwrap();
             }
@@ -165,22 +165,22 @@ fn fused_equals_unfused_matmul_epilogue() {
         let bias = b
             .constant("bias", TensorType::f32(out_shape.clone()))
             .unwrap();
-        let mut acc = b.binary(BinOp::Add, mm, bias).unwrap(); // bias-add (always first)
+        let mut acc = b.binary(ElementwiseBinOp::Add, mm, bias).unwrap(); // bias-add (always first)
         for _ in 1..epilogue_len {
             if rng().is_multiple_of(2) {
                 let op = match rng() % 3 {
-                    0 => UnOp::Neg,
-                    1 => UnOp::Tanh,
-                    _ => UnOp::Exp,
+                    0 => ElementwiseUnOp::Neg,
+                    1 => ElementwiseUnOp::Tanh,
+                    _ => ElementwiseUnOp::Exp,
                 };
                 acc = b.unary(op, acc).unwrap();
             } else {
                 // second leaf so the intermediate stays single-use.
                 let other = bias;
                 let op = match rng() % 3 {
-                    0 => BinOp::Add,
-                    1 => BinOp::Mul,
-                    _ => BinOp::Sub,
+                    0 => ElementwiseBinOp::Add,
+                    1 => ElementwiseBinOp::Mul,
+                    _ => ElementwiseBinOp::Sub,
                 };
                 acc = b.binary(op, acc, other).unwrap();
             }

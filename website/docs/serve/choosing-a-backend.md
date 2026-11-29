@@ -24,7 +24,7 @@ The choice is made once, at startup, before the server listens:
 
 - `auto` opens the first device present, in a fixed order: **ptx** if a CUDA device opens, else **rocm** if an HSA GPU agent opens, else **wgpu**. It never picks **vulkan**.
 - A named backend that cannot open, or a model it refuses (an operation the device lacks a capability for), stops startup with the refusal. The server never tries another backend after a refusal.
-- `--placement pipeline:ORD,ORD,...` (or `tensor:...`) runs one model over several GPUs. Only **ptx** can; a group on another backend is refused at startup, as is `--device-timing` over a group.
+- `--placement pipeline:ORD,ORD,...` (or `tensor:...`) runs one model over several GPUs. A backend can only if its devices copy to one another; today that is **ptx**, and a group on another backend is refused at startup.
 - `--backend vulkan` reads the free device memory from `VK_EXT_memory_budget`. A driver without it stops startup with a typed capacity error.
 
 Before it serves, the server fits the workload to the device memory: it computes the exact footprint of each candidate (weights once, every retained arena, state), takes the largest that fits, and checks what the device allocated before `/health` reports `serving`. When none fits, startup stops with a capacity error that counts the refused candidates. A prepared engine over the budget observed later is refused with an over-budget error naming the largest allocations and the shortfall.

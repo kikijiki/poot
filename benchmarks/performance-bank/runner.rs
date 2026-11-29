@@ -350,20 +350,23 @@ fn attention_decode(bank: &Value, case: &Value) -> Result<Prepared, String> {
         let mask = ops::causal_mask_from_pos(&b, pos, cap, None).unwrap();
         let len = b
             .binary_scalar(
-                poot_graph_ir::BinOp::Add,
+                poot_graph_ir::ElementwiseBinOp::Add,
                 b.reshape(pos, vec![1]).unwrap(),
                 poot_graph_ir::Scalar::I32(1),
             )
             .unwrap();
         let composite = ops::attention_live(
             &b,
-            qi,
-            ops::AttentionKeys::Single(ki),
-            vi,
-            n_rep,
-            scale,
-            mask,
-            None,
+            ops::MaskedAttention {
+                q: qi,
+                keys: ops::AttentionKeys::Single(ki),
+                v: vi,
+                mask,
+                n_rep,
+                scale,
+                attn_logit_softcap: None,
+                sinks: None,
+            },
             len,
         )
         .map_err(|e| format!("the live attention composite: {e:?}"))?;
@@ -671,9 +674,9 @@ pub(crate) fn packed_format(storage: &str) -> Result<WeightFormat, String> {
 /// magnitude: `random_payload`'s codes, each float factor replaced by `2^-8 .. 2^-5` cycling over the blocks. A
 /// random f16 scale spans `2^-24 .. 65504`, which decodes weights past any narrow dtype's range; a checkpoint's do not.
 fn checkpoint_scaled_payload(format: WeightFormat, shape: [usize; 2], seed: u64) -> PackedPayload {
-    use poot_quant::format::{FieldEncoding, FloatFormat, OperandRole, Storage};
+    use poot_quant::format::{FieldEncoding, FloatFormat, OperandRole, OperandStorage};
     let base = poot_quant::test_support::packed::random_payload(format, shape, seed);
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         return base;
     };
     let weight = base.weight();

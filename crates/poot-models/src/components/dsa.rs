@@ -12,13 +12,13 @@
 //! scores plus the causal mask keeps top-k from picking a position the query cannot see.
 
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_tensor::DType;
 use poot_weights::{AttnRole, CompressRole, DsaRole, MlaRole, WeightId, WeightMap, WeightRole};
 
 use super::attention::{carried_cache, first_writes};
 use super::linear::{Weight, WeightError, linear};
-use super::mla::Selection;
+use super::mla::SelectorView;
 use super::norm::{NormParams, norm};
 use super::rope::{RopeParams, apply_rope, rope_rows};
 use super::sparse_top_k::keep_top_k_mask;
@@ -143,7 +143,7 @@ pub fn dsa_scores(
 
     // The head axis reduced, kept at size one so it adds onto the `[rows, 1, t, cap]` mask.
     let dots = b.matmul(q, b.transpose(keys, vec![0, 1, 3, 2])?)?; // [rows, hi, t, cap]
-    let scored = b.binary(BinOp::Mul, ops::relu(b, dots)?, weights)?;
+    let scored = b.binary(ElementwiseBinOp::Mul, ops::relu(b, dots)?, weights)?;
     Ok(b.reduce(RedOp::Sum, scored, 1, true)?)
 }
 
@@ -155,19 +155,19 @@ pub fn dsa_select(
     step: &Step,
     layer: usize,
     x: Traced,
-    sel: Selection,
+    sel: SelectorView,
     w: &DsaWeights,
     p: &DsaParams,
 ) -> Result<Traced, TraceError> {
     let scores = dsa_scores(b, step, layer, x, sel.qr, w, p)?;
-    let ranked = b.binary(BinOp::Add, scores, sel.mask)?;
+    let ranked = b.binary(ElementwiseBinOp::Add, scores, sel.mask)?;
     let keep = keep_top_k_mask(b, ranked, p.topk)?; // 1.0 kept, 0.0 dropped
     let drop = b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, keep, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, keep, Scalar::F32(1.0))?,
         Scalar::F32(-MASK_HIDDEN),
     )?; // 0 kept, MASK_HIDDEN dropped
-    Ok(b.binary(BinOp::Add, sel.mask, drop)?)
+    Ok(b.binary(ElementwiseBinOp::Add, sel.mask, drop)?)
 }
 
 /// The pooled indexer's key LayerNorm epsilon.
@@ -354,25 +354,36 @@ fn pooled_keep(
         b.reshape(b.iota(cap)?, vec![1, 1, cap])?,
         vec![rows, t, cap],
     )?;
-    let visible = b.binary(BinOp::Ge, b.broadcast(pos, vec![rows, t, cap])?, slots)?;
+    let visible = b.binary(
+        ElementwiseBinOp::Ge,
+        b.broadcast(pos, vec![rows, t, cap])?,
+        slots,
+    )?;
 
     // The positions after the last complete pool, and the positions of the pools kept.
     let (tail_from, kept) = if pools == 0 {
-        (b.binary_scalar(BinOp::Mul, pos, Scalar::F32(0.0))?, None)
+        (
+            b.binary_scalar(ElementwiseBinOp::Mul, pos, Scalar::F32(0.0))?,
+            None,
+        )
     } else {
         // Pool `j` ends at position `(j + 1) * pool - 1`: complete once the token reaches it.
         let ends = b.binary_scalar(
-            BinOp::Add,
-            b.binary_scalar(BinOp::Mul, b.iota(pools)?, Scalar::F32(pool as f32))?,
+            ElementwiseBinOp::Add,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                b.iota(pools)?,
+                Scalar::F32(pool as f32),
+            )?,
             Scalar::F32(pool as f32 - 1.0),
         )?;
         let complete = b.binary(
-            BinOp::Ge,
+            ElementwiseBinOp::Ge,
             b.broadcast(pos, vec![rows, t, pools])?,
             b.broadcast(b.reshape(ends, vec![1, 1, pools])?, vec![rows, t, pools])?,
         )?; // [rows, t, pools]
         let tail_from = b.binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             b.reduce(RedOp::Sum, complete, 2, true)?,
             Scalar::F32(pool as f32),
         )?;
@@ -387,11 +398,15 @@ fn pooled_keep(
             b.reshape(w.pool_bias.declare_f32(b)?, vec![1, 1, pool, di])?,
             vec![rows, pools, pool, di],
         )?;
-        let gates = b.binary(BinOp::Add, b.slice(block, 3, di, 2 * di)?, bias)?;
+        let gates = b.binary(ElementwiseBinOp::Add, b.slice(block, 3, di, 2 * di)?, bias)?;
         let weights = ops::softmax(b, b.transpose(gates, vec![0, 1, 3, 2])?)?; // [rows, pools, di, pool]
         let pooled = b.reduce(
             RedOp::Sum,
-            b.binary(BinOp::Mul, weights, b.transpose(keys, vec![0, 1, 3, 2])?)?,
+            b.binary(
+                ElementwiseBinOp::Mul,
+                weights,
+                b.transpose(keys, vec![0, 1, 3, 2])?,
+            )?,
             3,
             false,
         )?; // [rows, pools, di]
@@ -405,12 +420,12 @@ fn pooled_keep(
             vec![rows, 1, di, pools],
         )?;
         let dots = b.binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             ops::relu(b, b.matmul(q, pooled)?)?,
             Scalar::F32(1.0 / (di as f32).sqrt()),
         )?; // [rows, hi, t, pools]
         let head_weights = b.binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             linear(b, x, &ix.weights, None)?,
             Scalar::F32(1.0 / (hi as f32).sqrt()),
         )?;
@@ -420,7 +435,7 @@ fn pooled_keep(
         )?;
         let scores = b.reduce(
             RedOp::Sum,
-            b.binary(BinOp::Mul, dots, head_weights)?,
+            b.binary(ElementwiseBinOp::Mul, dots, head_weights)?,
             1,
             false,
         )?;
@@ -452,9 +467,9 @@ fn pooled_keep(
         (tail_from, Some(spread)) // [rows, t, pools * pool]
     };
     let tail = b.binary(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.binary(
-            BinOp::Ge,
+            ElementwiseBinOp::Ge,
             slots,
             b.broadcast(tail_from, vec![rows, t, cap])?,
         )?,
@@ -464,19 +479,19 @@ fn pooled_keep(
     // only the tail keeps it.
     let pooled = pools * pool;
     let keep = match kept {
-        Some(kept) if pooled == cap => b.binary(BinOp::Add, kept, tail)?,
+        Some(kept) if pooled == cap => b.binary(ElementwiseBinOp::Add, kept, tail)?,
         Some(kept) => b.concat(
             2,
             &[
-                b.binary(BinOp::Add, kept, b.slice(tail, 2, 0, pooled)?)?,
+                b.binary(ElementwiseBinOp::Add, kept, b.slice(tail, 2, 0, pooled)?)?,
                 b.slice(tail, 2, pooled, cap)?,
             ],
         )?,
         None => tail,
     };
     let drop = b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, keep, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, keep, Scalar::F32(1.0))?,
         Scalar::F32(-MASK_HIDDEN),
     )?; // 0 kept, MASK_HIDDEN dropped
     Ok(b.reshape(drop, vec![rows, 1, t, cap])?)
@@ -581,7 +596,7 @@ mod tests {
             .unwrap();
         let out = if select {
             let mask = ops::causal_mask_from_pos(&b, step.pos(), CAP, None).unwrap();
-            dsa_select(&b, &step, 0, xs, Selection { qr: qrs, mask }, &w, &p).unwrap()
+            dsa_select(&b, &step, 0, xs, SelectorView { qr: qrs, mask }, &w, &p).unwrap()
         } else {
             dsa_scores(&b, &step, 0, xs, qrs, &w, &p).unwrap()
         };

@@ -5,7 +5,7 @@
 
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::test_support::graph_fixtures::derive;
-use poot_graph_ir::{Graph, Operand, Storage, ValueId};
+use poot_graph_ir::{Atom, Graph, Storage, ValueId};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Plan, Program, Target, compile, compute_views, plan_eqn_views,
 };
@@ -184,7 +184,7 @@ fn dispatch_count_planned_regression_on_real_qwen2_decode_configs() {
                     matches!(eqn.op, OpKind::Cast { .. })
                         && matches!(
                             eqn.inputs.as_slice(),
-                            [Operand::Value(src)] if program.graph().meta(*src).storage == Storage::Const
+                            [Atom::Value(src)] if program.graph().meta(*src).storage == Storage::Const
                         )
                 })
                 .count();
@@ -247,9 +247,10 @@ fn a_paged_decode_of_the_real_qwen2_config_dispatches_no_gather_or_transpose_of_
         );
         let reshaped_pool = graph.eqns().iter().find(|eqn| {
             matches!(eqn.op, OpKind::Gather { .. } | OpKind::Transpose { .. })
-                && eqn.inputs.iter().any(
-                    |operand| matches!(operand, Operand::Value(value) if written.contains(value)),
-                )
+                && eqn
+                    .inputs
+                    .iter()
+                    .any(|operand| matches!(operand, Atom::Value(value) if written.contains(value)))
         });
         assert!(
             reshaped_pool.is_none(),

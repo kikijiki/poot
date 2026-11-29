@@ -1,19 +1,19 @@
 use crate::context::init::COOPMAT_SUBGROUP_SIZE;
 use crate::kernel::spirv_words;
 use crate::owner::PipelineShape;
-use crate::{Binding, Context, Pipeline, RuntimeError};
+use crate::{Pipeline, VulkanContext, VulkanError, VulkanKernelArg};
 use ash::vk;
 use poot_codegen::CompiledKernel;
 use poot_target::ElementKind;
 use std::sync::Arc;
 
-impl Context {
+impl VulkanContext {
     /// Validate one dispatch's bindings against the kernel's argument `schema` (card 608, SC-002) and
     /// this context, and validate its grid. Every dispatch path goes through here, so a kernel is only ever
     /// bound to exactly the number and native kind of buffers its schema names, all of them children of
     /// this context's device, and none is told more elements than it holds
-    /// ([`RuntimeError::ArgExceedsBuffer`], counted from the binding's byte offset) and no binding
-    /// starts off the device's storage binding alignment ([`RuntimeError::MisalignedBinding`]): the kernel trusts the length it is published, and this safe
+    /// ([`VulkanError::ArgExceedsBuffer`], counted from the binding's byte offset) and no binding
+    /// starts off the device's storage binding alignment ([`VulkanError::MisalignedBinding`]): the kernel trusts the length it is published, and this safe
     /// API is the last place that can refuse it. The executor bounds the same count first on the device
     /// path (`poot_executor::DispatchError::ArgExceedsBuffer`).
     pub(crate) fn check_bindings(
@@ -21,18 +21,18 @@ impl Context {
         schema: &[poot_codegen::ArgSchema],
         wg: [u32; 3],
         threads: [u32; 3],
-        args: &[Binding<'_>],
-    ) -> Result<[u32; 3], RuntimeError> {
+        args: &[VulkanKernelArg<'_>],
+    ) -> Result<[u32; 3], VulkanError> {
         self.owner.check_live("dispatch")?;
         let elements: Vec<ElementKind> = args.iter().map(|a| a.buffer.element()).collect();
         poot_codegen::check_element_schema(schema, &elements)?;
         if args.iter().any(|a| !a.buffer.belongs_to(&self.owner)) {
-            return Err(RuntimeError::ForeignObject("buffer"));
+            return Err(VulkanError::ForeignObject("buffer"));
         }
         let alignment = self.device_caps.storage_offset_align.get();
         for (arg, bound) in args.iter().enumerate() {
             if !bound.offset.is_multiple_of(alignment) {
-                return Err(RuntimeError::MisalignedBinding {
+                return Err(VulkanError::MisalignedBinding {
                     arg,
                     offset: bound.offset,
                     alignment,
@@ -45,7 +45,7 @@ impl Context {
                 .native_elems()
                 .saturating_sub((bound.offset / width) as usize);
             if bound.elems > capacity {
-                return Err(RuntimeError::ArgExceedsBuffer {
+                return Err(VulkanError::ArgExceedsBuffer {
                     arg,
                     elems: bound.elems,
                     capacity,
@@ -58,10 +58,10 @@ impl Context {
 
     /// Build the (module, descriptor-set-layout, pipeline-layout, pipeline) quartet for `kernel`: its
     /// data buffers at bindings `0..n`, the length buffer at binding `n`, and for a trapping kernel the
-    /// error word at `n + 1`. Used uncached by [`Context::dispatch`] and through the cache by
-    /// [`Context::pipeline`]. On failure, everything built so far is torn down before returning the
+    /// error word at `n + 1`. Used uncached by [`VulkanContext::dispatch`] and through the cache by
+    /// [`VulkanContext::pipeline`]. On failure, everything built so far is torn down before returning the
     /// error.
-    pub(crate) fn build_pipeline(&self, kernel: &CompiledKernel) -> Result<Pipeline, RuntimeError> {
+    pub(crate) fn build_pipeline(&self, kernel: &CompiledKernel) -> Result<Pipeline, VulkanError> {
         let shape = PipelineShape::of(kernel)?;
         let facts = crate::spirv::scan(&shape.words);
         // A module with cooperative matrices needs full subgroups of the size its fragments are held across
@@ -78,7 +78,7 @@ impl Context {
                     Some(COOPMAT_SUBGROUP_SIZE)
                 }
                 (supported, local_size_x) => {
-                    return Err(RuntimeError::CooperativeMatrixUnsupported {
+                    return Err(VulkanError::CooperativeMatrixUnsupported {
                         local_size_x,
                         supported,
                     });
@@ -186,7 +186,7 @@ impl Context {
 impl PipelineShape {
     /// Whether `kernel` is the kernel this shape was built from (the cache's identity check, with no
     /// copy of the module), or a typed error if `kernel` was compiled for another backend.
-    pub(crate) fn matches(&self, kernel: &CompiledKernel) -> Result<bool, RuntimeError> {
+    pub(crate) fn matches(&self, kernel: &CompiledKernel) -> Result<bool, VulkanError> {
         Ok(*self.args == *kernel.args()
             && self.has_trap == kernel.has_trap()
             && *self.words == *spirv_words(kernel)?)
@@ -194,7 +194,7 @@ impl PipelineShape {
 
     /// The identity of `kernel`'s pipeline: its SPIR-V module and binding shape, or a typed error if it
     /// was compiled for another backend.
-    pub(crate) fn of(kernel: &CompiledKernel) -> Result<Self, RuntimeError> {
+    pub(crate) fn of(kernel: &CompiledKernel) -> Result<Self, VulkanError> {
         Ok(PipelineShape {
             args: kernel.args().into(),
             has_trap: kernel.has_trap(),
@@ -208,10 +208,10 @@ impl PipelineShape {
 fn check_shuffle_workgroup(
     subgroup_size: Option<u32>,
     local_size_x: Option<u32>,
-) -> Result<(), RuntimeError> {
+) -> Result<(), VulkanError> {
     match (subgroup_size, local_size_x) {
         (Some(size), Some(x)) if x.is_multiple_of(size) => Ok(()),
-        _ => Err(RuntimeError::SubgroupShuffleUnsupported {
+        _ => Err(VulkanError::SubgroupShuffleUnsupported {
             local_size_x,
             subgroup_size,
         }),
@@ -232,7 +232,7 @@ mod shuffle_workgroup_tests {
             assert!(
                 matches!(
                     check_shuffle_workgroup(size, x),
-                    Err(RuntimeError::SubgroupShuffleUnsupported { .. })
+                    Err(VulkanError::SubgroupShuffleUnsupported { .. })
                 ),
                 "{size:?} {x:?}"
             );

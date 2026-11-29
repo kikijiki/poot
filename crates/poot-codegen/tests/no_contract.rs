@@ -40,7 +40,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, compile};
+use poot_codegen::{CodegenTarget, compile};
 use poot_kernel_ir::test_support::no_contract_probe_kernel;
 use poot_test_util::toolchain::{require_amd_clang, require_tools};
 
@@ -60,9 +60,12 @@ fn spirv_marked_subtract_is_decorated_nocontraction_unmarked_is_not() {
     let dir = out_dir("no-contract-spirv");
     for (marked, tag) in [(true, "marked"), (false, "unmarked")] {
         let body = no_contract_probe_kernel(marked);
-        let out =
-            poot_codegen::artifact_path(&dir, &format!("no_contract_{tag}"), Target::SpirvVulkan);
-        let ir = compile(&body, Target::SpirvVulkan, &out)
+        let out = poot_codegen::artifact_path(
+            &dir,
+            &format!("no_contract_{tag}"),
+            CodegenTarget::SpirvVulkan,
+        );
+        let ir = compile(&body, CodegenTarget::SpirvVulkan, &out)
             .unwrap_or_else(|e| panic!("SpirvVulkan compile ({tag}) failed: {e}"));
 
         let val = Command::new("spirv-val")
@@ -129,8 +132,9 @@ fn nvptx_marked_subtract_emits_constrained_intrinsic_under_strictfp() {
     let mut compiled = std::collections::HashMap::new();
     for (marked, tag) in [(true, "marked"), (false, "unmarked")] {
         let body = no_contract_probe_kernel(marked);
-        let out = poot_codegen::artifact_path(&dir, &format!("no_contract_{tag}"), Target::Nvptx);
-        let ir = compile(&body, Target::Nvptx, &out)
+        let out =
+            poot_codegen::artifact_path(&dir, &format!("no_contract_{tag}"), CodegenTarget::Nvptx);
+        let ir = compile(&body, CodegenTarget::Nvptx, &out)
             .unwrap_or_else(|e| panic!("Nvptx compile ({tag}) failed: {e}"));
         let has_constrained = ir.contains("llvm.experimental.constrained.fsub.f32");
         let has_strictfp = ir.contains("strictfp");
@@ -190,7 +194,7 @@ fn amdgcn_marked_subtract_stays_unfused_in_the_compiled_isa() {
         clang.display()
     );
     let dir = out_dir("no-contract-amdgcn");
-    let target = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     for (marked, tag) in [(true, "marked"), (false, "unmarked")] {
         let body = no_contract_probe_kernel(marked);
         let out = poot_codegen::artifact_path(&dir, &format!("no_contract_{tag}"), target);

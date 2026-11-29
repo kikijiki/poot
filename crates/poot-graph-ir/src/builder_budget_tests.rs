@@ -9,8 +9,8 @@ use crate::budget::{
 };
 use crate::builder::append::StagedSite;
 use crate::error::{BuilderCollection, BuilderError};
-use crate::graph::{Operand, Slot, StateRole, Storage, ValidationId};
-use crate::op::{BinOp, OpKind, UnOp};
+use crate::graph::{Atom, Slot, StateRole, Storage, ValidationId};
+use crate::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind};
 use crate::types::{DType, Scalar, TensorType};
 use crate::{Builder, TraceLimits, Traced};
 
@@ -78,10 +78,10 @@ fn equations_admit_the_sixth_and_refuse_the_seventh() {
     let b = Builder::new(sc005(64, 6, 32));
     let mut x = b.constant("x", vector()).unwrap();
     for _ in 0..6 {
-        x = b.unary(UnOp::Neg, x).unwrap();
+        x = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     }
     let (generation, charged) = (b.generation(), b.charged());
-    let refused = budget(b.unary(UnOp::Neg, x).unwrap_err());
+    let refused = budget(b.unary(ElementwiseUnOp::Neg, x).unwrap_err());
     assert_eq!(
         (
             refused.resource,
@@ -102,12 +102,14 @@ fn literal_bytes_admit_the_eighth_scalar_and_refuse_the_byte_36() {
     let b = Builder::new(sc005(64, 64, 32));
     let mut x = b.constant("x", vector()).unwrap();
     for _ in 0..8 {
-        x = b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0)).unwrap();
+        x = b
+            .binary_scalar(ElementwiseBinOp::Add, x, Scalar::F32(1.0))
+            .unwrap();
     }
     assert_eq!(b.charged().literal_bytes, 32);
     let (generation, charged) = (b.generation(), b.charged());
     let refused = budget(
-        b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0))
+        b.binary_scalar(ElementwiseBinOp::Add, x, Scalar::F32(1.0))
             .unwrap_err(),
     );
     assert_eq!(
@@ -127,15 +129,17 @@ fn literal_bytes_admit_the_eighth_scalar_and_refuse_the_byte_36() {
 fn a_refused_equation_appends_nothing_and_a_later_request_still_fits() {
     let b = Builder::new(sc005(64, 64, 4));
     let x = b.constant("x", vector()).unwrap();
-    let first = b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0)).unwrap();
+    let first = b
+        .binary_scalar(ElementwiseBinOp::Add, x, Scalar::F32(1.0))
+        .unwrap();
     let (generation, charged) = (b.generation(), b.charged());
     budget(
-        b.binary_scalar(BinOp::Add, first, Scalar::F32(2.0))
+        b.binary_scalar(ElementwiseBinOp::Add, first, Scalar::F32(2.0))
             .unwrap_err(),
     );
     assert_untouched(&b, generation, charged);
     // A request that needs no literal still fits the same builder.
-    b.unary(UnOp::Neg, first).unwrap();
+    b.unary(ElementwiseUnOp::Neg, first).unwrap();
 }
 
 /// A scenario that ends in controlled metadata allocations: `setup` builds the pre-existing state under
@@ -316,8 +320,8 @@ fn a_staged_equation_and_its_inference_metadata_are_charged_before_they_are_buil
                 let mut plan = b.append_plan(0)?;
                 let x = plan.input("x2", TensorType::f32(vec![2, 3]), Storage::Const)?;
                 plan.equation_named(
-                    OpKind::Unary(UnOp::Neg),
-                    vec![Operand::Value(x.id())],
+                    OpKind::Unary(ElementwiseUnOp::Neg),
+                    vec![Atom::Value(x.id())],
                     Some("negated_value".to_string()),
                 )
                 .map(drop)
@@ -340,7 +344,10 @@ fn a_preflight_charges_its_tables_before_it_builds_them() {
             through_a_plan(b, |b| {
                 let mut plan = b.append_plan(0)?;
                 let x = plan.input("x2", TensorType::f32(vec![2, 3]), Storage::Const)?;
-                let y = plan.equation(OpKind::Unary(UnOp::Neg), vec![Operand::Value(x.id())])?;
+                let y = plan.equation(
+                    OpKind::Unary(ElementwiseUnOp::Neg),
+                    vec![Atom::Value(x.id())],
+                )?;
                 plan.declare_result(y)?;
                 b.preflight_append(plan).map(drop)
             })
@@ -360,7 +367,7 @@ fn an_equation_record_and_its_operand_types_are_charged_before_they_are_cloned()
         act: |b| {
             through_a_plan(b, |b| {
                 let x = b.constant("y", TensorType::f32(vec![2, 3]))?;
-                b.unary(UnOp::Exp, x).map(drop)
+                b.unary(ElementwiseUnOp::Exp, x).map(drop)
             })
         },
         covers: &[
@@ -379,7 +386,7 @@ fn carried_state_witnesses_and_exports_are_charged_before_finish_builds_them() {
         setup: |limits| {
             let b = Builder::new(limits);
             let state = b.state_input("s", vector(), StateRole::Recurrent).unwrap();
-            let next = b.unary(UnOp::Exp, state).unwrap();
+            let next = b.unary(ElementwiseUnOp::Exp, state).unwrap();
             b.reduce(crate::op::RedOp::Sum, next, 0, false).unwrap();
             b
         },
@@ -412,7 +419,7 @@ fn carried_state_witnesses_and_exports_are_charged_before_finish_builds_them() {
 fn a_resumed_graph_is_charged_before_it_is_taken_over() {
     let b = Builder::for_tests();
     let x = b.constant("x", vector()).unwrap();
-    let y = b.unary(UnOp::Neg, x).unwrap();
+    let y = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     let graph = b.finish(y).unwrap();
     // The graph holds two values and one equation: a builder that allows one value refuses it whole.
     let refused = Builder::resume(graph.clone(), limits(1, 8, 32, 1 << 30))
@@ -443,8 +450,8 @@ fn prepared_plan(b: &Builder) -> (crate::builder::append::PreparedBuilderAppend,
         .unwrap();
     let output = plan
         .equation(
-            OpKind::Binary(BinOp::Add),
-            vec![Operand::Value(constant.id()), Operand::Value(slot.id())],
+            OpKind::Binary(ElementwiseBinOp::Add),
+            vec![Atom::Value(constant.id()), Atom::Value(slot.id())],
         )
         .unwrap();
     plan.declare_result(output).unwrap();
@@ -520,7 +527,7 @@ fn a_foreign_dtype_error_releases_what_the_failed_equation_reserved() {
         .unwrap();
     let charged = b.charged();
     assert!(matches!(
-        b.binary(BinOp::Add, a, c),
+        b.binary(ElementwiseBinOp::Add, a, c),
         Err(BuilderError::Inference { .. })
     ));
     assert_eq!(b.charged(), charged);

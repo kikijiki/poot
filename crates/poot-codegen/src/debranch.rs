@@ -9,7 +9,7 @@
 //!
 //! Precondition: every device that runs debranched SPIR-V has robust buffer access enabled. `poot-wgpu-runtime`
 //! gets it from wgpu-hal (below); `poot-vulkan-runtime` builds its own `VkDevice`, enables `robustBufferAccess`
-//! and refuses to open a device that does not advertise it (`RuntimeError::RobustBufferAccessUnsupported`). A
+//! and refuses to open a device that does not advertise it (`VulkanError::RobustBufferAccessUnsupported`). A
 //! new runtime for this target must do the same.
 //!
 //! Out-of-bounds accesses the skipped `Assert` would have guarded against are defined under Vulkan robust

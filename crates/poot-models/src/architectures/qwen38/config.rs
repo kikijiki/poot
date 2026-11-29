@@ -24,7 +24,7 @@ use super::gated_residual::HyperParams;
 use super::qsa::QsaParams;
 use super::{FAMILY, LayerKind};
 use crate::components::attention::{AttentionParams, QkNorm};
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::gdn::{GdnParams, OutputGate};
 use crate::components::gdn_names::GdnTable;
 use crate::components::moe::{GateUpForm, MoeParams};
@@ -47,48 +47,56 @@ const SPEC: DenseSpec = DenseSpec {
     eos: None,
 };
 
-const EXPERT_INTER: Field = Field::new(
+const EXPERT_INTER: ConfigField = ConfigField::new(
     "moe_intermediate_size",
     "qwen4exp.expert_feed_forward_length",
 );
-const SHARED_INTER: Field = Field::new(
+const SHARED_INTER: ConfigField = ConfigField::new(
     "shared_expert_intermediate_size",
     "qwen4exp.expert_shared_feed_forward_length",
 );
-const EXPERTS: Field = Field::new("num_experts", "qwen4exp.expert_count");
-const TOP_K: Field = Field::new("num_experts_per_tok", "qwen4exp.expert_used_count");
-const NORM_TOPK_PROB: Field = Field::hf("norm_topk_prob");
-const KEY_HEADS: Field = Field::new("linear_num_key_heads", "qwen4exp.ssm.group_count");
-const VALUE_HEADS: Field = Field::new("linear_num_value_heads", "qwen4exp.ssm.time_step_rank");
-const KEY_HEAD_DIM: Field = Field::new("linear_key_head_dim", "qwen4exp.ssm.state_size");
-const VALUE_HEAD_DIM: Field = Field::hf("linear_value_head_dim");
-const CONV_KERNEL: Field = Field::new("linear_conv_kernel_dim", "qwen4exp.ssm.conv_kernel");
-const INNER_SIZE: Field = Field::new("", "qwen4exp.ssm.inner_size");
-const PARTIAL_ROTARY: Field = Field::hf("partial_rotary_factor");
-const ROTARY_DIM: Field = Field::new("", "qwen4exp.rope.dimension_count");
-const INDEX_HEADS: Field = Field::new("indexer_n_heads", "qwen4exp.attention.indexer.head_count");
-const INDEX_KV_HEADS: Field = Field::hf("indexer_kv_heads");
-const INDEX_DIM: Field = Field::new("indexer_head_dim", "qwen4exp.attention.indexer.key_length");
-const INDEX_BUDGET: Field = Field::new("indexer_budget", "qwen4exp.attention.indexer.top_k");
-const INDEX_RATIO: Field = Field::hf("indexer_compress_ratio");
-const HC_COUNT: Field = Field::new("hc_count", "qwen4exp.hyper_connection.count");
-const HC_RANK: Field = Field::new("hc_lowrank", "qwen4exp.hyper_connection.low_rank");
-const PLE_EMBED: Field = Field::hf("ple_embed_dim");
-const PLE_KERNEL: Field = Field::new("ple_conv_kernel_size", "qwen4exp.ple.conv_kernel");
-const NGRAM_SIZE: Field = Field::new("ngram_size", "qwen4exp.ple.ngram_size");
-const NGRAM_BASE: Field = Field::hf("ngram_vocab_size_base");
-const NGRAM_HEADS: Field = Field::new("heads_per_ngram", "qwen4exp.ple.heads_per_ngram");
-const NGRAM_DIVISIBLE: Field = Field::hf("make_ngram_vocab_size_divisible_by");
-const NGRAM_SEED: Field = Field::hf("seed");
+const EXPERTS: ConfigField = ConfigField::new("num_experts", "qwen4exp.expert_count");
+const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "qwen4exp.expert_used_count");
+const NORM_TOPK_PROB: ConfigField = ConfigField::hf("norm_topk_prob");
+const KEY_HEADS: ConfigField = ConfigField::new("linear_num_key_heads", "qwen4exp.ssm.group_count");
+const VALUE_HEADS: ConfigField =
+    ConfigField::new("linear_num_value_heads", "qwen4exp.ssm.time_step_rank");
+const KEY_HEAD_DIM: ConfigField =
+    ConfigField::new("linear_key_head_dim", "qwen4exp.ssm.state_size");
+const VALUE_HEAD_DIM: ConfigField = ConfigField::hf("linear_value_head_dim");
+const CONV_KERNEL: ConfigField =
+    ConfigField::new("linear_conv_kernel_dim", "qwen4exp.ssm.conv_kernel");
+const INNER_SIZE: ConfigField = ConfigField::new("", "qwen4exp.ssm.inner_size");
+const PARTIAL_ROTARY: ConfigField = ConfigField::hf("partial_rotary_factor");
+const ROTARY_DIM: ConfigField = ConfigField::new("", "qwen4exp.rope.dimension_count");
+const INDEX_HEADS: ConfigField =
+    ConfigField::new("indexer_n_heads", "qwen4exp.attention.indexer.head_count");
+const INDEX_KV_HEADS: ConfigField = ConfigField::hf("indexer_kv_heads");
+const INDEX_DIM: ConfigField =
+    ConfigField::new("indexer_head_dim", "qwen4exp.attention.indexer.key_length");
+const INDEX_BUDGET: ConfigField =
+    ConfigField::new("indexer_budget", "qwen4exp.attention.indexer.top_k");
+const INDEX_RATIO: ConfigField = ConfigField::hf("indexer_compress_ratio");
+const HC_COUNT: ConfigField = ConfigField::new("hc_count", "qwen4exp.hyper_connection.count");
+const HC_RANK: ConfigField = ConfigField::new("hc_lowrank", "qwen4exp.hyper_connection.low_rank");
+const PLE_EMBED: ConfigField = ConfigField::hf("ple_embed_dim");
+const PLE_KERNEL: ConfigField =
+    ConfigField::new("ple_conv_kernel_size", "qwen4exp.ple.conv_kernel");
+const NGRAM_SIZE: ConfigField = ConfigField::new("ngram_size", "qwen4exp.ple.ngram_size");
+const NGRAM_BASE: ConfigField = ConfigField::hf("ngram_vocab_size_base");
+const NGRAM_HEADS: ConfigField =
+    ConfigField::new("heads_per_ngram", "qwen4exp.ple.heads_per_ngram");
+const NGRAM_DIVISIBLE: ConfigField = ConfigField::hf("make_ngram_vocab_size_divisible_by");
+const NGRAM_SEED: ConfigField = ConfigField::hf("seed");
 
 /// The GGUF metadata only a GGUF carries: the per-layer compress ratios (zero on a linear-attention
 /// layer, the indexer's block width on a full-attention one), the layer interval they must agree
 /// with, and the n-gram block's layer list, row width, end-of-sequence id and stored hash constants.
 const GGUF_RATIOS: &str = "qwen4exp.attention.compress_ratios";
-const GGUF_INTERVAL: Field = Field::new("", "qwen4exp.full_attention_interval");
+const GGUF_INTERVAL: ConfigField = ConfigField::new("", "qwen4exp.full_attention_interval");
 const GGUF_PLE_LAYERS: &str = "qwen4exp.ple.layers";
-const GGUF_PLE_ROW: Field = Field::new("", "qwen4exp.embedding_length_per_layer_input");
-const GGUF_PLE_EOS: Field = Field::new("", "qwen4exp.ple.eos_token_id");
+const GGUF_PLE_ROW: ConfigField = ConfigField::new("", "qwen4exp.embedding_length_per_layer_input");
+const GGUF_PLE_EOS: ConfigField = ConfigField::new("", "qwen4exp.ple.eos_token_id");
 const GGUF_PLE_MULTIPLIERS: &str = "qwen4exp.ple.layer_multipliers";
 const GGUF_PLE_OFFSETS: &str = "qwen4exp.ple.head_offsets";
 const GGUF_PLE_VOCABS: &str = "qwen4exp.ple.head_vocab_sizes";
@@ -202,7 +210,7 @@ impl Qwen4ExpParams {
         let dims = DenseDims::read_with_inter(&fields, &SPEC, EXPERT_INTER)?;
         if layout == Layout::Hf {
             for unsupported in ["attention_bias", "use_sliding_window"] {
-                if fields.flag(Field::hf(unsupported), false)? {
+                if fields.flag(ConfigField::hf(unsupported), false)? {
                     return Err(fields.error(unsupported, ConfigReason::Unsupported));
                 }
             }
@@ -474,7 +482,7 @@ fn ple_params(
             .and_then(|id| u32::try_from(id).ok())
             .ok_or(fields.error("eos_token_id", ConfigReason::WrongType))?,
         None => fields
-            .token(Field::hf("eos_token_id"))?
+            .token(ConfigField::hf("eos_token_id"))?
             .ok_or(fields.error("eos_token_id", ConfigReason::Missing))?,
     };
     let seed = fields.opt_u64(NGRAM_SEED)?.unwrap_or(DEFAULT_SEED);

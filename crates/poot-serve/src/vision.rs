@@ -22,7 +22,7 @@ use poot_llm::driver::DriverOptions;
 use poot_llm::driver::{BackendChoice, ModelHandle, open_executor};
 use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Prepared};
 
-use crate::api::RefusedRequest;
+use crate::api::{ApiError, Refused};
 use crate::batch::engine::panic_reason;
 use crate::engine_plan::{Death, EngineHealth};
 use crate::lifecycle::{ClientGone, WorkerRegistry, drain_cancellation_requested};
@@ -67,13 +67,35 @@ pub(crate) struct ImageClient {
 pub(crate) enum ImageError {
     /// The images or the question are the client's to fix.
     #[error(transparent)]
-    Refused(#[from] RefusedRequest),
-    /// The vision thread is gone, hung past the deadline, or the tower failed.
+    Refused(#[from] Refused),
     #[error("the image front end failed: {0}")]
-    Failed(String),
+    Failed(#[from] VisionFault),
     /// The wait ended because the client hung up or the server is draining.
     #[error(transparent)]
     Interrupted(GenerationError),
+}
+
+/// How the vision thread failed: the server's fault, never the request's.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum VisionFault {
+    #[error("the vision thread is gone")]
+    ThreadGone,
+    #[error("the vision thread ended mid-request")]
+    ThreadEnded,
+    #[error("the vision thread did not answer within {secs} s")]
+    Deadline { secs: u64 },
+    #[error(transparent)]
+    FrontEnd(FrontEndError),
+}
+
+impl From<ImageError> for ApiError {
+    fn from(error: ImageError) -> Self {
+        match error {
+            ImageError::Refused(refused) => ApiError::Refused(refused),
+            ImageError::Failed(fault) => ApiError::ImageFrontEnd(fault),
+            ImageError::Interrupted(interrupted) => ApiError::Generation(interrupted),
+        }
+    }
 }
 
 /// What the vision thread runs: the lowering of a conversation's encoded images to a prompt. A
@@ -193,8 +215,8 @@ fn run_vision_thread(
 
 /// The image bytes of an OpenAI `image_url`: a `data:` URI with base64 content. A URL to fetch is
 /// refused; this server makes no outbound requests.
-fn image_bytes(url: &str) -> Result<Vec<u8>, RefusedRequest> {
-    let refuse = |reason: &str| RefusedRequest(format!("image_url: {reason}"));
+fn image_bytes(url: &str) -> Result<Vec<u8>, Refused> {
+    let refuse = |reason: &str| Refused::invalid(format!("image_url: {reason}"));
     let Some(rest) = url.strip_prefix("data:") else {
         return Err(refuse(
             "only data: URIs are accepted; this server does not fetch URLs",
@@ -217,10 +239,10 @@ fn image_bytes(url: &str) -> Result<Vec<u8>, RefusedRequest> {
 /// `decode` turns one `image_url` into its bytes.
 pub(crate) fn admit_images(
     urls: &[String],
-    mut decode: impl FnMut(&str) -> Result<Vec<u8>, RefusedRequest>,
-) -> Result<Vec<Vec<u8>>, RefusedRequest> {
+    mut decode: impl FnMut(&str) -> Result<Vec<u8>, Refused>,
+) -> Result<Vec<Vec<u8>>, Refused> {
     if urls.len() > MAX_IMAGES_PER_REQUEST {
-        return Err(RefusedRequest(format!(
+        return Err(Refused::invalid(format!(
             "the request carries {} images: the limit is {MAX_IMAGES_PER_REQUEST}",
             urls.len()
         )));
@@ -231,7 +253,7 @@ pub(crate) fn admit_images(
             let bytes = decode(url)?;
             pixels = pixels.saturating_add(header_pixels(&bytes)?);
             if pixels > MAX_IMAGE_PIXELS_PER_REQUEST {
-                return Err(RefusedRequest(format!(
+                return Err(Refused::invalid(format!(
                     "the request's images hold at least {pixels} pixels: the limit is {MAX_IMAGE_PIXELS_PER_REQUEST}"
                 )));
             }
@@ -241,8 +263,8 @@ pub(crate) fn admit_images(
 }
 
 /// The pixel count an image's header declares, read without decoding a pixel.
-fn header_pixels(bytes: &[u8]) -> Result<u64, RefusedRequest> {
-    let refuse = |reason: String| RefusedRequest(format!("image_url: {reason}"));
+fn header_pixels(bytes: &[u8]) -> Result<u64, Refused> {
+    let refuse = |reason: String| Refused::invalid(format!("image_url: {reason}"));
     let (width, height) = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| refuse(format!("the image cannot be read: {e}")))?
@@ -270,11 +292,11 @@ impl ImageClient {
                 turns,
                 reply,
             })
-            .map_err(|_| ImageError::Failed("the vision thread is gone".into()))?;
+            .map_err(|_| VisionFault::ThreadGone)?;
         let prepared = self.await_answer(&answer, client_gone)?;
         prepared.map_err(|error| match error {
-            FrontEndError::Refused(reason) => RefusedRequest(reason).into(),
-            failed @ FrontEndError::Failed(_) => ImageError::Failed(failed.to_string()),
+            FrontEndError::Refused(reason) => Refused::invalid(reason).into(),
+            failed @ FrontEndError::Failed(_) => VisionFault::FrontEnd(failed).into(),
         })
     }
 
@@ -291,19 +313,17 @@ impl ImageClient {
             match answer.recv_timeout(REPLY_POLL_INTERVAL) {
                 Ok(prepared) => return Ok(prepared),
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(ImageError::Failed(
-                        "the vision thread ended mid-request".into(),
-                    ));
+                    return Err(VisionFault::ThreadEnded.into());
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     if client_gone() {
                         return Err(ImageError::Interrupted(GenerationError::ClientCancelled));
                     }
                     if Instant::now() >= deadline {
-                        return Err(ImageError::Failed(format!(
-                            "the vision thread did not answer within {} s",
-                            self.deadline.as_secs()
-                        )));
+                        return Err(VisionFault::Deadline {
+                            secs: self.deadline.as_secs(),
+                        }
+                        .into());
                     }
                 }
             }

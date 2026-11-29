@@ -148,7 +148,9 @@ fn completions_handlers_submit_bounded_max_new() {
                     if streaming {
                         stream_completion(&mut server, &served, &metrics, &req).map(drop)
                     } else {
-                        handle_completion(&served, &metrics, &req, &|| false).map(drop)
+                        handle_completion(&served, &metrics, &req, &|| false)
+                            .map(drop)
+                            .map_err(anyhow::Error::new)
                     }
                 });
                 let EngineMsg::Generate(job) = engine_rx
@@ -335,19 +337,34 @@ fn clamp_logprobs_boundaries() {
     assert_eq!(clamp_logprobs(usize::MAX), MAX_LOGPROBS);
 }
 
-/// card 224: `handle_completion`/`handle_chat` wrap a guided-decode constraint-compile failure in `GuidedDecodeError` so the shared error path can tell it from an internal failure.
-/// `classify_handler_error` reads that back; this is a revert-catch for both the wrapping (map_err(GuidedDecodeError) at the apply_guided call sites) and the classification.
+/// A constraint that does not compile is the client's: `apply_guided` returns it as a refusal, answered
+/// 400. A failure of the text services on text the server produced is not: it is a 500.
+/// Mutation: answer `ApiError::Refused` with 500 in `status_and_type`; the first status reads 500.
 #[test]
-fn guided_decode_error_classifies_400_other_errors_stay_500() {
-    let guided: anyhow::Error = GuidedDecodeError(anyhow::anyhow!("bad guided_regex")).into();
-    let (status, ty) = classify_handler_error(&guided);
-    assert_eq!(status, 400);
-    assert_eq!(ty, "invalid_request_error");
+fn a_constraint_that_does_not_compile_is_a_400_and_a_server_text_failure_a_500() {
+    let model = tiny_model();
+    let refused = apply_guided(
+        Sampler::greedy(),
+        model.text(),
+        &None,
+        &None,
+        &Some("root ::= (".to_string()),
+        &None,
+        &None,
+        &None,
+        &None,
+    )
+    .map(drop)
+    .expect_err("the grammar does not parse");
+    assert_eq!(refused.kind, RefusalKind::InvalidRequest);
+    assert!(refused.reason.contains("guided_grammar"), "{refused}");
+    assert_eq!(
+        ApiError::from(refused).status_and_type(),
+        (400, "invalid_request_error")
+    );
 
-    let other = anyhow::anyhow!("some unrelated internal failure");
-    let (status, ty) = classify_handler_error(&other);
-    assert_eq!(status, 500);
-    assert_eq!(ty, "server_error");
+    let server = ApiError::from(poot_text::TextError::Msg("a decode failed".into()));
+    assert_eq!(server.status_and_type(), (500, "server_error"));
 }
 
 /// A SentencePiece vocabulary with `add_space_prefix`: the word-initial piece `\u{2581}the` decodes to
@@ -421,14 +438,15 @@ fn a_driver_with_only_token_inputs_refuses_an_image_audio_video_or_unknown_part_
         drop(job_rx);
         let error = handle_chat(&served, &metrics, &req, &|| false)
             .expect_err("a part the driver cannot take must be refused, not ignored");
-        let refusal = error
-            .downcast_ref::<UnsupportedCapabilityError>()
-            .unwrap_or_else(|| panic!("{modality}: expected the typed refusal, got {error:#}"));
-        assert_eq!(refusal.modality, modality);
-        assert_eq!(
-            classify_handler_error(&error),
-            (400, "unsupported_capability")
+        let ApiError::Refused(refusal) = &error else {
+            panic!("{modality}: expected the typed refusal, got {error:?}");
+        };
+        assert_eq!(refusal.kind, RefusalKind::UnsupportedCapability);
+        assert!(
+            refusal.reason.contains(&format!("{modality} input")),
+            "{refusal}"
         );
+        assert_eq!(error.status_and_type(), (400, "unsupported_capability"));
         assert_eq!(
             metrics.requests.load(Ordering::SeqCst),
             0,
@@ -455,10 +473,7 @@ fn an_image_part_is_taken_only_by_a_model_with_an_image_front_end() {
         r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}"#,
     );
     let refusal = reject_unsupported_modality(false, &image).expect_err("no image front end");
-    assert_eq!(
-        classify_handler_error(&refusal),
-        (400, "unsupported_capability")
-    );
+    assert_eq!(refusal.kind, RefusalKind::UnsupportedCapability);
     assert!(refusal.to_string().contains("image front end"), "{refusal}");
     reject_unsupported_modality(true, &image).expect("an image front end takes the image part");
     let audio = chat_req_with_part(r#"{"type":"input_audio","input_audio":{"data":"AAAA"}}"#);

@@ -20,9 +20,9 @@
 use std::collections::HashSet;
 
 use poot_graph_ir::graph::{
-    EditError, Eqn, Graph, GraphEdit, LayerIndex, Operand, Storage, ValueMeta,
+    Atom, EditError, Eqn, Graph, GraphEdit, LayerIndex, Storage, ValueMeta,
 };
-use poot_graph_ir::op::{BinOp, ContractionHead, OpKind, RedOp, UnOp};
+use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_graph_ir::{FragmentDtype, KeyLayout, Scalar, TensorType, ValidationId, ValueId};
 use poot_tensor::DType;
 
@@ -44,7 +44,7 @@ pub(crate) fn check_f16_ranges(g: &Graph) -> Result<Graph, EditError> {
     let mut eqns: Vec<Eqn> = Vec::with_capacity(g.eqns().len());
     for eqn in g.eqns() {
         for (role, position) in rounded_operands(g, eqn) {
-            let Operand::Value(value) = eqn.inputs[position] else {
+            let Atom::Value(value) = eqn.inputs[position] else {
                 continue;
             };
             if !watched.insert(value) {
@@ -119,7 +119,7 @@ fn rounded_operands(g: &Graph, eqn: &Eqn) -> Vec<(&'static str, usize)> {
     candidates
         .into_iter()
         .filter(|&(_, position)| match eqn.inputs.get(position) {
-            Some(Operand::Value(value)) => {
+            Some(Atom::Value(value)) => {
                 let meta = g.meta(*value);
                 !is_already_f16(meta.aval.dtype) && !is_fixed_before_the_run(meta.storage)
             }
@@ -158,12 +158,12 @@ fn emit_range_count(
     x: ValueId,
     layer: Option<LayerIndex>,
 ) -> ValueId {
-    let mut step = |edit: &mut GraphEdit, op: OpKind, inputs: Vec<Operand>| {
+    let mut step = |edit: &mut GraphEdit, op: OpKind, inputs: Vec<Atom>| {
         let types: Vec<TensorType> = inputs
             .iter()
             .map(|operand| match operand {
-                Operand::Value(value) => edit.aval(*value).clone(),
-                Operand::Lit(scalar) => scalar.ty(),
+                Atom::Value(value) => edit.aval(*value).clone(),
+                Atom::Lit(scalar) => scalar.ty(),
             })
             .collect();
         let aval = op
@@ -180,37 +180,41 @@ fn emit_range_count(
         });
         out
     };
-    let value = |v: ValueId| Operand::Value(v);
+    let value = |v: ValueId| Atom::Value(v);
     let x = if edit.aval(x).dtype == DType::F32 {
         x
     } else {
-        step(
-            edit,
-            OpKind::Cast { to: DType::F32 },
-            vec![Operand::Value(x)],
-        )
+        step(edit, OpKind::Cast { to: DType::F32 }, vec![Atom::Value(x)])
     };
     // `-|x| >= -65519.996` is false for NaN, so the complement counts it.
-    let neg = step(edit, OpKind::Unary(UnOp::Neg), vec![value(x)]);
-    let magnitude = step(edit, OpKind::Binary(BinOp::Max), vec![value(x), value(neg)]);
-    let neg_magnitude = step(edit, OpKind::Unary(UnOp::Neg), vec![value(magnitude)]);
+    let neg = step(edit, OpKind::Unary(ElementwiseUnOp::Neg), vec![value(x)]);
+    let magnitude = step(
+        edit,
+        OpKind::Binary(ElementwiseBinOp::Max),
+        vec![value(x), value(neg)],
+    );
+    let neg_magnitude = step(
+        edit,
+        OpKind::Unary(ElementwiseUnOp::Neg),
+        vec![value(magnitude)],
+    );
     let in_range = step(
         edit,
-        OpKind::Binary(BinOp::Ge),
+        OpKind::Binary(ElementwiseBinOp::Ge),
         vec![
             value(neg_magnitude),
-            Operand::Lit(Scalar::F32(-LARGEST_IN_RANGE)),
+            Atom::Lit(Scalar::F32(-LARGEST_IN_RANGE)),
         ],
     );
     let negated = step(
         edit,
-        OpKind::Binary(BinOp::Mul),
-        vec![value(in_range), Operand::Lit(Scalar::F32(-1.0))],
+        OpKind::Binary(ElementwiseBinOp::Mul),
+        vec![value(in_range), Atom::Lit(Scalar::F32(-1.0))],
     );
     let bad = step(
         edit,
-        OpKind::Binary(BinOp::Add),
-        vec![value(negated), Operand::Lit(Scalar::F32(1.0))],
+        OpKind::Binary(ElementwiseBinOp::Add),
+        vec![value(negated), Atom::Lit(Scalar::F32(1.0))],
     );
     // Two reductions at most, whatever the rank (a reshape is a view): the last axis of every row, then the rows.
     // One flat reduction over a prefill's elements would be one workgroup's serial loop; one reduction per axis

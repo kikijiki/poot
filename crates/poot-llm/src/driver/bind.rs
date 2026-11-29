@@ -21,8 +21,9 @@ use std::sync::Arc;
 use poot_blocks::sampling::{HISTORY_WRITE_TAG, SamplerInput};
 use poot_graph_ir::{ForwardSlotMap, Graph, Slot, SlotKey};
 use poot_models::io::{
-    Cadence, Fill, InputId, InputSet, InputValue, Layout, ModelSchema, PadValue, Per, Presence,
-    ProgramSpec, RequestInput, RequestInputs, RequestPart, SlotBinding, StepInput, TokenValues,
+    Cadence, Fill, InputId, InputSet, InputValue, ModelSchema, PadValue, Per, PositionLayout,
+    Presence, ProgramSpec, RequestInput, RequestInputs, RequestPart, SlotBinding, StepInput,
+    TokenValues,
 };
 use poot_tensor::{DType, HostTensor};
 
@@ -415,7 +416,7 @@ fn token_value<'a>(request: &BoundRequest, feed: &'a RowFeed<'_>) -> Option<&'a 
 fn token_values(
     request: &BoundRequest,
     width: usize,
-    layout: Layout,
+    layout: PositionLayout,
     shape: &[usize],
     frame: &RequestFrame<'_>,
 ) -> HostTensor {
@@ -429,8 +430,8 @@ fn token_values(
             let position = feed.start + j;
             for axis in 0..width {
                 let at = match layout {
-                    Layout::TokenMajor => column * width + axis,
-                    Layout::AxisMajor => axis * columns + column,
+                    PositionLayout::TokenMajor => column * width + axis,
+                    PositionLayout::AxisMajor => axis * columns + column,
                 };
                 match (
                     &mut cells,
@@ -526,7 +527,7 @@ mod tests {
     const SPARSE: InputId = InputId::new("sparse");
     const ROWS: InputId = InputId::new("rows");
 
-    fn token_input(id: InputId, tag: &str, width: usize, layout: Layout) -> RequestInput {
+    fn token_input(id: InputId, tag: &str, width: usize, layout: PositionLayout) -> RequestInput {
         RequestInput::new(
             id,
             SlotKey::new(Slot::Activation, Some(tag)),
@@ -550,7 +551,7 @@ mod tests {
                 DType::F32,
                 Per::Token {
                     width: 2,
-                    layout: Layout::TokenMajor,
+                    layout: PositionLayout::TokenMajor,
                     presence: Some(SlotKey::new(Slot::Activation, Some("sparse_at"))),
                 },
                 PadValue::F32(0.0),
@@ -576,7 +577,7 @@ mod tests {
 
     fn schema() -> ModelSchema {
         ModelSchema::builder()
-            .input(token_input(POSITIONS, "axes", 3, Layout::AxisMajor))
+            .input(token_input(POSITIONS, "axes", 3, PositionLayout::AxisMajor))
             .input(sparse_input())
             .input(row_input(true))
             .step(

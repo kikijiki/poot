@@ -11,7 +11,10 @@
 use std::sync::Arc;
 
 use poot_executor::{DeviceTime, ExecError, Executor, LateInputs, NoSync, StepInputs};
-use poot_graph_ir::{BinOp, Builder, Outputs, Scalar, Slot, SlotKey, StateRole, TensorType, UnOp};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, Outputs, Scalar, Slot, SlotKey, StateRole,
+    TensorType,
+};
 use poot_graph_plan::{CompileLimits, Target};
 use poot_quant::weights::WeightStore;
 use poot_tensor::{DType, HostTensor};
@@ -48,17 +51,21 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
     let late = b
         .slot_named(Slot::Activation, "late", TensorType::f32(vec![2]))
         .map_err(|e| e.to_string())?;
-    let carried = b.binary(BinOp::Add, state, x).map_err(|e| e.to_string())?;
+    let carried = b
+        .binary(ElementwiseBinOp::Add, state, x)
+        .map_err(|e| e.to_string())?;
     let y = b
-        .binary_scalar(BinOp::Add, carried, Scalar::F32(1.0))
+        .binary_scalar(ElementwiseBinOp::Add, carried, Scalar::F32(1.0))
         .map_err(|e| e.to_string())?;
     let doubled = b
-        .binary_scalar(BinOp::Mul, y, Scalar::F32(2.0))
+        .binary_scalar(ElementwiseBinOp::Mul, y, Scalar::F32(2.0))
         .map_err(|e| e.to_string())?;
     let shifted = b
-        .binary(BinOp::Add, doubled, late)
+        .binary(ElementwiseBinOp::Add, doubled, late)
         .map_err(|e| e.to_string())?;
-    let out = b.unary(UnOp::Neg, shifted).map_err(|e| e.to_string())?;
+    let out = b
+        .unary(ElementwiseUnOp::Neg, shifted)
+        .map_err(|e| e.to_string())?;
     let boundary = poot_graph_ir::BoundaryId(y.id());
     let graph = b
         .finish(

@@ -19,13 +19,13 @@ use std::sync::Arc;
 use crate::exact_options;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Arg, Device, DeviceTime, Dispatch, EntryId, ExecutableId, Executor, NoSync, StepInputs,
+    Arg, Device, DeviceDispatch, DeviceTime, EntryId, ExecutableId, Executor, NoSync, StepInputs,
     WeightUpload,
 };
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::{
-    BinOp, Builder, Graph, RedOp, Scalar, Slot, SlotKey, StateRole, Storage, TensorType, UnOp,
-    ValidationId,
+    Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, RedOp, Scalar, Slot, SlotKey, StateRole,
+    Storage, TensorType, ValidationId,
 };
 use poot_graph_plan::{
     Target, multi_device::topology::DeviceId, staged::DevicePlacement, staged::ExpertPlacement,
@@ -405,35 +405,35 @@ fn export_fixture() -> (Graph, Graph) {
     let (a, a2, c, d, witness, k0_in, k0_out);
     {
         let _layer = b.layer_scope(0);
-        a = b.binary(BinOp::Mul, x, w).unwrap();
-        a2 = b.binary(BinOp::Mul, x, w).unwrap();
-        c = b.binary(BinOp::Add, a, v).unwrap();
-        d = b.binary(BinOp::Sub, a, v).unwrap();
+        a = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+        a2 = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+        c = b.binary(ElementwiseBinOp::Add, a, v).unwrap();
+        d = b.binary(ElementwiseBinOp::Sub, a, v).unwrap();
         k0_in = b
             .state_input("k0", TensorType::f32(vec![4]), StateRole::Recurrent)
             .unwrap();
-        k0_out = b.binary(BinOp::Add, k0_in, c).unwrap();
+        k0_out = b.binary(ElementwiseBinOp::Add, k0_in, c).unwrap();
         let total = b.reduce(RedOp::Sum, d, 0, true).unwrap();
-        let negated = b.unary(UnOp::Neg, total).unwrap();
+        let negated = b.unary(ElementwiseUnOp::Neg, total).unwrap();
         witness = b
-            .binary_scalar(BinOp::Ge, negated, Scalar::F32(1.0e9))
+            .binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(1.0e9))
             .unwrap();
     }
     let (g, k1_in, k1_out);
     {
         let _layer = b.layer_scope(1);
-        let e = b.binary(BinOp::Mul, a, a2).unwrap();
-        let f = b.binary(BinOp::Add, e, c).unwrap();
-        g = b.binary(BinOp::Mul, f, d).unwrap();
+        let e = b.binary(ElementwiseBinOp::Mul, a, a2).unwrap();
+        let f = b.binary(ElementwiseBinOp::Add, e, c).unwrap();
+        g = b.binary(ElementwiseBinOp::Mul, f, d).unwrap();
         k1_in = b
             .state_input("k1", TensorType::f32(vec![4]), StateRole::Recurrent)
             .unwrap();
-        k1_out = b.binary(BinOp::Add, k1_in, g).unwrap();
+        k1_out = b.binary(ElementwiseBinOp::Add, k1_in, g).unwrap();
     }
     let out;
     {
         let _layer = b.layer_scope(2);
-        out = b.binary(BinOp::Add, g, c).unwrap();
+        out = b.binary(ElementwiseBinOp::Add, g, c).unwrap();
     }
     let state = [(k0_in, k0_out), (k1_in, k1_out)];
     let validated = b
@@ -546,7 +546,7 @@ impl<D: Device> Device for Counting<D> {
     fn begin(&mut self) -> Result<(), Self::Error> {
         self.inner.begin()
     }
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Self::Error> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
         self.counts.dispatches.set(self.counts.dispatches.get() + 1);
         let inputs: Vec<Arg<'_, D>> = d
             .inputs
@@ -557,7 +557,7 @@ impl<D: Device> Device for Counting<D> {
                 elems: arg.elems,
             })
             .collect();
-        self.inner.dispatch(Dispatch {
+        self.inner.dispatch(DeviceDispatch {
             kernel: d.kernel,
             inputs: &inputs,
             output: Arg {

@@ -31,7 +31,7 @@
 //! descriptor that has the operand.
 //!
 //! Extended for POOT-1542 (`Tq1_0`; piecewise layouts and a lane map): 13 rows inserted in list order and none changed (the
-//! other 442 rows are byte-identical to the table before the change). `BitLayout` and the lattice's `LaneMap` are now
+//! other 442 rows are byte-identical to the table before the change). `BitLayout` and the lattice's `LatticeLaneMap` are now
 //! lists of segments, and a layout of one segment emits the code it did: the selection among segments and the
 //! per-run offsets exist only for a descriptor with more than one.
 //!

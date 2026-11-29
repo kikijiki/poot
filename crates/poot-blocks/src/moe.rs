@@ -7,12 +7,12 @@ use poot_graph_ir::ops::last_axis;
 use poot_graph_ir::ops::{
     canonical_router_scores, linear, stable_descending_rank, swiglu, top_k_keep_mask,
 };
-use poot_graph_ir::{BinOp, Builder, BuilderError, RedOp, Traced, UnOp};
+use poot_graph_ir::{Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, RedOp, Traced};
 
 /// The learned tensors of one MoE layer, as the MoE builders ([`moe`], [`moe_sparse`], [`moe_grouped`]) read them:
 /// the router `[H, E]`, the fused gate||up `[E, H, 2*I]` and the per-expert down `[E, I, H]`.
 #[derive(Clone, Copy, Debug)]
-pub struct MoeWeights {
+pub struct MoeTensors {
     /// The router `[H, E]`.
     pub router_w: Traced,
     /// The fused gate||up projection `[E, H, 2*I]`.
@@ -56,11 +56,11 @@ pub(crate) fn normalized_top_k_gate_from_rank(
     // The global maximum is selected for every valid k. Multiplication by the exact mask makes dropped
     // terms exactly zero and the denominator contains exactly the selected k terms.
     let m = b.reduce(RedOp::Max, scores, last, true)?;
-    let shifted = b.binary(BinOp::Sub, scores, m)?;
-    let ex = b.unary(UnOp::Exp, shifted)?;
-    let selected = b.binary(BinOp::Mul, ex, keep)?;
+    let shifted = b.binary(ElementwiseBinOp::Sub, scores, m)?;
+    let ex = b.unary(ElementwiseUnOp::Exp, shifted)?;
+    let selected = b.binary(ElementwiseBinOp::Mul, ex, keep)?;
     let denom = b.reduce(RedOp::Sum, selected, last, true)?;
-    b.binary(BinOp::Div, selected, denom)
+    b.binary(ElementwiseBinOp::Div, selected, denom)
 }
 
 /// MoE top-k gating as a primitive composition: router scores `[.., E]` -> per-row gate weights
@@ -94,7 +94,7 @@ pub fn top_k_gate(b: &Builder, x: Traced, k: usize) -> Result<Traced, BuilderErr
 pub fn moe(
     b: &Builder,
     x: Traced,
-    weights: MoeWeights,
+    weights: MoeTensors,
     dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
     // Decode (L=1): gather-free sparse form (card 088). Prefill (L>1): grouped form (spec 136),
@@ -118,10 +118,10 @@ pub fn moe(
 pub fn moe_dense(
     b: &Builder,
     x: Traced,
-    weights: MoeWeights,
+    weights: MoeTensors,
     dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
-    let MoeWeights {
+    let MoeTensors {
         router_w,
         w_in,
         w_out,
@@ -151,7 +151,7 @@ pub fn moe_dense(
     // LAST axis first ([E,L,H] -> [L,H,E]) because the GPU executor only reduces the last axis; the
     // result equals an axis-0 reduce.
     let gate_w = b.reshape(b.transpose(gate, vec![1, 0])?, vec![n_experts, l, 1])?; // [E, L, 1]
-    let weighted = b.binary(BinOp::Mul, out, gate_w)?; // [E, L, H]
+    let weighted = b.binary(ElementwiseBinOp::Mul, out, gate_w)?; // [E, L, H]
     let weighted_t = b.transpose(weighted, vec![1, 2, 0])?; // [L, H, E]
     let y = b.reduce(RedOp::Sum, weighted_t, 2, false)?; // [L, H]
     b.reshape(y, vec![1, l, h])
@@ -167,10 +167,10 @@ pub fn moe_dense(
 pub fn moe_sparse(
     b: &Builder,
     x: Traced,
-    weights: MoeWeights,
+    weights: MoeTensors,
     dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
-    let MoeWeights {
+    let MoeTensors {
         router_w,
         w_in,
         w_out,
@@ -202,7 +202,7 @@ pub fn moe_sparse(
 
     // weight by the selected gate values and sum over the k experts (move k to the last axis for the reduce).
     let gate_kw = b.reshape(gate_k, vec![k, 1])?; // [k, 1]
-    let weighted = b.binary(BinOp::Mul, out, gate_kw)?; // [k, H]
+    let weighted = b.binary(ElementwiseBinOp::Mul, out, gate_kw)?; // [k, H]
     let weighted_t = b.transpose(weighted, vec![1, 0])?; // [H, k]
     let y = b.reduce(RedOp::Sum, weighted_t, 1, false)?; // [H]
     b.reshape(y, vec![1, 1, h])
@@ -222,7 +222,7 @@ pub fn moe_sparse(
 /// 4. `gate_sorted[L,k]` (B1, FR-010): there is no batched take-along-axis primitive (`Gather` shares one
 ///    index set across all leading rows), so the per-slot gate value is selected via a one-hot over the
 ///    shared rank: `gate_sorted[l,r] = sum_e eq(rank[l,e],r) * gate[l,e]`, `eq(a,b) = ge(a,b)*ge(b,a)` (exact
-///    for the integer-valued rank; only `Ge` exists in `BinOp`). The `r in 0..k` values reuse the existing
+///    for the integer-valued rank; only `Ge` exists in `ElementwiseBinOp`). The `r in 0..k` values reuse the existing
 ///    `iota[E]` range ([`moe_sparse`] already requires it) sliced to `[0..k]` - no new equation.
 /// 5. Flatten to `M = L*k` rows, row `l*k+s` = `(token l, slot s)` consistently across all three flattened
 ///    tensors (row-major reshape of a shared `[L,k,..]` shape): `idx_flat[M]`, `x_flat[M,H]` (token `x`
@@ -257,11 +257,11 @@ pub fn moe_grouped_prep(
     let r_iota = b.slice(iota_e, 0, 0, k)?; // [k]: 0..k
     let rank_b = b.broadcast(b.reshape(rank, vec![l, 1, e])?, vec![l, k, e])?; // [L,k,E]: rank[l,e]
     let r_b = b.broadcast(b.reshape(r_iota, vec![1, k, 1])?, vec![l, k, e])?; // [L,k,E]: r
-    let ge1 = b.binary(BinOp::Ge, rank_b, r_b)?; // rank[l,e] >= r
-    let ge2 = b.binary(BinOp::Ge, r_b, rank_b)?; // r >= rank[l,e]
-    let eq = b.binary(BinOp::Mul, ge1, ge2)?; // eq(rank[l,e], r): exact for integer-valued rank
+    let ge1 = b.binary(ElementwiseBinOp::Ge, rank_b, r_b)?; // rank[l,e] >= r
+    let ge2 = b.binary(ElementwiseBinOp::Ge, r_b, rank_b)?; // r >= rank[l,e]
+    let eq = b.binary(ElementwiseBinOp::Mul, ge1, ge2)?; // eq(rank[l,e], r): exact for integer-valued rank
     let gate_b = b.broadcast(b.reshape(gate, vec![l, 1, e])?, vec![l, k, e])?; // [L,k,E]: gate[l,e]
-    let sel = b.binary(BinOp::Mul, eq, gate_b)?; // [L,k,E]
+    let sel = b.binary(ElementwiseBinOp::Mul, eq, gate_b)?; // [L,k,E]
     let gate_sorted = b.reduce(RedOp::Sum, sel, 2, false)?; // [L, k]: gate value at (token l, slot r)
 
     // 5. flatten (token, slot) -> M = L*k rows, row l*k+s consistently across idx/x/gate (all reshape a
@@ -289,10 +289,10 @@ pub fn moe_grouped_prep(
 pub fn moe_grouped(
     b: &Builder,
     x: Traced,
-    weights: MoeWeights,
+    weights: MoeTensors,
     dims: MoeDims,
 ) -> Result<Traced, BuilderError> {
-    let MoeWeights {
+    let MoeTensors {
         router_w,
         w_in,
         w_out,
@@ -319,7 +319,7 @@ pub fn moe_grouped(
     //    since the GPU executor only reduces the last axis.
     let m_rows = l * k;
     let gate_w = b.reshape(gate_flat, vec![m_rows, 1])?; // [M, 1]
-    let weighted = b.binary(BinOp::Mul, out, gate_w)?; // [M, H]
+    let weighted = b.binary(ElementwiseBinOp::Mul, out, gate_w)?; // [M, H]
     let weighted3 = b.reshape(weighted, vec![l, k, h])?; // [L, k, H]
     let weighted_t = b.transpose(weighted3, vec![0, 2, 1])?; // [L, H, k]
     let y = b.reduce(RedOp::Sum, weighted_t, 2, false)?; // [L, H]

@@ -21,7 +21,7 @@ use std::fs::File;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, Engine};
 use poot_executor_parity::Fixture;
-use poot_graph_ir::{BinOp, Builder, TensorType, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, TensorType};
 use poot_kernel_ir::MathOp;
 use poot_kernelgen::{AieOp, FusedScalarOp};
 use poot_npu::{XdnaConfig, XdnaDevice};
@@ -89,16 +89,16 @@ fn store(consts: &[(&str, &[f32])]) -> WeightStore {
 
 /// The graph op a case runs, the AIE op the planner maps it to, and its operands' data.
 enum Case {
-    Unary(UnOp, AieOp, Vec<f32>),
-    Binary(BinOp, AieOp, Vec<f32>, Vec<f32>),
+    Unary(ElementwiseUnOp, AieOp, Vec<f32>),
+    Binary(ElementwiseBinOp, AieOp, Vec<f32>, Vec<f32>),
 }
 
 impl Case {
-    fn unary(op: UnOp, aie: FusedScalarOp, x: Vec<f32>) -> Self {
+    fn unary(op: ElementwiseUnOp, aie: FusedScalarOp, x: Vec<f32>) -> Self {
         Case::Unary(op, AieOp::Unary(aie), x)
     }
 
-    fn binary(op: BinOp, aie: poot_kernel_ir::BinOp, x: Vec<f32>, y: Vec<f32>) -> Self {
+    fn binary(op: ElementwiseBinOp, aie: poot_kernel_ir::BinOp, x: Vec<f32>, y: Vec<f32>) -> Self {
         Case::Binary(op, AieOp::Binary(aie), x, y)
     }
 
@@ -148,7 +148,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "add",
             Case::binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 K::Add,
                 s.linear(N, -1e6, 1e6),
                 s.linear(N, -1e6, 1e6),
@@ -157,7 +157,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "add (wide magnitudes)",
             Case::binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 K::Add,
                 s.logarithmic(N, 1e-20, 1e20),
                 s.logarithmic(N, 1e-20, 1e20),
@@ -166,7 +166,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "add (cancellation)",
             Case::binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 K::Add,
                 s.linear(N, 1.0, 2.0),
                 s.linear(N, -2.0, -1.0),
@@ -175,7 +175,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "sub",
             Case::binary(
-                BinOp::Sub,
+                ElementwiseBinOp::Sub,
                 K::Sub,
                 s.linear(N, -1e6, 1e6),
                 s.linear(N, -1e6, 1e6),
@@ -184,7 +184,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "sub (cancellation)",
             Case::binary(
-                BinOp::Sub,
+                ElementwiseBinOp::Sub,
                 K::Sub,
                 s.linear(N, 1.0, 2.0),
                 s.linear(N, 1.0, 2.0),
@@ -193,7 +193,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "mul",
             Case::binary(
-                BinOp::Mul,
+                ElementwiseBinOp::Mul,
                 K::Mul,
                 s.logarithmic(N, 1e-15, 1e15),
                 s.logarithmic(N, 1e-15, 1e15),
@@ -202,7 +202,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "div",
             Case::binary(
-                BinOp::Div,
+                ElementwiseBinOp::Div,
                 K::Div,
                 s.logarithmic(N, 1e-15, 1e15),
                 s.logarithmic(N, 1e-15, 1e15),
@@ -211,7 +211,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "max",
             Case::binary(
-                BinOp::Max,
+                ElementwiseBinOp::Max,
                 K::Max,
                 s.linear(N, -1e6, 1e6),
                 s.linear(N, -1e6, 1e6),
@@ -220,7 +220,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "ge",
             Case::binary(
-                BinOp::Ge,
+                ElementwiseBinOp::Ge,
                 K::Ge,
                 s.linear(N, -5.0, 5.0),
                 s.linear(N, -5.0, 5.0),
@@ -229,7 +229,7 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "neg",
             Case::unary(
-                UnOp::Neg,
+                ElementwiseUnOp::Neg,
                 FusedScalarOp::Unary(poot_kernel_ir::UnOp::Neg),
                 s.linear(N, -1e30, 1e30),
             ),
@@ -237,66 +237,106 @@ fn cases() -> Vec<(&'static str, Case)> {
         (
             "recip",
             Case::unary(
-                UnOp::Recip,
+                ElementwiseUnOp::Recip,
                 FusedScalarOp::Recip,
                 s.logarithmic(N, 1e-30, 1e30),
             ),
         ),
         (
             "exp",
-            Case::unary(UnOp::Exp, math(MathOp::Exp), s.linear(N, -87.0, 88.0)),
+            Case::unary(
+                ElementwiseUnOp::Exp,
+                math(MathOp::Exp),
+                s.linear(N, -87.0, 88.0),
+            ),
         ),
         (
             "exp (near zero)",
-            Case::unary(UnOp::Exp, math(MathOp::Exp), s.linear(N, -10.0, 10.0)),
+            Case::unary(
+                ElementwiseUnOp::Exp,
+                math(MathOp::Exp),
+                s.linear(N, -10.0, 10.0),
+            ),
         ),
         (
             "log",
             Case::unary(
-                UnOp::Log,
+                ElementwiseUnOp::Log,
                 math(MathOp::Log),
                 s.logarithmic(N, f32::MIN_POSITIVE, 3.0e38),
             ),
         ),
         (
             "log (near one)",
-            Case::unary(UnOp::Log, math(MathOp::Log), s.linear(N, 0.5, 2.0)),
+            Case::unary(
+                ElementwiseUnOp::Log,
+                math(MathOp::Log),
+                s.linear(N, 0.5, 2.0),
+            ),
         ),
         (
             "sqrt",
             Case::unary(
-                UnOp::Sqrt,
+                ElementwiseUnOp::Sqrt,
                 math(MathOp::Sqrt),
                 s.logarithmic(N, f32::MIN_POSITIVE, 3.0e38),
             ),
         ),
         (
             "sqrt (near one)",
-            Case::unary(UnOp::Sqrt, math(MathOp::Sqrt), s.linear(N, 0.5, 2.0)),
+            Case::unary(
+                ElementwiseUnOp::Sqrt,
+                math(MathOp::Sqrt),
+                s.linear(N, 0.5, 2.0),
+            ),
         ),
         (
             "tanh",
-            Case::unary(UnOp::Tanh, FusedScalarOp::Tanh, s.linear(N, -60.0, 60.0)),
+            Case::unary(
+                ElementwiseUnOp::Tanh,
+                FusedScalarOp::Tanh,
+                s.linear(N, -60.0, 60.0),
+            ),
         ),
         (
             "tanh (near zero)",
-            Case::unary(UnOp::Tanh, FusedScalarOp::Tanh, s.linear(N, -1e-3, 1e-3)),
+            Case::unary(
+                ElementwiseUnOp::Tanh,
+                FusedScalarOp::Tanh,
+                s.linear(N, -1e-3, 1e-3),
+            ),
         ),
         (
             "tanh (saturated)",
-            Case::unary(UnOp::Tanh, FusedScalarOp::Tanh, s.linear(N, -1e30, 1e30)),
+            Case::unary(
+                ElementwiseUnOp::Tanh,
+                FusedScalarOp::Tanh,
+                s.linear(N, -1e30, 1e30),
+            ),
         ),
         (
             "erf",
-            Case::unary(UnOp::Erf, FusedScalarOp::Erf, s.linear(N, -6.0, 6.0)),
+            Case::unary(
+                ElementwiseUnOp::Erf,
+                FusedScalarOp::Erf,
+                s.linear(N, -6.0, 6.0),
+            ),
         ),
         (
             "erf (near zero)",
-            Case::unary(UnOp::Erf, FusedScalarOp::Erf, s.linear(N, -1e-3, 1e-3)),
+            Case::unary(
+                ElementwiseUnOp::Erf,
+                FusedScalarOp::Erf,
+                s.linear(N, -1e-3, 1e-3),
+            ),
         ),
         (
             "erf (saturated)",
-            Case::unary(UnOp::Erf, FusedScalarOp::Erf, s.linear(N, -1e30, 1e30)),
+            Case::unary(
+                ElementwiseUnOp::Erf,
+                FusedScalarOp::Erf,
+                s.linear(N, -1e30, 1e30),
+            ),
         ),
     ]
 }

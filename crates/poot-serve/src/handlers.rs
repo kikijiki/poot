@@ -13,19 +13,19 @@ use poot_llm::Sampler;
 use poot_llm::driver::{AdapterRef, Encoded, ModelHandle};
 use poot_llm::encoders::{Pooling, pool, rank};
 use poot_models::model::ModelOutput;
+use poot_text::TextError;
 
 use crate::api::{
-    ChatChoice, ChatReq, ChatResp, ChatRespMsg, Choice, CompletionReq, CompletionResp,
-    GuidedDecodeError, LoraAdapterError, RefusedRequest, Stop, Usage, apply_guided, check_choices,
-    clamp_logprobs, clamp_n, classify_handler_error, is_image_part, logprobs_json,
-    parse_tool_calls, reject_unsupported_modality, resolve_lora_adapter, sampler_of,
+    ApiError, ChatChoice, ChatReq, ChatResp, ChatRespMsg, Choice, CompletionReq, CompletionResp,
+    Refused, Stop, Usage, apply_guided, check_choices, clamp_logprobs, clamp_n, is_image_part,
+    logprobs_json, parse_tool_calls, reject_unsupported_modality, resolve_lora_adapter, sampler_of,
     suppress_stream_usage, tool_call_stream_deltas,
 };
 use crate::http::{error_body, respond_error, write_all_within};
 use crate::lifecycle::{ClientGone, GenerationRequest, peer_closed, submit, submit_encode};
 use crate::metrics::{InFlight, Metrics};
 use crate::types::{Completion, EncodeRow, GenerationError, PromptInput, Served};
-use crate::vision::{ImageClient, ImageError, ImageTurn};
+use crate::vision::{ImageClient, ImageTurn};
 
 /// Count only response-side transport failures. Explicit `Failed`, `Done`, and receiver cancellation are
 /// already counted at their engine terminal boundary; a dead engine/job channel has no producer left.
@@ -36,10 +36,10 @@ pub(crate) fn account_generation_error(metrics: &Metrics, error: &GenerationErro
 }
 
 /// Answer a request that failed validation, before any header is written: the status and OpenAI error
-/// type its kind decides ([`classify_handler_error`]).
-fn respond_shaping_error(stream: &mut TcpStream, error: &anyhow::Error) -> Result<()> {
-    let (status, type_) = classify_handler_error(error);
-    respond_error(stream, status, format_args!("{error:#}"), type_)
+/// type its cause decides ([`ApiError::status_and_type`]).
+fn respond_shaping_error(stream: &mut TcpStream, error: &ApiError) -> Result<()> {
+    let (status, type_) = error.status_and_type();
+    respond_error(stream, status, error, type_)
 }
 
 /// Emit the terminal response after SSE headers when generation did not reach `Done`: an OpenAI-shaped
@@ -139,17 +139,14 @@ impl Shaped {
 }
 
 /// The prompt as token ids; a prompt the tokenizer refuses is the client's.
-fn tokenize(model: &ModelHandle, prompt: &str) -> Result<Vec<u32>> {
-    model
-        .text()
-        .encode(prompt)
-        .map_err(|e| anyhow::Error::new(RefusedRequest(format!("{e:#}"))))
+fn tokenize(model: &ModelHandle, prompt: &str) -> Result<Vec<u32>, Refused> {
+    model.text().encode(prompt).map_err(Refused::invalid)
 }
 
-fn shape_completion(served: &Served, req: &CompletionReq) -> Result<Shaped> {
+fn shape_completion(served: &Served, req: &CompletionReq) -> Result<Shaped, ApiError> {
     if req.stream && req.logprobs.is_some() {
-        return Err(RefusedRequest(
-            "logprobs are not streamed: send the request without `stream`".into(),
+        return Err(Refused::invalid(
+            "logprobs are not streamed: send the request without `stream`",
         )
         .into());
     }
@@ -161,8 +158,7 @@ fn shape_completion(served: &Served, req: &CompletionReq) -> Result<Shaped> {
     let tokens = tokenize(&served.model, &req.prompt)?;
     let n = clamp_n(req.n);
     check_choices(n, &caps)?;
-    let lora_adapter =
-        resolve_lora_adapter(&served.view, &req.lora_adapter).map_err(LoraAdapterError)?;
+    let lora_adapter = resolve_lora_adapter(&served.view, &req.lora_adapter)?;
     Ok(Shaped {
         prompt: PromptInput::text(tokens),
         stops,
@@ -182,7 +178,7 @@ fn completion_sampler(
     req: &CompletionReq,
     seed: u64,
     choice: usize,
-) -> Result<Sampler> {
+) -> Result<Sampler, Refused> {
     let mut sampler = sampler_of(&req.sampling).reseed(seed.wrapping_add(choice as u64));
     if let Some(k) = req.logprobs {
         sampler = sampler.with_logprobs(clamp_logprobs(k));
@@ -198,13 +194,16 @@ fn completion_sampler(
         &None, // completions carry no tools
         &None,
     )
-    .map_err(|e| anyhow::Error::new(GuidedDecodeError(e)))
 }
 
-fn shape_chat(served: &Served, req: &ChatReq, client_gone: ClientGone<'_>) -> Result<Shaped> {
+fn shape_chat(
+    served: &Served,
+    req: &ChatReq,
+    client_gone: ClientGone<'_>,
+) -> Result<Shaped, ApiError> {
     if req.stream && req.logprobs {
-        return Err(RefusedRequest(
-            "logprobs are not streamed: send the request without `stream`".into(),
+        return Err(Refused::invalid(
+            "logprobs are not streamed: send the request without `stream`",
         )
         .into());
     }
@@ -226,8 +225,7 @@ fn shape_chat(served: &Served, req: &ChatReq, client_gone: ClientGone<'_>) -> Re
     };
     let n = clamp_n(req.n);
     check_choices(n, &caps)?;
-    let lora_adapter =
-        resolve_lora_adapter(&served.view, &req.lora_adapter).map_err(LoraAdapterError)?;
+    let lora_adapter = resolve_lora_adapter(&served.view, &req.lora_adapter)?;
     // Stop at the template's end marker(s) as well as user stop sequences, unless the request generates
     // to its token cap: its turn-end markers end nothing either.
     let mut stops = user_stops;
@@ -253,8 +251,8 @@ fn image_prompt(
     images: &ImageClient,
     req: &ChatReq,
     client_gone: ClientGone<'_>,
-) -> Result<PromptInput> {
-    let refuse = |reason: &str| anyhow::Error::new(RefusedRequest(reason.into()));
+) -> Result<PromptInput, ApiError> {
+    let refuse = |reason: &str| ApiError::from(Refused::invalid(reason));
     // The tools go into the chat template, whose tool branch the image template does not have;
     // `stop`, `response_format` and the guided fields act on the sampler and the stop scanner, so they
     // apply unchanged.
@@ -286,20 +284,19 @@ fn image_prompt(
             text: message.content.clone().unwrap_or_default(),
         });
     }
-    let prepared = images
-        .prepare(&urls, turns, client_gone)
-        .map_err(|error| match error {
-            ImageError::Refused(refused) => anyhow::Error::new(refused),
-            ImageError::Interrupted(interrupted) => anyhow::Error::new(interrupted),
-            failed @ ImageError::Failed(_) => anyhow::Error::new(failed),
-        })?;
+    let prepared = images.prepare(&urls, turns, client_gone)?;
     Ok(PromptInput {
         tokens: prepared.prompt,
         inputs: prepared.inputs,
     })
 }
 
-fn chat_sampler(model: &ModelHandle, req: &ChatReq, seed: u64, choice: usize) -> Result<Sampler> {
+fn chat_sampler(
+    model: &ModelHandle,
+    req: &ChatReq,
+    seed: u64,
+    choice: usize,
+) -> Result<Sampler, Refused> {
     let mut sampler = sampler_of(&req.sampling).reseed(seed.wrapping_add(choice as u64));
     if req.logprobs {
         sampler = sampler.with_logprobs(clamp_logprobs(req.top_logprobs.unwrap_or(0)));
@@ -315,17 +312,23 @@ fn chat_sampler(model: &ModelHandle, req: &ChatReq, seed: u64, choice: usize) ->
         &req.tools,
         &req.tool_choice,
     )
-    .map_err(|e| anyhow::Error::new(GuidedDecodeError(e)))
 }
 
 /// Every choice's sampler, built before any job is submitted so a bad constraint is refused up front.
-fn samplers(n: usize, build: impl Fn(usize) -> Result<Sampler>) -> Result<Vec<Sampler>> {
+fn samplers(
+    n: usize,
+    build: impl Fn(usize) -> Result<Sampler, Refused>,
+) -> Result<Vec<Sampler>, Refused> {
     (0..n).map(build).collect()
 }
 
 /// The completion's generated tokens as the response counts them: a stop string cuts the text, so the
 /// tokens are those of the cut text; any other ending counts the tokens generated.
-fn completion_tokens(model: &ModelHandle, completion: &Completion, text: &str) -> Result<usize> {
+fn completion_tokens(
+    model: &ModelHandle,
+    completion: &Completion,
+    text: &str,
+) -> Result<usize, TextError> {
     if completion.finish == crate::types::FinishReason::Stop {
         Ok(model.text().token_count(text)?)
     } else {
@@ -346,7 +349,7 @@ pub(crate) fn stream_completion(
     let _inflight = InFlight::enter(metrics);
     // Validate before sending the 200 + SSE headers: a bad `guided_json`/`guided_regex`, a failed encode
     // or a refused request must be a 4xx, not a 200 followed by a broken stream.
-    let prepared = shape_completion(served, req).and_then(|shaped| {
+    let prepared = shape_completion(served, req).and_then(|shaped| -> Result<_, ApiError> {
         let choices = samplers(shaped.n, |i| {
             completion_sampler(&served.model, req, shaped.seed, i)
         })?;
@@ -440,7 +443,7 @@ pub(crate) fn handle_completion(
     metrics: &Metrics,
     req: &CompletionReq,
     client_gone: ClientGone<'_>,
-) -> Result<String> {
+) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
     let shaped = shape_completion(served, req)?;
     let choices = samplers(shaped.n, |i| {
@@ -499,7 +502,7 @@ pub(crate) fn handle_completion(
 pub(crate) fn chat_tokens_and_stops(
     handle: &ModelHandle,
     req: &ChatReq,
-) -> Result<(Vec<u32>, Vec<String>)> {
+) -> Result<(Vec<u32>, Vec<String>), ApiError> {
     // Pass the full message objects (role, content, tool_calls, tool_call_id, name) so multi-turn tool
     // conversations render through the template's tool-history branch.
     let msgs = serde_json::to_value(&req.messages).unwrap_or(serde_json::Value::Null);
@@ -508,7 +511,7 @@ pub(crate) fn chat_tokens_and_stops(
     let rendered = handle
         .text()
         .render_chat_value(&msgs, req.tools.as_ref())
-        .map_err(|e| anyhow::Error::new(RefusedRequest(format!("{e:#}"))))?;
+        .map_err(Refused::invalid)?;
     let tokens = handle.text().encode_chat(&rendered)?;
     Ok((tokens, rendered.stops))
 }
@@ -520,7 +523,7 @@ pub(crate) fn handle_chat(
     metrics: &Metrics,
     req: &ChatReq,
     client_gone: ClientGone<'_>,
-) -> Result<String> {
+) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
     let shaped = shape_chat(served, req, client_gone)?;
     let choices = samplers(shaped.n, |i| {
@@ -614,7 +617,7 @@ pub(crate) fn stream_chat(
     let probe = stream.try_clone().ok();
     let gone = || probe.as_ref().is_some_and(peer_closed);
     // Validate before sending the 200 + SSE headers (as in stream_completion).
-    let prepared = shape_chat(served, req, &gone).and_then(|shaped| {
+    let prepared = shape_chat(served, req, &gone).and_then(|shaped| -> Result<_, ApiError> {
         let choices = samplers(shaped.n, |i| {
             chat_sampler(&served.model, req, shaped.seed, i)
         })?;
@@ -775,18 +778,22 @@ struct RerankReq {
 }
 
 /// An embeddings or rerank body, parsed: malformed JSON is the client's.
-fn parse_body<T: serde::de::DeserializeOwned>(body: &str) -> Result<T> {
-    serde_json::from_str(body).map_err(|e| anyhow::Error::new(RefusedRequest(e.to_string())))
+fn parse_body<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Refused> {
+    serde_json::from_str(body).map_err(Refused::invalid)
 }
 
 /// The tokens of `text` as an encoder takes them: its special tokens added, and an empty text refused.
-fn encoder_row(model: &ModelHandle, first: &str, second: Option<&str>) -> Result<EncodeRow> {
+fn encoder_row(
+    model: &ModelHandle,
+    first: &str,
+    second: Option<&str>,
+) -> Result<EncodeRow, Refused> {
     let tokens = model
         .text()
         .encode_for_encoder(first, second)
-        .map_err(|e| anyhow::Error::new(RefusedRequest(format!("{e:#}"))))?;
+        .map_err(Refused::invalid)?;
     if tokens.ids.is_empty() {
-        return Err(RefusedRequest("cannot embed empty text".into()).into());
+        return Err(Refused::invalid("cannot embed empty text"));
     }
     Ok(EncodeRow {
         ids: tokens.ids,
@@ -796,20 +803,18 @@ fn encoder_row(model: &ModelHandle, first: &str, second: Option<&str>) -> Result
 
 /// Refuse `rows` the engine is not fitted for, naming the cap and the flag that sets it: the fitted
 /// shapes are the only ones prepared, and a step never compiles another.
-fn check_encode_fit(served: &Served, rows: &[EncodeRow]) -> Result<()> {
+fn check_encode_fit(served: &Served, rows: &[EncodeRow]) -> Result<(), Refused> {
     let Some(fitted) = served.view.caps().encode else {
-        return Err(RefusedRequest(
-            "this model has no embedding pass: it serves no embeddings or rerank".into(),
-        )
-        .into());
+        return Err(Refused::invalid(
+            "this model has no embedding pass: it serves no embeddings or rerank",
+        ));
     };
     if rows.len() > fitted.rows.get() {
-        return Err(RefusedRequest(format!(
+        return Err(Refused::invalid(format!(
             "{} texts exceed the {} rows the engine is fitted for (--rows)",
             rows.len(),
             fitted.rows
-        ))
-        .into());
+        )));
     }
     let longest = fitted.lengths.last().map_or(0, |len| len.get());
     if let Some((index, row)) = rows
@@ -817,11 +822,10 @@ fn check_encode_fit(served: &Served, rows: &[EncodeRow]) -> Result<()> {
         .enumerate()
         .find(|(_, row)| row.ids.len() > longest)
     {
-        return Err(RefusedRequest(format!(
+        return Err(Refused::invalid(format!(
             "text {index} has {} tokens, over the {longest} the engine is fitted for (--max-seq)",
             row.ids.len()
-        ))
-        .into());
+        )));
     }
     Ok(())
 }
@@ -833,7 +837,7 @@ fn encode(
     metrics: &Metrics,
     rows: Vec<EncodeRow>,
     client_gone: ClientGone<'_>,
-) -> Result<Encoded> {
+) -> Result<Encoded, ApiError> {
     check_encode_fit(served, &rows)?;
     submit_encode(&served.engine, metrics, rows, client_gone).map_err(|error| {
         account_generation_error(metrics, &error);
@@ -869,7 +873,7 @@ pub(crate) fn handle_embeddings(
     metrics: &Metrics,
     body: &str,
     client_gone: ClientGone<'_>,
-) -> Result<String> {
+) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
     let req: EmbedReq = parse_body(body)?;
     let pooling = match req.pooling.as_deref() {
@@ -877,7 +881,7 @@ pub(crate) fn handle_embeddings(
         Some(mode) if mode.eq_ignore_ascii_case("cls") => Pooling::Cls,
         Some(mode) if mode.eq_ignore_ascii_case("mean") => Pooling::Mean,
         Some(mode) => {
-            return Err(RefusedRequest(format!(
+            return Err(Refused::invalid(format!(
                 "unknown pooling {mode:?}: expected \"mean\" or \"cls\""
             ))
             .into());
@@ -887,7 +891,7 @@ pub(crate) fn handle_embeddings(
         None | Some("float") => false,
         Some("base64") => true,
         Some(other) => {
-            return Err(RefusedRequest(format!(
+            return Err(Refused::invalid(format!(
                 "unknown encoding_format {other:?}: expected \"float\" or \"base64\""
             ))
             .into());
@@ -898,12 +902,12 @@ pub(crate) fn handle_embeddings(
         EmbedInput::Many(texts) => texts,
     };
     if inputs.is_empty() {
-        return Err(RefusedRequest("`input` holds no text".into()).into());
+        return Err(Refused::invalid("`input` holds no text").into());
     }
     let rows = inputs
         .iter()
         .map(|text| encoder_row(&served.model, text, None))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     let total_tokens: usize = rows.iter().map(|row| row.ids.len()).sum();
     let encoded = encode(served, metrics, rows, client_gone)?;
     let data: Vec<serde_json::Value> = sentence_vectors(&encoded, pooling)
@@ -935,7 +939,7 @@ pub(crate) fn handle_rerank(
     metrics: &Metrics,
     body: &str,
     client_gone: ClientGone<'_>,
-) -> Result<String> {
+) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
     let req: RerankReq = parse_body(body)?;
     let ranked = if req.documents.is_empty() {
@@ -950,14 +954,14 @@ pub(crate) fn handle_rerank(
             .documents
             .iter()
             .map(|doc| encoder_row(&served.model, &req.query, Some(doc)))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let encoded = encode(served, metrics, rows, client_gone)?;
         rank(encoded.rows.iter().map(|row| row[0]))
     } else {
         let rows = std::iter::once(req.query.as_str())
             .chain(req.documents.iter().map(String::as_str))
             .map(|text| encoder_row(&served.model, text, None))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let encoded = encode(served, metrics, rows, client_gone)?;
         let vectors = sentence_vectors(&encoded, served.pooling);
         let (query, docs) = vectors.split_first().expect("the query is one of the rows");

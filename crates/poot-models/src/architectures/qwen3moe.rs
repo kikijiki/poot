@@ -11,7 +11,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::{ExpertProj, WeightMap};
 
 use crate::components::attention::QkNorm;
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::moe::MoeParams;
 use crate::components::router::RouterKind;
 use crate::model::{ConfigReason, FamilyKey, ModelError};
@@ -41,14 +41,16 @@ const SPEC: DenseSpec = DenseSpec {
 };
 
 /// The per-expert FFN width: `moe_intermediate_size`, which is not the dense layers' width.
-const EXPERT_INTER: Field = Field::new(
+const EXPERT_INTER: ConfigField = ConfigField::new(
     "moe_intermediate_size",
     "qwen3moe.expert_feed_forward_length",
 );
-const DENSE_INTER: Field = Field::new("intermediate_size", "qwen3moe.feed_forward_length");
-const EXPERTS: Field = Field::new("num_experts", "qwen3moe.expert_count");
-const TOP_K: Field = Field::new("num_experts_per_tok", "qwen3moe.expert_used_count");
-const NORM_TOPK_PROB: Field = Field::new("norm_topk_prob", "qwen3moe.expert_weights_norm");
+const DENSE_INTER: ConfigField =
+    ConfigField::new("intermediate_size", "qwen3moe.feed_forward_length");
+const EXPERTS: ConfigField = ConfigField::new("num_experts", "qwen3moe.expert_count");
+const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "qwen3moe.expert_used_count");
+const NORM_TOPK_PROB: ConfigField =
+    ConfigField::new("norm_topk_prob", "qwen3moe.expert_weights_norm");
 
 const HF_MOE: MoeNames = MoeNames {
     prefix: "model.layers.",
@@ -118,7 +120,7 @@ impl StandardFamily for Qwen3Moe {
         let fields = Fields::new(raw, FAMILY);
         let dims = DenseDims::read_with_inter(&fields, &SPEC, EXPERT_INTER)?;
         for unsupported in ["attention_bias", "use_sliding_window"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
@@ -191,7 +193,7 @@ fn sparse_layers(fields: &Fields<'_>, layers: usize) -> Result<Vec<bool>, ModelE
             })
             .collect()),
         RawConfig::HfJson { config, .. } => {
-            let step = match fields.opt_u64(Field::hf("decoder_sparse_step"))? {
+            let step = match fields.opt_u64(ConfigField::hf("decoder_sparse_step"))? {
                 None => 1,
                 Some(0) => {
                     return Err(fields.error("decoder_sparse_step", ConfigReason::Zero));

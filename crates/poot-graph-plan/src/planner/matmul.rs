@@ -1,9 +1,9 @@
 //! Matmul and contraction-epilogue matmul planning, including the choice of the synthesized tiled GEMM.
 
 use super::{
-    BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedOperand,
-    FusedRegion, Graph, KernelRequest, MatmulShapes, OpKind, Operand, PlanError, Planned, Scalar,
-    ValueId, WeightLayout, fty_ty, kg, out_numel_saturating, value_ids,
+    Atom, BodyLimits, Capability, ContractionHead, ContractionSpec, DType, Eqn, FusedOperand,
+    FusedRegion, Graph, KernelRequest, MatmulShapes, OpKind, PlanError, Planned, Scalar, ValueId,
+    WeightLayout, fty_ty, kg, out_numel_saturating, value_ids,
 };
 use crate::Target;
 use crate::Views;
@@ -150,7 +150,7 @@ pub(super) fn epilogue_of(
     let last_step = region.steps.len().checked_sub(1);
     let mut leaves = Vec::new();
     for (position, operand) in eqn.inputs.iter().enumerate().skip(head_operands) {
-        let Operand::Value(value) = operand else {
+        let Atom::Value(value) = operand else {
             return Err(site.refuse(Capability::DtypeLowering));
         };
         let leaf_dtype = g.aval(*value).dtype;
@@ -188,7 +188,8 @@ pub(super) fn epilogue_of(
                 }
             };
             Ok(kg::EpilogueStep {
-                op,
+                op: kg::FloatOp::new(op)
+                    .map_err(|error| site.refuse(Capability::KernelGen(error)))?,
                 inputs: step
                     .inputs
                     .iter()

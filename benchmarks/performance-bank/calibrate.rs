@@ -1283,7 +1283,7 @@ where
             }) if max_size > 0 => max_size,
             _ => 32,
         };
-    let lines = body.lines_per_trip(poot_kernelgen::LaneMap {
+    let lines = body.lines_per_trip(poot_kernelgen::WarpLaneMap {
         warp_lanes: warp,
         lanes_per_col: width / cols,
     });

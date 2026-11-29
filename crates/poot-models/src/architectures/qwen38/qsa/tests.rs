@@ -8,7 +8,7 @@
 //! completed block key must be bitwise equal at every step of every plan.
 
 use crate::components::rope_table::RopeFlavor;
-use poot_graph_ir::{BinOp, Builder, Graph, RedOp, Scalar, Slot, TraceLimits, Traced};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, RedOp, Scalar, Slot, TraceLimits, Traced};
 use poot_weights::{QsaRole, WeightId, WeightRole};
 
 use super::*;
@@ -109,10 +109,18 @@ fn repool(
         true,
     )?;
     let pooled = b.reshape(
-        b.binary_scalar(BinOp::Mul, summed, Scalar::F32(1.0 / d.ratio as f32))?,
+        b.binary_scalar(
+            ElementwiseBinOp::Mul,
+            summed,
+            Scalar::F32(1.0 / d.ratio as f32),
+        )?,
         vec![rows, 1, nb, d.dim],
     )?;
-    let starts = b.binary_scalar(BinOp::Mul, b.iota_i32(nb)?, Scalar::I32(d.ratio as i32))?;
+    let starts = b.binary_scalar(
+        ElementwiseBinOp::Mul,
+        b.iota_i32(nb)?,
+        Scalar::I32(d.ratio as i32),
+    )?;
     let block_pos = b.broadcast(b.reshape(starts, vec![1, nb])?, vec![rows, nb])?;
     let p = d.params();
     apply_rope(
@@ -144,8 +152,8 @@ const DROPPED: f32 = -1e30;
 /// `(indicator - 1) * 1e30`: zero where the `{0, 1}` indicator is one, [`DROPPED`] where it is zero.
 fn penalty(b: &Builder, indicator: Traced) -> Result<Traced, TraceError> {
     Ok(b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, indicator, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, indicator, Scalar::F32(1.0))?,
         Scalar::F32(-DROPPED),
     )?)
 }
@@ -183,21 +191,29 @@ fn with_tail(
     )?;
     let first = b.broadcast(
         b.reshape(
-            b.binary_scalar(BinOp::Mul, b.iota(nb)?, Scalar::F32(ratio as f32))?,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                b.iota(nb)?,
+                Scalar::F32(ratio as f32),
+            )?,
             vec![1, 1, 1, nb],
         )?,
         wide,
     )?;
-    let last = b.binary_scalar(BinOp::Add, first, Scalar::F32((ratio - 1) as f32))?;
-    let complete = b.binary(BinOp::Ge, pos, last)?;
-    let started = b.binary(BinOp::Ge, pos, first)?;
-    let tail = penalty(b, b.binary(BinOp::Sub, started, complete)?)?;
+    let last = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        first,
+        Scalar::F32((ratio - 1) as f32),
+    )?;
+    let complete = b.binary(ElementwiseBinOp::Ge, pos, last)?;
+    let started = b.binary(ElementwiseBinOp::Ge, pos, first)?;
+    let tail = penalty(b, b.binary(ElementwiseBinOp::Sub, started, complete)?)?;
     let selection = b.binary(
-        BinOp::Max,
+        ElementwiseBinOp::Max,
         per_position(b, selected, ratio)?,
         per_position(b, tail, ratio)?,
     )?;
-    Ok(b.binary(BinOp::Add, selection, causal)?)
+    Ok(b.binary(ElementwiseBinOp::Add, selection, causal)?)
 }
 
 /// The op's selection as the dense mask: the keep indicator of the best blocks, then [`with_tail`].
@@ -239,16 +255,30 @@ fn legacy_selection_mask(
     )?;
     let first = b.broadcast(
         b.reshape(
-            b.binary_scalar(BinOp::Mul, b.iota(nb)?, Scalar::F32(ratio as f32))?,
+            b.binary_scalar(
+                ElementwiseBinOp::Mul,
+                b.iota(nb)?,
+                Scalar::F32(ratio as f32),
+            )?,
             vec![1, 1, 1, nb],
         )?,
         wide,
     )?;
-    let last = b.binary_scalar(BinOp::Add, first, Scalar::F32((ratio - 1) as f32))?;
-    let eligible = penalty(b, b.binary(BinOp::Ge, pos, last)?)?;
-    let rank = ops::stable_descending_rank(b, b.binary(BinOp::Add, scores, eligible)?)?;
+    let last = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        first,
+        Scalar::F32((ratio - 1) as f32),
+    )?;
+    let eligible = penalty(b, b.binary(ElementwiseBinOp::Ge, pos, last)?)?;
+    let rank = ops::stable_descending_rank(b, b.binary(ElementwiseBinOp::Add, scores, eligible)?)?;
     let kept = penalty(b, ops::top_k_keep_mask(b, rank, p.block_topk())?)?;
-    with_tail(b, step, b.binary(BinOp::Add, eligible, kept)?, causal, p)
+    with_tail(
+        b,
+        step,
+        b.binary(ElementwiseBinOp::Add, eligible, kept)?,
+        causal,
+        p,
+    )
 }
 
 /// What a traced step outputs.

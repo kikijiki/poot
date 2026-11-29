@@ -15,7 +15,7 @@
 //! `round_bf16_magnitude` drop the `0x7fff` rounding bias (truncate); the bf16 heavy contract row and every bf16 parity
 //! row go red.
 
-use poot_codegen::{Target, artifact_path, compile, compile_kernel, kernel_handle};
+use poot_codegen::{CodegenTarget, artifact_path, compile, compile_kernel, kernel_handle};
 use poot_eval::round_to_fragment;
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_kernel_ir::Body;
@@ -24,7 +24,7 @@ use poot_target::{Backend, BufferStorage, DeviceCaps, FragmentLayout};
 
 /// Runs a body over its launch with `[activation, weight, metadata]` inputs and returns the f32 outputs of the
 /// given length.
-type DispatchFn = Box<dyn Fn(&Body, &kg::Launch, &[f32], &[u32], usize) -> Vec<f32>>;
+type DispatchFn = Box<dyn Fn(&Body, &kg::KernelLaunch, &[f32], &[u32], usize) -> Vec<f32>>;
 
 /// The probed device and what it offers to a fragment tiling.
 struct Device {
@@ -60,10 +60,10 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn wgpu_device() -> Option<Device> {
-    use poot_wgpu_runtime::Context;
+    use poot_wgpu_runtime::WgpuContext;
     let ctx = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        WgpuContext::new(),
     )?;
     let caps = poot_test_util::device_caps::wgpu_rdna3_igpu();
     let dir = work_dir("fragment_contraction_wgpu");
@@ -72,7 +72,7 @@ fn wgpu_device() -> Option<Device> {
         dtypes: vec![FragmentDtype::F16],
         caps,
         run: Box::new(move |body, launch, activation, weight, out_len| {
-            let out = artifact_path(&dir, &body.name, Target::SpirvVulkan);
+            let out = artifact_path(&dir, &body.name, CodegenTarget::SpirvVulkan);
             let artifact = compile_kernel(body, Backend::SpirvVulkan, &out)
                 .unwrap_or_else(|e| panic!("{}: {e}", body.name));
             let kernel = kernel_handle(body, &artifact).unwrap();
@@ -99,10 +99,10 @@ fn wgpu_device() -> Option<Device> {
 
 fn vulkan_device() -> Option<Device> {
     use poot_runtime_common::BufferRole;
-    use poot_vulkan_runtime::Context;
+    use poot_vulkan_runtime::VulkanContext;
     let ctx = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        Context::new(),
+        VulkanContext::new(),
     )?;
     let caps = poot_test_util::device_caps::vulkan_rdna3_igpu();
     let dir = work_dir("fragment_contraction_vulkan");
@@ -111,7 +111,7 @@ fn vulkan_device() -> Option<Device> {
         dtypes: vec![FragmentDtype::F16],
         caps,
         run: Box::new(move |body, launch, activation, weight, out_len| {
-            let out = artifact_path(&dir, &body.name, Target::SpirvVulkan);
+            let out = artifact_path(&dir, &body.name, CodegenTarget::SpirvVulkan);
             let artifact = compile_kernel(body, Backend::SpirvVulkan, &out)
                 .unwrap_or_else(|e| panic!("{}: {e}", body.name));
             let kernel = kernel_handle(body, &artifact).unwrap();
@@ -174,7 +174,7 @@ fn rocm_device() -> Option<Device> {
         dtypes,
         caps,
         run: Box::new(move |body, launch, activation, weight, out_len| {
-            let target = Target::AmdGcn(arch);
+            let target = CodegenTarget::AmdGcn(arch);
             let out = artifact_path(&dir, &body.name, target);
             let artifact = compile_kernel(body, Backend::AmdGcn(arch), &out)
                 .unwrap_or_else(|e| panic!("{}: {e}", body.name));
@@ -353,7 +353,7 @@ fn generate(
     kind: WeightKind,
     schedule: kg::Schedule,
     precision: OperandPrecision,
-) -> Result<(Body, kg::Launch), kg::KernelGenError> {
+) -> Result<(Body, kg::KernelLaunch), kg::KernelGenError> {
     let tiling = kg::RegisterTiling::of(schedule).expect("a tiled schedule");
     let (tile_rows, tile_cols) = tiling.output_tile();
     let tiles = shape.m.div_ceil(tile_rows) * shape.n.div_ceil(tile_cols);
@@ -851,8 +851,8 @@ fn fragment_contraction_spirv_validates_for_every_vulkan_environment() {
                 let name = format!("spv_{kind:?}_{i}");
                 let (body, _) = generate(&device.caps, &name, shape, kind, schedule, precision)
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let out = artifact_path(&dir, &name, Target::SpirvVulkan);
-                compile(&body, Target::SpirvVulkan, &out)
+                let out = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
+                compile(&body, CodegenTarget::SpirvVulkan, &out)
                     .unwrap_or_else(|e| panic!("{name} {schedule:?}: {e}"));
                 for env in ["vulkan1.2", "vulkan1.3"] {
                     let v = std::process::Command::new("spirv-val")

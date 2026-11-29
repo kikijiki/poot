@@ -180,7 +180,7 @@ fn run_projection(
         let shape = builder.aval(y).unwrap().shape;
         let y = builder
             .binary(
-                poot_graph_ir::BinOp::Add,
+                poot_graph_ir::ElementwiseBinOp::Add,
                 y,
                 builder.broadcast(bias_const, shape).unwrap(),
             )

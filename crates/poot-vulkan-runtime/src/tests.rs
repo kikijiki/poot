@@ -328,7 +328,7 @@ unsafe extern "system" fn no_instance_proc_addr(
     None
 }
 
-fn mock_context(fail_at: Option<FailPoint>) -> (Context, Arc<MockDispatch>) {
+fn mock_context(fail_at: Option<FailPoint>) -> (VulkanContext, Arc<MockDispatch>) {
     let mock = Arc::new(MockDispatch::new(fail_at));
     let static_fn = ash::StaticFn {
         get_instance_proc_addr: no_instance_proc_addr,
@@ -354,7 +354,7 @@ fn mock_context(fail_at: Option<FailPoint>) -> (Context, Arc<MockDispatch>) {
         WAIT_BOUND,
     ));
     (
-        Context {
+        VulkanContext {
             instance: owner.instance.clone(),
             device: owner.device.clone(),
             physical_device: ash::vk::PhysicalDevice::null(),
@@ -382,7 +382,6 @@ fn mock_context(fail_at: Option<FailPoint>) -> (Context, Arc<MockDispatch>) {
                 e4m3_storage: poot_target::E4m3Storage::None,
                 native_two_byte_floats: false,
                 rounding_conversions: poot_target::RoundingConversions::NONE,
-                peer_transport: false,
                 storage_offset_align: std::num::NonZeroU64::new(256).unwrap(),
                 perf_calibration: poot_target::calibration::Calibrated::Portable,
             },
@@ -397,7 +396,7 @@ fn mock_context(fail_at: Option<FailPoint>) -> (Context, Arc<MockDispatch>) {
 }
 
 /// A pipeline of fake handles for a kernel of `data_buffers` f32 arguments, owned by `context`'s device.
-fn mock_pipeline(context: &Context, data_buffers: usize) -> Arc<Pipeline> {
+fn mock_pipeline(context: &VulkanContext, data_buffers: usize) -> Arc<Pipeline> {
     Arc::new(Pipeline {
         module: ash::vk::ShaderModule::from_raw(20),
         dsl: ash::vk::DescriptorSetLayout::from_raw(21),
@@ -408,19 +407,19 @@ fn mock_pipeline(context: &Context, data_buffers: usize) -> Arc<Pipeline> {
     })
 }
 
-fn mock_buffer(context: &Context, byte_len: usize) -> Result<DeviceBuffer, RuntimeError> {
+fn mock_buffer(context: &VulkanContext, byte_len: usize) -> Result<VulkanBuffer, VulkanError> {
     mock_buffer_with_storage(context, byte_len, BufferStorage::f32())
 }
 
-/// `data` as little-endian bytes, for [`DeviceBuffer::write_with`] (Card 547a: the storage-typed
+/// `data` as little-endian bytes, for [`VulkanBuffer::write_with`] (Card 547a: the storage-typed
 /// primitive replacing the deleted per-dtype `write_f32`).
 fn f32_bytes(data: &[f32]) -> Vec<u8> {
     data.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// [`DeviceBuffer::read_bytes`] decoded as little-endian f32, for the deleted per-dtype `read_f32`'s
+/// [`VulkanBuffer::read_bytes`] decoded as little-endian f32, for the deleted per-dtype `read_f32`'s
 /// test callers.
-fn read_f32_bytes(buffer: &DeviceBuffer) -> Result<Vec<f32>, RuntimeError> {
+fn read_f32_bytes(buffer: &VulkanBuffer) -> Result<Vec<f32>, VulkanError> {
     let mut bytes = vec![0u8; buffer.elem_count() as usize * 4];
     buffer.read_bytes(&mut bytes)?;
     Ok(bytes
@@ -432,12 +431,12 @@ fn read_f32_bytes(buffer: &DeviceBuffer) -> Result<Vec<f32>, RuntimeError> {
 }
 
 fn mock_buffer_with_storage(
-    context: &Context,
+    context: &VulkanContext,
     byte_len: usize,
     storage: BufferStorage,
-) -> Result<DeviceBuffer, RuntimeError> {
+) -> Result<VulkanBuffer, VulkanError> {
     let resources = allocate_buffer_resources(&context.owner, byte_len, |_reqs| Some(0))?;
-    Ok(DeviceBuffer::from_resources(
+    Ok(VulkanBuffer::from_resources(
         resources,
         byte_len,
         storage,
@@ -468,7 +467,7 @@ fn bf16_packed_word_rejected_by_dense_i32_bind() {
     let error = buffer
         .check_storage("test_bind", BufferStorage::i32())
         .expect_err("packed bf16 lanes must not bind as dense I32");
-    let RuntimeError::RepresentationMismatch {
+    let VulkanError::RepresentationMismatch {
         op: "test_bind",
         expected,
         actual,
@@ -491,7 +490,7 @@ fn dense_f32_buffer_rejects_a_bf16_bind() {
     let error = buffer
         .check_storage("test_bind", BufferStorage::bf16())
         .expect_err("a dense F32 buffer must not bind as BF16");
-    let RuntimeError::RepresentationMismatch {
+    let VulkanError::RepresentationMismatch {
         op: "test_bind", ..
     } = error
     else {
@@ -705,7 +704,7 @@ fn graph_partial_failures_clean_up_exactly_acquired_resources() {
 /// A recorded graph holding one buffer, finished and ready to replay, plus a second handle to the buffer.
 fn mock_replayable_graph(
     fail_at: FailPoint,
-) -> (Context, Arc<MockDispatch>, VulkanGraph, DeviceBuffer) {
+) -> (VulkanContext, Arc<MockDispatch>, VulkanGraph, VulkanBuffer) {
     let (context, mock) = mock_context(None);
     let buffer = mock_buffer(&context, size_of::<f32>()).expect("mock allocation");
     let mut graph = context.begin_graph(GraphTiming::Off).expect("mock graph");
@@ -738,7 +737,7 @@ fn failed_fence_wait_after_submit_poisons_and_leaks_everything() {
     assert!(
         matches!(
             result,
-            Err(RuntimeError::SubmissionLost(
+            Err(VulkanError::SubmissionLost(
                 ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY
             ))
         ),
@@ -752,19 +751,19 @@ fn failed_fence_wait_after_submit_poisons_and_leaks_everything() {
     let after_loss = mock.events().len();
     assert!(matches!(
         graph.replay(),
-        Err(RuntimeError::Poisoned { op: "replay" })
+        Err(VulkanError::Poisoned { op: "replay" })
     ));
     assert!(matches!(
         buffer.read_bytes(&mut [0u8; 4]),
-        Err(RuntimeError::Poisoned { op: "read_bytes" })
+        Err(VulkanError::Poisoned { op: "read_bytes" })
     ));
     assert!(matches!(
         write_host_bytes(&buffer, 0, &[0u8; 4]),
-        Err(RuntimeError::Poisoned { op: "write_with" })
+        Err(VulkanError::Poisoned { op: "write_with" })
     ));
     assert!(matches!(
         context.begin_graph(GraphTiming::Off),
-        Err(RuntimeError::Poisoned { op: "begin_graph" })
+        Err(VulkanError::Poisoned { op: "begin_graph" })
     ));
     assert_eq!(
         mock.events().len(),
@@ -792,13 +791,13 @@ fn a_fence_that_never_signals_times_out_within_the_bound_and_poisons() {
     let start = std::time::Instant::now();
     let result = graph.replay();
     assert!(
-        matches!(result, Err(RuntimeError::WaitTimeout { secs: 0 })),
+        matches!(result, Err(VulkanError::WaitTimeout { secs: 0 })),
         "got {result:?}"
     );
     assert!(start.elapsed() >= WAIT_BOUND && start.elapsed() < WAIT_BOUND * 20);
     assert!(matches!(
         graph.replay(),
-        Err(RuntimeError::Poisoned { op: "replay" })
+        Err(VulkanError::Poisoned { op: "replay" })
     ));
     let after_loss = mock.events().len();
     drop(graph);
@@ -818,14 +817,14 @@ fn submit_lost_to_device_loss_poisons() {
     let before = mock.events().len();
     assert!(matches!(
         graph.replay(),
-        Err(RuntimeError::SubmissionLost(
+        Err(VulkanError::SubmissionLost(
             ash::vk::Result::ERROR_DEVICE_LOST
         ))
     ));
     assert_eq!(&mock.events()[before..], ["reset_fences", "queue_submit"]);
     assert!(matches!(
         buffer.read_bytes(&mut [0u8; 4]),
-        Err(RuntimeError::Poisoned { .. })
+        Err(VulkanError::Poisoned { .. })
     ));
 }
 
@@ -836,9 +835,7 @@ fn submit_refused_for_memory_is_retired_not_poisoned() {
     let (context, mock, graph, buffer) = mock_replayable_graph(FailPoint::QueueSubmitOutOfMemory);
     assert!(matches!(
         graph.replay(),
-        Err(RuntimeError::Vk(
-            ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-        ))
+        Err(VulkanError::Vk(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
     ));
     mock.set_fail_at(None);
     graph
@@ -865,7 +862,7 @@ fn submit_refused_for_memory_is_retired_not_poisoned() {
 /// A graph of `segments` command buffers, finished and ready to replay on a mock device. The mock records no
 /// commands, so each cut is preceded by the one count a recorded command would have set; the cut, the end and
 /// the replay are the production paths.
-fn mock_segmented_graph(segments: usize) -> (Context, Arc<MockDispatch>, VulkanGraph) {
+fn mock_segmented_graph(segments: usize) -> (VulkanContext, Arc<MockDispatch>, VulkanGraph) {
     let (context, mock) = mock_context(None);
     let mut graph = context.begin_graph(GraphTiming::Off).expect("mock graph");
     for _ in 1..segments {
@@ -978,9 +975,7 @@ fn a_refused_submit_retires_the_pending_ones_first() {
     let before = mock.events().len();
     assert!(matches!(
         graph.replay(),
-        Err(RuntimeError::Vk(
-            ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-        ))
+        Err(VulkanError::Vk(ash::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
     ));
     assert_eq!(
         &mock.events()[before..],
@@ -1002,7 +997,7 @@ fn zero_size_buffer_is_refused_before_the_driver_call() {
     let (context, mock) = mock_context(None);
     let result = mock_buffer(&context, 0);
     assert!(
-        matches!(result, Err(RuntimeError::ZeroSizeBuffer)),
+        matches!(result, Err(VulkanError::ZeroSizeBuffer)),
         "a zero-size buffer must be refused with ZeroSizeBuffer, got {:?}",
         result.as_ref().err()
     );
@@ -1019,7 +1014,7 @@ fn buffer_whose_element_count_exceeds_u32_is_refused() {
     let bytes = (u32::MAX as usize + 1) * 4;
     let result = mock_buffer(&context, bytes);
     assert!(
-        matches!(result, Err(RuntimeError::BufferTooLarge { bytes: b }) if b == bytes),
+        matches!(result, Err(VulkanError::BufferTooLarge { bytes: b }) if b == bytes),
         "got {:?}",
         result.as_ref().err()
     );
@@ -1061,7 +1056,7 @@ fn dispatch_refuses_a_buffer_count_other_than_the_kernels() {
     assert!(
         matches!(
             result,
-            Err(RuntimeError::KernelArgs(
+            Err(VulkanError::KernelArgs(
                 poot_codegen::KernelArgError::Count {
                     expected: 2,
                     actual: 1
@@ -1080,14 +1075,14 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
     let kernel = test_kernel(1);
     let result = context.dispatch(&kernel, [64, 1, 1], [4, 1, 1], &[&foreign]);
     assert!(
-        matches!(result, Err(RuntimeError::ForeignObject("buffer"))),
+        matches!(result, Err(VulkanError::ForeignObject("buffer"))),
         "got {result:?}"
     );
 
     let mut foreign_graph = other.begin_graph(GraphTiming::Off).expect("mock graph");
     let own = mock_buffer(&context, 4 * size_of::<f32>()).expect("mock allocation");
     let pipeline = mock_pipeline(&context, 1);
-    let args = [Binding {
+    let args = [VulkanKernelArg {
         buffer: &own,
         offset: 0,
         elems: 4,
@@ -1101,7 +1096,7 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
         &args,
     );
     assert!(
-        matches!(result, Err(RuntimeError::ForeignObject("graph"))),
+        matches!(result, Err(VulkanError::ForeignObject("graph"))),
         "got {result:?}"
     );
     let mut own_graph = context.begin_graph(GraphTiming::Off).expect("mock graph");
@@ -1115,17 +1110,17 @@ fn dispatch_and_recording_refuse_objects_of_another_context() {
         &args,
     );
     assert!(
-        matches!(result, Err(RuntimeError::ForeignObject("pipeline"))),
+        matches!(result, Err(VulkanError::ForeignObject("pipeline"))),
         "got {result:?}"
     );
     let result = context.record_copy(&mut own_graph, &own, 0, &foreign);
     assert!(
-        matches!(result, Err(RuntimeError::ForeignObject("buffer"))),
+        matches!(result, Err(VulkanError::ForeignObject("buffer"))),
         "got {result:?}"
     );
     let result = context.end_graph(foreign_graph);
     assert!(
-        matches!(result, Err(RuntimeError::ForeignObject("graph"))),
+        matches!(result, Err(VulkanError::ForeignObject("graph"))),
         "got {:?}",
         result.as_ref().err()
     );
@@ -1145,7 +1140,7 @@ fn a_grid_over_the_device_limit_is_refused_not_folded() {
     let mut graph = context.begin_graph(GraphTiming::Off).expect("mock graph");
     let buffer = mock_buffer(&context, 4 * size_of::<f32>()).expect("mock allocation");
     let pipeline = mock_pipeline(&context, 1);
-    let args = [Binding {
+    let args = [VulkanKernelArg {
         buffer: &buffer,
         offset: 0,
         elems: 4,
@@ -1159,7 +1154,7 @@ fn a_grid_over_the_device_limit_is_refused_not_folded() {
         &args,
     );
     assert!(
-        matches!(result, Err(RuntimeError::GridCap([66_560, 1, 1], 65_535))),
+        matches!(result, Err(VulkanError::GridCap([66_560, 1, 1], 65_535))),
         "got {result:?}"
     );
     assert_eq!(graph.core.dispatch_count, 0);
@@ -1168,7 +1163,7 @@ fn a_grid_over_the_device_limit_is_refused_not_folded() {
 /// A dispatch that tells the kernel its buffer holds one element more than it does is refused with the typed
 /// `ArgExceedsBuffer` naming the argument, before anything is recorded.
 ///
-/// Mutation: delete the capacity loop in `Context::check_bindings`; the over-length dispatch goes on to
+/// Mutation: delete the capacity loop in `VulkanContext::check_bindings`; the over-length dispatch goes on to
 /// record against the mock, which has no descriptor-set entry point, and the row aborts (red).
 #[test]
 fn a_dispatch_length_beyond_its_buffer_is_refused() {
@@ -1183,7 +1178,7 @@ fn a_dispatch_length_beyond_its_buffer_is_refused() {
             &pipeline,
             [64, 1, 1],
             [4, 1, 1],
-            &[Binding {
+            &[VulkanKernelArg {
                 buffer: &buffer,
                 offset: 0,
                 elems,
@@ -1194,7 +1189,7 @@ fn a_dispatch_length_beyond_its_buffer_is_refused() {
     assert!(
         matches!(
             result,
-            Err(RuntimeError::ArgExceedsBuffer {
+            Err(VulkanError::ArgExceedsBuffer {
                 arg: 0,
                 elems: 5,
                 capacity: 4
@@ -1205,13 +1200,13 @@ fn a_dispatch_length_beyond_its_buffer_is_refused() {
     assert_eq!(graph.core.dispatch_count, 0);
 }
 
-/// The capacity a dispatch length is bounded by is in the unit of `Binding::elems`, the buffer's native
+/// The capacity a dispatch length is bounded by is in the unit of `VulkanKernelArg::elems`, the buffer's native
 /// element kind, not 4-byte words: a 16-byte buffer holds 4 F32 or I32, 8 F16 or Bf16 and 16 raw bytes, and
 /// the exact count is accepted while one more is refused naming that capacity. (An F16 buffer was once
 /// compared in words and refused a real coopmat dispatch at half its length.) Packed F16/BF16/FP8 buffers
 /// are allocated as `I32`, so their unit is the word and they are the I32 row.
 ///
-/// Mutation: in `Context::check_bindings` take the capacity from `buffer.elem_count()` (words); the F16,
+/// Mutation: in `VulkanContext::check_bindings` take the capacity from `buffer.elem_count()` (words); the F16,
 /// Bf16 and raw-byte exact-capacity rows are refused, `Err(ArgExceedsBuffer { elems: 8, capacity: 4 })`.
 #[test]
 fn a_dispatch_length_is_bounded_in_the_buffers_native_elements() {
@@ -1233,7 +1228,7 @@ fn a_dispatch_length_is_bounded_in_the_buffers_native_elements() {
                 &schema,
                 [64, 1, 1],
                 [4, 1, 1],
-                &[Binding {
+                &[VulkanKernelArg {
                     buffer: &buffer,
                     offset: 0,
                     elems,
@@ -1245,7 +1240,7 @@ fn a_dispatch_length_is_bounded_in_the_buffers_native_elements() {
         assert!(
             matches!(
                 over,
-                Err(RuntimeError::ArgExceedsBuffer { arg: 0, elems, capacity })
+                Err(VulkanError::ArgExceedsBuffer { arg: 0, elems, capacity })
                     if elems == native + 1 && capacity == native
             ),
             "{element:?}: got {over:?}"
@@ -1261,14 +1256,14 @@ fn a_cached_key_answers_for_one_kernel_only() {
         .insert("k".into(), mock_pipeline(&context, 1));
     let result = context.pipeline("k", &test_kernel(3));
     assert!(
-        matches!(&result, Err(RuntimeError::PipelineKeyConflict { key }) if key == "k"),
+        matches!(&result, Err(VulkanError::PipelineKeyConflict { key }) if key == "k"),
         "a key reused for a kernel with another argument schema is refused, got {:?}",
         result.as_ref().err()
     );
     let other_code = test_kernel_with_code(1, 0x0723_0204);
     let result = context.pipeline("k", &other_code);
     assert!(
-        matches!(&result, Err(RuntimeError::PipelineKeyConflict { .. })),
+        matches!(&result, Err(VulkanError::PipelineKeyConflict { .. })),
         "a key reused for a kernel with other code is refused, got {:?}",
         result.as_ref().err()
     );
@@ -1278,7 +1273,7 @@ fn a_cached_key_answers_for_one_kernel_only() {
 
 /// POOT-1074: a write at a non-zero byte offset lands there and leaves its neighbours intact; an offset
 /// outside the buffer and an overflowing one are typed refusals that write nothing.
-/// Mutation: write at offset 0 in `DeviceBuffer::write_with_at`; the neighbour check goes red.
+/// Mutation: write at offset 0 in `VulkanBuffer::write_with_at`; the neighbour check goes red.
 #[test]
 fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() {
     let (context, _mock) = mock_context(None);
@@ -1289,19 +1284,15 @@ fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() 
     for (offset, len) in [(16, 4), (12, 8), (usize::MAX, 4)] {
         let error = write_host_bytes(&buffer, offset, &vec![0u8; len]).unwrap_err();
         assert!(
-            matches!(error, RuntimeError::WriteCapacity { .. }),
+            matches!(error, VulkanError::WriteCapacity { .. }),
             "offset {offset} len {len}: {error:?}"
         );
     }
     assert_eq!(read_f32_bytes(&buffer).unwrap(), [1.0, 9.0, 9.0, 4.0]);
 }
 
-/// Write `bytes` at `offset` of `buffer` through `DeviceBuffer::write_with` (a test helper).
-fn write_host_bytes(
-    buffer: &DeviceBuffer,
-    offset: usize,
-    bytes: &[u8],
-) -> Result<(), RuntimeError> {
+/// Write `bytes` at `offset` of `buffer` through `VulkanBuffer::write_with` (a test helper).
+fn write_host_bytes(buffer: &VulkanBuffer, offset: usize, bytes: &[u8]) -> Result<(), VulkanError> {
     buffer.write_with(offset, bytes.len(), &mut |range, out| {
         out.copy_from_slice(&bytes[range.start - offset..range.end - offset]);
     })

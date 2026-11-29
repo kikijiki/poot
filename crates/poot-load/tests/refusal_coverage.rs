@@ -1,8 +1,8 @@
-//! POOT-1289: each `LoadError` refusal the variant-coverage list (scripts/variant-coverage.tsv) recorded
+//! POOT-1289: each `CheckpointLoadError` refusal the variant-coverage list (scripts/variant-coverage.tsv) recorded
 //! as a gap, made to fire through its production entry. Model-free, in-memory or temp-dir fixtures.
 //!
 
-use poot_load::LoadError;
+use poot_load::CheckpointLoadError;
 use poot_load::config::QuantConfig;
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
 use poot_load::lora::LoraAdapter;
@@ -21,7 +21,7 @@ fn safetensors(header: &str, data: &[u8]) -> Vec<u8> {
 }
 
 /// The error of a load that must be refused; the `Ok` payloads here are not `Debug`.
-fn refusal<T>(result: Result<T, LoadError>, what: &str) -> LoadError {
+fn refusal<T>(result: Result<T, CheckpointLoadError>, what: &str) -> CheckpointLoadError {
     match result {
         Ok(_) => panic!("{what}: expected a refusal, the load succeeded"),
         Err(error) => error,
@@ -29,31 +29,31 @@ fn refusal<T>(result: Result<T, LoadError>, what: &str) -> LoadError {
 }
 
 /// A `model.safetensors` that is a directory, not a regular file: the mapping refuses it, and the
-/// refusal reaches the caller as `LoadError::Map`, not as an io error or a panic.
+/// refusal reaches the caller as `CheckpointLoadError::Map`, not as an io error or a panic.
 ///
-/// Mutation: in `safetensors::map_file` convert the mapping's error to `LoadError::SafeTensors`; red:
-/// `expected LoadError::Map, got: safetensors: cannot map a file that is not a regular file (mode 40755)`.
+/// Mutation: in `safetensors::map_file` convert the mapping's error to `CheckpointLoadError::Io`; red:
+/// `expected CheckpointLoadError::Map`.
 #[test]
 fn a_shard_that_is_not_a_regular_file_is_a_map_refusal() {
     let dir = poot_test_util::unique_temp_path("rc-map");
     std::fs::create_dir_all(dir.join("model.safetensors")).unwrap();
     let error = refusal(
         map_weight_files(&*dir, |name| {
-            std::fs::read(dir.join(name)).map_err(LoadError::from)
+            std::fs::read(dir.join(name)).map_err(CheckpointLoadError::from)
         }),
         "a directory named model.safetensors",
     );
     assert!(
-        matches!(error, LoadError::Map(_)),
-        "expected LoadError::Map, got: {error}"
+        matches!(error, CheckpointLoadError::Map(_)),
+        "expected CheckpointLoadError::Map, got: {error}"
     );
 }
 
 /// A LoRA adapter whose `lora_A` is stored as I64: the adapter loader refuses it by dtype instead of
 /// reading integers as floats.
 ///
-/// Mutation: in `lora::factor` report the dtype as `LoadError::SafeTensors`; red:
-/// `expected LoraFactorDtype naming I64, got: safetensors: I64`.
+/// Mutation: in `lora::factor` report the dtype as a `CheckpointLoadError::Tensor` refusal; red:
+/// `expected LoraFactorDtype naming I64`.
 #[test]
 fn a_lora_tensor_of_a_non_float_dtype_is_refused() {
     let dir = poot_test_util::unique_temp_path("rc-lora");
@@ -75,7 +75,7 @@ fn a_lora_tensor_of_a_non_float_dtype_is_refused() {
     assert!(
         matches!(
             &error,
-            LoadError::LoraFactorDtype {
+            CheckpointLoadError::LoraFactorDtype {
                 dtype: poot_tensor::DType::I64,
                 ..
             }
@@ -99,7 +99,7 @@ fn a_gptq_checkpoint_format_other_than_gptq_is_an_unsupported_quant_config() {
     assert!(
         matches!(
             &error,
-            LoadError::UnsupportedQuantConfig { field: "checkpoint_format", value } if value == "gptq_v2"
+            CheckpointLoadError::UnsupportedQuantConfig { field: "checkpoint_format", value } if value == "gptq_v2"
         ),
         "expected UnsupportedQuantConfig on checkpoint_format, got: {error}"
     );
@@ -124,7 +124,7 @@ fn two_gguf_tensors_with_one_weight_key_are_a_duplicate_weight_key() {
     let index = GgufIndex::parse(&StoredBytes::from(bytes)).unwrap();
     let error = refusal(read_gguf(&index), "two tensors under one key");
     assert!(
-        matches!(error, LoadError::GgufDuplicateWeightKey(_)),
+        matches!(error, CheckpointLoadError::GgufDuplicateWeightKey(_)),
         "expected GgufDuplicateWeightKey, got: {error}"
     );
 }

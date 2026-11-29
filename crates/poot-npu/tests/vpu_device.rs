@@ -18,7 +18,8 @@ use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
 use poot_executor_parity::Fixture;
 use poot_graph_ir::{
-    BinOp, Builder, Graph, Outputs, RedOp, Scalar, Slot, StateRole, TensorType, UnOp,
+    Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, Outputs, RedOp, Scalar, Slot, StateRole,
+    TensorType,
 };
 use poot_quant::weights::WeightStore;
 use poot_tensor::DType;
@@ -34,7 +35,7 @@ fn add_consts() -> Row {
     let b = Builder::for_tests();
     let x = b.constant("a", f16(&[2, 3])).unwrap();
     let y = b.constant("b", f16(&[2, 3])).unwrap();
-    let out = b.binary(BinOp::Add, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("a", &[2, 3], |i| i as f32 + 1.0),
@@ -58,8 +59,8 @@ fn scale_shift_slot() -> Row {
     let x = b.slot_named(Slot::Activation, "x", f16(&[4, 8])).unwrap();
     let w = b.constant("w", f16(&[4, 8])).unwrap();
     let bias = b.constant("bias", f16(&[4, 8])).unwrap();
-    let scaled = b.binary(BinOp::Mul, x, w).unwrap();
-    let out = b.binary(BinOp::Add, scaled, bias).unwrap();
+    let scaled = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, scaled, bias).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("w", &[4, 8], |i| (i % 7) as f32 - 3.0),
@@ -87,7 +88,7 @@ fn running_sum_state() -> Row {
         .state_input("acc", f16(&[2, 4]), StateRole::Recurrent)
         .unwrap();
     let x = b.slot_named(Slot::Activation, "x", f16(&[2, 4])).unwrap();
-    let next = b.binary(BinOp::Add, state, x).unwrap();
+    let next = b.binary(ElementwiseBinOp::Add, state, x).unwrap();
     let graph: Graph = b
         .finish(Outputs::new(next).with_state(&[(state, next)]))
         .unwrap();
@@ -109,7 +110,7 @@ fn running_sum_state() -> Row {
 fn exp_slot() -> Row {
     let b = Builder::for_tests();
     let x = b.slot_named(Slot::Activation, "x", f16(&[3, 5])).unwrap();
-    let out = b.unary(UnOp::Exp, x).unwrap();
+    let out = b.unary(ElementwiseUnOp::Exp, x).unwrap();
     let graph = b.finish(out).unwrap();
     let steps = (0..2)
         .map(|s| x_step("x", &[3, 5], move |i| ((i + 4 * s) % 9) as f32 * 0.25 - 1.0))
@@ -133,7 +134,9 @@ fn reduce_sum_rows() -> Row {
     let cols = b.reduce(RedOp::Sum, x, 0, false).unwrap();
     let total_rows = b.reduce(RedOp::Sum, rows, 0, false).unwrap();
     let total_cols = b.reduce(RedOp::Sum, cols, 0, false).unwrap();
-    let out = b.binary(BinOp::Add, total_rows, total_cols).unwrap();
+    let out = b
+        .binary(ElementwiseBinOp::Add, total_rows, total_cols)
+        .unwrap();
     let graph = b.finish(out).unwrap();
     let steps = (0..2)
         .map(|s| x_step("x", &[4, 6], move |i| ((i * (s + 3)) % 7) as f32 - 3.0))
@@ -186,7 +189,7 @@ fn movement_chain() -> Row {
     let swapped = b.concat(1, &[tail, head]).unwrap();
     let bias = b.constant("bias", f16(&[1, 6])).unwrap();
     let wide = b.broadcast(bias, vec![4, 6]).unwrap();
-    let out = b.binary(BinOp::Add, swapped, wide).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, swapped, wide).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[constant("bias", &[1, 6], |i| 100.0 * i as f32)]);
     let steps = (0..3)
@@ -210,7 +213,7 @@ fn rank_four_add() -> Row {
         .slot_named(Slot::Activation, "x", f16(&[2, 3, 2, 2]))
         .unwrap();
     let w = b.constant("w", f16(&[2, 3, 2, 2])).unwrap();
-    let out = b.binary(BinOp::Add, x, w).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, w).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[constant("w", &[2, 3, 2, 2], |i| 10.0 * i as f32)]);
     Row {
@@ -233,7 +236,7 @@ fn f32_boundary() -> Row {
         .unwrap();
     let narrow = b.cast(x, DType::F16).unwrap();
     let w = b.constant("w", f16(&[2, 4])).unwrap();
-    let sum = b.binary(BinOp::Add, narrow, w).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, narrow, w).unwrap();
     let out = b.cast(sum, DType::F32).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[constant("w", &[2, 4], |i| i as f32)]);
@@ -261,7 +264,7 @@ fn f32_boundary() -> Row {
 
 /// `op(x, y)` over two `[3, 5]` F16 slots whose values stay small enough that every step is exactly
 /// representable (or, when `exact` is false, within FP16 tolerance). `y` is never zero, so a division is defined.
-fn binary_slots(name: &'static str, op: BinOp, exact: bool) -> Row {
+fn binary_slots(name: &'static str, op: ElementwiseBinOp, exact: bool) -> Row {
     let b = Builder::for_tests();
     let x = b.slot_named(Slot::Activation, "x", f16(&[3, 5])).unwrap();
     let y = b.slot_named(Slot::Activation, "y", f16(&[3, 5])).unwrap();
@@ -290,7 +293,7 @@ fn binary_slots(name: &'static str, op: BinOp, exact: bool) -> Row {
 /// `op(x)` over a `[3, 5]` F16 slot of positive values, so a square root is defined and a negation has no zero
 /// to disagree on: measured on Lunar Lake, the NPU's `Negative` of `+0` is `+0` where the oracle's is `-0`
 /// (the sign of a zero, nothing else).
-fn unary_slot(name: &'static str, op: UnOp, exact: bool) -> Row {
+fn unary_slot(name: &'static str, op: ElementwiseUnOp, exact: bool) -> Row {
     let b = Builder::for_tests();
     let x = b.slot_named(Slot::Activation, "x", f16(&[3, 5])).unwrap();
     let out = b.unary(op, x).unwrap();
@@ -319,7 +322,7 @@ fn reduce_max_rows() -> Row {
     let x = b.slot_named(Slot::Activation, "x", f16(&[4, 6])).unwrap();
     let rows = b.reduce(RedOp::Max, x, 1, true).unwrap();
     let cols = b.reduce(RedOp::Max, x, 0, true).unwrap();
-    let out = b.binary(BinOp::Sub, rows, cols).unwrap();
+    let out = b.binary(ElementwiseBinOp::Sub, rows, cols).unwrap();
     let graph = b.finish(out).unwrap();
     let steps = (0..3)
         .map(|s| x_step("x", &[4, 6], move |i| ((i * (s + 3)) % 13) as f32 - 6.0))
@@ -340,18 +343,22 @@ fn reduce_max_rows() -> Row {
 fn literal_operands() -> Row {
     let b = Builder::for_tests();
     let x = b.slot_named(Slot::Activation, "x", f16(&[3, 5])).unwrap();
-    let scaled = b.binary_scalar(BinOp::Mul, x, Scalar::F32(0.5)).unwrap();
+    let scaled = b
+        .binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(0.5))
+        .unwrap();
     let shifted = b
-        .binary_scalar(BinOp::Add, scaled, Scalar::F32(1.5))
+        .binary_scalar(ElementwiseBinOp::Add, scaled, Scalar::F32(1.5))
         .unwrap();
     let lowered = b
-        .binary_scalar(BinOp::Sub, shifted, Scalar::F32(2.0))
+        .binary_scalar(ElementwiseBinOp::Sub, shifted, Scalar::F32(2.0))
         .unwrap();
     let relu = b
-        .binary_scalar(BinOp::Max, lowered, Scalar::F32(0.0))
+        .binary_scalar(ElementwiseBinOp::Max, lowered, Scalar::F32(0.0))
         .unwrap();
-    let flag = b.binary_scalar(BinOp::Ge, x, Scalar::F32(1.0)).unwrap();
-    let out = b.binary(BinOp::Add, relu, flag).unwrap();
+    let flag = b
+        .binary_scalar(ElementwiseBinOp::Ge, x, Scalar::F32(1.0))
+        .unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, relu, flag).unwrap();
     let graph = b.finish(out).unwrap();
     let steps = (0..2)
         .map(|s| x_step("x", &[3, 5], move |i| ((i + 4 * s) % 11) as f32 - 5.0))
@@ -453,12 +460,12 @@ fn bank() -> Vec<Row> {
         movement_chain(),
         rank_four_add(),
         f32_boundary(),
-        binary_slots("sub_slots", BinOp::Sub, true),
-        binary_slots("max_slots", BinOp::Max, true),
-        binary_slots("ge_slots", BinOp::Ge, true),
-        binary_slots("div_slots", BinOp::Div, false),
-        unary_slot("neg_slot", UnOp::Neg, true),
-        unary_slot("sqrt_slot", UnOp::Sqrt, false),
+        binary_slots("sub_slots", ElementwiseBinOp::Sub, true),
+        binary_slots("max_slots", ElementwiseBinOp::Max, true),
+        binary_slots("ge_slots", ElementwiseBinOp::Ge, true),
+        binary_slots("div_slots", ElementwiseBinOp::Div, false),
+        unary_slot("neg_slot", ElementwiseUnOp::Neg, true),
+        unary_slot("sqrt_slot", ElementwiseUnOp::Sqrt, false),
         reduce_max_rows(),
         literal_operands(),
         iota_gather(),
@@ -578,7 +585,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::new(vec![2, 3], dtype)).unwrap();
         let y = b.constant("y", TensorType::new(vec![2, 3], dtype)).unwrap();
-        let out = b.binary(BinOp::Add, x, y).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
         b.finish(out).unwrap()
     };
     let refusal = refusal_of(add_of(DType::BF16), target);
@@ -605,7 +612,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
     let log = {
         let b = Builder::for_tests();
         let x = b.constant("x", f16(&[2, 3])).unwrap();
-        let out = b.unary(UnOp::Log, x).unwrap();
+        let out = b.unary(ElementwiseUnOp::Log, x).unwrap();
         b.finish(out).unwrap()
     };
     let log_refusal = refusal_of(log, target);
@@ -615,7 +622,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         let b = Builder::for_tests();
         let x = b.constant("x", f16(&[2, 3])).unwrap();
         let out = b
-            .binary_scalar(BinOp::Add, x, poot_graph_ir::Scalar::F32(1.0e10))
+            .binary_scalar(ElementwiseBinOp::Add, x, poot_graph_ir::Scalar::F32(1.0e10))
             .unwrap();
         b.finish(out).unwrap()
     };
@@ -856,7 +863,7 @@ fn step_of_width(width: usize) -> Fixture {
         .slot_named(Slot::Activation, "x", f16(&[1, width]))
         .unwrap();
     let positions = b.cast(pos, DType::F16).unwrap();
-    let out = b.binary(BinOp::Add, positions, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, positions, x).unwrap();
     let graph = b.finish(out).unwrap();
     let mut step = x_step("x", &[1, width], |i| (i % 3) as f32);
     step.push(poot_eval::test_support::StepFixture {

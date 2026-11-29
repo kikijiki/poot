@@ -9,7 +9,7 @@ use poot_kernel_ir::{
 };
 
 mod tests {
-    use poot_codegen::{Target, compile};
+    use poot_codegen::{CodegenTarget, compile};
 
     use super::test_only::wmma_loadlds_probe;
 
@@ -24,7 +24,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let body = wmma_loadlds_probe("k");
         let out = dir.join("wmma_loadlds.ptx");
-        let _ = compile(&body, Target::Nvptx, &out)
+        let _ = compile(&body, CodegenTarget::Nvptx, &out)
             .unwrap_or_else(|e| panic!("wmma_loadlds compile failed: {e}"));
         let ptx = std::fs::read_to_string(&out).unwrap();
         let n_load = ptx.matches("wmma.load").count();
@@ -32,7 +32,7 @@ mod tests {
         eprintln!("wmma_loadlds PTX: load={n_load} shared={shared}");
         assert!(n_load >= 2, "expected 2 wmma.load (A+B from LDS):\n{ptx}");
         assert!(shared, "expected the fragment load to read .shared (LDS)");
-        assert!(compile(&body, Target::SpirvVulkan, &dir.join("x.spv")).is_err());
+        assert!(compile(&body, CodegenTarget::SpirvVulkan, &dir.join("x.spv")).is_err());
     }
 }
 

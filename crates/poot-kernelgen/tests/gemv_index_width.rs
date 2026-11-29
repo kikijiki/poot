@@ -4,7 +4,7 @@
 
 use std::process::Command;
 
-use poot_codegen::{EmitError, Target, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, EmitError, emit_llvm_ir};
 use poot_kernel_ir::{IndexBound, IndexWidth};
 use poot_kernelgen as kg;
 use poot_quant::format::{GroupMap, WeightFormat};
@@ -103,8 +103,10 @@ fn narrowed(request: &kg::KernelRequest) -> poot_kernel_ir::Body {
 #[test]
 fn a_narrowed_body_runs_32_bit_index_math_on_nvptx() {
     let request = packed(WeightFormat::Q4_K, kg::PackedRows::Blocks);
-    let native = emit_llvm_ir(&body(&request), Target::Nvptx).expect("the native body emits");
-    let narrow = emit_llvm_ir(&narrowed(&request), Target::Nvptx).expect("the narrowed body emits");
+    let native =
+        emit_llvm_ir(&body(&request), CodegenTarget::Nvptx).expect("the native body emits");
+    let narrow =
+        emit_llvm_ir(&narrowed(&request), CodegenTarget::Nvptx).expect("the narrowed body emits");
     assert!(
         native.contains("zext i32") && !native.contains("trunc i64 %n"),
         "the native body widens its thread ids and keeps its i64 lengths"
@@ -133,7 +135,7 @@ fn a_narrowed_body_runs_32_bit_index_math_on_nvptx() {
         let ll = dir.join("k.ll");
         std::fs::write(&ll, ir).unwrap();
         let out = Command::new("llc")
-            .args(Target::Nvptx.llc_args())
+            .args(CodegenTarget::Nvptx.llc_args())
             .arg(&ll)
             .arg("-o")
             .arg("-")
@@ -158,18 +160,18 @@ fn a_narrowed_body_runs_32_bit_index_math_on_nvptx() {
     );
 }
 
-/// AMDGPU has no narrowed lowering (`Capability::narrow_index`): a narrowed body is a named refusal, never
+/// AMDGPU has no narrowed lowering (`CodegenSupport::narrow_index`): a narrowed body is a named refusal, never
 /// emitted with a 64-bit index under a 32-bit claim. SPIR-V already indexes in 32 bits and emits it as-is.
 ///
 /// Mutation: drop the narrowed-body guard in `emit_llvm_ir`; the AMDGPU emission succeeds and this row goes red.
 #[test]
 fn amdgpu_refuses_a_narrowed_body_by_name() {
     let body = narrowed(&dense(BufferStorage::f32()));
-    let refused = emit_llvm_ir(&body, Target::AmdGcn(AmdArch::gfx1151()));
+    let refused = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151()));
     assert!(
         matches!(&refused, Err(EmitError::Unsupported(reason)) if reason.contains("32-bit index width")),
         "got {:?}",
         refused.map(|_| "emitted IR")
     );
-    emit_llvm_ir(&body, Target::SpirvVulkan).expect("SPIR-V indexes in 32 bits already");
+    emit_llvm_ir(&body, CodegenTarget::SpirvVulkan).expect("SPIR-V indexes in 32 bits already");
 }

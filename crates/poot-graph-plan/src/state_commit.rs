@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::{Graph, OpKind, Operand, ValueId, ValueTable};
+use poot_graph_ir::{Atom, Graph, OpKind, ValueId, ValueTable};
 
 use crate::{PlanError, value_ids};
 
@@ -40,7 +40,7 @@ fn update_base(eqn: &poot_graph_ir::Eqn) -> Option<ValueId> {
         return None;
     }
     match eqn.inputs.first() {
-        Some(Operand::Value(base)) => Some(*base),
+        Some(Atom::Value(base)) => Some(*base),
         _ => None,
     }
 }
@@ -184,7 +184,7 @@ mod tests {
     use crate::{compute_views, plan_eqn_views};
     use poot_graph_ir::builder::Builder;
     use poot_graph_ir::graph::StateRole;
-    use poot_graph_ir::op::BinOp;
+    use poot_graph_ir::op::ElementwiseBinOp;
     use poot_graph_ir::types::{Scalar, TensorType};
     use poot_target::{Backend, DeviceCaps};
     use poot_test_util::device_caps::default_caps_for;
@@ -200,7 +200,7 @@ mod tests {
         let b = builder
             .state_input("b", TensorType::f32(vec![1]), StateRole::Recurrent)
             .unwrap();
-        let output = builder.binary(BinOp::Sub, a, b).unwrap();
+        let output = builder.binary(ElementwiseBinOp::Sub, a, b).unwrap();
         let graph = builder
             .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, b), (b, a)]))
             .unwrap();
@@ -284,7 +284,7 @@ mod tests {
         let c = builder
             .state_input("c", TensorType::f32(vec![1]), StateRole::Recurrent)
             .unwrap();
-        let output = builder.binary(BinOp::Add, a, b).unwrap();
+        let output = builder.binary(ElementwiseBinOp::Add, a, b).unwrap();
         let graph = builder
             .finish(poot_graph_ir::Outputs::new(output).with_state(&[(a, b), (b, c), (c, a)]))
             .unwrap();
@@ -303,7 +303,7 @@ mod tests {
         let source = builder
             .state_input("source", TensorType::f32(vec![1]), StateRole::Recurrent)
             .unwrap();
-        let output = builder.binary(BinOp::Add, a, b).unwrap();
+        let output = builder.binary(ElementwiseBinOp::Add, a, b).unwrap();
         let graph = builder
             .finish(poot_graph_ir::Outputs::new(output).with_state(&[
                 (a, source),
@@ -348,9 +348,11 @@ mod tests {
             .unwrap();
         let updated = builder.dynamic_update_slice(state, update, 1, 0).unwrap();
         let old_state_sum = builder
-            .binary_scalar(BinOp::Mul, state, Scalar::F32(2.0))
+            .binary_scalar(ElementwiseBinOp::Mul, state, Scalar::F32(2.0))
             .unwrap();
-        let output = builder.binary(BinOp::Add, updated, old_state_sum).unwrap();
+        let output = builder
+            .binary(ElementwiseBinOp::Add, updated, old_state_sum)
+            .unwrap();
         let graph = builder
             .finish(poot_graph_ir::Outputs::new(output).with_state(&[(state, updated)]))
             .unwrap();
@@ -434,7 +436,7 @@ mod tests {
         let written = builder.scatter_update(pool, new, write).unwrap();
         let stale = builder.gather(pool, 0, read).unwrap();
         let fresh = builder.gather(written, 0, read).unwrap();
-        let viewed = builder.binary(BinOp::Add, stale, fresh).unwrap();
+        let viewed = builder.binary(ElementwiseBinOp::Add, stale, fresh).unwrap();
         let graph = builder
             .finish(poot_graph_ir::Outputs::new(viewed).with_state(&[(pool, written)]))
             .unwrap();

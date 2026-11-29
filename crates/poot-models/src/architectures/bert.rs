@@ -14,26 +14,28 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::{BinOp, Builder, Graph, IndexRange, Slot, SlotKey, TensorType, Traced, ops};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, Graph, IndexRange, Slot, SlotKey, TensorType, Traced, ops,
+};
 use poot_quant::weights::WeightStore;
 use poot_tensor::DType;
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightId, WeightMap, WeightRole};
 
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::embed::Embedding;
 use crate::components::ffn::{Gelu, PlainMlpWeights, plain_mlp};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::{NormKind, NormParams, NormWeights, norm_with};
 use crate::components::standard::{LayerNorms, Step};
 use crate::io::{
-    Fill, InputId, Layout, ModelSchema, PadValue, Per, Presence as RequestPresence, ProgramId,
-    ProgramSpec, REAL_TOKENS_TAG, RequestForm, RequestInput,
+    Fill, InputId, ModelSchema, PadValue, Per, PositionLayout, Presence as RequestPresence,
+    ProgramId, ProgramSpec, REAL_TOKENS_TAG, RequestForm, RequestInput,
 };
 use crate::model::{
     ConfigReason, FamilyKey, Model, ModelConfig, ModelError, ModelOutput, ShapeReason, StepSpec,
     TraceError,
 };
-use crate::names::{NameRow, Presence, Source, family_weights};
+use crate::names::{NameRow, Presence, TensorSource, family_weights};
 use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
 use poot_text::ChatFormat;
 
@@ -55,7 +57,7 @@ fn token_type_input() -> RequestInput {
             DType::I32,
             Per::Token {
                 width: 1,
-                layout: Layout::TokenMajor,
+                layout: PositionLayout::TokenMajor,
                 presence: None,
             },
             PadValue::I32(0),
@@ -72,7 +74,7 @@ pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
 const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::Tensor(name),
+        source: TensorSource::Tensor(name),
         presence: Presence::Required,
     }
 }
@@ -80,7 +82,7 @@ const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
 const fn linear_row(role: WeightRole, prefix: &'static str, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear { prefix, stem },
+        source: TensorSource::LayerLinear { prefix, stem },
         presence: Presence::Required,
     }
 }
@@ -88,7 +90,7 @@ const fn linear_row(role: WeightRole, prefix: &'static str, stem: &'static str) 
 const fn layer_row(role: WeightRole, prefix: &'static str, suffix: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor { prefix, suffix },
+        source: TensorSource::LayerTensor { prefix, suffix },
         presence: Presence::Required,
     }
 }
@@ -213,14 +215,14 @@ const HF_CLASSIFIER_ROWS: &[NameRow] = &[
     tensor(WeightRole::HeadBias, "classifier.bias"),
 ];
 
-const WIDTH: Field = Field::hf("hidden_size");
-const HEADS: Field = Field::hf("num_attention_heads");
-const LAYERS: Field = Field::hf("num_hidden_layers");
-const INTER: Field = Field::hf("intermediate_size");
-const MAX_POSITIONS: Field = Field::hf("max_position_embeddings");
-const TYPES: Field = Field::hf("type_vocab_size");
-const EPS: Field = Field::hf("layer_norm_eps");
-const NUM_LABELS: Field = Field::hf("num_labels");
+const WIDTH: ConfigField = ConfigField::hf("hidden_size");
+const HEADS: ConfigField = ConfigField::hf("num_attention_heads");
+const LAYERS: ConfigField = ConfigField::hf("num_hidden_layers");
+const INTER: ConfigField = ConfigField::hf("intermediate_size");
+const MAX_POSITIONS: ConfigField = ConfigField::hf("max_position_embeddings");
+const TYPES: ConfigField = ConfigField::hf("type_vocab_size");
+const EPS: ConfigField = ConfigField::hf("layer_norm_eps");
+const NUM_LABELS: ConfigField = ConfigField::hf("num_labels");
 
 /// What the encoder returns beside its hidden states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -548,17 +550,21 @@ impl Model for Bert {
         // 0 for a real key, `MASK_HIDDEN` for padding: the additive key mask every query shares.
         let mask = b.reshape(
             b.binary_scalar(
-                BinOp::Mul,
-                b.binary_scalar(BinOp::Sub, b.cast(real, DType::F32)?, Builder::f32(1.0))?,
+                ElementwiseBinOp::Mul,
+                b.binary_scalar(
+                    ElementwiseBinOp::Sub,
+                    b.cast(real, DType::F32)?,
+                    Builder::f32(1.0),
+                )?,
                 Builder::f32(-MASK_HIDDEN),
             )?,
             vec![rows, 1, 1, tokens],
         )?;
 
         let embedded = b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             b.binary(
-                BinOp::Add,
+                ElementwiseBinOp::Add,
                 self.word.embed(&b, step.tokens())?,
                 table_rows(&b, &self.positions, step.pos())?,
             )?,
@@ -576,12 +582,17 @@ impl Model for Bert {
             )?;
             x = norm_with(
                 &b,
-                b.binary(BinOp::Add, x, attn)?,
+                b.binary(ElementwiseBinOp::Add, x, attn)?,
                 &layer.norms.attn,
                 p.norm,
             )?;
             let ffn = plain_mlp(&b, x, &layer.ffn, p.gelu)?;
-            x = norm_with(&b, b.binary(BinOp::Add, x, ffn)?, &layer.norms.ffn, p.norm)?;
+            x = norm_with(
+                &b,
+                b.binary(ElementwiseBinOp::Add, x, ffn)?,
+                &layer.norms.ffn,
+                p.norm,
+            )?;
         }
         let out = match &self.classifier {
             None => x,

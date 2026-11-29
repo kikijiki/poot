@@ -131,6 +131,16 @@ pub enum KernelGenError {
         /// Index of the offending step in the region.
         step: usize,
     },
+    /// A fused program holds an op or an operand its region's synthesizer has no meaning for: an I32-only op
+    /// over f32 values, a float op in an I32 region, a packed lane or an I32 literal in a float region, an f32
+    /// literal in an I32 one, or a reduction of a literal.
+    #[error("{generator}: {what} has no meaning here")]
+    ForeignToRegion {
+        /// The synthesizer that refused.
+        generator: &'static str,
+        /// The offending op or operand.
+        what: String,
+    },
     /// A two-byte float value feeds an op that would compute on it. Such a value is only moved: a `Select`'s
     /// branch or the region output.
     #[error("{generator}: a two-byte float value feeds {consumer}; it may only be a Select branch")]
@@ -219,7 +229,9 @@ impl KernelGenError {
             | Self::ShapeMismatch { generator, .. } => generator,
             Self::UnsupportedDescriptor { .. } => "packed_kernel",
             Self::Unsupported { request, .. } => request,
-            Self::BodyLimit { generator, .. } => generator,
+            Self::BodyLimit { generator, .. } | Self::ForeignToRegion { generator, .. } => {
+                generator
+            }
         }
     }
 }

@@ -27,8 +27,8 @@ use super::bind::{self, RequestFrame, RowFeed, Side, StepColumns};
 use super::caps::DriverCaps;
 use super::error::{DriverError, EncodeError, InvalidOptions, InvalidRequest, Unsupported};
 use super::host_sample;
-use super::suffix::Head;
-use super::{Driver, EntryKey, Feature, Incompatible, ModelRole, Program, State};
+use super::suffix::EntrySuffix;
+use super::{Driver, EntryKey, Feature, Incompatible, ModelRole, ProgramRole, State};
 
 /// The token-row shapes a driver prepares for encoding: `rows` rows per step, every length a step
 /// can pad to up to `max_len`.
@@ -104,7 +104,8 @@ impl<S: State> Driver<S> {
     /// Turn a failed encode step into the driver's answer. The step graph's cache is scratch no later
     /// step reads, so a device failure that left the device usable (a fault, a failed transaction) is
     /// proven recoverable by resetting the executable's state: that is [`DriverError::EncodeStep`].
-    /// A poisoned device, a failed reset or any other error is returned as it came.
+    /// When the reset fails (a poisoned device refuses it) the step's error is returned as
+    /// [`DriverError::Device`] and the reset's is logged; any other error is returned as it came.
     fn recover_encode(&mut self, exe: ExecutableId, error: DriverError) -> DriverError {
         let DriverError::Device(
             step @ (ExecError::Device(_)
@@ -117,7 +118,10 @@ impl<S: State> Driver<S> {
         };
         match self.reset_exe(exe) {
             Ok(()) => DriverError::EncodeStep(step),
-            Err(reset) => reset,
+            Err(reset) => {
+                tracing::error!(%reset, "the executable of a failed encode step could not be reset");
+                DriverError::Device(step)
+            }
         }
     }
 
@@ -162,9 +166,9 @@ impl<S: State> Driver<S> {
         EntryKey {
             chain: 0,
             role: ModelRole::Target,
-            program: Program::Encode,
+            program: ProgramRole::Encode,
             shape: StepShape::new(rows, tokens, tokens).with_logits(LogitRows::All),
-            head: Head::Logits,
+            head: EntrySuffix::Logits,
             adapters: None,
             carried,
         }

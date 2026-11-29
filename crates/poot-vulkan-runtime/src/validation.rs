@@ -1,6 +1,6 @@
 //! The Khronos validation layer as a pass/fail signal. `POOT_VULKAN_VALIDATION=1` is a test-harness
 //! switch (the `device-vulkan` lane sets it): the instance then REQUIRES `VK_LAYER_KHRONOS_validation`
-//! and `VK_EXT_debug_utils` (an unavailable layer is [`RuntimeError::ValidationUnavailable`], never a
+//! and `VK_EXT_debug_utils` (an unavailable layer is [`VulkanError::ValidationUnavailable`], never a
 //! silent pass), a messenger counts every warning and error the layer reports, and dropping the last
 //! owner of the device panics if the count is not zero. Execution is otherwise unchanged.
 

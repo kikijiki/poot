@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, capability, compile, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, capability, compile, emit_llvm_ir};
 use poot_kernel_ir::test_support::subgroup_shuffle_xor_kernel;
 use poot_kernel_ir::{BlockId, Constant, Local, Operand, Place, Rvalue, Statement, Terminator, Ty};
 use poot_target::AmdArch;
@@ -36,13 +36,13 @@ fn masks() -> usize {
 #[test]
 fn the_gpu_targets_declare_the_shuffle_and_the_aie_core_does_not() {
     for target in [
-        Target::Nvptx,
-        Target::SpirvVulkan,
-        Target::AmdGcn(AmdArch::gfx1151()),
+        CodegenTarget::Nvptx,
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::AmdGcn(AmdArch::gfx1151()),
     ] {
         assert!(capability(target).subgroup_shuffle, "{target:?}");
     }
-    assert!(!capability(Target::AieCore).subgroup_shuffle);
+    assert!(!capability(CodegenTarget::AieCore).subgroup_shuffle);
     // The AIE core refuses a thread index by name too, so drop it: the body then reaches the shuffle itself.
     let mut body = kernel(Ty::U32);
     body.blocks[0].statements.push(Statement::Assign(
@@ -52,13 +52,13 @@ fn the_gpu_targets_declare_the_shuffle_and_the_aie_core_does_not() {
     body.blocks[0].terminator = Terminator::Goto {
         target: BlockId { index: 1 },
     };
-    let error = emit_llvm_ir(&body, Target::AieCore).unwrap_err();
+    let error = emit_llvm_ir(&body, CodegenTarget::AieCore).unwrap_err();
     assert!(error.to_string().contains("SubgroupShuffleXor"), "{error}");
 }
 
 #[test]
 fn nvptx_ir_butterflies_with_the_mask_and_an_f32_payload_travels_as_bits() {
-    let u32_ir = emit_llvm_ir(&kernel(Ty::U32), Target::Nvptx).unwrap();
+    let u32_ir = emit_llvm_ir(&kernel(Ty::U32), CodegenTarget::Nvptx).unwrap();
     assert_eq!(
         count(&u32_ir, "@llvm.nvvm.shfl.sync.bfly.i32(i32 -1, i32 "),
         masks(),
@@ -70,7 +70,7 @@ fn nvptx_ir_butterflies_with_the_mask_and_an_f32_payload_travels_as_bits() {
             "mask {mask}\n{u32_ir}"
         );
     }
-    let f32_ir = emit_llvm_ir(&kernel(Ty::F32), Target::Nvptx).unwrap();
+    let f32_ir = emit_llvm_ir(&kernel(Ty::F32), CodegenTarget::Nvptx).unwrap();
     assert_eq!(count(&f32_ir, "bitcast float"), masks(), "{f32_ir}");
     assert_eq!(count(&f32_ir, "bitcast i32"), masks(), "{f32_ir}");
 }
@@ -80,8 +80,8 @@ fn nvptx_ptx_holds_shfl_sync_bfly() {
     require_tools(&["llc"]);
     let dir = out_dir("subgroup-shuffle-nvptx");
     let body = kernel(Ty::U32);
-    let out = poot_codegen::artifact_path(&dir, &body.name, Target::Nvptx);
-    compile(&body, Target::Nvptx, &out).unwrap();
+    let out = poot_codegen::artifact_path(&dir, &body.name, CodegenTarget::Nvptx);
+    compile(&body, CodegenTarget::Nvptx, &out).unwrap();
     let ptx = std::fs::read_to_string(&out).unwrap();
     assert_eq!(count(&ptx, "shfl.sync.bfly.b32"), masks(), "{ptx}");
 }
@@ -92,8 +92,8 @@ fn the_spirv_module_validates_with_the_shuffle_capability_and_one_shuffle_per_ma
     let dir = out_dir("subgroup-shuffle-spirv");
     for ty in [Ty::U32, Ty::F32] {
         let body = kernel(ty);
-        let out = poot_codegen::artifact_path(&dir, &body.name, Target::SpirvVulkan);
-        compile(&body, Target::SpirvVulkan, &out).unwrap();
+        let out = poot_codegen::artifact_path(&dir, &body.name, CodegenTarget::SpirvVulkan);
+        compile(&body, CodegenTarget::SpirvVulkan, &out).unwrap();
         let val = Command::new("spirv-val")
             .args(["--target-env", "vulkan1.3"])
             .arg(&out)
@@ -118,7 +118,7 @@ fn the_spirv_module_validates_with_the_shuffle_capability_and_one_shuffle_per_ma
 /// Assembly of `body` for `arch` through the AMD clang, to read the instruction the IR selected.
 fn amdgcn_asm(body: &poot_kernel_ir::Body, arch: AmdArch, dir: &std::path::Path) -> String {
     let clang = require_amd_clang();
-    let target = Target::AmdGcn(arch);
+    let target = CodegenTarget::AmdGcn(arch);
     let ir_path = dir.join(format!("{}-{}.ll", body.name, arch.mcpu()));
     std::fs::write(&ir_path, emit_llvm_ir(body, target).unwrap()).unwrap();
     let asm = Command::new(clang)
@@ -142,8 +142,8 @@ fn amdgcn_permutes_at_the_wave_lane_xor_the_mask_on_wave32_and_wave64() {
     let body = kernel(Ty::U32);
     let wave32 = AmdArch::gfx1151();
     let wave64 = AmdArch::new("gfx942", 64);
-    let ir32 = emit_llvm_ir(&body, Target::AmdGcn(wave32)).unwrap();
-    let ir64 = emit_llvm_ir(&body, Target::AmdGcn(wave64)).unwrap();
+    let ir32 = emit_llvm_ir(&body, CodegenTarget::AmdGcn(wave32)).unwrap();
+    let ir64 = emit_llvm_ir(&body, CodegenTarget::AmdGcn(wave64)).unwrap();
     assert_eq!(
         count(&ir32, "@llvm.amdgcn.ds.bpermute(i32 "),
         masks(),
@@ -179,7 +179,7 @@ fn amdgcn_permutes_at_the_wave_lane_xor_the_mask_on_wave32_and_wave64() {
 fn the_amdgcn_hsaco_assembles() {
     require_amd_clang();
     let dir = out_dir("subgroup-shuffle-amdgcn-hsaco");
-    let target = Target::AmdGcn(AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
     for ty in [Ty::U32, Ty::F32] {
         let body = kernel(ty);
         let out = poot_codegen::artifact_path(&dir, &body.name, target);

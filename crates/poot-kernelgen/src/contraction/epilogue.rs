@@ -19,7 +19,7 @@ use poot_target::{BufferStorage, FragmentDtype, RoundingConversions};
 
 use crate::KernelGenError;
 use crate::emit::{Emit, copy};
-use crate::fused::{FusedScalarOp, emit_leaf_offset, emit_scalar_op, narrow_store};
+use crate::fused::{FloatOp, emit_leaf_offset, emit_scalar_op, narrow_store};
 use crate::helpers::{
     Layout, WeightLane, elem, ld, row_major_strides, slice_dtype, view_eff_strides,
 };
@@ -87,7 +87,7 @@ impl std::hash::Hash for EpilogueInput {
 #[derive(Clone, Debug, Hash)]
 pub struct EpilogueStep {
     /// The pointwise operation the step computes.
-    pub op: FusedScalarOp,
+    pub op: FloatOp,
     /// The operation's operands, in the operation's own argument order.
     pub inputs: Vec<EpilogueInput>,
 }
@@ -108,7 +108,7 @@ pub struct EpilogueLeaf {
 ///
 /// `dt` is the head's dtype and the dtype of every step and the result, and of every leaf read as stored: a
 /// narrow head with a wider bias is two dtypes `Binary` already refuses, so a region has exactly one. A narrow
-/// weight a [`FusedScalarOp::Widen`] step widens (a bias stored BF16 under an f32 epilogue) is the exception: its
+/// weight a [`FusedScalarOp::Widen`](crate::FusedScalarOp::Widen) step widens (a bias stored BF16 under an f32 epilogue) is the exception: its
 /// [`EpilogueLeaf::storage`] names the packed lane it is read through. `out_shape` is the head's output shape,
 /// which the region runs over; `leaves[j]` is extra input `j`.
 #[derive(Clone, Debug, Hash)]
@@ -139,11 +139,11 @@ impl Epilogue {
         }
     }
 
-    /// The fragment dtype the output is stored in (POOT-1448): that of a [`FusedScalarOp::Narrow`] output step,
+    /// The fragment dtype the output is stored in (POOT-1448): that of a [`FusedScalarOp::Narrow`](crate::FusedScalarOp::Narrow) output step,
     /// `None` for an output stored as `dt`.
     pub(crate) fn store(&self) -> Option<FragmentDtype> {
         match self.output {
-            EpilogueInput::Step(step) => narrow_store(self.steps[step].op),
+            EpilogueInput::Step(step) => narrow_store(self.steps[step].op.get()),
             EpilogueInput::Head | EpilogueInput::Leaf(_) | EpilogueInput::Lit(_) => None,
         }
     }

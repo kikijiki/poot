@@ -3,7 +3,7 @@
 //! lane. These check the emitted `Body` structure; no external tool runs.
 
 use poot_kernel_ir::{BinOp, Body, Constant, Operand, Rvalue, Statement, Ty, UnOp};
-use poot_kernelgen::{FusedInput, FusedKernel, FusedScalarOp, FusedStep, LeafId, LeafTy, StepId};
+use poot_kernelgen::{FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, ScalarStep, StepId};
 
 /// The exact-I32 body of one `op` step over a `[4]` leaf, with the literal as its second operand when given: the
 /// region every I32 unary, binary and scalar-literal equation lowers to.
@@ -17,7 +17,7 @@ fn one_step(op: FusedScalarOp, lit: Option<i32>) -> Body {
         &[poot_kernelgen::Layout::contiguous(&[4])],
         &FusedKernel {
             leaf_tys: vec![LeafTy::I32],
-            steps: vec![FusedStep { op, inputs }],
+            steps: vec![ScalarStep { op, inputs }],
             output: FusedInput::Step(StepId::new(0)),
         },
         None,
@@ -138,14 +138,14 @@ fn exact_i32_fused_body_keeps_i32_locals_and_literals() {
         &poot_kernelgen::FusedKernel {
             leaf_tys: vec![poot_kernelgen::LeafTy::I32; 2],
             steps: vec![
-                poot_kernelgen::FusedStep {
+                poot_kernelgen::ScalarStep {
                     op: poot_kernelgen::FusedScalarOp::Binary(BinOp::BitAnd),
                     inputs: vec![
                         poot_kernelgen::FusedInput::Leaf(poot_kernelgen::LeafId::new(0)),
                         poot_kernelgen::FusedInput::LitI32(-1),
                     ],
                 },
-                poot_kernelgen::FusedStep {
+                poot_kernelgen::ScalarStep {
                     op: poot_kernelgen::FusedScalarOp::Unary(UnOp::Not),
                     inputs: vec![poot_kernelgen::FusedInput::Step(
                         poot_kernelgen::StepId::new(0),

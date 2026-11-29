@@ -12,7 +12,7 @@ use poot_quant::weights::{WeightKey, WeightStore};
 use self::front::Idefics3FrontEnd;
 use self::preprocess::PreprocessConfig;
 use crate::architectures::llama;
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::multimodal::front_end::TowerId;
 use crate::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig};
@@ -36,8 +36,8 @@ pub(crate) const ENTRY: FamilyEntry = FamilyEntry {
 /// The checkpoint's names of the text decoder's weights: `model.text_model.X` is the `llama` family's `model.X`.
 pub(crate) const TEXT_PREFIX: &str = "model.text_model.";
 
-const SCALE: Field = Field::hf("scale_factor");
-const IMAGE_TOKEN: Field = Field::hf("image_token_id");
+const SCALE: ConfigField = ConfigField::hf("scale_factor");
+const IMAGE_TOKEN: ConfigField = ConfigField::hf("image_token_id");
 
 /// Upper bound on the idefics3 frames of one request. Each image tiles into 17 to 34 frames (about
 /// 3 MB of pixels each), all held before the tower runs, and the image count is client-controlled, so
@@ -154,7 +154,7 @@ fn build(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelEr
         },
         FAMILY,
     )
-    .count(Field::hf("hidden_size"), None)?;
+    .count(ConfigField::hf("hidden_size"), None)?;
     // The tower reads these two facts from its own config object; they live at the checkpoint's top level.
     vision_config["scale_factor"] = serde_json::json!(scale);
     vision_config["text_hidden_size"] = serde_json::json!(text_width);

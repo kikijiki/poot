@@ -12,7 +12,7 @@ use crate::refusal::RefusalDtypes;
 use crate::types::{DispatchPlanError, Launch, ScratchDecl};
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::{
-    AttentionAttrs, Builder, Eqn, Graph, OpKind, Operand, RedOp, Scalar, ShapeError, Storage,
+    Atom, AttentionAttrs, Builder, Eqn, Graph, OpKind, RedOp, Scalar, ShapeError, Storage,
     TensorType, ValidationId, ValueId,
 };
 use poot_kernel_ir::{BinOp, Body, Ty};
@@ -27,8 +27,8 @@ use poot_test_util::device_caps::default_caps_for;
 use std::collections::HashMap;
 
 use super::*;
-use poot_graph_ir::op::BinOp as GBinOp;
-use poot_graph_ir::op::UnOp as GUnOp;
+use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::op::ElementwiseUnOp;
 use poot_kernelgen as kg;
 
 /// The one dispatch of a plan that launches one kernel and binds no metadata buffer.
@@ -125,7 +125,6 @@ fn validation_packet_plan_matches_layout() {
 
     let plan = crate::device_validation::validation_packet_plan(&graph);
     assert_eq!(plan.layout.lane_count, 5);
-    assert_eq!(plan.layout.byte_len, 20);
     assert_eq!(
         plan.sources,
         [
@@ -231,12 +230,16 @@ fn exact_i32_binary_plans_typed_integer_kernels_on_every_compute_backend() {
     let c = b
         .constant("c", TensorType::new(vec![1, 3], GDt::I32))
         .unwrap();
-    let add = b.binary(GBinOp::Add, a, c).unwrap();
+    let add = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let geu = b
-        .binary_scalar(GBinOp::GeU, add, Scalar::I32(i32::MIN))
+        .binary_scalar(ElementwiseBinOp::GeU, add, Scalar::I32(i32::MIN))
         .unwrap();
     let remu = b
-        .binary_scalar(GBinOp::RemU, geu, Scalar::I32(0x7fff_ffffu32 as i32))
+        .binary_scalar(
+            ElementwiseBinOp::RemU,
+            geu,
+            Scalar::I32(0x7fff_ffffu32 as i32),
+        )
         .unwrap();
     let g = b.finish(remu).unwrap();
 
@@ -310,11 +313,11 @@ fn exact_i32_bit_select_and_closed_fusion_plan_as_i32() {
     let x = b.constant("x", ty.clone()).unwrap();
     let y = b.constant("y", ty.clone()).unwrap();
     let z = b.constant("z", ty).unwrap();
-    let masked = b.binary(GBinOp::And, x, y).unwrap();
+    let masked = b.binary(ElementwiseBinOp::And, x, y).unwrap();
     let shifted = b
-        .binary_scalar(GBinOp::Shl, masked, Scalar::I32(33))
+        .binary_scalar(ElementwiseBinOp::Shl, masked, Scalar::I32(33))
         .unwrap();
-    let inverted = b.unary(GUnOp::Not, shifted).unwrap();
+    let inverted = b.unary(ElementwiseUnOp::Not, shifted).unwrap();
     let selected = b.select(inverted, y, z).unwrap();
     let g = b.finish(selected).unwrap();
 
@@ -479,9 +482,9 @@ fn a_select_with_a_literal_branch_plans_the_literal_inline() {
     assert!(matches!(
         eqn.inputs.as_slice(),
         [
-            poot_graph_ir::Operand::Value(_),
-            poot_graph_ir::Operand::Lit(poot_graph_ir::Scalar::I32(0)),
-            poot_graph_ir::Operand::Value(_)
+            poot_graph_ir::Atom::Value(_),
+            poot_graph_ir::Atom::Lit(poot_graph_ir::Scalar::I32(0)),
+            poot_graph_ir::Atom::Value(_)
         ]
     ));
     for backend in [
@@ -519,7 +522,7 @@ fn a_select_with_a_literal_branch_plans_the_literal_inline() {
     let selected = b.select(x, x, y).unwrap();
     let g = b.finish(selected).unwrap();
     let mut edit = g.edit();
-    edit.eqns_mut()[0].inputs[0] = poot_graph_ir::Operand::Lit(poot_graph_ir::Scalar::I32(1));
+    edit.eqns_mut()[0].inputs[0] = poot_graph_ir::Atom::Lit(poot_graph_ir::Scalar::I32(1));
     let g = edit.commit().unwrap();
     let refusal = planned_with_choice(&g, &g.eqns()[0], Backend::SpirvVulkan)
         .expect_err("a literal condition has no kernel");
@@ -561,7 +564,10 @@ fn float_select_past_the_grid_ceiling_emits_a_2d_fold() {
         .constant("f", TensorType::new(vec![over_ceiling], GDt::F32))
         .unwrap();
     let negated = b
-        .unary(GUnOp::Neg, b.select(cond, if_true, if_false).unwrap())
+        .unary(
+            ElementwiseUnOp::Neg,
+            b.select(cond, if_true, if_false).unwrap(),
+        )
         .unwrap();
     let fused = crate::fuse(&b.finish(negated).unwrap(), crate::RowOutputs::Multiple).unwrap();
     assert!(matches!(fused.eqns()[..], [ref eqn] if matches!(eqn.op, OpKind::Fused(_))));
@@ -631,7 +637,9 @@ fn i32_is_its_own_kernel_element_type() {
 
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::new(vec![2], GDt::I32)).unwrap();
-    let y = b.binary_scalar(GBinOp::Add, x, Scalar::I32(1)).unwrap();
+    let y = b
+        .binary_scalar(ElementwiseBinOp::Add, x, Scalar::I32(1))
+        .unwrap();
     let g = b.finish(y).unwrap();
     let eqn = &g.eqns()[0];
     let planned_plan = plan_eqn(
@@ -676,7 +684,8 @@ fn i32_movement_carries_i32_whatever_consumes_it() {
         let x = b.constant("x", TensorType::new(vec![1], GDt::I32)).unwrap();
         let moved = b.broadcast(x, vec![2]).unwrap();
         let output = if arithmetic {
-            b.binary_scalar(GBinOp::Add, moved, Scalar::I32(1)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Add, moved, Scalar::I32(1))
+                .unwrap()
         } else {
             let table = b.constant("table", TensorType::f32(vec![4, 1])).unwrap();
             b.gather(table, 0, moved).unwrap()
@@ -698,7 +707,7 @@ fn i32_movement_carries_i32_whatever_consumes_it() {
     assert_eq!(slice_element_ty(&index_body, 1), &Ty::I32);
     let broadcast_dtype = |choice: &KernelChoice| match choice {
         KernelChoice::Generated(KernelRequest::Movement(kg::MovementSpec {
-            storage: kg::Storage::Elements { carrier },
+            storage: kg::LaneStorage::Elements { carrier },
             op: kg::MovementOp::Copy { .. },
             ..
         })) => carrier.clone(),
@@ -718,7 +727,9 @@ fn an_i32_binary_plans_the_same_kernel_whatever_consumes_it() {
     let binary_plan = |observed: bool| {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::new(vec![2], GDt::I32)).unwrap();
-        let y = b.binary_scalar(GBinOp::Add, x, Scalar::I32(1)).unwrap();
+        let y = b
+            .binary_scalar(ElementwiseBinOp::Add, x, Scalar::I32(1))
+            .unwrap();
         let output = if observed {
             y
         } else {
@@ -777,7 +788,8 @@ fn gather_reads_i32_indices_through_slice_i32() {
             .constant("index", TensorType::new(vec![2], GDt::I32))
             .unwrap();
         let index = if computed {
-            b.binary_scalar(GBinOp::Add, index, Scalar::I32(1)).unwrap()
+            b.binary_scalar(ElementwiseBinOp::Add, index, Scalar::I32(1))
+                .unwrap()
         } else {
             b.broadcast(index, vec![2]).unwrap()
         };
@@ -871,7 +883,7 @@ fn an_isolated_i32_gather_plans_the_i32_carrier_with_an_i32_index() {
         assert_eq!(
             spec,
             &kg::MovementSpec::new(
-                kg::Storage::Elements { carrier: Ty::I32 },
+                kg::LaneStorage::Elements { carrier: Ty::I32 },
                 out_shape,
                 kg::MovementOp::Gather {
                     in_shape,
@@ -890,7 +902,9 @@ fn an_isolated_i32_gather_plans_the_i32_carrier_with_an_i32_index() {
 fn planner_rejects_literal_first_binary_locally_without_panicking() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![2])).unwrap();
-    let output = b.binary_scalar(GBinOp::Sub, x, Scalar::F32(1.0)).unwrap();
+    let output = b
+        .binary_scalar(ElementwiseBinOp::Sub, x, Scalar::F32(1.0))
+        .unwrap();
     let g = derive(&b.finish(output).unwrap(), |draft| {
         draft.eqns_mut()[0].inputs.swap(0, 1);
     })
@@ -942,20 +956,20 @@ fn planner_refuses_a_row_region_without_a_reduction() {
     use poot_graph_ir::op::{FusedOp, FusedOperand, LocalId, RowRegion, RowStep};
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
-    let output = b.unary(GUnOp::Exp, x).unwrap();
+    let output = b.unary(ElementwiseUnOp::Exp, x).unwrap();
     let graph = b.finish(output).unwrap();
     let region = Eqn {
         op: OpKind::FusedRow(RowRegion {
             n_inputs: 1,
             axis: 1,
             steps: vec![RowStep::Pointwise {
-                op: FusedOp::Unary(GUnOp::Exp),
+                op: FusedOp::Unary(ElementwiseUnOp::Exp),
                 inputs: vec![FusedOperand::Local(LocalId::new(0))],
             }],
             output: LocalId::new(1),
             side_outputs: Vec::new(),
         }),
-        inputs: vec![Operand::Value(x.id())],
+        inputs: vec![Atom::Value(x.id())],
         out: output.id(),
         layer: None,
     };
@@ -976,7 +990,9 @@ fn planner_refuses_a_row_region_without_a_reduction() {
 fn exact_i32_planner_rejects_static_numel_overflow() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::new(vec![1], GDt::I32)).unwrap();
-    let output = b.binary_scalar(GBinOp::Add, x, Scalar::I32(1)).unwrap();
+    let output = b
+        .binary_scalar(ElementwiseBinOp::Add, x, Scalar::I32(1))
+        .unwrap();
     let g = derive(&b.finish(output).unwrap(), |draft| {
         // The operand and the result agree, so the graph is well formed; only the element count overflows.
         draft.values_mut()[x.id()].aval.shape = vec![usize::MAX, 2];
@@ -1022,7 +1038,7 @@ fn plan_eqn_derives_shape_from_the_graph_not_a_caller_argument() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![4, 8])).unwrap();
-    let out = b.binary(GBinOp::Add, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let g = b.finish(out).unwrap();
     let eqn = &g.eqns()[0];
     let planned_plan = plan_eqn(
@@ -1123,7 +1139,7 @@ fn a_biased_checkpoint_orientation_projection_is_one_contraction_with_bias_and_n
                 .matmul(x, bld.transpose(w, vec![1, 0]).unwrap())
                 .unwrap();
             let out = bld
-                .binary(poot_graph_ir::op::BinOp::Add, projection, bias)
+                .binary(poot_graph_ir::op::ElementwiseBinOp::Add, projection, bias)
                 .unwrap();
             let g = bld.finish(out).unwrap();
             let program = compile(
@@ -1155,7 +1171,7 @@ fn a_biased_checkpoint_orientation_projection_is_one_contraction_with_bias_and_n
 fn e4m3fn_graph_execution_is_rejected_by_name_for_every_unwired_arithmetic_class() {
     // Card 529: infer now rejects E4M3FN arithmetic (Unary/Binary/Reduce) directly, so these
     // three never reach the planner any more - they are IR-level `ShapeError`s, not planner refusals.
-    let unary_err = OpKind::Unary(poot_graph_ir::UnOp::Neg)
+    let unary_err = OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Neg)
         .infer(&[TensorType::new(vec![2, 4], GDt::E4M3FN)])
         .expect_err("E4M3FN Unary must be rejected by infer");
     assert!(matches!(
@@ -1166,7 +1182,7 @@ fn e4m3fn_graph_execution_is_rejected_by_name_for_every_unwired_arithmetic_class
         }
     ));
 
-    let binary_err = OpKind::Binary(poot_graph_ir::BinOp::Add)
+    let binary_err = OpKind::Binary(poot_graph_ir::ElementwiseBinOp::Add)
         .infer(&[
             TensorType::new(vec![2, 4], GDt::E4M3FN),
             TensorType::new(vec![2, 4], GDt::E4M3FN),
@@ -1243,7 +1259,7 @@ fn e4m3fn_scatter_update_materializes_exact_packed_output_and_keys_all_shapes() 
     let KernelChoice::Generated(KernelRequest::Movement(spec)) = &choice else {
         panic!("expected the packed E4M3FN scatter-update request: {choice:?}");
     };
-    assert_eq!(spec.storage, kg::Storage::BYTE_LANES);
+    assert_eq!(spec.storage, kg::LaneStorage::BYTE_LANES);
     assert_eq!(spec.out_shape, [4, 2, 5]);
     assert_eq!(
         spec.op,
@@ -1350,7 +1366,7 @@ fn e4m3fn_dynamic_update_slice_plans_static_and_runtime_exact_packed_outputs() {
         matches!(
             &choice,
             KernelChoice::Generated(KernelRequest::Movement(kg::MovementSpec {
-                storage: kg::Storage::PackedRows { lane_bits: 8 },
+                storage: kg::LaneStorage::PackedRows { lane_bits: 8 },
                 out_shape,
                 op: kg::MovementOp::UpdateSlice {
                     update_shape,
@@ -1390,7 +1406,7 @@ fn e4m3fn_dynamic_update_slice_plans_static_and_runtime_exact_packed_outputs() {
         matches!(
             &choice,
             KernelChoice::Generated(KernelRequest::Movement(kg::MovementSpec {
-                storage: kg::Storage::PackedRows { lane_bits: 8 },
+                storage: kg::LaneStorage::PackedRows { lane_bits: 8 },
                 out_shape,
                 op: kg::MovementOp::UpdateSlice {
                     update_shape,
@@ -1622,7 +1638,7 @@ fn e4m3fn_dynamic_update_slice_rejects_zero_invalid_window_and_index_storage() {
 /// inference (it never reaches the planner), and the I32 form plans one request whose index buffer the body
 /// reads as `Slice<i32>`.
 ///
-/// Mutation: admit `F32` in `check_index_dtype` (`op.rs`); the F32 row goes red (the index infers).
+/// Mutation: admit `F32` in `check_index_dtype` (`op/infer.rs`); the F32 row goes red (the index infers).
 #[test]
 fn dynamic_update_slice_runtime_index_is_i32_only() {
     let err = OpKind::DynamicUpdateSlice { axis: 0 }
@@ -1707,7 +1723,7 @@ fn e4m3fn_concat_preserves_n_input_contract_and_aliases_only_one_input_on_wgpu()
         matches!(
             &choice,
             KernelChoice::Generated(KernelRequest::Movement(kg::MovementSpec {
-                storage: kg::Storage::PackedRows { lane_bits: 8 },
+                storage: kg::LaneStorage::PackedRows { lane_bits: 8 },
                 op: kg::MovementOp::Concat { axis: 1, inputs },
                 ..
             })) if inputs.len() == 3
@@ -2103,7 +2119,7 @@ fn sc003_grid_cap_bump_respects_custom_device_caps_not_hardcoded_65535() {
     let bld = Builder::for_tests();
     let a = bld.constant("a", TensorType::f32(vec![out_numel])).unwrap();
     let b = bld.constant("b", TensorType::f32(vec![out_numel])).unwrap();
-    let y = bld.binary(GBinOp::Add, a, b).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, a, b).unwrap();
     let g = bld.finish(y).unwrap();
     let eqn = &g.eqns()[0];
     let plan = plan_eqn(
@@ -2156,7 +2172,7 @@ fn sc003_elementwise_2d_fold_respects_custom_device_caps_not_hardcoded_65535x256
     let bld = Builder::for_tests();
     let a = bld.constant("a", TensorType::f32(vec![out_numel])).unwrap();
     let b = bld.constant("b", TensorType::f32(vec![out_numel])).unwrap();
-    let y = bld.binary(GBinOp::Add, a, b).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, a, b).unwrap();
     let g = bld.finish(y).unwrap();
     let eqn = &g.eqns()[0];
     let plan = plan_eqn(
@@ -2201,7 +2217,7 @@ fn sc003_elementwise_2d_fold_respects_custom_device_caps_not_hardcoded_65535x256
 /// same equation on a device whose cap the narrow workgroup clears is a different request, and a different key.
 ///
 /// MUTATION (recorded here, never left in the tree): make `Workgroup::for_threads` (poot-kernelgen
-/// `request.rs`) return `Self::Narrow` for every launch. The small-cap plan then declares and generates the
+/// `request/spec.rs`) return `Self::Narrow` for every launch. The small-cap plan then declares and generates the
 /// narrow 64-lane workgroup, whose `1024*64 + 1` threads need 1025 groups past the fixture's cap of 1024, and the
 /// row goes red: `assertion left == right failed: the over-cap launch is generated at the wide workgroup`
 /// (left: Elementwise { workgroup_x: 64 }, right: Elementwise { workgroup_x: 256 }). Restored: green again.
@@ -2217,7 +2233,7 @@ fn an_elementwise_request_declares_its_widened_workgroup_before_generation() {
     let bld = Builder::for_tests();
     let a = bld.constant("a", TensorType::f32(vec![numel])).unwrap();
     let b = bld.constant("b", TensorType::f32(vec![numel])).unwrap();
-    let y = bld.binary(GBinOp::Add, a, b).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, a, b).unwrap();
     let g = bld.finish(y).unwrap();
     let eqn = &g.eqns()[0];
 
@@ -3137,7 +3153,9 @@ fn exact_i32_cast_planned(backend: Backend) -> Result<(Plan, KernelChoice), Plan
     let x = bld
         .constant("x", TensorType::new(vec![8], GDt::I32))
         .unwrap();
-    let flag = bld.binary_scalar(GBinOp::GeU, x, Scalar::I32(0)).unwrap();
+    let flag = bld
+        .binary_scalar(ElementwiseBinOp::GeU, x, Scalar::I32(0))
+        .unwrap();
     let c = bld.cast(flag, GDt::F32).unwrap();
     let g = bld.finish(c).unwrap();
     let eqn = g
@@ -3276,7 +3294,7 @@ fn f32_matmul_request_is_the_f32_serial_kernel_after_f16_dtype_added() {
 fn f16_non_wired_op_rejected_with_diagnostic() {
     // FR-004: an F16-typed equation on an op not on the wired allow-list must be rejected with a clear
     // diagnostic, not silently emit an f32 kernel over 2-byte storage. IndexedMatMul's output dtype follows
-    // its `x` operand (op.rs infer), so an F16 `x` gives an F16-typed IndexedMatMul eqn, and IndexedMatMul
+    // its `x` operand (op/infer.rs), so an F16 `x` gives an F16-typed IndexedMatMul eqn, and IndexedMatMul
     // is not in the BF16/F16 wired list (MatMul/ContractionEpilogue/Reshape/Transpose/Slice/Broadcast/Binary/
     // Unary/Gather/Concat/DynamicUpdateSlice/Reduce/Cast).
     let b = Builder::for_tests();
@@ -3901,7 +3919,7 @@ fn view_test_graph(
     let bld = Builder::for_tests();
     let a = bld.constant("a", TensorType::f32(a_shape)).unwrap();
     let t = movement(&bld, a);
-    let y = bld.binary(GBinOp::Add, t, t).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, t, t).unwrap();
     let g = bld.finish(y).unwrap();
     let t_id = t.id();
     let move_eqn = g
@@ -4002,7 +4020,7 @@ fn slice_then_reshape_into_binary_plans_two_views() {
         .unwrap();
     let slice = bld.slice(row, 2, 4, 10).unwrap();
     let heads = bld.reshape(slice, vec![1, 1, 3, 2]).unwrap();
-    let y = bld.binary(GBinOp::Add, heads, heads).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, heads, heads).unwrap();
     let g = bld.finish(y).unwrap();
 
     assert!(
@@ -4034,7 +4052,7 @@ fn reshape_merging_across_a_stride_gap_keeps_the_slice_copy() {
     let row = bld.constant("row", TensorType::f32(vec![1, 3, 4])).unwrap();
     let query = bld.slice(row, 2, 0, 2).unwrap();
     let merged = bld.reshape(query, vec![1, 6]).unwrap();
-    let y = bld.binary(GBinOp::Add, merged, merged).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, merged, merged).unwrap();
     let g = bld.finish(y).unwrap();
 
     assert!(
@@ -4091,10 +4109,10 @@ fn view_cache_key_never_collides_with_a_plain_buffer_of_the_same_shape() {
     let a = bld.constant("a", TensorType::f32(vec![3, 2])).unwrap(); // pre-transpose source
     let t = bld.transpose(a, vec![1, 0]).unwrap(); // view candidate, shape [2,3]
     let b = bld.constant("b", TensorType::f32(vec![2, 3])).unwrap(); // shared operand
-    let y_view = bld.binary(GBinOp::Add, t, b).unwrap(); // t (a view) + b
+    let y_view = bld.binary(ElementwiseBinOp::Add, t, b).unwrap(); // t (a view) + b
     let c = bld.constant("c", TensorType::f32(vec![2, 3])).unwrap(); // a PLAIN buffer, same shape as t
-    let y_plain = bld.binary(GBinOp::Add, c, b).unwrap(); // c (plain) + b - same shapes as y_view's eqn
-    let out = bld.binary(GBinOp::Add, y_view, y_plain).unwrap();
+    let y_plain = bld.binary(ElementwiseBinOp::Add, c, b).unwrap(); // c (plain) + b - same shapes as y_view's eqn
+    let out = bld.binary(ElementwiseBinOp::Add, y_view, y_plain).unwrap();
     let g = bld.finish(out).unwrap();
 
     let views = compute_views(&g, &gpu_target(Backend::SpirvVulkan));
@@ -4347,7 +4365,7 @@ fn transpose_then_slice_into_binary_add_composes_both_into_views() {
     let a = bld.constant("a", TensorType::f32(vec![3, 2, 4])).unwrap();
     let t = bld.transpose(a, vec![2, 0, 1]).unwrap(); // [3,2,4] -> [4,3,2]
     let s = bld.slice(t, 1, 1, 3).unwrap(); // axis 1 (len 3) [1,3) -> [4,2,2]
-    let y = bld.binary(GBinOp::Add, s, s).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, s, s).unwrap();
     let g = bld.finish(y).unwrap();
     let (t_id, s_id) = (t.id(), s.id());
 
@@ -4397,7 +4415,7 @@ fn dispatch_count_planned_chain_drops_further_than_phase_1_one_hop() {
     let a = bld.constant("a", TensorType::f32(vec![3, 2, 4])).unwrap();
     let t = bld.transpose(a, vec![2, 0, 1]).unwrap();
     let s = bld.slice(t, 1, 1, 3).unwrap();
-    let y = bld.binary(GBinOp::Add, s, s).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, s, s).unwrap();
     let g = bld.finish(y).unwrap();
 
     let n = dispatch_count_planned(&g, Backend::SpirvVulkan);
@@ -4463,7 +4481,7 @@ fn view_chain_matches_oracle_fuzz() {
             }
             link_ids.push(cur.id());
         }
-        let y = bld.binary(GBinOp::Add, cur, cur).unwrap();
+        let y = bld.binary(ElementwiseBinOp::Add, cur, cur).unwrap();
         let g = bld.finish(y).unwrap();
 
         let views = compute_views(&g, &gpu_target(Backend::SpirvVulkan));
@@ -4568,7 +4586,7 @@ fn view_chain_with_reshape_matches_oracle_fuzz() {
             };
             links.push((cur.id(), is_reshape));
         }
-        let y = bld.binary(GBinOp::Add, cur, cur).unwrap();
+        let y = bld.binary(ElementwiseBinOp::Add, cur, cur).unwrap();
         let g = bld.finish(y).unwrap();
         let views = compute_views(&g, &gpu_target(Backend::SpirvVulkan));
 
@@ -4909,7 +4927,7 @@ impl AttentionFixture {
                     self.softcap,
                 )),
                 [q, k, v, mask]
-                    .map(|operand| Operand::Value(operand.id()))
+                    .map(|operand| Atom::Value(operand.id()))
                     .to_vec(),
             )
             .unwrap_or_else(|e| panic!("{}: stage the attention: {e:?}", self.name));
@@ -5454,7 +5472,7 @@ fn the_split_kv_plan_records_the_exact_resources_of_both_launches() {
 #[test]
 fn is_elementwise_2d_folds_binary_and_unary_for_a_non_f32_dtype() {
     use poot_graph_ir::Eqn;
-    use poot_graph_ir::op::{BinOp as GBinOp, UnOp as GUnOp};
+    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
     let bld = Builder::for_tests();
     let over_ceiling = 65_535 * 256 + 256; // one workgroup past the ceiling
     let x = bld
@@ -5464,7 +5482,7 @@ fn is_elementwise_2d_folds_binary_and_unary_for_a_non_f32_dtype() {
     let out_shape = vec![over_ceiling];
 
     let binary_eqn = Eqn {
-        op: OpKind::Binary(GBinOp::Add),
+        op: OpKind::Binary(ElementwiseBinOp::Add),
         inputs: vec![],
         out: x.id(),
         layer: None,
@@ -5481,7 +5499,7 @@ fn is_elementwise_2d_folds_binary_and_unary_for_a_non_f32_dtype() {
     );
 
     let unary_eqn = Eqn {
-        op: OpKind::Unary(GUnOp::Exp),
+        op: OpKind::Unary(ElementwiseUnOp::Exp),
         inputs: vec![],
         out: x.id(),
         layer: None,
@@ -5777,7 +5795,7 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
             ));
         draft.eqns_mut().push(poot_graph_ir::Eqn {
             op: OpKind::Cast { to: GDt::F32 },
-            inputs: vec![poot_graph_ir::Operand::Value(weight)],
+            inputs: vec![poot_graph_ir::Atom::Value(weight)],
             out: widened,
             layer: None,
         });
@@ -5797,8 +5815,8 @@ fn card380_bf16_const_stays_narrow_only_for_a_contraction_weight() {
                 None,
             ));
         draft.eqns_mut().push(poot_graph_ir::Eqn {
-            op: OpKind::Unary(poot_graph_ir::UnOp::Neg),
-            inputs: vec![poot_graph_ir::Operand::Value(weight)],
+            op: OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Neg),
+            inputs: vec![poot_graph_ir::Atom::Value(weight)],
             out: negated,
             layer: None,
         });
@@ -6044,7 +6062,7 @@ fn card381_row_gather_plan_key_names_the_source_dtype() {
         matches!(
             &choice,
             KernelChoice::Generated(KernelRequest::Movement(kg::MovementSpec {
-                storage: kg::Storage::Elements { carrier: Ty::F32 },
+                storage: kg::LaneStorage::Elements { carrier: Ty::F32 },
                 op: kg::MovementOp::Gather { axis: 0, .. },
                 ..
             }))
@@ -6506,7 +6524,7 @@ fn attn_scores_v_graph(hq: usize, cap: usize, d: usize) -> Graph {
 /// plan keeps `lds_gemv_width` and an LDS array of exactly that many lanes. The device half (the result equals the
 /// oracle) is `a_contraction_keeps_its_lds_width_through_the_planner_*` in `poot-wgpu-device` and `poot-rocm-device`.
 ///
-/// Mutation: make `KernelRequest::launch` (poot-kernelgen `request.rs`) declare `Elementwise { workgroup_x: 1 }`
+/// Mutation: make `KernelRequest::launch` (poot-kernelgen `request/spec.rs`) declare `Elementwise { workgroup_x: 1 }`
 /// for `Contraction` requests; planning refuses with `WorkgroupNotDeclared` and this row goes red.
 #[test]
 fn a_contraction_plan_keeps_its_lds_width_through_the_planner() {
@@ -6642,9 +6660,9 @@ fn an_i32_chain_cast_and_float_scale_compile_to_one_launch_on_every_backend() {
         )
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![2, 4])).unwrap();
-    let hit = b.binary(GBinOp::Ge, a, c).unwrap();
+    let hit = b.binary(ElementwiseBinOp::Ge, a, c).unwrap();
     let out = b
-        .binary(GBinOp::Mul, b.cast(hit, GDt::F32).unwrap(), w)
+        .binary(ElementwiseBinOp::Mul, b.cast(hit, GDt::F32).unwrap(), w)
         .unwrap();
     let g = b.finish(out).unwrap();
     for backend in [
@@ -6928,9 +6946,9 @@ mod family_dtype_admission {
             .unwrap()
         };
         let (x, s, bias) = (slot("x"), slot("s"), slot("bias"));
-        let scaled = b.binary(GBinOp::Mul, x, s).unwrap();
-        let e = b.unary(GUnOp::Exp, scaled).unwrap();
-        let out = b.binary(GBinOp::Add, e, bias).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, x, s).unwrap();
+        let e = b.unary(ElementwiseUnOp::Exp, scaled).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, e, bias).unwrap();
         let g = b.finish(out).unwrap();
         let plain = &g.eqns()[0];
         assert!(
@@ -7031,7 +7049,7 @@ mod family_dtype_admission {
             .equation(
                 OpKind::Attention(poot_graph_ir::op::AttentionAttrs::new(1, 0.25, None)),
                 [q, k, v, mask]
-                    .map(|operand| poot_graph_ir::Operand::Value(operand.id()))
+                    .map(|operand| poot_graph_ir::Atom::Value(operand.id()))
                     .to_vec(),
             )
             .expect("stage the F16 attention");
@@ -7178,7 +7196,7 @@ fn one_key_naming_two_bodies_is_a_typed_planner_error() {
         .constant("w", TensorType::new(vec![64, 64], dt))
         .unwrap();
     let h = bld.matmul(x, w).unwrap();
-    let y = bld.binary(GBinOp::Add, h, h).unwrap();
+    let y = bld.binary(ElementwiseBinOp::Add, h, h).unwrap();
     let g = bld.finish(y).unwrap();
     let program = compiled(&g, Backend::SpirvVulkan);
     let mut launches: Vec<(ValueId, Dispatch)> = program

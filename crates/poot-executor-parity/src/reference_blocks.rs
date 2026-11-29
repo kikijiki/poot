@@ -19,7 +19,7 @@ use poot_graph_ir::test_support::packed_graphs::packed_linear;
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_graph_plan::Target;
 use poot_quant::StoredBytes;
-use poot_quant::format::{Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{WeightEntry, WeightStore};
 use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 use poot_tensor::HostTensor;
@@ -74,7 +74,7 @@ pub fn reference_block_rows() -> Vec<ReferenceRow> {
             let (tensor, ggml_type, offset) = (next(), next(), next());
             let (data, expected) = (unhex(next()), unhex(next()));
             let (format, name) = format_of(ggml_type.parse().unwrap())?;
-            let Storage::Blocks(layout) = format.descriptor().storage else {
+            let OperandStorage::Blocks(layout) = format.descriptor().storage else {
                 panic!("{name}: not a block format");
             };
             let blocks = data.len() / layout.bytes;

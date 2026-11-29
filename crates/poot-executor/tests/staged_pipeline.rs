@@ -15,11 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use poot_executor::{
-    BindError, DetailedTiming, Device, DeviceTime, Dispatch, DispatchDeviceTime, DrainPolicy,
-    Engine, ExecError, ExecutableId, Executor, LoadError, MeasuredDeviceTime, NoSync, PlanInvalid,
-    StepInputs, TimingOptions,
+    BindError, DetailedTiming, Device, DeviceDispatch, DeviceLoadError, DeviceTime,
+    DispatchDeviceTime, DrainPolicy, Engine, ExecError, ExecutableId, Executor, MeasuredDeviceTime,
+    NoSync, PlanInvalid, StateScope, StepInputs, TimingOptions,
 };
-use poot_graph_ir::{BinOp, BoundaryId, Builder, Slot, SlotKey, StateRole, TensorType};
+use poot_graph_ir::{BoundaryId, Builder, ElementwiseBinOp, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::test_support::compile_on;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
@@ -33,6 +33,10 @@ use poot_runtime_common::BufferRole;
 use poot_target::Backend;
 use poot_tensor::{DType, HostView};
 use poot_weights::WeightMap;
+
+#[global_allocator]
+static ALLOCATOR: poot_test_util::alloc_count::CountingAllocator =
+    poot_test_util::alloc_count::CountingAllocator;
 
 const LAYERS: usize = 3;
 
@@ -173,7 +177,7 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), Injected> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), Injected> {
         self.dispatched += 1;
         Ok(())
     }
@@ -279,7 +283,7 @@ fn layered() -> (poot_graph_ir::Graph, Arc<WeightStore>, Arc<WeightMap>) {
     let mut state = Vec::new();
     for layer in 0..LAYERS {
         let _scope = b.layer_scope(layer);
-        let scaled = b.binary(BinOp::Mul, hidden, w).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
         let k_in = b
             .state_input(
                 &format!("k{layer}"),
@@ -287,8 +291,8 @@ fn layered() -> (poot_graph_ir::Graph, Arc<WeightStore>, Arc<WeightMap>) {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let k_out = b.binary(BinOp::Add, k_in, scaled).unwrap();
-        hidden = b.binary(BinOp::Add, scaled, k_out).unwrap();
+        let k_out = b.binary(ElementwiseBinOp::Add, k_in, scaled).unwrap();
+        hidden = b.binary(ElementwiseBinOp::Add, scaled, k_out).unwrap();
         state.push((k_in, k_out));
     }
     let g = b
@@ -688,7 +692,11 @@ fn a_detailed_timing_pipeline_step_reports_every_stage() {
 
 /// The load-time invariants the engine keeps for programs `compile_staged` never admits. Each row
 /// assembles such a program from parts and expects the typed refusal, never a panic or a silent load.
-fn load_refusal(parts: StagedParts, store: Arc<WeightStore>, map: Arc<WeightMap>) -> LoadError {
+fn load_refusal(
+    parts: StagedParts,
+    store: Arc<WeightStore>,
+    map: Arc<WeightMap>,
+) -> DeviceLoadError {
     let (mut engine, _control) = new_engine();
     let exe = engine.load_weights(store, map).unwrap();
     let program = StagedProgram::from_parts(parts);
@@ -703,7 +711,7 @@ fn carries_k(role: StateRole) -> StagedProgram {
     let b = Builder::for_tests();
     let x = b.slot(Slot::Activation, TensorType::f32(vec![4])).unwrap();
     let k_in = b.state_input("k", TensorType::f32(vec![4]), role).unwrap();
-    let k_out = b.binary(BinOp::Add, k_in, x).unwrap();
+    let k_out = b.binary(ElementwiseBinOp::Add, k_in, x).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(k_out).with_state(&[(k_in, k_out)]))
         .unwrap();
@@ -795,7 +803,7 @@ fn a_link_read_before_its_producer_exported_is_unresolved() {
     assert!(
         matches!(
             error,
-            LoadError::BoundaryUnresolved {
+            DeviceLoadError::BoundaryUnresolved {
                 stage: StageId(0),
                 ..
             }
@@ -815,7 +823,7 @@ fn two_stages_declaring_one_slot_differently_conflict() {
     let wide = {
         let b = Builder::for_tests();
         let x = b.slot(Slot::Activation, TensorType::f32(vec![8])).unwrap();
-        let out = b.binary(BinOp::Add, x, x).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
         b.finish(out).unwrap()
     };
     let options = CompileOptions::new(CompileLimits::STANDARD);
@@ -827,7 +835,7 @@ fn two_stages_declaring_one_slot_differently_conflict() {
     ));
     let error = load_refusal(parts, store, map);
     assert!(
-        matches!(&error, LoadError::SlotConflict { key } if *key == SlotKey::new(Slot::Activation, None)),
+        matches!(&error, DeviceLoadError::SlotConflict { key } if *key == SlotKey::new(Slot::Activation, None)),
         "got {error:?}"
     );
 }
@@ -846,8 +854,8 @@ fn an_export_viewing_carried_state_is_refused_at_load() {
         .state_input("k", TensorType::f32(vec![4]), StateRole::Recurrent)
         .unwrap();
     let view = b.reshape(k_in, vec![2, 2]).unwrap();
-    let k_out = b.binary(BinOp::Add, k_in, x).unwrap();
-    let out = b.binary(BinOp::Add, view, view).unwrap();
+    let k_out = b.binary(ElementwiseBinOp::Add, k_in, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, view, view).unwrap();
     let graph = b
         .finish(
             poot_graph_ir::Outputs::new(out)
@@ -868,7 +876,7 @@ fn an_export_viewing_carried_state_is_refused_at_load() {
         map,
     );
     assert!(
-        matches!(error, LoadError::BoundaryAliasesState { .. }),
+        matches!(error, DeviceLoadError::BoundaryAliasesState { .. }),
         "got {error:?}"
     );
 }
@@ -878,7 +886,7 @@ fn an_export_viewing_carried_state_is_refused_at_load() {
 /// assembled some other way.
 fn rebound_refusal(
     rebind: impl Fn(&poot_graph_plan::Binding) -> poot_graph_plan::Binding,
-) -> LoadError {
+) -> DeviceLoadError {
     let (g, store, map) = layered();
     let mut parts = single(&g).into_parts();
     let program = &mut parts.stages[0].2;
@@ -907,8 +915,118 @@ fn a_dispatch_binding_an_operand_its_equation_lacks_is_refused_at_load() {
     assert!(
         matches!(
             error,
-            LoadError::PlanInvalid(PlanInvalid::UnboundOperand { .. })
+            DeviceLoadError::PlanInvalid(PlanInvalid::UnboundOperand { .. })
         ),
         "got {error:?}"
+    );
+}
+
+/// Whether `result` is the typed refusal of a handle that names nothing the engine holds.
+fn unknown_handle<T>(result: Result<T, ExecError>) -> bool {
+    matches!(
+        result,
+        Err(ExecError::Load(error)) if matches!(*error, DeviceLoadError::UnknownHandle)
+    )
+}
+
+/// R2-L06-016 (a): a handle names what the engine that issued it loaded, and nothing else. Two engines
+/// that loaded the same things in the same order share no handle, so one's handle is refused by the
+/// other instead of addressing whatever sits at the same position there. A removed entry's and an
+/// unloaded executable's handles stay refused after the engine loads again.
+///
+/// Mutation: number handles per table (`handle::Table::insert` issues one past its last key); the two
+/// engines issue equal handles and the foreign `reset_state` is accepted.
+#[test]
+fn a_handle_names_only_what_the_engine_that_issued_it_loaded() {
+    let (g, store, map) = layered();
+    let program = single(&g);
+    let load = |engine: &mut Engine<FakeDevice>| {
+        let exe = engine.load_weights(store.clone(), map.clone()).unwrap();
+        let entry = engine.add_entry(exe, &program).unwrap();
+        (exe, entry)
+    };
+    let (mut first, _) = new_engine();
+    let (mut second, _) = new_engine();
+    let ours = load(&mut first);
+    let theirs = load(&mut second);
+    assert_ne!(ours.0, theirs.0, "two engines issued one executable handle");
+    assert_ne!(ours.1, theirs.1, "two engines issued one entry handle");
+
+    assert!(unknown_handle(second.reset_state(ours.0, StateScope::All)));
+    assert!(unknown_handle(second.add_entry(ours.0, &program)));
+    assert!(unknown_handle(second.remove_entry(theirs.0, ours.1)));
+    assert!(unknown_handle(second.unload(ours.0)));
+    // The control: the refusals above touched nothing of the second engine's own.
+    step(&mut second, theirs);
+
+    first.remove_entry(ours.0, ours.1).unwrap();
+    let again = first.add_entry(ours.0, &program).unwrap();
+    assert_ne!(again, ours.1, "a removed entry's handle was issued again");
+    assert!(unknown_handle(first.remove_entry(ours.0, ours.1)));
+    step(&mut first, (ours.0, again));
+
+    first.unload(ours.0).unwrap();
+    let reloaded = load(&mut first);
+    assert_ne!(
+        reloaded.0, ours.0,
+        "an unloaded executable's handle was issued again"
+    );
+    assert!(unknown_handle(first.unload(ours.0)));
+    let loaded: Vec<ExecutableId> = first.stats().stages.iter().map(|stage| stage.exe).collect();
+    assert_eq!(
+        loaded,
+        [reloaded.0],
+        "the stats list only what is still loaded, under the handles it was loaded as"
+    );
+}
+
+/// R2-L06-016 (c): binding a step writes the caller's own bytes to the device. A warm step allocates
+/// less on the host than its input holds, so no copy of an input is made on the way.
+///
+/// Mutation: in `Execution::bind`, write `bytes.to_vec()` instead of `bytes`; the step allocates the
+/// input's size and this goes red.
+#[test]
+fn a_warm_step_copies_no_input_on_the_host() {
+    const WIDE: usize = 1 << 18;
+    let b = Builder::for_tests();
+    let x = b
+        .slot(Slot::Activation, TensorType::f32(vec![WIDE]))
+        .unwrap();
+    let doubled = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let g = b.finish(poot_graph_ir::Outputs::new(doubled)).unwrap();
+    let store = Arc::new(WeightStore::builder().build());
+    let mut names = poot_graph_ir::test_support::const_weights::ConstWeights::new(&store);
+    let g = names.graph(&g);
+    let map = Arc::new(names.map());
+    let (mut engine, control) = new_engine();
+    let exe = engine.load_weights(store, map).unwrap();
+    let entry = engine.add_entry(exe, &single(&g)).unwrap();
+
+    let values = vec![1.5f32; WIDE];
+    let shape = [WIDE];
+    let mut inputs = StepInputs::new();
+    inputs.push(
+        SlotKey::new(Slot::Activation, None),
+        &shape,
+        HostView::new(DType::F32, WIDE, bytemuck::cast_slice(&values)).unwrap(),
+    );
+    let mut run = || {
+        engine
+            .step(exe, entry, &inputs, &mut NoSync)
+            .map(drop)
+            .expect("the step runs");
+    };
+    run();
+    control.clear();
+    let ((), allocated) = poot_test_util::alloc_count::allocated_bytes(&mut run);
+    let input_bytes = std::mem::size_of_val(values.as_slice());
+    assert_eq!(
+        control.written_bytes(),
+        input_bytes as u64,
+        "the warm step hands the device the whole input"
+    );
+    assert!(
+        allocated < input_bytes / 4,
+        "a warm step allocated {allocated} bytes on the host for a {input_bytes}-byte input"
     );
 }

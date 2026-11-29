@@ -18,7 +18,7 @@ use poot_text::{ChatFormat, ToolCallCodec};
 use poot_weights::WeightMap;
 
 use crate::components::attention::{AttentionParams, AttentionWeights, QkNorm, attention};
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields};
 use crate::components::embed::EMBEDS;
 use crate::components::ffn::{
     GatedFfnWeights, Gelu, PlainMlpWeights, gated_ffn, geglu_ffn, plain_mlp,
@@ -101,7 +101,7 @@ impl<D: DenseFamily> StandardFamily for D {
         let fields = Fields::new(raw, D::FAMILY);
         let dims = DenseDims::read(&fields, &D::SPEC)?;
         for unsupported in D::UNSUPPORTED {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
@@ -183,7 +183,7 @@ pub(crate) fn weights_with_experts(
     }
 }
 
-/// The Q/K rows of a llama-architecture GGUF are paired over a whole head ([`crate::names::Source::PairedHeads`]),
+/// The Q/K rows of a llama-architecture GGUF are paired over a whole head ([`crate::names::TensorSource::PairedHeads`]),
 /// which is the half-split layout of the rotation only when the rotation spans the whole head: refuse a layer
 /// that rotates fewer dims.
 pub(crate) fn require_whole_head_rotation(

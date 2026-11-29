@@ -6,8 +6,8 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalError, EvalOptions, Value, eval};
 use poot_graph_ir::{
-    BinOp, Eqn, ExecutionValidationFailure, Graph, MAX_VALIDATION_PACKET_BYTES, OpKind, Operand,
-    Storage, ValidationId, ValueId, ValueMeta, ValueTable,
+    Atom, ElementwiseBinOp, Eqn, ExecutionValidationFailure, Graph, MAX_VALIDATION_PACKET_BYTES,
+    OpKind, Storage, ValidationId, ValueId, ValueMeta, ValueTable,
 };
 use poot_graph_plan::{collapse_reshape_chains, cse, dce, elide_noop_transposes, fuse};
 use poot_models::model::{LogitRows, StepSpec};
@@ -112,11 +112,11 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
         ValueId::new(first_new.index() as u32 + 4),
     );
     let appended = [
-        (BinOp::Sub, h, h, exact),
-        (BinOp::Mul, exact, h, fused),
-        (BinOp::Sub, h, h, duplicate),
-        (BinOp::Mul, h, h, square),
-        (BinOp::Add, square, h, failing),
+        (ElementwiseBinOp::Sub, h, h, exact),
+        (ElementwiseBinOp::Mul, exact, h, fused),
+        (ElementwiseBinOp::Sub, h, h, duplicate),
+        (ElementwiseBinOp::Mul, h, h, square),
+        (ElementwiseBinOp::Add, square, h, failing),
     ];
     let with_equations = |graph: &Graph| -> poot_graph_ir::GraphEdit {
         let mut draft = poot_graph_ir::GraphEdit::new();
@@ -136,7 +136,7 @@ fn qwen2_value_preserving_transforms_keep_validation_bits() {
             assert_eq!(id, out, "the appended ids are consecutive");
             draft.eqns_mut().push(Eqn {
                 op: OpKind::Binary(op),
-                inputs: vec![Operand::Value(left), Operand::Value(right)],
+                inputs: vec![Atom::Value(left), Atom::Value(right)],
                 out,
                 layer: None,
             });

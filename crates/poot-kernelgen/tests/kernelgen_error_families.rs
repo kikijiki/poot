@@ -74,7 +74,7 @@ fn movement_family_rejects_rank_and_count_mismatches() {
     let err = poot_kernelgen::movement_body(
         "t",
         &spec(
-            poot_kernelgen::Storage::Elements { carrier: Ty::F32 },
+            poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 },
             vec![2, 3],
             poot_kernelgen::MovementOp::Copy {
                 source: vec![3, 2, 1],
@@ -100,7 +100,7 @@ fn movement_family_rejects_rank_and_count_mismatches() {
     let err = poot_kernelgen::movement_body(
         "t",
         &spec(
-            poot_kernelgen::Storage::BYTE_LANES,
+            poot_kernelgen::LaneStorage::BYTE_LANES,
             vec![2, 4],
             poot_kernelgen::MovementOp::Concat {
                 axis: 1,
@@ -128,7 +128,7 @@ fn movement_family_rejects_rank_and_count_mismatches() {
 /// (the interpreter would fault reading past the source).
 #[test]
 fn a_layout_past_its_source_is_refused() {
-    let storage = poot_kernelgen::Storage::Elements { carrier: Ty::F32 };
+    let storage = poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 };
     let past = || poot_kernelgen::Layout::contiguous(&[2, 5]).sliced(1, 4);
     let err = poot_kernelgen::movement_body(
         "t",
@@ -213,7 +213,7 @@ fn concat_family_rejects_zero_inputs() {
     let err = poot_kernelgen::movement_body(
         "t",
         &poot_kernelgen::MovementSpec::new(
-            poot_kernelgen::Storage::Elements { carrier: Ty::F32 },
+            poot_kernelgen::LaneStorage::Elements { carrier: Ty::F32 },
             vec![1],
             poot_kernelgen::MovementOp::Concat {
                 axis: 0,
@@ -241,11 +241,11 @@ fn concat_family_rejects_zero_inputs() {
 #[test]
 fn float_region_rejects_an_i32_leaf_outside_a_select_condition() {
     use poot_kernelgen::{
-        FusedInput, FusedKernel, FusedScalarOp, FusedStep, LeafId, LeafTy, StepId,
+        FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, ScalarStep, StepId,
     };
     let read_as_float = FusedKernel {
         leaf_tys: vec![LeafTy::I32, LeafTy::F32],
-        steps: vec![FusedStep {
+        steps: vec![ScalarStep {
             op: FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add),
             inputs: vec![
                 FusedInput::Leaf(LeafId::new(0)),
@@ -273,7 +273,7 @@ fn float_region_rejects_an_i32_leaf_outside_a_select_condition() {
     // The same leaf as the condition of a select is the one admitted use.
     let as_condition = FusedKernel {
         leaf_tys: vec![LeafTy::I32, LeafTy::F32, LeafTy::F32],
-        steps: vec![FusedStep {
+        steps: vec![ScalarStep {
             op: FusedScalarOp::Select,
             inputs: vec![
                 FusedInput::Leaf(LeafId::new(0)),
@@ -324,13 +324,13 @@ fn float_region_rejects_an_i32_leaf_outside_a_select_condition() {
 #[test]
 fn a_two_byte_float_is_only_ever_a_select_branch() {
     use poot_kernelgen::{
-        FusedInput, FusedKernel, FusedScalarOp, FusedStep, LeafId, LeafTy, StepId,
+        FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, ScalarStep, StepId,
     };
     let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 3];
     let shapes: [&[usize]; 3] = [&[4], &[4], &[4]];
     let select = |leaf_tys: Vec<LeafTy>| FusedKernel {
         leaf_tys,
-        steps: vec![FusedStep {
+        steps: vec![ScalarStep {
             op: FusedScalarOp::Select,
             inputs: vec![
                 FusedInput::Leaf(LeafId::new(0)),
@@ -384,7 +384,7 @@ fn a_two_byte_float_is_only_ever_a_select_branch() {
     );
     let arithmetic = FusedKernel {
         leaf_tys: vec![LeafTy::F32, LeafTy::BF16],
-        steps: vec![FusedStep {
+        steps: vec![ScalarStep {
             op: FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add),
             inputs: vec![
                 FusedInput::Leaf(LeafId::new(0)),
@@ -416,12 +416,12 @@ fn a_two_byte_float_is_only_ever_a_select_branch() {
 #[test]
 fn float_region_rejects_a_cast_of_a_float_operand_and_mixed_arithmetic() {
     use poot_kernelgen::{
-        FusedInput, FusedKernel, FusedScalarOp, FusedStep, LeafId, LeafTy, StepId,
+        FusedInput, FusedKernel, FusedScalarOp, LeafId, LeafTy, ScalarStep, StepId,
     };
     let layouts = vec![poot_kernelgen::Layout::contiguous(&[4]); 2];
     let cast_of_float = FusedKernel {
         leaf_tys: vec![LeafTy::F32],
-        steps: vec![FusedStep {
+        steps: vec![ScalarStep {
             op: FusedScalarOp::I32ToF32,
             inputs: vec![FusedInput::Leaf(LeafId::new(0))],
         }],
@@ -447,14 +447,14 @@ fn float_region_rejects_a_cast_of_a_float_operand_and_mixed_arithmetic() {
     let mixed = FusedKernel {
         leaf_tys: vec![LeafTy::I32, LeafTy::I32, LeafTy::F32],
         steps: vec![
-            FusedStep {
+            ScalarStep {
                 op: FusedScalarOp::GeU,
                 inputs: vec![
                     FusedInput::Leaf(LeafId::new(0)),
                     FusedInput::Leaf(LeafId::new(1)),
                 ],
             },
-            FusedStep {
+            ScalarStep {
                 op: FusedScalarOp::Binary(poot_kernel_ir::BinOp::Add),
                 inputs: vec![
                     FusedInput::Step(StepId::new(0)),

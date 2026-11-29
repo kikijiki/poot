@@ -135,7 +135,9 @@ fn a_low_head_decode_plans_two_launches_through_one_scratch() {
 #[test]
 fn a_live_decode_over_a_declared_position_slot_plans_the_split_schedule() {
     use poot_graph_ir::IndexRange;
-    use poot_graph_ir::ops::{AttentionKeys, attention_live, causal_mask_from_pos};
+    use poot_graph_ir::ops::{
+        AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos,
+    };
 
     let (hq, cap, d) = (2usize, 1024usize, 64usize);
     let b = Builder::for_tests();
@@ -156,20 +158,23 @@ fn a_live_decode_over_a_declared_position_slot_plans_the_split_schedule() {
     let mask = causal_mask_from_pos(&b, pos, cap, None).unwrap();
     let len = b
         .binary_scalar(
-            poot_graph_ir::BinOp::Add,
+            poot_graph_ir::ElementwiseBinOp::Add,
             b.reshape(pos, vec![1]).unwrap(),
             poot_graph_ir::Scalar::I32(1),
         )
         .unwrap();
     let live = attention_live(
         &b,
-        q,
-        AttentionKeys::Single(k),
-        v,
-        1,
-        0.125,
-        mask,
-        None,
+        MaskedAttention {
+            q,
+            keys: AttentionKeys::Single(k),
+            v,
+            mask,
+            n_rep: 1,
+            scale: 0.125,
+            attn_logit_softcap: None,
+            sinks: None,
+        },
         len,
     )
     .expect("the live composite builds");
@@ -337,7 +342,7 @@ fn staged_decode(hq: usize, cap: usize, d: usize) -> Graph {
         .equation(
             OpKind::Attention(AttentionAttrs::new(1, 0.125, None)),
             [q, k, v, mask]
-                .map(|operand| poot_graph_ir::Operand::Value(operand.id()))
+                .map(|operand| poot_graph_ir::Atom::Value(operand.id()))
                 .to_vec(),
         )
         .expect("stage the decode attention");
@@ -393,7 +398,7 @@ fn a_buffer_limit_below_the_scratch_falls_back_to_streaming() {
 /// a device whose X grid is 4 workgroups plans the partials stage's 64 `(row, split)` workgroups as a
 /// 4 x 16 grid and the combine's 2 rows as 2 x 1, each within `max_grid`.
 ///
-/// Mutation: fold against `u32::MAX` instead of `caps.max_grid[0]` in `request.rs`'s `fold_within_grid`;
+/// Mutation: fold against `u32::MAX` instead of `caps.max_grid[0]` in `request/generate.rs`'s `fold_within_grid`;
 /// the partials launch is then 16 workgroups wide and the assertion names axis 0.
 #[test]
 fn every_split_dispatch_stays_within_max_grid() {
@@ -491,7 +496,7 @@ fn staged_gqa_decode(hq: usize, hkv: usize, cap: usize, d: usize, kv: DType) -> 
         .equation(
             OpKind::Attention(AttentionAttrs::new(hq / hkv, 0.125, None)),
             [q, k, v, mask]
-                .map(|operand| poot_graph_ir::Operand::Value(operand.id()))
+                .map(|operand| poot_graph_ir::Atom::Value(operand.id()))
                 .to_vec(),
         )
         .expect("stage the decode attention");

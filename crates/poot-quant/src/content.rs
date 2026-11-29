@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::decode::DecodeError;
 use crate::format::{
     BlockField, BlockLayout, FieldEncoding, FloatFormat, FormatDescriptor, NonFinite, OperandRole,
-    PlanarOperand, Storage, WeightFormat,
+    OperandStorage, PlanarOperand, WeightFormat,
 };
 
 /// Counts the stored floats a scan reads. Production scans pass `()`, which compiles away; the
@@ -108,8 +108,8 @@ pub(crate) enum ContentCheck {
 impl ContentCheck {
     fn compile(descriptor: &FormatDescriptor) -> Result<Self, DecodeError> {
         Ok(match descriptor.storage {
-            Storage::Blocks(_) => Self::Blocks(descriptor.block_content_check()?),
-            Storage::Planar(layout) => Self::Planar(
+            OperandStorage::Blocks(_) => Self::Blocks(descriptor.block_content_check()?),
+            OperandStorage::Planar(layout) => Self::Planar(
                 layout
                     .operands
                     .iter()
@@ -147,7 +147,7 @@ impl FormatDescriptor {
     /// Compile the content check of a block format. A field whose float format has no non-finite
     /// pattern (MXFP4's E2M1 codes) is not scanned at all.
     pub(crate) fn block_content_check(&self) -> Result<BlockContentCheck, DecodeError> {
-        let Storage::Blocks(BlockLayout {
+        let OperandStorage::Blocks(BlockLayout {
             values,
             bytes,
             fields,
@@ -462,7 +462,7 @@ mod tests {
         const BLOCKS: usize = 5;
         for format in GGUF_FORMATS {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 unreachable!()
             };
             let weight = PackedWeight::try_new(format, [1, layout.values * BLOCKS]);
@@ -529,7 +529,7 @@ mod tests {
         for format in SAFETENSORS_FORMATS {
             let weight = PackedWeight::try_new(format, [4, 256]).unwrap();
             let descriptor = format.descriptor();
-            let Storage::Planar(layout) = descriptor.storage else {
+            let OperandStorage::Planar(layout) = descriptor.storage else {
                 unreachable!()
             };
             let mut planted = 0;
@@ -599,7 +599,7 @@ mod tests {
         const BLOCKS: usize = 1000;
         for format in GGUF_FORMATS {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 unreachable!()
             };
             let per_block: usize = layout
@@ -630,7 +630,7 @@ mod tests {
             (WeightFormat::Mxfp4, 1),
         ] {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 unreachable!()
             };
             let mut counter = Counter::default();
@@ -649,7 +649,7 @@ mod tests {
     fn a_planar_scan_reads_each_stored_float_once_and_skips_operands_without_a_pattern() {
         let format = WeightFormat::E2m1Row32;
         let descriptor = format.descriptor();
-        let Storage::Planar(layout) = descriptor.storage else {
+        let OperandStorage::Planar(layout) = descriptor.storage else {
             unreachable!()
         };
         let weight = PackedWeight::try_new(format, [4, 256]).unwrap();
@@ -680,7 +680,7 @@ mod tests {
             format.descriptor().block_content_check().unwrap();
         }
         for format in SAFETENSORS_FORMATS {
-            let Storage::Planar(layout) = format.descriptor().storage else {
+            let OperandStorage::Planar(layout) = format.descriptor().storage else {
                 unreachable!()
             };
             for operand in layout.operands {

@@ -17,7 +17,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use poot_executor::{Device, Engine, Executor, NoSync};
-use poot_executor_parity::token_step::Step;
+use poot_executor_parity::token_step::TokenStep;
 use poot_graph_ir::Graph;
 use poot_graph_plan::{KernelChoice, Target};
 use poot_kernelgen::{ContractionSpec, KernelRequest};
@@ -62,9 +62,9 @@ fn fixture() -> Fixture {
 }
 
 /// The prefill of the whole prompt: tokens inside the vocabulary and away from its end-of-sequence id.
-fn prompt() -> Step {
+fn prompt() -> TokenStep {
     let ids: Vec<i32> = (0..PROMPT as i32).map(|t| (3 * t + 1) % 40).collect();
-    Step::new(&ids, 0)
+    TokenStep::new(&ids, 0)
 }
 
 fn is_tiled(choice: &KernelChoice) -> bool {
@@ -110,7 +110,7 @@ fn plan(graph: &Graph, target: &Target, experts: usize) -> PlanFacts {
 
 /// The CPU oracle's logits for `graph`: the fixture's weights through its map, every slot its step
 /// input, every state zero (at its own dtype).
-fn oracle_logits(fixture: &Fixture, graph: &Graph, step: &Step) -> HostTensor {
+fn oracle_logits(fixture: &Fixture, graph: &Graph, step: &TokenStep) -> HostTensor {
     let zeros: Vec<HostTensor> = graph
         .state()
         .map(|(state, _)| {
@@ -146,7 +146,7 @@ fn run(
     target: Target,
     fixture: &Fixture,
     graph: &Graph,
-    step: &Step,
+    step: &TokenStep,
 ) -> Run {
     let staged = poot_graph_plan::test_support::compile_single(graph, target, &exact_options())
         .expect("the prefill compiles");

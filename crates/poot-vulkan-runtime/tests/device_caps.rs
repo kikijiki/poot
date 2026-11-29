@@ -1,4 +1,4 @@
-//! Card 522: `Context::device_caps` fills a plausible descriptor on the real
+//! Card 522: `VulkanContext::device_caps` fills a plausible descriptor on the real
 //! device, and `matrix_units` is a real `VK_KHR_cooperative_matrix` measurement, not a device-name guess -
 //! confirmed by this box's real RDNA3.5 WMMA hardware reporting a matching config. A row without a Vulkan
 //! device (or, for the RADV rows, without a RADV one) skips with `POOT-SKIP`, and fails when
@@ -6,11 +6,11 @@
 
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::{open_or_skip, skip_unsupported};
-use poot_vulkan_runtime::Context;
+use poot_vulkan_runtime::VulkanContext;
 
 #[test]
 fn device_caps_is_plausible_on_the_real_device() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, VulkanContext::new()) else {
         return;
     };
     let caps = ctx.device_caps();
@@ -40,7 +40,7 @@ fn device_caps_is_plausible_on_the_real_device() {
     }
 }
 
-/// POOT-1431: this box's iGPU is RDNA3.5 (gfx1151) behind RADV. `Context::device_caps` must report exactly one
+/// POOT-1431: this box's iGPU is RDNA3.5 (gfx1151) behind RADV. `VulkanContext::device_caps` must report exactly one
 /// matrix unit, measured from `VK_KHR_cooperative_matrix`: an opaque f16 16x16x16 fragment across 32 lanes. RADV
 /// exposes no bf16 cooperative matrix (Mesa disables `VK_KHR_shader_bfloat16` on gfx11), so a bf16 config would
 /// route bf16 operands to a body that cannot lower them.
@@ -48,7 +48,7 @@ fn device_caps_is_plausible_on_the_real_device() {
 /// `MatrixUnits::cooperative_matrix`; the dtype assertion goes red.
 #[test]
 fn raw_vulkan_reports_exactly_an_opaque_f16_fragment_on_this_box() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, VulkanContext::new()) else {
         return;
     };
     if !ctx.device_name().to_ascii_lowercase().contains("radv") {
@@ -83,7 +83,7 @@ fn raw_vulkan_reports_exactly_an_opaque_f16_fragment_on_this_box() {
 /// assertion differs from the live value.
 #[test]
 fn the_reference_caps_of_the_raw_vulkan_column_are_what_the_radv_device_reports() {
-    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Vulkan, VulkanContext::new()) else {
         return;
     };
     if !ctx.device_name().to_ascii_lowercase().contains("radv") {

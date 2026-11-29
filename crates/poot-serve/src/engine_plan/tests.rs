@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Collectives, Coordinator, Device, DeviceTime, Dispatch, Engine, EntryId, ExecError,
+    Collectives, Coordinator, Device, DeviceDispatch, DeviceTime, Engine, EntryId, ExecError,
     ExecutableId, Executor, ExecutorStats, HostSync, NativeCounters, StateScope, StepInputs,
     StepOutputs, SupportBound,
 };
@@ -293,7 +293,7 @@ impl Device for FixtureDevice {
     fn begin(&mut self) -> Result<(), FixtureError> {
         Ok(())
     }
-    fn dispatch(&mut self, _dispatch: Dispatch<'_, Self>) -> Result<(), FixtureError> {
+    fn dispatch(&mut self, _dispatch: DeviceDispatch<'_, Self>) -> Result<(), FixtureError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FixtureError> {
@@ -347,6 +347,9 @@ impl Executor for Probe {
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
         self.inner.device_options(limits)
+    }
+    fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {
+        self.inner.device_memory()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
@@ -742,7 +745,7 @@ fn the_search_admits_the_largest_fitting_candidate_and_refuses_the_next() {
 /// preparation read it.
 ///
 /// Mutation: size a dense weight as `numel` bytes instead of its lane's device elements in
-/// `Engine::weight_buffer`; the weight role differs from the live one and this row goes red.
+/// `WeightResidency::upload`; the weight role differs from the live one and this row goes red.
 #[test]
 fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weights() {
     let handle = fixture_model();
@@ -850,7 +853,7 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
 /// slices are planned in the arena where the decode composition read them as views, so `Activation` 937428 ->
 /// 972180, 468868 -> 486244 and 234960 -> 243648.
 ///
-/// Mutation: size a dense weight from `shape[..1]` in `Engine::weight_buffer`'s size-only path; `Weight`
+/// Mutation: size a dense weight from `shape[..1]` in `WeightResidency::upload`'s size-only path; `Weight`
 /// is no longer 5216 and this row goes red.
 #[test]
 fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
@@ -1000,7 +1003,7 @@ fn loaded_kernels(handle: &Arc<ModelHandle>, candidate: &Candidate) -> HashSet<u
 /// totals are the sum and the union; planning the domain again resolves nothing.
 ///
 /// Mutations: build the `SharedKernels` per `Planner::plan` call (shared total == fresh sum); key the table
-/// by the constant 0 or by `fingerprint & 0xF` in `Engine::kernel` (shared total < the union).
+/// by the constant 0 or by `fingerprint & 0xF` in `KernelTable::kernel` (shared total < the union).
 #[test]
 fn a_planner_resolves_each_distinct_kernel_once_across_candidates() {
     let handle = fixture_model();
@@ -1452,7 +1455,7 @@ fn each_entry_is_planned_once_per_startup() {
 fn rows_and_max_seq_flags_are_the_shapes_the_plan_is_fitted_at() {
     let config = ServeConfig::try_parse_from(["poot-serve", "--rows", "2", "--max-seq", "1024"])
         .expect("the flags parse");
-    let args = crate::startup::engine_args(&config, DraftPolicy::Off).expect("engine args");
+    let args = crate::startup::engine_args(&config, DraftPolicy::Off);
     let handle = dense_model_of(1024);
     let health = EngineHealth::starting();
     let (executor, _) = probe(spirv_target(), 0);
@@ -1480,7 +1483,7 @@ fn the_kv_dtype_flag_is_the_dtype_the_started_driver_runs() {
         (&["poot-serve"][..], KvDtype::F16),
     ] {
         let config = ServeConfig::try_parse_from(flags).expect("the flags parse");
-        let args = crate::startup::engine_args(&config, DraftPolicy::Off).expect("engine args");
+        let args = crate::startup::engine_args(&config, DraftPolicy::Off);
         let handle = dense_model_of(1024);
         let health = EngineHealth::starting();
         let (executor, _) = probe(spirv_target(), 0);
@@ -1515,7 +1518,7 @@ fn the_check_ranges_flag_is_the_detector_the_started_driver_compiles_with() {
         (&["poot-serve"][..], false),
     ] {
         let config = ServeConfig::try_parse_from(flags).expect("the flags parse");
-        let args = crate::startup::engine_args(&config, DraftPolicy::Off).expect("engine args");
+        let args = crate::startup::engine_args(&config, DraftPolicy::Off);
         let handle = dense_model_of(1024);
         let health = EngineHealth::starting();
         let (executor, _) = probe(spirv_target(), 0);
@@ -1790,9 +1793,9 @@ fn a_recurrent_family_plans_many_rows_and_its_state_bytes_grow_with_the_sequence
                     None,
                 ),
                 &ServingShapes {
-                    layout: Layout::Paged(pool),
+                    layout: AdmittedKvLayout::Paged(pool),
                     rows: &rows,
-                    heads: &[Head::GREEDY],
+                    heads: &[EntrySuffix::GREEDY],
                     warm: Warm::Admitted,
                     windows: &[],
                     adapters: &[],
@@ -1958,7 +1961,7 @@ fn build_group(
         args,
         handle,
         |args| {
-            let group = Box::new(Coordinated(group.take().expect("opened once")));
+            let group = Box::new(group.take().expect("opened once"));
             Ok(match args.placement {
                 PlacementSpec::Tensor { .. } => Opened::Tensor(group),
                 PlacementSpec::Pipeline { .. } | PlacementSpec::Single => Opened::Pipeline(group),
@@ -1989,7 +1992,8 @@ fn smallest_candidate_bytes(
             poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Local),
         ),
     ])
-    .unwrap();
+    .unwrap()
+    .with_peer_copies();
     let rows = [candidate.rows];
     let planned = Planner::new(
         Arc::clone(handle),

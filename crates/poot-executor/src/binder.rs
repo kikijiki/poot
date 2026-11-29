@@ -30,7 +30,7 @@ use poot_target::BufferStorage;
 use poot_tensor::{DType, HostView};
 use poot_weights::{HandleFormat, WeightId, WeightMap, WeightView};
 
-use crate::error::{BindError, ExecError, LoadError, SourceCut, Unsupported};
+use crate::error::{BindError, DeviceLoadError, ExecError, SourceCut, UnsupportedProgram};
 use crate::lanes::{EncodeError, Encoding, first_non_finite_f16, first_past_f16_range};
 
 /// A position in an entry's `locals`: the buffers the entry owns outright. Distinct from an arena slot, a weight,
@@ -64,17 +64,18 @@ pub(crate) struct BoundSlot {
     pub range: Option<IndexRange>,
 }
 
-/// Check one step input against its matched slot and encode it into `slot.storage`'s lane.
+/// Check one step input against its matched slot and return the bytes the slot's buffer takes: the
+/// caller's own, which `slot.storage` holds as they are.
 ///
 /// Shape is checked first (SC-011: a multi-dimensional mismatch that may still agree on total
 /// element count, Card 620's regression), then element count independent of shape (SC-012: a flat
 /// buffer whose total length disagrees even when a weaker check might only compare a shape prefix),
 /// then the dtype lane (SC-006): never converts a host dtype the slot does not declare.
-pub(crate) fn check_and_encode(
+pub(crate) fn check_input<'a>(
     slot: &BoundSlot,
     shape: &[usize],
-    view: HostView<'_>,
-) -> Result<Vec<u8>, BindError> {
+    view: HostView<'a>,
+) -> Result<&'a [u8], BindError> {
     if shape != slot.aval.shape.as_slice() {
         return Err(BindError::Shape {
             key: slot.key.clone(),
@@ -111,13 +112,14 @@ pub(crate) fn check_and_encode(
             }
         }
     }
-    crate::lanes::encode_host(view.dtype(), view.bytes(), slot.storage).ok_or_else(|| {
-        BindError::Lane {
+    if !crate::lanes::lane_holds_host(view.dtype(), slot.storage) {
+        return Err(BindError::Lane {
             key: slot.key.clone(),
             expected: slot.aval.dtype,
             got: view.dtype(),
-        }
-    })
+        });
+    }
+    Ok(view.bytes())
 }
 
 /// One run of stored bytes: the byte range `bytes` of store entry `key` (of its source `role`, for a
@@ -137,8 +139,8 @@ pub(crate) struct StoredSpan {
 }
 
 /// A view of weight `name` cuts `cut` out of a planar packed source.
-fn planar_cut(name: &str, cut: SourceCut) -> LoadError {
-    Unsupported::PlanarSourceCut {
+fn planar_cut(name: &str, cut: SourceCut) -> DeviceLoadError {
+    UnsupportedProgram::PlanarSourceCut {
         name: name.to_string(),
         cut,
     }
@@ -312,18 +314,20 @@ impl WeightWriter {
     }
 
     /// `Ok` when every fill delivered its bytes; otherwise the first failure, named for weight `name`.
-    pub(crate) fn finish(&self, name: &str) -> Result<(), LoadError> {
+    pub(crate) fn finish(&self, name: &str) -> Result<(), DeviceLoadError> {
         let fault = self.fault.lock().expect("a reader does not panic").take();
         let name = name.to_string();
         match fault {
             None => Ok(()),
-            Some(WriteFault::Read(source)) => Err(LoadError::WeightRead { name, source }),
-            Some(WriteFault::Content(source)) => Err(LoadError::WeightContent { name, source }),
+            Some(WriteFault::Read(source)) => Err(DeviceLoadError::WeightRead { name, source }),
+            Some(WriteFault::Content(source)) => {
+                Err(DeviceLoadError::WeightContent { name, source })
+            }
             Some(WriteFault::NonFiniteF16 { index, bits }) => {
-                Err(LoadError::NonFiniteF16Weight { name, index, bits })
+                Err(DeviceLoadError::NonFiniteF16Weight { name, index, bits })
             }
             Some(WriteFault::PastF16Range { index, bits }) => {
-                Err(LoadError::WeightPastF16Range { name, index, bits })
+                Err(DeviceLoadError::WeightPastF16Range { name, index, bits })
             }
         }
     }
@@ -366,7 +370,7 @@ impl WeightWriter {
                 self.read_run(span, at..at + wide.len(), &mut wide)?;
                 for (offset, byte) in (lo - start..hi - start).zip(into.iter_mut()) {
                     let (word, lane) = (offset / 4 - first, offset % 4);
-                    let word = i64::from_le_bytes(wide[word * 8..word * 8 + 8].try_into().unwrap());
+                    let word = i64::from_le_bytes(wide.as_chunks::<8>().0[word]);
                     *byte = narrow_word(word).to_le_bytes()[lane];
                 }
             } else {
@@ -464,7 +468,7 @@ pub(crate) struct Chunk {
 /// that are not dense from 0 are a graph no binder can place, refused by name.
 pub(crate) fn chunks<'a>(
     consts: impl IntoIterator<Item = (ValueId, WeightRef, &'a [usize])>,
-) -> Result<HashMap<ValueId, Chunk>, LoadError> {
+) -> Result<HashMap<ValueId, Chunk>, DeviceLoadError> {
     let mut by_base: HashMap<WeightRef, Vec<(usize, ValueId, usize)>> = HashMap::new();
     for (value, weight, shape) in consts {
         if let Some(index) = weight.chunk() {
@@ -482,7 +486,7 @@ pub(crate) fn chunks<'a>(
         let mut start = 0;
         for (position, (index, value, height)) in members.into_iter().enumerate() {
             if index != position {
-                return Err(LoadError::Unbound {
+                return Err(DeviceLoadError::Unbound {
                     value,
                     name: format!("{base}.chunk{index}: chunk {position} of {base} is missing"),
                 });
@@ -580,22 +584,27 @@ impl WeightBinder {
     /// file). `Engine::add_part` runs it on both sides of the load-time upload's reads: before, so no
     /// page of a changed file is read; after, so the bytes that upload read are the bytes the load
     /// validated. `WeightBinder::embed` and the expert refills run it around their runtime reads of the same mapping.
-    pub(crate) fn check_sources(&self) -> Result<(), LoadError> {
+    pub(crate) fn check_sources(&self) -> Result<(), DeviceLoadError> {
         Ok(self.store.check_sources()?)
     }
 
-    fn entry(&self, value: ValueId, name: &str, key: &str) -> Result<&WeightEntry, LoadError> {
-        self.store.get(key).ok_or_else(|| LoadError::Unbound {
+    fn entry(
+        &self,
+        value: ValueId,
+        name: &str,
+        key: &str,
+    ) -> Result<&WeightEntry, DeviceLoadError> {
+        self.store.get(key).ok_or_else(|| DeviceLoadError::Unbound {
             value,
             name: name.to_string(),
         })
     }
 
     /// Resolve graph name `name` (of input `value`) to its view over the store. Only a mapped id
-    /// binds: a name that is a store key but no const name of the map is [`LoadError::Unbound`]
+    /// binds: a name that is a store key but no const name of the map is [`DeviceLoadError::Unbound`]
     /// (SC-003).
-    fn locate(&self, value: ValueId, name: &str) -> Result<Located, LoadError> {
-        let unbound = || LoadError::Unbound {
+    fn locate(&self, value: ValueId, name: &str) -> Result<Located, DeviceLoadError> {
+        let unbound = || DeviceLoadError::Unbound {
             value,
             name: name.to_string(),
         };
@@ -643,7 +652,7 @@ impl WeightBinder {
         name: &str,
         aval: &TensorType,
         chunk: &Chunk,
-    ) -> Result<Located, LoadError> {
+    ) -> Result<Located, DeviceLoadError> {
         let parent = self.locate(value, &chunk.base)?;
         // A packed expert stack's source is `[experts, slab_bytes]`: its leading axis is the experts, one part
         // each, so a chunk is a run of whole experts.
@@ -655,7 +664,7 @@ impl WeightBinder {
                 || aval.shape.first() != Some(&chunk.rows.len())
                 || aval.shape[1..] != stack.shape[1..]
             {
-                return Err(LoadError::WeightShape {
+                return Err(DeviceLoadError::WeightShape {
                     name: name.to_string(),
                     stored: stack.shape,
                     declared: aval.shape.clone(),
@@ -668,13 +677,13 @@ impl WeightBinder {
             });
         }
         let HandleFormat::Dense(_) = parent.format else {
-            return Err(LoadError::UnboundPackedRole {
+            return Err(DeviceLoadError::UnboundPackedRole {
                 value,
                 name: name.to_string(),
             });
         };
         let parent_rows = parent.shape.first().copied().unwrap_or(0);
-        let shape_error = || LoadError::WeightShape {
+        let shape_error = || DeviceLoadError::WeightShape {
             name: name.to_string(),
             stored: parent.shape.clone(),
             declared: aval.shape.clone(),
@@ -728,19 +737,19 @@ impl WeightBinder {
         name: &str,
         aval: &TensorType,
         chunk: Option<&Chunk>,
-    ) -> Result<ConstBytes, LoadError> {
+    ) -> Result<ConstBytes, DeviceLoadError> {
         let located = match chunk {
             Some(chunk) => self.locate_chunk(value, name, aval, chunk)?,
             None => self.locate(value, name)?,
         };
-        let wrong_role = || LoadError::UnboundPackedRole {
+        let wrong_role = || DeviceLoadError::UnboundPackedRole {
             value,
             name: name.to_string(),
         };
         let stored = match (located.format, located.role) {
             (HandleFormat::Dense(dtype), None) => {
                 if located.shape != aval.shape {
-                    return Err(LoadError::WeightShape {
+                    return Err(DeviceLoadError::WeightShape {
                         name: name.to_string(),
                         stored: located.shape,
                         declared: aval.shape.clone(),
@@ -754,7 +763,7 @@ impl WeightBinder {
                     Some(experts) => {
                         let expected = packed_stack_source_type(weight, experts, role);
                         if *aval != expected {
-                            return Err(LoadError::WeightShape {
+                            return Err(DeviceLoadError::WeightShape {
                                 name: name.to_string(),
                                 stored: expected.shape,
                                 declared: aval.shape.clone(),
@@ -779,7 +788,7 @@ impl WeightBinder {
         if stored == StoredAs::PackedSource {
             let len: usize = spans.iter().map(|span| span.bytes.len()).sum();
             if len != aval.numel() {
-                return Err(LoadError::WeightShape {
+                return Err(DeviceLoadError::WeightShape {
                     name: name.to_string(),
                     stored: vec![len],
                     declared: aval.shape.clone(),
@@ -799,7 +808,7 @@ impl WeightBinder {
         name: &str,
         part: &Part,
         role: Option<SourceRole>,
-    ) -> Result<Vec<StoredSpan>, LoadError> {
+    ) -> Result<Vec<StoredSpan>, DeviceLoadError> {
         let key = match part {
             Part::Whole(key)
             | Part::Rows(key, _)
@@ -821,7 +830,7 @@ impl WeightBinder {
                 (weight.source_bytes(role), row_bytes)
             }
             _ => {
-                return Err(LoadError::UnboundPackedRole {
+                return Err(DeviceLoadError::UnboundPackedRole {
                     value,
                     name: name.to_string(),
                 });
@@ -857,12 +866,14 @@ impl WeightBinder {
                 }
                 (WeightEntry::Packed(payload), Some(SourceRole::Blocks)) => {
                     let weight = payload.weight();
-                    let poot_quant::format::Storage::Blocks(layout) =
+                    let poot_quant::format::OperandStorage::Blocks(layout) =
                         weight.format().descriptor().storage
                     else {
                         return Err(planar_cut(name, SourceCut::ColumnRange));
                     };
-                    let row_bytes = row_bytes.expect("a blocks source has byte rows");
+                    let Some(row_bytes) = row_bytes else {
+                        return Err(planar_cut(name, SourceCut::ColumnRange));
+                    };
                     let first = cols.start / layout.values * layout.bytes;
                     let last = cols.end / layout.values * layout.bytes;
                     (0..weight.shape()[0])
@@ -874,17 +885,17 @@ impl WeightBinder {
                 }
             },
         };
-        let generation = self
-            .store
-            .generation(key.as_str())
-            .ok_or_else(|| LoadError::Unbound {
-                value,
-                name: name.to_string(),
-            })?;
+        let generation =
+            self.store
+                .generation(key.as_str())
+                .ok_or_else(|| DeviceLoadError::Unbound {
+                    value,
+                    name: name.to_string(),
+                })?;
         runs.into_iter()
             .map(|bytes| {
                 if bytes.end > len {
-                    return Err(LoadError::WeightShape {
+                    return Err(DeviceLoadError::WeightShape {
                         name: name.to_string(),
                         stored: vec![len],
                         declared: vec![bytes.end],
@@ -902,7 +913,7 @@ impl WeightBinder {
     }
 
     /// The const `name` (stored as `bytes`) satisfies `bound`, the fact its graph declares about its words: the
-    /// check that makes the declaration one the graph's consumers may rely on, as [`check_and_encode`] is for a
+    /// check that makes the declaration one the graph's consumers may rely on, as [`check_input`] is for a
     /// slot. Run before the residency lookup, so a copy another program uploaded is checked against this graph's
     /// declaration too.
     pub(crate) fn check_bound(
@@ -910,11 +921,11 @@ impl WeightBinder {
         name: &str,
         bytes: &ConstBytes,
         bound: ValueBound,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), DeviceLoadError> {
         match bound {
             ValueBound::Index(range) => self.check_range(name, bytes, range),
             ValueBound::FiniteIn(FragmentDtype::F16) => self.check_finite_in_f16(name, bytes),
-            ValueBound::FiniteIn(FragmentDtype::Bf16) => Err(Unsupported::Bf16FiniteBound {
+            ValueBound::FiniteIn(FragmentDtype::Bf16) => Err(UnsupportedProgram::Bf16FiniteBound {
                 name: name.to_string(),
             }
             .into()),
@@ -924,15 +935,15 @@ impl WeightBinder {
     /// Every element of the BF16 const `name` is finite once rounded to f16 ([`ValueBound::FiniteIn`]): the first
     /// one that is not is refused by its row-major index (POOT-1458, the ADR-0116 constant rule: a weight's range is
     /// fixed, so it is refused at bind and never scaled at run time).
-    fn check_finite_in_f16(&self, name: &str, bytes: &ConstBytes) -> Result<(), LoadError> {
+    fn check_finite_in_f16(&self, name: &str, bytes: &ConstBytes) -> Result<(), DeviceLoadError> {
         let StoredAs::Dense(dtype) = bytes.stored else {
-            return Err(Unsupported::BoundOnPackedSource {
+            return Err(UnsupportedProgram::BoundOnPackedSource {
                 name: name.to_string(),
             }
             .into());
         };
         if dtype != DType::BF16 {
-            return Err(LoadError::WeightDtype {
+            return Err(DeviceLoadError::WeightDtype {
                 name: name.to_string(),
                 stored: dtype,
                 declared: DType::BF16,
@@ -943,7 +954,7 @@ impl WeightBinder {
             let mut stored = vec![0u8; span.bytes.len()];
             self.read_dense_span(name, span, &mut stored)?;
             if let Some((index, bits)) = first_past_f16_range(&stored) {
-                return Err(LoadError::WeightPastF16Range {
+                return Err(DeviceLoadError::WeightPastF16Range {
                     name: name.to_string(),
                     index: base + index,
                     bits,
@@ -960,12 +971,12 @@ impl WeightBinder {
         name: &str,
         span: &StoredSpan,
         out: &mut [u8],
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), DeviceLoadError> {
         match self.store.get(span.key.as_str()) {
             Some(WeightEntry::Dense(dense)) => dense
                 .bytes()
                 .read_at(span.bytes.clone(), out)
-                .map_err(|source| LoadError::WeightRead {
+                .map_err(|source| DeviceLoadError::WeightRead {
                     name: name.to_string(),
                     source,
                 }),
@@ -981,15 +992,15 @@ impl WeightBinder {
         name: &str,
         bytes: &ConstBytes,
         range: IndexRange,
-    ) -> Result<(), LoadError> {
+    ) -> Result<(), DeviceLoadError> {
         let StoredAs::Dense(dtype) = bytes.stored else {
-            return Err(Unsupported::BoundOnPackedSource {
+            return Err(UnsupportedProgram::BoundOnPackedSource {
                 name: name.to_string(),
             }
             .into());
         };
         if dtype != DType::I32 {
-            return Err(LoadError::WeightDtype {
+            return Err(DeviceLoadError::WeightDtype {
                 name: name.to_string(),
                 stored: dtype,
                 declared: DType::I32,
@@ -1022,7 +1033,7 @@ impl WeightBinder {
             for (index, value) in words.enumerate() {
                 len += 1;
                 if !range.contains(value) {
-                    return Err(LoadError::WeightRange {
+                    return Err(DeviceLoadError::WeightRange {
                         name: name.to_string(),
                         index: base + index,
                         value,
@@ -1089,9 +1100,9 @@ impl WeightBinder {
         name: &str,
         aval: &TensorType,
         storage: BufferStorage,
-    ) -> Result<HostedTable, LoadError> {
+    ) -> Result<HostedTable, DeviceLoadError> {
         let located = self.locate(value, name)?;
-        let shape_error = || LoadError::WeightShape {
+        let shape_error = || DeviceLoadError::WeightShape {
             name: name.to_string(),
             stored: located.shape.clone(),
             declared: aval.shape.clone(),
@@ -1102,7 +1113,7 @@ impl WeightBinder {
         if width == 0 {
             return Err(shape_error());
         }
-        let wrong_lane = || LoadError::WeightFormat {
+        let wrong_lane = || DeviceLoadError::WeightFormat {
             name: name.to_string(),
             stored: format!("{:?}", located.format),
             planned: storage,
@@ -1147,7 +1158,7 @@ impl WeightBinder {
                 // An index table is no table of rows, and a column cut is no row run.
                 Part::Narrowed(_) | Part::Ordered(..) | Part::Columns(..) => Err(shape_error()),
             })
-            .collect::<Result<Vec<_>, LoadError>>()?;
+            .collect::<Result<Vec<_>, DeviceLoadError>>()?;
         Ok(HostedTable {
             name: name.to_string(),
             runs,
@@ -1177,7 +1188,7 @@ impl WeightBinder {
     }
 
     /// `Ok` when no file `table`'s rows are read from changed since it was mapped.
-    fn check_table_sources(&self, table: &HostedTable) -> Result<(), LoadError> {
+    fn check_table_sources(&self, table: &HostedTable) -> Result<(), DeviceLoadError> {
         for run in &table.runs {
             match self.store.get(run.key.as_str()) {
                 Some(WeightEntry::Dense(entry)) => entry.bytes().check_unchanged()?,
@@ -1207,27 +1218,24 @@ impl WeightBinder {
         // Every id is checked before any row is read, and each row's place is resolved once.
         let mut located = Vec::with_capacity(ids.len());
         for &id in ids {
-            let mut row = usize::try_from(id)
-                .ok()
-                .filter(|&row| row < total)
-                .ok_or_else(|| BindError::HostedRowOutOfRange {
-                    name: table.name.clone(),
-                    id,
-                    rows: total,
-                })?;
-            let run = table
-                .runs
-                .iter()
-                .find(|run| {
-                    let held = run.rows.len();
-                    if row < held {
-                        return true;
-                    }
-                    row -= held;
-                    false
-                })
-                .expect("a row below the total lies in some run");
-            located.push((run, run.rows.start + row));
+            // The run that holds row `id` of the table, and the row's place in that run's stored rows.
+            let place = usize::try_from(id).ok().and_then(|mut row| {
+                table
+                    .runs
+                    .iter()
+                    .find_map(|run| match row.checked_sub(run.rows.len()) {
+                        Some(past) => {
+                            row = past;
+                            None
+                        }
+                        None => Some((run, run.rows.start + row)),
+                    })
+            });
+            located.push(place.ok_or_else(|| BindError::HostedRowOutOfRange {
+                name: table.name.clone(),
+                id,
+                rows: total,
+            })?);
         }
         // Hashed ids have no locality: ask the kernel for every row's pages at once, so the reads of a cold table
         // overlap on the disk instead of queueing one behind the other.
@@ -1258,7 +1266,7 @@ impl WeightBinder {
                             stored_row * row_bytes..(stored_row + 1) * row_bytes,
                             &mut stored[at..],
                         )
-                        .map_err(|source| LoadError::WeightRead {
+                        .map_err(|source| DeviceLoadError::WeightRead {
                             name: table.name.clone(),
                             source,
                         })?;
@@ -1275,11 +1283,11 @@ impl WeightBinder {
                             &mut stored[at..],
                         )
                         .map_err(|error| match error {
-                            PayloadReadError::Read(source) => LoadError::WeightRead {
+                            PayloadReadError::Read(source) => DeviceLoadError::WeightRead {
                                 name: table.name.clone(),
                                 source,
                             },
-                            PayloadReadError::Content(source) => LoadError::WeightContent {
+                            PayloadReadError::Content(source) => DeviceLoadError::WeightContent {
                                 name: table.name.clone(),
                                 source,
                             },
@@ -1292,13 +1300,13 @@ impl WeightBinder {
             RowKind::Dense { dtype, width } => {
                 crate::lanes::encode_stored(dtype, &[width], &stored, storage).map_err(|error| {
                     match error {
-                        EncodeError::NoEncoding => LoadError::WeightFormat {
+                        EncodeError::NoEncoding => DeviceLoadError::WeightFormat {
                             name: table.name.clone(),
                             stored: format!("{dtype:?}"),
                             planned: storage,
                         },
                         EncodeError::NonFiniteF16 { index, bits } => {
-                            LoadError::NonFiniteF16Weight {
+                            DeviceLoadError::NonFiniteF16Weight {
                                 name: table.name.clone(),
                                 index,
                                 bits,
@@ -1413,7 +1421,7 @@ mod tests {
         let per_expert = poot_graph_ir::packed_source_type(weight, role);
         assert!(matches!(
             binder.const_bytes(ValueId::new(0), name.as_str(), &per_expert, None),
-            Err(LoadError::WeightShape { .. })
+            Err(DeviceLoadError::WeightShape { .. })
         ));
     }
 
@@ -1582,7 +1590,7 @@ mod tests {
                 &tall,
                 Some(&past_the_end)
             ),
-            Err(LoadError::WeightShape { .. })
+            Err(DeviceLoadError::WeightShape { .. })
         ));
     }
 }

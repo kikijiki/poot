@@ -8,7 +8,7 @@
 
 use poot_graph_ir::op::ContractionHead;
 use poot_graph_ir::{
-    AttentionAttrs, BinOp, Builder, FragmentDtype, Graph, MatmulPrecision, OpKind, Operand,
+    Atom, AttentionAttrs, Builder, ElementwiseBinOp, FragmentDtype, Graph, MatmulPrecision, OpKind,
     OperandPrecision, TensorType,
 };
 use poot_graph_plan::{CompileOptions, KernelChoice, Program, Target, compile};
@@ -128,7 +128,7 @@ fn attention_of(kv: DType, lq: usize) -> Graph {
     let out = plan
         .equation(
             OpKind::Attention(AttentionAttrs::new(hq / hkv, 0.25, None)),
-            [q, k, v, mask].map(|t| Operand::Value(t.id())).to_vec(),
+            [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
         )
         .expect("the attention types");
     plan.declare_result(out).unwrap();
@@ -411,7 +411,7 @@ fn a_declared_precision_stands_under_any_policy() {
     let declared = OperandPrecision::Split(FragmentDtype::Bf16);
     let out = b.matmul_as(x, w, declared).unwrap();
     let out = b
-        .binary_scalar(BinOp::Mul, out, poot_graph_ir::Scalar::F32(2.0))
+        .binary_scalar(ElementwiseBinOp::Mul, out, poot_graph_ir::Scalar::F32(2.0))
         .unwrap();
     let g = b.finish(out).unwrap();
     for policy in [MatmulPrecision::Exact, MatmulPrecision::Narrow] {

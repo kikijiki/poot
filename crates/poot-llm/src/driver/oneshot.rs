@@ -13,7 +13,8 @@ use crate::core::sampler::Sampler;
 use crate::driver::error::{DriverError, InvalidRequest};
 use crate::driver::stops::StopScanner;
 use crate::driver::{
-    Conversation, Driver, DriverOptions, GenerateRequest, Generation, Layout, ModelHandle, Serving,
+    AdmittedKvLayout, Conversation, Driver, DriverOptions, GenerateRequest, Generation,
+    ModelHandle, Serving,
 };
 use poot_text::{RenderedChat, Speaker, TextCodec, TextError};
 
@@ -253,7 +254,7 @@ pub fn generate_text(
         driver_options(capacity, handle.config().prefill_granule),
     )?
     .with_phase_timing()
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     if framed.continued {
         sink(framed.prompt.text());
     }
@@ -332,7 +333,7 @@ impl ChatSession {
             driver_options(capacity, handle.config().prefill_granule),
         )?
         .with_phase_timing()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
         Ok(Self {
             handle: Arc::clone(handle),
             driver,

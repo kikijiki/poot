@@ -167,7 +167,7 @@ fn decode_traces_with_state_pairs() {
 
 #[test]
 fn rope_fusion_collapses_every_rope_in_the_decode_graph() {
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     use poot_graph_plan::{cse, dce, rope_fusion};
     // On the registry's qwen2 decode graph, rope_fusion must collapse the rotate-half chain for both
     // the q and k rope in every layer to one `Rope` op each and remove every rotate-half `Neg` (the
@@ -201,7 +201,7 @@ fn rope_fusion_collapses_every_rope_in_the_decode_graph() {
     let count_negs = |g: &Graph| {
         g.eqns()
             .iter()
-            .filter(|e| matches!(e.op, OpKind::Unary(UnOp::Neg)))
+            .filter(|e| matches!(e.op, OpKind::Unary(ElementwiseUnOp::Neg)))
             .count()
     };
     assert_eq!(

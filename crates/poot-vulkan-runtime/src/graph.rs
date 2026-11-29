@@ -1,5 +1,5 @@
 use crate::owner::QueueGuard;
-use crate::{DeviceBuffer, DeviceOwner, Pipeline, RuntimeError};
+use crate::{DeviceOwner, Pipeline, VulkanBuffer, VulkanError};
 use ash::vk;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -58,7 +58,7 @@ impl Drop for PendingGraph<'_> {
 pub(crate) fn create_graph_resources(
     owner: &DeviceOwner,
     queue_family_index: u32,
-) -> Result<GraphResources, RuntimeError> {
+) -> Result<GraphResources, VulkanError> {
     let mut pending = PendingGraph {
         owner,
         command_pool: None,
@@ -87,7 +87,7 @@ pub(crate) fn create_graph_resources(
 fn allocate_command_buffer(
     owner: &DeviceOwner,
     command_pool: vk::CommandPool,
-) -> Result<vk::CommandBuffer, RuntimeError> {
+) -> Result<vk::CommandBuffer, VulkanError> {
     let alloc_info = vk::CommandBufferAllocateInfo::default()
         .command_pool(command_pool)
         .level(vk::CommandBufferLevel::PRIMARY)
@@ -105,7 +105,7 @@ fn allocate_command_buffer(
 fn begin_command_buffer(
     owner: &DeviceOwner,
     command_buffer: vk::CommandBuffer,
-) -> Result<(), RuntimeError> {
+) -> Result<(), VulkanError> {
     let begin_info = vk::CommandBufferBeginInfo::default();
     // SAFETY: the command buffer was just allocated and is not already recording.
     unsafe {
@@ -120,7 +120,7 @@ fn begin_command_buffer(
 pub(crate) fn allocate_and_begin(
     owner: &DeviceOwner,
     command_pool: vk::CommandPool,
-) -> Result<vk::CommandBuffer, RuntimeError> {
+) -> Result<vk::CommandBuffer, VulkanError> {
     let command_buffer = allocate_command_buffer(owner, command_pool)?;
     begin_command_buffer(owner, command_buffer)?;
     Ok(command_buffer)
@@ -195,7 +195,7 @@ pub struct Replay {
 /// nonzero code to, zeroed before every replay and read after it.
 pub(crate) struct TrapSlot {
     pub(crate) kernel: String,
-    pub(crate) chunk: DeviceBuffer,
+    pub(crate) chunk: VulkanBuffer,
     pub(crate) offset: usize,
 }
 
@@ -205,7 +205,7 @@ pub(crate) struct TrapSlot {
 /// descriptor binds each at an offset.
 #[derive(Default)]
 pub(crate) struct MetaArena {
-    pub(crate) chunks: Vec<DeviceBuffer>,
+    pub(crate) chunks: Vec<VulkanBuffer>,
     /// Bytes handed out of the last chunk.
     pub(crate) used: usize,
 }
@@ -215,7 +215,7 @@ pub(crate) const META_CHUNK_BYTES: usize = 1 << 20;
 
 /// A block of a meta chunk, as a descriptor binds it.
 pub(crate) struct MetaBlock {
-    pub(crate) chunk: DeviceBuffer,
+    pub(crate) chunk: VulkanBuffer,
     pub(crate) offset: usize,
     pub(crate) len: usize,
 }
@@ -235,7 +235,7 @@ pub(crate) struct GraphCore {
     pub(crate) desc_pools: Vec<vk::DescriptorPool>,
     /// Buffers the recorded command buffers reference, kept alive for the graph's lifetime: every
     /// buffer a recorded dispatch or copy binds.
-    pub(crate) held: Vec<DeviceBuffer>,
+    pub(crate) held: Vec<VulkanBuffer>,
     /// Pipelines referenced by recorded binds. The context cache may disappear first.
     pub(crate) pipelines: Vec<Arc<Pipeline>>,
     pub(crate) meta: MetaArena,
@@ -252,8 +252,8 @@ pub(crate) struct GraphCore {
 }
 
 /// A graph whose command buffers are still recording (spec 133 P2 slice 2a, card 139): returned by
-/// [`Context::begin_graph`], filled by [`Context::record_dispatch`] and [`Context::record_copy`], and
-/// consumed by [`Context::end_graph`], which returns the replayable [`VulkanGraph`]. It has no `replay`:
+/// [`VulkanContext::begin_graph`], filled by [`VulkanContext::record_dispatch`] and [`VulkanContext::record_copy`], and
+/// consumed by [`VulkanContext::end_graph`], which returns the replayable [`VulkanGraph`]. It has no `replay`:
 /// submitting a command buffer in the recording state is invalid Vulkan usage, so the state is a type,
 /// not a check.
 pub struct RecordingGraph {
@@ -262,12 +262,12 @@ pub struct RecordingGraph {
 
 /// A finished record-once/replay-many command-buffer list (spec 133 P2 slice 2a, card 139), the Vulkan
 /// analogue of CUDA graphs / ROCm AQL replay, using Vulkan's native command-buffer resubmit. Only
-/// [`Context::end_graph`] builds one, from a [`RecordingGraph`], so its command buffers are always in
+/// [`VulkanContext::end_graph`] builds one, from a [`RecordingGraph`], so its command buffers are always in
 /// the executable state; replayed by [`VulkanGraph::replay`].
 ///
 /// The graph shares the loader/instance/device owner, every buffer its descriptor sets reference, and
 /// every pipeline baked into its command buffers, so it can be replayed and dropped after the original
-/// [`Context`] is gone.
+/// [`VulkanContext`] is gone.
 pub struct VulkanGraph {
     core: GraphCore,
     /// Held for a whole replay: the graph's fences, trap words and timestamp pool serve one replay
@@ -301,19 +301,19 @@ impl VulkanGraph {
     /// segment left the device idle for the host's wake-reset-submit turnaround once per segment
     /// (POOT-1449). The last submissions are waited out before the call returns.
     /// Write new per-replay input data into the bound persistent buffers (via
-    /// [`DeviceBuffer::write_with`]) before calling. Nothing is re-recorded.
+    /// [`VulkanBuffer::write_with`]) before calling. Nothing is re-recorded.
     ///
     /// Every trapping kernel's error word is zeroed before the first submit and read after the last
     /// wait: a kernel that asserted comes back as [`Replay::fault`], a program result and not a device
     /// failure. A timed graph reads its timestamps back in the same call, after the waits.
     ///
     /// A replay whose fence wait fails (or whose submit is lost) returns
-    /// [`RuntimeError::SubmissionLost`] and poisons the device: a command buffer may still be pending,
-    /// so every later replay is refused ([`RuntimeError::Poisoned`]) before it touches a fence, and
+    /// [`VulkanError::SubmissionLost`] and poisons the device: a command buffer may still be pending,
+    /// so every later replay is refused ([`VulkanError::Poisoned`]) before it touches a fence, and
     /// dropping the graph leaks its objects. A submit refused for memory leaves the device usable, so the
     /// submissions already pending are waited out before the error returns. Replays of one graph
     /// serialize on its lock (the fences are reused by every replay).
-    pub fn replay(&self) -> Result<Replay, RuntimeError> {
+    pub fn replay(&self) -> Result<Replay, VulkanError> {
         let core = &self.core;
         core.owner.check_live("replay")?;
         let _replaying = self
@@ -351,7 +351,7 @@ impl GraphCore {
         &self,
         queue: &QueueGuard<'_>,
         submitted: &mut usize,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), VulkanError> {
         for (index, &command_buffer) in self.segments.iter().enumerate() {
             let fence = self.fences[index % IN_FLIGHT_SUBMITS];
             if index >= IN_FLIGHT_SUBMITS {
@@ -385,7 +385,7 @@ impl GraphCore {
     /// last [`IN_FLIGHT_SUBMITS`] of them. Nothing is waited for once the device is poisoned: a lost
     /// submission or a failed wait already reported, and waiting again would only outlast the bound once
     /// more.
-    fn wait_pending(&self, submitted: usize) -> Result<(), RuntimeError> {
+    fn wait_pending(&self, submitted: usize) -> Result<(), VulkanError> {
         if self.owner.is_poisoned() {
             return Ok(());
         }
@@ -402,7 +402,7 @@ impl GraphCore {
     }
 
     /// The first trapping kernel whose error word is nonzero.
-    fn read_fault(&self, queue: &QueueGuard<'_>) -> Result<Option<KernelFault>, RuntimeError> {
+    fn read_fault(&self, queue: &QueueGuard<'_>) -> Result<Option<KernelFault>, VulkanError> {
         for trap in &self.traps {
             let mut word = [0u8; 4];
             trap.chunk
@@ -420,7 +420,7 @@ impl GraphCore {
 
     /// The timestamps of the replay that just completed, or `None` for an untimed graph, an empty one,
     /// or one with more dispatches than the query pool holds.
-    fn read_time(&self) -> Result<Option<GraphDeviceTime>, RuntimeError> {
+    fn read_time(&self) -> Result<Option<GraphDeviceTime>, VulkanError> {
         let Some(ts) = &self.timestamps else {
             return Ok(None);
         };

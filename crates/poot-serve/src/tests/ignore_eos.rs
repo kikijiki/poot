@@ -4,7 +4,6 @@
 //! after two kept tokens.
 
 use super::*;
-use crate::api::RefusedRequest;
 use crate::handlers::{handle_chat, handle_completion};
 
 /// The scripted model: token 7 twice, then its end-of-sequence token 99, then 7 again.
@@ -166,10 +165,12 @@ fn ignore_eos_with_a_field_it_contradicts_is_a_typed_400() {
             &gives_up_after_half_a_minute(),
         )
         .expect_err("the combination is refused");
-        let refused = error.downcast_ref::<RefusedRequest>().expect("a refusal");
-        assert!(refused.0.contains(field), "{field}: {}", refused.0);
-        assert!(refused.0.contains("ignore_eos"), "{}", refused.0);
-        assert_eq!(classify_handler_error(&error).0, 400, "{field}");
+        let ApiError::Refused(refused) = &error else {
+            panic!("a refusal, got {error:?}");
+        };
+        assert!(refused.reason.contains(field), "{field}: {refused}");
+        assert!(refused.reason.contains("ignore_eos"), "{refused}");
+        assert_eq!(error.status_and_type().0, 400, "{field}");
         assert!(queue.try_recv().is_err(), "{field} reached the engine");
     }
     for (field, extra) in [
@@ -192,9 +193,11 @@ fn ignore_eos_with_a_field_it_contradicts_is_a_typed_400() {
             &gives_up_after_half_a_minute(),
         )
         .expect_err("the combination is refused");
-        let refused = error.downcast_ref::<RefusedRequest>().expect("a refusal");
-        assert!(refused.0.contains(field), "{field}: {}", refused.0);
-        assert_eq!(classify_handler_error(&error).0, 400, "{field}");
+        let ApiError::Refused(refused) = &error else {
+            panic!("a refusal, got {error:?}");
+        };
+        assert!(refused.reason.contains(field), "{field}: {refused}");
+        assert_eq!(error.status_and_type().0, 400, "{field}");
         assert!(queue.try_recv().is_err(), "{field} reached the engine");
     }
 }

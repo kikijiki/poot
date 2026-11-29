@@ -12,7 +12,7 @@ use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use poot_codegen::{KernelCache, Target, Toolchain};
+use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_codegen::{KernelCode, check_element_schema};
 use poot_npu::AieLinkRecipe;
 use poot_npu::aie_kernel_handle;
@@ -218,7 +218,7 @@ fn linked(dir: &Path, n: u64, dims: &[u64]) -> (poot_kernel_ir::Body, AieLinkedA
         Some(peano(dir, "aie2p")),
         Some(iron(dir, "npu2", Iron::Links)),
     );
-    let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let compiled = compile_aie(
         &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
@@ -428,7 +428,7 @@ fn a_body_and_recipe_that_disagree_are_refused_before_any_tool_runs() {
     let (body, _) = generated(4, &[4]);
     let read = |i, storage| AieBinding::new(i, storage, ArgAccess::Read, &[4], 4).unwrap();
     let write = |i, storage| AieBinding::new(i, storage, ArgAccess::Write, &[4], 4).unwrap();
-    let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let tc = toolchain(
         Some(peano(&dir, "aie2p")),
         Some(iron(&dir, "npu2", Iron::Links)),
@@ -1133,7 +1133,7 @@ fn an_unavailable_toolchain_is_a_typed_stage_cause_and_publishes_nothing() {
     let good_peano = peano(&dir, "aie2p");
     let good_iron = iron(&dir, "npu2", Iron::Links);
     let run = |tc: Toolchain, name: &str| {
-        let cache = KernelCache::at(dir.join(format!("cache-{name}")), Target::AieCore);
+        let cache = KernelCache::at(dir.join(format!("cache-{name}")), CodegenTarget::AieCore);
         let result = compile_aie(
             &[(&body).into()],
             &single_tile_recipe(AieTargetId::Xdna2, &abi),
@@ -1212,7 +1212,7 @@ fn a_failed_link_leaves_no_half_published_bundle() {
         ("garbage", Iron::WritesGarbage),
     ] {
         let tc = toolchain(Some(peano.clone()), Some(iron(&dir, "npu2", mode)));
-        let cache = KernelCache::at(dir.join(format!("cache-{name}")), Target::AieCore);
+        let cache = KernelCache::at(dir.join(format!("cache-{name}")), CodegenTarget::AieCore);
         let error = compile_aie(
             &[(&body).into()],
             &single_tile_recipe(AieTargetId::Xdna2, &abi),
@@ -1258,7 +1258,7 @@ fn a_linked_artifact_is_published_once_and_served_by_identity() {
         Some(peano(&dir, "aie2p")),
         Some(iron(&dir, "npu2", Iron::Links)),
     );
-    let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let first = compile_aie(
         &[(&body).into()],
@@ -1310,7 +1310,7 @@ fn a_real_peano_and_iron_toolchain_links_a_loadable_artifact() {
         .map(PathBuf::from)
         .unwrap()
         .join(".cache/poot-codegen-test/aie-npu-artifact");
-    let cache = KernelCache::at(dir, Target::AieCore);
+    let cache = KernelCache::at(dir, CodegenTarget::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let compiled = compile_aie(
         &[(&body).into()],
@@ -1371,7 +1371,7 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
         Some(peano(&dir, "aie2p")),
         Some(iron(&dir, "npu2", Iron::Links)),
     );
-    let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let first = compile_aie(
         &[(&body).into()],
@@ -1388,7 +1388,7 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
         &[(&body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &other_abi),
         &tc,
-        &KernelCache::at(dir.join("other"), Target::AieCore),
+        &KernelCache::at(dir.join("other"), CodegenTarget::AieCore),
         LIMIT,
     )
     .unwrap();
@@ -1425,7 +1425,7 @@ fn a_body_with_no_symbol_is_a_typed_core_object_error() {
         Some(peano(&dir, "aie2p")),
         Some(iron(&dir, "npu2", Iron::Links)),
     );
-    let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (mut body, abi) = generated(6, &[2, 3]);
     body.name.clear();
     let error = compile_aie(
@@ -1457,7 +1457,7 @@ fn a_body_that_can_trap_is_refused_before_any_tool_runs_a_link() {
         Some(peano(&dir, "aie2p")),
         Some(iron(&dir, "npu2", Iron::Links)),
     );
-    let cache = KernelCache::at(dir.join("cache"), Target::AieCore);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (mut body, abi) = generated(6, &[2, 3]);
     let last = body.blocks.last_mut().unwrap();
     last.terminator = poot_kernel_ir::Terminator::Trap { code: 1 };

@@ -9,7 +9,7 @@ use poot_weights::ExpertProj;
 use poot_weights::WeightMap;
 
 use crate::components::attention::QkNorm;
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::moe::MoeParams;
 use crate::components::router::RouterKind;
 use crate::model::{ConfigReason, FamilyKey, ModelError};
@@ -38,8 +38,8 @@ const SPEC: DenseSpec = DenseSpec {
     eos: None,
 };
 
-const EXPERTS: Field = Field::new("num_experts", "olmoe.expert_count");
-const TOP_K: Field = Field::new("num_experts_per_tok", "olmoe.expert_used_count");
+const EXPERTS: ConfigField = ConfigField::new("num_experts", "olmoe.expert_count");
+const TOP_K: ConfigField = ConfigField::new("num_experts_per_tok", "olmoe.expert_used_count");
 
 const HF_MOE: MoeNames = MoeNames {
     prefix: "model.layers.",
@@ -109,14 +109,14 @@ impl StandardFamily for Olmoe {
         let fields = Fields::new(raw, FAMILY);
         // `intermediate_size` is the per-expert width: every layer routes.
         let dims = DenseDims::read(&fields, &SPEC)?;
-        if fields.flag(Field::hf("attention_bias"), false)? {
+        if fields.flag(ConfigField::hf("attention_bias"), false)? {
             return Err(fields.error("attention_bias", ConfigReason::Unsupported));
         }
-        if fields.opt_f32(Field::hf("clip_qkv"))?.is_some() {
+        if fields.opt_f32(ConfigField::hf("clip_qkv"))?.is_some() {
             return Err(fields.error("clip_qkv", ConfigReason::Unsupported));
         }
         let norm = dims.norm(&fields, &SPEC)?;
-        let renormalize = fields.flag(Field::hf("norm_topk_prob"), false)?;
+        let renormalize = fields.flag(ConfigField::hf("norm_topk_prob"), false)?;
         let moe = MoeParams::new(
             FAMILY,
             dims.width,
@@ -492,7 +492,7 @@ mod family_tests {
                         && matches!(plan, Plan::Dispatches(_))
                 })
                 .filter_map(|(eqn, _)| match eqn.inputs.first() {
-                    Some(poot_graph_ir::Operand::Value(v)) => program
+                    Some(poot_graph_ir::Atom::Value(v)) => program
                         .graph()
                         .meta(*v)
                         .name()

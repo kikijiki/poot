@@ -10,7 +10,7 @@
 //! below the activation, so every row's scale divides (an f16 limit of 65504 would leave `s = 1` on this data and
 //! the divide and the multiply identities).
 
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{Builder, OpKind, Scalar, TensorType, Traced};
 use poot_tensor::{DType, HostTensor};
 
@@ -49,21 +49,21 @@ fn block(name: &'static str, m: usize, read: ScaleRead) -> Fixture {
     };
     let magnitude = b
         .binary(
-            BinOp::Max,
+            ElementwiseBinOp::Max,
             scaled_from,
-            b.unary(UnOp::Neg, scaled_from).unwrap(),
+            b.unary(ElementwiseUnOp::Neg, scaled_from).unwrap(),
         )
         .unwrap();
     let rowmax = b.reduce(RedOp::Max, magnitude, 1, true).unwrap();
     let scale = b
         .binary_scalar(
-            BinOp::Max,
-            b.binary_scalar(BinOp::Div, rowmax, Scalar::F32(LIMIT))
+            ElementwiseBinOp::Max,
+            b.binary_scalar(ElementwiseBinOp::Div, rowmax, Scalar::F32(LIMIT))
                 .unwrap(),
             Scalar::F32(1.0),
         )
         .unwrap();
-    let activation = b.binary(BinOp::Div, h, scale).unwrap();
+    let activation = b.binary(ElementwiseBinOp::Div, h, scale).unwrap();
     let mut out: Option<Traced> = None;
     for p in 0..PROJECTIONS {
         let w = b
@@ -71,14 +71,14 @@ fn block(name: &'static str, m: usize, read: ScaleRead) -> Fixture {
             .unwrap();
         let y = b
             .binary(
-                BinOp::Mul,
+                ElementwiseBinOp::Mul,
                 b.matmul(activation, b.transpose(w, vec![1, 0]).unwrap())
                     .unwrap(),
                 scale,
             )
             .unwrap();
         out = Some(match out {
-            Some(sum) => b.binary(BinOp::Add, sum, y).unwrap(),
+            Some(sum) => b.binary(ElementwiseBinOp::Add, sum, y).unwrap(),
             None => y,
         });
     }

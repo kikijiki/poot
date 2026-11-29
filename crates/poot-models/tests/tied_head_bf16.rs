@@ -2,7 +2,7 @@
 //! on the real Qwen2.5-0.5B decode trace through `compile`. (Moved from `poot-graph-plan/src/dtype_widen.rs`:
 //! a test that traces a model sits above the planner, POOT-1130.)
 
-use poot_graph_ir::{OpKind, Operand, Storage};
+use poot_graph_ir::{Atom, OpKind, Storage};
 use poot_kernelgen::{ContractionSpec, KernelRequest};
 use poot_models::model::{LogitRows, StepSpec};
 use poot_models::test_support::dense::{Dense, Family, step};
@@ -78,7 +78,7 @@ fn the_tied_head_decode_runs_the_bf16_gemv_over_bf16_resident_weight() {
         assert_eq!(*n, VOCAB, "{backend:?}");
         assert_eq!(*weight, BufferStorage::bf16_packed(), "{backend:?}");
 
-        let Operand::Value(head) = eqn.inputs[1] else {
+        let Atom::Value(head) = eqn.inputs[1] else {
             panic!("the head weight is a value");
         };
         assert_eq!(

@@ -7,7 +7,7 @@ use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, IndexAxis, Local, Operand, Place, Rvalue, Statement,
     Terminator, Ty,
 };
-use poot_quant::format::{Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, WeightFormat};
 
 use super::decode_plan::DecodePlan;
 use super::indexed::ExpertRows;
@@ -80,8 +80,8 @@ pub enum PackedRunSharing {
 pub fn packed_run_sharing(format: WeightFormat) -> Result<PackedRunSharing, KernelGenError> {
     let descriptor = format.descriptor();
     Ok(match descriptor.storage {
-        Storage::Planar(_) => PlanarPlan::of(&descriptor)?.run_sharing(),
-        Storage::Blocks(_) => PackedRunSharing::FactorRun {
+        OperandStorage::Planar(_) => PlanarPlan::of(&descriptor)?.run_sharing(),
+        OperandStorage::Blocks(_) => PackedRunSharing::FactorRun {
             factor_run: DecodePlan::of(&descriptor)?.factor_run(),
         },
     })
@@ -91,8 +91,8 @@ pub fn packed_run_sharing(format: WeightFormat) -> Result<PackedRunSharing, Kern
 /// block format's block bits over its values, a planar one's code width.
 pub fn packed_value_bits(format: WeightFormat) -> u32 {
     match format.descriptor().storage {
-        Storage::Blocks(layout) => (layout.bytes * 8).div_ceil(layout.values.max(1)) as u32,
-        Storage::Planar(layout) => layout
+        OperandStorage::Blocks(layout) => (layout.bytes * 8).div_ceil(layout.values.max(1)) as u32,
+        OperandStorage::Planar(layout) => layout
             .operands
             .iter()
             .find(|operand| operand.role == poot_quant::format::PlanarRole::Codes)
@@ -286,7 +286,7 @@ pub(super) fn emit_block_address(
 /// element; the row comes from `ids[r]`.
 fn row_gather(name: &str, format: WeightFormat) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
-    if let Storage::Planar(_) = descriptor.storage {
+    if let OperandStorage::Planar(_) = descriptor.storage {
         return Err(KernelGenError::UnsupportedDescriptor {
             format,
             reason: "planar RowGather (only Contraction is admitted for planar storage; \
@@ -379,7 +379,7 @@ fn contraction_gemv(
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
-    if let Storage::Planar(_) = descriptor.storage {
+    if let OperandStorage::Planar(_) = descriptor.storage {
         return contraction_gemv_planar(name, format, launch, epilogue, rows, conversions);
     }
     let plan = DecodePlan::of(&descriptor)?.on(conversions);
@@ -642,7 +642,7 @@ fn contraction_register_tiled(
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
     let (source_count, block_plan, planar_plan) = match descriptor.storage {
-        Storage::Planar(_) => {
+        OperandStorage::Planar(_) => {
             let plan = PlanarPlan::of(&descriptor)?.on(conversions);
             (plan.source_count(), None, Some(plan))
         }

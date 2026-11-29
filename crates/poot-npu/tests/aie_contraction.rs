@@ -326,7 +326,7 @@ fn a_one_tile_contraction_chains_and_a_tiled_one_is_a_region_of_its_own() {
         let bias = builder.constant("c", TensorType::f32(vec![m, n])).unwrap();
         let product = builder.matmul(x, w).unwrap();
         let out = builder
-            .binary(poot_graph_ir::BinOp::Mul, product, bias)
+            .binary(poot_graph_ir::ElementwiseBinOp::Mul, product, bias)
             .unwrap();
         let fixture = Fixture {
             name: "matmul then mul",

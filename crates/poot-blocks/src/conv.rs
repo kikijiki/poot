@@ -3,7 +3,7 @@
 use poot_graph_ir::error::Requirement;
 #[cfg(any(test, feature = "test-support"))]
 use poot_graph_ir::ops::last_axis;
-use poot_graph_ir::{BinOp, Builder, BuilderError, Traced};
+use poot_graph_ir::{Builder, BuilderError, ElementwiseBinOp, Traced};
 #[cfg(any(test, feature = "test-support"))]
 use poot_graph_ir::{RedOp, Scalar};
 
@@ -31,7 +31,7 @@ pub fn causal_conv1d_decode(
     // is unreliable, so transpose [B,K,C] -> [B,C,K], multiply by the (transposed) kernel, reduce axis 2.
     let window_t = b.transpose(window, vec![0, 2, 1])?; // [B, C, K]
     let wk = b.transpose(b.reshape(w, vec![1, k, c])?, vec![0, 2, 1])?; // [1, C, K], broadcasts over B
-    let weighted = b.binary(BinOp::Mul, wk, window_t)?; // [B, C, K]
+    let weighted = b.binary(ElementwiseBinOp::Mul, wk, window_t)?; // [B, C, K]
     let summed = b.reduce(RedOp::Sum, weighted, 2, true)?; // [B, C, 1]
     let out = b.reshape(summed, vec![batch, 1, c])?; // [B, 1, C]
     let new_cache = b.slice(window, 1, 1, k)?; // drop the oldest -> [B,K-1,C]
@@ -60,7 +60,7 @@ pub fn causal_conv1d_prefill(
         x
     } else {
         let first = b.slice(x, 1, 0, 1)?; // [B, 1, C]
-        let zero_slice = b.binary_scalar(BinOp::Mul, first, Scalar::F32(0.0))?; // [B, 1, C] zeros
+        let zero_slice = b.binary_scalar(ElementwiseBinOp::Mul, first, Scalar::F32(0.0))?; // [B, 1, C] zeros
         let zeros = b.broadcast(zero_slice, vec![batch, pad, c])?; // [B, pad, C]
         b.concat(1, &[zeros, x])?
     };
@@ -120,10 +120,10 @@ fn conv_taps(
         let off = j * dilation;
         let tap = b.slice(x_ext, 1, off, off + l)?; // [B, L, C] = x_ext[j*dilation ..][..L]
         let wj = b.reshape(b.slice(w, 0, j, j + 1)?, vec![1, 1, c])?; // [1, 1, C] = w[j, :]
-        let term = b.binary(BinOp::Mul, tap, wj)?; // broadcast wj over B and L
+        let term = b.binary(ElementwiseBinOp::Mul, tap, wj)?; // broadcast wj over B and L
         acc = Some(match acc {
             None => term,
-            Some(prev) => b.binary(BinOp::Add, prev, term)?,
+            Some(prev) => b.binary(ElementwiseBinOp::Add, prev, term)?,
         });
     }
     acc.ok_or(BuilderError::Requirement {

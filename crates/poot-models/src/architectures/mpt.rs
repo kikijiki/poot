@@ -47,14 +47,14 @@ use poot_quant::weights::WeightStore;
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightMap, WeightRole};
 
 use crate::components::attention::AttentionParams;
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::ffn::Gelu;
 use crate::components::norm::{NormKind, NormParams};
 use crate::components::rope::RopeParams;
 use crate::components::standard::{LayerParams, StackParams};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::GGUF_MPT;
-use crate::names::{FusedDims, FusedPart, NameRow, Presence, Source, family_weights_fused};
+use crate::names::{FusedDims, FusedPart, NameRow, Presence, TensorSource, family_weights_fused};
 use crate::registry::{ConfigSource, FamilyEntry, RawConfig};
 use poot_text::{ChatFormat, HermesToolCodec};
 use std::sync::Arc;
@@ -70,31 +70,32 @@ pub(crate) const FAMILY: FamilyKey = FamilyKey::new("mpt");
 
 pub(crate) const ENTRY: FamilyEntry = entry::<Mpt>();
 
-const WIDTH: Field = Field::new("d_model", "mpt.embedding_length");
-const HEADS: Field = Field::new("n_heads", "mpt.attention.head_count");
-const LAYERS: Field = Field::new("n_layers", "mpt.block_count");
-const MAX_POSITIONS: Field = Field::new("max_seq_len", "mpt.context_length");
-const EPS: Field = Field::new("layer_norm_epsilon", "mpt.attention.layer_norm_epsilon");
-const FFN: Field = Field::new("", "mpt.feed_forward_length");
-const EXPANSION_RATIO: Field = Field::hf("expansion_ratio");
-const KV_HEADS: Field = Field::new("attn_config.kv_n_heads", "mpt.attention.head_count_kv");
+const WIDTH: ConfigField = ConfigField::new("d_model", "mpt.embedding_length");
+const HEADS: ConfigField = ConfigField::new("n_heads", "mpt.attention.head_count");
+const LAYERS: ConfigField = ConfigField::new("n_layers", "mpt.block_count");
+const MAX_POSITIONS: ConfigField = ConfigField::new("max_seq_len", "mpt.context_length");
+const EPS: ConfigField = ConfigField::new("layer_norm_epsilon", "mpt.attention.layer_norm_epsilon");
+const FFN: ConfigField = ConfigField::new("", "mpt.feed_forward_length");
+const EXPANSION_RATIO: ConfigField = ConfigField::hf("expansion_ratio");
+const KV_HEADS: ConfigField =
+    ConfigField::new("attn_config.kv_n_heads", "mpt.attention.head_count_kv");
 
 /// MPT's rows in its HF names (`MPTForCausalLM`): a fused `Wqkv` (contiguous `q | k | v`), no
 /// biases, and a head tied to the embedding.
 const HF_ROWS: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("transformer.wte.weight"),
+        source: TensorSource::Tensor("transformer.wte.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("transformer.norm_f.weight"),
+        source: TensorSource::Tensor("transformer.norm_f.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("lm_head"),
+        source: TensorSource::Linear("lm_head"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     row_qkv(AttnRole::Q, FusedPart::Q),
@@ -112,7 +113,7 @@ const BLOCKS: &str = "transformer.blocks.";
 const fn row_linear(role: WeightRole, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: BLOCKS,
             stem,
         },
@@ -124,7 +125,7 @@ const fn row_linear(role: WeightRole, stem: &'static str) -> NameRow {
 const fn row_qkv(role: AttnRole, part: FusedPart) -> NameRow {
     NameRow {
         role: WeightRole::Attn(role),
-        source: Source::LayerFused {
+        source: TensorSource::LayerFused {
             prefix: BLOCKS,
             stem: ".attn.Wqkv",
             part,
@@ -136,7 +137,7 @@ const fn row_qkv(role: AttnRole, part: FusedPart) -> NameRow {
 const fn row_norm(role: NormRole, suffix: &'static str) -> NameRow {
     NameRow {
         role: WeightRole::Norm(role),
-        source: Source::LayerTensor {
+        source: TensorSource::LayerTensor {
             prefix: BLOCKS,
             suffix,
         },

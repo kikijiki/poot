@@ -4,7 +4,7 @@
 
 use poot_graph_ir::ops::SsdInputs;
 use poot_graph_ir::ops::repeat_kv;
-use poot_graph_ir::{BinOp, Builder, BuilderError, Scalar, Traced, UnOp};
+use poot_graph_ir::{Builder, BuilderError, ElementwiseBinOp, ElementwiseUnOp, Scalar, Traced};
 
 /// Gated linear-attention decode (card 038), the decode step of linear attention (Qwen3.5 /
 /// MiniMax-style recurrence): each head carries a fixed-size recurrent state matrix
@@ -34,8 +34,8 @@ pub fn gated_linear_attention_step(
     let v = repeat_kv(b, v, n_rep)?; // [1,Hq,1,D_v]
     let kt = b.transpose(k, vec![0, 1, 3, 2])?; // [1,Hq,D_k,1]
     let kv = b.matmul(kt, v)?; // outer product [1,Hq,D_k,D_v]
-    let s_gated = b.binary(BinOp::Mul, s_in, gate)?; // gate [1,Hq,D_k,1] broadcasts over D_v
-    let s_out = b.binary(BinOp::Add, s_gated, kv)?; // S_t = g_t*S + k^T v
+    let s_gated = b.binary(ElementwiseBinOp::Mul, s_in, gate)?; // gate [1,Hq,D_k,1] broadcasts over D_v
+    let s_out = b.binary(ElementwiseBinOp::Add, s_gated, kv)?; // S_t = g_t*S + k^T v
     let o = b.matmul(q, s_out)?; // q @ S_t -> [1,Hq,1,D_v]
     Ok((o, s_out))
 }
@@ -67,11 +67,14 @@ pub fn ssd_step(b: &Builder, inputs: SsdInputs) -> Result<(Traced, Traced), Buil
         d_skip,
         h_in,
     } = inputs;
-    let a_bar = b.unary(UnOp::Exp, b.binary(BinOp::Mul, delta, a_param)?)?; // exp(Delta * A) [1,Hq,1,1]
-    let b_bar = b.binary(BinOp::Mul, delta, b_in)?; // Delta * B [1,Hq,1,N]
+    let a_bar = b.unary(
+        ElementwiseUnOp::Exp,
+        b.binary(ElementwiseBinOp::Mul, delta, a_param)?,
+    )?; // exp(Delta * A) [1,Hq,1,1]
+    let b_bar = b.binary(ElementwiseBinOp::Mul, delta, b_in)?; // Delta * B [1,Hq,1,N]
     let (o, h_out) = gated_linear_attention_step(b, c_in, b_bar, x, 1, a_bar, h_in)?;
-    let skip = b.binary(BinOp::Mul, d_skip, x)?; // D * x [1,Hq,1,P]
-    let y = b.binary(BinOp::Add, o, skip)?;
+    let skip = b.binary(ElementwiseBinOp::Mul, d_skip, x)?; // D * x [1,Hq,1,P]
+    let y = b.binary(ElementwiseBinOp::Add, o, skip)?;
     Ok((y, h_out))
 }
 
@@ -112,23 +115,27 @@ pub fn delta_rule_step(
 ) -> Result<(Traced, Traced), BuilderError> {
     let d = b.aval(q)?.shape[3];
     // 1. Scale query by 1/sqrt(D).
-    let q_scaled = b.binary_scalar(BinOp::Mul, q, Scalar::F32(1.0 / (d as f32).sqrt()))?; // [1,H,1,D]
+    let q_scaled = b.binary_scalar(
+        ElementwiseBinOp::Mul,
+        q,
+        Scalar::F32(1.0 / (d as f32).sqrt()),
+    )?; // [1,H,1,D]
     // 2. Per-head scalar decay = exp(g); g is negative in the model so decay is in (0,1).
-    let decay = b.unary(UnOp::Exp, g)?; // [1,H,1,1]
+    let decay = b.unary(ElementwiseUnOp::Exp, g)?; // [1,H,1,1]
     // 3. Forget: decay the whole D x D state. decay [1,H,1,1] broadcasts over [1,H,D,D].
-    let s_decayed = b.binary(BinOp::Mul, s_in, decay)?; // [1,H,D,D]
+    let s_decayed = b.binary(ElementwiseBinOp::Mul, s_in, decay)?; // [1,H,D,D]
     // 4. kv = k @ S  (equivalent to S^T k, treating k as a 1-row matrix).
     //    [1,H,1,D] @ [1,H,D,D] = [1,H,1,D].
     let kv = b.matmul(k, s_decayed)?; // [1,H,1,D]
     // 5. Delta-rule correction: beta * (v - S^T k).
-    let residual = b.binary(BinOp::Sub, v, kv)?; // [1,H,1,D]
-    let delta = b.binary(BinOp::Mul, beta, residual)?; // [1,H,1,D]
+    let residual = b.binary(ElementwiseBinOp::Sub, v, kv)?; // [1,H,1,D]
+    let delta = b.binary(ElementwiseBinOp::Mul, beta, residual)?; // [1,H,1,D]
     // 6. Rank-1 outer-product update outer(k, delta) = k^col @ delta^row.
     //    k_col = transpose(k, [0,1,3,2]) = [1,H,D,1]; outer = [1,H,D,1] @ [1,H,1,D] = [1,H,D,D].
     let k_col = b.transpose(k, vec![0, 1, 3, 2])?; // [1,H,D,1]
     let outer = b.matmul(k_col, delta)?; // [1,H,D,D]
     // 7. New state.
-    let s_out = b.binary(BinOp::Add, s_decayed, outer)?; // [1,H,D,D]
+    let s_out = b.binary(ElementwiseBinOp::Add, s_decayed, outer)?; // [1,H,D,D]
     // 8. Output: q_scaled @ S_new  (equivalent to S_new^T q, since q @ S = S^T q as a vector).
     let o = b.matmul(q_scaled, s_out)?; // [1,H,1,D]
     Ok((o, s_out))

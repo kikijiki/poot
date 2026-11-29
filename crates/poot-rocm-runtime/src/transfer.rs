@@ -825,7 +825,7 @@ impl RocmContext {
                 }
                 // A lost device never advances the read index: fail at once, with what it reported.
                 if let Some(fault) = self.timeouts.fault() {
-                    return Err(RocmError::DeviceLost(fault));
+                    return Err(self.device_lost(fault));
                 }
                 // Wall-clock guard, checked only once the spin has stalled, so the hot path pays nothing. Fails
                 // fast on a hung dispatch instead of spinning forever at 99% CPU.

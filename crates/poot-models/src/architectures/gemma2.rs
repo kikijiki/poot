@@ -12,7 +12,7 @@ use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
 use crate::components::attention::AttentionParams;
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::norm::{NormKind, NormParams};
 use crate::components::standard::{LayerParams, NormPlacement, ParamError, StackParams};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
@@ -43,11 +43,13 @@ const SPEC: DenseSpec = DenseSpec {
     eos: Some(1),
 };
 
-const WINDOW: Field = Field::new("sliding_window", "gemma2.attention.sliding_window");
-const ATTN_CAP: Field = Field::new("attn_logit_softcapping", "gemma2.attn_logit_softcapping");
-const FINAL_CAP: Field = Field::new("final_logit_softcapping", "gemma2.final_logit_softcapping");
-const QUERY_SCALAR: Field = Field::hf("query_pre_attn_scalar");
-const TIED: Field = Field::hf("tie_word_embeddings");
+const WINDOW: ConfigField = ConfigField::new("sliding_window", "gemma2.attention.sliding_window");
+const ATTN_CAP: ConfigField =
+    ConfigField::new("attn_logit_softcapping", "gemma2.attn_logit_softcapping");
+const FINAL_CAP: ConfigField =
+    ConfigField::new("final_logit_softcapping", "gemma2.final_logit_softcapping");
+const QUERY_SCALAR: ConfigField = ConfigField::hf("query_pre_attn_scalar");
+const TIED: ConfigField = ConfigField::hf("tie_word_embeddings");
 /// `Gemma2Config`'s defaults for what a config omits (an explicit `null` is no softcap).
 const HF_DEFAULT_ATTN_CAP: f32 = 50.0;
 const HF_DEFAULT_FINAL_CAP: f32 = 30.0;
@@ -59,7 +61,11 @@ const GGUF_27B_LAYERS: usize = 46;
 
 /// A softcap: a config that omits the key takes `default` (HF only), an explicit `null` or a
 /// GGUF without the key has none.
-fn softcap_of(fields: &Fields<'_>, field: Field, default: f32) -> Result<Option<f32>, ModelError> {
+fn softcap_of(
+    fields: &Fields<'_>,
+    field: ConfigField,
+    default: f32,
+) -> Result<Option<f32>, ModelError> {
     if let RawConfig::HfJson { config, .. } = fields.raw() {
         match config.get(field.hf) {
             None => return Ok(Some(default)),

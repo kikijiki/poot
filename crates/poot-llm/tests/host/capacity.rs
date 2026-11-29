@@ -9,14 +9,14 @@ use std::collections::{BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
-use poot_executor::{Device, Dispatch, Engine};
-use poot_graph_ir::{BinOp, Graph, StateRole, TensorType};
+use poot_executor::{Device, DeviceDispatch, Engine};
+use poot_graph_ir::{ElementwiseBinOp, Graph, StateRole, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId};
 use poot_llm::driver::capacity::Planner;
 use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
-    Driver, DriverOptions, Head, Layout, ModelHandle, PoolShape, PreparedSetLimits, ServingShapes,
-    Warm,
+    AdmittedKvLayout, Driver, DriverOptions, EntrySuffix, ModelHandle, PoolShape,
+    PreparedSetLimits, ServingShapes, Warm,
 };
 use poot_models::components::standard::{Step, decoder_program};
 use poot_models::io::{ModelSchema, ProgramId, ProgramSpec, StateSpec};
@@ -106,7 +106,7 @@ impl Model for Tiny {
             DType::F32,
         )?;
         let pos = b.cast(b.slice(step.pos(), 1, first, n)?, DType::F32)?;
-        let seed = b.binary(BinOp::Add, token, pos)?;
+        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
         let (dims, role) = match (self.variant, shape.kv) {
             (Variant::Dense, KvLayout::Paged { pool_slots, .. }) => {
                 (vec![pool_slots.get(), 4], StateRole::Positional { axis: 0 })
@@ -124,7 +124,7 @@ impl Model for Tiny {
         let state = b.state_input("toy.state", TensorType::f32(dims.clone()), role)?;
         // The state folds the last position's value; one row, so the folded scalar reshapes to ones.
         let last = b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             b.cast(
                 b.slice(
                     b.guard_index_bounds(step.tokens(), VOCAB)
@@ -139,7 +139,7 @@ impl Model for Tiny {
             b.cast(b.slice(step.pos(), 1, n - 1, n)?, DType::F32)?,
         )?;
         let spread = b.broadcast(b.reshape(last, vec![1; dims.len()])?, dims)?;
-        step.carry(state, b.binary(BinOp::Add, state, spread)?);
+        step.carry(state, b.binary(ElementwiseBinOp::Add, state, spread)?);
         let logits = b.broadcast(b.reshape(seed, vec![rows, out, 1])?, vec![rows, out, VOCAB])?;
         Ok(step.finish(b, logits)?)
     }
@@ -307,7 +307,7 @@ impl Device for CountingDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -362,11 +362,11 @@ fn options(capacity: usize) -> DriverOptions {
     }
 }
 
-fn shapes(layout: Layout) -> ServingShapes<'static> {
+fn shapes(layout: AdmittedKvLayout) -> ServingShapes<'static> {
     ServingShapes {
         layout,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY, Head::Logits],
+        heads: &[EntrySuffix::GREEDY, EntrySuffix::Logits],
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
@@ -385,7 +385,7 @@ type SizeLaw = fn(usize) -> u64;
 fn planned_and_live(
     handle: &Arc<ModelHandle>,
     capacity: usize,
-    layout: Layout,
+    layout: AdmittedKvLayout,
 ) -> (RoleBytes, RoleBytes) {
     let device = CountingDevice {
         memory: MemoryCounters::new(),
@@ -441,7 +441,7 @@ fn planned_role_bytes_equal_live_role_bytes_for_each_state_shape() {
         let (_dir, handle) = checkpoint(variant);
         let handle = Arc::new(handle);
         for capacity in [4, 8, 64] {
-            let (planned, live) = planned_and_live(&handle, capacity, Layout::Contiguous);
+            let (planned, live) = planned_and_live(&handle, capacity, AdmittedKvLayout::Contiguous);
             let live: Vec<_> = live
                 .into_iter()
                 .filter(|&(role, _)| role != BufferRole::Staging)
@@ -465,7 +465,7 @@ fn a_paged_pool_plans_by_its_blocks() {
     let (_dir, handle) = checkpoint(Variant::Dense);
     let handle = Arc::new(handle);
     for blocks in [2usize, 5] {
-        let layout = Layout::Paged(PoolShape {
+        let layout = AdmittedKvLayout::Paged(PoolShape {
             blocks: nz(blocks),
             max_seqs: NonZeroUsize::MIN,
         });
@@ -525,7 +525,7 @@ fn the_prefill_chunk_is_the_largest_that_fits_the_device() {
             ..options(64)
         };
         let planned = planner
-            .plan(options, &shapes(Layout::Contiguous), &[])
+            .plan(options, &shapes(AdmittedKvLayout::Contiguous), &[])
             .unwrap();
         planned.footprint.device_bytes(DeviceId(0)).unwrap()
     };
@@ -542,7 +542,7 @@ fn the_prefill_chunk_is_the_largest_that_fits_the_device() {
             poot_graph_plan::DeviceOptions::none_for(&executor.target_set()),
             || Observation::of(&executor),
             &options(64),
-            &shapes(Layout::Contiguous),
+            &shapes(AdmittedKvLayout::Contiguous),
             &candidates,
         );
         let held = executor.device_memory().iter().all(|memory| {

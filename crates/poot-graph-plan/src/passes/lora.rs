@@ -24,8 +24,8 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use poot_graph_ir::builder::Resumed;
-use poot_graph_ir::graph::{Eqn, Graph, Operand, Storage, ValueId, ValueMeta};
-use poot_graph_ir::op::{BinOp, OpKind};
+use poot_graph_ir::graph::{Atom, Eqn, Graph, Storage, ValueId, ValueMeta};
+use poot_graph_ir::op::{ElementwiseBinOp, OpKind};
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{Builder, IndexRange, OwnedSlot, Slot, ValueTable, WeightRef};
 use poot_tensor::DType;
@@ -63,7 +63,7 @@ pub struct LoraPlan {
 
 /// Why [`apply_lora`] refused a graph.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum LoraError {
+pub enum LoraPassError {
     /// The plan names a projection no contraction of the graph reads: an adapter for it would be
     /// silently ignored.
     #[error("the graph has no {0:?} projection for the adapters to correct")]
@@ -111,13 +111,13 @@ pub enum LoraError {
     Build(Box<poot_graph_ir::BuilderError>),
 }
 
-impl From<poot_graph_ir::BuilderError> for LoraError {
+impl From<poot_graph_ir::BuilderError> for LoraPassError {
     fn from(error: poot_graph_ir::BuilderError) -> Self {
         Self::Build(Box::new(error))
     }
 }
 
-impl From<poot_graph_ir::EditError> for LoraError {
+impl From<poot_graph_ir::EditError> for LoraPassError {
     fn from(error: poot_graph_ir::EditError) -> Self {
         Self::Edit(Box::new(error))
     }
@@ -139,17 +139,17 @@ pub(crate) fn apply_lora(
     g: &Graph,
     plan: &LoraPlan,
     budget: &GraphBudget,
-) -> Result<Graph, LoraError> {
+) -> Result<Graph, LoraPassError> {
     if plan.projections.is_empty() {
-        return Err(LoraError::NoTargets);
+        return Err(LoraPassError::NoTargets);
     }
     if !matches!(plan.factor_dtype, DType::F32 | DType::F16 | DType::BF16) {
-        return Err(LoraError::FactorDtype(plan.factor_dtype));
+        return Err(LoraPassError::FactorDtype(plan.factor_dtype));
     }
     let sites = sites(g, plan);
     for &target in &plan.projections {
         if !sites.iter().any(|site| site.target == target) {
-            return Err(LoraError::NoProjection(target));
+            return Err(LoraPassError::NoProjection(target));
         }
     }
     let rows = plan.rows.get();
@@ -158,14 +158,14 @@ pub(crate) fn apply_lora(
     for site in &sites {
         let x = g.aval(site.x);
         if x.dtype != DType::F32 {
-            return Err(LoraError::Activation {
+            return Err(LoraPassError::Activation {
                 weight: site.weight.clone(),
                 dtype: x.dtype,
             });
         }
         let elements: usize = x.shape[..x.shape.len() - 1].iter().product();
         if !elements.is_multiple_of(rows) {
-            return Err(LoraError::Rows {
+            return Err(LoraPassError::Rows {
                 weight: site.weight.clone(),
                 elements,
                 rows,
@@ -181,7 +181,7 @@ pub(crate) fn apply_lora(
     // The adapter index selects one of `stack` entries; the binder checks every word against the range, so
     // the `IndexedMatMul`s below are proven to read inside the stack (`compile` requires it).
     let entries =
-        IndexRange::below(stack).ok_or(LoraError::StackNotIndexable { entries: stack })?;
+        IndexRange::below(stack).ok_or(LoraPassError::StackNotIndexable { entries: stack })?;
     let idx = b
         .slot_ranged(
             Slot::Owned(LORA_IDX),
@@ -308,7 +308,7 @@ pub(crate) fn apply_lora(
         let xab = emitter.val(OpKind::indexed_matmul(), vec![xa, bb, per_token])?;
         let row_scale = emitter.val(OpKind::Gather { axis: 0 }, vec![scale, per_token])?;
         let scale_col = emitter.val(OpKind::Reshape { shape: vec![m, 1] }, vec![row_scale])?;
-        let scaled = emitter.val(OpKind::Binary(BinOp::Mul), vec![xab, scale_col])?;
+        let scaled = emitter.val(OpKind::Binary(ElementwiseBinOp::Mul), vec![xab, scale_col])?;
         let correction = emitter.val(
             OpKind::Reshape {
                 shape: base_meta.aval.shape.clone(),
@@ -319,8 +319,8 @@ pub(crate) fn apply_lora(
             STAGE,
             &mut emitter.eqns,
             Eqn {
-                op: OpKind::Binary(BinOp::Add),
-                inputs: vec![Operand::Value(base), Operand::Value(correction)],
+                op: OpKind::Binary(ElementwiseBinOp::Add),
+                inputs: vec![Atom::Value(base), Atom::Value(correction)],
                 out: y,
                 layer,
             },
@@ -343,7 +343,7 @@ fn sites(g: &Graph, plan: &LoraPlan) -> Vec<Site> {
     }
     let mut found = Vec::new();
     for (e, eqn) in g.eqns().iter().enumerate() {
-        let (true, [Operand::Value(x), Operand::Value(w)]) =
+        let (true, [Atom::Value(x), Atom::Value(w)]) =
             (eqn.op.is_plain_matmul(), eqn.inputs.as_slice())
         else {
             continue;
@@ -387,7 +387,7 @@ fn weight_id(
             inputs,
             ..
         }) if perm.as_slice() == [1, 0] => match inputs.as_slice() {
-            [Operand::Value(inner)] => *inner,
+            [Atom::Value(inner)] => *inner,
             _ => return None,
         },
         _ => operand,
@@ -399,7 +399,7 @@ fn weight_id(
             inputs,
             ..
         }) => match inputs.first() {
-            Some(&Operand::Value(source)) => source,
+            Some(&Atom::Value(source)) => source,
             _ => return None,
         },
         Some(_) => return None,
@@ -435,7 +435,7 @@ impl Emitter<'_> {
             &mut self.eqns,
             Eqn {
                 op,
-                inputs: inputs.into_iter().map(Operand::Value).collect(),
+                inputs: inputs.into_iter().map(Atom::Value).collect(),
                 out,
                 layer: self.layer,
             },
@@ -496,7 +496,7 @@ mod tests {
         with_plan.lora = Some(wanted.clone());
         match compile(&g, &target(), &with_plan) {
             Err(CompileError::Lora(error)) => {
-                assert_eq!(*error, LoraError::NoProjection(LoraTarget::FfnDown));
+                assert_eq!(*error, LoraPassError::NoProjection(LoraTarget::FfnDown));
             }
             other => panic!(
                 "expected NoProjection(FfnDown), got {:?}",
@@ -528,7 +528,7 @@ mod tests {
         let g = b.finish(y).unwrap();
         assert_eq!(
             refused(&g, q_plan(ROWS, vec![LoraTarget::AttnQ])),
-            LoraError::NoProjection(LoraTarget::AttnQ)
+            LoraPassError::NoProjection(LoraTarget::AttnQ)
         );
     }
 
@@ -565,7 +565,7 @@ mod tests {
         }
     }
 
-    fn refused(g: &Graph, plan: LoraPlan) -> LoraError {
+    fn refused(g: &Graph, plan: LoraPlan) -> LoraPassError {
         let mut with_plan = options();
         with_plan.lora = Some(plan);
         match compile(g, &target(), &with_plan) {
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn a_plan_with_no_projection_is_a_typed_compile_refusal() {
         let g = q_graph(2, DType::F32);
-        assert_eq!(refused(&g, q_plan(2, Vec::new())), LoraError::NoTargets);
+        assert_eq!(refused(&g, q_plan(2, Vec::new())), LoraPassError::NoTargets);
         let mut with_plan = options();
         with_plan.lora = Some(q_plan(2, vec![LoraTarget::AttnQ]));
         compile(&g, &target(), &with_plan).expect("a plan naming a present projection compiles");
@@ -592,7 +592,7 @@ mod tests {
         let error = refused(&q_graph(2, DType::BF16), q_plan(2, vec![LoraTarget::AttnQ]));
         assert_eq!(
             error,
-            LoraError::Activation {
+            LoraPassError::Activation {
                 weight: "w.l0.attn.q".to_string(),
                 dtype: DType::BF16
             }
@@ -605,7 +605,7 @@ mod tests {
         let error = refused(&q_graph(3, DType::F32), q_plan(2, vec![LoraTarget::AttnQ]));
         assert_eq!(
             error,
-            LoraError::Rows {
+            LoraPassError::Rows {
                 weight: "w.l0.attn.q".to_string(),
                 elements: 3,
                 rows: 2
@@ -648,7 +648,7 @@ mod tests {
                 .iter()
                 .filter(|eqn| {
                     matches!(eqn.op, OpKind::Cast { to: DType::F32 })
-                        && matches!(eqn.inputs.as_slice(), [Operand::Value(input)]
+                        && matches!(eqn.inputs.as_slice(), [Atom::Value(input)]
                             if consts.iter().any(|(id, _)| id == input))
                 })
                 .count();
@@ -676,7 +676,7 @@ mod tests {
         plan.factor_dtype = DType::I32;
         assert_eq!(
             refused(&q_graph(2, DType::F32), plan),
-            LoraError::FactorDtype(DType::I32)
+            LoraPassError::FactorDtype(DType::I32)
         );
     }
 }

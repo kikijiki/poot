@@ -21,13 +21,14 @@
 //! (column-parallel) and of O and down on `in` (row-parallel); embedding, head and norms are replicated.
 //! Propagation is a closed rule set: pointwise ops, reductions, broadcast, transposes, reshapes that
 //! keep the split axis a leading factor of one output axis (`Hq*D -> [Hq, D]`), slices and
-//! concatenations off the split axis, row gathers, batched matmul on the head axis, the indexed matmul
-//! of an adapter stack, and cache writes (a slice update, or the paged pool's scatter by slot map, which
-//! divides by KV heads so each rank's pool holds its own heads). A contraction over a split axis yields
-//! `Partial`; a partial is added to partials and scaled by whole values without a collective, and is
-//! reduced (`AllReduce(Sum)`) at its first consumer that is not linear in it, so a LoRA correction and
-//! its base projection share one reduction. Any other op that reads a split value is
+//! concatenations off the split axis, row gathers, batched matmul on the head axis, and cache writes (a
+//! slice update, or the paged pool's scatter by slot map, which divides by KV heads so each rank's pool
+//! holds its own heads). A contraction over a split axis yields `Partial`; a partial is added to
+//! partials and scaled by whole values without a collective, and is reduced (`AllReduce(Sum)`) at its
+//! first consumer that is not linear in it. Any other op that reads a split value is
 //! [`ShardError::Unpropagatable`]: a typed refusal, never a guess.
+//!
+//! Adapters have no sharding rule: a graph that reads adapter factors is [`ShardError::NoRule`].
 //!
 //! # Lowering to ranks
 //!
@@ -50,20 +51,18 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use poot_graph_ir::analysis::NumericsProperty;
-use poot_graph_ir::graph::{Eqn, Graph, LayerIndex, Operand, StateRole, Storage, ValueId};
-use poot_graph_ir::op::{BinOp, OpKind, RedOp, UnOp};
+use poot_graph_ir::graph::{Atom, Eqn, Graph, LayerIndex, StateRole, Storage, ValueId};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_graph_ir::{PackedSourceName, TensorType, ValueMeta, ValueTable, packed_source_type};
-use poot_quant::format::Storage as FormatStorage;
+use poot_quant::format::OperandStorage;
 use poot_quant::{PackedWeight, SourceRole};
-use poot_weights::{
-    AttnRole, FfnRole, HandleFormat, LoraRole, LoraTarget, WeightId, WeightMap, WeightRole,
-};
+use poot_weights::{AttnRole, FfnRole, HandleFormat, WeightId, WeightMap, WeightRole};
 
 /// How the weights of a model are divided over the ranks of a tensor-parallel group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShardRule {
-    /// The one family-neutral rule: column-parallel Q/K/V/gate/up (and their biases and adapter `B`
-    /// factors), row-parallel O/down (and their adapter `A` factors), everything else replicated.
+    /// The one family-neutral rule: column-parallel Q/K/V/gate/up (and their biases), row-parallel
+    /// O/down, embedding, head and norms replicated.
     Megatron,
 }
 
@@ -218,17 +217,6 @@ enum Share {
 /// How `rule` divides a weight of `role`.
 fn weight_share(rule: ShardRule, role: WeightRole) -> Share {
     let ShardRule::Megatron = rule;
-    let column_parallel = |target: LoraTarget| {
-        matches!(
-            target,
-            LoraTarget::AttnQ
-                | LoraTarget::AttnK
-                | LoraTarget::AttnV
-                | LoraTarget::FfnGate
-                | LoraTarget::FfnUp
-        )
-    };
-    let axis_if = |cut: bool, axis: usize| if cut { Share::Axis(axis) } else { Share::Whole };
     match role {
         WeightRole::Attn(AttnRole::Q | AttnRole::K | AttnRole::V) => Share::Axis(0),
         WeightRole::Attn(AttnRole::QBias | AttnRole::KBias | AttnRole::VBias) => Share::Axis(0),
@@ -243,11 +231,6 @@ fn weight_share(rule: ShardRule, role: WeightRole) -> Share {
         | WeightRole::FinalNorm
         | WeightRole::FinalNormBias
         | WeightRole::Norm(_) => Share::Whole,
-        // Stacked `[adapters, in, r]` / `[adapters, r, out]` factors of the `x @ W` orientation: the
-        // factor that touches the split side of its projection is cut, the other is whole.
-        WeightRole::Lora(LoraRole::A(target)) => axis_if(!column_parallel(target), 1),
-        WeightRole::Lora(LoraRole::B(target)) => axis_if(column_parallel(target), 2),
-        WeightRole::Lora(LoraRole::Scale) => Share::Whole,
         _ => Share::NoRule,
     }
 }
@@ -307,7 +290,7 @@ struct Sharder<'a> {
     index: usize,
 }
 
-type Rewrite = Result<(OpKind, Vec<Operand>, Layout), ShardError>;
+type Rewrite = Result<(OpKind, Vec<Atom>, Layout), ShardError>;
 
 impl<'a> Sharder<'a> {
     fn new(
@@ -473,7 +456,7 @@ impl<'a> Sharder<'a> {
                     shape: weight.shape(),
                     axis,
                 };
-                let FormatStorage::Blocks(_) = weight.format().descriptor().storage else {
+                let OperandStorage::Blocks(_) = weight.format().descriptor().storage else {
                     return Err(illegal());
                 };
                 // A share that is not whole blocks is not a packed weight of that format.
@@ -494,17 +477,17 @@ impl<'a> Sharder<'a> {
         Ok(())
     }
 
-    fn operand_layout(&self, operand: Operand) -> Layout {
+    fn operand_layout(&self, operand: Atom) -> Layout {
         match operand {
-            Operand::Value(value) => self.layout[value],
-            Operand::Lit(_) => Layout::Whole,
+            Atom::Value(value) => self.layout[value],
+            Atom::Lit(_) => Layout::Whole,
         }
     }
 
-    fn operand_shape(&self, operand: Operand) -> Vec<usize> {
+    fn operand_shape(&self, operand: Atom) -> Vec<usize> {
         match operand {
-            Operand::Value(value) => self.values[value].aval.shape.clone(),
-            Operand::Lit(_) => Vec::new(),
+            Atom::Value(value) => self.values[value].aval.shape.clone(),
+            Atom::Lit(_) => Vec::new(),
         }
     }
 
@@ -546,7 +529,7 @@ impl<'a> Sharder<'a> {
                 op: RedOp::Sum,
                 axis,
             },
-            inputs: vec![Operand::Value(value)],
+            inputs: vec![Atom::Value(value)],
             out,
             layer: self.layer,
         });
@@ -568,7 +551,7 @@ impl<'a> Sharder<'a> {
                 axis,
                 world: self.world_n,
             },
-            inputs: vec![Operand::Value(value)],
+            inputs: vec![Atom::Value(value)],
             out,
             layer: self.layer,
         });
@@ -578,11 +561,11 @@ impl<'a> Sharder<'a> {
     }
 
     /// `operand` as a value every rank holds whole: a partial is reduced, a split value gathered.
-    fn whole(&mut self, operand: Operand) -> Operand {
-        let Operand::Value(value) = operand else {
+    fn whole(&mut self, operand: Atom) -> Atom {
+        let Atom::Value(value) = operand else {
             return operand;
         };
-        Operand::Value(match self.layout[value] {
+        Atom::Value(match self.layout[value] {
             Layout::Partial => self.all_reduce(value),
             Layout::Split(axis) => self.all_gather(value, axis),
             Layout::Whole | Layout::Undecided => value,
@@ -590,7 +573,7 @@ impl<'a> Sharder<'a> {
     }
 
     /// `operand` with partial sums reduced, other layouts kept.
-    fn settled(&mut self, operand: Operand) -> Operand {
+    fn settled(&mut self, operand: Atom) -> Atom {
         match self.operand_layout(operand) {
             Layout::Partial => self.whole(operand),
             _ => operand,
@@ -601,12 +584,12 @@ impl<'a> Sharder<'a> {
         use OpKind as K;
         let inputs = eqn.inputs.clone();
         match &eqn.op {
-            K::Unary(op) => self.pointwise(eqn, inputs, matches!(op, UnOp::Neg)),
+            K::Unary(op) => self.pointwise(eqn, inputs, matches!(op, ElementwiseUnOp::Neg)),
             K::Binary(op) => {
                 let linear = match op {
-                    BinOp::Add | BinOp::Sub => Linear::Additive,
-                    BinOp::Mul => Linear::Scaled,
-                    BinOp::Div => Linear::Divided,
+                    ElementwiseBinOp::Add | ElementwiseBinOp::Sub => Linear::Additive,
+                    ElementwiseBinOp::Mul => Linear::Scaled,
+                    ElementwiseBinOp::Div => Linear::Divided,
                     _ => Linear::None,
                 };
                 self.binary(eqn, inputs, linear)
@@ -632,7 +615,6 @@ impl<'a> Sharder<'a> {
             K::Iota { .. } => Ok((eqn.op.clone(), inputs, Layout::Whole)),
             K::Gather { axis } => self.gather(eqn, inputs, *axis),
             K::MatMul { .. } => self.matmul(eqn, inputs),
-            K::IndexedMatMul { .. } => self.indexed_matmul(eqn, inputs),
             K::DynamicUpdateSlice { axis } => self.update_slice(eqn, inputs, *axis),
             K::ScatterUpdate => self.scatter_update(eqn, inputs),
             K::PackedDequant { descriptor } => self.packed_dequant(eqn, inputs, *descriptor),
@@ -643,8 +625,8 @@ impl<'a> Sharder<'a> {
 
     /// An op with no sharding rule of its own: it runs replicated when every operand is whole (partials
     /// reduced first), and is otherwise unpropagatable.
-    fn replicated(&mut self, eqn: &Eqn, inputs: Vec<Operand>) -> Rewrite {
-        let inputs: Vec<Operand> = inputs
+    fn replicated(&mut self, eqn: &Eqn, inputs: Vec<Atom>) -> Rewrite {
+        let inputs: Vec<Atom> = inputs
             .into_iter()
             .map(|operand| self.settled(operand))
             .collect();
@@ -659,7 +641,7 @@ impl<'a> Sharder<'a> {
     }
 
     /// One-operand-class pointwise op (`linear` is whether it commutes with a sum over ranks).
-    fn pointwise(&mut self, eqn: &Eqn, inputs: Vec<Operand>, linear: bool) -> Rewrite {
+    fn pointwise(&mut self, eqn: &Eqn, inputs: Vec<Atom>, linear: bool) -> Rewrite {
         let mut inputs = inputs;
         if !(linear && inputs.len() == 1) {
             for operand in &mut inputs {
@@ -669,7 +651,7 @@ impl<'a> Sharder<'a> {
         self.align(eqn, inputs)
     }
 
-    fn binary(&mut self, eqn: &Eqn, mut inputs: Vec<Operand>, linear: Linear) -> Rewrite {
+    fn binary(&mut self, eqn: &Eqn, mut inputs: Vec<Atom>, linear: Linear) -> Rewrite {
         let layouts: Vec<Layout> = inputs.iter().map(|&o| self.operand_layout(o)).collect();
         let partial = |i: usize| layouts[i] == Layout::Partial;
         let whole = |i: usize| layouts[i] == Layout::Whole;
@@ -693,7 +675,7 @@ impl<'a> Sharder<'a> {
 
     /// Pointwise broadcasting: every split operand splits the output on one axis and every other
     /// operand is broadcast along it.
-    fn align(&mut self, eqn: &Eqn, inputs: Vec<Operand>) -> Rewrite {
+    fn align(&mut self, eqn: &Eqn, inputs: Vec<Atom>) -> Rewrite {
         let layouts: Vec<Layout> = inputs.iter().map(|&o| self.operand_layout(o)).collect();
         if layouts.contains(&Layout::Undecided) {
             return Err(self.refuse(eqn, 0));
@@ -733,7 +715,7 @@ impl<'a> Sharder<'a> {
     fn reduce(
         &mut self,
         eqn: &Eqn,
-        inputs: Vec<Operand>,
+        inputs: Vec<Atom>,
         op: RedOp,
         axis: usize,
         keepdim: bool,
@@ -767,7 +749,7 @@ impl<'a> Sharder<'a> {
         }
     }
 
-    fn broadcast(&mut self, eqn: &Eqn, inputs: Vec<Operand>, target: &[usize]) -> Rewrite {
+    fn broadcast(&mut self, eqn: &Eqn, inputs: Vec<Atom>, target: &[usize]) -> Rewrite {
         let layout = self.operand_layout(inputs[0]);
         let Layout::Split(axis) = layout else {
             if layout == Layout::Undecided {
@@ -786,7 +768,7 @@ impl<'a> Sharder<'a> {
         Ok((OpKind::Broadcast { shape }, inputs, Layout::Split(out_axis)))
     }
 
-    fn reshape(&mut self, eqn: &Eqn, inputs: Vec<Operand>, target: &[usize]) -> Rewrite {
+    fn reshape(&mut self, eqn: &Eqn, inputs: Vec<Atom>, target: &[usize]) -> Rewrite {
         let layout = self.operand_layout(inputs[0]);
         let Layout::Split(axis) = layout else {
             if layout == Layout::Undecided {
@@ -829,8 +811,8 @@ impl<'a> Sharder<'a> {
         Err(self.refuse(eqn, axis))
     }
 
-    fn concat(&mut self, eqn: &Eqn, inputs: Vec<Operand>, axis: usize) -> Rewrite {
-        let mut inputs: Vec<Operand> = inputs;
+    fn concat(&mut self, eqn: &Eqn, inputs: Vec<Atom>, axis: usize) -> Rewrite {
+        let mut inputs: Vec<Atom> = inputs;
         let layouts: Vec<Layout> = inputs.iter().map(|&o| self.operand_layout(o)).collect();
         if layouts.iter().all(|l| *l == Layout::Partial) {
             return Ok((eqn.op.clone(), inputs, Layout::Partial));
@@ -849,8 +831,8 @@ impl<'a> Sharder<'a> {
         Ok((eqn.op.clone(), inputs, first))
     }
 
-    fn gather(&mut self, eqn: &Eqn, inputs: Vec<Operand>, axis: usize) -> Rewrite {
-        let inputs: Vec<Operand> = inputs.into_iter().map(|o| self.settled(o)).collect();
+    fn gather(&mut self, eqn: &Eqn, inputs: Vec<Atom>, axis: usize) -> Rewrite {
+        let inputs: Vec<Atom> = inputs.into_iter().map(|o| self.settled(o)).collect();
         let (data, index) = (
             self.operand_layout(inputs[0]),
             self.operand_layout(inputs[1]),
@@ -868,7 +850,7 @@ impl<'a> Sharder<'a> {
         Ok((eqn.op.clone(), inputs, layout))
     }
 
-    fn matmul(&mut self, eqn: &Eqn, inputs: Vec<Operand>) -> Rewrite {
+    fn matmul(&mut self, eqn: &Eqn, inputs: Vec<Atom>) -> Rewrite {
         let (a, b) = (inputs[0], inputs[1]);
         let (la, lb) = (self.operand_layout(a), self.operand_layout(b));
         let (sa, sb) = (self.operand_shape(a), self.operand_shape(b));
@@ -916,28 +898,12 @@ impl<'a> Sharder<'a> {
         Ok((eqn.op.clone(), inputs, layout))
     }
 
-    fn indexed_matmul(&mut self, eqn: &Eqn, inputs: Vec<Operand>) -> Rewrite {
-        let index = self.settled(inputs[2]);
-        if self.operand_layout(index) != Layout::Whole {
-            return Err(self.refuse(eqn, 0));
-        }
-        let (x, w) = (inputs[0], inputs[1]);
-        let layout = match (self.operand_layout(x), self.operand_layout(w)) {
-            (Layout::Whole, Layout::Whole) => Layout::Whole,
-            (Layout::Whole, Layout::Split(2)) => Layout::Split(1),
-            (Layout::Split(1), Layout::Split(1)) => Layout::Partial,
-            (Layout::Partial, Layout::Whole) => Layout::Partial,
-            (lx, lw) => return Err(self.refuse(eqn, Self::first_axis(&[lx, lw]))),
-        };
-        Ok((eqn.op.clone(), vec![x, w, index], layout))
-    }
-
     /// The cache an undecided `operand` derives from takes the layout of what is written into it; two
     /// writes with different layouts are a refusal.
-    fn decide_cache(&mut self, operand: Operand, decided: Layout) -> Result<(), ShardError> {
+    fn decide_cache(&mut self, operand: Atom, decided: Layout) -> Result<(), ShardError> {
         let root = match operand {
-            Operand::Value(value) => self.origin[&value],
-            Operand::Lit(_) => unreachable!("an undecided operand is a value"),
+            Atom::Value(value) => self.origin[&value],
+            Atom::Lit(_) => unreachable!("an undecided operand is a value"),
         };
         if self
             .decided
@@ -953,7 +919,7 @@ impl<'a> Sharder<'a> {
         Ok(())
     }
 
-    fn update_slice(&mut self, eqn: &Eqn, inputs: Vec<Operand>, axis: usize) -> Rewrite {
+    fn update_slice(&mut self, eqn: &Eqn, inputs: Vec<Atom>, axis: usize) -> Rewrite {
         let mut inputs = inputs;
         for operand in &mut inputs {
             *operand = self.settled(*operand);
@@ -988,7 +954,7 @@ impl<'a> Sharder<'a> {
     /// Rows are indexed on axis 0 by the whole-valued slot map, so the write divides over ranks on any
     /// trailing axis (the KV heads): each rank scatters its own heads' rows into its own pool, and the
     /// pool takes the layout of what is written into it exactly like a contiguous cache.
-    fn scatter_update(&mut self, eqn: &Eqn, inputs: Vec<Operand>) -> Rewrite {
+    fn scatter_update(&mut self, eqn: &Eqn, inputs: Vec<Atom>) -> Rewrite {
         let mut inputs = inputs;
         for operand in &mut inputs {
             *operand = self.settled(*operand);
@@ -1018,7 +984,7 @@ impl<'a> Sharder<'a> {
     fn packed_dequant(
         &mut self,
         eqn: &Eqn,
-        inputs: Vec<Operand>,
+        inputs: Vec<Atom>,
         descriptor: PackedWeight,
     ) -> Rewrite {
         let layouts: Vec<Layout> = inputs.iter().map(|&o| self.operand_layout(o)).collect();
@@ -1043,7 +1009,7 @@ impl<'a> Sharder<'a> {
         &mut self,
         eqn: &Eqn,
         op: OpKind,
-        inputs: Vec<Operand>,
+        inputs: Vec<Atom>,
         layout: Layout,
     ) -> Result<(), ShardError> {
         let mut aval = self.g.aval(eqn.out).clone();
@@ -1064,8 +1030,8 @@ impl<'a> Sharder<'a> {
         }
         if layout == Layout::Undecided
             && let Some(root) = inputs.iter().find_map(|operand| match operand {
-                Operand::Value(value) => self.origin.get(value).copied(),
-                Operand::Lit(_) => None,
+                Atom::Value(value) => self.origin.get(value).copied(),
+                Atom::Lit(_) => None,
             })
         {
             self.origin.insert(eqn.out, root);
@@ -1087,9 +1053,9 @@ impl<'a> Sharder<'a> {
         let mut new_output = output;
         if matches!(self.layout[output], Layout::Partial | Layout::Split(_)) {
             self.layer = None;
-            new_output = match self.whole(Operand::Value(output)) {
-                Operand::Value(value) => value,
-                Operand::Lit(_) => unreachable!("an output is a value"),
+            new_output = match self.whole(Atom::Value(output)) {
+                Atom::Value(value) => value,
+                Atom::Lit(_) => unreachable!("an output is a value"),
             };
         }
         // Carried state is written with the layout it is read with.
@@ -1103,9 +1069,9 @@ impl<'a> Sharder<'a> {
                 read
             };
             if read == Layout::Whole && written == Layout::Partial {
-                pair.1 = match self.whole(Operand::Value(pair.1)) {
-                    Operand::Value(value) => value,
-                    Operand::Lit(_) => unreachable!("a state output is a value"),
+                pair.1 = match self.whole(Atom::Value(pair.1)) {
+                    Atom::Value(value) => value,
+                    Atom::Lit(_) => unreachable!("a state output is a value"),
                 };
                 continue;
             }
@@ -1225,7 +1191,7 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
             };
             match &eqn.op {
                 OpKind::AllReduce { .. } => {
-                    let Operand::Value(partial) = eqn.inputs[0] else {
+                    let Atom::Value(partial) = eqn.inputs[0] else {
                         unreachable!("a collective reads a value")
                     };
                     // Every rank folds the partials in rank order, so all ranks hold the same bits.
@@ -1241,8 +1207,8 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
                             segment,
                             rank,
                             eqn: Eqn {
-                                op: OpKind::Binary(BinOp::Add),
-                                inputs: vec![Operand::Value(sum), Operand::Value(next)],
+                                op: OpKind::Binary(ElementwiseBinOp::Add),
+                                inputs: vec![Atom::Value(sum), Atom::Value(next)],
                                 out: target,
                                 layer: None,
                             },
@@ -1251,7 +1217,7 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
                     }
                 }
                 OpKind::AllGather { axis, .. } => {
-                    let Operand::Value(partial) = eqn.inputs[0] else {
+                    let Atom::Value(partial) = eqn.inputs[0] else {
                         unreachable!("a collective reads a value")
                     };
                     emitted.push(Placed {
@@ -1260,7 +1226,7 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
                         eqn: Eqn {
                             op: OpKind::Concat { axis: *axis },
                             inputs: (0..world)
-                                .map(|from| Operand::Value(at(&copies, from, partial)))
+                                .map(|from| Atom::Value(at(&copies, from, partial)))
                                 .collect(),
                             out,
                             layer: None,
@@ -1276,8 +1242,8 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
                             .inputs
                             .iter()
                             .map(|operand| match *operand {
-                                Operand::Value(value) => Operand::Value(at(&copies, rank, value)),
-                                lit @ Operand::Lit(_) => lit,
+                                Atom::Value(value) => Atom::Value(at(&copies, rank, value)),
+                                lit @ Atom::Lit(_) => lit,
                             })
                             .collect(),
                         out,
@@ -1312,7 +1278,7 @@ pub(crate) fn expand_ranks(sharded: &ShardedGraph) -> Result<RankProgram, ShardE
         if live[placed.eqn.out] {
             keep[index] = true;
             for operand in &placed.eqn.inputs {
-                if let Operand::Value(value) = *operand {
+                if let Atom::Value(value) = *operand {
                     live[value] = true;
                 }
             }

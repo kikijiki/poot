@@ -5,9 +5,9 @@
 use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
-use poot_graph_ir::op::{BinOp, FusedOp, OpKind, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, FusedOp, OpKind};
 use poot_graph_ir::types::TensorType;
-use poot_graph_ir::{Builder, Eqn, Graph, Operand, Slot, ValueId};
+use poot_graph_ir::{Atom, Builder, Eqn, Graph, Slot, ValueId};
 use poot_tensor::{DType, HostTensor};
 
 /// `g` as `compile` prepares it for a representative GPU target: the graph the production planner is handed.
@@ -91,11 +91,11 @@ fn a_position_cast_becomes_a_step_of_the_mask_region_that_reads_it() {
         )
         .unwrap();
     let cols = b.reshape(b.iota(n).unwrap(), vec![1, n]).unwrap();
-    let keep = b.binary(BinOp::Ge, pos_f, cols).unwrap();
+    let keep = b.binary(ElementwiseBinOp::Ge, pos_f, cols).unwrap();
     let mask = b
-        .binary_scalar(BinOp::Sub, keep, poot_graph_ir::Scalar::F32(1.0))
+        .binary_scalar(ElementwiseBinOp::Sub, keep, poot_graph_ir::Scalar::F32(1.0))
         .unwrap();
-    let out = b.binary(BinOp::Add, x, mask).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, mask).unwrap();
     let (pos_id, x_id) = (pos.id(), x.id());
     let g = b.finish(out).unwrap();
 
@@ -115,7 +115,7 @@ fn a_position_cast_becomes_a_step_of_the_mask_region_that_reads_it() {
         reading[0]
             .inputs
             .iter()
-            .any(|input| matches!(input, Operand::Value(v) if og.aval(*v).dtype == DType::I32)),
+            .any(|input| matches!(input, Atom::Value(v) if og.aval(*v).dtype == DType::I32)),
         "the region reads an I32 word"
     );
 
@@ -143,7 +143,7 @@ fn an_i32_producer_writes_the_f32_the_cast_would_have_made() {
         .slot_named(Slot::Token, "c", TensorType::new(vec![2, 3], DType::I32))
         .unwrap();
     let flag = b
-        .cast(b.binary(BinOp::GeU, a, c).unwrap(), DType::F32)
+        .cast(b.binary(ElementwiseBinOp::GeU, a, c).unwrap(), DType::F32)
         .unwrap();
     let out = b.transpose(flag, vec![1, 0]).unwrap();
     let (a_id, c_id) = (a.id(), c.id());
@@ -183,13 +183,13 @@ fn an_i32_chain_its_cast_and_the_float_arithmetic_after_it_are_one_region() {
     let w = b.constant("w", TensorType::f32(vec![2, 4])).unwrap();
     let hit = b
         .binary(
-            BinOp::Mul,
-            b.binary(BinOp::Ge, a, c).unwrap(),
-            b.binary(BinOp::Ge, c, a).unwrap(),
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Ge, a, c).unwrap(),
+            b.binary(ElementwiseBinOp::Ge, c, a).unwrap(),
         )
         .unwrap();
     let out = b
-        .binary(BinOp::Mul, b.cast(hit, DType::F32).unwrap(), w)
+        .binary(ElementwiseBinOp::Mul, b.cast(hit, DType::F32).unwrap(), w)
         .unwrap();
     let (a_id, c_id, w_id) = (a.id(), c.id(), w.id());
     let g = b.finish(out).unwrap();
@@ -227,9 +227,13 @@ fn a_cast_read_by_lone_pointwise_equations_folds_into_each() {
         .unwrap();
     let cols = b.iota(n).unwrap();
     let pos_f = b.cast(pos, DType::F32).unwrap();
-    let keep = b.binary(BinOp::Ge, pos_f, cols).unwrap();
+    let keep = b.binary(ElementwiseBinOp::Ge, pos_f, cols).unwrap();
     let scaled = b
-        .binary_scalar(BinOp::Mul, pos_f, poot_graph_ir::Scalar::F32(0.5))
+        .binary_scalar(
+            ElementwiseBinOp::Mul,
+            pos_f,
+            poot_graph_ir::Scalar::F32(0.5),
+        )
         .unwrap();
     // A concat keeps the two readers from becoming one region: it moves data, so no region takes it in. (Two
     // reductions joined by an add no longer do: they form one row region with a per-row scalar result.)
@@ -313,15 +317,15 @@ fn a_producer_another_equation_reads_is_not_rewritten() {
         .slot_named(Slot::Token, "c", TensorType::new(vec![4], DType::I32))
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
-    let flag = b.binary(BinOp::GeU, a, c).unwrap();
+    let flag = b.binary(ElementwiseBinOp::GeU, a, c).unwrap();
     let scaled = b
-        .binary(BinOp::Mul, b.cast(flag, DType::F32).unwrap(), w)
+        .binary(ElementwiseBinOp::Mul, b.cast(flag, DType::F32).unwrap(), w)
         .unwrap();
     // The same I32 flag, summed as words by an exact-I32 op the cast does not touch.
     let other = b
-        .cast(b.unary(UnOp::Not, flag).unwrap(), DType::F32)
+        .cast(b.unary(ElementwiseUnOp::Not, flag).unwrap(), DType::F32)
         .unwrap();
-    let out = b.binary(BinOp::Add, scaled, other).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, scaled, other).unwrap();
     let (a_id, c_id, w_id) = (a.id(), c.id(), w.id());
     let g = b.finish(out).unwrap();
 

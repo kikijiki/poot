@@ -9,8 +9,8 @@ use super::{DecodeError, axis_index, read_bits};
 use crate::content::ContentCheck;
 use crate::families::{float, integer};
 use crate::format::{
-    Extent, FieldEncoding, FormatDescriptor, GroupMap, Major, MinSign, OperandRole, PlanarOperand,
-    PlanarRole, Storage, ValueMap, WeightFormat,
+    Extent, FieldEncoding, FormatDescriptor, GroupMap, Major, MinSign, OperandRole, OperandStorage,
+    PlanarOperand, PlanarRole, ValueMap, WeightFormat,
 };
 use crate::scalar::{float_to_f32, half_step_to_f32, signed_power_of_two_to_f32};
 use crate::{PackedPayload, PackedWeightError, PayloadReadError, SourceRole};
@@ -546,7 +546,7 @@ impl PackedPayload {
         }
         let descriptor = self.weight.format.descriptor();
         match descriptor.storage {
-            Storage::Blocks(_) => {
+            OperandStorage::Blocks(_) => {
                 let [_, row_bytes] = self.weight.source_shape(SourceRole::Blocks);
                 let start = row * row_bytes;
                 let bytes =
@@ -571,7 +571,7 @@ impl PackedPayload {
                 }
                 descriptor.decode_blocks(bytes, out)
             }
-            Storage::Planar(_) => {
+            OperandStorage::Planar(_) => {
                 let sources: Vec<(PlanarRole, &[u8])> = self
                     .sources
                     .iter()
@@ -617,8 +617,8 @@ mod tests {
     impl FormatDescriptor {
         fn blocks(&self) -> Result<BlockLayout, ScalarError> {
             match self.storage {
-                Storage::Blocks(layout) => Ok(layout),
-                Storage::Planar(_) => Err(ScalarError::Layout(DecodeError::WrongStorage {
+                OperandStorage::Blocks(layout) => Ok(layout),
+                OperandStorage::Planar(_) => Err(ScalarError::Layout(DecodeError::WrongStorage {
                     format: self.format,
                 })),
             }

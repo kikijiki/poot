@@ -206,15 +206,16 @@ pub(crate) fn encode_words(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A host view's bytes as `planned` holds them (slots and computed consts).
-pub(crate) fn encode_host(dtype: DType, bytes: &[u8], planned: BufferStorage) -> Option<Vec<u8>> {
-    match (dtype, planned.element(), planned.dtype()) {
-        (DType::F32, ElementKind::F32, LogicalDType::F32) => Some(bytes.to_vec()),
-        (DType::I32, ElementKind::I32, LogicalDType::I32) => Some(bytes.to_vec()),
-        // Native F16 words: a target that computes in F16 (an Intel NPU) stores an F16 slot as it is.
-        (DType::F16, ElementKind::F16, LogicalDType::F16) => Some(bytes.to_vec()),
-        _ => None,
-    }
+/// Whether a buffer planned as `planned` holds host values of `dtype` bit for bit (slots, computed consts,
+/// pool maps and state rows): their bytes are then written as they are, and never converted.
+pub(crate) fn lane_holds_host(dtype: DType, planned: BufferStorage) -> bool {
+    matches!(
+        (dtype, planned.element(), planned.dtype()),
+        (DType::F32, ElementKind::F32, LogicalDType::F32)
+            | (DType::I32, ElementKind::I32, LogicalDType::I32)
+            // Native F16 words: a target that computes in F16 (an Intel NPU) stores an F16 slot as it is.
+            | (DType::F16, ElementKind::F16, LogicalDType::F16)
+    )
 }
 
 #[cfg(test)]
@@ -223,8 +224,8 @@ mod tests {
     use poot_tensor::DType;
 
     use super::{
-        EncodeError, Encoding, encode_host, encode_range, encode_stored, encoded_len, encoding_of,
-        first_past_f16_range,
+        EncodeError, Encoding, encode_range, encode_stored, encoded_len, encoding_of,
+        first_past_f16_range, lane_holds_host,
     };
 
     /// POOT-1060: a stored E4M3FN table lands as `u32` words with every row of the last axis zero-padded to
@@ -249,16 +250,12 @@ mod tests {
     /// A slot or computed const lands in the lane it is planned in, bit for bit: F16 words in a native F16
     /// buffer (an Intel NPU's lane), and never in a lane of another width.
     ///
-    /// Mutation: drop the `(F16, F16, F16)` arm of `encode_host`; the native F16 lane has no encoding.
+    /// Mutation: drop the `(F16, F16, F16)` arm of `lane_holds_host`; the native F16 lane holds nothing.
     #[test]
     fn a_host_f16_view_lands_only_in_the_native_f16_lane() {
-        let words = [0x00u8, 0x3c, 0x00, 0x40];
-        assert_eq!(
-            encode_host(DType::F16, &words, BufferStorage::f16()).as_deref(),
-            Some(words.as_slice())
-        );
-        assert_eq!(encode_host(DType::F16, &words, BufferStorage::f32()), None);
-        assert_eq!(encode_host(DType::F32, &words, BufferStorage::f16()), None);
+        assert!(lane_holds_host(DType::F16, BufferStorage::f16()));
+        assert!(!lane_holds_host(DType::F16, BufferStorage::f32()));
+        assert!(!lane_holds_host(DType::F32, BufferStorage::f16()));
     }
 
     /// POOT-1535: a BF16 weight has no encoding into the f16 lane: the bytes land as stored, or not at all. The f16

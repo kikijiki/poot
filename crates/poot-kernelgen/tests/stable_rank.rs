@@ -178,7 +178,7 @@ fn the_masked_kernel_ranks_what_the_definition_ranks() {
 /// with the compiler's own message before any device is opened.
 #[test]
 fn the_kernel_lowers_to_spirv_and_ptx() {
-    use poot_codegen::{Target, compile};
+    use poot_codegen::{CodegenTarget, compile};
     if std::process::Command::new("llc")
         .arg("--version")
         .output()
@@ -200,14 +200,14 @@ fn the_kernel_lowers_to_spirv_and_ptx() {
             &limits(),
         )
         .unwrap();
-        for target in [Target::SpirvVulkan, Target::Nvptx] {
+        for target in [CodegenTarget::SpirvVulkan, CodegenTarget::Nvptx] {
             let out = poot_codegen::artifact_path(&dir, &format!("stable_rank_{masked}"), target);
             compile(&generated.body, target, &out).unwrap_or_else(|e| panic!("{target:?}: {e}"));
             assert!(
                 std::fs::metadata(&out).unwrap().len() > 0,
                 "{target:?}: empty artifact"
             );
-            if target == Target::SpirvVulkan
+            if target == CodegenTarget::SpirvVulkan
                 && std::process::Command::new("spirv-val")
                     .arg("--version")
                     .output()

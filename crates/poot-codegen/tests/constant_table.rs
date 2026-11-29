@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, compile, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, compile, emit_llvm_ir};
 use poot_kernel_ir::{
     BasicBlock, BlockId, Body, Constant, ConstantTableDecl, IndexAxis, Local, LocalDecl, Operand,
     Place, ProjectionElem, Rvalue, Statement, Terminator, Ty,
@@ -104,10 +104,10 @@ fn assert_table(ir: &str, space: u32, kind: &str) {
 
 #[test]
 fn every_target_declares_the_table_in_its_constant_space() {
-    let amd = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+    let amd = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     for (target, space, kind) in [
-        (Target::SpirvVulkan, 10, "global"),
-        (Target::Nvptx, 1, "constant"),
+        (CodegenTarget::SpirvVulkan, 10, "global"),
+        (CodegenTarget::Nvptx, 1, "constant"),
         (amd, 4, "constant"),
     ] {
         let ir = emit_llvm_ir(&probe(), target).unwrap_or_else(|e| panic!("{target:?}: {e}"));
@@ -132,7 +132,7 @@ fn aie_core_refuses_a_constant_table() {
         ],
         terminator: Terminator::Return,
     }];
-    let error = emit_llvm_ir(&body, Target::AieCore).unwrap_err();
+    let error = emit_llvm_ir(&body, CodegenTarget::AieCore).unwrap_err();
     assert!(
         error.to_string().contains("constant tables on AIE-core"),
         "{error}"
@@ -143,8 +143,8 @@ fn aie_core_refuses_a_constant_table() {
 fn the_vulkan_module_validates() {
     require_tools(&["llc", "spirv-val"]);
     let dir = out_dir("constant-table-spirv");
-    let out = poot_codegen::artifact_path(&dir, "table_probe", Target::SpirvVulkan);
-    compile(&probe(), Target::SpirvVulkan, &out).expect("SpirvVulkan compile");
+    let out = poot_codegen::artifact_path(&dir, "table_probe", CodegenTarget::SpirvVulkan);
+    compile(&probe(), CodegenTarget::SpirvVulkan, &out).expect("SpirvVulkan compile");
     let val = Command::new("spirv-val")
         .args(["--target-env", "vulkan1.3"])
         .arg(&out)
@@ -161,8 +161,8 @@ fn the_vulkan_module_validates() {
 fn the_nvptx_module_reads_the_table_from_global_memory() {
     require_tools(&["llc"]);
     let dir = out_dir("constant-table-nvptx");
-    let out = poot_codegen::artifact_path(&dir, "table_probe", Target::Nvptx);
-    compile(&probe(), Target::Nvptx, &out).expect("Nvptx compile");
+    let out = poot_codegen::artifact_path(&dir, "table_probe", CodegenTarget::Nvptx);
+    compile(&probe(), CodegenTarget::Nvptx, &out).expect("Nvptx compile");
     let ptx = std::fs::read_to_string(&out).unwrap();
     // Sixteen initialized bytes (the words, little-endian), read back with a parallel global load: a
     // `.const` read replays once per distinct lane address (see `constant_table_addrspace`).
@@ -178,7 +178,7 @@ fn the_nvptx_module_reads_the_table_from_global_memory() {
 fn the_amdgcn_module_compiles() {
     require_amd_clang();
     let dir = out_dir("constant-table-amdgcn");
-    let target = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     let out = poot_codegen::artifact_path(&dir, "table_probe", target);
     compile(&probe(), target, &out).expect("AmdGcn compile");
     assert!(std::fs::metadata(&out).unwrap().len() > 0);

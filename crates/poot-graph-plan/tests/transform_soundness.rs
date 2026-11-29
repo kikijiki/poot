@@ -26,9 +26,10 @@ use std::collections::HashMap;
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::analysis::dispatch_count;
-use poot_graph_ir::ops::{attention_masked, attention_masked_softcap};
+use poot_graph_ir::ops::{MaskedAttention, attention_masked, masked_attention};
 use poot_graph_ir::{
-    BinOp, Builder, Graph, OpKind, Operand, RedOp, Scalar, TensorType, UnOp, ValueId,
+    Atom, Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, OpKind, RedOp, Scalar, TensorType,
+    ValueId,
 };
 use poot_tensor::HostTensor;
 
@@ -135,27 +136,30 @@ fn hand_attention_decode(spelling: AttentionSpelling) -> Graph {
         .unwrap();
     let kt = b.transpose(k, vec![0, 1, 3, 2]).unwrap();
     let scores = if spelling.scale_q_first {
-        let scaled_q = b.binary_scalar(BinOp::Mul, q, Scalar::F32(scale)).unwrap();
+        let scaled_q = b
+            .binary_scalar(ElementwiseBinOp::Mul, q, Scalar::F32(scale))
+            .unwrap();
         b.matmul(scaled_q, kt).unwrap()
     } else {
         let qk = b.matmul(q, kt).unwrap();
-        b.binary_scalar(BinOp::Mul, qk, Scalar::F32(scale)).unwrap()
+        b.binary_scalar(ElementwiseBinOp::Mul, qk, Scalar::F32(scale))
+            .unwrap()
     };
     let scores = if spelling.mask_first {
-        b.binary(BinOp::Add, mask, scores).unwrap()
+        b.binary(ElementwiseBinOp::Add, mask, scores).unwrap()
     } else {
-        b.binary(BinOp::Add, scores, mask).unwrap()
+        b.binary(ElementwiseBinOp::Add, scores, mask).unwrap()
     };
     let last = b.aval(scores).unwrap().rank() - 1;
     let m = b.reduce(RedOp::Max, scores, last, true).unwrap();
-    let shifted = b.binary(BinOp::Sub, scores, m).unwrap();
-    let e = b.unary(UnOp::Exp, shifted).unwrap();
+    let shifted = b.binary(ElementwiseBinOp::Sub, scores, m).unwrap();
+    let e = b.unary(ElementwiseUnOp::Exp, shifted).unwrap();
     let denom = b.reduce(RedOp::Sum, e, last, true).unwrap();
     let p = if spelling.recip_softmax {
-        let recip = b.unary(UnOp::Recip, denom).unwrap();
-        b.binary(BinOp::Mul, e, recip).unwrap()
+        let recip = b.unary(ElementwiseUnOp::Recip, denom).unwrap();
+        b.binary(ElementwiseBinOp::Mul, e, recip).unwrap()
     } else {
-        b.binary(BinOp::Div, e, denom).unwrap()
+        b.binary(ElementwiseBinOp::Div, e, denom).unwrap()
     };
     let out = b.matmul(p, v).unwrap();
     b.finish(out).unwrap()
@@ -174,15 +178,15 @@ fn hand_rope(x_shape: Vec<usize>, cos_shape: Vec<usize>, commute: bool) -> Graph
     let half = d / 2;
     let x1 = b.slice(x, last, 0, half).unwrap();
     let x2 = b.slice(x, last, half, d).unwrap();
-    let neg_x2 = b.unary(UnOp::Neg, x2).unwrap();
+    let neg_x2 = b.unary(ElementwiseUnOp::Neg, x2).unwrap();
     let rotate_half = b.concat(last, &[neg_x2, x1]).unwrap();
     let xc = if commute {
-        b.binary(BinOp::Mul, cos, x).unwrap()
+        b.binary(ElementwiseBinOp::Mul, cos, x).unwrap()
     } else {
-        b.binary(BinOp::Mul, x, cos).unwrap()
+        b.binary(ElementwiseBinOp::Mul, x, cos).unwrap()
     };
-    let rs = b.binary(BinOp::Mul, rotate_half, sin).unwrap();
-    let out = b.binary(BinOp::Add, xc, rs).unwrap();
+    let rs = b.binary(ElementwiseBinOp::Mul, rotate_half, sin).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, xc, rs).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -310,7 +314,7 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
         .eqns()
         .iter()
         .filter_map(|eqn| match (&eqn.op, eqn.inputs.first()) {
-            (OpKind::Reduce { .. }, Some(Operand::Value(input))) => {
+            (OpKind::Reduce { .. }, Some(Atom::Value(input))) => {
                 Some((eqn.out, wrong_axis.aval(*input).clone()))
             }
             _ => None,
@@ -343,17 +347,24 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
         let mask = b
             .constant("mask", TensorType::f32(vec![1, 1, 1, cap]))
             .unwrap();
-        let out = attention_masked_softcap(&b, q, k, v, 1, 0.25, mask, Some(2.0)).unwrap();
+        let out = masked_attention(
+            &b,
+            MaskedAttention {
+                attn_logit_softcap: Some(2.0),
+                ..MaskedAttention::new(q, k, v, 1, 0.25, mask)
+            },
+        )
+        .unwrap();
         b.finish(out).unwrap()
     };
     let mut rewrote = false;
     let wrong_softcap =
         poot_graph_ir::test_support::graph_fixtures::derive(&wrong_softcap, |draft| {
             for eqn in draft.eqns_mut().iter_mut() {
-                if let OpKind::Binary(BinOp::Mul) = eqn.op
-                    && let Some(Operand::Lit(Scalar::F32(0.5))) = eqn.inputs.get(1)
+                if let OpKind::Binary(ElementwiseBinOp::Mul) = eqn.op
+                    && let Some(Atom::Lit(Scalar::F32(0.5))) = eqn.inputs.get(1)
                 {
-                    eqn.inputs[1] = Operand::Lit(Scalar::F32(0.6));
+                    eqn.inputs[1] = Atom::Lit(Scalar::F32(0.6));
                     rewrote = true;
                 }
             }

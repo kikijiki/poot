@@ -15,11 +15,12 @@
 use std::net::{IpAddr, TcpStream};
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ring::digest;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+use crate::config::ConfigError;
 use crate::http::{AuthorizationHeader, respond, respond_error};
 use crate::lifecycle::submit_admin;
 use crate::types::{AdapterInfo, AdminError, AdminReply, AdminRequest, Served};
@@ -40,11 +41,18 @@ impl AdminKey {
     /// Read and validate the key in `path`: one RFC 6750 `b64token`, with the trailing line break an
     /// editor or `echo` leaves. An unreadable file, an empty file and a key with any other whitespace
     /// are each an error.
-    pub(crate) fn from_file(path: &str) -> std::result::Result<Self, String> {
-        let raw = std::fs::read_to_string(Path::new(path))
-            .map_err(|error| format!("cannot read the key file {path:?}: {error}"))?;
+    pub(crate) fn from_file(path: &str) -> std::result::Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(Path::new(path)).map_err(|source| {
+            ConfigError::KeyFileUnreadable {
+                path: path.into(),
+                source,
+            }
+        })?;
         let key = raw.trim_end_matches(['\n', '\r']);
-        check_key(key).map_err(|error| format!("{path:?}: {error}"))?;
+        check_key(key).map_err(|source| ConfigError::KeyFile {
+            path: path.into(),
+            source: Box::new(source),
+        })?;
         Ok(Self(key.to_string()))
     }
 
@@ -53,13 +61,11 @@ impl AdminKey {
     }
 }
 
-const KEY_SHAPE: &str = "the LoRA admin key must be one non-empty RFC 6750 b64token";
-
-fn check_key(key: &str) -> std::result::Result<(), &'static str> {
+fn check_key(key: &str) -> std::result::Result<(), ConfigError> {
     if is_b64token(key) {
         Ok(())
     } else {
-        Err(KEY_SHAPE)
+        Err(ConfigError::KeyShape)
     }
 }
 
@@ -96,12 +102,10 @@ impl LoraAdminPolicy {
     pub(crate) fn from_configured_key(
         listener_ip: IpAddr,
         configured_key: Option<&str>,
-    ) -> Result<Self> {
+    ) -> std::result::Result<Self, ConfigError> {
         let access = match configured_key {
             Some(key) => {
-                if let Err(error) = check_key(key) {
-                    bail!("{error}");
-                }
+                check_key(key)?;
                 LoraAdminAccess::Bearer(AdminCredential(credential_digest(key.as_bytes())))
             }
             None if listener_ip.is_loopback() => LoraAdminAccess::LocalOnly,

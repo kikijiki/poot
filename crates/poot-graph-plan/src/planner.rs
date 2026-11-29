@@ -29,19 +29,19 @@ use crate::{
     Binding, Capability, CompileError, ImportedKernel, Plan, PlanError, ScratchId, Sink, Source,
     Target, compute_views, numel, value_ids,
 };
+use poot_graph_ir::Atom;
 use poot_graph_ir::Eqn;
 use poot_graph_ir::Graph;
-use poot_graph_ir::Operand;
 use poot_graph_ir::Scalar;
 use poot_graph_ir::ValueId;
-use poot_graph_ir::op::BinOp as GBinOp;
 use poot_graph_ir::op::ContractionHead;
+use poot_graph_ir::op::ElementwiseBinOp;
+use poot_graph_ir::op::ElementwiseUnOp;
 use poot_graph_ir::op::FusedOperand;
 use poot_graph_ir::op::FusedRegion;
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::op::RedOp;
 use poot_graph_ir::op::RowStep;
-use poot_graph_ir::op::UnOp as GUnOp;
 use poot_graph_ir::{ContractionRows, ExpertRows};
 use poot_kernel_ir::BinOp;
 use poot_kernel_ir::Ty;
@@ -53,7 +53,7 @@ use poot_kernelgen::MatmulShapes;
 use poot_kernelgen::PackedRequest;
 use poot_kernelgen::PointwiseForm;
 use poot_kernelgen::PointwiseSpec;
-use poot_kernelgen::RopeSpec;
+use poot_kernelgen::RopeKernelSpec;
 use poot_kernelgen::RowSpec;
 use poot_kernelgen::TopKSpec;
 use poot_kernelgen::ViewOperand;
@@ -380,7 +380,7 @@ fn observe_plan(compiled: bool) {
     }
 }
 
-/// Plan one equation. `caps` is the device's measured [`DeviceCaps`] (a runtime's `Context::device_caps()`,
+/// Plan one equation. `caps` is the device's measured [`DeviceCaps`] (a runtime's `device_caps()`,
 /// card 522): every device rule (display-watchdog chunk budgets, the RADV tiled-GEMM ceiling, tensor-core
 /// support) reads it, never a `Backend`-keyed default. A caller with no measured device yet (a test, the
 /// plan-summary corpus) passes a documented fixture.
@@ -768,7 +768,7 @@ fn plan_aie_eqn(
 /// that region's result: a graph only commits a projection the graph check paired with one.
 fn plan_side_output(eqn: &Eqn) -> Planned {
     match eqn.inputs.as_slice() {
-        [Operand::Value(region)] => Planned::side_output(*region),
+        [Atom::Value(region)] => Planned::side_output(*region),
         _ => unreachable!("the graph check pairs every side output with a row region's result"),
     }
 }
@@ -835,7 +835,7 @@ fn admit_dtypes(op: &OpKind, dtypes: StorageDtypes, caps: &DeviceCaps) -> Result
 /// own module (`layout_demand`, next to the arm that reads it), and every other family reads its operands flat,
 /// stated here so a new family is a compile error until it says which it is.
 pub(crate) fn operand_demand(g: GraphTables<'_>, eqn: &Eqn, position: usize) -> LayoutDemand {
-    let Some(Operand::Value(value)) = eqn.inputs.get(position) else {
+    let Some(Atom::Value(value)) = eqn.inputs.get(position) else {
         return LayoutDemand::Dense;
     };
     match &eqn.op {

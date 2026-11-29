@@ -3,7 +3,7 @@ use crate::graph::{
     TIMESTAMP_CAPACITY, Timestamps, TrapSlot, VulkanGraph, allocate_and_begin,
     create_graph_resources,
 };
-use crate::{Context, DeviceBuffer, Pipeline, RuntimeError};
+use crate::{Pipeline, VulkanBuffer, VulkanContext, VulkanError};
 use ash::vk;
 use poot_codegen::CompiledKernel;
 use poot_runtime_common::BufferRole;
@@ -23,12 +23,12 @@ const DESCRIPTORS_PER_SET: u32 = 12;
 /// The count is the plan's own, not the buffer's capacity: an arena slot's buffer is sized to its
 /// largest occupant, and a smaller value sharing it must not let a kernel read or write past its own
 /// operand (Card 547b; Card 546a F8). The runtime refuses a count beyond the buffer's capacity
-/// ([`RuntimeError::ArgExceedsBuffer`]); the executor bounds it first on the device path
+/// ([`VulkanError::ArgExceedsBuffer`]); the executor bounds it first on the device path
 /// (`poot_executor::DispatchError::ArgExceedsBuffer`).
 #[derive(Clone, Copy)]
-pub struct Binding<'a> {
-    /// The buffer the kernel reads or writes; it must belong to the same [`Context`] as the dispatch.
-    pub buffer: &'a DeviceBuffer,
+pub struct VulkanKernelArg<'a> {
+    /// The buffer the kernel reads or writes; it must belong to the same [`VulkanContext`] as the dispatch.
+    pub buffer: &'a VulkanBuffer,
     /// Byte offset of the window in `buffer`, a multiple of the device's `minStorageBufferOffsetAlignment`, else the
     /// dispatch is refused. Fixed when the dispatch is recorded.
     pub offset: u64,
@@ -37,22 +37,22 @@ pub struct Binding<'a> {
     pub elems: usize,
 }
 
-impl Context {
+impl VulkanContext {
     /// Begin recording a new graph (spec 133 P2 slice 2a, FR-008 step 2): allocate a command pool,
     /// the first command buffer and its fences, then `vkBeginCommandBuffer` without `ONE_TIME_SUBMIT` (the
     /// buffers are submitted many times). `SIMULTANEOUS_USE` is not needed because a
     /// replay submits each command buffer once and fence-waits all of them before returning, so a command
     /// buffer is never pending twice. Each
-    /// following [`Context::record_dispatch`] or [`Context::record_copy`] records one command; call
-    /// [`Context::end_graph`] to finish and obtain the replayable [`VulkanGraph`].
+    /// following [`VulkanContext::record_dispatch`] or [`VulkanContext::record_copy`] records one command; call
+    /// [`VulkanContext::end_graph`] to finish and obtain the replayable [`VulkanGraph`].
     ///
     /// [`GraphTiming::PerDispatch`] adds a timestamp query pool, reset at the start of the first command
-    /// buffer, and is refused with [`RuntimeError::TimestampsUnavailable`] on a queue family that
+    /// buffer, and is refused with [`VulkanError::TimestampsUnavailable`] on a queue family that
     /// writes none.
-    pub fn begin_graph(&self, timing: GraphTiming) -> Result<RecordingGraph, RuntimeError> {
+    pub fn begin_graph(&self, timing: GraphTiming) -> Result<RecordingGraph, VulkanError> {
         self.owner.check_live("begin_graph")?;
         if timing == GraphTiming::PerDispatch && !self.timestamps_supported() {
-            return Err(RuntimeError::TimestampsUnavailable);
+            return Err(VulkanError::TimestampsUnavailable);
         }
         let resources = create_graph_resources(&self.owner, self.queue_family_index)?;
         let mut core = GraphCore {
@@ -100,17 +100,17 @@ impl Context {
 
     /// The cached pipeline for `key`, built from `kernel` on a miss. A hit is returned only for the
     /// same kernel: a key reused for a kernel with different code, argument schema or trap shape is
-    /// refused ([`RuntimeError::PipelineKeyConflict`]), so a key can never silently dispatch another
+    /// refused ([`VulkanError::PipelineKeyConflict`]), so a key can never silently dispatch another
     /// body's pipeline.
     pub fn pipeline(
         &mut self,
         key: &str,
         kernel: &CompiledKernel,
-    ) -> Result<Arc<Pipeline>, RuntimeError> {
+    ) -> Result<Arc<Pipeline>, VulkanError> {
         self.owner.check_live("pipeline")?;
         if let Some(cached) = self.pipeline_cache.get(key) {
             if !cached.shape.matches(kernel)? {
-                return Err(RuntimeError::PipelineKeyConflict {
+                return Err(VulkanError::PipelineKeyConflict {
                     key: key.to_string(),
                 });
             }
@@ -125,9 +125,9 @@ impl Context {
 
     /// Record one dispatch of `pipeline` into `graph`'s open command buffer (spec 133 P2 slice 2a,
     /// FR-007): `args` are the kernel's data buffers, inputs first then the single output last, each
-    /// with the element count the kernel is told it holds (see [`Binding`]). The grid is
+    /// with the element count the kernel is told it holds (see [`VulkanKernelArg`]). The grid is
     /// `ceil(threads / wg)` per axis and must fit the device's per-axis count limits (else
-    /// [`RuntimeError::GridCap`]; a grid is never folded); `wg` must match the
+    /// [`VulkanError::GridCap`]; a grid is never folded); `wg` must match the
     /// module's `LocalSize`.
     ///
     /// Allocates the dispatch's descriptor set (from the graph's pools, kept for the graph's lifetime
@@ -138,8 +138,8 @@ impl Context {
     /// in a [`KernelFault`].
     ///
     /// The graph, the pipeline and every buffer must belong to this context's device, and `args` must
-    /// match the kernel's argument schema (else [`RuntimeError::ForeignObject`] /
-    /// [`RuntimeError::KernelArgs`]).
+    /// match the kernel's argument schema (else [`VulkanError::ForeignObject`] /
+    /// [`VulkanError::KernelArgs`]).
     pub fn record_dispatch(
         &self,
         graph: &mut RecordingGraph,
@@ -147,14 +147,14 @@ impl Context {
         pipeline: &Arc<Pipeline>,
         wg: [u32; 3],
         threads: [u32; 3],
-        args: &[Binding<'_>],
-    ) -> Result<(), RuntimeError> {
+        args: &[VulkanKernelArg<'_>],
+    ) -> Result<(), VulkanError> {
         self.owner.check_live("record_dispatch")?;
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(RuntimeError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject("graph"));
         }
         if !Arc::ptr_eq(&pipeline.owner, &self.owner) {
-            return Err(RuntimeError::ForeignObject("pipeline"));
+            return Err(VulkanError::ForeignObject("pipeline"));
         }
         let groups = self.check_bindings(&pipeline.shape.args, wg, threads, args)?;
 
@@ -270,23 +270,23 @@ impl Context {
 
     /// Record a copy that fills all of `dst` from `src` starting `src_offset` bytes in (`vkCmdCopyBuffer`),
     /// ordered after every earlier command of the graph and before every later one. Both buffers must belong
-    /// to this device and the window must end inside `src` ([`RuntimeError::CopyWindow`]).
+    /// to this device and the window must end inside `src` ([`VulkanError::CopyWindow`]).
     pub fn record_copy(
         &self,
         graph: &mut RecordingGraph,
-        src: &DeviceBuffer,
+        src: &VulkanBuffer,
         src_offset: u64,
-        dst: &DeviceBuffer,
-    ) -> Result<(), RuntimeError> {
+        dst: &VulkanBuffer,
+    ) -> Result<(), VulkanError> {
         self.owner.check_live("record_copy")?;
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(RuntimeError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject("graph"));
         }
         if !src.belongs_to(&self.owner) || !dst.belongs_to(&self.owner) {
-            return Err(RuntimeError::ForeignObject("buffer"));
+            return Err(VulkanError::ForeignObject("buffer"));
         }
         if src_offset.saturating_add(dst.byte_len() as u64) > src.byte_len() as u64 {
-            return Err(RuntimeError::CopyWindow {
+            return Err(VulkanError::CopyWindow {
                 src: src.byte_len(),
                 src_offset,
                 dst: dst.byte_len(),
@@ -294,7 +294,7 @@ impl Context {
         }
         // The same `VkBuffer` as source and destination would overlap, which `vkCmdCopyBuffer` forbids.
         if src.vk_buffer() == dst.vk_buffer() {
-            return Err(RuntimeError::CopyOntoItself);
+            return Err(VulkanError::CopyOntoItself);
         }
         let core = &mut graph.core;
         let command_buffer = *core.segments.last().expect("a graph has a segment");
@@ -325,10 +325,10 @@ impl Context {
     /// display watchdog bounds one submission's duration, so a caller cuts long graphs by the work it
     /// records). The next command carries a barrier against everything before the cut. A no-op while
     /// the open command buffer is empty.
-    pub fn cut_graph(&self, graph: &mut RecordingGraph) -> Result<(), RuntimeError> {
+    pub fn cut_graph(&self, graph: &mut RecordingGraph) -> Result<(), VulkanError> {
         self.owner.check_live("cut_graph")?;
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(RuntimeError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject("graph"));
         }
         let core = &mut graph.core;
         if core.commands_in_segment == 0 {
@@ -349,11 +349,11 @@ impl Context {
 
     /// Finish recording `graph` with `vkEndCommandBuffer` (spec 133 FR-008 step 2) and return the
     /// replayable [`VulkanGraph`]. Consuming the recording graph is what stops any further
-    /// [`Context::record_dispatch`] from targeting it. Increments [`Context::graphs_recorded`]. A graph
-    /// from another context is refused with [`RuntimeError::ForeignObject`].
-    pub fn end_graph(&self, graph: RecordingGraph) -> Result<VulkanGraph, RuntimeError> {
+    /// [`VulkanContext::record_dispatch`] from targeting it. Increments [`VulkanContext::graphs_recorded`]. A graph
+    /// from another context is refused with [`VulkanError::ForeignObject`].
+    pub fn end_graph(&self, graph: RecordingGraph) -> Result<VulkanGraph, VulkanError> {
         if !Arc::ptr_eq(&graph.core.owner, &self.owner) {
-            return Err(RuntimeError::ForeignObject("graph"));
+            return Err(VulkanError::ForeignObject("graph"));
         }
         self.owner.check_live("end_graph")?;
         let open = *graph.core.segments.last().expect("a graph has a segment");
@@ -372,7 +372,7 @@ impl Context {
 impl GraphCore {
     /// A meta block of `len` bytes, aligned for a descriptor offset, from the arena's last chunk (a
     /// new chunk when it does not fit).
-    fn reserve_meta(&mut self, ctx: &Context, len: usize) -> Result<MetaBlock, RuntimeError> {
+    fn reserve_meta(&mut self, ctx: &VulkanContext, len: usize) -> Result<MetaBlock, VulkanError> {
         let align = (ctx.device_caps.storage_offset_align.get() as usize).max(4);
         let stride = len.next_multiple_of(align);
         debug_assert!(stride <= META_CHUNK_BYTES);
@@ -398,9 +398,9 @@ impl GraphCore {
     /// A descriptor set of `layout` from the current pool, replacing the pool when it is exhausted.
     fn allocate_set(
         &mut self,
-        ctx: &Context,
+        ctx: &VulkanContext,
         layout: vk::DescriptorSetLayout,
-    ) -> Result<vk::DescriptorSet, RuntimeError> {
+    ) -> Result<vk::DescriptorSet, VulkanError> {
         let layouts = [layout];
         if let Some(&pool) = self.desc_pools.last() {
             let info = vk::DescriptorSetAllocateInfo::default()
@@ -432,7 +432,7 @@ impl GraphCore {
 
     /// Order this command after every earlier one of the graph: a conservative full barrier (every
     /// prior shader or transfer write visible to every later shader or transfer access).
-    fn barrier_before_command(&self, ctx: &Context, command_buffer: vk::CommandBuffer) {
+    fn barrier_before_command(&self, ctx: &VulkanContext, command_buffer: vk::CommandBuffer) {
         // A later segment's first command needs it too: the submission before it may still be running
         // (see `IN_FLIGHT_SUBMITS`), and submission order alone orders nothing. The barrier's first scope
         // covers every earlier command of the queue.
@@ -470,7 +470,7 @@ impl GraphCore {
     /// `COMPUTE_SHADER`: it must wait for the dispatch.
     fn timestamp_before(
         &mut self,
-        ctx: &Context,
+        ctx: &VulkanContext,
         command_buffer: vk::CommandBuffer,
     ) -> Option<u32> {
         let ts = self.timestamps.as_mut()?;
@@ -493,7 +493,12 @@ impl GraphCore {
     }
 
     /// Write the end timestamp of the dispatch whose start was `start`.
-    fn timestamp_after(&mut self, ctx: &Context, command_buffer: vk::CommandBuffer, start: u32) {
+    fn timestamp_after(
+        &mut self,
+        ctx: &VulkanContext,
+        command_buffer: vk::CommandBuffer,
+        start: u32,
+    ) {
         let ts = self
             .timestamps
             .as_mut()
@@ -515,13 +520,13 @@ impl GraphCore {
 }
 
 /// The little-endian `u32` lengths the SPIR-V kernel ABI reads, one per argument. A count past `u32::MAX`
-/// is a typed [`RuntimeError::KernelLengthTooLarge`], never a truncated length the kernel would trust as
+/// is a typed [`VulkanError::KernelLengthTooLarge`], never a truncated length the kernel would trust as
 /// its bound.
-fn kernel_length_bytes(lens: impl IntoIterator<Item = usize>) -> Result<Vec<u8>, RuntimeError> {
+fn kernel_length_bytes(lens: impl IntoIterator<Item = usize>) -> Result<Vec<u8>, VulkanError> {
     let mut bytes = Vec::new();
     for elems in lens {
         let len = poot_runtime_common::kernel_len_u32(elems)
-            .map_err(|_| RuntimeError::KernelLengthTooLarge { elems })?;
+            .map_err(|_| VulkanError::KernelLengthTooLarge { elems })?;
         bytes.extend_from_slice(&len.to_le_bytes());
     }
     Ok(bytes)
@@ -545,7 +550,7 @@ mod length_tests {
         let past = u32::MAX as usize + 1;
         assert!(matches!(
             kernel_length_bytes([4, past]),
-            Err(RuntimeError::KernelLengthTooLarge { elems }) if elems == past
+            Err(VulkanError::KernelLengthTooLarge { elems }) if elems == past
         ));
     }
 }

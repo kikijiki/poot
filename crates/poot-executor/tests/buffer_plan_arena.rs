@@ -1,5 +1,5 @@
 //! Card 547b acceptance: the decoupled-length contract (SC-002) and the arena byte-accounting
-//! contract (SC-003, SC-004), driven through the real `Engine::load_entry`/`step` entry point
+//! contract (SC-003, SC-004), driven through the real `EntryLoader::load_entry`/`step` entry point
 //! against a controllable fake `Device` (mirroring `tests/cr30_lifecycle.rs`'s `FaultyDevice`).
 //! Model-free: no GPU adapter, only real SpirV codegen to compile the fixture's kernels, which the
 //! fake device then never actually runs - this file checks the *engine's own* bookkeeping (what it
@@ -23,10 +23,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use poot_executor::{
-    Arg, Device, Dispatch, DispatchError, Engine, ExecError, Executor, NoSync, StepInputs,
+    Arg, Device, DeviceDispatch, DispatchError, Engine, ExecError, Executor, NoSync, StepInputs,
 };
 use poot_graph_ir::op::RedOp;
-use poot_graph_ir::{BinOp, Builder, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, TensorType};
 use poot_graph_plan::{
     CompileOptions, Target, multi_device::topology::DeviceId, staged::DevicePlacement,
     staged::ExpertPlacement, staged::Partition, staged::StagedProgram, staged::TargetSet,
@@ -48,13 +48,13 @@ fn fixture() -> (Graph, Arc<WeightStore>, Arc<poot_weights::WeightMap>) {
     let b = Builder::for_tests();
     let ta = b.constant("a", TensorType::f32(vec![K])).unwrap();
     let tb = b.constant("b", TensorType::f32(vec![K])).unwrap();
-    let v1 = b.binary(BinOp::Add, ta, tb).unwrap();
+    let v1 = b.binary(ElementwiseBinOp::Add, ta, tb).unwrap();
     // The reductions drop their axis: a row region takes in only a keepdim reduction (and, since POOT-1456, the
     // pointwise feeding it), so each equation here stays its own dispatch.
     let s1 = b.reduce(RedOp::Sum, v1, 0, false).unwrap();
     let tc = b.constant("c", TensorType::f32(vec![1])).unwrap();
     let s2 = b.reduce(RedOp::Sum, tc, 0, false).unwrap();
-    let out = b.binary(BinOp::Add, s1, s2).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, s1, s2).unwrap();
     let g = b.finish(out).unwrap();
 
     let mut wb = WeightStore::builder();
@@ -204,7 +204,7 @@ impl Device for RecordingDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), std::convert::Infallible> {
         self.recorder.dispatches.borrow_mut().push(DispatchRecord {
             input_elems: d.inputs.iter().map(|a: &Arg<'_, Self>| a.elems).collect(),
             input_offsets: d.inputs.iter().map(|a: &Arg<'_, Self>| a.offset).collect(),
@@ -270,7 +270,7 @@ impl Device for RecordingDevice {
 /// [64] arena slot but must still publish length 1.
 ///
 /// Mutation (card 547b, applied by hand, reverted, never left in the tree): in
-/// `crates/poot-executor/src/engine.rs`'s `walk`, build every `Arg` with `elems: 0` again (the
+/// `crates/poot-executor/src/engine/execution/transaction.rs`'s `walk`, build every `Arg` with `elems: 0` again (the
 /// pre-547b placeholder). Every assertion below failed (`0` instead of the value's real length,
 /// starting with eqn 0's inputs: expected `[64, 64]`, got `[0, 0]`); restoring `elems` from the
 /// stored `(Loc, u32)` pairs made every one green again.
@@ -353,7 +353,7 @@ fn program_arena_bytes_equals_what_the_engine_allocates() {
 /// stage (`s`, and the result), where the stages' own arenas would add up to two.
 ///
 /// Mutation: allocate every stage's slots separately again (`EntryArena::plan` called once per stage in
-/// `Engine::load_entry`); the engine's Activation bytes exceed the shared figure by one `[64]` slot (256 B).
+/// `EntryLoader::load_entry`); the engine's Activation bytes exceed the shared figure by one `[64]` slot (256 B).
 #[test]
 fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
     let (_, store, _map) = fixture();
@@ -363,15 +363,15 @@ fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
     let s;
     {
         let _layer = b.layer_scope(0);
-        let v1 = b.binary(BinOp::Add, ta, tb).unwrap();
+        let v1 = b.binary(ElementwiseBinOp::Add, ta, tb).unwrap();
         s = b.reduce(RedOp::Sum, v1, 0, false).unwrap();
     }
     let out;
     {
         let _layer = b.layer_scope(1);
         let wide = b.broadcast(s, vec![K]).unwrap();
-        let m1 = b.binary(BinOp::Add, wide, ta).unwrap();
-        let m2 = b.binary(BinOp::Mul, m1, tb).unwrap();
+        let m1 = b.binary(ElementwiseBinOp::Add, wide, ta).unwrap();
+        let m2 = b.binary(ElementwiseBinOp::Mul, m1, tb).unwrap();
         out = b.reduce(RedOp::Sum, m2, 0, false).unwrap();
     }
     let g = b.finish(out).unwrap();
@@ -429,7 +429,7 @@ fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
 /// against the plan's own accessor is true by construction for any plan, correct or not - a
 /// `BufferPlan::arena_bytes` double-count bug, or any other wrong plan, would pass this assertion as
 /// long as the engine keeps reading the same (wrong) plan it is being checked against). Entries never
-/// share arena buffers with each other (each `Engine::load_entry` call allocates its own
+/// share arena buffers with each other (each `EntryLoader::load_entry` call allocates its own
 /// `arena: Vec<D::Buffer>`), so the real aggregate is `2x` one entry's bytes, not a coincidence of
 /// the fixture repeating.
 #[test]
@@ -509,11 +509,11 @@ fn state_commit_export_keeps_its_own_slot_through_the_epilogue() {
         )
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![K])).unwrap();
-    let v1 = b.binary(BinOp::Add, a, bias).unwrap();
-    let new_a = b.binary(BinOp::Add, s, bias).unwrap();
-    let junk = b.binary(BinOp::Add, v1, v1).unwrap();
-    let new_s = b.binary(BinOp::Add, a, bias).unwrap();
-    let result = b.binary(BinOp::Add, junk, new_s).unwrap();
+    let v1 = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
+    let new_a = b.binary(ElementwiseBinOp::Add, s, bias).unwrap();
+    let junk = b.binary(ElementwiseBinOp::Add, v1, v1).unwrap();
+    let new_s = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
+    let result = b.binary(ElementwiseBinOp::Add, junk, new_s).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(result).with_state(&[(a, new_a), (s, new_s)]))
         .unwrap();
@@ -567,7 +567,7 @@ fn state_commit_export_keeps_its_own_slot_through_the_epilogue() {
 /// 64 elements) asserts 64 against its view of 63; the same fixture and device allocate exactly and step
 /// cleanly when no buffer is short.
 ///
-/// Mutation: remove the `check_arg_lengths` call in `Engine::walk` (`crates/poot-executor/src/engine.rs`);
+/// Mutation: remove the `check_arg_lengths` call in `Execution::walk` (`crates/poot-executor/src/engine/execution/transaction.rs`);
 /// the device then records the dispatches and the step succeeds, so the `Err` assertion goes red.
 #[test]
 fn a_dispatch_longer_than_its_buffer_is_refused_before_the_device_sees_it() {
@@ -652,7 +652,7 @@ fn offset_fixture() -> (Graph, Arc<WeightStore>, Arc<poot_weights::WeightMap>) {
         .unwrap();
     let rows = b.slice(k_in, 0, 4, 8).unwrap();
     let out = b.reduce(RedOp::Sum, rows, 1, false).unwrap();
-    let k_out = b.binary(BinOp::Add, k_in, k_in).unwrap();
+    let k_out = b.binary(ElementwiseBinOp::Add, k_in, k_in).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(k_in, k_out)]))
         .unwrap();
@@ -686,7 +686,7 @@ fn a_view_is_bound_at_its_offset() {
 /// 64-element window at byte 256 of the 128-element state asserts 64 against a 127-element buffer: `elems` alone is
 /// within capacity, `offset + elems` is not.
 ///
-/// Mutation: count `elems` only in `check_arg_lengths` (`crates/poot-executor/src/engine.rs`, drop `start`): the
+/// Mutation: count `elems` only in `check_arg_lengths` (`crates/poot-executor/src/engine/execution/transaction.rs`, drop `start`): the
 /// dispatch reaches the device and the step succeeds, so this row goes red.
 #[test]
 fn an_arg_past_its_buffer_is_refused() {

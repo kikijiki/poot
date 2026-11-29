@@ -22,8 +22,8 @@
 use std::cell::RefCell;
 
 use poot_graph_ir::{
-    BinOp, Builder, BuilderError, Graph, IndexRange, Outputs, Slot, StateRole, TensorType, Traced,
-    ValidationId, ops,
+    Builder, BuilderError, ElementwiseBinOp, Graph, IndexRange, Outputs, Slot, StateRole,
+    TensorType, Traced, ValidationId, ops,
 };
 use poot_tensor::DType;
 use poot_weights::{NormRole, WeightId, WeightMap, WeightRole};
@@ -578,7 +578,7 @@ impl LayerScale {
 
     /// `x` times the scalar.
     pub fn apply(&self, b: &Builder, x: Traced) -> Result<Traced, TraceError> {
-        Ok(b.binary(BinOp::Mul, x, self.0.declare_f32(b)?)?)
+        Ok(b.binary(ElementwiseBinOp::Mul, x, self.0.declare_f32(b)?)?)
     }
 }
 
@@ -663,8 +663,12 @@ pub fn standard_layer(
                 residual: x,
             },
         )?;
-        let joined = b.binary(BinOp::Add, scaled(b, p, mixed)?, scaled(b, p, fed)?)?;
-        return Ok(b.binary(BinOp::Add, x, joined)?);
+        let joined = b.binary(
+            ElementwiseBinOp::Add,
+            scaled(b, p, mixed)?,
+            scaled(b, p, fed)?,
+        )?;
+        return Ok(b.binary(ElementwiseBinOp::Add, x, joined)?);
     }
     let post = |i: usize| norms.post.as_ref().map(|post| &post[i]);
     let x = residual_block(b, x, &norms.attn, post(0), p, |b, input| {
@@ -708,13 +712,13 @@ fn residual_block(
             )?
         }
     };
-    Ok(b.binary(BinOp::Add, x, scaled(b, p, out)?)?)
+    Ok(b.binary(ElementwiseBinOp::Add, x, scaled(b, p, out)?)?)
 }
 
 /// `out` times the layer's residual scale, when it has one.
 fn scaled(b: &Builder, p: &LayerParams, out: Traced) -> Result<Traced, TraceError> {
     Ok(match p.residual_scale {
-        Some(scale) => b.binary_scalar(BinOp::Mul, out, Builder::f32(scale))?,
+        Some(scale) => b.binary_scalar(ElementwiseBinOp::Mul, out, Builder::f32(scale))?,
         None => out,
     })
 }
@@ -844,7 +848,7 @@ pub fn standard_stack(
 ) -> Result<Traced, TraceError> {
     let mut x = w.embed.embed(b, step.tokens())?;
     if let Some(scale) = p.embed_scale {
-        x = b.binary_scalar(BinOp::Mul, x, Builder::f32(scale))?;
+        x = b.binary_scalar(ElementwiseBinOp::Mul, x, Builder::f32(scale))?;
     }
     if let Some(embed_norm) = &w.embed_norm {
         x = norm_with(b, x, embed_norm, p.norm)?;
@@ -880,7 +884,7 @@ pub fn standard_stack(
     }
     let logits = w.head.logits(b, x)?;
     let logits = match p.logit_divisor {
-        Some(divisor) => b.binary_scalar(BinOp::Div, logits, Builder::f32(divisor))?,
+        Some(divisor) => b.binary_scalar(ElementwiseBinOp::Div, logits, Builder::f32(divisor))?,
         None => logits,
     };
     match p.softcap {

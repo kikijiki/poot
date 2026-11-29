@@ -4,7 +4,7 @@
 //!
 //! Every row drives the production `compile` and reads what `Program::planned()` holds.
 
-use poot_graph_ir::op::{BinOp, ContractionHead, ExpertRows};
+use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ExpertRows};
 use poot_graph_ir::{Builder, Graph, MatmulPrecision, OpKind, TensorType};
 use poot_graph_plan::{
     Capability, CompileError, CompileLimits, CompileOptions, KernelChoice, PlanError, Program,
@@ -65,14 +65,22 @@ fn routed_ffn(rows: usize) -> Graph {
         .unwrap();
     let up = b.indexed_matmul(x, stack("up", INTER, WIDTH), ids).unwrap();
     let hidden = b
-        .binary(BinOp::Mul, poot_graph_ir::ops::silu(&b, gate).unwrap(), up)
+        .binary(
+            ElementwiseBinOp::Mul,
+            poot_graph_ir::ops::silu(&b, gate).unwrap(),
+            up,
+        )
         .unwrap();
     let down = b
         .indexed_matmul(hidden, stack("down", WIDTH, INTER), ids)
         .unwrap();
     let weights = b.constant("weights", TensorType::f32(vec![rows])).unwrap();
     let out = b
-        .binary(BinOp::Mul, down, b.reshape(weights, vec![rows, 1]).unwrap())
+        .binary(
+            ElementwiseBinOp::Mul,
+            down,
+            b.reshape(weights, vec![rows, 1]).unwrap(),
+        )
         .unwrap();
     b.finish(out).unwrap()
 }

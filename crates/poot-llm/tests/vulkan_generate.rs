@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use poot_graph_plan::{CompileLimits, CompileOptions};
 use poot_llm::driver::{
-    BackendChoice, Driver, DriverOptions, GenerateRequest, Layout, ModelHandle, PreparedSetLimits,
-    Serving, open_executor, program_retention,
+    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, ModelHandle,
+    PreparedSetLimits, Serving, open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::registry::Registry;
@@ -138,7 +138,7 @@ fn driver(
     Some(
         Driver::new(Arc::clone(handle), executor, options(chunk, 64))
             .unwrap()
-            .serve(Layout::Contiguous),
+            .serve(AdmittedKvLayout::Contiguous),
     )
 }
 

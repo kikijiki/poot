@@ -7,7 +7,7 @@ use crate::error::check;
 use crate::hsaco::{BoundKernarg, KernelHandle};
 use crate::owner::HsaRuntimeOwner;
 use crate::queue::{QueueLayout, take_queue_reference};
-use crate::{DeviceFault, RocmError, bindings, ffi};
+use crate::{DeviceFault, InFlightReport, RocmError, bindings, ffi};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot};
 use poot_target::MemoryDomain;
 use std::ffi::c_void;
@@ -477,12 +477,30 @@ impl std::fmt::Debug for Held {
     not(test),
     expect(
         dead_code,
-        reason = "owned so a timed-out submission's resources are never released; the tests read them"
+        reason = "the signal is owned so it is never released; only the tests read it"
     )
 )]
 pub(crate) struct Abandoned {
     pub(crate) signal: bindings::hsa_signal_t,
     pub(crate) held: Held,
+}
+
+impl From<PendingSubmission> for Abandoned {
+    fn from(batch: PendingSubmission) -> Self {
+        Self {
+            signal: batch.signal,
+            held: batch.held,
+        }
+    }
+}
+
+/// Why a bounded wait gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitFailure {
+    /// The device reported this fault, so what was waited for will not happen.
+    Lost(DeviceFault),
+    /// The wait bound elapsed first.
+    TimedOut,
 }
 
 /// Ownership record of every timed-out wait. A timeout cannot prove the packet or copy finished, so
@@ -534,6 +552,23 @@ impl TimeoutLeaks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(abandoned);
         self.poison();
+    }
+
+    /// Call `visit` for every kernel dispatch of the abandoned submissions, with its bound kernarg.
+    pub(crate) fn for_each_abandoned_dispatch(
+        &self,
+        mut visit: impl FnMut(&KernelHandle, &BoundKernarg),
+    ) {
+        let abandoned = self
+            .abandoned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for submission in abandoned.iter() {
+            let held = &submission.held;
+            for (kernel, bound) in held.kernels.iter().zip(&held.kernargs) {
+                visit(kernel, bound);
+            }
+        }
     }
 
     /// Release the context's queue: destroy it when healthy, or keep it when poisoned, since a packet
@@ -636,12 +671,63 @@ impl RocmContext {
         self.timeouts.is_poisoned()
     }
 
-    /// Refuse `op` with [`RocmError::ContextPoisoned`] before it touches the queue.
-    pub(crate) fn ensure_not_poisoned(&self, op: &'static str) -> Result<(), RocmError> {
-        if self.is_poisoned() {
-            return Err(RocmError::ContextPoisoned { op });
+    /// Refuse `op` on a poisoned context, with [`Self::refusal`]'s error. Every entry point that touches
+    /// the queue or the DMA engine checks this first.
+    pub fn ensure_not_poisoned(&self, op: &'static str) -> Result<(), RocmError> {
+        if !self.is_poisoned() {
+            return Ok(());
         }
-        Ok(())
+        Err(self.refusal(op))
+    }
+
+    /// Why this poisoned context refuses `op`: [`RocmError::DeviceLost`] whenever the device reported a
+    /// fault, whichever call asks and however many asked before, and [`RocmError::ContextPoisoned`] for a
+    /// poison without one (a timed-out wait). A fault arrives on an HSA thread at any moment, with or
+    /// without batches pending, and a caller may discard an error, so no call's answer uses it up.
+    pub(crate) fn refusal(&self, op: &'static str) -> RocmError {
+        match self.timeouts.fault() {
+            Some(fault) => self.device_lost(fault),
+            None => RocmError::ContextPoisoned { op },
+        }
+    }
+
+    /// The error of a wait that gave up on `unfinished`. All of it moves to the leak list, which poisons
+    /// the context, before the error is built, so a loss is reported once, over everything abandoned.
+    /// `tag` names the wait in a timeout.
+    pub(crate) fn give_up(
+        &self,
+        failure: WaitFailure,
+        tag: &'static str,
+        unfinished: impl IntoIterator<Item = Abandoned>,
+    ) -> RocmError {
+        for submission in unfinished {
+            self.timeouts.abandon(submission);
+        }
+        match failure {
+            WaitFailure::Lost(fault) => self.device_lost(fault),
+            WaitFailure::TimedOut => RocmError::QueueWaitTimeout(self.wait_timeout.as_secs(), tag),
+        }
+    }
+
+    /// The error of a device lost to `fault`, the one constructor of [`RocmError::DeviceLost`]: every
+    /// pending batch moves to the leak list, and the report covers every dispatch abandoned there. The
+    /// list only grows, so each later report covers at least what an earlier one did.
+    pub(crate) fn device_lost(&self, fault: DeviceFault) -> RocmError {
+        let pending = std::mem::take(&mut *self.lock_pending());
+        for batch in pending {
+            self.timeouts.abandon(batch.into());
+        }
+        let mut in_flight = Box::<InFlightReport>::default();
+        self.timeouts.for_each_abandoned_dispatch(|kernel, bound| {
+            in_flight.record(self, fault, kernel, bound);
+        });
+        RocmError::DeviceLost { fault, in_flight }
+    }
+
+    pub(crate) fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<PendingSubmission>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

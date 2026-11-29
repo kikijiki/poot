@@ -1,14 +1,14 @@
-use super::RuntimeError;
+use super::WgpuError;
 use poot_target::BufferStorage;
 
 #[test]
 fn flush_uploads_completes_pending_bytes_without_a_later_submit_gpu() {
-    use crate::Context;
+    use crate::WgpuContext;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
     use std::time::Duration;
 
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let a: Vec<u8> = (0..256).map(|i| (i % 127 + 1) as u8).collect();
@@ -68,7 +68,7 @@ fn flush_uploads_completes_pending_bytes_without_a_later_submit_gpu() {
 }
 
 mod segment_layout_tests {
-    use super::RuntimeError;
+    use super::WgpuError;
     use crate::buffer::test_only::segment_byte_layout;
 
     #[test]
@@ -82,7 +82,7 @@ mod segment_layout_tests {
     fn segment_layout_rejects_overlong_segment() {
         assert!(matches!(
             segment_byte_layout([(1, 1), (5, 4)]),
-            Err(RuntimeError::SegmentLength {
+            Err(WgpuError::SegmentLength {
                 segment: 1,
                 requested: 5,
                 available: 4
@@ -92,12 +92,12 @@ mod segment_layout_tests {
 }
 
 /// Card 531c: `submit_cached` has no per-dispatch sync of its own, so a fault it raises
-/// must still surface at the resident path's next real sync point (`Context::download_f32`), not be
+/// must still surface at the resident path's next real sync point (`WgpuContext::download_f32`), not be
 /// silently swallowed the way it was before this fix (confirmed empirically:
 /// `submit_once` on a faulting input returned `Ok(())`, `out` held robust-buffer-access garbage).
 mod pending_fault_tests {
     use crate::buffer::test_only::BufferSegment;
-    use crate::{Context, RuntimeError};
+    use crate::{WgpuContext, WgpuError};
     use poot_codegen::CompiledKernel;
     use poot_kernel_ir::Body;
 
@@ -113,7 +113,7 @@ mod pending_fault_tests {
         let out = poot_codegen::artifact_path(
             &dir,
             "assert_trap_pending_fault",
-            poot_codegen::Target::SpirvVulkan,
+            poot_codegen::CodegenTarget::SpirvVulkan,
         );
         let artifact = poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out)
             .expect("assert_trap must compile to SpirV");
@@ -136,7 +136,7 @@ mod pending_fault_tests {
         );
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
@@ -180,7 +180,7 @@ mod pending_fault_tests {
             "idx[2] == 4 is out of range for a 4-element data buffer; the resident path's next sync must \
              report the fault, not silently return the faulting lane's garbage",
         );
-        let RuntimeError::KernelAssertFailed { kernel, code } = err else {
+        let WgpuError::KernelAssertFailed { kernel, code } = err else {
             panic!("expected KernelAssertFailed, got {err:?}");
         };
         assert_eq!(kernel, "assert_trap_fault");
@@ -198,7 +198,7 @@ mod pending_fault_tests {
     /// `submit_dispatches`, which rebuilds one fresh per call), so it must be re-zeroed and
     /// re-registered on every call - built once here (`build_cached_dispatch`), then re-submitted 3
     /// times over the SAME `CachedDispatch`/buffers with different index content
-    /// (`Context::write_u32`), proving both halves: a step-2 fault is caught, and it does not haunt
+    /// (`WgpuContext::write_u32`), proving both halves: a step-2 fault is caught, and it does not haunt
     /// step 3 once the input is back in range.
     #[test]
     fn submit_cached_error_word_is_rezeroed_and_rechecked_every_step() {
@@ -206,12 +206,12 @@ mod pending_fault_tests {
         assert!(body.has_trap());
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
 
-        // Rewritten in place between steps (`Context::write_u32`), so it needs `upload_u32_writable`
+        // Rewritten in place between steps (`WgpuContext::write_u32`), so it needs `upload_u32_writable`
         // (COPY_DST), not the plain `upload_u32`.
         let idx = ctx.upload_u32_writable(&[3u32, 0, 2, 1]);
         let data = ctx.upload_f32(&[10.0f32, 20.0, 30.0, 40.0]);
@@ -224,10 +224,10 @@ mod pending_fault_tests {
                 [64, 1, 1],
                 [4, 1, 1],
                 &[
-                    crate::Binding::at_base(&idx, idx.elem_count()),
-                    crate::Binding::at_base(&data, data.elem_count()),
+                    crate::WgpuKernelArg::at_base(&idx, idx.elem_count()),
+                    crate::WgpuKernelArg::at_base(&data, data.elem_count()),
                 ],
-                crate::Binding::at_base(&out, out.elem_count()),
+                crate::WgpuKernelArg::at_base(&out, out.elem_count()),
             )
             .expect("build_cached_dispatch");
 
@@ -263,7 +263,7 @@ mod pending_fault_tests {
             "step 2: idx[2] == 4 is out of range; the reused error buffer must still fault",
         );
         assert!(
-            matches!(err, RuntimeError::KernelAssertFailed { ref kernel, code: 2 }
+            matches!(err, WgpuError::KernelAssertFailed { ref kernel, code: 2 }
             if kernel == "assert_trap_cached"),
             "expected labeled KernelAssertFailed code 2, got {err:?}"
         );
@@ -296,10 +296,10 @@ mod pending_fault_tests {
     /// each call must bump the Staging count again, not just the one at build time.
     ///
     /// Mutation (recorded here, applied by hand, never left in the tree; card 547a): in
-    /// `Context::download_f32`/`download_segments_u32`/`read_bytes`
+    /// `WgpuContext::download_f32`/`download_segments_u32`/`read_bytes`
     /// (`crates/poot-wgpu-runtime/src/context/readback.rs`), commented out each function's
     /// `let _staging_guard = self.tag_alloc(BufferRole::Staging, ...);` line, and in
-    /// `Context::stage_pending_faults` (`crates/poot-wgpu-runtime/src/context/dispatch.rs`), changed `let
+    /// `WgpuContext::stage_pending_faults` (`crates/poot-wgpu-runtime/src/context/dispatch.rs`), changed `let
     /// guard = self.tag_alloc(BufferRole::Staging, 4);` to charge a fresh, disconnected
     /// `MemoryCounters::new()` instead. Result: RED - `staging_after_download.allocations >
     /// staging_after_build.allocations` failed ("download_f32's own readback staging buffer, plus the
@@ -312,7 +312,7 @@ mod pending_fault_tests {
         assert!(body.has_trap());
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
@@ -320,7 +320,7 @@ mod pending_fault_tests {
         let data = ctx.upload_f32(&[10.0f32, 20.0, 30.0, 40.0]);
         let out = ctx.alloc_f32(4);
 
-        let staging_snapshot = |ctx: &Context| -> poot_runtime_common::MemoryCounterSnapshot {
+        let staging_snapshot = |ctx: &WgpuContext| -> poot_runtime_common::MemoryCounterSnapshot {
             ctx.memory()
                 .into_iter()
                 .find(|&(role, _)| role == poot_runtime_common::BufferRole::Staging)
@@ -339,10 +339,10 @@ mod pending_fault_tests {
                 [64, 1, 1],
                 [4, 1, 1],
                 &[
-                    crate::Binding::at_base(&idx, idx.elem_count()),
-                    crate::Binding::at_base(&data, data.elem_count()),
+                    crate::WgpuKernelArg::at_base(&idx, idx.elem_count()),
+                    crate::WgpuKernelArg::at_base(&data, data.elem_count()),
                 ],
-                crate::Binding::at_base(&out, out.elem_count()),
+                crate::WgpuKernelArg::at_base(&out, out.elem_count()),
             )
             .expect("build_cached_dispatch");
 
@@ -415,15 +415,15 @@ mod pending_fault_tests {
 
 /// Card 527 review G1: `write_f32`/`write_i32`/`write_u32` are release-checked, `Result`-returning copy
 /// entry points, not a panic (round 1's mistake) and not silently unchecked (round 2's
-/// mistake, this round's fix). Each test drives the real public API - `Context::upload_i32_writable` +
-/// `DeviceBuffer::with_storage` + `Context::write_f32` - no forged private field. Needs a real device
+/// mistake, this round's fix). Each test drives the real public API - `WgpuContext::upload_i32_writable` +
+/// `WgpuBuffer::with_storage` + `WgpuContext::write_f32` - no forged private field. Needs a real device
 /// only to obtain a `wgpu::Buffer` handle; the check itself is host-side bookkeeping. `write_f32_at`/
 /// `write_i32_at` (the former partial-write analogues, Card 527 review G2) are deleted (Card 547a,
 /// strict dead-pub).
 mod storage_checked_write_tests {
 
-    use crate::Context;
-    use crate::RuntimeError;
+    use crate::WgpuContext;
+    use crate::WgpuError;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
     use poot_target::BufferStorage;
@@ -438,7 +438,7 @@ mod storage_checked_write_tests {
     /// -> passes.
     #[test]
     fn write_into_a_genuinely_mismatched_buffer_is_refused() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let buf = ctx.upload_i32_writable(&[0, 0, 0, 0]);
@@ -447,7 +447,7 @@ mod storage_checked_write_tests {
             .expect_err("an i32-tagged buffer must not accept an f32 write");
         assert!(matches!(
             error,
-            RuntimeError::RepresentationMismatch {
+            WgpuError::RepresentationMismatch {
                 op: "write_f32",
                 ..
             }
@@ -459,7 +459,7 @@ mod storage_checked_write_tests {
     /// vacuously always-failing, and a legitimate lane flip is not blocked.
     #[test]
     fn write_into_a_buffer_retagged_to_match_binds_cleanly() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let buf = ctx
@@ -472,9 +472,9 @@ mod storage_checked_write_tests {
 
 /// GP (spec 007): a profiled context records a dispatch with positive host wall, byte counts, and
 /// (when the adapter has TIMESTAMP_QUERY) a positive device time. The result matches the unprofiled path.
-/// In-crate (not `tests/`) because it drives `Context::timestamps_available`, `pub(crate)` only.
+/// In-crate (not `tests/`) because it drives `WgpuContext::timestamps_available`, `pub(crate)` only.
 mod profiled_dispatch_tests {
-    use crate::Context;
+    use crate::WgpuContext;
     use poot_codegen::CompiledKernel;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::{open_or_skip, skip_unsupported};
@@ -482,7 +482,7 @@ mod profiled_dispatch_tests {
     fn spv_for(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
         let dir = std::env::temp_dir().join("poot-wgpu-runtime-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
         let artifact = poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &out)
             .expect("compile spirv");
         poot_codegen::kernel_handle(body, &artifact).unwrap()
@@ -492,7 +492,7 @@ mod profiled_dispatch_tests {
     fn profiled_dispatch_records_stats() {
         use poot_runtime_common::{CallPurpose, TransferDirection};
 
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new_with_device_timing(64))
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(64))
         else {
             return;
         };
@@ -508,10 +508,10 @@ mod profiled_dispatch_tests {
                 [64, 1, 1],
                 [5, 1, 1],
                 &[
-                    crate::Binding::at_base(&a, 5),
-                    crate::Binding::at_base(&b, 5),
+                    crate::WgpuKernelArg::at_base(&a, 5),
+                    crate::WgpuKernelArg::at_base(&b, 5),
                 ],
-                crate::Binding::at_base(&out, 5),
+                crate::WgpuKernelArg::at_base(&out, 5),
             )
             .expect("build cached dispatch");
         ctx.submit_cached(&[&dispatch]).expect("submit");
@@ -542,21 +542,21 @@ mod profiled_dispatch_tests {
     }
 
     /// Card 547a: the Card 552 typed device-timing path's per-batch timestamp
-    /// resolve/read buffers (`Context::submit_encoded`'s `query_set`/`ts_guard`, built only when
+    /// resolve/read buffers (`WgpuContext::submit_encoded`'s `query_set`/`ts_guard`, built only when
     /// `TIMESTAMP_QUERY` is available and device timing is on) must be visible to `MemoryCounters`
     /// under `BufferRole::Staging`, not only `alloc_f32`. Skips cleanly when the adapter has no
     /// `TIMESTAMP_QUERY` (`query_set` then always stays `None` and charges nothing, which is
     /// correct, not a gap to test here).
     ///
     /// Mutation (recorded here, applied by hand, never left in the tree; card 547a): in
-    /// `Context::submit_encoded` (`crates/poot-wgpu-runtime/src/context/dispatch.rs`), changed `let guard
+    /// `WgpuContext::submit_encoded` (`crates/poot-wgpu-runtime/src/context/dispatch.rs`), changed `let guard
     /// = self.tag_alloc(BufferRole::Staging, (bytes * 2) as usize);` to charge a fresh, disconnected
     /// `MemoryCounters::new()` instead. Result: RED - "the typed device-timing path's timestamp
     /// buffers must be charged under BufferRole::Staging: before=0, after=0" (no increase).
     /// Reverted: GREEN.
     #[test]
     fn device_timed_batch_charges_its_timestamp_buffers_as_staging() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new_with_device_timing(64))
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(64))
         else {
             return;
         };
@@ -576,10 +576,10 @@ mod profiled_dispatch_tests {
                 [64, 1, 1],
                 [5, 1, 1],
                 &[
-                    crate::Binding::at_base(&a, 5),
-                    crate::Binding::at_base(&b, 5),
+                    crate::WgpuKernelArg::at_base(&a, 5),
+                    crate::WgpuKernelArg::at_base(&b, 5),
                 ],
-                crate::Binding::at_base(&out, 5),
+                crate::WgpuKernelArg::at_base(&out, 5),
             )
             .expect("build cached dispatch");
         let staging_before: poot_runtime_common::MemoryCounterSnapshot = ctx
@@ -612,7 +612,7 @@ mod profiled_dispatch_tests {
 /// a different f32 than computing them separately (two roundings), so a passing dispatch is real evidence
 /// the decoration worked, not a coincidence of rows where fusion would not have mattered anyway.
 mod no_contract_tests {
-    use crate::{Context, KernelBuffer};
+    use crate::{KernelBuffer, WgpuContext};
     use poot_codegen::CompiledKernel;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
@@ -620,7 +620,7 @@ mod no_contract_tests {
     fn spv_for(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
         let dir = std::env::temp_dir().join("poot-wgpu-runtime-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
         let artifact = poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &out)
             .expect("compile spirv");
         poot_codegen::kernel_handle(body, &artifact).unwrap()
@@ -656,7 +656,7 @@ mod no_contract_tests {
 
     #[test]
     fn spirv_no_contract_marker_matches_unfused_reference_on_fma_sensitive_rows() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let rows = fma_sensitive_rows(64);
@@ -701,7 +701,7 @@ mod no_contract_tests {
     /// diverges from the unfused reference on the same FMA-sensitive rows the marked test uses.
     #[test]
     fn spirv_unmarked_probe_diverges_from_unfused_reference_on_the_same_rows() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let rows = fma_sensitive_rows(64);
@@ -742,7 +742,7 @@ mod no_contract_tests {
 }
 
 /// Card 144 / spec 134 P0.75: real dispatch (not just static llc/spirv-val) of the vec4-load SPIR-V shape
-/// from `tests/fixtures/dispatch_probe/`, through `Context` on RADV with a readback check. In-crate (not
+/// from `tests/fixtures/dispatch_probe/`, through `WgpuContext` on RADV with a readback check. In-crate (not
 /// `tests/`) because it drives `KernelBuffer::read_write_f32`, `pub(crate)` only (dead-pub has no
 /// exemption for a pub item an integration test alone would keep alive). The fixture is hand-written raw
 /// LLVM IR (not a `poot_kernel_ir::Body`), so this shells out to `llc` directly, skip-if-absent, same
@@ -754,7 +754,7 @@ mod vec4_probe_tests {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use crate::{Context, KernelBuffer};
+    use crate::{KernelBuffer, WgpuContext};
     use poot_codegen::KernelCode;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
@@ -835,7 +835,7 @@ mod vec4_probe_tests {
     #[test]
     fn vec4_load_store_runs_on_gpu() {
         poot_test_util::toolchain::require_tools(&["llc", "spirv-val"]);
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let ll = include_str!("../tests/fixtures/dispatch_probe/A1_vec4_typed_buffer_WORKS.ll");
@@ -875,11 +875,11 @@ mod cached_pass_packing;
 /// byte count.
 #[test]
 fn bf16_round_trips_through_the_storage_typed_primitives_with_exactly_elems_times_2_bytes_gpu() {
-    use crate::Context;
+    use crate::WgpuContext;
     use poot_runtime_common::device_skip::open_or_skip;
     use poot_runtime_common::{BufferRole, DeviceBackend};
 
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let elems = 17usize; // odd count: a 4-byte-lane mutation would desync the tail element.
@@ -913,13 +913,13 @@ fn bf16_round_trips_through_the_storage_typed_primitives_with_exactly_elems_time
 }
 
 /// Card 547a: `read_bytes` with an `out` longer than the source buffer's byte capacity must
-/// return the typed [`RuntimeError::RangeOutOfBounds`] (mirroring [`Context::write_with`]'s own
+/// return the typed [`WgpuError::RangeOutOfBounds`] (mirroring [`WgpuContext::write_with`]'s own
 /// `checked_byte_range` check), never panic inside wgpu's own validation layer. A BF16 buffer (odd
 /// element count, so its allocated capacity is itself padded to a 4-byte multiple below the
 /// requested-but-refused size) is the same shape an earlier bug had: `out.len()` not a multiple of
 /// 4 used to make the device-side padded copy overrun a source whose own capacity was never checked.
 ///
-/// Mutation (recorded here, applied by hand against real hardware, never left in the tree; card 547a): in `Context::read_bytes` (`crates/poot-wgpu-runtime/src/context/readback.rs`), removed the
+/// Mutation (recorded here, applied by hand against real hardware, never left in the tree; card 547a): in `WgpuContext::read_bytes` (`crates/poot-wgpu-runtime/src/context/readback.rs`), removed the
 /// `checked_byte_range("read_bytes", b, 0, out.len())?;` call at the top of the function (the
 /// `size`/`padded_capacity` cap stays, so the device-side copy itself does not overrun - it is the
 /// final `out.copy_from_slice(&data[..out.len()])` that reads past the now-shorter mapped range).
@@ -929,11 +929,11 @@ fn bf16_round_trips_through_the_storage_typed_primitives_with_exactly_elems_time
 /// `68 = 17*4` the oversized request). Reverted: GREEN.
 #[test]
 fn read_bytes_past_the_buffers_end_is_a_typed_refusal_not_a_wgpu_panic_gpu() {
-    use crate::Context;
+    use crate::WgpuContext;
     use poot_runtime_common::device_skip::open_or_skip;
     use poot_runtime_common::{BufferRole, DeviceBackend};
 
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let elems = 17usize; // odd count: real capacity (34 bytes) is itself not a multiple of 4.
@@ -946,7 +946,7 @@ fn read_bytes_past_the_buffers_end_is_a_typed_refusal_not_a_wgpu_panic_gpu() {
         .read_bytes(&buf, &mut too_long)
         .expect_err("a read past the buffer's byte capacity must be refused, not panic");
     assert!(
-        matches!(err, RuntimeError::RangeOutOfBounds { .. }),
+        matches!(err, WgpuError::RangeOutOfBounds { .. }),
         "expected RangeOutOfBounds, got {err:?}"
     );
 
@@ -959,10 +959,10 @@ fn read_bytes_past_the_buffers_end_is_a_typed_refusal_not_a_wgpu_panic_gpu() {
 /// Card 552 SC-007: the typed, purpose-tagged [`poot_runtime_common::ExecutionCounters`] reconcile
 /// against real runtime-call events - an extra readback submit/wait changes `Readback` counters
 /// without moving `alloc_f32`'s own allocation count, and a known mixed-purpose submission (the one
-/// `queue.submit` of a `Context::read_bytes`, which also copies a staged kernel-assert error word) counts
+/// `queue.submit` of a `WgpuContext::read_bytes`, which also copies a staged kernel-assert error word) counts
 /// once in the physical submit total.
 mod exec_counters_tests {
-    use crate::{Context, KernelBuffer};
+    use crate::{KernelBuffer, WgpuContext};
     use poot_codegen::CompiledKernel;
     use poot_runtime_common::device_skip::open_or_skip;
     use poot_runtime_common::{CallPurpose, DeviceBackend, TransferDirection};
@@ -970,21 +970,21 @@ mod exec_counters_tests {
     fn spv_for(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
         let dir = std::env::temp_dir().join("poot-wgpu-runtime-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
         let artifact = poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &out)
             .expect("compile spirv");
         poot_codegen::kernel_handle(body, &artifact).unwrap()
     }
 
     /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in
-    /// `Context::download_f32` (`context/readback.rs`), change `self.record_submit(CallPurpose::
+    /// `WgpuContext::download_f32` (`context/readback.rs`), change `self.record_submit(CallPurpose::
     /// Readback)` to `self.record_submit(CallPurpose::Compute)` (omit the dedicated Readback
     /// purpose, folding it into compute-only submits as the total). Result: RED - this test's
     /// `assert_eq!(after.calls(CallPurpose::Readback).submits, 1)` fails with `left: 0, right: 1`
     /// (the readback submit is counted under `Compute` instead). Reverted: GREEN.
     #[test]
     fn extra_readback_moves_readback_counters_not_compute_or_allocations_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let spv = spv_for(&poot_kernel_ir::fixtures::add_kernel(), "add_exec_counters");
@@ -1032,11 +1032,11 @@ mod exec_counters_tests {
     /// kernel-assert error word) counts once in the physical submit total, never split across `Readback` and
     /// `Validation`.
     ///
-    /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in `Context::read_bytes`, also call
+    /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in `WgpuContext::read_bytes`, also call
     /// `self.record_submit(CallPurpose::Validation)` for the same submission; the submit total is 2.
     #[test]
     fn one_mixed_purpose_submission_counts_once_in_the_total_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let body: poot_kernel_ir::Body = serde_json::from_str(include_str!(
@@ -1068,11 +1068,11 @@ mod exec_counters_tests {
     }
 }
 
-/// Card 552 review F1/F2/F6: one submit path (`Context::submit_encoded`) serves both the
-/// counters-only default and the typed detailed-timing path, and `Context::discard_device_timing`
+/// Card 552 review F1/F2/F6: one submit path (`WgpuContext::submit_encoded`) serves both the
+/// counters-only default and the typed detailed-timing path, and `WgpuContext::discard_device_timing`
 /// prevents a failed step's registrations from leaking into the next one's drain.
 mod device_timing_tests {
-    use crate::{CachedDispatch, Context, DeviceBuffer};
+    use crate::{CachedDispatch, WgpuBuffer, WgpuContext};
     use poot_codegen::CompiledKernel;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
@@ -1080,19 +1080,20 @@ mod device_timing_tests {
     fn kernel(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
         let dir = std::env::temp_dir().join("poot-wgpu-runtime-device-timing-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+        let path =
+            poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
         let artifact =
             poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &path).unwrap();
         poot_codegen::kernel_handle(body, &artifact).unwrap()
     }
 
     fn cached(
-        ctx: &Context,
+        ctx: &WgpuContext,
         label: &str,
         key: &str,
         kernel: &CompiledKernel,
-        inputs: &[&DeviceBuffer],
-        output: &DeviceBuffer,
+        inputs: &[&WgpuBuffer],
+        output: &WgpuBuffer,
         threads: u32,
     ) -> CachedDispatch {
         let input_lens: Vec<usize> = inputs.iter().map(|b| b.elem_count()).collect();
@@ -1105,9 +1106,9 @@ mod device_timing_tests {
             &inputs
                 .iter()
                 .zip(&input_lens)
-                .map(|(buffer, &len)| crate::Binding::at_base(buffer, len))
+                .map(|(buffer, &len)| crate::WgpuKernelArg::at_base(buffer, len))
                 .collect::<Vec<_>>(),
-            crate::Binding::at_base(output, output.elem_count()),
+            crate::WgpuKernelArg::at_base(output, output.elem_count()),
         )
         .unwrap()
     }
@@ -1115,7 +1116,7 @@ mod device_timing_tests {
     /// One two-dispatch batch (add, then square) run on a fresh context, returning the output and
     /// the `submits()` delta `submit_cached` touched (the diagnostic launch-tax counter: one
     /// `queue.submit` per `submit_cached` call).
-    fn run_batch(ctx: &Context, seed: f32) -> (Vec<f32>, usize) {
+    fn run_batch(ctx: &WgpuContext, seed: f32) -> (Vec<f32>, usize) {
         let add = kernel(&poot_kernel_ir::fixtures::add_kernel(), "dt-add");
         let square = kernel(&poot_kernel_ir::test_support::square_kernel(), "dt-square");
         let a = ctx.upload_f32(&[seed, seed + 1.0]);
@@ -1142,16 +1143,16 @@ mod device_timing_tests {
     /// probe (`poot-rocm-device`'s committed fixture), a single-lane busy loop of [`SPIN_ITERATIONS`]
     /// serial iterations: its duration is a property of the kernel, not of how fast or contended the GPU is, so
     /// the fixed [`WAIT_BOUND`] is outlasted on any device (a first measured run made the bound a function of
-    /// the machine's load, which flaked both ways). Mutation: pass `timeout: None` in `Context::wait_idle`;
+    /// the machine's load, which flaked both ways). Mutation: pass `timeout: None` in `WgpuContext::wait_idle`;
     /// the wait runs until the dispatch finishes and returns `Ok` (red). Mutation: do not poison the context
     /// on the timeout; the next call is not `Poisoned` (red).
     #[test]
     fn a_wait_past_its_bound_times_out_and_poisons_the_context() {
         let Some(ctx) = open_or_skip(
             DeviceBackend::Wgpu,
-            Context::new_with_options(crate::ContextOptions {
+            WgpuContext::new_with_options(crate::WgpuContextOptions {
                 wait_timeout: WAIT_BOUND,
-                ..crate::ContextOptions::default()
+                ..crate::WgpuContextOptions::default()
             }),
         ) else {
             return;
@@ -1169,7 +1170,7 @@ mod device_timing_tests {
         let timed_out = ctx.poll_wait();
         let elapsed = start.elapsed();
         assert!(
-            matches!(timed_out, Err(crate::RuntimeError::WaitTimeout { .. })),
+            matches!(timed_out, Err(crate::WgpuError::WaitTimeout { .. })),
             "got {timed_out:?} after {elapsed:?}"
         );
         assert!(
@@ -1178,7 +1179,7 @@ mod device_timing_tests {
         );
         let refused = ctx.poll_wait();
         assert!(
-            matches!(refused, Err(crate::RuntimeError::Poisoned { .. })),
+            matches!(refused, Err(crate::WgpuError::Poisoned { .. })),
             "got {refused:?}"
         );
     }
@@ -1197,10 +1198,11 @@ mod device_timing_tests {
     /// `assert!(matches!(detailed_time, DeviceTime::Measured(_)))` fails. Reverted: GREEN.
     #[test]
     fn counters_only_and_detailed_contexts_agree_on_output_and_submit_count_gpu() {
-        let Some(plain) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(plain) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
-        let Some(detailed) = open_or_skip(DeviceBackend::Wgpu, Context::new_with_device_timing(4))
+        let Some(detailed) =
+            open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(4))
         else {
             return;
         };
@@ -1244,7 +1246,7 @@ mod device_timing_tests {
     /// `assert_eq!(second.per_dispatch.len(), 2)` fails with `left: 4, right: 2`. Restored: GREEN.
     #[test]
     fn discard_device_timing_prevents_cross_step_contamination_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new_with_device_timing(4))
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(4))
         else {
             return;
         };
@@ -1286,7 +1288,7 @@ mod device_timing_tests {
     /// `waits()` does not move between the two `submit_cached` calls). Reverted: GREEN.
     #[test]
     fn max_in_flight_queries_bound_is_enforced_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new_with_device_timing(1))
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(1))
         else {
             return;
         };
@@ -1338,15 +1340,15 @@ mod device_timing_tests {
 
 /// POOT-1074: a write at a non-zero byte offset lands there and leaves its neighbours intact; an offset
 /// outside the buffer, an overflowing one and a misaligned one are typed refusals that write nothing.
-/// Mutation: ignore `offset` in `Context::write_with` (pass 0 to `queue.write_buffer`); the neighbour
+/// Mutation: ignore `offset` in `WgpuContext::write_with` (pass 0 to `queue.write_buffer`); the neighbour
 /// check goes red.
 #[test]
 fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() {
-    use crate::{Context, RuntimeError};
+    use crate::{WgpuContext, WgpuError};
     use poot_runtime_common::device_skip::open_or_skip;
     use poot_runtime_common::{BufferRole, DeviceBackend};
 
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let words =
@@ -1364,7 +1366,7 @@ fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() 
         assert!(
             matches!(
                 error,
-                RuntimeError::RangeOutOfBounds { .. } | RuntimeError::RangeOverflow { .. }
+                WgpuError::RangeOutOfBounds { .. } | WgpuError::RangeOverflow { .. }
             ),
             "offset {offset} len {len}: {error:?}"
         );
@@ -1372,7 +1374,7 @@ fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() 
     for (offset, len) in [(2, 4), (4, 2)] {
         let error = write_host_bytes(&ctx, &buf, offset, &vec![0u8; len]).unwrap_err();
         assert!(
-            matches!(error, RuntimeError::Misaligned { .. }),
+            matches!(error, WgpuError::Misaligned { .. }),
             "offset {offset} len {len}: {error:?}"
         );
     }
@@ -1387,11 +1389,11 @@ fn a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed() 
 /// Write `bytes` at `offset` of `buf` through the context's one write primitive, `write_with` (a test helper:
 /// the contexts have no slice-taking write of their own).
 fn write_host_bytes(
-    ctx: &crate::Context,
-    buf: &crate::DeviceBuffer,
+    ctx: &crate::WgpuContext,
+    buf: &crate::WgpuBuffer,
     offset: usize,
     bytes: &[u8],
-) -> Result<(), crate::RuntimeError> {
+) -> Result<(), crate::WgpuError> {
     ctx.write_with(buf, offset, bytes.len(), &mut |range, out| {
         out.copy_from_slice(&bytes[range.start - offset..range.end - offset]);
     })
@@ -1401,14 +1403,14 @@ fn write_host_bytes(
 /// write used to report it as a misaligned range (`write_with at byte offset 0 of 8397824 bytes is not word
 /// aligned`, a length that is a multiple of four). Driven through the production `write_with` on a device the
 /// test destroyed, the stand-in for the context a dispatch past the display watchdog resets.
-/// Mutation: map the missing staging view back to `RuntimeError::Misaligned`; the match goes red.
+/// Mutation: map the missing staging view back to `WgpuError::Misaligned`; the match goes red.
 #[test]
 fn an_upload_to_a_lost_device_is_a_device_loss_not_a_misaligned_range() {
-    use crate::{Context, RuntimeError};
+    use crate::{WgpuContext, WgpuError};
     use poot_runtime_common::device_skip::open_or_skip;
     use poot_runtime_common::{BufferRole, DeviceBackend};
 
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let buf = ctx
@@ -1422,7 +1424,7 @@ fn an_upload_to_a_lost_device_is_a_device_loss_not_a_misaligned_range() {
     assert!(
         matches!(
             error,
-            RuntimeError::DeviceLost { .. } | RuntimeError::StagingRefused { .. }
+            WgpuError::DeviceLost { .. } | WgpuError::StagingRefused { .. }
         ),
         "a write to a destroyed device: {error:?}"
     );

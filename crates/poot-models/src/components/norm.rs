@@ -1,6 +1,6 @@
 //! RMSNorm and LayerNorm over a mapped scale weight.
 
-use poot_graph_ir::{BinOp, Builder, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Traced, ops};
 
 use super::linear::Weight;
 use super::standard::ParamError;
@@ -71,7 +71,11 @@ pub fn norm_with(
     match &w.bias {
         Some(bias) => {
             let shape = b.aval(y)?.shape;
-            Ok(b.binary(BinOp::Add, y, b.broadcast(bias.declare_f32(b)?, shape)?)?)
+            Ok(b.binary(
+                ElementwiseBinOp::Add,
+                y,
+                b.broadcast(bias.declare_f32(b)?, shape)?,
+            )?)
         }
         None => Ok(y),
     }
@@ -84,7 +88,7 @@ pub fn norm(b: &Builder, x: Traced, w: &Weight, p: NormParams) -> Result<Traced,
         NormKind::Rms => Ok(ops::rmsnorm(b, x, w, p.eps)?),
         NormKind::Layer => Ok(ops::layernorm_no_bias(b, x, w, p.eps)?),
         NormKind::RmsPlusOne => {
-            let w = b.binary_scalar(BinOp::Add, w, Builder::f32(1.0))?;
+            let w = b.binary_scalar(ElementwiseBinOp::Add, w, Builder::f32(1.0))?;
             Ok(ops::rmsnorm(b, x, w, p.eps)?)
         }
     }

@@ -28,12 +28,15 @@ use std::sync::Arc;
 
 use crate::components::rope_table::{RopeFlavor, RopeSpec, RopeTable};
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::{BinOp, Builder, Graph, Scalar, Slot, SlotKey, TensorType, Traced, UnOp, ops};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, Scalar, Slot, SlotKey, TensorType, Traced,
+    ops,
+};
 use poot_quant::weights::WeightStore;
 use poot_tensor::{DType, HostTensor};
 use poot_weights::{AttnRole, FfnRole, NormRole, WeightId, WeightMap, WeightRole};
 
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::{NormKind, NormParams, norm};
 use crate::io::{
@@ -45,7 +48,7 @@ use crate::model::{
     TraceError,
 };
 use crate::multimodal::idefics3::tower::{PIXELS, PIXELS_TAG};
-use crate::names::{NameRow, Presence, Source, family_weights};
+use crate::names::{NameRow, Presence, TensorSource, family_weights};
 use crate::registry::RawConfig;
 use poot_text::{ChatFormat, HermesToolCodec};
 
@@ -104,7 +107,7 @@ pub(crate) const MAX_PATCHES: usize = 4096;
 const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::Tensor(name),
+        source: TensorSource::Tensor(name),
         presence: Presence::Required,
     }
 }
@@ -112,7 +115,7 @@ const fn tensor(role: WeightRole, name: &'static str) -> NameRow {
 const fn linear_row(role: WeightRole, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: "visual.blocks.",
             stem,
         },
@@ -123,7 +126,7 @@ const fn linear_row(role: WeightRole, stem: &'static str) -> NameRow {
 const fn layer_row(role: WeightRole, suffix: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor {
+        source: TensorSource::LayerTensor {
             prefix: "visual.blocks.",
             suffix,
         },
@@ -152,16 +155,16 @@ const HF_ROWS: &[NameRow] = &[
     layer_row(WeightRole::Ffn(FfnRole::DownBias), ".mlp.down_proj.bias"),
 ];
 
-const DEPTH: Field = Field::hf("depth");
-const WIDTH: Field = Field::hf("hidden_size");
-const INTER: Field = Field::hf("intermediate_size");
-const HEADS: Field = Field::hf("num_heads");
-const CHANNELS: Field = Field::hf("in_chans");
-const PATCH: Field = Field::hf("patch_size");
-const TEMPORAL: Field = Field::hf("temporal_patch_size");
-const MERGE: Field = Field::hf("spatial_merge_size");
-const WINDOW: Field = Field::hf("window_size");
-const OUT_WIDTH: Field = Field::hf("out_hidden_size");
+const DEPTH: ConfigField = ConfigField::hf("depth");
+const WIDTH: ConfigField = ConfigField::hf("hidden_size");
+const INTER: ConfigField = ConfigField::hf("intermediate_size");
+const HEADS: ConfigField = ConfigField::hf("num_heads");
+const CHANNELS: ConfigField = ConfigField::hf("in_chans");
+const PATCH: ConfigField = ConfigField::hf("patch_size");
+const TEMPORAL: ConfigField = ConfigField::hf("temporal_patch_size");
+const MERGE: ConfigField = ConfigField::hf("spatial_merge_size");
+const WINDOW: ConfigField = ConfigField::hf("window_size");
+const OUT_WIDTH: ConfigField = ConfigField::hf("out_hidden_size");
 const FULL_ATTENTION: &str = "fullatt_block_indexes";
 
 /// The tower's typed config: every value checked once, here, so tracing cannot fail on it.
@@ -572,12 +575,12 @@ fn same_id_mask(b: &Builder, ids: Traced) -> Result<Traced, TraceError> {
     let along_columns = b.broadcast(b.reshape(ids, vec![rows, 1, 1, patches])?, square)?;
     // `a == b` is `a >= b` and `b >= a`.
     let same = b.binary(
-        BinOp::Mul,
-        b.binary(BinOp::Ge, along_rows, along_columns)?,
-        b.binary(BinOp::Ge, along_columns, along_rows)?,
+        ElementwiseBinOp::Mul,
+        b.binary(ElementwiseBinOp::Ge, along_rows, along_columns)?,
+        b.binary(ElementwiseBinOp::Ge, along_columns, along_rows)?,
     )?;
-    let different = b.binary_scalar(BinOp::Sub, same, Scalar::F32(1.0))?;
-    Ok(b.binary_scalar(BinOp::Mul, different, Scalar::F32(-MASK_HIDDEN))?)
+    let different = b.binary_scalar(ElementwiseBinOp::Sub, same, Scalar::F32(1.0))?;
+    Ok(b.binary_scalar(ElementwiseBinOp::Mul, different, Scalar::F32(-MASK_HIDDEN))?)
 }
 
 /// `x` (`[rows, heads, patches, head_dim]`) rotated by the 2-D rotary table: the first quarter of the
@@ -587,11 +590,11 @@ fn rotate(b: &Builder, x: Traced, cos: Traced, sin: Traced) -> Result<Traced, Tr
     let d = b.aval(x)?.shape[3];
     let half = d / 2;
     let (x1, x2) = (b.slice(x, 3, 0, half)?, b.slice(x, 3, half, d)?);
-    let rotated = b.concat(3, &[b.unary(UnOp::Neg, x2)?, x1])?;
+    let rotated = b.concat(3, &[b.unary(ElementwiseUnOp::Neg, x2)?, x1])?;
     Ok(b.binary(
-        BinOp::Add,
-        b.binary(BinOp::Mul, x, cos)?,
-        b.binary(BinOp::Mul, rotated, sin)?,
+        ElementwiseBinOp::Add,
+        b.binary(ElementwiseBinOp::Mul, x, cos)?,
+        b.binary(ElementwiseBinOp::Mul, rotated, sin)?,
     )?)
 }
 
@@ -718,7 +721,7 @@ impl Model for Qwen25VlVision {
                 rotary,
                 mask,
             )?;
-            x = b.binary(BinOp::Add, x, attn)?;
+            x = b.binary(ElementwiseBinOp::Add, x, attn)?;
             let h = norm(&b, x, &block.norm_ffn, p.norm)?;
             let gate = linear(&b, h, &block.gate, Some(&block.gate_bias))?;
             let up = linear(&b, h, &block.up, Some(&block.up_bias))?;
@@ -728,7 +731,7 @@ impl Model for Qwen25VlVision {
                 &block.down,
                 Some(&block.down_bias),
             )?;
-            x = b.binary(BinOp::Add, x, down)?;
+            x = b.binary(ElementwiseBinOp::Add, x, down)?;
         }
         // The merger: normalize each patch, concatenate each cell's patches (consecutive in window
         // order), and two projections around an exact GELU.

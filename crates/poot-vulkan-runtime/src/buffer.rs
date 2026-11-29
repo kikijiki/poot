@@ -1,13 +1,13 @@
 use crate::owner::QueueGuard;
 use crate::resources::BufferResources;
-use crate::{DeviceOwner, RuntimeError};
+use crate::{DeviceOwner, VulkanError};
 use ash::vk;
 use poot_runtime_common::{AllocGuard, BufferRole};
 use poot_target::{BufferStorage, ElementKind, StorageLayout};
 use std::sync::Arc;
 
 /// A persistent, host-visible+coherent Vulkan buffer (see the module doc's "Memory model"), mapped for
-/// its whole lifetime. [`DeviceBuffer::read_f32`] copies from the mapped pointer into owned host data.
+/// its whole lifetime. [`VulkanBuffer::read_f32`] copies from the mapped pointer into owned host data.
 ///
 /// The Vulkan objects live behind an `Arc<DeviceBufferInner>` so the buffer is cheaply `Clone` (like
 /// ROCm's `RocmBuffer`; spec 133 P2 slice 2b, card 139). Device-resident capture needs this for
@@ -17,15 +17,15 @@ use std::sync::Arc;
 /// one lock a replay holds across its submits and fence waits, so no host copy overlaps device access.
 ///
 /// The element count a dispatch writes into the kernel's length buffer is derived from the allocation
-/// ([`DeviceBuffer::elem_count`]), so no caller can widen a kernel's bound past the memory behind it:
+/// ([`VulkanBuffer::elem_count`]), so no caller can widen a kernel's bound past the memory behind it:
 ///
 /// ```compile_fail,E0615
-/// fn widen(buffer: &mut poot_vulkan_runtime::DeviceBuffer) {
+/// fn widen(buffer: &mut poot_vulkan_runtime::VulkanBuffer) {
 ///     buffer.elem_count = u32::MAX;
 /// }
 /// ```
 #[derive(Clone)]
-pub struct DeviceBuffer {
+pub struct VulkanBuffer {
     pub(crate) inner: Arc<DeviceBufferInner>,
     /// The storage this handle records: the allocation's, or a typed view's ([`Self::view`],
     /// POOT-1450). Handle-level, so one view never changes another clone's.
@@ -57,7 +57,7 @@ unsafe impl Send for DeviceBufferInner {}
 // the buffer, the graph and the context are on. The native handles are never mutated after construction.
 unsafe impl Sync for DeviceBufferInner {}
 
-impl DeviceBuffer {
+impl VulkanBuffer {
     /// Wrap freshly allocated resources, charged to `role` (Card 547a). `byte_len` is the exact size
     /// the resources were created with; [`BufferResources`] only exist for a non-zero size whose
     /// 4-byte element count fits a `u32`.
@@ -69,7 +69,7 @@ impl DeviceBuffer {
         owner: &Arc<DeviceOwner>,
     ) -> Self {
         let guard = std::mem::ManuallyDrop::new(owner.memory.record_alloc(role, byte_len as u64));
-        DeviceBuffer {
+        VulkanBuffer {
             inner: Arc::new(DeviceBufferInner {
                 buffer: resources.buffer,
                 memory: resources.memory,
@@ -83,7 +83,7 @@ impl DeviceBuffer {
     }
 
     /// The number of native elements ([`Self::element`]) this buffer holds: the bound a dispatch may tell
-    /// a kernel it has, in the unit of [`crate::Binding::elems`].
+    /// a kernel it has, in the unit of [`crate::VulkanKernelArg::elems`].
     pub fn native_elems(&self) -> usize {
         self.inner.byte_len / self.storage.element().byte_width()
     }
@@ -124,8 +124,8 @@ impl DeviceBuffer {
     ///
     /// # Errors
     ///
-    /// [`RuntimeError::View`] when [`BufferStorage::view_elems`] refuses the view.
-    pub fn view(&self, storage: BufferStorage) -> Result<Self, RuntimeError> {
+    /// [`VulkanError::View`] when [`BufferStorage::view_elems`] refuses the view.
+    pub fn view(&self, storage: BufferStorage) -> Result<Self, VulkanError> {
         self.storage.view_elems(self.native_elems(), storage)?;
         Ok(Self {
             inner: Arc::clone(&self.inner),
@@ -138,18 +138,18 @@ impl DeviceBuffer {
         Arc::ptr_eq(&self.inner.owner, owner)
     }
 
-    /// The underlying `VkBuffer` handle, for binding into a descriptor set. `pub(crate)`: outside callers only pass `&DeviceBuffer` to the dispatch methods.
+    /// The underlying `VkBuffer` handle, for binding into a descriptor set. `pub(crate)`: outside callers only pass `&VulkanBuffer` to the dispatch methods.
     pub(crate) fn vk_buffer(&self) -> vk::Buffer {
         self.inner.buffer
     }
 
     /// Read the first `out.len()` bytes of this buffer's `HOST_COHERENT` mapping into `out`, dtype-agnostic
     /// (Card 547a: the storage-typed read the executor contract's memory service needs, instead of one
-    /// reader per dtype; mirrors `poot_wgpu_runtime::Context::read_bytes`). No invalidate is needed once the
-    /// writing submission has been fence-waited (see [`Context::dispatch`]). Refused with
-    /// [`RuntimeError::Poisoned`] once a lost submission may still be writing the memory, and with
-    /// [`RuntimeError::WriteCapacity`] if `out` is longer than the buffer.
-    pub fn read_bytes(&self, out: &mut [u8]) -> Result<(), RuntimeError> {
+    /// reader per dtype; mirrors `poot_wgpu_runtime::WgpuContext::read_bytes`). No invalidate is needed once the
+    /// writing submission has been fence-waited (see [`VulkanContext::dispatch`]). Refused with
+    /// [`VulkanError::Poisoned`] once a lost submission may still be writing the memory, and with
+    /// [`VulkanError::WriteCapacity`] if `out` is longer than the buffer.
+    pub fn read_bytes(&self, out: &mut [u8]) -> Result<(), VulkanError> {
         let queue = self.inner.owner.lock_queue();
         self.read_bytes_at(&queue, "read_bytes", 0, out)
     }
@@ -165,17 +165,17 @@ impl DeviceBuffer {
         offset: usize,
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), VulkanError> {
         let queue = self.inner.owner.lock_queue();
         self.write_with_at(&queue, "write_with", offset, len, fill)
     }
 
-    /// The byte range `[offset, offset + len)` of this buffer, or [`RuntimeError::WriteCapacity`] when
+    /// The byte range `[offset, offset + len)` of this buffer, or [`VulkanError::WriteCapacity`] when
     /// it does not lie inside the allocation.
-    fn checked_range(&self, offset: usize, len: usize) -> Result<(), RuntimeError> {
+    fn checked_range(&self, offset: usize, len: usize) -> Result<(), VulkanError> {
         match offset.checked_add(len) {
             Some(end) if end <= self.inner.byte_len => Ok(()),
-            _ => Err(RuntimeError::WriteCapacity {
+            _ => Err(VulkanError::WriteCapacity {
                 requested: offset.saturating_add(len),
                 capacity: self.inner.byte_len,
             }),
@@ -189,7 +189,7 @@ impl DeviceBuffer {
         op: &'static str,
         offset: usize,
         out: &mut [u8],
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), VulkanError> {
         self.inner.owner.check_live(op)?;
         self.checked_range(offset, out.len())?;
         // SAFETY: `ptr` is valid and mapped for `byte_len` bytes for this buffer's whole lifetime; it is
@@ -212,11 +212,11 @@ impl DeviceBuffer {
         offset: usize,
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), VulkanError> {
         self.inner.owner.check_live(op)?;
         self.checked_range(offset, len)?;
         // SAFETY: `self.inner.ptr` is mapped HOST_COHERENT for `self.inner.byte_len` bytes for this
-        // buffer's whole lifetime (see `Context::alloc_storage`); `offset + len <= byte_len` was just
+        // buffer's whole lifetime (see `VulkanContext::alloc_storage`); `offset + len <= byte_len` was just
         // checked. No GPU submission can still be reading/writing this buffer's memory: every replay
         // fence-waits every submission before returning (`VulkanGraph::replay`), and one whose wait failed
         // poisoned the device, which `check_live` refused above. No other host access overlaps this one:
@@ -227,12 +227,12 @@ impl DeviceBuffer {
     }
 
     /// Zero the whole allocation (a fresh `vkAllocateMemory` block has undefined contents).
-    pub(crate) fn zero(&self) -> Result<(), RuntimeError> {
+    pub(crate) fn zero(&self) -> Result<(), VulkanError> {
         let queue = self.inner.owner.lock_queue();
         self.zero_at(&queue)
     }
 
-    fn zero_at(&self, _queue: &QueueGuard<'_>) -> Result<(), RuntimeError> {
+    fn zero_at(&self, _queue: &QueueGuard<'_>) -> Result<(), VulkanError> {
         self.inner.owner.check_live("zero")?;
         // SAFETY: `ptr` is mapped for `byte_len` bytes (see `write_with_at`); no GPU access is pending
         // for a buffer this call is given before its first submission or between fence-waited ones.
@@ -274,22 +274,22 @@ pub(crate) mod test_only {
     use super::*;
     use poot_target::BufferStorage;
 
-    impl DeviceBuffer {
+    impl VulkanBuffer {
         /// Validate a copy against this buffer's full storage contract (card 527, R484-001/R471-009): a
         /// release check on element kind, logical dtype and layout together, not element kind alone (which
         /// a packed or widened value can share with a buffer of a different logical meaning; see
         /// [`poot_target::BufferStorage`]). Card 547a: `read_bytes`/`write_with` (this crate's
-        /// storage-typed primitives, like `poot_wgpu_runtime::Context::read_bytes`/`write_with`) are
+        /// storage-typed primitives, like `poot_wgpu_runtime::WgpuContext::read_bytes`/`write_with`) are
         /// deliberately dtype-agnostic and do not call this; it stays as this crate's own test evidence
         /// that the full storage contract (not element kind alone) is what a real binder must check.
         pub(crate) fn check_storage(
             &self,
             op: &'static str,
             expected: BufferStorage,
-        ) -> Result<(), RuntimeError> {
+        ) -> Result<(), VulkanError> {
             let actual = self.storage();
             if actual != expected {
-                return Err(RuntimeError::RepresentationMismatch {
+                return Err(VulkanError::RepresentationMismatch {
                     op,
                     expected,
                     actual,

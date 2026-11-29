@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use poot_executor::{Collectives, Coordinator, Device, Executor};
+use poot_executor::{DeviceGroup, Executor};
 use poot_graph_plan::staged::StagedProgram;
 
 use super::error::DriverError;
@@ -94,14 +94,14 @@ impl Driver<Unprepared> {
         PlannedPrograms::scoped(driver, plan)
     }
 
-    /// [`Driver::from_plan`] over a multi-device `coordinator`, placed as the plan was.
-    pub fn placed_from_plan<D: Device + Collectives + 'static>(
-        coordinator: Coordinator<D>,
+    /// [`Driver::from_plan`] over a multi-device `group`, placed as the plan was.
+    pub fn placed_from_plan(
+        group: Box<dyn DeviceGroup>,
         plan: PlannedPrograms,
     ) -> Result<Self, DriverError> {
         let driver = Self::placed(
             Arc::clone(&plan.handle),
-            coordinator,
+            group,
             plan.options.clone(),
             plan.placement.clone(),
         )?;

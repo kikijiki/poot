@@ -12,9 +12,9 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use poot_load::LoadError;
+use poot_load::CheckpointLoadError;
 use poot_load::gguf::{GgufIndex, read_gguf, write_gguf};
-use poot_quant::format::{Storage, WeightFormat};
+use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_quant::{
     MapError, PackedWeightError, PayloadReadError, ReadError, SourceRole, StoredBytes,
@@ -27,7 +27,7 @@ const GGML_Q4_K: u32 = 12;
 
 /// `out` rows of `k` values of `format`, every block zero (every field finite).
 fn zero_blocks(format: WeightFormat, out: usize, k: usize) -> Vec<u8> {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("a GGUF format is a block format")
     };
     vec![0u8; out * (k / layout.values) * layout.bytes]
@@ -301,7 +301,7 @@ fn mb5_a_truncated_file_is_refused_typed() {
     // Boundary 1, end of load: the reader's own check, reached with no tensor read.
     assert!(matches!(
         read_gguf(&index),
-        Err(LoadError::SourceChanged(_))
+        Err(CheckpointLoadError::SourceChanged(_))
     ));
     // Boundary 2's check, on the store loaded before the truncation.
     let changed = store.check_sources().unwrap_err();
@@ -463,7 +463,7 @@ fn mb5_a_truncated_safetensors_shard_is_refused_at_the_end_of_load() {
     let shard = dir.join("model.safetensors");
     poot_quant::test_support::safetensors::write(&shard, &fixture.build());
     let files = poot_load::safetensors::map_weight_files(&*dir, |name| {
-        std::fs::read(dir.join(name)).map_err(poot_load::LoadError::from)
+        std::fs::read(dir.join(name)).map_err(poot_load::CheckpointLoadError::from)
     })
     .unwrap();
     assert!(files[0].1.len() < 4096);
@@ -476,7 +476,7 @@ fn mb5_a_truncated_safetensors_shard_is_refused_at_the_end_of_load() {
         .unwrap();
     assert!(matches!(
         poot_load::safetensors::load_mapped_weight_store(&files),
-        Err(LoadError::SourceChanged(_))
+        Err(CheckpointLoadError::SourceChanged(_))
     ));
 }
 

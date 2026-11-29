@@ -12,7 +12,7 @@ use poot_kernel_ir::Ty;
 use poot_kernel_ir::interp::{Buffer, run};
 use poot_kernel_ir::test_support::workgroups_covering;
 use poot_kernelgen::{
-    KernelGenError, Layout, MovementOp, MovementRead, MovementSpec, Storage, UnitWindow,
+    KernelGenError, LaneStorage, Layout, MovementOp, MovementRead, MovementSpec, UnitWindow,
     UpdateIndex,
 };
 
@@ -89,20 +89,20 @@ enum Kind {
 
 impl Kind {
     /// The kind whose storage is `storage`.
-    fn of(storage: &Storage) -> Kind {
+    fn of(storage: &LaneStorage) -> Kind {
         match storage {
-            Storage::Elements { carrier: Ty::F32 } => Kind::F32,
-            Storage::Elements { carrier: Ty::I32 } => Kind::I32,
-            Storage::PackedRows { lane_bits } => Kind::Packed(*lane_bits),
-            Storage::Elements { carrier } => panic!("the bank has no {carrier:?} carrier"),
+            LaneStorage::Elements { carrier: Ty::F32 } => Kind::F32,
+            LaneStorage::Elements { carrier: Ty::I32 } => Kind::I32,
+            LaneStorage::PackedRows { lane_bits } => Kind::Packed(*lane_bits),
+            LaneStorage::Elements { carrier } => panic!("the bank has no {carrier:?} carrier"),
         }
     }
 
-    fn storage(self) -> Storage {
+    fn storage(self) -> LaneStorage {
         match self {
-            Kind::F32 => Storage::Elements { carrier: Ty::F32 },
-            Kind::I32 => Storage::Elements { carrier: Ty::I32 },
-            Kind::Packed(lane_bits) => Storage::PackedRows { lane_bits },
+            Kind::F32 => LaneStorage::Elements { carrier: Ty::F32 },
+            Kind::I32 => LaneStorage::Elements { carrier: Ty::I32 },
+            Kind::Packed(lane_bits) => LaneStorage::PackedRows { lane_bits },
         }
     }
 
@@ -840,8 +840,8 @@ fn a_windowed_scatter_composes_to_the_whole_output() {
 /// The generator refuses the requests it cannot state, with a typed error naming the contract.
 #[test]
 fn malformed_requests_are_typed_refusals() {
-    let element = Storage::Elements { carrier: Ty::F32 };
-    let refuse = |storage: Storage, out_shape: Vec<usize>, op: MovementOp| {
+    let element = LaneStorage::Elements { carrier: Ty::F32 };
+    let refuse = |storage: LaneStorage, out_shape: Vec<usize>, op: MovementOp| {
         poot_kernelgen::movement_body("m", &MovementSpec::new(storage, out_shape, op), None)
             .expect_err("the request is malformed")
     };
@@ -906,7 +906,7 @@ fn malformed_requests_are_typed_refusals() {
     ));
     assert!(matches!(
         refuse(
-            Storage::PackedRows { lane_bits: 4 },
+            LaneStorage::PackedRows { lane_bits: 4 },
             vec![2, 3],
             MovementOp::Copy {
                 source: vec![3, 2],
@@ -942,10 +942,10 @@ fn device_bank(device: &mut Device<'_>) {
 /// wgpu (SPIR-V through the Vulkan runtime): skips with no adapter. Run serial under `/tmp/poot-gpu.lock`.
 #[test]
 fn the_movement_bank_matches_the_reference_on_wgpu() {
-    use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
+    use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Wgpu,
-        poot_wgpu_runtime::Context::new(),
+        poot_wgpu_runtime::WgpuContext::new(),
     ) else {
         return;
     };
@@ -956,7 +956,7 @@ fn the_movement_bank_matches_the_reference_on_wgpu() {
         count += 1;
         let name = format!("movement_{count}");
         let body = poot_kernelgen::movement_body(&name, &launch.spec, None).unwrap();
-        let path = artifact_path(&dir, &name, Target::SpirvVulkan);
+        let path = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -1007,7 +1007,7 @@ fn the_movement_bank_matches_the_reference_on_rocm() {
     };
     let arch = poot_target::AmdArch::from_isa_name(ctx.isa_name(), ctx.wavefront())
         .expect("classify the device arch");
-    let target = poot_codegen::Target::AmdGcn(arch);
+    let target = poot_codegen::CodegenTarget::AmdGcn(arch);
     let dir = std::env::temp_dir().join("poot-kernelgen-movement-rocm");
     std::fs::create_dir_all(&dir).unwrap();
     let mut count = 0usize;
@@ -1065,7 +1065,7 @@ fn the_movement_bank_matches_the_reference_on_rocm() {
 /// NVPTX: skips with no NVIDIA device (the PTX pod batch runs it).
 #[test]
 fn the_movement_bank_matches_the_reference_on_ptx() {
-    use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
+    use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
     use poot_ptx_runtime::PtxContext;
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Ptx,
@@ -1080,7 +1080,7 @@ fn the_movement_bank_matches_the_reference_on_ptx() {
         count += 1;
         let name = format!("movement_{count}");
         let body = poot_kernelgen::movement_body(&name, &launch.spec, None).unwrap();
-        let path = artifact_path(&dir, &name, Target::Nvptx);
+        let path = artifact_path(&dir, &name, CodegenTarget::Nvptx);
         let artifact = compile_kernel(&body, poot_target::Backend::Nvptx, &path)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let kernel = kernel_handle(&body, &artifact).unwrap();

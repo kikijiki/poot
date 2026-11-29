@@ -2,8 +2,8 @@ use poot_graph_ir::op::{FusedOp, FusedOperand, FusedStep, LocalId};
 
 use super::fuse::{is_i32_pointwise, lone_pointwise_region};
 use super::{
-    DType, EditError, Eqn, FusedRegion, Graph, HashMap, HashSet, OpKind, Operand, RowRegion,
-    RowStep, Storage, ValueId, with_eqns,
+    Atom, DType, EditError, Eqn, FusedRegion, Graph, HashMap, HashSet, OpKind, RowRegion, RowStep,
+    Storage, ValueId, with_eqns,
 };
 use poot_graph_ir::ValueTable;
 use poot_graph_ir::graph::GraphEdit;
@@ -28,7 +28,7 @@ pub(crate) fn fuse_widening_casts(g: &Graph) -> Result<Graph, EditError> {
     for (e, eqn) in g.eqns().iter().enumerate() {
         producer[eqn.out] = Some(e);
         for operand in &eqn.inputs {
-            if let Operand::Value(v) = operand {
+            if let Atom::Value(v) = operand {
                 uses[*v] += 1;
             }
         }
@@ -38,7 +38,7 @@ pub(crate) fn fuse_widening_casts(g: &Graph) -> Result<Graph, EditError> {
     let widened_const = |value: ValueId| -> Option<(usize, ValueId)> {
         let cast = producer[value]?;
         let eqn = &g.eqns()[cast];
-        let [Operand::Value(source)] = eqn.inputs.as_slice() else {
+        let [Atom::Value(source)] = eqn.inputs.as_slice() else {
             return None;
         };
         let foldable = matches!(eqn.op, OpKind::Cast { to: DType::F32 })
@@ -57,7 +57,7 @@ pub(crate) fn fuse_widening_casts(g: &Graph) -> Result<Graph, EditError> {
         let mut rewritten = eqn.clone();
         let mut changed = false;
         for position in 0..eqn.inputs.len() {
-            let Operand::Value(value) = eqn.inputs[position] else {
+            let Atom::Value(value) = eqn.inputs[position] else {
                 continue;
             };
             // The region's local that operand `position` is: a row region's inputs are its operands, an
@@ -79,7 +79,7 @@ pub(crate) fn fuse_widening_casts(g: &Graph) -> Result<Graph, EditError> {
                 }
                 _ => unreachable!("only region ops reach the rewrite"),
             }
-            rewritten.inputs[position] = Operand::Value(source);
+            rewritten.inputs[position] = Atom::Value(source);
             dropped.insert(cast);
             changed = true;
         }
@@ -206,14 +206,14 @@ fn fold_one_index_cast(g: &Graph) -> Option<GraphEdit> {
     for (e, eqn) in g.eqns().iter().enumerate() {
         producer[eqn.out] = Some(e);
         for operand in &eqn.inputs {
-            if let Operand::Value(v) = operand {
+            if let Atom::Value(v) = operand {
                 readers[*v].push(e);
             }
         }
     }
     let pinned: HashSet<ValueId> = g.pinned_values().collect();
     g.eqns().iter().enumerate().find_map(|(cast, eqn)| {
-        let (OpKind::Cast { to: DType::F32 }, [Operand::Value(source)]) =
+        let (OpKind::Cast { to: DType::F32 }, [Atom::Value(source)]) =
             (&eqn.op, eqn.inputs.as_slice())
         else {
             return None;
@@ -236,7 +236,7 @@ fn fold_into_producer(
     readers: &ValueTable<Vec<usize>>,
     pinned: &HashSet<ValueId>,
 ) -> Option<GraphEdit> {
-    let Operand::Value(source) = g.eqns()[cast].inputs[0] else {
+    let Atom::Value(source) = g.eqns()[cast].inputs[0] else {
         return None;
     };
     let p = producer[source]?;
@@ -253,7 +253,7 @@ fn fold_into_producer(
         }
         _ if is_i32_pointwise(g, produced) => {
             let (region, leaves) = lone_pointwise_region(g, produced)?;
-            (region, leaves.into_iter().map(Operand::Value).collect())
+            (region, leaves.into_iter().map(Atom::Value).collect())
         }
         _ => return None,
     };
@@ -311,24 +311,24 @@ fn join_reader(
     reader: usize,
     value: ValueId,
     producer: &FusedRegion,
-    producer_leaves: &[Operand],
+    producer_leaves: &[Atom],
 ) -> Option<(usize, Eqn)> {
     let eqn = &g.eqns()[reader];
     if !reads_float_pointwise(g, eqn) || g.aval(eqn.out).shape != g.aval(value).shape {
         return None;
     }
-    let (consumer, consumer_leaves): (FusedRegion, Vec<Operand>) = match &eqn.op {
+    let (consumer, consumer_leaves): (FusedRegion, Vec<Atom>) = match &eqn.op {
         OpKind::Fused(region) => (region.clone(), eqn.inputs.clone()),
         _ => {
             let (region, leaves) = lone_pointwise_region(g, eqn)?;
-            (region, leaves.into_iter().map(Operand::Value).collect())
+            (region, leaves.into_iter().map(Atom::Value).collect())
         }
     };
     let slot = consumer_leaves
         .iter()
-        .position(|leaf| matches!(leaf, Operand::Value(v) if *v == value))?;
+        .position(|leaf| matches!(leaf, Atom::Value(v) if *v == value))?;
     // The merged leaves: the consumer's but the one joined, then the producer's not already among them.
-    let mut leaves: Vec<Operand> = Vec::new();
+    let mut leaves: Vec<Atom> = Vec::new();
     let mut consumer_local: Vec<usize> = Vec::with_capacity(consumer_leaves.len());
     for (index, leaf) in consumer_leaves.iter().enumerate() {
         if index == slot {
@@ -342,9 +342,7 @@ fn join_reader(
     for leaf in producer_leaves {
         let at = leaves
             .iter()
-            .position(
-                |other| matches!((other, leaf), (Operand::Value(a), Operand::Value(b)) if a == b),
-            )
+            .position(|other| matches!((other, leaf), (Atom::Value(a), Atom::Value(b)) if a == b))
             .unwrap_or_else(|| {
                 leaves.push(*leaf);
                 leaves.len() - 1
@@ -407,7 +405,7 @@ fn fold_into_consumers(
     readers: &ValueTable<Vec<usize>>,
     pinned: &HashSet<ValueId>,
 ) -> Option<GraphEdit> {
-    let (cast_out, Operand::Value(source)) = (g.eqns()[cast].out, g.eqns()[cast].inputs[0]) else {
+    let (cast_out, Atom::Value(source)) = (g.eqns()[cast].out, g.eqns()[cast].inputs[0]) else {
         return None;
     };
     // The values the cast result reaches through views, and the equations that read one of them: the views
@@ -443,7 +441,7 @@ fn fold_into_consumers(
     let reads_source = |eqn: &Eqn| {
         eqn.inputs
             .iter()
-            .any(|operand| matches!(operand, Operand::Value(v) if *v == source))
+            .any(|operand| matches!(operand, Atom::Value(v) if *v == source))
     };
     if terminals
         .iter()
@@ -456,8 +454,8 @@ fn fold_into_consumers(
         folded.values_mut()[g.eqns()[view].out].aval.dtype = DType::I32;
     }
     // The cast result is the I32 source from here on.
-    let uncast = |operand: &Operand| match operand {
-        Operand::Value(v) if *v == cast_out => Operand::Value(source),
+    let uncast = |operand: &Atom| match operand {
+        Atom::Value(v) if *v == cast_out => Atom::Value(source),
         other => *other,
     };
     let mut rewritten: HashMap<usize, Eqn> = HashMap::new();
@@ -472,11 +470,11 @@ fn fold_into_consumers(
             OpKind::Fused(region) => (region.clone(), eqn.inputs.clone()),
             _ => {
                 let (region, leaves) = lone_pointwise_region(g, eqn)?;
-                (region, leaves.into_iter().map(Operand::Value).collect())
+                (region, leaves.into_iter().map(Atom::Value).collect())
             }
         };
         for (slot, leaf) in leaves.iter().enumerate() {
-            if matches!(leaf, Operand::Value(v) if reached.contains(v)) {
+            if matches!(leaf, Atom::Value(v) if reached.contains(v)) {
                 widen_region_input(&mut region, LocalId::new(slot), DType::F32);
             }
         }

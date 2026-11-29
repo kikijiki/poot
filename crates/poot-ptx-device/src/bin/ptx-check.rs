@@ -40,7 +40,7 @@ fn ptx_kernel(ptx: &str, entry: &str, elements: &[ElementKind]) -> CompiledKerne
             ArgSchema::new(element, access)
         })
         .collect();
-    // SAFETY: `ptx` is poot-codegen's `Target::Nvptx` output for `entry` (this binary's usage doc), whose
+    // SAFETY: `ptx` is poot-codegen's `CodegenTarget::Nvptx` output for `entry` (this binary's usage doc), whose
     // parameters are the caller-declared `elements` in binding order.
     unsafe {
         CompiledKernel::new(

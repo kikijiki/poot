@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use poot_graph_ir::analysis::{NumericsDelta, NumericsProperty};
 use poot_graph_ir::graph::ValueMeta;
 use poot_graph_ir::graph::{
-    BoundaryId, Eqn, Graph, GraphEdit, Operand, Slot, SlotKey, Storage, ValidationId, ValueId,
+    Atom, BoundaryId, Eqn, Graph, GraphEdit, Slot, SlotKey, Storage, ValidationId, ValueId,
 };
 use poot_graph_ir::op::{ContractionRows, OpKind};
 use poot_graph_ir::types::TensorType;
@@ -270,7 +270,7 @@ pub(crate) fn pool_experts(
             .push(ValueMeta::new(ids_aval, Storage::Device, None));
         let mut chain = vec![Eqn {
             op: OpKind::Gather { axis: 0 },
-            inputs: vec![Operand::Value(map), Operand::Value(site.ids)],
+            inputs: vec![Atom::Value(map), Atom::Value(site.ids)],
             out: raw,
             layer,
         }];
@@ -308,7 +308,7 @@ pub(crate) fn pool_experts(
                 }
                 _ => unreachable!("find only collects indexed contractions"),
             };
-            eqn.inputs[position] = Operand::Value(translated);
+            eqn.inputs[position] = Atom::Value(translated);
         }
         let mut weights = Vec::with_capacity(site.tables.len());
         for table in &site.tables {
@@ -349,8 +349,8 @@ pub(crate) fn pool_experts(
             .inputs
             .iter()
             .filter_map(|operand| match operand {
-                Operand::Value(value) => Some(pooled.values()[*value].aval.clone()),
-                Operand::Lit(_) => None,
+                Atom::Value(value) => Some(pooled.values()[*value].aval.clone()),
+                Atom::Lit(_) => None,
             })
             .collect();
         let aval = eqn
@@ -406,12 +406,12 @@ fn guard_rows(
     layer: Option<poot_graph_ir::graph::LayerIndex>,
 ) -> Result<GuardValues, PoolError> {
     let raw_type = g.aval(raw).clone();
-    emit_index_guard(raw, &raw_type, rows, |op: OpKind, inputs: Vec<Operand>| {
+    emit_index_guard(raw, &raw_type, rows, |op: OpKind, inputs: Vec<Atom>| {
         let types: Vec<TensorType> = inputs
             .iter()
             .map(|operand| match operand {
-                Operand::Value(value) => g.aval(*value).clone(),
-                Operand::Lit(scalar) => scalar.ty(),
+                Atom::Value(value) => g.aval(*value).clone(),
+                Atom::Lit(scalar) => scalar.ty(),
             })
             .collect();
         let aval = op.infer(&types)?;
@@ -443,7 +443,7 @@ fn find(g: &Graph) -> Result<Vec<Found>, PoolError> {
     let mut readers: HashMap<ValueId, Vec<usize>> = HashMap::new();
     for (i, eqn) in g.eqns().iter().enumerate() {
         for operand in &eqn.inputs {
-            if let Operand::Value(value) = operand {
+            if let Atom::Value(value) = operand {
                 readers.entry(*value).or_default().push(i);
             }
         }
@@ -466,7 +466,7 @@ fn find(g: &Graph) -> Result<Vec<Found>, PoolError> {
                 OpKind::IndexedMatMul { .. } => 2,
                 _ => 1,
             };
-            let Some(Operand::Value(ids)) = eqn.inputs.get(position) else {
+            let Some(Atom::Value(ids)) = eqn.inputs.get(position) else {
                 continue;
             };
             let (_, eqns) = by_ids.entry(*ids).or_insert_with(|| (demand, Vec::new()));
@@ -493,8 +493,8 @@ fn find(g: &Graph) -> Result<Vec<Found>, PoolError> {
                     .iter()
                     .skip(2)
                     .filter_map(|operand| match operand {
-                        Operand::Value(value) => Some(*value),
-                        Operand::Lit(_) => None,
+                        Atom::Value(value) => Some(*value),
+                        Atom::Lit(_) => None,
                     })
                     .collect(),
             };
@@ -556,8 +556,8 @@ fn find(g: &Graph) -> Result<Vec<Found>, PoolError> {
 
 fn operand(eqn: &Eqn, position: usize) -> ValueId {
     match eqn.inputs[position] {
-        Operand::Value(value) => value,
-        Operand::Lit(_) => unreachable!("an indexed contraction's table is a value"),
+        Atom::Value(value) => value,
+        Atom::Lit(_) => unreachable!("an indexed contraction's table is a value"),
     }
 }
 

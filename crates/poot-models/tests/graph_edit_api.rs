@@ -5,10 +5,10 @@
 
 use std::collections::HashSet;
 
-use poot_graph_ir::op::BinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{
-    BoundaryId, Builder, EditError, Graph, GraphValidationError, Operand, Outputs, StateRole,
+    Atom, BoundaryId, Builder, EditError, Graph, GraphValidationError, Outputs, StateRole,
     ValidationId, ValueId, WitnessLedger,
 };
 use poot_graph_plan::{cse, dce, fuse};
@@ -50,10 +50,10 @@ fn fixture() -> Fixture {
     let cache = b
         .state_input("cache", TensorType::f32([4]), StateRole::Recurrent)
         .unwrap();
-    let primary = b.binary(BinOp::Add, x, y).unwrap();
-    let witness_copy = b.binary(BinOp::Add, x, y).unwrap();
-    let export_copy = b.binary(BinOp::Add, x, y).unwrap();
-    let state_copy = b.binary(BinOp::Add, x, y).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let witness_copy = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let export_copy = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let state_copy = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let graph = b
         .finish(
             Outputs::new(primary)
@@ -83,7 +83,7 @@ fn an_invalid_edit_is_a_typed_error() {
     // A dangling operand: the first equation now reads a value no one defines.
     let mut edit = traced.edit();
     let missing = ValueId::from_index(traced.values().len() + 5).unwrap();
-    edit.eqns_mut()[0].inputs[0] = Operand::Value(missing);
+    edit.eqns_mut()[0].inputs[0] = Atom::Value(missing);
     match edit.commit() {
         Err(EditError::Invalid(GraphValidationError::EquationOperandNotDefined {
             equation: 0,

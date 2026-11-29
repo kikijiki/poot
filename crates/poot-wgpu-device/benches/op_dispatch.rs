@@ -17,7 +17,7 @@ use std::sync::Arc;
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use poot_executor::{Device as _, EntryId, ExecutableId, Executor as _, NoSync, StepInputs};
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::types::TensorType;
 use poot_graph_plan::CompileOptions;
 use poot_quant::StoredBytes;
@@ -78,7 +78,7 @@ fn bench_elementwise(c: &mut Criterion) {
         let b = Builder::for_tests();
         let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
         let c_val = b.constant("c", TensorType::f32(vec![n])).unwrap();
-        let out = b.binary(BinOp::Add, a, c_val).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, a, c_val).unwrap();
         let g = b.finish(out).unwrap();
 
         let consts = vec![("a", vec![n], fill(42, n)), ("c", vec![n], fill(99, n))];
@@ -212,7 +212,7 @@ fn bench_unary(c: &mut Criterion) {
     for &n in &[64usize, 256, 1024] {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
-        let out = b.unary(UnOp::Exp, x).unwrap();
+        let out = b.unary(ElementwiseUnOp::Exp, x).unwrap();
         let g = b.finish(out).unwrap();
 
         let consts = vec![("x", vec![n], fill(401, n))];

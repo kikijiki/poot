@@ -103,7 +103,7 @@ fn rope_fused_gpu_matches_cpu_decomposition() {
 fn ge_comparison_gpu_matches_cpu() {
     // `Ge` (a >= b -> 1.0 else 0.0) lowers on the GPU and matches CPU, both standalone (broadcast binary) and inside a fused
     // pointwise chain (`ge(a,b) * c`), where the i1->f32 cast matters.
-    use poot_graph_ir::BinOp;
+    use poot_graph_ir::ElementwiseBinOp;
     use poot_graph_plan::{cse, fuse};
 
     let _gpu_guard = gpu_lock();
@@ -120,7 +120,7 @@ fn ge_comparison_gpu_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![1, 1, n])).unwrap();
     let bb = b.constant("b", TensorType::f32(vec![1, 1, n])).unwrap();
-    let ge = b.binary(BinOp::Ge, a, bb).unwrap();
+    let ge = b.binary(ElementwiseBinOp::Ge, a, bb).unwrap();
     let (ai, bi) = (a.id(), bb.id());
     let g = b.finish(ge).unwrap();
 
@@ -160,7 +160,11 @@ fn ge_comparison_gpu_matches_cpu() {
     let b2b = b2.constant("b", TensorType::f32(vec![1, 1, n])).unwrap();
     let c2 = b2.constant("c", TensorType::f32(vec![1, 1, n])).unwrap();
     let masked = b2
-        .binary(BinOp::Mul, b2.binary(BinOp::Ge, a2, b2b).unwrap(), c2)
+        .binary(
+            ElementwiseBinOp::Mul,
+            b2.binary(ElementwiseBinOp::Ge, a2, b2b).unwrap(),
+            c2,
+        )
         .unwrap();
     let (a2i, b2i, c2i) = (a2.id(), b2b.id(), c2.id());
     let g2 = fuse(
@@ -337,7 +341,7 @@ fn gelu_erf_gpu_matches_true_erf_cpu() {
 fn log_and_softplus_gpu_matches_cpu() {
     // The Log primitive (SPIR-V llvm.log.f32; NVPTX lg2*ln2) + softplus = ln(1+exp(x)) (Mamba's Delta): GPU == CPU == the host
     // reference. NVPTX parity is a pod check; this is the wgpu receipt.
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     use poot_graph_ir::ops::softplus;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -350,8 +354,10 @@ fn log_and_softplus_gpu_matches_cpu() {
     let xp = b.constant("x", TensorType::f32(vec![16])).unwrap();
     let pp = b.constant("p", TensorType::f32(vec![16])).unwrap();
     let sp = softplus(&b, xp).unwrap();
-    let lg = b.unary(UnOp::Log, pp).unwrap();
-    let out = b.binary(poot_graph_ir::op::BinOp::Add, sp, lg).unwrap(); // one graph exercising both
+    let lg = b.unary(ElementwiseUnOp::Log, pp).unwrap();
+    let out = b
+        .binary(poot_graph_ir::op::ElementwiseBinOp::Add, sp, lg)
+        .unwrap(); // one graph exercising both
     let (xi, pi) = (xp.id(), pp.id());
     let g = b.finish(out).unwrap();
     let mut inputs = HashMap::new();

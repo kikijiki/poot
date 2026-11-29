@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::packed::packed_consumer_map;
-use super::{EditError, Eqn, Graph, OpKind, Operand, Storage, ValueId, ValueMeta};
+use super::{Atom, EditError, Eqn, Graph, OpKind, Storage, ValueId, ValueMeta};
 use poot_graph_ir::packed_source::{packed_source_type, packed_stack_source_type};
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{ContractionRows, ValueTable};
@@ -300,7 +300,7 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
                 ));
                 out.inputs_mut().push(carrier);
                 out.consts_mut().push(carrier);
-                inputs.push(Operand::Value(carrier));
+                inputs.push(Atom::Value(carrier));
             }
             removed.insert(transpose);
             claimed.insert(
@@ -328,7 +328,7 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
             ));
             out.inputs_mut().push(carrier);
             out.consts_mut().push(carrier);
-            carriers.push(Operand::Value(carrier));
+            carriers.push(Atom::Value(carrier));
         }
         // The decoded owner, then (projection) its transpose; the last step writes the declared value id
         // itself.
@@ -356,7 +356,7 @@ pub fn bind_packed_weights(g: &Graph, formats: &WeightFormats) -> Result<Graph, 
         if packed.layout == PackedLayout::Columns {
             decode.push(Eqn {
                 op: OpKind::Transpose { perm: vec![1, 0] },
-                inputs: vec![Operand::Value(dequant_out)],
+                inputs: vec![Atom::Value(dequant_out)],
                 out: id,
                 layer,
             });
@@ -431,7 +431,7 @@ fn expert_stack_use(
 
 #[cfg(test)]
 mod tests {
-    use crate::passes::BinOp;
+    use crate::passes::ElementwiseBinOp;
     use crate::passes::reject_packed_dequant_escapes;
     use crate::{recognize_packed_contractions, recognize_packed_row_gathers};
     use poot_quant::format::WeightFormat;
@@ -626,7 +626,7 @@ mod tests {
                         ..
                     },
                     Eqn {
-                        op: OpKind::Binary(BinOp::Add),
+                        op: OpKind::Binary(ElementwiseBinOp::Add),
                         ..
                     }
                 ]
@@ -642,7 +642,7 @@ mod tests {
     fn a_packed_weight_read_outside_a_contraction_is_left_for_the_gate() {
         let b = Builder::for_tests();
         let w = declare(&b, LAYER, vec![64, 8]);
-        let y = b.unary(poot_graph_ir::op::UnOp::Exp, w).unwrap();
+        let y = b.unary(poot_graph_ir::op::ElementwiseUnOp::Exp, w).unwrap();
         let g = b.finish(y).unwrap();
         let bound = bind_packed_weights(&g, &formats(&[(LAYER, column(8, 64))])).unwrap();
         let claimed =

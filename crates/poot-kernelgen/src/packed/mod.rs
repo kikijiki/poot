@@ -142,7 +142,8 @@ mod float_shift_tests {
         BasicBlock, Body, Local, Operand, Place, Rvalue, Statement, Terminator, Ty,
     };
     use poot_quant::format::{
-        FieldEncoding, OperandRole, PlanarRole, ScaleEncoding, Storage, ValueMap, WeightFormat,
+        FieldEncoding, OperandRole, OperandStorage, PlanarRole, ScaleEncoding, ValueMap,
+        WeightFormat,
     };
     use poot_quant::{PackedWeight, SourceRole};
     use poot_target::RoundingConversions;
@@ -358,7 +359,7 @@ mod float_shift_tests {
         }
         for format in poot_quant::test_support::formats::GGUF_FORMATS {
             let descriptor = format.descriptor();
-            let Storage::Blocks(layout) = descriptor.storage else {
+            let OperandStorage::Blocks(layout) = descriptor.storage else {
                 continue;
             };
             let codes = layout.field(OperandRole::Codes).unwrap().field;
@@ -453,7 +454,7 @@ mod float_shift_tests {
     fn a_planar_run_decodes_its_scale_once() {
         let scale_reads = |format: WeightFormat, unroll: u32| {
             let descriptor = format.descriptor();
-            let Storage::Planar(layout) = descriptor.storage else {
+            let OperandStorage::Planar(layout) = descriptor.storage else {
                 unreachable!("planar")
             };
             let scale = layout
@@ -610,7 +611,7 @@ mod float_shift_tests {
 /// implementation so every op's test compares against the identical oracle input shape.
 #[cfg(test)]
 mod fixtures {
-    use poot_quant::format::{BlockLayout, OperandRole, Storage, ValueMap, WeightFormat};
+    use poot_quant::format::{BlockLayout, OperandRole, OperandStorage, ValueMap, WeightFormat};
     use poot_quant::test_support::formats::GGUF_FORMATS;
 
     use crate::contraction::{RunLength, Schedule, TileSize};
@@ -793,7 +794,7 @@ mod fixtures {
             .into_iter()
             .filter(|format| {
                 let descriptor = format.descriptor();
-                let in_layout = matches!(descriptor.storage, Storage::Blocks(layout)
+                let in_layout = matches!(descriptor.storage, OperandStorage::Blocks(layout)
                     if layout.fields.iter().flat_map(|field| field.field.pieces).any(|piece| piece.layout.segments.len() > 1));
                 let in_lane_map = matches!(descriptor.value, ValueMap::Lattice(lattice) if lattice.lane.segments.len() > 1);
                 in_layout || in_lane_map
@@ -820,7 +821,7 @@ mod fixtures {
         GGUF_FORMATS
             .into_iter()
             .filter(|format| {
-                matches!(format.descriptor().storage, Storage::Blocks(layout) if layout.values == values)
+                matches!(format.descriptor().storage, OperandStorage::Blocks(layout) if layout.values == values)
             })
             .collect()
     }
@@ -863,7 +864,7 @@ mod fixtures {
         blocks_per_row: usize,
         seed: u64,
     ) -> (usize, Vec<u8>, Vec<f32>) {
-        let Storage::Blocks(layout) = format.descriptor().storage else {
+        let OperandStorage::Blocks(layout) = format.descriptor().storage else {
             unreachable!()
         };
         let k = layout.values * blocks_per_row;
@@ -909,7 +910,7 @@ mod fixtures {
     /// modulo 16 (16-value runs for `IQ2_XS`, 32-value runs for `IQ3_XXS`). `d` is 1.0.
     pub(super) fn every_grid_point(format: WeightFormat) -> (usize, usize, Vec<u8>, Vec<f32>) {
         let descriptor = format.descriptor();
-        let (Storage::Blocks(layout), ValueMap::Lattice(grid)) =
+        let (OperandStorage::Blocks(layout), ValueMap::Lattice(grid)) =
             (descriptor.storage, descriptor.value)
         else {
             panic!("{format:?} is not a lattice format");
@@ -1444,7 +1445,7 @@ mod row_gather_tests {
 
     #[test]
     fn row_gather_bodies_compile_for_kquant_amdgcn() {
-        use poot_codegen::{Target, artifact_path};
+        use poot_codegen::{CodegenTarget, artifact_path};
         let arch = poot_target::AmdArch::gfx1151();
         // False once the AMD toolchain proved absent: the SPIR-V and NVPTX compiles still run.
         let mut amd = true;
@@ -1459,19 +1460,19 @@ mod row_gather_tests {
                 .join("poot-kernelgen-unit-test")
                 .join(&name);
             std::fs::create_dir_all(&dir).unwrap();
-            let out = artifact_path(&dir, &name, Target::AmdGcn(arch));
+            let out = artifact_path(&dir, &name, CodegenTarget::AmdGcn(arch));
             amd = amd && crate::unit_helpers::compile_amdgcn_or_skip(&name, &body, arch, &out);
         }
     }
 
     #[test]
     fn row_gather_matches_decode_blocks_rows_on_wgpu_kquant() {
-        use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
-        use poot_wgpu_runtime::{Context, KernelBuffer};
+        use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
+        use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
@@ -1497,7 +1498,7 @@ mod row_gather_tests {
                 .join("poot-kernelgen-sc004")
                 .join(&name);
             std::fs::create_dir_all(&dir).unwrap();
-            let out_path = artifact_path(&dir, &name, Target::SpirvVulkan);
+            let out_path = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
             let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
                 .unwrap_or_else(|error| panic!("{format:?}: compile: {error}"));
             let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -1594,7 +1595,7 @@ mod row_gather_tests {
 
     #[test]
     fn row_gather_bodies_compile_for_amdgcn() {
-        use poot_codegen::{Target, artifact_path};
+        use poot_codegen::{CodegenTarget, artifact_path};
         let arch = poot_target::AmdArch::gfx1151();
         // False once the AMD toolchain proved absent: the SPIR-V and NVPTX compiles still run.
         let mut amd = true;
@@ -1609,7 +1610,7 @@ mod row_gather_tests {
                 .join("poot-kernelgen-unit-test")
                 .join(&name);
             std::fs::create_dir_all(&dir).unwrap();
-            let out = artifact_path(&dir, &name, Target::AmdGcn(arch));
+            let out = artifact_path(&dir, &name, CodegenTarget::AmdGcn(arch));
             amd = amd && crate::unit_helpers::compile_amdgcn_or_skip(&name, &body, arch, &out);
         }
     }
@@ -1618,12 +1619,12 @@ mod row_gather_tests {
     /// rows on the local wgpu (SPIR-V/RADV) device.
     #[test]
     fn row_gather_matches_decode_blocks_rows_on_wgpu() {
-        use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
-        use poot_wgpu_runtime::{Context, KernelBuffer};
+        use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
+        use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
@@ -1654,7 +1655,7 @@ mod row_gather_tests {
                 .join("poot-kernelgen-sc004")
                 .join(&name);
             std::fs::create_dir_all(&dir).unwrap();
-            let out_path = artifact_path(&dir, &name, Target::SpirvVulkan);
+            let out_path = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
             let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
                 .unwrap_or_else(|error| panic!("{format:?}: compile: {error}"));
             let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -2257,19 +2258,22 @@ mod contraction_tests {
                 .collect(),
             steps: vec![
                 Step {
-                    op: Op::Binary(poot_kernel_ir::BinOp::Add),
+                    op: crate::FloatOp::new(Op::Binary(poot_kernel_ir::BinOp::Add))
+                        .expect("an f32 op"),
                     inputs: vec![In::Head, In::Leaf(0)],
                 },
                 Step {
-                    op: Op::Tanh,
+                    op: crate::FloatOp::new(Op::Tanh).expect("an f32 op"),
                     inputs: vec![In::Step(0)],
                 },
                 Step {
-                    op: Op::Binary(poot_kernel_ir::BinOp::Mul),
+                    op: crate::FloatOp::new(Op::Binary(poot_kernel_ir::BinOp::Mul))
+                        .expect("an f32 op"),
                     inputs: vec![In::Step(1), In::Lit(0.5)],
                 },
                 Step {
-                    op: Op::Binary(poot_kernel_ir::BinOp::Add),
+                    op: crate::FloatOp::new(Op::Binary(poot_kernel_ir::BinOp::Add))
+                        .expect("an f32 op"),
                     inputs: vec![In::Step(2), In::Leaf(1)],
                 },
             ],
@@ -2531,7 +2535,7 @@ mod contraction_tests {
     /// artifacts for the PTX pod batch (SC-005).
     #[test]
     fn contraction_bodies_compile_for_spirv_nvptx_and_amdgcn() {
-        use poot_codegen::{Target, artifact_path};
+        use poot_codegen::{CodegenTarget, artifact_path};
         let arch = poot_target::AmdArch::gfx1151();
         // False once the AMD toolchain proved absent: the SPIR-V and NVPTX compiles still run.
         let mut amd = true;
@@ -2555,7 +2559,7 @@ mod contraction_tests {
                     .join("poot-kernelgen-unit-test")
                     .join(format!("{name}_amdgcn"));
                 std::fs::create_dir_all(&dir).unwrap();
-                let out = artifact_path(&dir, &name, Target::AmdGcn(arch));
+                let out = artifact_path(&dir, &name, CodegenTarget::AmdGcn(arch));
                 amd = amd && crate::unit_helpers::compile_amdgcn_or_skip(&name, &body, arch, &out);
             }
         }
@@ -2566,7 +2570,7 @@ mod contraction_tests {
     /// artifacts for the PTX pod batch.
     #[test]
     fn contraction_tiled_and_kquant_bodies_compile_for_spirv_nvptx_and_amdgcn() {
-        use poot_codegen::{Target, artifact_path};
+        use poot_codegen::{CodegenTarget, artifact_path};
         let arch = poot_target::AmdArch::gfx1151();
         // False once the AMD toolchain proved absent: the SPIR-V and NVPTX compiles still run.
         let mut amd = true;
@@ -2590,7 +2594,7 @@ mod contraction_tests {
                     .join("poot-kernelgen-unit-test")
                     .join(format!("{name}_amdgcn"));
                 std::fs::create_dir_all(&dir).unwrap();
-                let out = artifact_path(&dir, &name, Target::AmdGcn(arch));
+                let out = artifact_path(&dir, &name, CodegenTarget::AmdGcn(arch));
                 amd = amd && crate::unit_helpers::compile_amdgcn_or_skip(&name, &body, arch, &out);
             }
         }
@@ -2614,7 +2618,7 @@ mod contraction_tests {
                 .join("poot-kernelgen-unit-test")
                 .join(format!("{name}_amdgcn"));
             std::fs::create_dir_all(&dir).unwrap();
-            let out = artifact_path(&dir, &name, Target::AmdGcn(arch));
+            let out = artifact_path(&dir, &name, CodegenTarget::AmdGcn(arch));
             amd = amd && crate::unit_helpers::compile_amdgcn_or_skip(&name, &body, arch, &out);
         }
     }
@@ -2622,14 +2626,14 @@ mod contraction_tests {
     /// SC-005 (card 542a, device tier 2): `Contraction` (Gemv, blocks
     /// 1 and 2) is within tier-2 tolerance of the reference on the local wgpu (SPIR-V/RADV) device.
     fn run_wgpu_case(
-        ctx: &poot_wgpu_runtime::Context,
+        ctx: &poot_wgpu_runtime::WgpuContext,
         format: poot_quant::format::WeightFormat,
         schedule: Schedule,
         blocks: usize,
         m_per_block: usize,
         out_per_block: usize,
     ) {
-        use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
+        use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
         use poot_wgpu_runtime::KernelBuffer;
 
         let (k, bytes, activation, expected) =
@@ -2654,7 +2658,7 @@ mod contraction_tests {
             .join("poot-kernelgen-sc004")
             .join(&name);
         std::fs::create_dir_all(&dir).unwrap();
-        let out_path = artifact_path(&dir, &name, Target::SpirvVulkan);
+        let out_path = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
         let artifact = compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
             .unwrap_or_else(|error| panic!("{format:?}: compile: {error}"));
         let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -2672,7 +2676,7 @@ mod contraction_tests {
             KernelBuffer::read_only_u32(&metadata),
             KernelBuffer::write_f32(out_len),
         ];
-        // The launch is in threads (`Schedule::grid_threads`); `Context::dispatch` divides by
+        // The launch is in threads (`Schedule::grid_threads`); `WgpuContext::dispatch` divides by
         // `body.workgroup_size` internally, matching the ROCm/PTX harnesses' convention.
         let threads = schedule.grid_threads(blocks, m_per_block, out_per_block) as u32;
         ctx.dispatch(
@@ -2696,7 +2700,7 @@ mod contraction_tests {
     fn contraction_gemv_matches_reference_blocks_1_and_2_on_wgpu() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2716,7 +2720,7 @@ mod contraction_tests {
     fn a_gemv_with_rows_and_depth_matches_reference_on_wgpu() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2732,7 +2736,7 @@ mod contraction_tests {
     fn contraction_gemv_matches_reference_blocks_1_and_2_on_wgpu_kquant() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2750,7 +2754,7 @@ mod contraction_tests {
     fn runs_over_a_piecewise_layout_decode_like_the_reference_on_wgpu() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2769,7 +2773,7 @@ mod contraction_tests {
     fn contraction_tiled_matches_reference_aligned_and_ragged_on_wgpu() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2789,7 +2793,7 @@ mod contraction_tests {
     fn contraction_tiled_matches_reference_block_diagonal_ragged_on_wgpu() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2815,7 +2819,7 @@ mod contraction_tests {
     fn contraction_tiled_folded_grid_matches_reference_on_wgpu() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            poot_wgpu_runtime::Context::new(),
+            poot_wgpu_runtime::WgpuContext::new(),
         ) else {
             return;
         };
@@ -2850,7 +2854,7 @@ mod contraction_tests {
                 .join(&name);
             std::fs::create_dir_all(&dir).unwrap();
             let out_path =
-                poot_codegen::artifact_path(&dir, &name, poot_codegen::Target::SpirvVulkan);
+                poot_codegen::artifact_path(&dir, &name, poot_codegen::CodegenTarget::SpirvVulkan);
             let artifact =
                 poot_codegen::compile_kernel(&body, poot_target::Backend::SpirvVulkan, &out_path)
                     .unwrap_or_else(|error| panic!("{format:?}: compile: {error}"));
@@ -3169,7 +3173,7 @@ mod rocm_tests {
     ) -> (Arc<HsacoModule>, CompiledKernel) {
         let arch = poot_target::AmdArch::from_isa_name(ctx.isa_name(), ctx.wavefront())
             .unwrap_or_else(|error| panic!("{name}: could not classify device arch: {error}"));
-        let target = poot_codegen::Target::AmdGcn(arch);
+        let target = poot_codegen::CodegenTarget::AmdGcn(arch);
         let dir = std::env::temp_dir()
             .join("poot-kernelgen-sc004-rocm")
             .join(name);
@@ -3843,9 +3847,9 @@ mod planar_wgpu_tests {
     //! POOT-1193 (device tier 2): the wide register-tiled GEMM a prefill linear plans, on the local wgpu
     //! (SPIR-V/RADV) device - the wgpu counterpart of `rocm_tests`' wide-tile row.
 
-    use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
+    use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
     use poot_target::Backend;
-    use poot_wgpu_runtime::{Context, KernelBuffer};
+    use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
     use super::fixtures::assert_close;
     use super::kernel::packed_contraction;
@@ -3857,7 +3861,7 @@ mod planar_wgpu_tests {
     fn wide_tile_matches_reference_on_radv(caps: &poot_target::DeviceCaps, lanes: u32) {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Wgpu,
-            Context::new(),
+            WgpuContext::new(),
         ) else {
             return;
         };
@@ -3880,7 +3884,7 @@ mod planar_wgpu_tests {
                 .join("poot-kernelgen-1193-wide")
                 .join(&name);
             std::fs::create_dir_all(&dir).unwrap();
-            let out_path = artifact_path(&dir, &name, Target::SpirvVulkan);
+            let out_path = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
             let artifact = compile_kernel(&body, Backend::SpirvVulkan, &out_path)
                 .unwrap_or_else(|error| panic!("{:?}: compile: {error}", case.format));
             let kernel = kernel_handle(&body, &artifact).unwrap();
@@ -3944,7 +3948,7 @@ mod ptx_tests {
     //! kernel) cannot arise here by construction, since there is no separate block argument to get
     //! wrong: `block` must be `body.workgroup_size`.
 
-    use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
+    use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
     use poot_kernel_ir::Body;
     use poot_ptx_runtime::{PtxBuffer, PtxContext};
 
@@ -3971,7 +3975,7 @@ mod ptx_tests {
             .join("poot-kernelgen-sc004-ptx")
             .join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let out = artifact_path(&dir, name, Target::Nvptx);
+        let out = artifact_path(&dir, name, CodegenTarget::Nvptx);
         let artifact = compile_kernel(body, poot_target::Backend::Nvptx, &out)
             .unwrap_or_else(|error| panic!("{name}: compile: {error}"));
         kernel_handle(body, &artifact).unwrap()
@@ -4245,7 +4249,7 @@ mod planar_ptx_tests {
     //! source count needs no new harness). No local run is possible on this box (AMD Strix Halo, no
     //! NVIDIA device): unexercised until the PTX pod batch runs them.
 
-    use poot_codegen::{Target, artifact_path, compile_kernel, kernel_handle};
+    use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
     use poot_kernel_ir::Body;
     use poot_ptx_runtime::{PtxBuffer, PtxContext};
 
@@ -4273,7 +4277,7 @@ mod planar_ptx_tests {
             .join("poot-kernelgen-sc002-planar-ptx")
             .join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        let out = artifact_path(&dir, name, Target::Nvptx);
+        let out = artifact_path(&dir, name, CodegenTarget::Nvptx);
         let artifact = compile_kernel(body, poot_target::Backend::Nvptx, &out)
             .unwrap_or_else(|error| panic!("{name}: compile: {error}"));
         kernel_handle(body, &artifact).unwrap()
@@ -4411,13 +4415,13 @@ mod planar_ptx_tests {
 
 #[cfg(test)]
 mod row_gather_index_width_tests {
-    use poot_codegen::{Target, emit_llvm_ir};
+    use poot_codegen::{CodegenTarget, emit_llvm_ir};
     use poot_quant::format::WeightFormat;
     use poot_target::AmdArch;
 
     use super::kernel::{PackedKernelOp, PackedKernelSpec, packed_kernel};
 
-    fn ir(target: Target) -> String {
+    fn ir(target: CodegenTarget) -> String {
         let spec = PackedKernelSpec {
             format: WeightFormat::Iq4_Nl,
             op: PackedKernelOp::RowGather,
@@ -4437,8 +4441,8 @@ mod row_gather_index_width_tests {
     #[test]
     fn the_row_gather_offset_chain_is_64_bit_where_the_backend_is() {
         for (target, label) in [
-            (Target::Nvptx, "nvptx"),
-            (Target::AmdGcn(AmdArch::gfx1151()), "amdgcn"),
+            (CodegenTarget::Nvptx, "nvptx"),
+            (CodegenTarget::AmdGcn(AmdArch::gfx1151()), "amdgcn"),
         ] {
             let ir = ir(target);
             let multiplies: Vec<&str> = ir
@@ -4468,7 +4472,7 @@ mod row_gather_index_width_tests {
                 );
             }
         }
-        let vulkan = ir(Target::SpirvVulkan);
+        let vulkan = ir(CodegenTarget::SpirvVulkan);
         let multiplies: Vec<&str> = vulkan
             .lines()
             .filter(|line| line.contains(" = mul ") && line.trim_end().ends_with(", 144"))

@@ -54,7 +54,7 @@ fn flash_prefill_over_65535_workgroups_is_one_wide_dispatch_and_matches_the_orac
     let o = plan
         .equation(
             OpKind::Attention(AttentionAttrs::new(1, scale, None)),
-            ids.map(poot_graph_ir::Operand::Value).to_vec(),
+            ids.map(poot_graph_ir::Atom::Value).to_vec(),
         )
         .expect("stage the flash prefill");
     plan.declare_result(o).expect("declare the result");

@@ -657,7 +657,10 @@ mod tests {
             assert_eq!(c.shape(), vec![4, spec.dim()], "{label} {table:?}: shape");
             assert_table(
                 &format!("{label} {table:?}"),
-                c.tensor().as_f32().expect("an F32 table"),
+                c.tensor()
+                    .expect("a typed constant is exact")
+                    .as_f32()
+                    .expect("an F32 table"),
                 want,
             );
         }
@@ -807,7 +810,10 @@ mod tests {
         assert_eq!(c.shape(), vec![2, 4]);
         assert_table(
             "plain cos, capacity 2",
-            c.tensor().as_f32().expect("an F32 table"),
+            c.tensor()
+                .expect("a typed constant is exact")
+                .as_f32()
+                .expect("an F32 table"),
             &PLAIN_COS[..8],
         );
     }

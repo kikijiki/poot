@@ -65,11 +65,11 @@ fn pool(blocks: usize, max_seqs: usize) -> PoolShape {
 fn shapes<'a>(
     pool: PoolShape,
     rows: &'a [NonZeroUsize],
-    heads: &'a [Head],
+    heads: &'a [EntrySuffix],
     adapters: &'a [crate::driver::GenerationId],
 ) -> ServingShapes<'a> {
     ServingShapes {
-        layout: Layout::Paged(pool),
+        layout: AdmittedKvLayout::Paged(pool),
         rows,
         heads,
         warm: Warm::Prompts(&[]),
@@ -149,7 +149,10 @@ fn rows_and_heads_are_four_entries_that_serve_every_composition() {
     });
     let rows = [nz(1), nz(2)];
     let greedy = poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy);
-    let heads = [Head::GREEDY, Head::Sample(greedy.with_logprobs(0))];
+    let heads = [
+        EntrySuffix::GREEDY,
+        EntrySuffix::Sample(greedy.with_logprobs(0)),
+    ];
     let mut rig = rig
         .prepare(&shapes(pool(8, 3), &rows, &heads, &[]))
         .unwrap();
@@ -254,7 +257,7 @@ fn rows_and_heads_are_four_entries_that_serve_every_composition() {
 fn a_shape_prepare_never_admitted_is_refused_without_compiling() {
     let rig = paged_rig(RigOptions::default());
     let mut rig = rig
-        .prepare(&shapes(pool(4, 2), &[nz(2)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 2), &[nz(2)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let before = rig.driver.compile_count();
     let seq = open_one(&mut rig, &[1, 2, 3], AdapterRef::Base);
@@ -372,7 +375,7 @@ fn adapter_generations_have_their_own_entries_and_indices_do_not() {
         .unwrap();
     assert_ne!(g1, g2, "a different source is a different generation");
 
-    let heads = [Head::GREEDY];
+    let heads = [EntrySuffix::GREEDY];
     let mut rig = rig
         .prepare(&shapes(pool(8, 4), &[nz(1), nz(2)], &heads, &[g1, g2]))
         .unwrap();
@@ -465,7 +468,7 @@ fn a_new_adapter_generation_over_the_byte_budget_leaves_the_old_ones_running() {
         .driver
         .capture_adapter_set(set(2), &adapters(2))
         .unwrap();
-    let heads = [Head::GREEDY];
+    let heads = [EntrySuffix::GREEDY];
     let mut rig = rig
         .prepare(&shapes(pool(4, 2), &[nz(1)], &heads, &[g1]))
         .unwrap();
@@ -511,7 +514,7 @@ fn a_state_value_without_a_leading_row_axis_fails_prepare() {
             variant: Variant::BadRowAxis,
             ..RigOptions::default()
         });
-        let heads = [Head::GREEDY];
+        let heads = [EntrySuffix::GREEDY];
         rig.prepare(&shapes(pool(4, rows), &[nz(rows)], &heads, &[]))
             .map(|_| ())
     };
@@ -532,7 +535,7 @@ fn a_state_value_without_a_leading_row_axis_fails_prepare() {
         variant: Variant::Recurrent,
         ..RigOptions::default()
     });
-    ok.prepare(&shapes(pool(4, 1), &[nz(1)], &[Head::GREEDY], &[]))
+    ok.prepare(&shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
 }
 
@@ -590,9 +593,9 @@ fn release_skips_recurrent_state_and_registers_dense_prefixes() {
             ..RigOptions::default()
         });
         let rows = [nz(1)];
-        let heads = [Head::GREEDY];
+        let heads = [EntrySuffix::GREEDY];
         rig.prepare(&ServingShapes {
-            layout: Layout::Paged(pool(6, 1)),
+            layout: AdmittedKvLayout::Paged(pool(6, 1)),
             rows: &rows,
             heads: &heads,
             warm: Warm::Admitted,
@@ -643,7 +646,7 @@ fn the_kv_write_map_names_each_tokens_slot_and_pads_masked_rows() {
     let rig = paged_rig(RigOptions::default());
     let rows = [nz(1), nz(3)];
     let mut rig = rig
-        .prepare(&shapes(pool(8, 3), &rows, &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(8, 3), &rows, &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let a = open_one(&mut rig, &[1], AdapterRef::Base);
     let b = open_one(&mut rig, &[2], AdapterRef::Base);
@@ -706,7 +709,7 @@ fn opening_a_recurrent_sequence_zeroes_its_state_row() {
         ..RigOptions::default()
     });
     let mut rig = rig
-        .prepare(&shapes(pool(4, 1), &[nz(1)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let before = rig.world.borrow().state_writes.len();
     open_one(&mut rig, &[1], AdapterRef::Base);
@@ -729,7 +732,7 @@ fn a_paged_step_uploads_the_blocks_a_sequence_gained_and_nothing_per_capacity() 
             ..RigOptions::default()
         });
         let mut rig = rig
-            .prepare(&shapes(pool(40, 1), &[nz(1)], &[Head::GREEDY], &[]))
+            .prepare(&shapes(pool(40, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
             .unwrap();
         let table_bytes = |rig: &Rig<Serving>| -> usize {
             rig.world
@@ -802,7 +805,7 @@ fn recurrent_rows_address_their_slots_and_a_readmitted_slot_zeroes_only_its_row(
     });
     let rows = [nz(1), nz(3)];
     let mut rig = rig
-        .prepare(&shapes(pool(8, 4), &rows, &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(8, 4), &rows, &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let before = rig.world.borrow().state_writes.len();
     let a = open_one(&mut rig, &[1], AdapterRef::Base);
@@ -861,7 +864,7 @@ fn recurrent_rows_of_different_widths_run_as_one_entry_per_width() {
         let mut rig = rig
             .prepare(&ServingShapes {
                 warm: Warm::Prompts(&[4]),
-                ..shapes(pool(8, 2), &[nz(1), nz(2)], &[Head::GREEDY], &[])
+                ..shapes(pool(8, 2), &[nz(1), nz(2)], &[EntrySuffix::GREEDY], &[])
             })
             .unwrap();
         let long = open_one(&mut rig, &[1, 2, 3, 4], AdapterRef::Base);
@@ -897,9 +900,9 @@ fn a_preempted_sequence_registers_no_prefix() {
     });
     let mut rig = rig
         .prepare(&ServingShapes {
-            layout: Layout::Paged(pool(6, 1)),
+            layout: AdmittedKvLayout::Paged(pool(6, 1)),
             rows: &[nz(1)],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Admitted,
             windows: &[],
             adapters: &[],
@@ -932,7 +935,7 @@ fn misuse_is_a_typed_refusal() {
         other => panic!("{other:?}"),
     };
     let mut rig = rig
-        .prepare(&shapes(pool(2, 2), &[nz(2)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(2, 2), &[nz(2)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     // Two blocks hold 32 positions; a 20-token prompt with 20 new tokens needs three.
     let Admission::NoRoom { needed_blocks } = rig
@@ -1007,7 +1010,10 @@ fn misuse_is_a_typed_refusal() {
 fn generate_with_the_contiguous_slot_taken_is_slots_busy() {
     let mut rig = rig_default(logits_script(vec![favoring(1)]));
     rig.driver
-        .extend(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .extend(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap();
     let seq = open_one(&mut rig, &[1], AdapterRef::Base);
     let err = run(&mut rig, request_generate());
@@ -1033,9 +1039,9 @@ fn admit_paged(
     windows: &[NonZeroUsize],
 ) -> Rig<Serving> {
     rig.prepare(&ServingShapes {
-        layout: Layout::Paged(pool),
+        layout: AdmittedKvLayout::Paged(pool),
         rows,
-        heads: &[Head::GREEDY, Head::Logits],
+        heads: &[EntrySuffix::GREEDY, EntrySuffix::Logits],
         warm: Warm::Prompts(&[]),
         windows,
         adapters: &[],
@@ -1088,7 +1094,7 @@ fn a_window_narrower_than_two_is_a_typed_refusal() {
         .driver
         .prepare(&ServingShapes {
             windows: &[nz(1)],
-            ..shapes(pool(4, 1), &[nz(1)], &[Head::GREEDY], &[])
+            ..shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[])
         })
         .unwrap_err();
     let err = refused.error;
@@ -1112,7 +1118,7 @@ fn refused_recurrent_window() -> (Box<crate::driver::caps::PrepareRefused>, Shar
         .driver
         .prepare(&ServingShapes {
             windows: &[nz(2)],
-            ..shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[])
+            ..shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[])
         })
         .unwrap_err();
     (refused, rig.world)
@@ -1172,7 +1178,7 @@ fn a_refused_prepare_publishes_nothing() {
     let mut rig = Rig {
         driver: refused
             .driver
-            .prepare(&shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[]))
+            .prepare(&shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
             .unwrap(),
         world,
     };
@@ -1191,7 +1197,7 @@ fn release_returns_every_block_to_the_pool() {
     let mut rig = rig
         .prepare(&ServingShapes {
             warm: Warm::Admitted,
-            ..shapes(pool(4, 1), &[nz(1)], &[Head::GREEDY], &[])
+            ..shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[])
         })
         .unwrap();
     assert_eq!(rig.driver.free_blocks(), Some(4));
@@ -1274,7 +1280,7 @@ fn a_failed_unload_leaves_the_generation_and_a_retry_frees_its_blocks() {
     let mut rig = rig
         .prepare(&ServingShapes {
             warm: Warm::Admitted,
-            ..shapes(pool(4, 1), &[nz(1)], &[Head::GREEDY], &[g])
+            ..shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[g])
         })
         .unwrap();
     let adapter = AdapterRef::Adapter {
@@ -1324,7 +1330,7 @@ fn a_failed_executable_unload_leaves_the_generation_for_a_retry() {
     let mut rig = rig
         .prepare(&ServingShapes {
             warm: Warm::Admitted,
-            ..shapes(pool(4, 1), &[nz(1)], &[Head::GREEDY], &[g])
+            ..shapes(pool(4, 1), &[nz(1)], &[EntrySuffix::GREEDY], &[g])
         })
         .unwrap();
     rig.world.borrow_mut().fail_unload = true;
@@ -1384,7 +1390,10 @@ fn generate_is_the_serving_surface_driven_for_one_row() {
     let mut manual = rig_default(script());
     manual
         .driver
-        .extend(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .extend(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap();
     let Admission::Opened { seq, .. } = manual
         .driver
@@ -1454,7 +1463,7 @@ fn embedding_rows_under_an_adapter_are_refused_before_admission() {
         .driver
         .capture_adapter_set(set(1), &adapters(1))
         .unwrap();
-    let (rows, heads, generations) = ([nz(1)], [Head::GREEDY], [g]);
+    let (rows, heads, generations) = ([nz(1)], [EntrySuffix::GREEDY], [g]);
     let prepared = ServingShapes {
         warm: Warm::Prompts(&[3]),
         ..shapes(pool(4, 2), &rows, &heads, &generations)
@@ -1498,7 +1507,7 @@ fn a_per_row_value_longer_than_the_traced_extent_is_refused_at_admission() {
         variant: Variant::Rows,
         ..RigOptions::default()
     });
-    let (rows, heads) = ([nz(1)], [Head::GREEDY]);
+    let (rows, heads) = ([nz(1)], [EntrySuffix::GREEDY]);
     let prepared = ServingShapes {
         warm: Warm::Prompts(&[2]),
         ..shapes(pool(4, 2), &rows, &heads, &[])
@@ -1588,7 +1597,7 @@ fn embedding_rows_under_a_draft_model_are_admitted_but_not_speculated() {
             draft_model_k: Some(nz(2)),
             ..RigOptions::default()
         });
-        let (rows, heads) = ([nz(1)], [Head::GREEDY]);
+        let (rows, heads) = ([nz(1)], [EntrySuffix::GREEDY]);
         let prepared = ServingShapes {
             warm: Warm::Prompts(&[1]),
             ..shapes(pool(4, 2), &rows, &heads, &[])
@@ -1641,7 +1650,7 @@ fn mrope_positions_that_do_not_cover_the_prompt_are_refused_before_admission() {
         ..RigOptions::default()
     });
     let mut rig = rig
-        .prepare(&shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let free = rig.driver.free_blocks();
     let request = |positions: usize| {
@@ -1674,7 +1683,7 @@ fn mrope_positions_that_do_not_cover_the_prompt_are_refused_before_admission() {
 fn mrope_positions_on_a_model_without_sectioned_rope_are_refused_before_admission() {
     let rig = paged_rig(RigOptions::default());
     let mut rig = rig
-        .prepare(&shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let free = rig.driver.free_blocks();
     let request = || SeqRequest::new(&[1, 2, 3], 2, AdapterRef::Base);
@@ -1816,8 +1825,10 @@ fn a_device_error_in_one_encode_step_fails_that_step_and_the_driver_encodes_agai
 }
 
 /// POOT-1084 SC-002: a device that cannot even abort the failed step is lost (the engine poisons), and
-/// that stays a `Fault`: the driver cannot prove its state intact. Mutation: classify every device
-/// error as `EncodeStep` (drop the reset in `recover_encode`): the poisoned device reads `Step`.
+/// that stays a `Fault`: the driver cannot prove its state intact. The failing step reports its own
+/// error, which holds what the backend said (POOT-1659); a later one reports the poisoned device.
+/// Mutations: classify every device error as `EncodeStep` (drop the reset in `recover_encode`): the
+/// poisoned device reads `Step`. Answer the reset's error: the first step reads `Poisoned`.
 #[test]
 fn a_device_lost_during_an_encode_step_stays_a_fault() {
     let mut rig = rig_default(picks_one());
@@ -1828,14 +1839,18 @@ fn a_device_lost_during_an_encode_step_stays_a_fault() {
         world.fail_synchronize = true;
         world.fail_abort = true;
     }
-    for _ in 0..2 {
-        let error = encode_tokens(&mut rig.driver).expect_err("the device is lost");
-        assert!(
-            matches!(&error, DriverError::Device(ExecError::Poisoned)),
-            "the reset finds the poisoned device and the step reports that: {error:?}"
-        );
-        assert_eq!(error.class(), crate::driver::error::FailureClass::Fault);
-    }
+    let first = encode_tokens(&mut rig.driver).expect_err("the device is lost");
+    assert!(
+        matches!(&first, DriverError::Device(ExecError::Device(_))),
+        "the step reports its own error, not the refused reset: {first:?}"
+    );
+    assert_eq!(first.class(), crate::driver::error::FailureClass::Fault);
+    let later = encode_tokens(&mut rig.driver).expect_err("the device stays lost");
+    assert!(
+        matches!(&later, DriverError::Device(ExecError::Poisoned)),
+        "{later:?}"
+    );
+    assert_eq!(later.class(), crate::driver::error::FailureClass::Fault);
 }
 
 /// An id equal to the vocabulary size names no embedding row: `open` (with and without request
@@ -1862,7 +1877,7 @@ fn a_token_id_at_the_vocabulary_size_is_refused_at_every_open_entry() {
 
     let rig = paged_rig(RigOptions::default());
     let mut rig = rig
-        .prepare(&shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let free = rig.driver.free_blocks();
     refused(rig.driver.open(request(&bad)).unwrap_err());
@@ -1875,7 +1890,10 @@ fn a_token_id_at_the_vocabulary_size_is_refused_at_every_open_entry() {
 
     let mut rig = rig_default(picks_one());
     rig.driver
-        .extend(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .extend(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap();
     let seq = open_one(&mut rig, &[1, 2, 3], AdapterRef::Base);
     refused(rig.driver.resume(seq, &bad, 2).unwrap_err());
@@ -1888,7 +1906,7 @@ fn a_token_id_at_the_vocabulary_size_is_refused_at_every_open_entry() {
 fn an_overflowing_max_new_is_a_capacity_refusal() {
     let rig = paged_rig(RigOptions::default());
     let mut rig = rig
-        .prepare(&shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let expected = DriverError::InvalidRequest(InvalidRequest::Capacity {
         prompt: 3,
@@ -1912,7 +1930,7 @@ fn a_failed_row_reset_leaves_no_slot_sequence_or_blocks_behind() {
         ..RigOptions::default()
     });
     let mut rig = rig
-        .prepare(&shapes(pool(4, 2), &[nz(1)], &[Head::GREEDY], &[]))
+        .prepare(&shapes(pool(4, 2), &[nz(1)], &[EntrySuffix::GREEDY], &[]))
         .unwrap();
     let before = (
         rig.driver.state.free_slots.clone(),
@@ -1946,9 +1964,9 @@ fn a_failed_row_reset_gives_the_adapter_lease_back() {
         .unwrap();
     let mut rig = rig
         .prepare(&ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &[NonZeroUsize::MIN],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Admitted,
             windows: &[],
             adapters: &[g],
@@ -1978,7 +1996,10 @@ fn a_failed_row_reset_gives_the_adapter_lease_back() {
 fn a_failed_row_reset_in_resume_leaves_the_sequence_untouched() {
     let mut rig = rig_default(picks_one());
     rig.driver
-        .extend(&ServingShapes::turn(Layout::Contiguous, &[Head::GREEDY]))
+        .extend(&ServingShapes::turn(
+            AdmittedKvLayout::Contiguous,
+            &[EntrySuffix::GREEDY],
+        ))
         .unwrap();
     let seq = open_one(&mut rig, &[1, 2, 3], AdapterRef::Base);
     let held = |rig: &Rig<Serving>| format!("{:?}", rig.driver.state.seqs[&seq]);
@@ -1996,7 +2017,7 @@ fn a_failed_row_reset_in_resume_leaves_the_sequence_untouched() {
 /// never happens.
 #[test]
 fn a_dropped_draw_makes_the_next_adjusted_step_seed_the_history_row_again() {
-    let adjusted = Head::Sample(
+    let adjusted = EntrySuffix::Sample(
         poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy).adjusted(),
     );
     let mut rig = paged_rig(RigOptions::default())
@@ -2029,14 +2050,14 @@ fn a_dropped_draw_makes_the_next_adjusted_step_seed_the_history_row_again() {
 
 /// The head specs the sampling rows below use: the argmax with the penalties, bias and mask applied on
 /// the device, and the same with two alternatives per token.
-fn adjusted_heads() -> (poot_blocks::sampling::SampleSpec, [Head; 2]) {
+fn adjusted_heads() -> (poot_blocks::sampling::SampleSpec, [EntrySuffix; 2]) {
     let adjusted =
         poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy).adjusted();
     (
         adjusted,
         [
-            Head::Sample(adjusted),
-            Head::Sample(adjusted.with_logprobs(2)),
+            EntrySuffix::Sample(adjusted),
+            EntrySuffix::Sample(adjusted.with_logprobs(2)),
         ],
     )
 }
@@ -2045,14 +2066,14 @@ fn adjusted_heads() -> (poot_blocks::sampling::SampleSpec, [Head; 2]) {
 /// when a row asks for them, its top-n logprobs - the byte counter equals that, not vocabulary x 4 x
 /// rows. The step is one launch of the adjusted head; no row's pick takes the host path.
 ///
-/// Mutation: route a row with a penalty to the logits head (`step_head` returns `Head::Logits` for an
+/// Mutation: route a row with a penalty to the logits head (`step_head` returns `EntrySuffix::Logits` for an
 /// adjusted need and the pick runs on the host); the counter reads vocabulary x 4 x rows and goes red.
 #[test]
 fn a_batched_step_with_penalty_and_bias_rows_reads_back_only_tokens_and_logprobs() {
     // The logits head is prepared too, as it is for a driver that serves a sampled verify window: the
     // adjusted rows must still not take it.
     let (_, [adjusted, logprobs]) = adjusted_heads();
-    let heads = [adjusted, logprobs, Head::Logits];
+    let heads = [adjusted, logprobs, EntrySuffix::Logits];
     let mut rig = paged_rig(RigOptions::default())
         .prepare(&shapes(pool(8, 3), &[nz(2)], &heads, &[]))
         .unwrap();
@@ -2123,7 +2144,7 @@ fn a_request_without_logprobs_or_full_logits_reads_no_full_logits_buffer() {
 
     // The control: the logits head's output is a vocabulary per row, so the measure can fail.
     let logits = paged_rig(RigOptions::default())
-        .prepare(&shapes(pool(8, 3), &[nz(2)], &[Head::Logits], &[]))
+        .prepare(&shapes(pool(8, 3), &[nz(2)], &[EntrySuffix::Logits], &[]))
         .unwrap();
     assert!(
         outputs(&logits).iter().all(|&elems| elems >= 2 * VOCAB),
@@ -2143,12 +2164,17 @@ fn a_request_without_logprobs_or_full_logits_reads_no_full_logits_buffer() {
 /// goes red.
 #[test]
 fn a_guided_row_builds_its_mask_while_the_forward_pass_runs() {
-    let guided = Head::Sample(
+    let guided = EntrySuffix::Sample(
         poot_blocks::sampling::SampleSpec::draw(poot_graph_ir::op::SampleRule::Greedy).guided(),
     );
     // The logits head is prepared too: the mutation needs somewhere to send the row.
     let mut rig = paged_rig(RigOptions::default())
-        .prepare(&shapes(pool(8, 3), &[nz(1)], &[guided, Head::Logits], &[]))
+        .prepare(&shapes(
+            pool(8, 3),
+            &[nz(1)],
+            &[guided, EntrySuffix::Logits],
+            &[],
+        ))
         .unwrap();
     let seq = open_one(&mut rig, &[5], AdapterRef::Base);
     let text = tiny_text();
@@ -2219,7 +2245,7 @@ fn a_guided_row_builds_its_mask_while_the_forward_pass_runs() {
 #[test]
 fn four_chained_decode_steps_run_with_one_host_wait() {
     let depth = nz(4);
-    let (heads, rows) = ([Head::GREEDY], [nz(1)]);
+    let (heads, rows) = ([EntrySuffix::GREEDY], [nz(1)]);
     let shapes = ServingShapes {
         chain: Some(depth),
         ..shapes(pool(8, 2), &rows, &heads, &[])

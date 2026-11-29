@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 
-use poot_codegen::{ArtifactTooLarge, CompileError, CompiledArtifact, KernelId};
+use poot_codegen::{ArtifactTooLarge, CodegenError, CompiledArtifact, KernelId};
 use poot_target::TargetId;
 
 /// Compiled kernel artifacts, keyed by the kernel's content id
-/// (`poot_codegen::KernelKey::id`, the same key `Engine::kernel` indexes by), shared by every
+/// (`poot_codegen::KernelKey::id`, the same key `KernelTable::kernel` indexes by), shared by every
 /// engine built with [`Engine::with_shared_kernels`](crate::Engine::with_shared_kernels).
 ///
 /// The startup fit plans many candidates, each through its own planning `Engine`; the candidates draw on
@@ -63,8 +63,8 @@ impl SharedKernels {
         &self,
         id: KernelId,
         max_artifact_bytes: NonZeroU64,
-        resolve: impl FnOnce() -> Result<CompiledArtifact, CompileError>,
-    ) -> Result<(CompiledArtifact, bool), CompileError> {
+        resolve: impl FnOnce() -> Result<CompiledArtifact, CodegenError>,
+    ) -> Result<(CompiledArtifact, bool), CodegenError> {
         let mut artifacts = self.artifacts.lock().expect("shared kernel table");
         let (artifact, resolved) = match artifacts.get(&id) {
             Some(artifact) => (artifact.clone(), false),

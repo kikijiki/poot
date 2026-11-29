@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use poot_codegen::{Target, compile, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, compile, emit_llvm_ir};
 use poot_kernel_ir::test_support::mul_add_probe_kernel;
 use poot_test_util::toolchain::{require_amd_clang, require_tools};
 
@@ -23,9 +23,9 @@ fn out_dir(tag: &str) -> PathBuf {
 #[test]
 fn a_mul_add_emits_one_fused_intrinsic_on_every_gpu_target() {
     for target in [
-        Target::SpirvVulkan,
-        Target::Nvptx,
-        Target::AmdGcn(poot_target::AmdArch::gfx1151()),
+        CodegenTarget::SpirvVulkan,
+        CodegenTarget::Nvptx,
+        CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
     ] {
         for fused in [true, false] {
             let ir = emit_llvm_ir(&mul_add_probe_kernel(fused), target)
@@ -45,13 +45,13 @@ fn a_mul_add_compiles_to_the_targets_fma_instruction() {
     require_tools(&["llc", "spirv-val", "spirv-dis"]);
     require_amd_clang();
 
-    let out = poot_codegen::artifact_path(&dir, "mul_add", Target::Nvptx);
-    compile(&body, Target::Nvptx, &out).expect("NVPTX compile");
+    let out = poot_codegen::artifact_path(&dir, "mul_add", CodegenTarget::Nvptx);
+    compile(&body, CodegenTarget::Nvptx, &out).expect("NVPTX compile");
     let ptx = std::fs::read_to_string(&out).unwrap();
     assert!(ptx.contains("fma.rn.f32"), "{ptx}");
 
-    let out = poot_codegen::artifact_path(&dir, "mul_add", Target::SpirvVulkan);
-    compile(&body, Target::SpirvVulkan, &out).expect("SPIR-V compile");
+    let out = poot_codegen::artifact_path(&dir, "mul_add", CodegenTarget::SpirvVulkan);
+    compile(&body, CodegenTarget::SpirvVulkan, &out).expect("SPIR-V compile");
     let val = Command::new("spirv-val")
         .args(["--target-env", "vulkan1.3"])
         .arg(&out)
@@ -66,7 +66,7 @@ fn a_mul_add_compiles_to_the_targets_fma_instruction() {
     let text = String::from_utf8_lossy(&dis.stdout);
     assert!(text.contains("Fma"), "{text}");
 
-    let target = Target::AmdGcn(poot_target::AmdArch::gfx1151());
+    let target = CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151());
     let out = poot_codegen::artifact_path(&dir, "mul_add", target);
     compile(&body, target, &out).expect("AMDGCN compile");
     assert!(std::fs::metadata(&out).unwrap().len() > 0);
@@ -80,16 +80,20 @@ fn a_mul_add_compiles_to_the_targets_fma_instruction() {
 fn a_kernel_states_its_workgroup_to_the_register_allocator() {
     let mut body = mul_add_probe_kernel(true);
     body.workgroup_size = [128, 1, 1];
-    let amd = emit_llvm_ir(&body, Target::AmdGcn(poot_target::AmdArch::gfx1151())).unwrap();
+    let amd = emit_llvm_ir(
+        &body,
+        CodegenTarget::AmdGcn(poot_target::AmdArch::gfx1151()),
+    )
+    .unwrap();
     assert!(
         amd.contains("\"amdgpu-flat-work-group-size\"=\"1,128\""),
         "{amd}"
     );
-    let nvptx = emit_llvm_ir(&body, Target::Nvptx).unwrap();
+    let nvptx = emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
     assert!(nvptx.contains("\"nvvm.maxntid\"=\"128,1,1\""), "{nvptx}");
     require_tools(&["llc"]);
-    let out = poot_codegen::artifact_path(&out_dir("maxntid"), "maxntid", Target::Nvptx);
-    compile(&body, Target::Nvptx, &out).expect("NVPTX compile");
+    let out = poot_codegen::artifact_path(&out_dir("maxntid"), "maxntid", CodegenTarget::Nvptx);
+    compile(&body, CodegenTarget::Nvptx, &out).expect("NVPTX compile");
     let ptx = std::fs::read_to_string(&out).unwrap();
     assert!(ptx.contains(".maxntid 128, 1, 1"), "{ptx}");
 }

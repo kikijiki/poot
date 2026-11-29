@@ -14,12 +14,12 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use poot_graph_ir::{Builder, Graph, IndexRange, Slot, SlotKey, TensorType};
-use poot_models::components::dims::{Field, Fields};
+use poot_models::components::dims::{ConfigField, Fields};
 use poot_models::components::embed::Embedding;
 use poot_models::components::linear::{Weight, WeightError, linear};
 use poot_models::components::standard::Step;
 use poot_models::io::{
-    Fill, InputId, Layout, ModelSchema, PadValue, Per, Presence, ProgramId, ProgramSpec,
+    Fill, InputId, ModelSchema, PadValue, Per, PositionLayout, Presence, ProgramId, ProgramSpec,
     RequestForm, RequestInput,
 };
 use poot_models::model::{
@@ -76,7 +76,7 @@ fn tag_input() -> RequestInput {
             DType::I32,
             Per::Token {
                 width: 1,
-                layout: Layout::TokenMajor,
+                layout: PositionLayout::TokenMajor,
                 presence: None,
             },
             PadValue::I32(0),
@@ -87,8 +87,8 @@ fn tag_input() -> RequestInput {
 fn build(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelError> {
     let fields = Fields::new(raw, FAMILY);
     let vocab = fields.vocab()?;
-    let width = fields.count(Field::hf("hidden_size"), None)?;
-    let tags = fields.count(Field::hf("num_tags"), None)?;
+    let width = fields.count(ConfigField::hf("hidden_size"), None)?;
+    let tags = fields.count(ConfigField::hf("num_tags"), None)?;
     let weight_error = |source| ModelError::Weight {
         family: FAMILY,
         source,
@@ -120,7 +120,7 @@ fn build(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelEr
     let config = ModelConfig {
         family: FAMILY,
         vocab,
-        max_positions: fields.count(Field::hf("max_position_embeddings"), None)?,
+        max_positions: fields.count(ConfigField::hf("max_position_embeddings"), None)?,
         eos: fields.eos(None)?,
         bos: fields.bos()?,
         prompt_bos: None,
@@ -171,7 +171,7 @@ impl Model for Tagged {
             b.cast(tag_rows, DType::F32)?
         };
         let mut x = b.binary(
-            poot_graph_ir::BinOp::Add,
+            poot_graph_ir::ElementwiseBinOp::Add,
             self.embed.embed(&b, step.tokens())?,
             tag_rows,
         )?;

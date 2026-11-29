@@ -17,10 +17,10 @@ use poot_runtime_common::device_skip::open_or_skip;
 fn vram_budget_bytes_reports_a_plausible_value() {
     // The device VRAM budget via the Vulkan runtime (VK_EXT_memory_budget heap_budget): engine-queried,
     // vendor/OS-agnostic, no sysfs/CLI. Sanity bound only; verifies the wgpu-hal/ash interop works. Tests
-    // `poot_wgpu_runtime::Context` directly (card 546b: the `GpuExecutor` pass-throughs are gone with the rest
+    // `poot_wgpu_runtime::WgpuContext` directly (card 546b: the `GpuExecutor` pass-throughs are gone with the rest
     // of the pre-contract executor).
     let _gpu_guard = gpu_lock();
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, poot_wgpu_runtime::Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, poot_wgpu_runtime::WgpuContext::new()) else {
         return;
     };
     let total = ctx.vram_budget_bytes().expect(
@@ -149,7 +149,7 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
     // shape varies per seed (row counts and widths, including partial widths like 7/33 that stress the strided reduce loop) and
     // one leaf is a row-broadcast input ([..,1]), exercising the fused kernel's broadcast-stride path. Each seed is one
     // (shape, structure), so the unique-kernel count (hence disk-cached llc compiles) stays about one per seed.
-    use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -204,17 +204,31 @@ fn fused_gpu_matches_cpu_over_random_graphs() {
         for _ in 0..steps {
             match rng() % 5 {
                 0 => {
-                    let op = [UnOp::Neg, UnOp::Tanh, UnOp::Erf][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseUnOp::Neg,
+                        ElementwiseUnOp::Tanh,
+                        ElementwiseUnOp::Erf,
+                    ][(rng() as usize) % 3];
                     acc = b.unary(op, acc).unwrap();
                 }
                 1 | 2 => {
                     let other = full[(rng() as usize) % 3];
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Max][(rng() as usize) % 4];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                        ElementwiseBinOp::Max,
+                    ][(rng() as usize) % 4];
                     acc = b.binary(op, acc, other).unwrap();
                 }
                 3 => {
                     // binary against the row-broadcast leaf (broadcasts to the full row).
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul, BinOp::Max][(rng() as usize) % 4];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                        ElementwiseBinOp::Max,
+                    ][(rng() as usize) % 4];
                     acc = b.binary(op, acc, bcast).unwrap();
                 }
                 _ => {
@@ -285,7 +299,7 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
     // the fusion boundaries. Random graphs interleave movement ops with pointwise, then `gpu.run(fuse(cse(g)))` must match the
     // CPU eager eval within a tight tolerance (pointwise on the GPU may contract to FMA, so not bit-exact). Small shapes and
     // short chains bound the unique-kernel count. Runs only existing kernels, no new SPIR-V.
-    use poot_graph_ir::op::{BinOp, UnOp};
+    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -339,14 +353,18 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
         for _ in 0..steps {
             let (v, vs) = pool[rng() as usize % pool.len()].clone();
             let (nv, ns) = match rng() % 7 {
-                0 => (b.unary(UnOp::Neg, v).unwrap(), vs.clone()),
+                0 => (b.unary(ElementwiseUnOp::Neg, v).unwrap(), vs.clone()),
                 1 => {
                     let partner = pool
                         .iter()
                         .find(|(_, p)| *p == vs)
                         .map(|(t, _)| *t)
                         .unwrap_or(v);
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul][rng() as usize % 3];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][rng() as usize % 3];
                     (b.binary(op, v, partner).unwrap(), vs.clone())
                 }
                 2 => {
@@ -384,7 +402,7 @@ fn movement_gpu_matches_cpu_over_random_graphs() {
                         ns[ax] = 2 + (rng() % 2) as usize;
                         (b.broadcast(v, ns.clone()).unwrap(), ns)
                     } else {
-                        (b.unary(UnOp::Neg, v).unwrap(), vs.clone())
+                        (b.unary(ElementwiseUnOp::Neg, v).unwrap(), vs.clone())
                     }
                 }
                 5 => {

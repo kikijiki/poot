@@ -1,16 +1,15 @@
 //! OpenAI-compatible API types (request/response structs, serde) and request-shaping helpers.
 
-use anyhow::{Context, Result, bail};
 use poot_llm::driver::{AdapterRef, DriverCaps};
 use poot_llm::{Sampler, TokenLogprob};
 
 use crate::modality::Modality;
-use poot_text::TextCodec;
+use poot_text::{TextCodec, TextError};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{EngineView, GenerationError};
-use crate::vision::ImageError;
+use crate::vision::VisionFault;
 
 /// Sampling knobs shared by `/v1/completions` and `/v1/chat/completions`, flattened into both
 /// request structs. All optional; defaults are greedy with no penalties.
@@ -46,10 +45,10 @@ pub(crate) const MAX_LOGIT_BIAS_ENTRIES: usize = 10_000;
 
 impl SamplingParams {
     /// Refuse a request whose sampling knobs cost more per token than the cap allows.
-    pub(crate) fn check(&self) -> Result<(), RefusedRequest> {
+    pub(crate) fn check(&self) -> Result<(), Refused> {
         let entries = self.logit_bias.len();
         if entries > MAX_LOGIT_BIAS_ENTRIES {
-            return Err(RefusedRequest(format!(
+            return Err(Refused::invalid(format!(
                 "`logit_bias` has {entries} entries: the limit is {MAX_LOGIT_BIAS_ENTRIES}"
             )));
         }
@@ -58,14 +57,14 @@ impl SamplingParams {
 
     /// The seed of the request: the one it gave, else one drawn from the OS, so two unseeded requests
     /// sample differently. Draw once per request; its choices are offset from it.
-    pub(crate) fn resolve_seed(&self) -> Result<u64> {
+    pub(crate) fn resolve_seed(&self) -> Result<u64, ApiError> {
         if let Some(seed) = self.seed {
             return Ok(seed);
         }
         let mut bytes = [0u8; 8];
         SystemRandom::new()
             .fill(&mut bytes)
-            .map_err(|_| anyhow::anyhow!("the OS random source failed"))?;
+            .map_err(|_| ApiError::RandomSource)?;
         Ok(u64::from_le_bytes(bytes))
     }
 }
@@ -100,15 +99,23 @@ pub(crate) fn sampler_of(p: &SamplingParams) -> Sampler {
 /// loaded. A named adapter is a hard error unless the engine has loaded it: a typo must not silently
 /// serve the un-adapted model, and a driver with no adapter generation (`caps.lora` is `None`) has
 /// nothing to select from.
-pub(crate) fn resolve_lora_adapter(view: &EngineView, name: &Option<String>) -> Result<AdapterRef> {
+pub(crate) fn resolve_lora_adapter(
+    view: &EngineView,
+    name: &Option<String>,
+) -> Result<AdapterRef, Refused> {
     let Some(name) = name.as_deref() else {
         return Ok(AdapterRef::Base);
     };
     if view.caps().lora.is_none() {
-        bail!("unknown lora_adapter {name:?}: no adapter is loaded");
+        return Err(Refused::invalid(format!(
+            "unknown lora_adapter {name:?}: no adapter is loaded"
+        )));
     }
-    view.adapter(name)
-        .with_context(|| format!("unknown lora_adapter {name:?}: no loaded adapter has that name"))
+    view.adapter(name).ok_or_else(|| {
+        Refused::invalid(format!(
+            "unknown lora_adapter {name:?}: no loaded adapter has that name"
+        ))
+    })
 }
 
 /// Build the OpenAI-style `logprobs` object from the per-token records, giving each token id its
@@ -139,77 +146,73 @@ pub(crate) fn logprobs_json(
     serde_json::json!({ "content": content })
 }
 
-/// Marks a [`Result`] error as a guided-decode/structured-output constraint-compile failure: a
-/// malformed `guided_regex`, `guided_json`, `guided_choice`, or `response_format` (card 224).
-/// poot-llm's constraint builders return a plain `anyhow`-compatible error with no variant for "bad
-/// client input" vs "internal fault", so `handle_completion`/`handle_chat` wrap the error at the one
-/// call site that can only fail on client input ([`apply_guided`]) and [`classify_handler_error`]
-/// reads the wrapper back via `downcast_ref`. The streaming paths (`stream_completion` /
-/// `stream_chat`) validate upfront and match `apply_guided`'s `Err` directly.
-#[derive(Debug)]
-pub(crate) struct GuidedDecodeError(pub(crate) anyhow::Error);
-
-impl std::fmt::Display for GuidedDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
+/// What kind of refusal a request met before it ran: it decides the OpenAI error `type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusalKind {
+    /// Valid JSON the server cannot serve as asked: a field out of range, a constraint that does not
+    /// compile, an adapter that is not loaded.
+    InvalidRequest,
+    /// A content part nothing here can take. An explicit refusal, not a silent ignore: the part would
+    /// otherwise be dropped and the model would answer a different request than the one sent.
+    UnsupportedCapability,
 }
 
-impl std::error::Error for GuidedDecodeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source()
-    }
-}
-
-/// Spec 248 (epic 129 B8): the same "bad client input" wrapper as [`GuidedDecodeError`], for
-/// [`resolve_lora_adapter`]'s unknown-adapter error, a second client-input failure
-/// `handle_completion`/`handle_chat` can hit before submitting a `Job`. A separate type because
-/// `GuidedDecodeError` is specifically about guided decoding; [`classify_handler_error`] checks both.
-#[derive(Debug)]
-pub(crate) struct LoraAdapterError(pub(crate) anyhow::Error);
-
-impl std::fmt::Display for LoraAdapterError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl std::error::Error for LoraAdapterError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source()
-    }
-}
-
-/// A content part the loaded model cannot take: a modality it has no front end for or a part type this
-/// server does not know. An explicit refusal, not a silent
-/// ignore: the part would otherwise be dropped and the model would answer a different request than the
-/// one sent.
-#[derive(Debug)]
-pub(crate) struct UnsupportedCapabilityError {
-    /// The modality name (`image`, `video`, `audio`), or `content` for an unknown part type.
-    pub(crate) modality: &'static str,
-    pub(crate) part_type: String,
-    /// What is missing.
-    pub(crate) missing: &'static str,
-}
-
-impl std::fmt::Display for UnsupportedCapabilityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "unsupported capability: {} input (content part {:?}) is not supported by the loaded model: {}",
-            self.modality, self.part_type, self.missing
-        )
-    }
-}
-
-impl std::error::Error for UnsupportedCapabilityError {}
-
-/// A request the engine refuses before it runs: valid JSON the server cannot serve as asked (more
-/// choices than the engine has rows). A typed 400, never a silently dropped field.
+/// A request refused before it runs: the client's to fix, so always a 400.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub(crate) struct RefusedRequest(pub(crate) String);
+#[error("{reason}")]
+pub(crate) struct Refused {
+    pub(crate) kind: RefusalKind,
+    pub(crate) reason: String,
+}
+
+impl Refused {
+    pub(crate) fn invalid(reason: impl std::fmt::Display) -> Self {
+        Self {
+            kind: RefusalKind::InvalidRequest,
+            reason: reason.to_string(),
+        }
+    }
+}
+
+/// Why a model route produced no response body. Every variant's HTTP status and OpenAI error `type` come
+/// from the variant and the typed cause it carries ([`ApiError::status_and_type`]).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ApiError {
+    #[error(transparent)]
+    Refused(#[from] Refused),
+    /// The generation or encode job did not complete.
+    #[error(transparent)]
+    Generation(#[from] GenerationError),
+    /// The vision thread could not lower the request's images.
+    #[error("the image front end failed: {0}")]
+    ImageFrontEnd(VisionFault),
+    /// The text services failed on text the server produced.
+    #[error(transparent)]
+    Text(#[from] TextError),
+    #[error("serializing the response: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error("the OS random source failed")]
+    RandomSource,
+}
+
+impl ApiError {
+    pub(crate) fn status_and_type(&self) -> (u16, &'static str) {
+        match self {
+            ApiError::Refused(refused) => (
+                400,
+                match refused.kind {
+                    RefusalKind::InvalidRequest => "invalid_request_error",
+                    RefusalKind::UnsupportedCapability => "unsupported_capability",
+                },
+            ),
+            ApiError::Generation(error) => (error.stream_status(), error.error_type()),
+            ApiError::ImageFrontEnd(_) => (500, "image_front_end_error"),
+            ApiError::Text(_) | ApiError::Serialize(_) | ApiError::RandomSource => {
+                (500, "server_error")
+            }
+        }
+    }
+}
 
 /// The modality an OpenAI content-part `type` needs a front end for. `None` for a part type this server
 /// does not know.
@@ -233,7 +236,7 @@ pub(crate) fn is_image_part(part_type: &str) -> bool {
 pub(crate) fn reject_unsupported_modality(
     image_front_end: bool,
     req: &ChatReq,
-) -> anyhow::Result<()> {
+) -> Result<(), Refused> {
     for part_type in req.messages.iter().flat_map(|msg| &msg.non_text_parts) {
         let modality = part_modality(part_type);
         let missing = match modality {
@@ -242,52 +245,32 @@ pub(crate) fn reject_unsupported_modality(
             Some(_) => "this server has no front end for it",
             None => "the part type is not one this server knows",
         };
-        return Err(anyhow::Error::new(UnsupportedCapabilityError {
-            modality: modality.map_or("content", Modality::name),
-            part_type: part_type.clone(),
-            missing,
-        }));
+        let input = modality.map_or("content", Modality::name);
+        return Err(Refused {
+            kind: RefusalKind::UnsupportedCapability,
+            reason: format!(
+                "unsupported capability: {input} input (content part {part_type:?}) is not supported by the loaded model: {missing}"
+            ),
+        });
     }
     Ok(())
 }
 
 /// Refuse `n` choices the engine has no rows to run at once: each choice is one job, and a request is
 /// answered only when every choice is, so more choices than rows could never all be served together.
-pub(crate) fn check_choices(n: usize, caps: &DriverCaps) -> anyhow::Result<()> {
+pub(crate) fn check_choices(n: usize, caps: &DriverCaps) -> Result<(), Refused> {
     if caps.row_counts.is_empty() {
-        return Err(anyhow::Error::new(RefusedRequest(
-            "this model serves embeddings and rerank only: it generates no text".into(),
-        )));
+        return Err(Refused::invalid(
+            "this model serves embeddings and rerank only: it generates no text",
+        ));
     }
     if n > caps.rows.get() {
-        return Err(anyhow::Error::new(RefusedRequest(format!(
+        return Err(Refused::invalid(format!(
             "n = {n} choices exceed the engine's {} rows: each choice is one concurrent job",
             caps.rows
-        ))));
+        )));
     }
     Ok(())
-}
-
-/// Classify a `handle_completion`/`handle_chat` error into the HTTP status + OpenAI error `type`
-/// (card 224): a [`GuidedDecodeError`] or [`LoraAdapterError`] is bad client input (400
-/// `invalid_request_error`), as in the streaming routes; an [`UnsupportedCapabilityError`] is 400
-/// `unsupported_capability`; a [`GenerationError`] is answered by its own status (an engine failure by
-/// its class, R484-007); anything else (encode/decode failures) is a server fault (500 `server_error`).
-pub(crate) fn classify_handler_error(e: &anyhow::Error) -> (u16, &'static str) {
-    if e.downcast_ref::<GuidedDecodeError>().is_some()
-        || e.downcast_ref::<LoraAdapterError>().is_some()
-        || e.downcast_ref::<RefusedRequest>().is_some()
-    {
-        (400, "invalid_request_error")
-    } else if e.downcast_ref::<UnsupportedCapabilityError>().is_some() {
-        (400, "unsupported_capability")
-    } else if let Some(error) = e.downcast_ref::<GenerationError>() {
-        (error.stream_status(), error.error_type())
-    } else if e.downcast_ref::<ImageError>().is_some() {
-        (500, "image_front_end_error")
-    } else {
-        (500, "server_error")
-    }
 }
 
 /// Longest `guided_regex` pattern accepted, in bytes. The compiled automaton is bounded separately
@@ -299,9 +282,11 @@ const MAX_GUIDED_GRAMMAR_BYTES: usize = 16 * 1024;
 const MAX_GUIDED_SCHEMA_BYTES: usize = 16 * 1024;
 
 /// Refuse a guided-decoding input longer than its cap, before any compile work.
-fn check_guided_len(field: &str, len: usize, max: usize) -> Result<()> {
+fn check_guided_len(field: &str, len: usize, max: usize) -> Result<(), Refused> {
     if len > max {
-        bail!("{field} is {len} bytes long: the limit is {max}");
+        return Err(Refused::invalid(format!(
+            "{field} is {len} bytes long: the limit is {max}"
+        )));
     }
     Ok(())
 }
@@ -326,25 +311,27 @@ pub(crate) fn apply_guided(
     response_format: &Option<serde_json::Value>,
     tools: &Option<serde_json::Value>,
     tool_choice: &Option<serde_json::Value>,
-) -> Result<Sampler> {
+) -> Result<Sampler, Refused> {
+    // A constraint the text services cannot build is the client's: it is built from the request alone.
+    let refuse = |error: TextError| Refused::invalid(error);
     // OpenAI `tool_choice` forcing (highest precedence): when the client requires a specific tool (or
     // any tool), the model's tool-call codec constrains the output to exactly one schema-conforming call
     // in its own markup. A model whose codec cannot be forced falls through to the model + template.
     if let Some(forced) = resolve_forced_tools(tools, tool_choice)?
-        && let Some(constraint) = text.forced_tool_constraint(&forced)?
+        && let Some(constraint) = text.forced_tool_constraint(&forced).map_err(refuse)?
     {
         return Ok(sampler.with_constraint(constraint));
     }
     if let Some(choices) = guided_choice.as_ref().filter(|c| !c.is_empty()) {
-        return Ok(sampler.with_constraint(text.build_choice_constraint(choices)?));
+        return Ok(sampler.with_constraint(text.build_choice_constraint(choices).map_err(refuse)?));
     }
     if let Some(pattern) = guided_regex.as_ref().filter(|p| !p.is_empty()) {
         check_guided_len("guided_regex", pattern.len(), MAX_GUIDED_PATTERN_BYTES)?;
-        return Ok(sampler.with_constraint(text.build_regex_constraint(pattern)?));
+        return Ok(sampler.with_constraint(text.build_regex_constraint(pattern).map_err(refuse)?));
     }
     if let Some(gbnf) = guided_grammar.as_ref().filter(|g| !g.is_empty()) {
         check_guided_len("guided_grammar", gbnf.len(), MAX_GUIDED_GRAMMAR_BYTES)?;
-        return Ok(sampler.with_constraint(text.build_grammar_constraint(gbnf)?));
+        return Ok(sampler.with_constraint(text.build_grammar_constraint(gbnf).map_err(refuse)?));
     }
     if let Some(schema) = guided_json {
         check_guided_len(
@@ -352,7 +339,7 @@ pub(crate) fn apply_guided(
             schema.to_string().len(),
             MAX_GUIDED_SCHEMA_BYTES,
         )?;
-        return Ok(sampler.with_constraint(text.build_json_constraint(schema)?));
+        return Ok(sampler.with_constraint(text.build_json_constraint(schema).map_err(refuse)?));
     }
     // OpenAI structured outputs (the standard field clients send, vs poot's `guided_json` extension).
     if let Some(rf) = response_format {
@@ -363,10 +350,14 @@ pub(crate) fn apply_guided(
                     schema.to_string().len(),
                     MAX_GUIDED_SCHEMA_BYTES,
                 )?;
-                return Ok(sampler.with_constraint(text.build_json_constraint(schema)?));
+                return Ok(
+                    sampler.with_constraint(text.build_json_constraint(schema).map_err(refuse)?)
+                );
             }
             ResponseFormatConstraint::JsonObject => {
-                return Ok(sampler.with_constraint(text.build_json_object_constraint()?));
+                return Ok(
+                    sampler.with_constraint(text.build_json_object_constraint().map_err(refuse)?)
+                );
             }
             ResponseFormatConstraint::Unconstrained => {}
         }
@@ -390,19 +381,25 @@ pub(crate) enum ResponseFormatConstraint<'a> {
 /// malformed `json_schema` (missing inner schema) and unknown types.
 pub(crate) fn response_format_constraint(
     rf: &serde_json::Value,
-) -> Result<ResponseFormatConstraint<'_>> {
+) -> Result<ResponseFormatConstraint<'_>, Refused> {
     match rf.get("type").and_then(|t| t.as_str()) {
         Some("json_schema") => {
             let schema = rf
                 .get("json_schema")
                 .and_then(|j| j.get("schema"))
-                .context("response_format json_schema needs a `json_schema.schema` object")?;
+                .ok_or_else(|| {
+                    Refused::invalid(
+                        "response_format json_schema needs a `json_schema.schema` object",
+                    )
+                })?;
             Ok(ResponseFormatConstraint::Schema(schema))
         }
         // Arbitrary-depth JSON: served by the pushdown acceptor rather than the regex/DFA engine.
         Some("json_object") => Ok(ResponseFormatConstraint::JsonObject),
         Some("text") | None => Ok(ResponseFormatConstraint::Unconstrained), // explicit/implicit unconstrained
-        Some(other) => bail!("unknown response_format type {other:?}"),
+        Some(other) => Err(Refused::invalid(format!(
+            "unknown response_format type {other:?}"
+        ))),
     }
 }
 
@@ -415,7 +412,7 @@ pub(crate) fn response_format_constraint(
 pub(crate) fn resolve_forced_tools(
     tools: &Option<serde_json::Value>,
     tool_choice: &Option<serde_json::Value>,
-) -> Result<Option<Vec<(String, serde_json::Value)>>> {
+) -> Result<Option<Vec<(String, serde_json::Value)>>, Refused> {
     let Some(choice) = tool_choice else {
         return Ok(None);
     };
@@ -424,22 +421,28 @@ pub(crate) fn resolve_forced_tools(
         serde_json::Value::String(s) => match s.as_str() {
             "required" => None,
             "auto" | "none" => return Ok(None),
-            other => bail!("unknown tool_choice {other:?}"),
+            other => return Err(Refused::invalid(format!("unknown tool_choice {other:?}"))),
         },
         serde_json::Value::Object(_) => Some(
             choice
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(|n| n.as_str())
-                .context("tool_choice object needs a `function.name`")?,
+                .ok_or_else(|| Refused::invalid("tool_choice object needs a `function.name`"))?,
         ),
-        _ => bail!("tool_choice must be a string or a function object"),
+        _ => {
+            return Err(Refused::invalid(
+                "tool_choice must be a string or a function object",
+            ));
+        }
     };
     let arr = tools
         .as_ref()
         .and_then(|t| t.as_array())
         .filter(|a| !a.is_empty())
-        .context("tool_choice forces a tool call but no tools were provided")?;
+        .ok_or_else(|| {
+            Refused::invalid("tool_choice forces a tool call but no tools were provided")
+        })?;
     let mut out = Vec::new();
     for t in arr {
         let f = t.get("function").unwrap_or(t); // accept the wrapped or a bare function object
@@ -458,7 +461,9 @@ pub(crate) fn resolve_forced_tools(
         out.push((name.to_string(), params));
     }
     if out.is_empty() {
-        bail!("tool_choice names a function that is not present in `tools`");
+        return Err(Refused::invalid(
+            "tool_choice names a function that is not present in `tools`",
+        ));
     }
     Ok(Some(out))
 }
@@ -532,7 +537,7 @@ impl Stop {
     /// refuse a string over `MAX_STOP_BYTES` or kept strings over `MAX_TOTAL_STOP_BYTES` here, so the
     /// per-token scan is bounded once at the boundary (engine-derived chat-template stops appended
     /// downstream are few and trusted).
-    pub(crate) fn list(opt: &Option<Stop>) -> Result<Vec<String>, RefusedRequest> {
+    pub(crate) fn list(opt: &Option<Stop>) -> Result<Vec<String>, Refused> {
         let mut v = match opt {
             Some(Stop::One(s)) => vec![s.clone()],
             Some(Stop::Many(v)) => v.clone(),
@@ -540,14 +545,14 @@ impl Stop {
         };
         v.truncate(MAX_STOP_SEQUENCES);
         if let Some(long) = v.iter().find(|stop| stop.len() > MAX_STOP_BYTES) {
-            return Err(RefusedRequest(format!(
+            return Err(Refused::invalid(format!(
                 "a `stop` string is {} bytes long: the limit is {MAX_STOP_BYTES}",
                 long.len()
             )));
         }
         let total: usize = v.iter().map(String::len).sum();
         if total > MAX_TOTAL_STOP_BYTES {
-            return Err(RefusedRequest(format!(
+            return Err(Refused::invalid(format!(
                 "`stop` strings total {total} bytes: the limit is {MAX_TOTAL_STOP_BYTES}"
             )));
         }
@@ -692,10 +697,7 @@ pub(crate) struct ChatReq {
 /// A request's `ignore_eos` against the fields it cannot be combined with. A request that generates to its
 /// token cap whatever the model samples has nothing for a stop string, a grammar or a tool call to end or
 /// shape: each is refused by name, never silently dropped. Returns whether the request ignores EOS.
-fn check_ignore_eos(
-    ignore_eos: bool,
-    present: &[(&'static str, bool)],
-) -> Result<bool, RefusedRequest> {
+fn check_ignore_eos(ignore_eos: bool, present: &[(&'static str, bool)]) -> Result<bool, Refused> {
     if !ignore_eos {
         return Ok(false);
     }
@@ -706,7 +708,7 @@ fn check_ignore_eos(
     if conflicts.is_empty() {
         return Ok(true);
     }
-    Err(RefusedRequest(format!(
+    Err(Refused::invalid(format!(
         "`ignore_eos` generates to the token cap and cannot be combined with {}",
         conflicts.join(", ")
     )))
@@ -722,7 +724,7 @@ fn constrains_output(response_format: &Option<serde_json::Value>) -> bool {
 impl CompletionReq {
     /// Whether the request generates to its token cap (`ignore_eos`), or the refusal of a request that
     /// asks for that beside a field it contradicts.
-    pub(crate) fn ignores_eos(&self) -> Result<bool, RefusedRequest> {
+    pub(crate) fn ignores_eos(&self) -> Result<bool, Refused> {
         check_ignore_eos(
             self.ignore_eos,
             &[
@@ -747,7 +749,7 @@ impl CompletionReq {
 
 impl ChatReq {
     /// As [`CompletionReq::ignores_eos`], with the tool fields a chat adds.
-    pub(crate) fn ignores_eos(&self) -> Result<bool, RefusedRequest> {
+    pub(crate) fn ignores_eos(&self) -> Result<bool, Refused> {
         check_ignore_eos(
             self.ignore_eos,
             &[
@@ -873,10 +875,21 @@ struct ChatMsgRaw {
     name: Option<String>,
 }
 
-impl TryFrom<ChatMsgRaw> for ChatMsg {
-    type Error = String;
+/// Why a message's `content` value is refused.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ContentError {
+    #[error("a content part needs a string `type`")]
+    PartWithoutType,
+    #[error("a `text` content part needs a string `text`")]
+    TextPartWithoutText,
+    #[error("`content` must be a string, an array of content parts, or null")]
+    Shape,
+}
 
-    fn try_from(raw: ChatMsgRaw) -> Result<Self, String> {
+impl TryFrom<ChatMsgRaw> for ChatMsg {
+    type Error = ContentError;
+
+    fn try_from(raw: ChatMsgRaw) -> Result<Self, ContentError> {
         let FlatContent {
             text,
             non_text_parts,
@@ -906,7 +919,7 @@ struct FlatContent {
 /// concatenated; every non-`text` part's `type` string is recorded, and the `url` of each image part
 /// (`image_url` as a string or as `{url}`). `null` (a tool-call turn) is no content; any other shape, a
 /// part without a string `type`, or a `text` part without a string `text` is refused, never read as empty.
-fn flatten_chat_content(v: &serde_json::Value) -> Result<FlatContent, String> {
+fn flatten_chat_content(v: &serde_json::Value) -> Result<FlatContent, ContentError> {
     match v {
         serde_json::Value::Null => Ok(FlatContent::default()),
         serde_json::Value::String(s) => Ok(FlatContent {
@@ -921,12 +934,12 @@ fn flatten_chat_content(v: &serde_json::Value) -> Result<FlatContent, String> {
                 let kind = part
                     .get("type")
                     .and_then(|t| t.as_str())
-                    .ok_or("a content part needs a string `type`")?;
+                    .ok_or(ContentError::PartWithoutType)?;
                 if kind == "text" {
                     text.push_str(
                         part.get("text")
                             .and_then(|t| t.as_str())
-                            .ok_or("a `text` content part needs a string `text`")?,
+                            .ok_or(ContentError::TextPartWithoutText)?,
                     );
                 } else {
                     if is_image_part(kind) {
@@ -944,7 +957,7 @@ fn flatten_chat_content(v: &serde_json::Value) -> Result<FlatContent, String> {
                 image_urls,
             })
         }
-        _ => Err("`content` must be a string, an array of content parts, or null".to_string()),
+        _ => Err(ContentError::Shape),
     }
 }
 

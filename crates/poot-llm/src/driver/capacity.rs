@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Collectives, Coordinator, Device, DeviceTime, Dispatch, Engine, ExecError, Executor,
+    Collectives, Coordinator, Device, DeviceDispatch, DeviceTime, Engine, ExecError, Executor,
     NativeCounters, SharedKernels, SharedKernelsMismatch, SupportBound, WeightUpload,
 };
 use poot_graph_plan::{DeviceOptions, Target, multi_device::topology::DeviceId, staged::TargetSet};
@@ -446,7 +446,7 @@ impl Budget {
 
 /// What planning one candidate produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Planned {
+pub struct CandidatePlan {
     /// The allocations the candidate retains once prepared.
     pub footprint: Footprint,
     /// Bytes per device the planner still holds after it released the candidate: nonzero only for an
@@ -478,7 +478,7 @@ pub struct Rejected<C> {
 
 /// The candidate [`fit`] chose, with every candidate it passed over to reach it.
 #[derive(Debug)]
-pub struct Fit<C> {
+pub struct CandidateFit<C> {
     /// The first candidate whose footprint fit.
     pub chosen: C,
     /// The footprint that fit.
@@ -511,12 +511,12 @@ pub enum FitError<C: std::fmt::Debug, E: std::fmt::Debug + std::error::Error + '
 /// Every candidate reached is planned and checked on its own: the search never infers one candidate's
 /// size from another's, so a domain that is not monotonic is searched correctly. `observe` is called once
 /// per candidate, at admission, so a budget that moved since the device opened is the one used. A
-/// candidate's [`Planned::residue`] is charged to the ledger whether or not the candidate fit.
+/// candidate's [`CandidatePlan::residue`] is charged to the ledger whether or not the candidate fit.
 pub fn fit<C, E>(
     domain: &[C],
-    mut plan: impl FnMut(&C) -> Result<Planned, E>,
+    mut plan: impl FnMut(&C) -> Result<CandidatePlan, E>,
     mut observe: impl FnMut() -> Budget,
-) -> Result<Fit<C>, FitError<C, E>>
+) -> Result<CandidateFit<C>, FitError<C, E>>
 where
     C: Copy + std::fmt::Debug,
     E: std::fmt::Debug + std::error::Error + 'static,
@@ -531,7 +531,7 @@ where
         }
         match observe().admit(&planned.footprint, &ledger) {
             Ok(()) => {
-                return Ok(Fit {
+                return Ok(CandidateFit {
                     chosen: candidate,
                     footprint: planned.footprint,
                     rejected,
@@ -670,7 +670,7 @@ pub fn prepare_encode<S: State>(
 
 /// Why a candidate could not be planned.
 #[derive(Debug, thiserror::Error)]
-pub enum PlanError {
+pub enum CandidatePlanError {
     /// The production `prepare` refused the candidate: the typed driver error, unflattened.
     #[error(transparent)]
     Driver(#[from] DriverError),
@@ -713,7 +713,7 @@ pub(crate) fn log_device_memory(executor: &dyn Executor, phase: &str) {
 pub enum AdmitError {
     /// The workload could not be planned.
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] CandidatePlanError),
     /// Not even the smallest prefill chunk fits the device: the refusal is that chunk's, naming the
     /// biggest allocations and the shortfall.
     #[error("no prefill chunk fits the device; at the smallest, {chunk} tokens: {refusal}")]
@@ -770,7 +770,7 @@ pub fn fit_prefill_chunk(
     candidates: &[NonZeroUsize],
 ) -> Result<FittedChunk, AdmitError> {
     let planner = Planner::new(Arc::clone(handle), targets, Placement::Single, devices)
-        .map_err(PlanError::from)?;
+        .map_err(CandidatePlanError::from)?;
     let observe = || Budget::observed(&observe(), SUPPORT_RESERVE_BYTES);
     let fit = fit(
         candidates,
@@ -823,7 +823,9 @@ pub struct Planner {
 
 impl Planner {
     /// A planner for `placement` over the devices of `targets`: the footprint it returns names the bytes
-    /// each device owns, so each device's budget is checked on its own.
+    /// each device owns, so each device's budget is checked on its own. Programs are compiled for
+    /// `targets` itself, so a set that states no peer copies ([`TargetSet::with_peer_copies`]) refuses
+    /// a placement whose stages cross devices with [`poot_graph_plan::Capability::PeerCopy`].
     ///
     /// `devices` are the compile facts of the devices planned for (POOT-1505): the real executor's
     /// ([`poot_executor::Executor::device_options`]), so the planned programs are the ones the served driver
@@ -864,7 +866,7 @@ impl Planner {
         options: DriverOptions,
         shapes: &ServingShapes<'_>,
         carried: &[InputId],
-    ) -> Result<Planned, PlanError> {
+    ) -> Result<CandidatePlan, CandidatePlanError> {
         self.plan_workload(options, Some((shapes, carried)), None)
     }
 
@@ -874,7 +876,7 @@ impl Planner {
         options: DriverOptions,
         serving: Option<(&ServingShapes<'_>, &[InputId])>,
         encode: Option<(&EncodeShapes, EncodeNeed)>,
-    ) -> Result<Planned, PlanError> {
+    ) -> Result<CandidatePlan, CandidatePlanError> {
         self.plan_workload_keeping(options, serving, encode)
             .map(|(planned, _)| planned)
     }
@@ -888,7 +890,7 @@ impl Planner {
         options: DriverOptions,
         serving: Option<(&ServingShapes<'_>, &[InputId])>,
         encode: Option<(&EncodeShapes, EncodeNeed)>,
-    ) -> Result<(Planned, PlannedPrograms), PlanError> {
+    ) -> Result<(CandidatePlan, PlannedPrograms), CandidatePlanError> {
         match serving {
             Some((shapes, carried)) => self.plan_with(options, |driver| {
                 let mut driver = driver.prepare(shapes)?;
@@ -915,7 +917,7 @@ impl Planner {
         &self,
         options: DriverOptions,
         prepare: impl FnOnce(Driver) -> Result<Driver<S>, DriverError>,
-    ) -> Result<(Planned, PlannedPrograms), PlanError> {
+    ) -> Result<(CandidatePlan, PlannedPrograms), CandidatePlanError> {
         let records: Records = Arc::default();
         let counters: Vec<(DeviceId, MemoryCounters)> = self
             .placed
@@ -955,15 +957,17 @@ impl Planner {
                     options,
                 )?
             }
-            placement => {
+            Placement::Pipeline { .. } | Placement::Tensor { .. } => {
                 let coordinator = Coordinator::new(devices)
                     .map_err(|e| DriverError::Device(ExecError::from(e)))?
                     .planning_for(&self.devices);
-                Driver::placed(
+                // The caller's set, not the recorders': it states whether the devices copy to one
+                // another, and compile refuses a stage cut when they do not.
+                Driver::over_group(
                     Arc::clone(&self.handle),
-                    coordinator,
+                    Box::new(coordinator),
                     options,
-                    placement.clone(),
+                    self.placed.clone(),
                 )?
             }
         };
@@ -996,7 +1000,7 @@ impl Planner {
             .filter(|&(_, held)| held != 0)
             .collect();
         Ok((
-            Planned {
+            CandidatePlan {
                 weight_bytes_read: stats.weight_bytes_read,
                 kernels_resolved: stats.kernels_resolved,
                 planned_with,
@@ -1167,7 +1171,7 @@ impl Device for PlanningDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _dispatch: Dispatch<'_, Self>) -> Result<(), PlanningError> {
+    fn dispatch(&mut self, _dispatch: DeviceDispatch<'_, Self>) -> Result<(), PlanningError> {
         Ok(())
     }
 
@@ -1203,8 +1207,10 @@ impl Device for PlanningDevice {
         Err(PlanningError::Executes)
     }
 
+    /// Nothing is ever submitted to a planning device ([`Self::replay`] is refused), so every wait is
+    /// already satisfied: a coordinator over planning devices waits for them before it frees anything.
     fn synchronize(&mut self) -> Result<(), PlanningError> {
-        Err(PlanningError::Executes)
+        Ok(())
     }
 
     fn device_time(&self) -> DeviceTime {
@@ -1360,7 +1366,7 @@ mod tests {
         let fitted = fit(
             &domain,
             |&max_seq| {
-                Ok::<_, PlanError>(Planned {
+                Ok::<_, CandidatePlanError>(CandidatePlan {
                     footprint: candidate_footprint(max_seq),
                     residue: BTreeMap::new(),
                     weight_bytes_read: 0,
@@ -1464,12 +1470,12 @@ mod tests {
         );
     }
 
-    fn sized(bytes: u64, residue: u64) -> Planned {
+    fn sized(bytes: u64, residue: u64) -> CandidatePlan {
         let mut footprint = Footprint::new();
         footprint
             .insert(owner("all", D0, BufferRole::State, bytes))
             .unwrap();
-        Planned {
+        CandidatePlan {
             footprint,
             residue: if residue == 0 {
                 BTreeMap::new()
@@ -1494,7 +1500,7 @@ mod tests {
             &[900u64, 700, 500, 300],
             |&bytes| {
                 planned.push(bytes);
-                Ok::<_, PlanError>(sized(bytes, 0))
+                Ok::<_, CandidatePlanError>(sized(bytes, 0))
             },
             || {
                 observations += 1;
@@ -1526,7 +1532,7 @@ mod tests {
     fn residue_of_a_refused_candidate_stays_charged() {
         let result = fit(
             &[900u64, 550],
-            |&bytes| Ok::<_, PlanError>(sized(bytes, if bytes == 900 { 100 } else { 0 })),
+            |&bytes| Ok::<_, CandidatePlanError>(sized(bytes, if bytes == 900 { 100 } else { 0 })),
             || Budget::new().with(D0, known(600)),
         );
         let Err(FitError::NoCandidateFits { rejected }) = result else {
@@ -1551,7 +1557,7 @@ mod tests {
     fn a_refused_candidate_with_no_residue_charges_nothing() {
         let fitted = fit(
             &[900u64, 500],
-            |&bytes| Ok::<_, PlanError>(sized(bytes, 0)),
+            |&bytes| Ok::<_, CandidatePlanError>(sized(bytes, 0)),
             || Budget::new().with(D0, known(600)),
         )
         .unwrap();
@@ -1566,7 +1572,9 @@ mod tests {
             &[4u64, 1],
             |&rows| {
                 planned.push(rows);
-                Err::<Planned, _>(PlanError::Footprint(CapacityError::Overflow { device: D0 }))
+                Err::<CandidatePlan, _>(CandidatePlanError::Footprint(CapacityError::Overflow {
+                    device: D0,
+                }))
             },
             || Budget::new().with(D0, known(100)),
         );
@@ -1728,13 +1736,13 @@ mod tests {
     /// live counters of the same preparation; and a budget of exactly the footprint admits it while one
     /// byte less refuses it before anything executes.
     ///
-    /// Mutations: allocate a `[1]` map in `Engine::pool_map` (the saving moves by `4 * (E - 1)` per
-    /// selection); in `Engine::pool_table` skip the identity lookup so a second entry allocates the pool
+    /// Mutations: allocate a `[1]` map in `EntryLoader::pool_map` (the saving moves by `4 * (E - 1)` per
+    /// selection); in `EntryLoader::pool_table` skip the identity lookup so a second entry allocates the pool
     /// again (the plan counts it twice). Each goes red here.
     #[test]
     fn a_pooled_plan_has_exact_pool_bytes_and_matches_the_prepared_counters() {
         use crate::driver::device_tests::{mixtral_handle, options};
-        use crate::driver::{Head, Layout, ServingShapes, Warm};
+        use crate::driver::{AdmittedKvLayout, EntrySuffix, ServingShapes, Warm};
         use poot_weights::{HandleFormat, MoeRole, WeightRole};
         use std::collections::BTreeSet;
         use std::num::NonZeroUsize;
@@ -1748,9 +1756,9 @@ mod tests {
         let targets = TargetSet::single(D0, target);
         let rows = [NonZeroUsize::MIN];
         // Two heads are two entries over the same pooled tables.
-        let heads = [Head::GREEDY, Head::Logits];
+        let heads = [EntrySuffix::GREEDY, EntrySuffix::Logits];
         let shapes = ServingShapes {
-            layout: Layout::Contiguous,
+            layout: AdmittedKvLayout::Contiguous,
             rows: &rows,
             heads: &heads,
             warm: Warm::Prompts(&[2]),
@@ -1771,7 +1779,7 @@ mod tests {
             }
             planner.plan(options(8, 32), &shapes, &[]).unwrap()
         };
-        let weight_bytes = |planned: &Planned| {
+        let weight_bytes = |planned: &CandidatePlan| {
             planned
                 .footprint
                 .role_bytes(D0)

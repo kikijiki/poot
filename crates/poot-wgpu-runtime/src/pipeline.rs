@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Process-global monotonic buffer id (card 156 phase 3): a cheap identity tag for a
-/// [`DeviceBuffer`], distinct on every allocation, independent of wgpu's private resource ids. The
+/// [`WgpuBuffer`], distinct on every allocation, independent of wgpu's private resource ids. The
 /// cached-decode ping-pong KV recovery (poot-wgpu-device's `kv_parity`) uses it to tell whether a
 /// caller-supplied state buffer is one of its two held physical buffers (B2). Clones share it, since
 /// they share the same `wgpu::Buffer`.
@@ -33,9 +33,9 @@ impl CachedPipeline {
 }
 
 /// An asserting dispatch's error-word storage buffer, staged but not yet read back (card 531c): `submit_cached` has no per-dispatch sync, so instead
-/// of reading this immediately they push one of these onto `Context::pending_faults`. `label` names the
+/// of reading this immediately they push one of these onto `WgpuContext::pending_faults`. `label` names the
 /// kernel for the eventual `KernelAssertFailed`; `storage` is the live device buffer the kernel
-/// atomically OR's its trap code into. Cleared by `Context::stage_pending_faults`, which copies every
+/// atomically OR's its trap code into. Cleared by `WgpuContext::stage_pending_faults`, which copies every
 /// pending entry into a small staging buffer as part of the caller's own next submission (no new sync
 /// added: the copy rides whichever submit the executor's step boundary already makes).
 pub(crate) struct PendingFault {
@@ -43,11 +43,11 @@ pub(crate) struct PendingFault {
     pub(crate) storage: wgpu::Buffer,
 }
 
-/// One [`Context::submit_encoded`] call's registered-but-not-yet-drained timestamp readback under
+/// One [`WgpuContext::submit_encoded`] call's registered-but-not-yet-drained timestamp readback under
 /// the typed Card 552 path (review F1: the one submit path, not a second encoder). `map_async` is
 /// registered without a dedicated poll, so collecting this detail adds no synchronization beyond
-/// whatever the caller's step already does, up to [`Context::max_in_flight_queries`]'s bound
-/// (review F3): past it, [`Context::drain_device_timing`]'s capacity check polls early.
+/// whatever the caller's step already does, up to [`WgpuContext::max_in_flight_queries`]'s bound
+/// (review F3): past it, [`WgpuContext::drain_device_timing`]'s capacity check polls early.
 pub(crate) struct PendingDeviceTiming {
     pub(crate) read: wgpu::Buffer,
     /// The dispatch index (within the whole step's recording) of this chunk's first dispatch.
@@ -90,7 +90,7 @@ impl DeviceTimingAccumulator {
     }
 }
 
-/// [`Context::drain_device_timing`]'s result (Card 552): the exact sum of every drained dispatch's
+/// [`WgpuContext::drain_device_timing`]'s result (Card 552): the exact sum of every drained dispatch's
 /// own duration, the diagnostic first-to-last span across them, and each one's own `(index,
 /// duration)` pair in replay order.
 pub struct DeviceTimingResult {
@@ -102,8 +102,8 @@ pub struct DeviceTimingResult {
     pub per_dispatch: Vec<(usize, std::time::Duration)>,
 }
 
-/// A borrowed view over one dispatch's built objects, for [`Context::submit_encoded`] (the shared
-/// encode+submit tail). [`Context::submit_cached`] (borrows caller-held [`CachedDispatch`]es) hands
+/// A borrowed view over one dispatch's built objects, for [`WgpuContext::submit_encoded`] (the shared
+/// encode+submit tail). [`WgpuContext::submit_cached`] (borrows caller-held [`CachedDispatch`]es) hands
 /// `submit_encoded` a lazy iterator of these directly (Card 600, SC-003) - never collected into a
 /// `Vec`, so a replayed step makes no host allocation building this view.
 pub(crate) struct EncodeItem<'a> {
@@ -115,16 +115,16 @@ pub(crate) struct EncodeItem<'a> {
 
 /// One dispatch's resolved, reusable objects (card 156 phase 3/4): the compute pipeline (cached by
 /// key), a bind group over stable buffer handles, and the workgroup-count grid. Built once by
-/// [`Context::build_cached_dispatch`] over buffers that keep their identity across decode steps (the
+/// [`WgpuContext::build_cached_dispatch`] over buffers that keep their identity across decode steps (the
 /// pooled output, the ping-pong KV pair member for this parity, the persistent Slot buffers) and
-/// re-encoded every step via [`Context::submit_cached`] with no further buffer/bind-group work.
+/// re-encoded every step via [`WgpuContext::submit_cached`] with no further buffer/bind-group work.
 /// Opaque outside this crate (poot-wgpu-device holds these per parity but never inspects the fields).
 pub struct CachedDispatch {
     pub(crate) pipeline: wgpu::ComputePipeline,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) groups: [u32; 3],
     pub(crate) label: String,
-    /// The reserved error-word storage buffer, if this dispatch's `Body` has a trap (card 531c). This same buffer is bound and reused every step, so `Context::submit_cached`
+    /// The reserved error-word storage buffer, if this dispatch's `Body` has a trap (card 531c). This same buffer is bound and reused every step, so `WgpuContext::submit_cached`
     /// re-zeroes it and re-registers it as a [`PendingFault`] on every call rather than once at build
     /// time.
     pub(crate) error_storage: Option<wgpu::Buffer>,

@@ -97,7 +97,7 @@ fn a_split_head_generates_the_unsplit_logits_and_tokens() {
 ///
 /// Mutations: (1) in `fold_dense_contractions`, skip the fold for a BF16 weight: `compile` refuses the
 /// head's `transpose` or the bound weight mismatches the kernel's element kind. (2) in
-/// `Engine::weight_buffer`, skip the residency lookup: the head uploads as a second buffer, `Weight` bytes
+/// `WeightResidency::upload`, skip the residency lookup: the head uploads as a second buffer, `Weight` bytes
 /// grow by the head's `vocab * hidden * 2` and the equality goes red.
 #[test]
 fn the_tied_head_decodes_on_bf16_resident_weights_and_matches_the_oracle() {

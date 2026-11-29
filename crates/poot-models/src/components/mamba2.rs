@@ -12,7 +12,9 @@
 //! heads, state, head_dim]`. The `rows` sequences of a step fold into the head axis of the SSD
 //! op (heads of different rows share the weights but not the state).
 
-use poot_graph_ir::{BinOp, Builder, ScanAttrs, ScanFamily, ScanResult, Traced, UnOp, ops};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, ScanAttrs, ScanFamily, ScanResult, Traced, ops,
+};
 use poot_tensor::DType;
 use poot_weights::{Mamba2Role, WeightId, WeightMap, WeightRole};
 
@@ -193,7 +195,7 @@ pub fn mamba2(
     let per_head = |weight: &Weight, negate_exp: bool| {
         let v = weight.declare_f32(b)?;
         let v = if negate_exp {
-            b.unary(UnOp::Neg, b.unary(UnOp::Exp, v)?)? // A = -exp(A_log)
+            b.unary(ElementwiseUnOp::Neg, b.unary(ElementwiseUnOp::Exp, v)?)? // A = -exp(A_log)
         } else {
             v
         };
@@ -225,7 +227,7 @@ pub fn mamba2(
 
     let y = b.reshape(y, vec![rows, h, t, hd])?;
     let y = b.reshape(b.transpose(y, vec![0, 2, 1, 3])?, vec![rows, t, inner])?;
-    let gated = b.binary(BinOp::Mul, y, ops::silu(b, z)?)?;
+    let gated = b.binary(ElementwiseBinOp::Mul, y, ops::silu(b, z)?)?;
     linear(b, norm(b, gated, &w.gate_norm, p.norm)?, &w.out, None)
 }
 

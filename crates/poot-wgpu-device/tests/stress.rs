@@ -13,7 +13,7 @@ use poot_tensor::{HostTensor, HostView};
 use poot_wgpu_device::device::WgpuDevice;
 
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::test_support::const_weights::ConstWeights;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{ForwardSlotMap, Graph, Slot, SlotKey, Storage, ValueId, ValueMeta};
@@ -306,7 +306,7 @@ fn elementwise_large_256_gpu_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -340,7 +340,7 @@ fn elementwise_large_1024_gpu_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Mul, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -377,7 +377,7 @@ fn non_power_of_2_elementwise_gpu_matches_cpu() {
         let b = Builder::for_tests();
         let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
         let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
-        let out = b.binary(BinOp::Add, a, c).unwrap();
+        let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
         let (ai, ci) = (a.id(), c.id());
         let g = b.finish(out).unwrap();
 
@@ -482,7 +482,7 @@ fn single_element_add_gpu_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(vec![1])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![1])).unwrap();
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = b.finish(out).unwrap();
 
@@ -731,7 +731,7 @@ fn high_dimensional_broadcast_gpu_matches_cpu() {
     let b = Builder::for_tests();
     let a = b.constant("a", TensorType::f32(shape.clone())).unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![5])).unwrap();
-    let out = b.binary(BinOp::Add, a, bias).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, bias).unwrap();
     let (ai, bi) = (a.id(), bias.id());
     let g = b.finish(out).unwrap();
 
@@ -810,11 +810,11 @@ fn deep_fused_chain_gpu_matches_cpu() {
     let a = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let c = b.constant("c", TensorType::f32(vec![n])).unwrap();
     // Deep chain: multiple ops that should fuse into one kernel.
-    let x = b.binary(BinOp::Add, a, c).unwrap();
-    let x = b.binary(BinOp::Mul, x, a).unwrap();
-    let x = b.unary(UnOp::Neg, x).unwrap();
-    let x = b.binary(BinOp::Add, x, c).unwrap();
-    let x = b.binary(BinOp::Mul, x, x).unwrap();
+    let x = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
+    let x = b.binary(ElementwiseBinOp::Mul, x, a).unwrap();
+    let x = b.unary(ElementwiseUnOp::Neg, x).unwrap();
+    let x = b.binary(ElementwiseBinOp::Add, x, c).unwrap();
+    let x = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
     let (ai, ci) = (a.id(), c.id());
     let g = fuse(
         &cse(&b.finish(x).unwrap()).unwrap(),
@@ -1147,7 +1147,7 @@ fn wgpu_binary_broadcast_grid_over_65535_workgroups() {
     let mask = b
         .constant("big_bin_mask", TensorType::f32(vec![1, 1, 1, cap]))
         .unwrap();
-    let out = b.binary(BinOp::Add, scores, mask).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, scores, mask).unwrap();
     let g = b.finish(out).unwrap();
     let g = poot_graph_plan::cse(&g).unwrap();
 

@@ -7,8 +7,8 @@ use poot_graph_ir::analysis::{
     peak_transient_bytes,
 };
 use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::op::{BinOp, RedOp};
-use poot_graph_ir::ops::{attention_masked, attention_masked_softcap};
+use poot_graph_ir::op::{ElementwiseBinOp, RedOp};
+use poot_graph_ir::ops::{MaskedAttention, attention_masked, masked_attention};
 use poot_graph_ir::test_support::graph_fixtures::derive;
 use poot_graph_ir::types::TensorType;
 use poot_graph_ir::{KeyLayout, KvBound, value_ranges};
@@ -57,25 +57,25 @@ fn packed_graph_with_second_matmul() -> Result<Graph, poot_graph_ir::BuilderErro
     let transpose2 = graph.values_mut().push(transpose_meta);
     graph.eqns_mut().push(Eqn {
         op: OpKind::Transpose { perm: vec![1, 0] },
-        inputs: vec![Operand::Value(dequant)],
+        inputs: vec![Atom::Value(dequant)],
         out: transpose2,
         layer: None,
     });
     let activation = match base.eqns()[2].inputs[0] {
-        Operand::Value(value) => value,
-        Operand::Lit(_) => unreachable!(),
+        Atom::Value(value) => value,
+        Atom::Lit(_) => unreachable!(),
     };
     let second_output = graph.values_mut().push(base.values()[first_output].clone());
     graph.eqns_mut().push(Eqn {
         op: OpKind::matmul(),
-        inputs: vec![Operand::Value(activation), Operand::Value(transpose2)],
+        inputs: vec![Atom::Value(activation), Atom::Value(transpose2)],
         out: second_output,
         layer: None,
     });
     let combined = graph.values_mut().push(base.values()[first_output].clone());
     graph.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Add),
-        inputs: vec![Operand::Value(first_output), Operand::Value(second_output)],
+        op: OpKind::Binary(ElementwiseBinOp::Add),
+        inputs: vec![Atom::Value(first_output), Atom::Value(second_output)],
         out: combined,
         layer: None,
     });
@@ -101,7 +101,7 @@ fn packed_graph_with_non_contraction_reader() -> Result<Graph, poot_graph_ir::Bu
             axis: 1,
             keepdim: false,
         },
-        inputs: vec![Operand::Value(dequant)],
+        inputs: vec![Atom::Value(dequant)],
         out: reduced,
         layer: None,
     });
@@ -112,7 +112,7 @@ fn packed_graph_with_non_contraction_reader() -> Result<Graph, poot_graph_ir::Bu
     ));
     graph.eqns_mut().push(Eqn {
         op: OpKind::Broadcast { shape: vec![2, 3] },
-        inputs: vec![Operand::Value(reduced)],
+        inputs: vec![Atom::Value(reduced)],
         out: broadcast,
         layer: None,
     });
@@ -122,8 +122,8 @@ fn packed_graph_with_non_contraction_reader() -> Result<Graph, poot_graph_ir::Bu
         None,
     ));
     graph.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Add),
-        inputs: vec![Operand::Value(original_output), Operand::Value(broadcast)],
+        op: OpKind::Binary(ElementwiseBinOp::Add),
+        inputs: vec![Atom::Value(original_output), Atom::Value(broadcast)],
         out: combined,
         layer: None,
     });
@@ -135,8 +135,8 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
     let base = packed_graph()?;
     let mut graph = base.edit();
     let weight = match base.eqns()[0].inputs[0] {
-        Operand::Value(value) => value,
-        Operand::Lit(_) => unreachable!(),
+        Atom::Value(value) => value,
+        Atom::Lit(_) => unreachable!(),
     };
     let original_output = base.result();
     let cast = graph.values_mut().push(poot_graph_ir::ValueMeta::new(
@@ -146,7 +146,7 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
     ));
     graph.eqns_mut().push(Eqn {
         op: OpKind::Cast { to: DType::F32 },
-        inputs: vec![Operand::Value(weight)],
+        inputs: vec![Atom::Value(weight)],
         out: cast,
         layer: None,
     });
@@ -161,7 +161,7 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
             axis: 1,
             keepdim: false,
         },
-        inputs: vec![Operand::Value(cast)],
+        inputs: vec![Atom::Value(cast)],
         out: reduced,
         layer: None,
     });
@@ -172,7 +172,7 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
     ));
     graph.eqns_mut().push(Eqn {
         op: OpKind::Broadcast { shape: vec![2, 3] },
-        inputs: vec![Operand::Value(reduced)],
+        inputs: vec![Atom::Value(reduced)],
         out: broadcast,
         layer: None,
     });
@@ -182,8 +182,8 @@ fn packed_graph_with_extra_carrier_consumer() -> Result<Graph, poot_graph_ir::Bu
         None,
     ));
     graph.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Add),
-        inputs: vec![Operand::Value(original_output), Operand::Value(broadcast)],
+        op: OpKind::Binary(ElementwiseBinOp::Add),
+        inputs: vec![Atom::Value(original_output), Atom::Value(broadcast)],
         out: combined,
         layer: None,
     });
@@ -204,7 +204,7 @@ fn wrong_permutation(g: &Graph) -> Graph {
         .iter()
         .position(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
         .unwrap();
-    let Operand::Value(activation) = g.eqns()[matmul].inputs[0] else {
+    let Atom::Value(activation) = g.eqns()[matmul].inputs[0] else {
         unreachable!()
     };
     let (transpose_out, matmul_out) = (g.eqns()[transpose].out, g.eqns()[matmul].out);
@@ -324,7 +324,7 @@ fn packed_block_diagonal_graph_with_second_branch() -> Result<Graph, poot_graph_
         .push(base.values()[base.eqns()[1].out].clone());
     graph.eqns_mut().push(Eqn {
         op: base.eqns()[1].op.clone(),
-        inputs: vec![Operand::Value(dequant)],
+        inputs: vec![Atom::Value(dequant)],
         out: reshape2,
         layer: None,
     });
@@ -333,25 +333,25 @@ fn packed_block_diagonal_graph_with_second_branch() -> Result<Graph, poot_graph_
         .push(base.values()[base.eqns()[2].out].clone());
     graph.eqns_mut().push(Eqn {
         op: base.eqns()[2].op.clone(),
-        inputs: vec![Operand::Value(reshape2)],
+        inputs: vec![Atom::Value(reshape2)],
         out: transpose2,
         layer: None,
     });
     let activation = match base.eqns()[3].inputs[0] {
-        Operand::Value(value) => value,
-        Operand::Lit(_) => unreachable!(),
+        Atom::Value(value) => value,
+        Atom::Lit(_) => unreachable!(),
     };
     let second_output = graph.values_mut().push(base.values()[first_output].clone());
     graph.eqns_mut().push(Eqn {
         op: OpKind::matmul(),
-        inputs: vec![Operand::Value(activation), Operand::Value(transpose2)],
+        inputs: vec![Atom::Value(activation), Atom::Value(transpose2)],
         out: second_output,
         layer: None,
     });
     let combined = graph.values_mut().push(base.values()[first_output].clone());
     graph.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Add),
-        inputs: vec![Operand::Value(first_output), Operand::Value(second_output)],
+        op: OpKind::Binary(ElementwiseBinOp::Add),
+        inputs: vec![Atom::Value(first_output), Atom::Value(second_output)],
         out: combined,
         layer: None,
     });
@@ -394,7 +394,7 @@ fn packed_block_diagonal_dequant_read_twice_is_claimed_once_per_reader()
             ..
         }
     )));
-    let carriers: Vec<&[Operand]> = claimed
+    let carriers: Vec<&[Atom]> = claimed
         .eqns()
         .iter()
         .filter(|eqn| matches!(eqn.op, OpKind::PackedContraction { .. }))
@@ -460,8 +460,8 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
     let dequant = base.eqns()[0].out;
     let transpose = base.eqns()[1].out;
     let weight = match base.eqns()[0].inputs[0] {
-        Operand::Value(value) => value,
-        Operand::Lit(_) => unreachable!(),
+        Atom::Value(value) => value,
+        Atom::Lit(_) => unreachable!(),
     };
     type Reject = fn(&PackedDequantProductionError) -> bool;
     let mut cases: Vec<(&str, Graph, Reject)> = Vec::new();
@@ -543,7 +543,7 @@ fn production_rejects_packed_dequant_escape_table() -> Result<(), poot_graph_ir:
         let output = draft.values_mut().push(base.values()[dequant].clone());
         draft.eqns_mut().push(Eqn {
             op: OpKind::Reshape { shape: vec![3, 35] },
-            inputs: vec![Operand::Value(dequant)],
+            inputs: vec![Atom::Value(dequant)],
             out: output,
             layer: None,
         });
@@ -606,7 +606,7 @@ fn flash_attention_fuses_a_distinct_value_head_width() {
 }
 
 /// A decode-shaped sink attention over GQA heads (`Hq = 4`, `n_rep = 2`, `cap = 6`): the chain
-/// `ops::attention_masked_sinks` traces, with its constants `sinks [Hq]` among the inputs.
+/// `ops::masked_attention` traces with sinks, with its constants `sinks [Hq]` among the inputs.
 fn sink_attention_graph() -> Graph {
     let (hq, n_rep, cap, d) = (4usize, 2usize, 6usize, 8usize);
     let b = Builder::for_tests();
@@ -621,8 +621,14 @@ fn sink_attention_graph() -> Graph {
         .constant("mask", TensorType::f32(vec![2, 1, 1, cap]))
         .unwrap();
     let sinks = b.constant("sinks", TensorType::f32(vec![hq])).unwrap();
-    let out =
-        poot_graph_ir::ops::attention_masked_sinks(&b, q, k, v, n_rep, 0.25, mask, sinks).unwrap();
+    let out = poot_graph_ir::ops::masked_attention(
+        &b,
+        poot_graph_ir::ops::MaskedAttention {
+            sinks: Some(sinks),
+            ..poot_graph_ir::ops::MaskedAttention::new(q, k, v, n_rep, 0.25, mask)
+        },
+    )
+    .unwrap();
     b.finish(out).unwrap()
 }
 
@@ -653,7 +659,7 @@ fn flash_attention_fuses_a_sink_attention_to_the_sink_variant() {
         .find(|&input| g.meta(input).name().as_deref() == Some("sinks"))
         .unwrap();
     assert_eq!(attention.inputs.len(), 5);
-    assert!(matches!(attention.inputs.last(), Some(&Operand::Value(last)) if last == sinks));
+    assert!(matches!(attention.inputs.last(), Some(&Atom::Value(last)) if last == sinks));
 }
 
 /// A decode attention over GQA heads (`B = 2`, `Hq = 4`, `cap = 6`) whose mask is `mask_of(pos)`, `pos` the
@@ -683,7 +689,7 @@ fn masked_attention_graph(
 }
 
 /// The fused attention of `g` and its positions slot.
-fn fused_attention(g: &Graph) -> (poot_graph_ir::AttentionAttrs, Vec<Operand>) {
+fn fused_attention(g: &Graph) -> (poot_graph_ir::AttentionAttrs, Vec<Atom>) {
     let (optimized, declines) = flash_attention(g).unwrap();
     assert_eq!(declines, []);
     let fused: Vec<&Eqn> = optimized
@@ -724,7 +730,7 @@ fn flash_attention_states_a_causal_mask_by_its_positions() {
             poot_graph_ir::MaskOperand::Causal { window },
             "window {window:?}"
         );
-        assert!(matches!(inputs[3], Operand::Value(mask) if mask == positions));
+        assert!(matches!(inputs[3], Atom::Value(mask) if mask == positions));
     }
 }
 
@@ -748,11 +754,11 @@ fn a_mask_that_is_no_causal_mask_stays_additive() {
                 let pos_f = b.cast(pos, DType::F32).unwrap();
                 let pos_col = b.reshape(pos_f, vec![2, 1, 1, 1]).unwrap();
                 let keys = b.reshape(b.iota(6).unwrap(), vec![1, 1, 1, 6]).unwrap();
-                let visible = b.binary(BinOp::Ge, pos_col, keys).unwrap();
+                let visible = b.binary(ElementwiseBinOp::Ge, pos_col, keys).unwrap();
                 let bias = b
-                    .binary_scalar(BinOp::Sub, visible, Scalar::F32(1.0))
+                    .binary_scalar(ElementwiseBinOp::Sub, visible, Scalar::F32(1.0))
                     .unwrap();
-                b.binary_scalar(BinOp::Mul, bias, Scalar::F32(5.0e8))
+                b.binary_scalar(ElementwiseBinOp::Mul, bias, Scalar::F32(5.0e8))
                     .unwrap()
             }),
         ),
@@ -803,21 +809,37 @@ fn hand_sink_chain(
     let (max_logits, mass_logits) = logits(&b);
     let kt = b.transpose(k, vec![0, 1, 3, 2]).unwrap();
     let scores = b
-        .binary_scalar(BinOp::Mul, b.matmul(q, kt).unwrap(), Scalar::F32(0.5))
+        .binary_scalar(
+            ElementwiseBinOp::Mul,
+            b.matmul(q, kt).unwrap(),
+            Scalar::F32(0.5),
+        )
         .unwrap();
-    let scores = b.binary(BinOp::Add, scores, mask).unwrap();
+    let scores = b.binary(ElementwiseBinOp::Add, scores, mask).unwrap();
     let row_max = b.reduce(RedOp::Max, scores, 3, true).unwrap();
-    let m = b.binary(BinOp::Max, row_max, max_logits).unwrap();
+    let m = b
+        .binary(ElementwiseBinOp::Max, row_max, max_logits)
+        .unwrap();
     let e = b
-        .unary(UnOp::Exp, b.binary(BinOp::Sub, scores, m).unwrap())
+        .unary(
+            ElementwiseUnOp::Exp,
+            b.binary(ElementwiseBinOp::Sub, scores, m).unwrap(),
+        )
         .unwrap();
     let mass = b
-        .unary(UnOp::Exp, b.binary(BinOp::Sub, mass_logits, m).unwrap())
+        .unary(
+            ElementwiseUnOp::Exp,
+            b.binary(ElementwiseBinOp::Sub, mass_logits, m).unwrap(),
+        )
         .unwrap();
     let denom = b
-        .binary(BinOp::Add, b.reduce(RedOp::Sum, e, 3, true).unwrap(), mass)
+        .binary(
+            ElementwiseBinOp::Add,
+            b.reduce(RedOp::Sum, e, 3, true).unwrap(),
+            mass,
+        )
         .unwrap();
-    let p = b.binary(BinOp::Div, e, denom).unwrap();
+    let p = b.binary(ElementwiseBinOp::Div, e, denom).unwrap();
     let out = b.matmul(p, v).unwrap();
     b.finish(out).unwrap()
 }
@@ -990,7 +1012,7 @@ fn validate_rejects_flash_ops_with_inconsistent_kv_or_mask() {
 
 /// Hand-built `ops::rope_partial` rotate-half chain with free x and cos/sin shapes (full rotary).
 fn rope_chain(x_shape: Vec<usize>, table_shape: Vec<usize>) -> Graph {
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     let b = Builder::for_tests();
     let last = x_shape.len() - 1;
     let d = x_shape[last];
@@ -1001,11 +1023,11 @@ fn rope_chain(x_shape: Vec<usize>, table_shape: Vec<usize>) -> Graph {
     let sin = b.constant("sin", TensorType::f32(table_shape)).unwrap();
     let x1 = b.slice(x, last, 0, d / 2).unwrap();
     let x2 = b.slice(x, last, d / 2, d).unwrap();
-    let neg_x2 = b.unary(UnOp::Neg, x2).unwrap();
+    let neg_x2 = b.unary(ElementwiseUnOp::Neg, x2).unwrap();
     let rotate_half = b.concat(last, &[neg_x2, x1]).unwrap();
-    let xc = b.binary(BinOp::Mul, x, cos).unwrap();
-    let rs = b.binary(BinOp::Mul, rotate_half, sin).unwrap();
-    let out = b.binary(BinOp::Add, xc, rs).unwrap();
+    let xc = b.binary(ElementwiseBinOp::Mul, x, cos).unwrap();
+    let rs = b.binary(ElementwiseBinOp::Mul, rotate_half, sin).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, xc, rs).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -1064,8 +1086,8 @@ fn rope_infer_rejects_a_table_that_grows_x() {
 fn dce_drops_dead_eqns() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
-    let _dead = b.binary(BinOp::Add, x, x).unwrap(); // never used
-    let out = b.binary(BinOp::Mul, x, x).unwrap();
+    let _dead = b.binary(ElementwiseBinOp::Add, x, x).unwrap(); // never used
+    let out = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
     let g = b.finish(out).unwrap();
     let d = dce(&g).unwrap();
     assert!(
@@ -1083,9 +1105,11 @@ fn peak_transient_bytes_counts_the_live_working_set() {
     let n = 100usize;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![n])).unwrap();
-    let a = b.unary(poot_graph_ir::op::UnOp::Neg, x).unwrap();
-    let bb = b.unary(poot_graph_ir::op::UnOp::Neg, a).unwrap();
-    let c = b.unary(poot_graph_ir::op::UnOp::Neg, bb).unwrap();
+    let a = b.unary(poot_graph_ir::op::ElementwiseUnOp::Neg, x).unwrap();
+    let bb = b.unary(poot_graph_ir::op::ElementwiseUnOp::Neg, a).unwrap();
+    let c = b
+        .unary(poot_graph_ir::op::ElementwiseUnOp::Neg, bb)
+        .unwrap();
     let g = b.finish(c).unwrap();
     // a born (live={a}=N), b born (live={a,b}=2N) then a freed, c born (live={b,c}=2N) then b freed.
     assert_eq!(peak_transient_bytes(&g), 2 * n * 4);
@@ -1098,7 +1122,7 @@ fn dispatch_count_excludes_reshape_aliases() {
     let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
     let r = b.reshape(x, vec![3, 2]).unwrap(); // alias - not a dispatch
     let t = b.transpose(r, vec![1, 0]).unwrap(); // a real kernel
-    let out = b.binary(BinOp::Add, t, t).unwrap(); // a real kernel
+    let out = b.binary(ElementwiseBinOp::Add, t, t).unwrap(); // a real kernel
     let g = b.finish(out).unwrap();
     assert_eq!(g.eqns().len(), 3, "reshape + transpose + add");
     assert_eq!(dispatch_count(&g), 2, "reshape aliases, so 2 dispatches");
@@ -1109,9 +1133,9 @@ fn cse_folds_duplicate_eqns_and_stays_valid() {
     // two structurally-identical adds collapse to one; the mul rewires to the canonical value.
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
-    let a1 = b.binary(BinOp::Add, x, x).unwrap();
-    let a2 = b.binary(BinOp::Add, x, x).unwrap(); // a duplicate of a1
-    let out = b.binary(BinOp::Mul, a1, a2).unwrap();
+    let a1 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let a2 = b.binary(ElementwiseBinOp::Add, x, x).unwrap(); // a duplicate of a1
+    let out = b.binary(ElementwiseBinOp::Mul, a1, a2).unwrap();
     let g = b.finish(out).unwrap();
     let c = cse(&g).unwrap();
     assert!(
@@ -1142,15 +1166,17 @@ fn cse_keys_structurally_not_by_debug_text() {
         let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
         let mut out = x;
         for &lit in literals {
-            let eqn = b.binary_scalar(BinOp::Mul, x, Scalar::F32(lit)).unwrap();
-            out = b.binary(BinOp::Add, out, eqn).unwrap();
+            let eqn = b
+                .binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(lit))
+                .unwrap();
+            out = b.binary(ElementwiseBinOp::Add, out, eqn).unwrap();
         }
         let g = b.finish(out).unwrap();
         let merged = cse(&g).unwrap();
         let muls = |g: &Graph| {
             g.eqns()
                 .iter()
-                .filter(|e| matches!(e.op, OpKind::Binary(BinOp::Mul)))
+                .filter(|e| matches!(e.op, OpKind::Binary(ElementwiseBinOp::Mul)))
                 .count()
         };
         (muls(&g), muls(&merged))
@@ -1169,9 +1195,9 @@ fn cse_keys_structurally_not_by_debug_text() {
 fn cse_is_idempotent() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
-    let a1 = b.binary(BinOp::Add, x, x).unwrap();
-    let a2 = b.binary(BinOp::Add, x, x).unwrap();
-    let out = b.binary(BinOp::Mul, a1, a2).unwrap();
+    let a1 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let a2 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, a1, a2).unwrap();
     let g = b.finish(out).unwrap();
     let c1 = cse(&g).unwrap();
     let c2 = cse(&c1).unwrap();
@@ -1196,8 +1222,10 @@ fn cse_merges_computed_constants_of_one_payload_and_drops_the_duplicate_binder()
     };
     let (first, second, other) = (table(8), table(8), table(9));
     let rows = |t| b.gather(t, 0, pos).unwrap();
-    let out = b.binary(BinOp::Add, rows(first), rows(second)).unwrap();
-    let out = b.binary(BinOp::Add, out, rows(other)).unwrap();
+    let out = b
+        .binary(ElementwiseBinOp::Add, rows(first), rows(second))
+        .unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, out, rows(other)).unwrap();
     let g = b.finish(out).unwrap();
     let c = cse(&g).unwrap();
     let gathers = |g: &Graph| {
@@ -1221,8 +1249,8 @@ fn fuse_collapses_pointwise_chain() {
     // out = (a + b) * c, all [1,1,8] -> two eqns (add, mul) collapse to one Fused eqn over 3 leaves.
     let b = Builder::for_tests();
     let (a, c, d) = (f(&b, &[1, 1, 8]), f(&b, &[1, 1, 8]), f(&b, &[1, 1, 8]));
-    let t = b.binary(BinOp::Add, a, c).unwrap();
-    let out = b.binary(BinOp::Mul, t, d).unwrap();
+    let t = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, t, d).unwrap();
     let g = b.finish(out).unwrap();
     assert_eq!(g.eqns().len(), 2);
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
@@ -1255,10 +1283,10 @@ fn fuse_fuses_a_multi_use_value_read_only_inside_the_region() {
         f(&b, &[1, 4]),
         f(&b, &[1, 4]),
     );
-    let t = b.binary(BinOp::Add, a, bb).unwrap();
-    let u = b.binary(BinOp::Mul, t, c).unwrap();
-    let v = b.binary(BinOp::Sub, t, d).unwrap();
-    let out = b.binary(BinOp::Add, u, v).unwrap();
+    let t = b.binary(ElementwiseBinOp::Add, a, bb).unwrap();
+    let u = b.binary(ElementwiseBinOp::Mul, t, c).unwrap();
+    let v = b.binary(ElementwiseBinOp::Sub, t, d).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, u, v).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1, "t joins the region that reads it twice");
@@ -1270,7 +1298,7 @@ fn fuse_does_not_wrap_a_singleton() {
     // a lone pointwise eqn has no fusable single-use producer: it stays a plain Binary, not Fused.
     let b = Builder::for_tests();
     let (a, c) = (f(&b, &[3]), f(&b, &[3]));
-    let out = b.binary(BinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1);
@@ -1283,9 +1311,13 @@ fn fuse_collapses_exact_i32_pointwise_chain() {
     let ty = TensorType::new(vec![4], poot_tensor::DType::I32);
     let x = b.constant("x", ty.clone()).unwrap();
     let y = b.constant("y", ty).unwrap();
-    let sum = b.binary(BinOp::Add, x, y).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let out = b
-        .binary_scalar(BinOp::GeU, sum, poot_graph_ir::types::Scalar::I32(-1))
+        .binary_scalar(
+            ElementwiseBinOp::GeU,
+            sum,
+            poot_graph_ir::types::Scalar::I32(-1),
+        )
         .unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
@@ -1303,9 +1335,9 @@ fn fuse_i32_closed_dag_absorbs_non_escaping_multi_use() {
     let x = b.constant("x", ty.clone()).unwrap();
     let y = b.constant("y", ty.clone()).unwrap();
     let z = b.constant("z", ty).unwrap();
-    let t = b.binary(BinOp::And, x, y).unwrap();
-    let u = b.binary(BinOp::Or, t, z).unwrap();
-    let v = b.unary(UnOp::Not, t).unwrap();
+    let t = b.binary(ElementwiseBinOp::And, x, y).unwrap();
+    let u = b.binary(ElementwiseBinOp::Or, t, z).unwrap();
+    let v = b.unary(ElementwiseUnOp::Not, t).unwrap();
     let out = b.select(u, v, t).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
@@ -1335,7 +1367,7 @@ fn fuse_float_select_is_a_step_of_a_float_region_with_the_condition_as_a_leaf() 
     let if_true = b.constant("t", TensorType::f32(vec![4])).unwrap();
     let if_false = b.constant("f", TensorType::f32(vec![4])).unwrap();
     let selected = b.select(cond, if_true, if_false).unwrap();
-    let out = b.unary(UnOp::Neg, selected).unwrap();
+    let out = b.unary(ElementwiseUnOp::Neg, selected).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     assert_eq!(fg.eqns().len(), 1);
@@ -1352,8 +1384,8 @@ fn fuse_float_select_is_a_step_of_a_float_region_with_the_condition_as_a_leaf() 
         .inputs
         .iter()
         .map(|input| match input {
-            poot_graph_ir::Operand::Value(id) => fg.aval(*id).dtype,
-            poot_graph_ir::Operand::Lit(_) => unreachable!("a region input is a value"),
+            poot_graph_ir::Atom::Value(id) => fg.aval(*id).dtype,
+            poot_graph_ir::Atom::Lit(_) => unreachable!("a region input is a value"),
         })
         .collect();
     assert_eq!(
@@ -1379,11 +1411,11 @@ fn fuse_keeps_a_float_select_out_of_row_regions() {
         .unwrap();
     let floor = b.constant("floor", TensorType::f32(vec![2, 4])).unwrap();
     let max = b.reduce(RedOp::Max, x, 1, true).unwrap();
-    let shifted = b.binary(BinOp::Sub, x, max).unwrap();
+    let shifted = b.binary(ElementwiseBinOp::Sub, x, max).unwrap();
     let masked = b.select(cond, shifted, floor).unwrap();
-    let exp = b.unary(UnOp::Exp, masked).unwrap();
+    let exp = b.unary(ElementwiseUnOp::Exp, masked).unwrap();
     let sum = b.reduce(RedOp::Sum, exp, 1, true).unwrap();
-    let out = b.binary(BinOp::Div, exp, sum).unwrap();
+    let out = b.binary(ElementwiseBinOp::Div, exp, sum).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     let mut selects = 0;
@@ -1419,9 +1451,9 @@ fn fuse_i32_pack_concat_keeps_shared_operands_in_one_region() {
     let ty = TensorType::new(vec![1], poot_tensor::DType::I32);
     let x = b.constant("x", ty.clone()).unwrap();
     let y = b.constant("y", ty).unwrap();
-    let shared = b.binary(BinOp::And, x, y).unwrap();
-    let low = b.binary(BinOp::Or, shared, x).unwrap();
-    let high = b.binary(BinOp::Xor, shared, y).unwrap();
+    let shared = b.binary(ElementwiseBinOp::And, x, y).unwrap();
+    let low = b.binary(ElementwiseBinOp::Or, shared, x).unwrap();
+    let high = b.binary(ElementwiseBinOp::Xor, shared, y).unwrap();
     let packed = b.concat(0, &[low, high]).unwrap();
     let g = b.finish(packed).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
@@ -1441,13 +1473,13 @@ fn fuse_i32_pack_concat_absorbs_unit_last_axis_unpack_slices() {
     let ty = TensorType::new(vec![1], poot_tensor::DType::I32);
     let x = b.constant("x", ty.clone()).unwrap();
     let y = b.constant("y", ty).unwrap();
-    let low = b.binary(BinOp::Or, x, y).unwrap();
-    let high = b.binary(BinOp::Xor, x, y).unwrap();
+    let low = b.binary(ElementwiseBinOp::Or, x, y).unwrap();
+    let high = b.binary(ElementwiseBinOp::Xor, x, y).unwrap();
     let packed = b.concat(0, &[low, high]).unwrap();
     let left = b.slice(packed, 0, 0, 1).unwrap();
     let right = b.slice(packed, 0, 1, 2).unwrap();
-    let masked = b.binary(BinOp::And, left, right).unwrap();
-    let out = b.binary(BinOp::Or, masked, left).unwrap();
+    let masked = b.binary(ElementwiseBinOp::And, left, right).unwrap();
+    let out = b.binary(ElementwiseBinOp::Or, masked, left).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     assert!(
@@ -1481,13 +1513,13 @@ fn fuse_i32_pack_concat_keeps_a_pinned_unpack_slice() {
     let ty = TensorType::new(vec![1], poot_tensor::DType::I32);
     let x = b.constant("x", ty.clone()).unwrap();
     let y = b.constant("y", ty).unwrap();
-    let low = b.binary(BinOp::Or, x, y).unwrap();
-    let high = b.binary(BinOp::Xor, x, y).unwrap();
+    let low = b.binary(ElementwiseBinOp::Or, x, y).unwrap();
+    let high = b.binary(ElementwiseBinOp::Xor, x, y).unwrap();
     let packed = b.concat(0, &[low, high]).unwrap();
     let left = b.slice(packed, 0, 0, 1).unwrap();
     let right = b.slice(packed, 0, 1, 2).unwrap();
-    let masked = b.binary(BinOp::And, left, right).unwrap();
-    let _keep = b.binary(BinOp::Or, masked, left).unwrap();
+    let masked = b.binary(ElementwiseBinOp::And, left, right).unwrap();
+    let _keep = b.binary(ElementwiseBinOp::Or, masked, left).unwrap();
     let g = b.finish(left).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple)
         .expect("pinned unpack slice must remain a produced graph output");
@@ -1504,10 +1536,10 @@ fn fuse_does_not_cross_a_matmul_boundary() {
     let b = Builder::for_tests();
     let (a, c) = (f(&b, &[1, 4]), f(&b, &[1, 4]));
     let w = b.constant("w", TensorType::f32(vec![4, 4])).unwrap();
-    let s = b.binary(BinOp::Add, a, c).unwrap(); // [1,4]
+    let s = b.binary(ElementwiseBinOp::Add, a, c).unwrap(); // [1,4]
     let m = b.matmul(s, w).unwrap(); // [1,4], a boundary
     let e = f(&b, &[1, 4]);
-    let out = b.binary(BinOp::Add, m, e).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, m, e).unwrap();
     let g = b.finish(out).unwrap();
     let fg = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     // matmul stays; neither add fuses with anything (each is a singleton across the boundary).
@@ -1614,7 +1646,7 @@ fn fuse_forms_a_reduced_output_row_region_over_the_full_row() {
     // (a) bare reduce of a pointwise: sum(x + x) over the last axis -> [1,4,1].
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![1, 4, 8])).unwrap();
-    let s = b.binary(BinOp::Add, x, x).unwrap();
+    let s = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let r = b.reduce(RedOp::Sum, s, 2, true).unwrap();
     check("sum of a pointwise", b.finish(r).unwrap());
 
@@ -1623,7 +1655,7 @@ fn fuse_forms_a_reduced_output_row_region_over_the_full_row() {
     let x = b.constant("x", TensorType::f32(vec![1, 4, 8])).unwrap();
     let m = b.reduce(RedOp::Max, x, 2, true).unwrap();
     let sc = b
-        .binary_scalar(BinOp::Mul, m, Scalar::F32(1.0 / 127.0))
+        .binary_scalar(ElementwiseBinOp::Mul, m, Scalar::F32(1.0 / 127.0))
         .unwrap();
     check("scaled max", b.finish(sc).unwrap());
 }
@@ -1635,23 +1667,27 @@ fn fuse_forms_a_reduced_output_row_region_over_the_full_row() {
 #[test]
 fn dce_keeps_the_projections_of_a_live_row_region() {
     use poot_graph_ir::Scalar;
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4, 8])).unwrap();
     let w = b.constant("w", TensorType::f32(vec![8, 3])).unwrap();
     let magnitude = b
-        .binary(BinOp::Max, x, b.unary(UnOp::Neg, x).unwrap())
+        .binary(
+            ElementwiseBinOp::Max,
+            x,
+            b.unary(ElementwiseUnOp::Neg, x).unwrap(),
+        )
         .unwrap();
     let scale = b
         .binary_scalar(
-            BinOp::Mul,
+            ElementwiseBinOp::Mul,
             b.reduce(RedOp::Max, magnitude, 1, true).unwrap(),
             Scalar::F32(1.0 / 127.0),
         )
         .unwrap();
-    let quantized = b.binary(BinOp::Div, x, scale).unwrap();
+    let quantized = b.binary(ElementwiseBinOp::Div, x, scale).unwrap();
     let product = b.matmul(quantized, w).unwrap();
-    let out = b.binary(BinOp::Mul, product, scale).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, product, scale).unwrap();
     let fused = fuse(&b.finish(out).unwrap(), crate::RowOutputs::Multiple).unwrap();
     let projections = |g: &Graph| {
         g.eqns()
@@ -1674,7 +1710,7 @@ fn dce_keeps_the_projections_of_a_live_row_region() {
         !live
             .eqns()
             .iter()
-            .any(|e| matches!(e.op, OpKind::Binary(BinOp::Mul))),
+            .any(|e| matches!(e.op, OpKind::Binary(ElementwiseBinOp::Mul))),
         "the dead reader goes"
     );
 }
@@ -1683,8 +1719,8 @@ fn dce_keeps_the_projections_of_a_live_row_region() {
 fn fuse_is_idempotent() {
     let b = Builder::for_tests();
     let (a, c, d) = (f(&b, &[1, 1, 8]), f(&b, &[1, 1, 8]), f(&b, &[1, 1, 8]));
-    let t = b.binary(BinOp::Add, a, c).unwrap();
-    let out = b.binary(BinOp::Mul, t, d).unwrap();
+    let t = b.binary(ElementwiseBinOp::Add, a, c).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, t, d).unwrap();
     let g = b.finish(out).unwrap();
     let f1 = fuse(&g, crate::RowOutputs::Multiple).unwrap();
     let f2 = fuse(&f1, crate::RowOutputs::Multiple).unwrap();
@@ -1747,7 +1783,7 @@ fn collapse_reshape_chains_merges_a_chain() {
     assert_eq!(c.eqns().len(), 1, "the reshape chain collapses to one");
     assert!(matches!(c.eqns()[0].op, OpKind::Reshape { .. }));
     assert!(
-        matches!(c.eqns()[0].inputs[0], Operand::Value(v) if v == x.id()),
+        matches!(c.eqns()[0].inputs[0], Atom::Value(v) if v == x.id()),
         "reads the source"
     );
     assert_eq!(
@@ -1765,9 +1801,9 @@ fn collapse_keeps_a_still_used_intermediate() {
     let x = b.constant("x", TensorType::f32(vec![4, 4])).unwrap();
     let r1 = b.reshape(x, vec![16]).unwrap(); // used by r2 AND by add
     let r2 = b.reshape(r1, vec![2, 8]).unwrap();
-    let add = b.binary(BinOp::Add, r1, r1).unwrap(); // second consumer of r1 -> r1 stays live
+    let add = b.binary(ElementwiseBinOp::Add, r1, r1).unwrap(); // second consumer of r1 -> r1 stays live
     let out = b
-        .binary(BinOp::Add, b.reshape(r2, vec![16]).unwrap(), add)
+        .binary(ElementwiseBinOp::Add, b.reshape(r2, vec![16]).unwrap(), add)
         .unwrap();
     let g = b.finish(out).unwrap();
     let c = collapse_reshape_chains(&g).unwrap();
@@ -1808,7 +1844,7 @@ fn fuse_collapses_the_reshape_after_eliding_a_noop_transpose() {
 #[test]
 fn rope_fusion_full_collapses_the_rotate_half_chain() {
     use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     use poot_tensor::DType;
     // full rotary (rot == D): the whole slice/slice/neg/concat/mul/mul/add chain -> one Rope op.
     let b = Builder::for_tests();
@@ -1833,10 +1869,10 @@ fn rope_fusion_full_collapses_the_rotate_half_chain() {
     assert_eq!(ropes, 1, "exactly one fused Rope op");
     // the rotate-half remnants (neg/concat/the split slices) are dead and gone.
     assert!(
-        !fused
-            .eqns()
-            .iter()
-            .any(|e| matches!(e.op, OpKind::Unary(UnOp::Neg) | OpKind::Concat { .. })),
+        !fused.eqns().iter().any(|e| matches!(
+            e.op,
+            OpKind::Unary(ElementwiseUnOp::Neg) | OpKind::Concat { .. }
+        )),
         "rotate-half neg/concat should be fused away"
     );
     let after = dispatch_count(&fused);
@@ -1858,7 +1894,7 @@ fn rope_fusion_full_collapses_the_rotate_half_chain() {
 #[test]
 fn rope_fusion_partial_absorbs_passthrough() {
     use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     use poot_tensor::DType;
     // partial rotary (rot < D): the outer slice/concat passthrough is absorbed too - Rope over the FULL x.
     let b = Builder::for_tests();
@@ -1887,7 +1923,7 @@ fn rope_fusion_partial_absorbs_passthrough() {
     // the Rope input is the FULL head-dim tensor (kernel does the passthrough), so no leftover
     // slice/concat/neg movement remains.
     let x0 = match ropes[0].inputs[0] {
-        Operand::Value(v) => v,
+        Atom::Value(v) => v,
         _ => panic!("rope x is a value"),
     };
     assert_eq!(
@@ -1898,7 +1934,7 @@ fn rope_fusion_partial_absorbs_passthrough() {
     assert!(
         !fused.eqns().iter().any(|e| matches!(
             e.op,
-            OpKind::Unary(UnOp::Neg) | OpKind::Concat { .. } | OpKind::Slice { .. }
+            OpKind::Unary(ElementwiseUnOp::Neg) | OpKind::Concat { .. } | OpKind::Slice { .. }
         )),
         "partial rope absorbs the passthrough slice/concat"
     );
@@ -1911,7 +1947,7 @@ fn rope_fusion_partial_absorbs_passthrough() {
 #[test]
 fn optimize_fuses_the_rope_chain_into_one_rope_op() {
     use poot_graph_ir::graph::Slot;
-    use poot_graph_ir::op::UnOp;
+    use poot_graph_ir::op::ElementwiseUnOp;
     use poot_tensor::DType;
     let b = Builder::for_tests();
     let (d, max_pos) = (8usize, 16usize);
@@ -1936,10 +1972,10 @@ fn optimize_fuses_the_rope_chain_into_one_rope_op() {
         "cse, rope_fusion then dce must leave exactly one fused Rope op"
     );
     assert!(
-        !optimized
-            .eqns()
-            .iter()
-            .any(|e| matches!(e.op, OpKind::Unary(UnOp::Neg) | OpKind::Concat { .. })),
+        !optimized.eqns().iter().any(|e| matches!(
+            e.op,
+            OpKind::Unary(ElementwiseUnOp::Neg) | OpKind::Concat { .. }
+        )),
         "dce must leave no rotate-half neg/concat remnants"
     );
 }
@@ -1950,9 +1986,9 @@ fn rope_fusion_ignores_a_non_rope_add_of_two_muls() {
     let b = Builder::for_tests();
     let p = b.constant("p", TensorType::f32(vec![4])).unwrap();
     let q = b.constant("q", TensorType::f32(vec![4])).unwrap();
-    let m0 = b.binary(BinOp::Mul, p, q).unwrap();
-    let m1 = b.binary(BinOp::Mul, q, p).unwrap();
-    let out = b.binary(BinOp::Add, m0, m1).unwrap();
+    let m0 = b.binary(ElementwiseBinOp::Mul, p, q).unwrap();
+    let m1 = b.binary(ElementwiseBinOp::Mul, q, p).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, m0, m1).unwrap();
     let g = b.finish(out).unwrap();
     let fused = rope_fusion(&cse(&g).unwrap()).unwrap().0;
     assert!(
@@ -1971,8 +2007,8 @@ fn cse_remaps_validation_roots() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32([4])).unwrap();
     let y = b.constant("y", TensorType::f32([4])).unwrap();
-    let primary = b.binary(BinOp::Add, x, y).unwrap();
-    let duplicate = b.binary(BinOp::Add, x, y).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let duplicate = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         primary,
@@ -1996,7 +2032,7 @@ fn dce_keeps_validation_only_producer() {
     let primary = b.constant("primary", TensorType::f32([4])).unwrap();
     let x = b.constant("x", TensorType::f32([4])).unwrap();
     let y = b.constant("y", TensorType::f32([4])).unwrap();
-    let witness = b.binary(BinOp::Mul, x, y).unwrap();
+    let witness = b.binary(ElementwiseBinOp::Mul, x, y).unwrap();
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         primary,
@@ -2015,8 +2051,8 @@ fn fusion_pins_validation_packet_values() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32([4])).unwrap();
     let y = b.constant("y", TensorType::f32([4])).unwrap();
-    let witness = b.binary(BinOp::Mul, x, y).unwrap();
-    let primary = b.binary(BinOp::Add, witness, y).unwrap();
+    let witness = b.binary(ElementwiseBinOp::Mul, x, y).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Add, witness, y).unwrap();
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         primary,
@@ -2074,7 +2110,7 @@ fn stage_split_layered_graph(layers: usize) -> Graph {
     let mut hidden = x;
     let mut state = Vec::new();
     for layer in 0..layers {
-        let scaled = b.binary(BinOp::Mul, hidden, w).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
         let k_in = b
             .state_input(
                 &format!("k{layer}"),
@@ -2082,8 +2118,8 @@ fn stage_split_layered_graph(layers: usize) -> Graph {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let k_out = b.binary(BinOp::Add, k_in, scaled).unwrap();
-        let next = b.binary(BinOp::Add, scaled, k_out).unwrap();
+        let k_out = b.binary(ElementwiseBinOp::Add, k_in, scaled).unwrap();
+        let next = b.binary(ElementwiseBinOp::Add, scaled, k_out).unwrap();
         state.push((k_in, k_out));
         hidden = next;
     }
@@ -2204,7 +2240,7 @@ fn adr0099_s2_stage_graphs_partition_every_equation_and_validate() {
 }
 
 #[test]
-fn adr0099_s2_boundary_descriptors_carry_dtype_shape_and_byte_len() {
+fn adr0099_s2_boundary_descriptors_carry_dtype_and_shape() {
     let b = Builder::for_tests();
     let x = b
         .slot(
@@ -2212,7 +2248,7 @@ fn adr0099_s2_boundary_descriptors_carry_dtype_shape_and_byte_len() {
             TensorType::f32(vec![3, 4]),
         )
         .unwrap();
-    let dense = b.binary(BinOp::Add, x, x).unwrap();
+    let dense = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let bf16 = b.cast(dense, DType::BF16).unwrap();
     let i32 = b.cast(dense, DType::I32).unwrap();
     // F32 -> I8 directly is refused at `infer` time (card 555): go through the I32 value
@@ -2221,8 +2257,10 @@ fn adr0099_s2_boundary_descriptors_carry_dtype_shape_and_byte_len() {
     let back_bf16 = b.cast(bf16, DType::F32).unwrap();
     let back_i32 = b.cast(i32, DType::F32).unwrap();
     let back_i8 = b.cast(i8, DType::F32).unwrap();
-    let mixed = b.binary(BinOp::Add, back_bf16, back_i32).unwrap();
-    let out = b.binary(BinOp::Add, mixed, back_i8).unwrap();
+    let mixed = b
+        .binary(ElementwiseBinOp::Add, back_bf16, back_i32)
+        .unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, mixed, back_i8).unwrap();
     let graph = b.finish(out).unwrap();
     assert_eq!(graph.eqns().len(), 9);
 
@@ -2231,22 +2269,17 @@ fn adr0099_s2_boundary_descriptors_carry_dtype_shape_and_byte_len() {
     let split = split_stages(&graph, &assignment).expect("the graph splits");
 
     // Four values are produced in stage 0, but `dense` is read only there, so exactly three cross -
-    // one per dtype, each sized from its own aval (12 elements x 2/4/1 bytes).
+    // one per dtype.
     for boundary in &split.boundaries {
-        assert_eq!(
-            boundary.aval.shape,
-            vec![3, 4],
-            "a cast keeps the shape, so only the dtype changes the byte count"
-        );
+        assert_eq!(boundary.aval.shape, vec![3, 4], "a cast keeps the shape");
     }
-    let carried: Vec<(ValueId, DType, usize, usize, Vec<usize>)> = split
+    let carried: Vec<(ValueId, DType, usize, Vec<usize>)> = split
         .boundaries
         .iter()
         .map(|boundary| {
             (
                 boundary.id.0,
                 boundary.aval.dtype,
-                boundary.byte_len,
                 boundary.producing_stage,
                 boundary.consuming_stages.clone(),
             )
@@ -2255,9 +2288,9 @@ fn adr0099_s2_boundary_descriptors_carry_dtype_shape_and_byte_len() {
     assert_eq!(
         carried,
         vec![
-            (bf16.id(), DType::BF16, 24, 0, vec![1]),
-            (i32.id(), DType::I32, 48, 0, vec![1]),
-            (i8.id(), DType::I8, 12, 0, vec![1]),
+            (bf16.id(), DType::BF16, 0, vec![1]),
+            (i32.id(), DType::I32, 0, vec![1]),
+            (i8.id(), DType::I8, 0, vec![1]),
         ]
     );
 }
@@ -2274,9 +2307,9 @@ fn adr0099_s2_state_pair_split_across_stages_is_rejected() {
     let k_in = b
         .state_input("k", TensorType::f32(vec![4]), StateRole::Recurrent)
         .unwrap();
-    let early = b.binary(BinOp::Add, x, k_in).unwrap();
-    let mid = b.binary(BinOp::Mul, early, early).unwrap();
-    let k_out = b.binary(BinOp::Add, mid, mid).unwrap();
+    let early = b.binary(ElementwiseBinOp::Add, x, k_in).unwrap();
+    let mid = b.binary(ElementwiseBinOp::Mul, early, early).unwrap();
+    let k_out = b.binary(ElementwiseBinOp::Add, mid, mid).unwrap();
     let graph = b
         .finish(poot_graph_ir::Outputs::new(k_out).with_state(&[(k_in, k_out)]))
         .unwrap();
@@ -2306,7 +2339,7 @@ fn four_eqn_graph() -> Graph {
         .unwrap();
     let mut hidden = x;
     for _ in 0..4 {
-        hidden = b.binary(BinOp::Add, hidden, x).unwrap();
+        hidden = b.binary(ElementwiseBinOp::Add, hidden, x).unwrap();
     }
     b.finish(hidden).unwrap()
 }
@@ -2391,9 +2424,9 @@ fn adr0099_s2_a_stage_that_hands_off_nothing_is_rejected() {
             TensorType::f32(vec![4]),
         )
         .unwrap();
-    let t0 = b.binary(BinOp::Add, x, x).unwrap();
-    let _d1 = b.binary(BinOp::Mul, t0, t0).unwrap();
-    let out = b.binary(BinOp::Mul, t0, t0).unwrap();
+    let t0 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let _d1 = b.binary(ElementwiseBinOp::Mul, t0, t0).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, t0, t0).unwrap();
     let graph = b.finish(out).unwrap();
 
     let assignment =
@@ -2414,9 +2447,9 @@ fn adr0099_s2_a_final_stage_that_never_sees_the_output_is_rejected() {
             TensorType::f32(vec![4]),
         )
         .unwrap();
-    let t0 = b.binary(BinOp::Add, x, x).unwrap();
-    let t1 = b.binary(BinOp::Mul, t0, t0).unwrap();
-    let _after_t1 = b.binary(BinOp::Mul, t1, t1).unwrap();
+    let t0 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let t1 = b.binary(ElementwiseBinOp::Mul, t0, t0).unwrap();
+    let _after_t1 = b.binary(ElementwiseBinOp::Mul, t1, t1).unwrap();
     let graph = b.finish(t0).unwrap();
 
     let assignment =
@@ -2442,10 +2475,10 @@ fn adr0099_s2_each_stage_keeps_only_the_witnesses_it_defines() {
             TensorType::f32(vec![4]),
         )
         .unwrap();
-    let t0 = b.binary(BinOp::Add, x, x).unwrap();
-    let w0 = b.binary(BinOp::Mul, x, x).unwrap();
-    let t1 = b.binary(BinOp::Mul, t0, t0).unwrap();
-    let w1 = b.binary(BinOp::Sub, t1, t1).unwrap();
+    let t0 = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+    let w0 = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
+    let t1 = b.binary(ElementwiseBinOp::Mul, t0, t0).unwrap();
+    let w1 = b.binary(ElementwiseBinOp::Sub, t1, t1).unwrap();
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         t1,
@@ -2478,8 +2511,8 @@ fn adr0099_s2_each_stage_keeps_only_the_witnesses_it_defines() {
             .inputs
             .iter()
             .map(|operand| match operand {
-                poot_graph_ir::Operand::Value(v) => describe(graph, *v),
-                poot_graph_ir::Operand::Lit(scalar) => format!("{scalar:?}"),
+                poot_graph_ir::Atom::Value(v) => describe(graph, *v),
+                poot_graph_ir::Atom::Lit(scalar) => format!("{scalar:?}"),
             })
             .collect();
         (format!("{:?}", eqn.op), operands)
@@ -2529,16 +2562,18 @@ fn layer_scoped_graph() -> Graph {
         )
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
-    let _preamble = b.binary(BinOp::Add, x, x).unwrap();
+    let _preamble = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let mut hidden = x;
     for layer in 0..3usize {
         let _layer_scope = b.layer_scope(layer);
-        let scaled = b.binary(BinOp::Mul, hidden, w).unwrap();
-        let duplicate = b.binary(BinOp::Mul, hidden, w).unwrap();
-        let _dead = b.binary(BinOp::Add, duplicate, duplicate).unwrap();
-        hidden = b.binary(BinOp::Add, scaled, x).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
+        let duplicate = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
+        let _dead = b
+            .binary(ElementwiseBinOp::Add, duplicate, duplicate)
+            .unwrap();
+        hidden = b.binary(ElementwiseBinOp::Add, scaled, x).unwrap();
     }
-    let out = b.binary(BinOp::Mul, hidden, hidden).unwrap();
+    let out = b.binary(ElementwiseBinOp::Mul, hidden, hidden).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -2637,12 +2672,12 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
         .unwrap();
     let in_layer_zero = {
         let _layer_scope = b.layer_scope(0);
-        b.binary(BinOp::Mul, x, x).unwrap()
+        b.binary(ElementwiseBinOp::Mul, x, x).unwrap()
     };
-    let hole = b.binary(BinOp::Add, x, x).unwrap();
+    let hole = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let in_layer_one = {
         let _layer_scope = b.layer_scope(1);
-        b.binary(BinOp::Mul, hole, hole).unwrap()
+        b.binary(ElementwiseBinOp::Mul, hole, hole).unwrap()
     };
     let holey = b.finish(in_layer_one).unwrap();
     let _ = in_layer_zero;
@@ -2663,11 +2698,11 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
         .unwrap();
     {
         let _layer_scope = b.layer_scope(0);
-        b.binary(BinOp::Mul, x, x).unwrap();
+        b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
     }
     let skipped = {
         let _layer_scope = b.layer_scope(2);
-        b.binary(BinOp::Mul, x, x).unwrap()
+        b.binary(ElementwiseBinOp::Mul, x, x).unwrap()
     };
     let skipped = b.finish(skipped).unwrap();
     assert_eq!(
@@ -2689,7 +2724,7 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
         .unwrap();
     let started_at_one = {
         let _layer_scope = b.layer_scope(1);
-        b.binary(BinOp::Mul, x, x).unwrap()
+        b.binary(ElementwiseBinOp::Mul, x, x).unwrap()
     };
     let started_at_one = b.finish(started_at_one).unwrap();
     assert_eq!(
@@ -2716,7 +2751,7 @@ fn adr0099_s2_layer_cut_errors_are_typed() {
             TensorType::f32(vec![4]),
         )
         .unwrap();
-    let untagged_value = b.binary(BinOp::Add, x, x).unwrap();
+    let untagged_value = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     let untagged = b.finish(untagged_value).unwrap();
     assert_eq!(
         crate::unit_helpers::assignment_after_layers(&untagged, &[0]),
@@ -2801,8 +2836,8 @@ fn card533_optimize_passes_keep_witness_outputs() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32([4])).unwrap();
     let y = b.constant("y", TensorType::f32([4])).unwrap();
-    let witness = b.binary(BinOp::Mul, x, y).unwrap();
-    let primary = b.binary(BinOp::Add, witness, y).unwrap();
+    let witness = b.binary(ElementwiseBinOp::Mul, x, y).unwrap();
+    let primary = b.binary(ElementwiseBinOp::Add, witness, y).unwrap();
     let graph = poot_graph_ir::test_support::graph_fixtures::finish_with_validations(
         b,
         primary,
@@ -2846,8 +2881,8 @@ fn card533_pass_numerics_are_read_off_the_produced_ops() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32([4])).unwrap();
     let y = b.constant("y", TensorType::f32([4])).unwrap();
-    let product = b.binary(BinOp::Mul, x, y).unwrap();
-    let sum = b.binary(BinOp::Add, product, y).unwrap();
+    let product = b.binary(ElementwiseBinOp::Mul, x, y).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, product, y).unwrap();
     let graph = b.finish(sum).unwrap();
 
     let fused = fuse(&graph, crate::RowOutputs::Multiple).unwrap();
@@ -2933,15 +2968,15 @@ fn hand_rope(x_shape: Vec<usize>, cos_shape: Vec<usize>, commute: bool) -> Graph
     let half = d / 2;
     let x1 = b.slice(x, last, 0, half).unwrap();
     let x2 = b.slice(x, last, half, d).unwrap();
-    let neg_x2 = b.unary(UnOp::Neg, x2).unwrap();
+    let neg_x2 = b.unary(ElementwiseUnOp::Neg, x2).unwrap();
     let rotate_half = b.concat(last, &[neg_x2, x1]).unwrap();
     let xc = if commute {
-        b.binary(BinOp::Mul, cos, x).unwrap()
+        b.binary(ElementwiseBinOp::Mul, cos, x).unwrap()
     } else {
-        b.binary(BinOp::Mul, x, cos).unwrap()
+        b.binary(ElementwiseBinOp::Mul, x, cos).unwrap()
     };
-    let rs = b.binary(BinOp::Mul, rotate_half, sin).unwrap();
-    let out = b.binary(BinOp::Add, xc, rs).unwrap();
+    let rs = b.binary(ElementwiseBinOp::Mul, rotate_half, sin).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, xc, rs).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -2994,16 +3029,23 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
         let mask = b
             .constant("mask", TensorType::f32(vec![1, 1, 1, cap]))
             .unwrap();
-        let out = attention_masked_softcap(&b, q, k, v, 1, 0.25, mask, Some(2.0)).unwrap();
+        let out = masked_attention(
+            &b,
+            MaskedAttention {
+                attn_logit_softcap: Some(2.0),
+                ..MaskedAttention::new(q, k, v, 1, 0.25, mask)
+            },
+        )
+        .unwrap();
         b.finish(out).unwrap()
     };
     let mut rewrote = false;
     let wrong_softcap = mutated(&wrong_softcap, |draft| {
         for eqn in draft.eqns_mut().iter_mut() {
-            if let OpKind::Binary(BinOp::Mul) = eqn.op
-                && let Some(Operand::Lit(poot_graph_ir::Scalar::F32(0.5))) = eqn.inputs.get(1)
+            if let OpKind::Binary(ElementwiseBinOp::Mul) = eqn.op
+                && let Some(Atom::Lit(poot_graph_ir::Scalar::F32(0.5))) = eqn.inputs.get(1)
             {
-                eqn.inputs[1] = Operand::Lit(poot_graph_ir::Scalar::F32(0.6));
+                eqn.inputs[1] = Atom::Lit(poot_graph_ir::Scalar::F32(0.6));
                 rewrote = true;
             }
         }
@@ -3030,14 +3072,21 @@ fn card536a_attention_near_misses_decline_with_a_reason() {
         let mask = b
             .constant("mask", TensorType::f32(vec![1, 1, 1, cap]))
             .unwrap();
-        let out = attention_masked_softcap(&b, q, k, v, 1, 0.25, mask, Some(2.0)).unwrap();
+        let out = masked_attention(
+            &b,
+            MaskedAttention {
+                attn_logit_softcap: Some(2.0),
+                ..MaskedAttention::new(q, k, v, 1, 0.25, mask)
+            },
+        )
+        .unwrap();
         b.finish(out).unwrap()
     };
     let mut swapped = 0;
     let not_tanh = mutated(&not_tanh, |draft| {
         for eqn in draft.eqns_mut().iter_mut() {
-            if matches!(eqn.op, OpKind::Unary(poot_graph_ir::UnOp::Tanh)) {
-                eqn.op = OpKind::Unary(poot_graph_ir::UnOp::Neg);
+            if matches!(eqn.op, OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Tanh)) {
+                eqn.op = OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Neg);
                 swapped += 1;
             }
         }
@@ -3102,7 +3151,7 @@ fn card536a_rope_near_misses_decline_with_a_reason() {
             draft.consts_mut().push(other);
             for eqn in draft.eqns_mut().iter_mut() {
                 let keep_slice = matches!(&eqn.op, OpKind::Slice { start: 0, .. });
-                if keep_slice && let Some(Operand::Value(value)) = eqn.inputs.first_mut() {
+                if keep_slice && let Some(Atom::Value(value)) = eqn.inputs.first_mut() {
                     *value = other;
                 }
             }
@@ -3147,7 +3196,14 @@ fn card536a_guards_have_killing_reasons() {
         let mask = b
             .constant("mask", TensorType::f32(vec![1, 1, 1, cap]))
             .unwrap();
-        let out = attention_masked_softcap(&b, q, k, v, 1, 0.25, mask, Some(30.0)).unwrap();
+        let out = masked_attention(
+            &b,
+            MaskedAttention {
+                attn_logit_softcap: Some(30.0),
+                ..MaskedAttention::new(q, k, v, 1, 0.25, mask)
+            },
+        )
+        .unwrap();
         b.finish(out).unwrap()
     };
     let matched = match_attention(
@@ -3185,16 +3241,23 @@ fn card536a_guards_have_killing_reasons() {
         .unwrap();
     let scores = b.matmul(q, kt).unwrap();
     let scores = b
-        .binary_scalar(BinOp::Mul, scores, poot_graph_ir::Scalar::F32(0.25))
+        .binary_scalar(
+            ElementwiseBinOp::Mul,
+            scores,
+            poot_graph_ir::Scalar::F32(0.25),
+        )
         .unwrap();
-    let scores = b.binary(BinOp::Add, scores, mask).unwrap();
+    let scores = b.binary(ElementwiseBinOp::Add, scores, mask).unwrap();
     let last = b.aval(scores).unwrap().rank() - 1;
     let m = b.reduce(RedOp::Max, scores, last, true).unwrap();
     let e = b
-        .unary(UnOp::Exp, b.binary(BinOp::Sub, scores, m).unwrap())
+        .unary(
+            ElementwiseUnOp::Exp,
+            b.binary(ElementwiseBinOp::Sub, scores, m).unwrap(),
+        )
         .unwrap();
     let denom = b.reduce(RedOp::Sum, e, last, true).unwrap();
-    let p = b.binary(BinOp::Div, e, denom).unwrap();
+    let p = b.binary(ElementwiseBinOp::Div, e, denom).unwrap();
     let gqa_out = b.matmul(p, v).unwrap();
     let gqa = b.finish(gqa_out).unwrap();
     assert_eq!(
@@ -3358,13 +3421,16 @@ fn paged_attention_graph(map: ReadMap, live: bool) -> (poot_graph_ir::Graph, [Va
             .unwrap();
         let attention = poot_graph_ir::ops::attention_live(
             &b,
-            q,
-            poot_graph_ir::ops::AttentionKeys::Single(k),
-            v,
-            hq / hkv,
-            0.25,
-            mask,
-            None,
+            poot_graph_ir::ops::MaskedAttention {
+                q,
+                keys: poot_graph_ir::ops::AttentionKeys::Single(k),
+                v,
+                mask,
+                n_rep: hq / hkv,
+                scale: 0.25,
+                attn_logit_softcap: None,
+                sinks: None,
+            },
             len,
         )
         .unwrap();
@@ -3375,7 +3441,7 @@ fn paged_attention_graph(map: ReadMap, live: bool) -> (poot_graph_ir::Graph, [Va
         )
     } else {
         poot_graph_ir::Outputs::new(
-            attention_masked_softcap(&b, q, k, v, hq / hkv, 0.25, mask, None).unwrap(),
+            masked_attention(&b, MaskedAttention::new(q, k, v, hq / hkv, 0.25, mask)).unwrap(),
         )
     };
     (
@@ -3498,9 +3564,21 @@ fn live_attention_graph(split: bool, validated: bool) -> poot_graph_ir::Graph {
                 .unwrap(),
         )
     };
-    let live =
-        poot_graph_ir::ops::attention_live(&b, q, keys, v, hq / hkv, 0.25, mask, Some(30.0), len)
-            .expect("the live composite builds");
+    let live = poot_graph_ir::ops::attention_live(
+        &b,
+        poot_graph_ir::ops::MaskedAttention {
+            q,
+            keys,
+            v,
+            mask,
+            n_rep: hq / hkv,
+            scale: 0.25,
+            attn_logit_softcap: Some(30.0),
+            sinks: None,
+        },
+        len,
+    )
+    .expect("the live composite builds");
     let outputs = if validated {
         poot_graph_ir::Outputs::new(live.out).with_witness(
             poot_graph_ir::ValidationId(1),
@@ -3571,7 +3649,7 @@ fn the_guarded_live_composite_matches_as_a_live_attention() {
 /// matcher; the row's near miss matches instead.
 #[test]
 fn live_near_misses_decline_with_a_reason() {
-    use poot_graph_ir::{BinOp as B, Scalar};
+    use poot_graph_ir::{ElementwiseBinOp as B, Scalar};
     let mut cases: Vec<(&str, poot_graph_ir::Graph, AttentionDecline)> = Vec::new();
 
     let base = live_attention_graph(false, true);
@@ -3618,10 +3696,10 @@ fn live_near_misses_decline_with_a_reason() {
     let off_by_one = mutated(&off_by_one, |draft| {
         for eqn in draft.eqns_mut().iter_mut() {
             if matches!(eqn.op, OpKind::Binary(B::Add))
-                && matches!(eqn.inputs.first(), Some(Operand::Value(id)) if iotas.contains(id))
-                && matches!(eqn.inputs.get(1), Some(Operand::Lit(Scalar::I32(1))))
+                && matches!(eqn.inputs.first(), Some(Atom::Value(id)) if iotas.contains(id))
+                && matches!(eqn.inputs.get(1), Some(Atom::Lit(Scalar::I32(1))))
             {
-                eqn.inputs[1] = Operand::Lit(Scalar::I32(2));
+                eqn.inputs[1] = Atom::Lit(Scalar::I32(2));
                 changed += 1;
             }
         }
@@ -3665,12 +3743,12 @@ fn live_near_misses_decline_with_a_reason() {
                 op: OpKind::Reshape {
                     shape: vec![2, 1, 1, 1],
                 },
-                inputs: vec![Operand::Value(other)],
+                inputs: vec![Atom::Value(other)],
                 out: view,
                 layer: None,
             },
         );
-        draft.eqns_mut()[rows + 1].inputs[0] = Operand::Value(view);
+        draft.eqns_mut()[rows + 1].inputs[0] = Atom::Value(view);
     });
     cases.push((
         "K/V select by another length",
@@ -3682,7 +3760,7 @@ fn live_near_misses_decline_with_a_reason() {
     let wrong_bound = mutated(&live_attention_graph(false, true), |draft| {
         for eqn in draft.eqns_mut().iter_mut() {
             if matches!(eqn.op, OpKind::Binary(B::GeU)) {
-                eqn.inputs[1] = Operand::Lit(Scalar::I32(7));
+                eqn.inputs[1] = Atom::Lit(Scalar::I32(7));
             }
         }
     });
@@ -3718,7 +3796,7 @@ fn canonicalize_preserves_unproved_spellings_and_removes_identity() {
         let x = b.constant("x", TensorType::f32(vec![1, 4, 8])).unwrap();
         let w = b.constant("w", TensorType::f32(vec![8, 5])).unwrap();
         let scaled = b
-            .binary_scalar(BinOp::Mul, x, poot_graph_ir::Scalar::F32(scale))
+            .binary_scalar(ElementwiseBinOp::Mul, x, poot_graph_ir::Scalar::F32(scale))
             .unwrap();
         let output = b.matmul(scaled, w).unwrap();
         let graph = b.finish(output).unwrap();
@@ -3727,7 +3805,7 @@ fn canonicalize_preserves_unproved_spellings_and_removes_identity() {
         assert!(matches!(root.op, OpKind::MatMul { .. }));
         assert_eq!(root.out, graph.result());
         if scale == 1.0 {
-            assert!(matches!(root.inputs[0], Operand::Value(id) if id == x.id()));
+            assert!(matches!(root.inputs[0], Atom::Value(id) if id == x.id()));
             assert!(declines.is_empty());
         } else {
             assert_eq!(
@@ -3750,8 +3828,8 @@ fn canonicalize_preserves_unproved_spellings_and_removes_identity() {
     let b = Builder::for_tests();
     let e = b.constant("e", TensorType::f32(vec![3, 4])).unwrap();
     let denom = b.constant("denom", TensorType::f32(vec![3, 1])).unwrap();
-    let recip = b.unary(UnOp::Recip, denom).unwrap();
-    let mul = b.binary(BinOp::Mul, e, recip).unwrap();
+    let recip = b.unary(ElementwiseUnOp::Recip, denom).unwrap();
+    let mul = b.binary(ElementwiseBinOp::Mul, e, recip).unwrap();
     let graph = b.finish(mul).unwrap();
     let (canonical, declines) = canonicalize_with_declines(&graph).unwrap();
     assert_eq!(
@@ -3787,15 +3865,18 @@ fn card536a_scale_as_a_runtime_value_declines() {
     let scale = b.constant("scale", TensorType::f32(vec![1])).unwrap();
     let kt = b.transpose(k, vec![0, 1, 3, 2]).unwrap();
     let qk = b.matmul(q, kt).unwrap();
-    let scores = b.binary(BinOp::Mul, scale, qk).unwrap();
-    let scores = b.binary(BinOp::Add, scores, mask).unwrap();
+    let scores = b.binary(ElementwiseBinOp::Mul, scale, qk).unwrap();
+    let scores = b.binary(ElementwiseBinOp::Add, scores, mask).unwrap();
     let last = b.aval(scores).unwrap().rank() - 1;
     let m = b.reduce(RedOp::Max, scores, last, true).unwrap();
     let e = b
-        .unary(UnOp::Exp, b.binary(BinOp::Sub, scores, m).unwrap())
+        .unary(
+            ElementwiseUnOp::Exp,
+            b.binary(ElementwiseBinOp::Sub, scores, m).unwrap(),
+        )
         .unwrap();
     let denom = b.reduce(RedOp::Sum, e, last, true).unwrap();
-    let p = b.binary(BinOp::Div, e, denom).unwrap();
+    let p = b.binary(ElementwiseBinOp::Div, e, denom).unwrap();
     let graph_out = b.matmul(p, v).unwrap();
     let graph = b.finish(graph_out).unwrap();
 
@@ -3856,7 +3937,7 @@ fn a_traced_bias_linear_is_primitive_and_fuses_into_one_contraction_epilogue() {
     assert!(
         matches!(
             epilogues[0].inputs.as_slice(),
-            [Operand::Value(a), Operand::Value(b), Operand::Value(c)]
+            [Atom::Value(a), Atom::Value(b), Atom::Value(c)]
                 if [*a, *b, *c] == [x.id(), w.id(), bias.id()]
         ),
         "ContractionEpilogue reads (activation, weight, bias): {:?}",
@@ -3962,8 +4043,8 @@ fn contraction_epilogue_near_misses_stay_unfused() {
     let residual = b.constant("residual", TensorType::f32(vec![m, n])).unwrap();
     let out = b
         .binary(
-            BinOp::Add,
-            b.binary(BinOp::Add, head, bias).unwrap(),
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
             residual,
         )
         .unwrap();
@@ -3977,7 +4058,11 @@ fn contraction_epilogue_near_misses_stay_unfused() {
     let b = Builder::for_tests();
     let (head, bias) = linear(&b);
     let out = b
-        .binary(BinOp::Mul, b.binary(BinOp::Add, head, bias).unwrap(), head)
+        .binary(
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
+            head,
+        )
         .unwrap();
     let two_consumers = b.finish(out).unwrap();
     // A reducing consumer.
@@ -3989,7 +4074,7 @@ fn contraction_epilogue_near_misses_stay_unfused() {
     let b = Builder::for_tests();
     let (head, _) = linear(&b);
     let wide = b.constant("wide", TensorType::f32(vec![2, m, n])).unwrap();
-    let out = b.binary(BinOp::Add, head, wide).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, head, wide).unwrap();
     let shape_changing = b.finish(out).unwrap();
     // The head is the graph output, so a step beyond it cannot absorb it.
     let b = Builder::for_tests();
@@ -4026,7 +4111,7 @@ fn a_single_use_bias_broadcast_folds_into_the_epilogue_leaf() {
     let bias = b.constant("bias", TensorType::f32(vec![n])).unwrap();
     let expanded = b.broadcast(bias, vec![m, n]).unwrap();
     let out = b
-        .binary(BinOp::Add, b.matmul(x, w).unwrap(), expanded)
+        .binary(ElementwiseBinOp::Add, b.matmul(x, w).unwrap(), expanded)
         .unwrap();
     let traced = b.finish(out).unwrap();
     let fused = fuse_contraction_epilogues(&traced, |_, _| true).unwrap();
@@ -4041,7 +4126,7 @@ fn a_single_use_bias_broadcast_folds_into_the_epilogue_leaf() {
     assert!(
         matches!(
             epilogues[0].inputs.as_slice(),
-            [Operand::Value(a), Operand::Value(bw), Operand::Value(leaf)]
+            [Atom::Value(a), Atom::Value(bw), Atom::Value(leaf)]
                 if [*a, *bw, *leaf] == [x.id(), w.id(), bias.id()]
         ),
         "the leaf is the [N] bias: {:?}",
@@ -4057,8 +4142,8 @@ fn a_single_use_bias_broadcast_folds_into_the_epilogue_leaf() {
     let expanded = b.broadcast(bias, vec![m, n]).unwrap();
     let out = b
         .binary(
-            BinOp::Mul,
-            b.binary(BinOp::Add, b.matmul(x, w).unwrap(), expanded)
+            ElementwiseBinOp::Mul,
+            b.binary(ElementwiseBinOp::Add, b.matmul(x, w).unwrap(), expanded)
                 .unwrap(),
             expanded,
         )

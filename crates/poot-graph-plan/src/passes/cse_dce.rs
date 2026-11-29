@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 
 use poot_graph_ir::graph::ComputedConst;
 
-use super::{EditError, Eqn, Graph, HashMap, OpKind, Operand, Storage, ValueId, with_eqns};
+use super::{Atom, EditError, Eqn, Graph, HashMap, OpKind, Storage, ValueId, with_eqns};
 use poot_graph_ir::ValueTable;
 
 /// Common-subexpression elimination: collapse structurally identical eqns (same op + same operands)
@@ -36,18 +36,18 @@ pub fn cse(g: &Graph) -> Result<Graph, EditError> {
     }
     // The structural key of an eqn: its op (parameters included) and its resolved operands, compared and
     // hashed field by field, with float literals and scales by bit pattern. Never a formatted text.
-    let mut seen: HashMap<(OpKind, Vec<Operand>), ValueId> = HashMap::new();
+    let mut seen: HashMap<(OpKind, Vec<Atom>), ValueId> = HashMap::new();
     let mut eqns: Vec<Eqn> = Vec::with_capacity(g.eqns().len());
 
-    let resolve = |o: &Operand, remap: &HashMap<ValueId, ValueId>| -> Operand {
+    let resolve = |o: &Atom, remap: &HashMap<ValueId, ValueId>| -> Atom {
         match o {
-            Operand::Value(v) => Operand::Value(remap.get(v).copied().unwrap_or(*v)),
-            Operand::Lit(s) => Operand::Lit(*s),
+            Atom::Value(v) => Atom::Value(remap.get(v).copied().unwrap_or(*v)),
+            Atom::Lit(s) => Atom::Lit(*s),
         }
     };
 
     for eqn in g.eqns() {
-        let inputs: Vec<Operand> = eqn.inputs.iter().map(|o| resolve(o, &remap)).collect();
+        let inputs: Vec<Atom> = eqn.inputs.iter().map(|o| resolve(o, &remap)).collect();
         match seen.entry((eqn.op.clone(), inputs)) {
             Entry::Occupied(canon) => {
                 remap.insert(eqn.out, *canon.get());
@@ -103,7 +103,7 @@ pub(crate) fn dce_with_roots(g: &Graph, extra_roots: &[ValueId]) -> Result<Graph
     for eqn in g.eqns().iter().rev() {
         if live[eqn.out] {
             for o in &eqn.inputs {
-                if let Operand::Value(v) = o {
+                if let Atom::Value(v) = o {
                     live[*v] = true;
                 }
             }
@@ -112,8 +112,7 @@ pub(crate) fn dce_with_roots(g: &Graph, extra_roots: &[ValueId]) -> Result<Graph
     // A live multi-output region keeps every projection of its side outputs (POOT-1456): its kernel writes them
     // all, so each needs the buffer its projection names. A projection reads only the region, already live.
     for eqn in g.eqns() {
-        if let (OpKind::SideOutput { .. }, [Operand::Value(region)]) =
-            (&eqn.op, eqn.inputs.as_slice())
+        if let (OpKind::SideOutput { .. }, [Atom::Value(region)]) = (&eqn.op, eqn.inputs.as_slice())
             && live[*region]
         {
             live[eqn.out] = true;

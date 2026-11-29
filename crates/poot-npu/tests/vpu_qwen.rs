@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, NoSync};
 use poot_executor_parity::{Fixture, fixture_weights, staged_on};
-use poot_graph_ir::{BinOp, Builder, Slot, TensorType, Traced, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Slot, TensorType, Traced};
 use poot_tensor::DType;
 
 use vpu_common::{constant, npu, store, x_step};
@@ -65,9 +65,9 @@ fn mlp_fragment() -> Fixture {
     let down_w = b.constant("down", f16(&[HIDDEN, INTER])).unwrap();
     let gate = linear(&b, x, gate_w);
     let up = linear(&b, x, up_w);
-    let hidden = b.binary(BinOp::Mul, gate, up).unwrap();
+    let hidden = b.binary(ElementwiseBinOp::Mul, gate, up).unwrap();
     let down = linear(&b, hidden, down_w);
-    let out = b.binary(BinOp::Add, down, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, down, x).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         weight("gate", &[INTER, HIDDEN], 1, 0.05),
@@ -105,7 +105,8 @@ fn attention_fragment() -> Fixture {
             .unwrap();
         let bias = b.constant(&format!("{name}_b"), f16(&[1, width])).unwrap();
         let bias = b.broadcast(bias, vec![TOKENS, width]).unwrap();
-        b.binary(BinOp::Add, linear(&b, x, w), bias).unwrap()
+        b.binary(ElementwiseBinOp::Add, linear(&b, x, w), bias)
+            .unwrap()
     };
     let q = project("q", q_width);
     let k = project("k", kv_width);
@@ -132,8 +133,8 @@ fn attention_fragment() -> Fixture {
     let scores = b.matmul(q, kt).unwrap();
     let scale = b.constant("scale", f16(&[1, 1, 1, 1])).unwrap();
     let scale = b.broadcast(scale, vec![1, HEADS, TOKENS, TOKENS]).unwrap();
-    let scores = b.binary(BinOp::Mul, scores, scale).unwrap();
-    let weights = b.unary(UnOp::Exp, scores).unwrap();
+    let scores = b.binary(ElementwiseBinOp::Mul, scores, scale).unwrap();
+    let weights = b.unary(ElementwiseUnOp::Exp, scores).unwrap();
     let mixed = b.matmul(weights, v).unwrap();
     let mixed = b.transpose(mixed, vec![0, 2, 1, 3]).unwrap();
     let mixed = b.reshape(mixed, vec![TOKENS, q_width]).unwrap();

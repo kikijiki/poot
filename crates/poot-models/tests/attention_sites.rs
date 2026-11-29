@@ -12,7 +12,7 @@
 //! sink variant of the fused op.
 use std::collections::{HashMap, HashSet};
 
-use poot_graph_ir::{BinOp, Graph, MaskOperand, OpKind, Operand, UnOp};
+use poot_graph_ir::{Atom, ElementwiseBinOp, ElementwiseUnOp, Graph, MaskOperand, OpKind};
 use poot_graph_plan::{AttentionDecline, FusionDeclineReason, compile};
 use poot_models::registry::Registry;
 
@@ -26,17 +26,17 @@ use corpus::corpus;
 /// The contractions of `g` whose left operand is `Div(Exp(..), ..)`.
 fn roots(g: &Graph) -> usize {
     let producers: HashMap<_, _> = g.eqns().iter().map(|e| (e.out, e)).collect();
-    let producer = |operand: Option<&Operand>| match operand {
-        Some(Operand::Value(value)) => producers.get(value).copied(),
+    let producer = |operand: Option<&Atom>| match operand {
+        Some(Atom::Value(value)) => producers.get(value).copied(),
         _ => None,
     };
     g.eqns()
         .iter()
         .filter(|e| matches!(e.op, OpKind::MatMul { .. }))
         .filter_map(|e| producer(e.inputs.first()))
-        .filter(|div| matches!(div.op, OpKind::Binary(BinOp::Div)))
+        .filter(|div| matches!(div.op, OpKind::Binary(ElementwiseBinOp::Div)))
         .filter_map(|div| producer(div.inputs.first()))
-        .filter(|numerator| matches!(numerator.op, OpKind::Unary(UnOp::Exp)))
+        .filter(|numerator| matches!(numerator.op, OpKind::Unary(ElementwiseUnOp::Exp)))
         .count()
 }
 

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use poot_kernel_ir::Body;
-use poot_wgpu_runtime::{Context, KernelBuffer};
+use poot_wgpu_runtime::{KernelBuffer, WgpuContext};
 
 /// `<manifest dir>/<rel>`, leaked to `&'static str` to match the call-site type these tests need
 /// (`concat!(env!(...), ..)`'s old return type); test binaries exit after the process runs, so the leak is
@@ -189,7 +189,7 @@ fn kernel_attribute_is_discovered_by_pootc() {
     let kernel = poot_codegen::kernel_handle(&body, &artifact).unwrap();
 
     let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+    let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
     let a = [1.0f32, 2.0, 3.0, 4.0, 5.0];

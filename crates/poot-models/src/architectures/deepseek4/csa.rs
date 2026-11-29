@@ -13,7 +13,7 @@
 //! zero is common). That can keep more than `index_topk` windows, unlike an exact top-k.
 
 use poot_graph_ir::ops::MASK_HIDDEN;
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_weights::{DsaRole, WeightId, WeightMap, WeightRole};
 
 use super::config::{DeepseekV4Config, LayerKind};
@@ -74,11 +74,11 @@ pub(super) fn overlap_pool(
         |x: Traced, i: usize| Ok::<_, TraceError>(b.slice(x, 3, i * entry, (i + 1) * entry)?);
     // Window 0's predecessor: zero keys and a dropped gate, shaped like one window's Ca half.
     let zero = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.slice(half(kv, 0)?, 1, 0, 1)?,
         Scalar::F32(0.0),
     )?;
-    let dropped = b.binary_scalar(BinOp::Add, zero, Scalar::F32(MASK_HIDDEN))?;
+    let dropped = b.binary_scalar(ElementwiseBinOp::Add, zero, Scalar::F32(MASK_HIDDEN))?;
     let previous = |x: Traced, pad: Traced| {
         if windows > 1 {
             Ok::<_, TraceError>(b.concat(1, &[pad, b.slice(half(x, 0)?, 1, 0, windows - 1)?])?)
@@ -100,13 +100,13 @@ fn select_top_k(
     readable: Traced,
     topk: usize,
 ) -> Result<Traced, TraceError> {
-    let keep = keep_top_k_mask(b, b.binary(BinOp::Add, scores, readable)?, topk)?;
+    let keep = keep_top_k_mask(b, b.binary(ElementwiseBinOp::Add, scores, readable)?, topk)?;
     let dropped = b.binary_scalar(
-        BinOp::Mul,
-        b.binary_scalar(BinOp::Sub, keep, Scalar::F32(1.0))?,
+        ElementwiseBinOp::Mul,
+        b.binary_scalar(ElementwiseBinOp::Sub, keep, Scalar::F32(1.0))?,
         Scalar::F32(-MASK_HIDDEN),
     )?;
-    Ok(b.binary(BinOp::Add, readable, dropped)?)
+    Ok(b.binary(ElementwiseBinOp::Add, readable, dropped)?)
 }
 
 /// A CSA layer's compressed attention inputs: its overlapping-window entries and, per query token,
@@ -178,12 +178,12 @@ pub(super) fn compressed(
     let keys_per_head = ops::repeat_kv(b, index_keys, ix.heads)?;
     let dots = b.matmul(q, b.transpose(keys_per_head, vec![0, 1, 3, 2])?)?;
     let scored = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         ops::relu(b, dots)?,
         Scalar::F32((ix.head_dim as f32).powf(-0.5)),
     )?;
     let head_weights = b.binary_scalar(
-        BinOp::Mul,
+        ElementwiseBinOp::Mul,
         b.reshape(
             b.transpose(linear(b, normed, &indexer.weights, None)?, vec![0, 2, 1])?,
             vec![r, ix.heads, t, 1],
@@ -192,7 +192,7 @@ pub(super) fn compressed(
     )?;
     let scores = b.reduce(
         RedOp::Sum,
-        b.binary(BinOp::Mul, scored, head_weights)?,
+        b.binary(ElementwiseBinOp::Mul, scored, head_weights)?,
         1,
         true,
     )?;

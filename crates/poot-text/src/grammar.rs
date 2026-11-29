@@ -20,6 +20,103 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Why GBNF source is refused ([`Grammar::parse`]). Offsets count characters from the start of the source.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum GrammarError {
+    /// More rules and elements than one request may hold.
+    #[error("grammar exceeds the size budget")]
+    Budget,
+    /// No rule named `root`.
+    #[error("grammar has no `root` rule")]
+    NoRoot,
+    /// A rule is referenced and never defined.
+    #[error("rule `{rule}` is referenced but never defined")]
+    Undefined {
+        /// The rule's name.
+        rule: String,
+    },
+    /// A rule is defined twice.
+    #[error("rule `{rule}` is defined more than once")]
+    Redefined {
+        /// The rule's name.
+        rule: String,
+    },
+    /// A rule does not start with a name.
+    #[error("expected a rule name at offset {offset}")]
+    ExpectedName {
+        /// Where the name was expected.
+        offset: usize,
+    },
+    /// A required token is not there.
+    #[error("expected `{token}` at offset {offset}")]
+    Expected {
+        /// The token.
+        token: &'static str,
+        /// Where it was expected.
+        offset: usize,
+    },
+    /// A repetition bound is not a number.
+    #[error("expected a number at offset {offset}")]
+    ExpectedNumber {
+        /// Where the number was expected.
+        offset: usize,
+    },
+    /// A repetition bound does not fit `usize`.
+    #[error("repetition count out of range")]
+    RepeatOverflow,
+    /// A repetition whose maximum is below its minimum.
+    #[error("repetition {{{min},{max}}} has max < min")]
+    RepeatInverted {
+        /// The lower bound.
+        min: usize,
+        /// The upper bound.
+        max: usize,
+    },
+    /// A repetition's first bound is followed by neither a comma nor a closing brace.
+    #[error("expected `,` or `}}` in repetition, got {found:?} at offset {offset}")]
+    RepeatSeparator {
+        /// The character there, `None` at the end of the source.
+        found: Option<char>,
+        /// Where it is.
+        offset: usize,
+    },
+    /// A repetition bound past the cap.
+    #[error("repetition bound exceeds {max}")]
+    RepeatBound {
+        /// The cap.
+        max: usize,
+    },
+    /// Groups nested past the cap.
+    #[error("grammar nesting exceeds {max}")]
+    Nesting {
+        /// The cap.
+        max: usize,
+    },
+    /// A character no term starts with.
+    #[error("unexpected {found:?} at offset {offset} in grammar")]
+    Unexpected {
+        /// The character there, `None` at the end of the source.
+        found: Option<char>,
+        /// Where it is.
+        offset: usize,
+    },
+    /// A string literal with no closing quote.
+    #[error("unterminated string literal")]
+    UnterminatedString,
+    /// A character class with no closing bracket.
+    #[error("unterminated character class")]
+    UnterminatedClass,
+    /// A character class that names no character.
+    #[error("empty character class")]
+    EmptyClass,
+    /// A backslash at the end of the source.
+    #[error("dangling escape")]
+    DanglingEscape,
+    /// A hexadecimal escape with too few hex digits.
+    #[error("bad hex escape")]
+    BadHexEscape,
+}
+
 /// One element of a rule's flat encoding. A rule is a `Vec<Element>`: alternatives are separated by `Alt` and
 /// the whole rule ends with `End`. `Char` is a terminal (a class of code points); `Ref` is a nonterminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +149,9 @@ type Pos = (usize, usize);
 type Stack = Vec<Pos>;
 
 impl Grammar {
-    /// Parse GBNF source into a compiled grammar. Returns a human-readable error string on a syntax error, an
-    /// undefined rule reference, or a missing `root` rule.
-    pub fn parse(src: &str) -> Result<Grammar, String> {
+    /// Parse GBNF source into a compiled grammar, or the [`GrammarError`] that refuses it: a syntax error, an
+    /// undefined rule reference, a missing `root` rule or a grammar past a size bound.
+    pub fn parse(src: &str) -> Result<Grammar, GrammarError> {
         Parser::new(src).parse()
     }
 
@@ -238,11 +335,8 @@ impl Parser {
     }
 
     /// Charge `n` against the element/rule budget; error (rather than allocate) once it is exhausted.
-    fn charge(&mut self, n: usize) -> Result<(), String> {
-        self.budget = self
-            .budget
-            .checked_sub(n)
-            .ok_or_else(|| "grammar exceeds the size budget".to_string())?;
+    fn charge(&mut self, n: usize) -> Result<(), GrammarError> {
+        self.budget = self.budget.checked_sub(n).ok_or(GrammarError::Budget)?;
         Ok(())
     }
 
@@ -279,7 +373,7 @@ impl Parser {
     }
 
     /// Get (or reserve) the rule index for a name; forward references reserve an empty rule to fill later.
-    fn rule_id(&mut self, name: &str) -> Result<usize, String> {
+    fn rule_id(&mut self, name: &str) -> Result<usize, GrammarError> {
         if let Some(&id) = self.names.get(name) {
             Ok(id)
         } else {
@@ -292,14 +386,14 @@ impl Parser {
     }
 
     /// Reserve a fresh anonymous rule (for a desugared group / repetition) and return its index.
-    fn alloc_rule(&mut self) -> Result<usize, String> {
+    fn alloc_rule(&mut self) -> Result<usize, GrammarError> {
         self.charge(1)?;
         let id = self.rules.len();
         self.rules.push(Vec::new());
         Ok(id)
     }
 
-    fn parse(mut self) -> Result<Grammar, String> {
+    fn parse(mut self) -> Result<Grammar, GrammarError> {
         loop {
             self.skip_ws();
             if self.peek().is_none() {
@@ -307,14 +401,11 @@ impl Parser {
             }
             self.parse_rule()?;
         }
-        let root = *self
-            .names
-            .get("root")
-            .ok_or_else(|| "grammar has no `root` rule".to_string())?;
+        let root = *self.names.get("root").ok_or(GrammarError::NoRoot)?;
         // every referenced/defined rule must be non-empty (an empty rule = referenced but never defined).
         for (name, &id) in &self.names {
             if self.rules[id].is_empty() {
-                return Err(format!("rule `{name}` is referenced but never defined"));
+                return Err(GrammarError::Undefined { rule: name.clone() });
             }
         }
         Ok(Grammar {
@@ -323,7 +414,7 @@ impl Parser {
         })
     }
 
-    fn parse_name(&mut self) -> Result<String, String> {
+    fn parse_name(&mut self) -> Result<String, GrammarError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -333,12 +424,12 @@ impl Parser {
             }
         }
         if self.pos == start {
-            return Err(format!("expected a rule name at offset {}", self.pos));
+            return Err(GrammarError::ExpectedName { offset: self.pos });
         }
         Ok(self.src[start..self.pos].iter().collect())
     }
 
-    fn parse_rule(&mut self) -> Result<(), String> {
+    fn parse_rule(&mut self) -> Result<(), GrammarError> {
         let name = self.parse_name()?;
         self.skip_ws();
         // accept `::=` (GBNF) - be lenient and also accept `=`.
@@ -352,23 +443,26 @@ impl Parser {
         elems.push(Element::End);
         // fill the (possibly forward-declared) rule; reject a duplicate definition.
         if !self.rules[id].is_empty() {
-            return Err(format!("rule `{name}` is defined more than once"));
+            return Err(GrammarError::Redefined { rule: name });
         }
         self.set_rule(id, elems)?;
         Ok(())
     }
 
-    fn expect_str(&mut self, s: &str) -> Result<(), String> {
+    fn expect_str(&mut self, s: &'static str) -> Result<(), GrammarError> {
         for want in s.chars() {
             if self.bump() != Some(want) {
-                return Err(format!("expected `{s}` at offset {}", self.pos));
+                return Err(GrammarError::Expected {
+                    token: s,
+                    offset: self.pos,
+                });
             }
         }
         Ok(())
     }
 
     /// Parse `seq ( "|" seq )*` into a flat element list with `Alt` between alternatives (no trailing End).
-    fn parse_alternates(&mut self) -> Result<Vec<Element>, String> {
+    fn parse_alternates(&mut self) -> Result<Vec<Element>, GrammarError> {
         let mut out = self.parse_sequence()?;
         loop {
             self.skip_ws();
@@ -386,7 +480,7 @@ impl Parser {
 
     /// Parse a sequence of terms until `|`, `)`, or end-of-input. An empty sequence is legal (an empty
     /// alternative, e.g. the tail of `x?`).
-    fn parse_sequence(&mut self) -> Result<Vec<Element>, String> {
+    fn parse_sequence(&mut self) -> Result<Vec<Element>, GrammarError> {
         let mut out = Vec::new();
         loop {
             self.skip_ws();
@@ -432,7 +526,7 @@ impl Parser {
     }
 
     /// Parse one atom plus an optional `* + ?` postfix, returning its element sequence.
-    fn parse_term(&mut self) -> Result<Vec<Element>, String> {
+    fn parse_term(&mut self) -> Result<Vec<Element>, GrammarError> {
         let atom = self.parse_atom()?;
         self.skip_postfix_ws();
         match self.peek() {
@@ -458,7 +552,7 @@ impl Parser {
 
     /// Parse a bounded-repetition suffix `{m}`, `{m,}`, or `{m,n}` (llama.cpp GBNF). Returns `(min, max)`
     /// where `max` is `None` for the open-ended `{m,}`.
-    fn parse_repeat_bounds(&mut self) -> Result<(usize, Option<usize>), String> {
+    fn parse_repeat_bounds(&mut self) -> Result<(usize, Option<usize>), GrammarError> {
         self.pos += 1; // consume '{'
         let min = self.parse_uint()?;
         let max = match self.peek() {
@@ -474,45 +568,45 @@ impl Parser {
                 } else {
                     let n = self.parse_uint()?;
                     if self.bump() != Some('}') {
-                        return Err(format!(
-                            "expected `}}` in repetition at offset {}",
-                            self.pos
-                        ));
+                        return Err(GrammarError::Expected {
+                            token: "}",
+                            offset: self.pos,
+                        });
                     }
                     if n < min {
-                        return Err(format!("repetition {{{min},{n}}} has max < min"));
+                        return Err(GrammarError::RepeatInverted { min, max: n });
                     }
                     Some(n) // {m,n}
                 }
             }
-            other => {
-                return Err(format!(
-                    "expected `,` or `}}` in repetition, got {other:?} at offset {}",
-                    self.pos
-                ));
+            found => {
+                return Err(GrammarError::RepeatSeparator {
+                    found,
+                    offset: self.pos,
+                });
             }
         };
         // bound the desugaring so a huge {0,1000000} cannot explode the rule table.
         const MAX_REPEAT: usize = 1024;
         if min > MAX_REPEAT || max.is_some_and(|n| n > MAX_REPEAT) {
-            return Err(format!("repetition bound exceeds {MAX_REPEAT}"));
+            return Err(GrammarError::RepeatBound { max: MAX_REPEAT });
         }
         Ok((min, max))
     }
 
-    fn parse_uint(&mut self) -> Result<usize, String> {
+    fn parse_uint(&mut self) -> Result<usize, GrammarError> {
         let start = self.pos;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.pos += 1;
         }
         if self.pos == start {
-            return Err(format!("expected a number at offset {}", self.pos));
+            return Err(GrammarError::ExpectedNumber { offset: self.pos });
         }
         self.src[start..self.pos]
             .iter()
             .collect::<String>()
             .parse()
-            .map_err(|_| "repetition count out of range".to_string())
+            .map_err(|_| GrammarError::RepeatOverflow)
     }
 
     /// Whitespace between an atom and its postfix must not cross into the next line's rule; we only skip
@@ -528,14 +622,14 @@ impl Parser {
     }
 
     /// Assign `elems` to rule `id`, charging its size against the budget.
-    fn set_rule(&mut self, id: usize, elems: Vec<Element>) -> Result<(), String> {
+    fn set_rule(&mut self, id: usize, elems: Vec<Element>) -> Result<(), GrammarError> {
         self.charge(elems.len())?;
         self.rules[id] = elems;
         Ok(())
     }
 
     /// `R ::= atom R | ` (zero or more).
-    fn make_star(&mut self, atom: Vec<Element>) -> Result<usize, String> {
+    fn make_star(&mut self, atom: Vec<Element>) -> Result<usize, GrammarError> {
         let id = self.alloc_rule()?;
         let mut elems = atom;
         elems.push(Element::Ref(id));
@@ -546,7 +640,7 @@ impl Parser {
     }
 
     /// `R ::= atom R | atom` (one or more).
-    fn make_plus(&mut self, atom: Vec<Element>) -> Result<usize, String> {
+    fn make_plus(&mut self, atom: Vec<Element>) -> Result<usize, GrammarError> {
         let id = self.alloc_rule()?;
         let mut elems = atom.clone();
         elems.push(Element::Ref(id));
@@ -558,7 +652,7 @@ impl Parser {
     }
 
     /// `R ::= atom | ` (optional).
-    fn make_opt(&mut self, atom: Vec<Element>) -> Result<usize, String> {
+    fn make_opt(&mut self, atom: Vec<Element>) -> Result<usize, GrammarError> {
         let id = self.alloc_rule()?;
         let mut elems = atom;
         elems.push(Element::Alt); // empty second alternative
@@ -574,7 +668,7 @@ impl Parser {
         atom: Vec<Element>,
         min: usize,
         max: Option<usize>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, GrammarError> {
         // charge the min inline copies up front so a huge `atom{min}` errors before it is materialized.
         self.charge(min.saturating_mul(atom.len()))?;
         let tail: Option<usize> = match max {
@@ -598,7 +692,7 @@ impl Parser {
     }
 
     /// A rule matching between 0 and `k` copies of `atom`: `R_k ::= atom R_{k-1} | ` (empty), `R_0 ::= ` (empty).
-    fn opt_upto(&mut self, atom: Vec<Element>, k: usize) -> Result<usize, String> {
+    fn opt_upto(&mut self, atom: Vec<Element>, k: usize) -> Result<usize, GrammarError> {
         if k == 0 {
             let id = self.alloc_rule()?;
             self.set_rule(id, vec![Element::End])?; // a single empty alternative
@@ -615,7 +709,7 @@ impl Parser {
     }
 
     /// Parse a single atom: a string literal, a char class, a group, or a rule reference.
-    fn parse_atom(&mut self) -> Result<Vec<Element>, String> {
+    fn parse_atom(&mut self) -> Result<Vec<Element>, GrammarError> {
         self.skip_ws();
         match self.peek() {
             Some('"') => self.parse_string(),
@@ -633,13 +727,16 @@ impl Parser {
                 // bound group nesting so a deeply-nested `((((...))))` cannot overflow the native stack.
                 self.depth += 1;
                 if self.depth > MAX_DEPTH {
-                    return Err(format!("grammar nesting exceeds {MAX_DEPTH}"));
+                    return Err(GrammarError::Nesting { max: MAX_DEPTH });
                 }
                 self.pos += 1;
                 let inner = self.parse_alternates()?;
                 self.skip_ws();
                 if self.bump() != Some(')') {
-                    return Err(format!("expected `)` at offset {}", self.pos));
+                    return Err(GrammarError::Expected {
+                        token: ")",
+                        offset: self.pos,
+                    });
                 }
                 self.depth -= 1;
                 let id = self.alloc_rule()?;
@@ -653,20 +750,20 @@ impl Parser {
                 let id = self.rule_id(&name)?;
                 Ok(vec![Element::Ref(id)])
             }
-            other => Err(format!(
-                "unexpected {:?} at offset {} in grammar",
-                other, self.pos
-            )),
+            found => Err(GrammarError::Unexpected {
+                found,
+                offset: self.pos,
+            }),
         }
     }
 
     /// Parse a `"..."` literal into a sequence of single-char terminals.
-    fn parse_string(&mut self) -> Result<Vec<Element>, String> {
+    fn parse_string(&mut self) -> Result<Vec<Element>, GrammarError> {
         self.pos += 1; // opening quote
         let mut out = Vec::new();
         loop {
             match self.bump() {
-                None => return Err("unterminated string literal".to_string()),
+                None => return Err(GrammarError::UnterminatedString),
                 Some('"') => break,
                 Some('\\') => {
                     let c = self.parse_escape()?;
@@ -685,7 +782,7 @@ impl Parser {
     }
 
     /// Parse a `[...]` character class into one terminal element.
-    fn parse_class(&mut self) -> Result<Element, String> {
+    fn parse_class(&mut self) -> Result<Element, GrammarError> {
         self.pos += 1; // opening bracket
         let negated = if self.peek() == Some('^') {
             self.pos += 1;
@@ -696,7 +793,7 @@ impl Parser {
         let mut ranges = Vec::new();
         loop {
             match self.peek() {
-                None => return Err("unterminated character class".to_string()),
+                None => return Err(GrammarError::UnterminatedClass),
                 Some(']') => {
                     self.pos += 1;
                     break;
@@ -715,23 +812,23 @@ impl Parser {
             }
         }
         if ranges.is_empty() {
-            return Err("empty character class".to_string());
+            return Err(GrammarError::EmptyClass);
         }
         Ok(Element::Char { ranges, negated })
     }
 
-    fn parse_class_char(&mut self) -> Result<u32, String> {
+    fn parse_class_char(&mut self) -> Result<u32, GrammarError> {
         match self.bump() {
-            None => Err("unterminated character class".to_string()),
+            None => Err(GrammarError::UnterminatedClass),
             Some('\\') => self.parse_escape(),
             Some(c) => Ok(c as u32),
         }
     }
 
     /// Parse the character after a backslash (in a string or class).
-    fn parse_escape(&mut self) -> Result<u32, String> {
+    fn parse_escape(&mut self) -> Result<u32, GrammarError> {
         match self.bump() {
-            None => Err("dangling escape".to_string()),
+            None => Err(GrammarError::DanglingEscape),
             Some('n') => Ok('\n' as u32),
             Some('r') => Ok('\r' as u32),
             Some('t') => Ok('\t' as u32),
@@ -749,13 +846,13 @@ impl Parser {
         }
     }
 
-    fn parse_hex(&mut self, n: usize) -> Result<u32, String> {
+    fn parse_hex(&mut self, n: usize) -> Result<u32, GrammarError> {
         let mut v = 0u32;
         for _ in 0..n {
             let d = self
                 .bump()
                 .and_then(|c| c.to_digit(16))
-                .ok_or_else(|| "bad hex escape".to_string())?;
+                .ok_or(GrammarError::BadHexEscape)?;
             v = v * 16 + d;
         }
         Ok(v)

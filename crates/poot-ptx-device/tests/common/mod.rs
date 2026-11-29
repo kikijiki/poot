@@ -411,8 +411,8 @@ impl Device for PtxDeviceProxy<'_> {
     fn begin(&mut self) -> Result<(), Self::Error> {
         self.0.begin()
     }
-    fn dispatch(&mut self, d: poot_executor::Dispatch<'_, Self>) -> Result<(), Self::Error> {
-        self.0.dispatch(poot_executor::Dispatch {
+    fn dispatch(&mut self, d: poot_executor::DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
+        self.0.dispatch(poot_executor::DeviceDispatch {
             kernel: d.kernel,
             // SAFETY: the wrapper's `Buffer` and `Kernel` are `PtxDevice`'s own associated types, so
             // `Arg<'_, Self>` and `Arg<'_, PtxDevice>` are the same type and the slice keeps its layout and

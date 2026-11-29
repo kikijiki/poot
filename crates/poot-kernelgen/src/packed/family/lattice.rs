@@ -2,12 +2,12 @@
 //!
 //! The cells are one constant table ([`VALUE_TABLE`]) of `u32` words, `32 / width` cells to a word. A
 //! one-lane lattice indexes its cells by the code. A multi-lane lattice reads the word of the code's
-//! point and then the lane's cell inside it; the lane is the descriptor's [`LaneMap`] of `i`, an
+//! point and then the lane's cell inside it; the lane is the descriptor's [`LatticeLaneMap`] of `i`, an
 //! emission-time constant when the run the element belongs to fixes it. The cell's bits become a number through the table's encoding;
 //! a sign rule flips the sign bit of the float by the lane's bit of the group's sign pattern.
 
 use poot_kernel_ir::{BinOp, ConstantTableDecl, Local, Rvalue, Ty};
-use poot_quant::families::lattice::{LaneMap, Lattice, SignRule};
+use poot_quant::families::lattice::{Lattice, LatticeLaneMap, SignRule};
 use poot_quant::format::{FieldEncoding, OperandRole};
 
 use super::Position;
@@ -144,7 +144,7 @@ pub(super) fn emit_run_lanes(
 /// (a digit that does not move the lane contributes nothing and is not emitted; a stride of one is the digit
 /// itself), and the segment `index` falls in is selected ([`emit_piecewise`]). A lane that cycles is `index %
 /// lanes`.
-fn emit_lane(e: &mut Emit, lane_map: LaneMap, index: Local) -> Local {
+fn emit_lane(e: &mut Emit, lane_map: LatticeLaneMap, index: Local) -> Local {
     emit_piecewise(e, lane_map.segments, index, |e, segment, relative| {
         let mut lane: Option<Local> = None;
         let mut remaining = relative;

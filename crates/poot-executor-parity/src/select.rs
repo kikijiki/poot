@@ -11,7 +11,7 @@ use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Executor;
 use poot_graph_ir::op::FusedOp;
-use poot_graph_ir::{Builder, IndexRange, OpKind, Slot, TensorType, Traced, UnOp};
+use poot_graph_ir::{Builder, ElementwiseUnOp, IndexRange, OpKind, Slot, TensorType, Traced};
 use poot_graph_plan::Target;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -144,8 +144,11 @@ fn float_select(name: &'static str, fused: bool) -> Fixture {
             // `Neg(Neg(x))` flips the sign bit twice: the identity on bits, and enough pointwise neighbours
             // for `fuse` to put the select inside one float region.
             if fused {
-                b.unary(UnOp::Neg, b.unary(UnOp::Neg, selected).unwrap())
-                    .unwrap()
+                b.unary(
+                    ElementwiseUnOp::Neg,
+                    b.unary(ElementwiseUnOp::Neg, selected).unwrap(),
+                )
+                .unwrap()
             } else {
                 selected
             }

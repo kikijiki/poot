@@ -6,7 +6,7 @@
 
 use poot_graph_ir::op::ContractionHead;
 use poot_graph_ir::test_support::packed_graphs::packed_linear;
-use poot_graph_ir::{BinOp, Builder, Graph, MatmulPrecision, OpKind, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, MatmulPrecision, OpKind, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Program, Target, compile};
 use poot_kernelgen::{ContractionSpec, KernelRequest, PackedContraction, PackedRows, Schedule};
 use poot_quant::PackedWeight;
@@ -54,7 +54,7 @@ fn packed_biased_residual(m: usize) -> Graph {
     let bias = b.constant("bias", TensorType::f32(vec![N])).unwrap();
     let residual = b.constant("residual", TensorType::f32(vec![m, N])).unwrap();
     let linear = packed_linear(&b, x, "layer", descriptor, None, Some(bias)).unwrap();
-    let out = b.binary(BinOp::Add, linear, residual).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, linear, residual).unwrap();
     b.finish(out).unwrap()
 }
 
@@ -124,7 +124,7 @@ fn attention_scores_v_plus_bias() -> Graph {
         .unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![D])).unwrap();
     let out = b
-        .binary(BinOp::Add, b.matmul(scores, v).unwrap(), bias)
+        .binary(ElementwiseBinOp::Add, b.matmul(scores, v).unwrap(), bias)
         .unwrap();
     b.finish(out).unwrap()
 }

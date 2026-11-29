@@ -6,7 +6,19 @@ sidebar_position: 12
 
 # Tensor parallelism
 
-`--placement tensor:ORD,ORD,...` asks for one tensor-parallel rank per GPU ordinal, on the `ptx` backend only; a group on another backend is refused at startup. `--placement pipeline:ORD,ORD,...` splits the layers across GPUs instead. No environment variable selects either.
+`--placement tensor:ORD,ORD,...` asks for one tensor-parallel rank per GPU ordinal. `--placement pipeline:ORD,ORD,...` splits the layers across GPUs instead. No environment variable selects either.
+
+## Which backends can group
+
+A backend runs a group only if its devices can copy values to one another and order each other's work. Today only `ptx` devices report that capability. A group on `wgpu`, `rocm` or `vulkan` is refused at startup, naming the missing peer copy, before any GPU opens. The ROCm backend drives the first GPU only. With `--backend auto`, a group opens on `ptx`.
+
+## Adapters
+
+A tensor group serves no LoRA adapter: a request naming one is refused.
+
+## Timing
+
+With `--device-timing`, each GPU of a group measures its own stages. The step's device time is the sum over all stages. GPU clocks are not comparable, so a group reports no span across them. This counts every GPU's work, including work that ran at the same time on different GPUs.
 
 ## What a rank holds
 

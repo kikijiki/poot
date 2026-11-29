@@ -11,12 +11,14 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use poot_executor::{
-    Collectives, Coordinator, CoordinatorError, Device, DeviceTime, Dispatch, Engine, ExecError,
-    ExecutableId, Executor, NativeCounters, NoSync, StepInputs, SupportBound,
+    Collectives, Coordinator, CoordinatorError, DetailedTiming, Device, DeviceDispatch,
+    DeviceGroup, DeviceTime, DispatchDeviceTime, Engine, ExecError, ExecutableId, Executor,
+    MeasuredDeviceTime, NativeCounters, NoSync, StepInputs, SupportBound, TimingOptions,
 };
-use poot_graph_ir::{BinOp, Builder, Graph, Slot, SlotKey, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
     staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
@@ -75,6 +77,13 @@ struct World {
     fail_abort: Cell<bool>,
     /// The device whose `synchronize` fails with an error `classify_fault` names a kernel assert.
     fault_sync_on: Cell<Option<usize>>,
+    /// The device whose next `replay` fails.
+    fail_replay_on: Cell<Option<usize>>,
+    /// The device whose `synchronize` fails with an error that is no kernel assert: nothing proves
+    /// what it was handed has finished.
+    lost: Cell<Option<usize>>,
+    /// Whether the devices measure their own time: [`dispatch_time`] per dispatch.
+    timed: Cell<bool>,
     /// Directed routes the fake refuses to open.
     refused_routes: RefCell<Vec<(usize, usize)>>,
     /// Free memory every device reports; `None` is a device that cannot say.
@@ -198,7 +207,15 @@ struct FakeDevice {
     graphs: u64,
     launches: u64,
     events: u64,
+    /// Dispatches replayed since the step began: what a timed device measured.
+    replayed: usize,
     memory: poot_runtime_common::MemoryCounters,
+}
+
+/// What a timed fake device measures for the `ordinal`th dispatch of a step on `device`: distinct per
+/// device and per position, so a stage that takes another stage's window sums to another figure.
+fn dispatch_time(device: usize, ordinal: usize) -> Duration {
+    Duration::from_micros((1000 * (device as u64 + 1)) + ordinal as u64)
 }
 
 fn target() -> Target {
@@ -299,7 +316,7 @@ impl Device for FakeDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, d: Dispatch<'_, Self>) -> Result<(), Injected> {
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Injected> {
         self.open
             .as_mut()
             .expect("a dispatch inside a recording")
@@ -340,11 +357,21 @@ impl Device for FakeDevice {
         if self.index == 0 {
             self.world.epoch.set(self.world.epoch.get() + 1);
         }
+        self.replayed = 0;
         Ok(())
     }
 
     fn replay(&mut self, recording: &Rc<Recording>) -> Result<(), Injected> {
+        if self.world.fail_replay_on.get() == Some(self.index) {
+            self.world.fail_replay_on.set(None);
+            return Err(Injected(self.index, "replay"));
+        }
         self.world.drain_all(self.index);
+        self.replayed += recording
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Recorded::Dispatch { .. }))
+            .count();
         self.launches += 1;
         let mut seams = Vec::new();
         for op in &recording.ops {
@@ -410,6 +437,9 @@ impl Device for FakeDevice {
         if self.world.fault_sync_on.get() == Some(self.index) {
             return Err(Injected(self.index, "synchronize"));
         }
+        if self.world.lost.get() == Some(self.index) {
+            return Err(Injected(self.index, "wait"));
+        }
         Ok(())
     }
 
@@ -418,7 +448,20 @@ impl Device for FakeDevice {
     }
 
     fn device_time(&self) -> DeviceTime {
-        DeviceTime::Unknown
+        if !self.world.timed.get() {
+            return DeviceTime::Unknown;
+        }
+        let dispatches: Vec<DispatchDeviceTime> = (0..self.replayed)
+            .map(|index| DispatchDeviceTime {
+                index,
+                duration: dispatch_time(self.index, index),
+            })
+            .collect();
+        DeviceTime::Measured(MeasuredDeviceTime {
+            sum_of_dispatch_durations: Some(dispatches.iter().map(|d| d.duration).sum()),
+            device_span: Some(Duration::from_secs(1)),
+            dispatches,
+        })
     }
 
     fn abort(&mut self) -> Result<(), Injected> {
@@ -526,6 +569,7 @@ fn device(world: &Rc<World>, index: usize) -> FakeDevice {
         graphs: 0,
         launches: 0,
         events: 0,
+        replayed: 0,
         memory: poot_runtime_common::MemoryCounters::new(),
     }
 }
@@ -540,7 +584,7 @@ fn layered() -> (Graph, Arc<WeightStore>, Arc<WeightMap>) {
     let mut state = Vec::new();
     for layer in 0..LAYERS {
         let _scope = b.layer_scope(layer);
-        let scaled = b.binary(BinOp::Mul, hidden, w).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
         let k_in = b
             .state_input(
                 &format!("k{layer}"),
@@ -548,8 +592,8 @@ fn layered() -> (Graph, Arc<WeightStore>, Arc<WeightMap>) {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let k_out = b.binary(BinOp::Add, k_in, scaled).unwrap();
-        hidden = b.binary(BinOp::Add, scaled, k_out).unwrap();
+        let k_out = b.binary(ElementwiseBinOp::Add, k_in, scaled).unwrap();
+        hidden = b.binary(ElementwiseBinOp::Add, scaled, k_out).unwrap();
         state.push((k_in, k_out));
     }
     let g = b
@@ -588,6 +632,7 @@ fn targets(devices: usize) -> TargetSet {
             .collect(),
     )
     .unwrap()
+    .with_peer_copies()
 }
 
 /// The layered graph cut after layers 0 and 1, stage `i` on `devices[i]`.
@@ -675,11 +720,22 @@ fn reference(world: &Rc<World>) -> Rig<Engine<FakeDevice>> {
 }
 
 fn coordinated(world: &Rc<World>, devices: &[u32]) -> Rig<Coordinator<FakeDevice>> {
+    coordinated_with(world, devices, TimingOptions::CountersOnly)
+}
+
+fn coordinated_with(
+    world: &Rc<World>,
+    devices: &[u32],
+    timing: TimingOptions,
+) -> Rig<Coordinator<FakeDevice>> {
     let (g, store, map) = layered();
-    let mut exec = Coordinator::new(vec![
-        (DeviceId(0), device(world, 0)),
-        (DeviceId(1), device(world, 1)),
-    ])
+    let mut exec = Coordinator::with_timing(
+        vec![
+            (DeviceId(0), device(world, 0)),
+            (DeviceId(1), device(world, 1)),
+        ],
+        timing,
+    )
     .unwrap();
     let exe = exec.load_weights(store, map).unwrap();
     let entry = exec.add_entry(exe, &pipeline(&g, devices)).unwrap();
@@ -1152,7 +1208,10 @@ fn sixteen_unchanged_steps_are_one_recording_session_per_device() {
     assert_eq!(by_device(1).launches, 16);
     assert!(by_device(0).dispatches > 0 && by_device(1).dispatches > 0);
     assert_eq!(by_device(0).transfers + by_device(1).transfers, 32);
-    assert_eq!(counters.steps, 16);
+    assert_eq!(
+        rig.exec.stats().timing.cumulative(rig.entry.raw()).steps,
+        16
+    );
 }
 
 /// Unloading after a failed step proves every device finished before any is released: the buffers and
@@ -1369,7 +1428,7 @@ fn a_rank_that_binds_the_whole_weight_is_refused_by_name() {
         panic!("expected a load refusal, got {error:?}");
     };
     assert!(
-        matches!(**load, poot_executor::LoadError::WeightShape { .. }),
+        matches!(**load, poot_executor::DeviceLoadError::WeightShape { .. }),
         "{error:?}"
     );
 }
@@ -1450,4 +1509,293 @@ fn a_fault_on_one_rank_requires_a_reset_on_every_rank() {
         .reset_state(rig.exe, poot_executor::StateScope::All)
         .expect("a complete reset clears every rank");
     run(&mut rig, 0);
+}
+
+/// One step of the `[0, 1, 0]` pipeline in which rank 1's replay fails: rank 0's first stage, with
+/// its peer copy into rank 1's buffer, is already submitted. The log holds that step alone.
+fn fail_the_second_ranks_replay(world: &Rc<World>) -> Rig<Coordinator<FakeDevice>> {
+    let mut rig = coordinated(world, &[0, 1, 0]);
+    run(&mut rig, 0);
+    world.clear();
+    world.fail_replay_on.set(Some(1));
+    let values = inputs_for(1);
+    let shape = [4usize];
+    let mut inputs = StepInputs::new();
+    step_inputs(&values, &shape, &mut inputs);
+    let error = match rig.exec.step(rig.exe, rig.entry, &inputs, &mut NoSync) {
+        Err(error) => error,
+        Ok(_) => panic!("the injected replay failure must fail the step"),
+    };
+    assert!(matches!(error, ExecError::Device(_)), "got {error:?}");
+    rig
+}
+
+fn first_position(ops: &[Op], wanted: impl Fn(&Op) -> bool) -> usize {
+    ops.iter()
+        .position(wanted)
+        .unwrap_or_else(|| panic!("no such operation in {ops:?}"))
+}
+
+/// A step that fails part way through its enqueue returns only after every rank has finished what it
+/// was handed: rank 0's submitted stage may still be writing rank 1's buffer. A rank whose abort
+/// failed too takes no more work, and is waited for all the same.
+///
+/// Mutations: remove the `quiesce_all` from `Coordinator::enqueue_step`; or restore the poison check
+/// in `Engine::quiesce` (the poisoned rank 1 is then never waited for). Each goes red.
+#[test]
+fn a_failed_second_rank_replay_waits_for_both_ranks_before_it_returns() {
+    for abort_fails in [false, true] {
+        let world = Rc::new(World::new());
+        world.fail_abort.set(abort_fails);
+        let _rig = fail_the_second_ranks_replay(&world);
+        let ops = world.ops();
+        let submitted = first_position(&ops, |op| matches!(op, Op::Replay(0, _)));
+        for rank in [0, 1] {
+            assert!(
+                ops[submitted..].contains(&Op::Synchronize(rank)),
+                "abort fails: {abort_fails}; rank {rank} was not waited for after the submitted \
+                 stage: {ops:?}"
+            );
+        }
+        world.fail_abort.set(false);
+    }
+}
+
+/// SC-002: dropping a coordinator after a failed second-rank replay waits for both ranks before it
+/// frees any buffer or event, either of which the other rank's recording may address.
+///
+/// Mutation: remove the `quiesce` loop from `Coordinator`'s `Drop`; buffers are freed with no wait
+/// and this goes red.
+#[test]
+fn dropping_after_a_failed_second_rank_replay_waits_for_both_ranks_before_freeing() {
+    let world = Rc::new(World::new());
+    let rig = fail_the_second_ranks_replay(&world);
+    world.clear();
+    drop(rig);
+    let ops = world.ops();
+    let freed = first_position(&ops, |op| {
+        matches!(op, Op::FreeBuffer(_) | Op::FreeEvent(_))
+    });
+    for rank in [0, 1] {
+        assert!(
+            ops[..freed].contains(&Op::Synchronize(rank)),
+            "rank {rank} was not waited for before the first release: {ops:?}"
+        );
+    }
+}
+
+/// A device that cannot prove it finished may still write into a peer's buffer, so a dropped
+/// coordinator frees nothing: it leaks its devices, buffers and events instead.
+///
+/// Mutation: drop the two `mem::forget` calls from `Coordinator`'s `Drop`; the fields free
+/// themselves and this goes red.
+#[test]
+fn dropping_with_a_device_that_cannot_be_waited_for_frees_nothing() {
+    let world = Rc::new(World::new());
+    let mut rig = coordinated(&world, &[0, 1, 0]);
+    run(&mut rig, 0);
+    world.clear();
+    world.lost.set(Some(1));
+    drop(rig);
+    let ops = world.ops();
+    assert_eq!(
+        world.count(|op| matches!(op, Op::FreeBuffer(_) | Op::FreeEvent(_))),
+        0,
+        "{ops:?}"
+    );
+    for rank in [0, 1] {
+        assert!(ops.contains(&Op::Synchronize(rank)), "{ops:?}");
+    }
+}
+
+/// SC-003: a multi-device step publishes its timing: the host-wall partition, and each stage's device
+/// time on the device that ran it. Each device numbers its own dispatches, so a stage takes the
+/// window of its device's measurement that its place in that device's replay order gives it. The
+/// step's device time is the stages' sum and has no span, since two devices' clocks do not compare.
+///
+/// Mutations: skip `timer.record` in `Coordinator::record_step` (no step is published); window every
+/// stage from its device's first dispatch (rank 0's second stage takes the first stage's figures).
+/// Each goes red.
+#[test]
+fn a_multi_device_step_publishes_each_stages_time_on_its_own_device() {
+    let world = Rc::new(World::new());
+    world.timed.set(true);
+    let mut rig = coordinated_with(
+        &world,
+        &[0, 1, 0],
+        TimingOptions::Detailed(DetailedTiming::every_step(8, 1024, 1)),
+    );
+    let mark = rig.exec.stats().timing.mark();
+    world.clear();
+    let values = inputs_for(0);
+    let shape = [4usize];
+    let mut inputs = StepInputs::new();
+    step_inputs(&values, &shape, &mut inputs);
+    let reported = rig
+        .exec
+        .step(rig.exe, rig.entry, &inputs, &mut NoSync)
+        .expect("the step runs")
+        .device_time();
+
+    // What each stage measured, from the dispatches the log says each replay ran.
+    let mut next = [0usize; 2];
+    let mut stages = Vec::new();
+    for op in world.ops() {
+        if let Op::Replay(rank, seams) = op {
+            let count = seams.iter().filter(|&seam| *seam == Seam::Dispatch).count();
+            let time: Duration = (next[rank]..next[rank] + count)
+                .map(|ordinal| dispatch_time(rank, ordinal))
+                .sum();
+            next[rank] += count;
+            stages.push((rank as u32, count, time));
+        }
+    }
+    assert_eq!(stages.len(), 3);
+    let total: Duration = stages.iter().map(|&(.., time)| time).sum();
+    let dispatches: usize = stages.iter().map(|&(_, count, _)| count).sum();
+
+    let entry = rig.entry.raw();
+    let report = poot_profile::Report::window(&rig.exec.stats().timing, &mark, &[entry]);
+    assert_eq!(report.steps, 1, "the step is published");
+    assert!(report.host.wall > Duration::ZERO);
+    let published: Vec<_> = report
+        .stages
+        .iter()
+        .map(|(&key, bucket)| (key, bucket.steps, bucket.device))
+        .collect();
+    let expected: Vec<_> = stages
+        .iter()
+        .zip(0u32..)
+        .map(|(&(device, _, time), stage)| ((entry, stage, device), 1, Some(time)))
+        .collect();
+    assert_eq!(published, expected);
+    assert_eq!(report.device.sum_of_dispatch_durations, Some(total));
+    assert_eq!(report.device.device_span, None);
+    assert_eq!(
+        report
+            .buckets
+            .values()
+            .map(|b| b.dispatch_count)
+            .sum::<u64>(),
+        dispatches as u64
+    );
+    assert!(
+        !report.buckets.contains_key("unknown"),
+        "every dispatch names its equation: {:?}",
+        report.buckets
+    );
+    let DeviceTime::Measured(reported) = reported else {
+        panic!("every device measured the step");
+    };
+    assert_eq!(reported.sum_of_dispatch_durations, Some(total));
+    assert_eq!(reported.device_span, None);
+    let indices: Vec<usize> = reported.dispatches.iter().map(|d| d.index).collect();
+    assert_eq!(indices, (0..dispatches).collect::<Vec<_>>());
+}
+
+/// The launch cost of a step is counted: per step, one launch per stage, the event records and waits
+/// that order its transfers (each transfer's producer and readiness events, recorded once and waited
+/// for once), and the host time of the step.
+///
+/// Mutation: stop counting a `wait_event` in `Coordinator::submit`; the waits no longer match the
+/// records.
+#[test]
+fn a_step_counts_its_launches_event_operations_and_host_time() {
+    let world = Rc::new(World::new());
+    let mut rig = coordinated(&world, &[0, 1, 0]);
+    run(&mut rig, 0);
+    let before = rig.exec.counters();
+    let mark = rig.exec.stats().timing.mark();
+    world.clear();
+    const STEPS: u64 = 4;
+    for step in 1..=STEPS {
+        run(&mut rig, step as usize);
+    }
+    let after = rig.exec.counters();
+    // The steps and their host time are the timing snapshot's, exact with counters-only timing.
+    let report = poot_profile::Report::window(&rig.exec.stats().timing, &mark, &[rig.entry.raw()]);
+    let delta = |figure: fn(&poot_executor::DeviceCounters) -> u64| -> u64 {
+        after
+            .devices
+            .iter()
+            .zip(&before.devices)
+            .map(|(now, then)| figure(now) - figure(then))
+            .sum()
+    };
+    assert_eq!(report.steps, STEPS);
+    assert_eq!(delta(|d| d.launches), 3 * STEPS);
+    let logged = |wanted: fn(&Op) -> bool| world.count(wanted) as u64;
+    let records = logged(|op| matches!(op, Op::Record(..)));
+    let waits = logged(|op| matches!(op, Op::Wait(..)));
+    assert_eq!(delta(|d| d.event_records), records);
+    assert_eq!(delta(|d| d.event_waits), waits);
+    assert_eq!(records, 2 * delta(|d| d.transfers));
+    assert_eq!(waits, records);
+    assert!(report.host.wall > Duration::ZERO);
+    assert!(report.host.wall >= report.host.encode + report.host.wait);
+}
+
+/// A kernel fault is raised by a wait that completed, so a coordinator dropped over a device that
+/// reports one frees everything a healthy drop frees: a fault never leaks the group.
+///
+/// Mutation: drop the `Err(ExecError::Fault { .. })` arm of `Coordinator`'s `Drop`; the fault reads
+/// as an unproven wait and nothing is freed.
+#[test]
+fn dropping_with_a_faulted_device_frees_what_a_healthy_drop_frees() {
+    let freed = |faulted: Option<usize>| {
+        let world = Rc::new(World::new());
+        let mut rig = coordinated(&world, &[0, 1, 0]);
+        run(&mut rig, 0);
+        world.clear();
+        world.fault_sync_on.set(faulted);
+        drop(rig);
+        (
+            world.count(|op| matches!(op, Op::FreeBuffer(_))),
+            world.count(|op| matches!(op, Op::FreeEvent(_))),
+        )
+    };
+    let healthy = freed(None);
+    assert!(healthy.0 > 0 && healthy.1 > 0, "{healthy:?}");
+    for rank in [0, 1] {
+        assert_eq!(freed(Some(rank)), healthy, "a fault on rank {rank}");
+    }
+}
+
+/// A step waits for every rank even when the first rank's completion fails, with a kernel fault or
+/// with a wait that proves nothing: no rank is left in flight behind the step's error.
+///
+/// Mutation: `break` out of the loop in `Coordinator::complete_step` after the first failing rank;
+/// rank 1 is never waited for.
+#[test]
+fn a_step_waits_for_every_rank_when_the_first_ranks_completion_fails() {
+    for fault in [true, false] {
+        let world = Rc::new(World::new());
+        let mut rig = coordinated(&world, &[0, 1, 0]);
+        run(&mut rig, 0);
+        world.clear();
+        if fault {
+            world.fault_sync_on.set(Some(0));
+        } else {
+            world.lost.set(Some(0));
+        }
+        let values = inputs_for(1);
+        let shape = [4usize];
+        let mut inputs = StepInputs::new();
+        step_inputs(&values, &shape, &mut inputs);
+        let error = match rig.exec.step(rig.exe, rig.entry, &inputs, &mut NoSync) {
+            Err(error) => error,
+            Ok(_) => panic!("rank 0's completion must fail the step"),
+        };
+        assert_eq!(
+            matches!(error, ExecError::Fault { .. }),
+            fault,
+            "got {error:?}"
+        );
+        let ops = world.ops();
+        let first = first_position(&ops, |op| *op == Op::Synchronize(0));
+        assert!(
+            ops[first..].contains(&Op::Synchronize(1)),
+            "fault: {fault}; rank 1 was not waited for after rank 0 failed: {ops:?}"
+        );
+    }
 }

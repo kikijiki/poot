@@ -10,8 +10,8 @@
 //!
 //! # Kernel contract
 //!
-//! An executor records with [`Context::build_cached_dispatch`] and replays with
-//! [`Context::submit_cached`]; this is the one dispatch path. It takes a [`CompiledKernel`] (card 608),
+//! An executor records with [`WgpuContext::build_cached_dispatch`] and replays with
+//! [`WgpuContext::submit_cached`]; this is the one dispatch path. It takes a [`CompiledKernel`] (card 608),
 //! not raw SPIR-V bytes: a valid SPIR-V module following the binding ABI above, whose every access to data binding `i` stays
 //! below the element count this crate writes at `lengths[i]`, is exactly what the type's `unsafe`
 //! constructor requires. wgpu's SPIR-V passthrough validates neither on its own, so an arbitrary byte
@@ -45,7 +45,7 @@
 //!
 //! Every dispatch checks the bound buffers' count and native element kind against
 //! [`CompiledKernel::args`] before doing anything else (SC-002), returning
-//! [`RuntimeError::KernelArgs`] on a mismatch.
+//! [`WgpuError::KernelArgs`] on a mismatch.
 
 #![expect(unsafe_code, reason = "wgpu-hal interop and raw buffer views")]
 
@@ -57,10 +57,10 @@ mod timestamps;
 
 use crate::context::counters::Counter;
 use crate::pipeline::{CachedPipeline, DeviceTimingAccumulator, PendingDeviceTiming, PendingFault};
-pub use buffer::{Binding, DeviceBuffer};
+pub use buffer::{WgpuBuffer, WgpuKernelArg};
 #[cfg(any(test, feature = "test-support"))]
 pub use context::KernelBuffer;
-pub use error::RuntimeError;
+pub use error::WgpuError;
 pub use pipeline::{CachedDispatch, DeviceTimingResult};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -72,11 +72,11 @@ use std::collections::HashMap;
 /// all (this crate's own dispatch/init/readback code, in the same module tree, still reaches them).
 ///
 /// ```compile_fail,E0616
-/// fn read(ctx: &poot_wgpu_runtime::Context) -> &wgpu::Device {
+/// fn read(ctx: &poot_wgpu_runtime::WgpuContext) -> &wgpu::Device {
 ///     &ctx.device
 /// }
 /// ```
-pub struct Context {
+pub struct WgpuContext {
     /// What the device-lost callback and the bounded waits report; see [`DeviceHealth`].
     health: std::sync::Arc<DeviceHealth>,
     /// How long a wait for the device may take before it counts as hung.
@@ -88,8 +88,8 @@ pub struct Context {
     /// Whether the device has `TIMESTAMP_QUERY` (per-dispatch device time). Without it, the Card 552
     /// typed device-timing path collects nothing (FR-005).
     timestamps: bool,
-    /// Card 552: whether this context was built with [`Context::new_with_device_timing`] (review
-    /// F1: read by [`Context::submit_encoded`], the one submit path, not a second method).
+    /// Card 552: whether this context was built with [`WgpuContext::new_with_device_timing`] (review
+    /// F1: read by [`WgpuContext::submit_encoded`], the one submit path, not a second method).
     device_timing: Cell<bool>,
     /// Card 552: the declared bound on concurrently un-drained [`PendingDeviceTiming`]
     /// resources; `0` means unbounded (never drains early for capacity). Set once at construction.
@@ -99,11 +99,11 @@ pub struct Context {
     /// next registered chunk's dispatches start at within the step's recording.
     drained_device_timing: RefCell<DeviceTimingAccumulator>,
     next_dispatch_index: Cell<usize>,
-    /// Card 552: readback buffers registered by [`Context::submit_encoded`] under the typed path,
+    /// Card 552: readback buffers registered by [`WgpuContext::submit_encoded`] under the typed path,
     /// not yet drained. Each one's `map_async` is registered without its own poll, so collecting
     /// this detail adds no synchronization beyond the step's own `synchronize()` - whichever poll
     /// (an intermediate chunk boundary, an F3 capacity drain, or the final sync) happens to satisfy
-    /// it first. [`Context::discard_device_timing`] clears this (and the accumulator and index)
+    /// it first. [`WgpuContext::discard_device_timing`] clears this (and the accumulator and index)
     /// without reading it, for a step that fails before draining (review F2).
     pending_device_timing: RefCell<Vec<PendingDeviceTiming>>,
     /// Device `max_compute_workgroups_per_dimension` (queried at init, not hardcoded). Dispatch folds
@@ -117,7 +117,7 @@ pub struct Context {
     /// derived at init (Card 453 D1); see the constant's doc for the observed RADV wedge.
     effective_max_buffer_size: u64,
     /// Device `max_compute_workgroup_storage_size` (queried at init): the LDS/shared-memory budget one
-    /// dispatch may use. Card 522: feeds [`Context::device_caps`].
+    /// dispatch may use. Card 522: feeds [`WgpuContext::device_caps`].
     lds_bytes: u32,
     /// Matrix units, measured from `Adapter::cooperative_matrix_properties()` (the real
     /// `VK_KHR_cooperative_matrix` query) on a Vulkan adapter; `Unknown` on any other backend, since this
@@ -126,15 +126,15 @@ pub struct Context {
     /// codegen lowers are reported (f16 fragments); the same silicon's bf16 WMMA is the ROCm path.
     matrix_units: poot_target::Queried<poot_target::MatrixUnits>,
     /// Active compute units, probed from AMD's Vulkan shader-core properties at init (card 653); `Unknown`
-    /// where the driver exposes no such query. Feeds [`Context::device_caps`].
+    /// where the driver exposes no such query. Feeds [`WgpuContext::device_caps`].
     compute_units: poot_target::Queried<u32>,
     /// The register file, from the same AMD shader-core properties (POOT-1447); `Unknown` where the driver
-    /// exposes none. Feeds [`Context::device_caps`].
+    /// exposes none. Feeds [`WgpuContext::device_caps`].
     register_file: poot_target::Queried<poot_target::RegisterFile>,
     /// The device-local memory budget the process had when the context opened
-    /// ([`Context::vram_budget_bytes`], `VK_EXT_memory_budget`). Fixed at open: it is part of the
+    /// ([`WgpuContext::vram_budget_bytes`], `VK_EXT_memory_budget`). Fixed at open: it is part of the
     /// planner's [`poot_target::Target`] identity, which a later query must not change under a program
-    /// compiled for it. Feeds [`Context::device_caps`].
+    /// compiled for it. Feeds [`WgpuContext::device_caps`].
     memory_budget_bytes: Option<u64>,
     /// The calibration of this device's identity ([`poot_target::calibration::Calibration::of_vulkan_device`]):
     /// the display watchdog, the tiled-GEMM ceiling and the safe buffer size are observed facts about one
@@ -142,9 +142,9 @@ pub struct Context {
     calibration: poot_target::Queried<poot_target::calibration::Calibration>,
     /// Whether this device's performance figures were measured on it
     /// ([`poot_target::calibration::Calibrated::of_vulkan_device`]); a non-Vulkan adapter plans with the portable
-    /// prior. Feeds [`Context::device_caps`].
+    /// prior. Feeds [`WgpuContext::device_caps`].
     perf_calibration: poot_target::calibration::Calibrated,
-    /// The optional shader features the device was granted at open. Feeds [`Context::device_caps`].
+    /// The optional shader features the device was granted at open. Feeds [`WgpuContext::device_caps`].
     shader_features: poot_target::ShaderFeatures,
     /// G4: compute pipelines (shader module + bind-group layout + pipeline) bucketed by kernel key and
     /// matched by the exact module they were built from (card 656), built once and reused across
@@ -171,24 +171,24 @@ pub struct Context {
     /// has no intermediate router-id readback.
     readbacks: Counter,
     /// Card 375f: the subset of `readbacks` that allocated a staging buffer for the call:
-    /// [`Context::download_f32`], [`Context::read_bytes`] and [`Context::download_segments_u32`]. Card
+    /// [`WgpuContext::download_f32`], [`WgpuContext::read_bytes`] and [`WgpuContext::download_segments_u32`]. Card
     /// 547a: every one of them always allocates its own staging buffer, so this always
     /// equals `readbacks`; a session step's delta is still the number of result downloads it makes.
     /// Separate from `buffer_allocs`, which counts graph-visible allocations that the cached-decode
     /// assertions pin at zero per step.
     readback_staging_allocs: Cell<usize>,
     /// Card 547a: live/peak bytes and allocation count by role, the one memory service every runtime
-    /// now keeps (`Engine::stats().memory` reads this through [`Context::memory`] /
-    /// [`DeviceBuffer`]'s own guard, not an engine-side tally).
+    /// now keeps (`Engine::stats().memory` reads this through [`WgpuContext::memory`] /
+    /// [`WgpuBuffer`]'s own guard, not an engine-side tally).
     pub(crate) memory: poot_runtime_common::MemoryCounters,
     /// Card 552: typed, purpose-tagged native call/transfer counters (the cross-backend telemetry
-    /// contract, `poot_runtime_common::telemetry`), read through [`Context::execution_counters`].
+    /// contract, `poot_runtime_common::telemetry`), read through [`WgpuContext::execution_counters`].
     /// Independent of `pipeline_builds`/`submits`/etc above, which stay as this backend's own
     /// diagnostic gauges; this is the shape 548/549 match for their own backends.
     pub(crate) exec_counters: RefCell<poot_runtime_common::ExecutionCounters>,
     /// Card 531c: `submit_cached` makes no
     /// per-dispatch sync, so an asserting dispatch's error word is staged here instead of read back
-    /// immediately. `Context::stage_pending_faults` drains this and copies every entry into a small
+    /// immediately. `WgpuContext::stage_pending_faults` drains this and copies every entry into a small
     /// staging buffer as part of the next call that already syncs with the device (any `download_f32`/
     /// `download_segments_u32`/`read_bytes`/`flush_faults_and_wait` call). Real pending state, not a perf counter.
     pending_faults: RefCell<Vec<PendingFault>>,
@@ -199,4 +199,4 @@ mod tests;
 
 pub use context::counters::{RuntimeCounterSnapshot, RuntimeCounters};
 pub(crate) use context::transfer::DeviceHealth;
-pub use context::transfer::{ContextOptions, QueuedWork, WRITE_CHUNK_BYTES};
+pub use context::transfer::{QueuedWork, WRITE_CHUNK_BYTES, WgpuContextOptions};

@@ -14,7 +14,9 @@ use std::sync::Arc;
 use poot_kernel_ir::{Body, Ty};
 use poot_target::{AieTargetId, ArgAccess, Backend, ElementKind, TargetId};
 
-use crate::{ArgSchema, CompileError, CompiledKernel, KernelCode, KernelId, Target, compile};
+use crate::{
+    ArgSchema, CodegenError, CodegenTarget, CompiledKernel, KernelCode, KernelId, compile,
+};
 
 /// The native [`ElementKind`] a kernel buffer parameter's slice element type lowers to, or `None` for a
 /// type no runtime buffer carries. Every buffer parameter emitted for wgpu/Vulkan/ROCm/PTX dispatch is one
@@ -74,20 +76,20 @@ fn arg_schema(body: &Body) -> Box<[ArgSchema]> {
 /// A target with no byte-artifact kernel handle: an AIE core's kernel is a linked artifact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0:?} has no byte-artifact kernel handle")]
-pub struct NotAByteTarget(pub Target);
+pub struct NotAByteTarget(pub CodegenTarget);
 
 /// The backends whose kernel is an artifact the compiler's tools wrote as bytes (SPIR-V, PTX, HSACO). An AIE
 /// kernel is not one: it is a validated linked artifact, built by [`aie_kernel_handle`], so [`kernel_handle`]
 /// takes a [`CompiledArtifact`] and a byte artifact can never be presented as an AIE kernel.
-impl TryFrom<Target> for Backend {
+impl TryFrom<CodegenTarget> for Backend {
     type Error = NotAByteTarget;
 
-    fn try_from(target: Target) -> Result<Self, NotAByteTarget> {
+    fn try_from(target: CodegenTarget) -> Result<Self, NotAByteTarget> {
         match target {
-            Target::SpirvVulkan => Ok(Backend::SpirvVulkan),
-            Target::Nvptx => Ok(Backend::Nvptx),
-            Target::AmdGcn(arch) => Ok(Backend::AmdGcn(arch)),
-            Target::AieCore => Err(NotAByteTarget(target)),
+            CodegenTarget::SpirvVulkan => Ok(Backend::SpirvVulkan),
+            CodegenTarget::Nvptx => Ok(Backend::Nvptx),
+            CodegenTarget::AmdGcn(arch) => Ok(Backend::AmdGcn(arch)),
+            CodegenTarget::AieCore => Err(NotAByteTarget(target)),
         }
     }
 }
@@ -115,29 +117,29 @@ fn kernel_code(backend: Backend, bytes: &[u8]) -> KernelCode {
 }
 
 /// The reverse mapping, total and lossless: every [`Backend`] a device capability descriptor or a planned
-/// `Target` names has exactly one codegen [`Target`]. The executor engine uses this to pick which `Target`
+/// `CodegenTarget` names has exactly one codegen [`CodegenTarget`]. The executor engine uses this to pick which `CodegenTarget`
 /// to compile a program's bodies for from the device's own backend, instead of writing its own copy.
-impl From<Backend> for Target {
-    fn from(backend: Backend) -> Target {
+impl From<Backend> for CodegenTarget {
+    fn from(backend: Backend) -> CodegenTarget {
         match backend {
-            Backend::SpirvVulkan => Target::SpirvVulkan,
-            Backend::Nvptx => Target::Nvptx,
-            Backend::AmdGcn(arch) => Target::AmdGcn(arch),
+            Backend::SpirvVulkan => CodegenTarget::SpirvVulkan,
+            Backend::Nvptx => CodegenTarget::Nvptx,
+            Backend::AmdGcn(arch) => CodegenTarget::AmdGcn(arch),
         }
     }
 }
 
-/// The codegen [`Target`] of an AIE target (a closed enum, so no id is dropped): the one the planner keys an AIE
+/// The codegen [`CodegenTarget`] of an AIE target (a closed enum, so no id is dropped): the one the planner keys an AIE
 /// core's kernel digest by.
-impl From<AieTargetId> for Target {
-    fn from(target: AieTargetId) -> Target {
+impl From<AieTargetId> for CodegenTarget {
+    fn from(target: AieTargetId) -> CodegenTarget {
         match target {
-            AieTargetId::Xdna2 => Target::AieCore,
+            AieTargetId::Xdna2 => CodegenTarget::AieCore,
         }
     }
 }
 
-/// A target identity with no codegen [`Target`]: an NPU's artifacts are regions its own crate builds (an AMD
+/// A target identity with no codegen [`CodegenTarget`]: an NPU's artifacts are regions its own crate builds (an AMD
 /// core object is compiled for a region, not for a dispatch; an Intel NPU compiles a graph the vendor lowers),
 /// not a kernel `Body` per dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -146,12 +148,12 @@ impl From<AieTargetId> for Target {
 )]
 pub struct NoBodyTarget(pub TargetId);
 
-/// The codegen [`Target`] of a target identity whose dispatches are kernel bodies: a GPU backend. An NPU is
+/// The codegen [`CodegenTarget`] of a target identity whose dispatches are kernel bodies: a GPU backend. An NPU is
 /// the typed [`NoBodyTarget`].
-impl TryFrom<TargetId> for Target {
+impl TryFrom<TargetId> for CodegenTarget {
     type Error = NoBodyTarget;
 
-    fn try_from(target: TargetId) -> Result<Target, NoBodyTarget> {
+    fn try_from(target: TargetId) -> Result<CodegenTarget, NoBodyTarget> {
         match target {
             TargetId::Gpu(backend) => Ok(backend.into()),
             TargetId::Aie(_) | TargetId::Vpu(_) => Err(NoBodyTarget(target)),
@@ -213,8 +215,8 @@ pub fn compile_kernel(
     body: &Body,
     target: Backend,
     out: &Path,
-) -> Result<CompiledArtifact, CompileError> {
-    let codegen = Target::from(target);
+) -> Result<CompiledArtifact, CodegenError> {
+    let codegen = CodegenTarget::from(target);
     compile(body, codegen, out)?;
     let bytes = std::fs::read(out)?;
     Ok(CompiledArtifact::new(
@@ -384,10 +386,10 @@ mod tests {
     #[test]
     fn the_aie_core_target_is_not_a_byte_artifact_target() {
         assert_eq!(
-            Backend::try_from(Target::AieCore),
-            Err(NotAByteTarget(Target::AieCore))
+            Backend::try_from(CodegenTarget::AieCore),
+            Err(NotAByteTarget(CodegenTarget::AieCore))
         );
-        assert_eq!(Backend::try_from(Target::Nvptx), Ok(Backend::Nvptx));
+        assert_eq!(Backend::try_from(CodegenTarget::Nvptx), Ok(Backend::Nvptx));
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! bit pattern of every field is exercised.
 
 use crate::format::{
-    BlockLayout, FieldEncoding, FloatFormat, GroupMap, OperandRole, PlanarRole, ScaleEncoding,
-    Storage, WeightFormat,
+    BlockLayout, FieldEncoding, FloatFormat, GroupMap, OperandRole, OperandStorage, PlanarRole,
+    ScaleEncoding, WeightFormat,
 };
 use crate::{PackedPayload, PackedWeight, SourceRole, StoredBytes};
 
@@ -92,14 +92,14 @@ pub fn random_payload(format: WeightFormat, shape: [usize; 2], seed: u64) -> Pac
         .map(|(index, role)| {
             let seed = seed.wrapping_add(0x9e37_79b9 * (index as u64 + 1));
             let bytes = match (descriptor.storage, role) {
-                (Storage::Blocks(layout), SourceRole::Blocks) => {
+                (OperandStorage::Blocks(layout), SourceRole::Blocks) => {
                     let mut bytes = random_bytes(weight.source_bytes(role), seed);
                     for block in bytes.chunks_mut(layout.bytes) {
                         sanitize_block_factors(layout, block);
                     }
                     bytes
                 }
-                (Storage::Planar(_), SourceRole::Planar(PlanarRole::GroupIndex)) => {
+                (OperandStorage::Planar(_), SourceRole::Planar(PlanarRole::GroupIndex)) => {
                     let WeightFormat::Gptq {
                         groups: GroupMap::Indexed { groups },
                     } = format
@@ -110,7 +110,7 @@ pub fn random_payload(format: WeightFormat, shape: [usize; 2], seed: u64) -> Pac
                         .flat_map(|k| (((k * 7) % groups) as i32).to_le_bytes())
                         .collect()
                 }
-                (Storage::Planar(_), SourceRole::Planar(operand_role)) => {
+                (OperandStorage::Planar(_), SourceRole::Planar(operand_role)) => {
                     let mut bytes = random_bytes(weight.source_bytes(role), seed);
                     let operand = descriptor.planar_operand(operand_role).unwrap();
                     if let FieldEncoding::Float(float) = operand.encoding {
@@ -189,7 +189,7 @@ pub fn prescribed_scale_payload(
 }
 
 fn has_e8m0_block_scale(format: WeightFormat) -> bool {
-    matches!(format.descriptor().storage, Storage::Blocks(layout)
+    matches!(format.descriptor().storage, OperandStorage::Blocks(layout)
         if layout.field(OperandRole::Scale).is_some_and(|scale| scale.field.encoding == FieldEncoding::Float(FloatFormat::E8m0)))
 }
 
@@ -203,7 +203,7 @@ pub fn e8m0_scaled_payload(
     scale: impl Fn(usize) -> u8,
 ) -> PackedPayload {
     let base = random_payload(format, shape, seed);
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         panic!("{format:?}: not a block format");
     };
     let field = layout
@@ -236,7 +236,7 @@ pub fn e8m0_scaled_payload(
 /// block format gets the fixture with no code of its own. Deterministic, so a reference generated from it
 /// (the ggml references in `tests/data/ggml_reference/`) can be checked against it.
 pub fn every_field_blocks(format: WeightFormat) -> Vec<u8> {
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         panic!("{format:?}: not a block format");
     };
     let fields: Vec<(Vec<usize>, Vec<u32>, &crate::format::BlockField)> = layout

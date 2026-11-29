@@ -19,7 +19,8 @@ use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_quant::{PackedPayload, PackedWeight, SourceRole, StoredBytes};
 use poot_tensor::DType;
 
-use crate::LoadError;
+use crate::error::TensorFault;
+use crate::{CheckpointLoadError, tensor_fault};
 
 /// Which container a plan reads: a dense tensor that fails its checks is reported in that container's
 /// own words.
@@ -88,9 +89,13 @@ impl LoadPlan {
 
 impl TensorJob {
     /// The validated entry for this job, built from a view of its bytes.
-    fn run(&self, container: Container, files: &[StoredBytes]) -> Result<WeightEntry, LoadError> {
+    fn run(
+        &self,
+        container: Container,
+        files: &[StoredBytes],
+    ) -> Result<WeightEntry, CheckpointLoadError> {
         let bytes = files[self.file].slice(self.range.clone()).map_err(|_| {
-            LoadError::TensorOutsideFile {
+            CheckpointLoadError::TensorOutsideFile {
                 tensor: self.key.to_string(),
                 need: self.range.end,
                 have: files[self.file].len(),
@@ -100,15 +105,15 @@ impl TensorJob {
             JobKind::Dense { dtype, shape } => DenseWeight::try_new(*dtype, shape.clone(), bytes)
                 .map(WeightEntry::Dense)
                 .map_err(|error| match container {
-                    Container::Gguf => LoadError::from(error),
+                    Container::Gguf => CheckpointLoadError::from(error),
                     Container::Safetensors => {
-                        LoadError::SafeTensors(format!("{}: {error}", self.key))
+                        tensor_fault(self.key.as_str(), TensorFault::Dense(error))
                     }
                 }),
             JobKind::Packed { weight } => {
                 PackedPayload::try_new_deferred(*weight, [(SourceRole::Blocks, bytes)])
                     .map(|payload| WeightEntry::Packed(std::sync::Arc::new(payload)))
-                    .map_err(LoadError::from)
+                    .map_err(CheckpointLoadError::from)
             }
         }
     }
@@ -119,7 +124,7 @@ impl TensorJob {
 /// Entries are inserted in plan order. After the last job, each file is checked once
 /// (`StoredBytes::check_unchanged`, ADR-0103 amendment boundary 1). On failure the error of the first
 /// failing job is returned.
-pub fn build_store(plan: LoadPlan) -> Result<WeightStore, LoadError> {
+pub fn build_store(plan: LoadPlan) -> Result<WeightStore, CheckpointLoadError> {
     let LoadPlan {
         container,
         files,
@@ -168,7 +173,7 @@ mod tests {
         build_store(fits).expect("control: the job ends at the file's end");
         let past = plan_of(Container::Safetensors, 8..17, dense(DType::U8, vec![9]));
         match build_store(past) {
-            Err(LoadError::TensorOutsideFile { tensor, need, have }) => {
+            Err(CheckpointLoadError::TensorOutsideFile { tensor, need, have }) => {
                 assert_eq!((tensor.as_str(), need, have), ("w", 17, 16));
             }
             other => panic!("expected TensorOutsideFile, got {:?}", other.map(|_| ())),
@@ -185,16 +190,17 @@ mod tests {
     fn a_gguf_dense_job_of_the_wrong_byte_count_is_a_dense_weight_refusal() {
         let plan = plan_of(Container::Gguf, 0..8, dense(DType::F32, vec![4]));
         match build_store(plan) {
-            Err(LoadError::GgufDenseWeight(_)) => {}
+            Err(CheckpointLoadError::GgufDenseWeight(_)) => {}
             other => panic!("expected GgufDenseWeight, got {:?}", other.map(|_| ())),
         }
         let plan = plan_of(Container::Safetensors, 0..8, dense(DType::F32, vec![4]));
         match build_store(plan) {
-            Err(LoadError::SafeTensors(message)) => {
-                assert!(message.starts_with("w: "), "{message}")
-            }
+            Err(CheckpointLoadError::Tensor {
+                tensor,
+                reason: TensorFault::Dense(_),
+            }) => assert_eq!(tensor, "w"),
             other => panic!(
-                "expected a safetensors message, got {:?}",
+                "expected a safetensors tensor refusal, got {:?}",
                 other.map(|_| ())
             ),
         }

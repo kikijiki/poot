@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use poot_graph_ir::{
-    Builder, Graph, OpKind, Operand, Slot, Storage, TensorType, ValueId, packed_source_constants,
+    Atom, Builder, Graph, OpKind, Slot, Storage, TensorType, ValueId, packed_source_constants,
 };
 use poot_quant::format::{GroupMap, ScaleEncoding, WeightFormat};
 use poot_quant::{
@@ -414,7 +414,7 @@ fn packed_contraction(
         )
         .unwrap();
     let mut plan = b.append_plan(0).unwrap();
-    let mut operands = vec![Operand::Value(x.id())];
+    let mut operands = vec![Atom::Value(x.id())];
     let mut inputs = HashMap::from([(x.id(), Value::Host(activation))]);
     for (name, ty) in packed_source_constants("layer", descriptor) {
         let role = name.role();
@@ -425,7 +425,7 @@ fn packed_contraction(
             input.id(),
             Value::Packed(PackedComponentRef::new(Arc::clone(owner), role)),
         );
-        operands.push(Operand::Value(input.id()));
+        operands.push(Atom::Value(input.id()));
     }
     let output = plan
         .equation(
@@ -476,7 +476,7 @@ fn evaluate(graph: &Graph, inputs: &HashMap<ValueId, Value>) -> Result<Vec<u32>,
 /// A GGUF block-format payload of `shape` with deterministic pseudo-random blocks whose f16 factors are all
 /// finite (Q8_0 `d`; Q4_K `d`, `dmin`: the top exponent bit cleared).
 fn gguf_case(label: &'static str, format: WeightFormat, shape: [usize; 2]) -> Case {
-    let poot_quant::format::Storage::Blocks(layout) = format.descriptor().storage else {
+    let poot_quant::format::OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("GGUF formats are block formats")
     };
     let descriptor = PackedWeight::try_new(format, shape).unwrap();
@@ -566,7 +566,7 @@ fn dense_contraction(weight: HostTensor) -> (Graph, HashMap<ValueId, Value>) {
                 weight: weight.dtype(),
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
-            vec![Operand::Value(x.id()), Operand::Value(w.id())],
+            vec![Atom::Value(x.id()), Atom::Value(w.id())],
         )
         .expect("emit DenseContraction");
     plan.declare_result(output).expect("declare the result");
@@ -600,7 +600,7 @@ fn dense_row_gather(table: HostTensor, ids: Vec<i32>) -> (Graph, HashMap<ValueId
             OpKind::DenseRowGather {
                 source: table.dtype(),
             },
-            vec![Operand::Value(t.id()), Operand::Value(index.id())],
+            vec![Atom::Value(t.id()), Atom::Value(index.id())],
         )
         .expect("emit DenseRowGather");
     plan.declare_result(output).expect("declare the result");
@@ -974,7 +974,7 @@ fn a_grouped_dense_contraction_equals_each_groups_own_block_product() {
                 groups,
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
-            vec![Operand::Value(xs.id()), Operand::Value(w.id())],
+            vec![Atom::Value(xs.id()), Atom::Value(w.id())],
         )
         .expect("emit GroupedDenseContraction");
     plan.declare_result(output).expect("declare the result");

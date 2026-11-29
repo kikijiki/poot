@@ -15,8 +15,8 @@ use poot_graph_plan::{
     staged::StageId, staged::TargetSet,
 };
 use poot_llm::driver::{
-    BackendChoice, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions, ModelHandle,
-    PreparedSetLimits, Serving, open_executor, program_retention,
+    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, LoadOptions,
+    ModelHandle, PreparedSetLimits, Serving, open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::{StepShape, StepSpec};
@@ -150,7 +150,7 @@ fn pooled_tokens_equal_the_recorded_literals(choice: BackendChoice, backend: Dev
         .unwrap()
         .with_expert_pool(nz(POOL_ROWS))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let got = generate(&mut driver, &PROMPT, 24);
     assert_eq!(got, TOKENS, "pooled {FAMILY} on {choice:?}");
     let counters = driver.stats().residency;

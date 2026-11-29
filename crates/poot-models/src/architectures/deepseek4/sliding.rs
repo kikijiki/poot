@@ -168,15 +168,12 @@ pub(super) fn attend(
             b.concat(3, &[window, c.mask])?,
         ),
     };
-    let out = ops::attention_masked_sinks(
+    let out = ops::masked_attention(
         b,
-        local.q,
-        keys,
-        keys,
-        a.heads,
-        a.scale,
-        mask,
-        w.sinks.declare_f32(b)?,
+        ops::MaskedAttention {
+            sinks: Some(w.sinks.declare_f32(b)?),
+            ..ops::MaskedAttention::new(local.q, keys, keys, a.heads, a.scale, mask)
+        },
     )?;
     // Undo the rotation the value picked up from the key it shares.
     let out = rotate_tail(b, out, &local.rows.inverse(b)?, a.rope_dim)?;

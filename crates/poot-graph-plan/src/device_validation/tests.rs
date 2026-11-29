@@ -1,6 +1,6 @@
-use poot_graph_ir::op::{BinOp, OpKind, RedOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, OpKind, RedOp};
 use poot_graph_ir::{
-    Builder, Eqn, Operand, Scalar, Storage, TensorType, Traced, ValidationId, ValueMeta,
+    Atom, Builder, Eqn, Scalar, Storage, TensorType, Traced, ValidationId, ValueMeta,
 };
 use poot_tensor::DType;
 
@@ -10,16 +10,20 @@ const MAX: f32 = f32::MAX;
 
 /// `1 - Ge(x, -MAX) * Ge(-x, -MAX)`: one invalid flag per lane, 1 for NaN and both infinities.
 fn nonfinite_flags(b: &Builder, x: Traced) -> Traced {
-    let not_below = b.binary_scalar(BinOp::Ge, x, Scalar::F32(-MAX)).unwrap();
-    let negated = b.unary(UnOp::Neg, x).unwrap();
+    let not_below = b
+        .binary_scalar(ElementwiseBinOp::Ge, x, Scalar::F32(-MAX))
+        .unwrap();
+    let negated = b.unary(ElementwiseUnOp::Neg, x).unwrap();
     let not_above = b
-        .binary_scalar(BinOp::Ge, negated, Scalar::F32(-MAX))
+        .binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(-MAX))
         .unwrap();
-    let finite = b.binary(BinOp::Mul, not_below, not_above).unwrap();
+    let finite = b
+        .binary(ElementwiseBinOp::Mul, not_below, not_above)
+        .unwrap();
     let negative = b
-        .binary_scalar(BinOp::Mul, finite, Scalar::F32(-1.0))
+        .binary_scalar(ElementwiseBinOp::Mul, finite, Scalar::F32(-1.0))
         .unwrap();
-    b.binary_scalar(BinOp::Add, negative, Scalar::F32(1.0))
+    b.binary_scalar(ElementwiseBinOp::Add, negative, Scalar::F32(1.0))
         .unwrap()
 }
 
@@ -46,22 +50,26 @@ fn device_witness_admits_spec_recipes() {
 
     // A nonpositive selected-score sum: Ge(-sum, 0).
     let sum = b.reduce(RedOp::Sum, logits, 1, false).unwrap();
-    let negated = b.unary(UnOp::Neg, sum).unwrap();
+    let negated = b.unary(ElementwiseUnOp::Neg, sum).unwrap();
     let nonpositive = b
-        .binary_scalar(BinOp::Ge, negated, Scalar::F32(0.0))
+        .binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(0.0))
         .unwrap();
 
     // Exact I32 selector bounds for 3 experts, cast to F32 before the count is reduced.
     let raw = b
         .constant("raw", TensorType::new(vec![4], DType::I32))
         .unwrap();
-    let at_least_zero = b.binary_scalar(BinOp::Ge, raw, Scalar::I32(0)).unwrap();
-    let too_large = b.binary_scalar(BinOp::Ge, raw, Scalar::I32(3)).unwrap();
+    let at_least_zero = b
+        .binary_scalar(ElementwiseBinOp::Ge, raw, Scalar::I32(0))
+        .unwrap();
+    let too_large = b
+        .binary_scalar(ElementwiseBinOp::Ge, raw, Scalar::I32(3))
+        .unwrap();
     let flipped = b
-        .binary_scalar(BinOp::Mul, at_least_zero, Scalar::I32(-1))
+        .binary_scalar(ElementwiseBinOp::Mul, at_least_zero, Scalar::I32(-1))
         .unwrap();
     let below_zero = b
-        .binary_scalar(BinOp::Add, flipped, Scalar::I32(1))
+        .binary_scalar(ElementwiseBinOp::Add, flipped, Scalar::I32(1))
         .unwrap();
     let either = b.select(at_least_zero, too_large, below_zero).unwrap();
     let as_f32 = b.cast(either, DType::F32).unwrap();
@@ -98,7 +106,7 @@ fn device_witness_rejects_noncanonical_heads() {
     let cases: [(&str, Build, Expect); 7] = [
         (
             "exact float difference",
-            |b, h, _| b.binary(BinOp::Sub, h, h).unwrap(),
+            |b, h, _| b.binary(ElementwiseBinOp::Sub, h, h).unwrap(),
             |reason, _, h| matches!(reason, DeviceWitnessRejection::UnsupportedOp { value, .. } if *value == h),
         ),
         (
@@ -109,19 +117,24 @@ fn device_witness_rejects_noncanonical_heads() {
         (
             "fractional literal",
             |b, h, _| {
-                let flag = b.binary_scalar(BinOp::Ge, h, Scalar::F32(0.0)).unwrap();
-                b.binary_scalar(BinOp::Mul, flag, Scalar::F32(0.5)).unwrap()
+                let flag = b
+                    .binary_scalar(ElementwiseBinOp::Ge, h, Scalar::F32(0.0))
+                    .unwrap();
+                b.binary_scalar(ElementwiseBinOp::Mul, flag, Scalar::F32(0.5))
+                    .unwrap()
             },
             |reason, witness, _| matches!(reason, DeviceWitnessRejection::Literal { value, .. } if *value == witness),
         ),
         (
             "product above the bound",
             |b, h, _| {
-                let flag = b.binary_scalar(BinOp::Ge, h, Scalar::F32(0.0)).unwrap();
-                let at_bound = b
-                    .binary_scalar(BinOp::Mul, flag, Scalar::F32(16_777_216.0))
+                let flag = b
+                    .binary_scalar(ElementwiseBinOp::Ge, h, Scalar::F32(0.0))
                     .unwrap();
-                b.binary_scalar(BinOp::Mul, at_bound, Scalar::F32(2.0))
+                let at_bound = b
+                    .binary_scalar(ElementwiseBinOp::Mul, flag, Scalar::F32(16_777_216.0))
+                    .unwrap();
+                b.binary_scalar(ElementwiseBinOp::Mul, at_bound, Scalar::F32(2.0))
                     .unwrap()
             },
             |reason, witness, _| matches!(reason, DeviceWitnessRejection::Bound { value, bound } if *value == witness && *bound == 1 << 25),
@@ -132,7 +145,9 @@ fn device_witness_rejects_noncanonical_heads() {
                 let wide = b
                     .constant("wide", TensorType::f32(vec![(1 << 24) + 1]))
                     .unwrap();
-                let flag = b.binary_scalar(BinOp::Ge, wide, Scalar::F32(0.0)).unwrap();
+                let flag = b
+                    .binary_scalar(ElementwiseBinOp::Ge, wide, Scalar::F32(0.0))
+                    .unwrap();
                 b.reduce(RedOp::Sum, flag, 0, true).unwrap()
             },
             |reason, witness, _| matches!(reason, DeviceWitnessRejection::Bound { value, bound } if *value == witness && *bound == (1 << 24) + 1),
@@ -140,7 +155,9 @@ fn device_witness_rejects_noncanonical_heads() {
         (
             "narrowing cast",
             |b, h, _| {
-                let flag = b.binary_scalar(BinOp::Ge, h, Scalar::F32(0.0)).unwrap();
+                let flag = b
+                    .binary_scalar(ElementwiseBinOp::Ge, h, Scalar::F32(0.0))
+                    .unwrap();
                 let narrow = b.cast(flag, DType::BF16).unwrap();
                 b.cast(narrow, DType::F32).unwrap()
             },
@@ -149,8 +166,10 @@ fn device_witness_rejects_noncanonical_heads() {
         (
             "division",
             |b, h, _| {
-                let flag = b.binary_scalar(BinOp::Ge, h, Scalar::F32(0.0)).unwrap();
-                b.binary(BinOp::Div, flag, flag).unwrap()
+                let flag = b
+                    .binary_scalar(ElementwiseBinOp::Ge, h, Scalar::F32(0.0))
+                    .unwrap();
+                b.binary(ElementwiseBinOp::Div, flag, flag).unwrap()
             },
             |reason, witness, _| matches!(reason, DeviceWitnessRejection::UnsupportedOp { value, .. } if *value == witness),
         ),
@@ -201,14 +220,14 @@ fn device_witness_rejects_a_narrow_intermediate() {
     draft.inputs_mut().push(x);
     draft.consts_mut().push(x);
     draft.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Ge),
-        inputs: vec![Operand::Value(x), Operand::Lit(Scalar::F32(0.0))],
+        op: OpKind::Binary(ElementwiseBinOp::Ge),
+        inputs: vec![Atom::Value(x), Atom::Lit(Scalar::F32(0.0))],
         out: mid,
         layer: None,
     });
     draft.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Mul),
-        inputs: vec![Operand::Value(mid), Operand::Value(mid)],
+        op: OpKind::Binary(ElementwiseBinOp::Mul),
+        inputs: vec![Atom::Value(mid), Atom::Value(mid)],
         out,
         layer: None,
     });
@@ -261,7 +280,6 @@ fn device_witness_admits_the_selector_bounds_chain() {
     let packet = crate::device_validation::validation_packet_plan(&graph);
     admit_device_witnesses(&graph).unwrap();
     assert_eq!(packet.layout.lane_count, 1);
-    assert_eq!(packet.layout.byte_len, 4);
     // The walk stops at the unsigned comparison, so the Gather that would produce the raw ids in a real
     // router is never classified. Bound: one flag per lane summed over 4 lanes.
     let mut walk = WitnessWalk::new(&graph);

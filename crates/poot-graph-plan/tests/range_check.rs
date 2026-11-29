@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use poot_eval::{EvalError, EvalOptions, Value, eval};
 use poot_graph_ir::ops::rmsnorm;
 use poot_graph_ir::{
-    AttentionAttrs, Builder, Graph, MatmulPrecision, OpKind, Operand, OperandPrecision, Slot,
+    Atom, AttentionAttrs, Builder, Graph, MatmulPrecision, OpKind, OperandPrecision, Slot,
     TensorType, ValueId,
 };
 use poot_graph_plan::{CompileLimits, CompileOptions, Program, Target, compile};
@@ -111,7 +111,11 @@ fn layers(norm_scales: [f32; 2]) -> (Graph, HashMap<ValueId, Value>) {
         let _layer = b.layer_scope(layer);
         let h = rmsnorm(&b, x, norm, 1e-6).unwrap();
         x = b
-            .binary(poot_graph_ir::op::BinOp::Add, x, b.matmul(h, w).unwrap())
+            .binary(
+                poot_graph_ir::op::ElementwiseBinOp::Add,
+                x,
+                b.matmul(h, w).unwrap(),
+            )
             .unwrap();
     }
     (b.finish(x).unwrap(), inputs)
@@ -264,7 +268,7 @@ fn softcapped_attention(q_scale: f32) -> (Graph, HashMap<ValueId, Value>) {
                 precision: OperandPrecision::Exact,
                 ..AttentionAttrs::new(HQ / HKV, 1.0e-6, Some(30.0))
             }),
-            [q, k, v, mask].map(|t| Operand::Value(t.id())).to_vec(),
+            [q, k, v, mask].map(|t| Atom::Value(t.id())).to_vec(),
         )
         .expect("the attention types");
     plan.declare_result(out).unwrap();

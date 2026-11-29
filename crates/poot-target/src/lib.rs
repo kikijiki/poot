@@ -9,7 +9,7 @@
 //! target (gfx code, wavefront, tensor-core family), derived at runtime from the HSA-reported ISA name.
 //! What the planner needs to make a device rule - the buffer limit, LDS size, grid caps, watchdog
 //! budget, tensor-core support and known miscompiles - is a [`DeviceCaps`] value, filled once per real
-//! device by that device's runtime crate (`Context::device_caps()`) and threaded by the caller to every
+//! device by that device's runtime crate (`device_caps()`) and threaded by the caller to every
 //! planner entry point (card 522); a caller with no measured device yet (a test, or the
 //! plan-summary corpus) uses a documented fixture default instead.
 //!
@@ -392,10 +392,6 @@ pub struct DeviceCaps {
     /// (POOT-1458): a generated body rounds an operand to such a dtype with two casts, and to any other in integer
     /// arithmetic. None on SPIR-V; f16 on AMDGPU and NVPTX.
     pub rounding_conversions: RoundingConversions,
-    /// Whether the device's runtime has a peer-to-peer transport to another device of its kind (point-to-point
-    /// copies and the collectives built on them). Without it a stage cut between two such devices has nothing
-    /// to carry its boundary.
-    pub peer_transport: bool,
     /// The multiple, in bytes, a buffer binding's offset must be on this device (POOT-1566): what the runtime
     /// measured of its API (`minStorageBufferOffsetAlignment`, which wgpu raises to its own floor) or, for a
     /// runtime that binds raw pointers, the kernel floor `BUFFER_PARAM_ALIGN`. A power of two. The planner binds
@@ -501,7 +497,6 @@ impl DeviceCaps {
             e4m3_storage: E4m3Storage::None,
             native_two_byte_floats: true,
             rounding_conversions: RoundingConversions::F16,
-            peer_transport: false,
             storage_offset_align: RAW_POINTER_BINDING_ALIGN,
             // The arch is the live agent's to say ([`calibration::Calibrated::of_hsa_arch`]); a device with no
             // arch plans with the portable prior.
@@ -533,7 +528,6 @@ impl DeviceCaps {
             e4m3_storage: E4m3Storage::Native,
             native_two_byte_floats: true,
             rounding_conversions: RoundingConversions::F16,
-            peer_transport: true,
             storage_offset_align: RAW_POINTER_BINDING_ALIGN,
             // sm_80 is not a measured device ([`calibration::Calibrated::of_cuda_compute_capability`]).
             perf_calibration: calibration::Calibrated::Portable,

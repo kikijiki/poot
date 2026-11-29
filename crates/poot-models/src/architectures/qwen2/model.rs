@@ -10,7 +10,7 @@
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::GGUF_BASE;
 use crate::names::{HF_BASE, family_weights};
@@ -44,7 +44,7 @@ fn read(raw: &RawConfig<'_>, family: FamilyKey) -> Result<(StandardParams, Dense
     let spec = DenseSpec { family, ..SPEC };
     let fields = Fields::new(raw, family);
     let dims = DenseDims::read(&fields, &spec)?;
-    if fields.flag(Field::hf("use_sliding_window"), false)? {
+    if fields.flag(ConfigField::hf("use_sliding_window"), false)? {
         return Err(fields.error("use_sliding_window", ConfigReason::Unsupported));
     }
     let norm = dims.norm(&fields, &spec)?;
@@ -136,7 +136,7 @@ impl StandardFamily for Qwen25VlText {
             generation: *generation,
             preprocessor: None,
         };
-        if !fields.flag(Field::hf("attention_bias"), true)? {
+        if !fields.flag(ConfigField::hf("attention_bias"), true)? {
             return Err(fields.error("attention_bias", ConfigReason::Unsupported));
         }
         let (mut params, dims) = read(raw, VL_FAMILY)?;
@@ -150,7 +150,7 @@ impl StandardFamily for Qwen25VlText {
                 },
             ));
         }
-        if let Some(factor) = fields.opt_f32(Field::hf("partial_rotary_factor"))?
+        if let Some(factor) = fields.opt_f32(ConfigField::hf("partial_rotary_factor"))?
             && factor != 1.0
         {
             return Err(fields.error(

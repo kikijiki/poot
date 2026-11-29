@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    EmitError, Emitter, Local, Operand, Place, ProjectionElem, Rvalue, Statement, Target, Ty,
-    align_of, const_ty, fmt_const,
+    CodegenTarget, EmitError, Emitter, Local, Operand, Place, ProjectionElem, Rvalue, Statement,
+    Ty, align_of, const_ty, fmt_const,
 };
 
 impl<'a> Emitter<'a> {
@@ -16,19 +16,19 @@ impl<'a> Emitter<'a> {
         }
         match self.target {
             // A narrowed body truncates the ABI's i64 length to its i32 `usize`: the planner proved it fits.
-            Target::Nvptx if self.narrowed() => {
+            CodegenTarget::Nvptx if self.narrowed() => {
                 let t = self.fresh();
                 let _ = writeln!(w, "  {t} = trunc i64 %n{} to i32", slice.index);
                 Ok((t, "i32".into()))
             }
-            Target::Nvptx => Ok((format!("%n{}", slice.index), "i64".into())),
+            CodegenTarget::Nvptx => Ok((format!("%n{}", slice.index), "i64".into())),
             // AIE core: the length is a scalar i32 kernel arg per slice (the IRON harness passes the tile length); same
             // model as NVPTX but 32-bit.
-            Target::AieCore => Ok((format!("%n{}", slice.index), "i32".into())),
+            CodegenTarget::AieCore => Ok((format!("%n{}", slice.index), "i32".into())),
             // AMDGPU M1: same shape as NVPTX, an i64 kernarg scalar declared alongside the `ptr addrspace(1)` in
             // `emit_signature`.
-            Target::AmdGcn(_) => Ok((format!("%n{}", slice.index), "i64".into())),
-            Target::SpirvVulkan => {
+            CodegenTarget::AmdGcn(_) => Ok((format!("%n{}", slice.index), "i64".into())),
+            CodegenTarget::SpirvVulkan => {
                 let (bufty, mangle) = self.spirv_len_buf();
                 let slot = slice.index - 1;
                 let p = self.fresh();
@@ -84,7 +84,7 @@ impl<'a> Emitter<'a> {
             let v = self.fresh();
             // AMDGPU alloca locals live in addrspace(5) (private); the load's pointer type must match, since the default
             // `ptr` (addrspace 0) is rejected by the verifier.
-            if matches!(self.target, Target::AmdGcn(_)) {
+            if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                 let _ = writeln!(
                     w,
                     "  {v} = load {llty}, ptr addrspace(5) %l{}",
@@ -115,7 +115,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         if place.projection.is_empty() {
-            if matches!(self.target, Target::AmdGcn(_)) {
+            if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                 let _ = writeln!(
                     w,
                     "  store {llty} {val}, ptr addrspace(5) %l{}",
@@ -158,7 +158,7 @@ impl<'a> Emitter<'a> {
             let us = self.usize_llty();
             let p = self.fresh();
             // AMDGPU: GEP base pointer must carry addrspace(5) to match the alloca's addrspace(5).
-            if matches!(self.target, Target::AmdGcn(_)) {
+            if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                 let _ = writeln!(
                     w,
                     "  {p} = getelementptr inbounds [{len} x {elem_llty}], ptr addrspace(5) %l{}, {us} 0, {us} {idx_val}",
@@ -174,7 +174,7 @@ impl<'a> Emitter<'a> {
             return Ok((
                 p,
                 elem_llty,
-                if matches!(self.target, Target::AmdGcn(_)) {
+                if matches!(self.target, CodegenTarget::AmdGcn(_)) {
                     5
                 } else {
                     0
@@ -191,7 +191,7 @@ impl<'a> Emitter<'a> {
         // load the index value (usize-width).
         let (idx_val, _) = self.load_place(&Place::local(idx_local), w)?;
         match self.target {
-            Target::Nvptx => {
+            CodegenTarget::Nvptx => {
                 let p = self.fresh();
                 let us = self.usize_llty();
                 let _ = writeln!(
@@ -202,7 +202,7 @@ impl<'a> Emitter<'a> {
                 Ok((p, elem_llty, 1))
             }
             // AIE core: flat `ptr` (default addrspace 0), i32 index (32-bit core).
-            Target::AieCore => {
+            CodegenTarget::AieCore => {
                 let p = self.fresh();
                 let _ = writeln!(
                     w,
@@ -214,7 +214,7 @@ impl<'a> Emitter<'a> {
             // AMDGPU M1: global memory lives in addrspace(1), as on NVPTX and as the AMDGPU backend defaults for
             // `amdgcn-amd-amdhsa`. i64 indexing matches the `usize` lower bound (see `scalar_llty`). Element ptrs are
             // `ptr addrspace(1)`, loaded with `align 4` like NVPTX.
-            Target::AmdGcn(_) => {
+            CodegenTarget::AmdGcn(_) => {
                 let p = self.fresh();
                 let _ = writeln!(
                     w,
@@ -223,7 +223,7 @@ impl<'a> Emitter<'a> {
                 );
                 Ok((p, elem_llty, 1))
             }
-            Target::SpirvVulkan => {
+            CodegenTarget::SpirvVulkan => {
                 let (bufty, mangle) = self.spirv_buf(&elem, self.param_writable(place.local))?;
                 let p = self.fresh();
                 let _ = writeln!(
@@ -253,7 +253,7 @@ impl<'a> Emitter<'a> {
         // `scalar_llty` refuses `Ty::Vec` on a target without vector codegen.
         let elem_llty = self.scalar_llty(vec_ty)?;
         let (idx_val, idx_llty) = self.load_place(&Place::local(idx_local), w)?;
-        if self.target == Target::Nvptx {
+        if self.target == CodegenTarget::Nvptx {
             // The group index steps over `<lanes x elem>`: group `i` starts at element `i * lanes` of the param's
             // `ptr addrspace(1)`, which the same param's scalar reads also index (NVPTX has no typed resource).
             let p = self.fresh();
@@ -290,7 +290,7 @@ impl<'a> Emitter<'a> {
     /// holds, whose address the emitter proved `align_bytes`-aligned.
     ///
     /// NVPTX and AMDGPU load `<lanes x elem>` through the same element pointer a scalar read of the param uses, so
-    /// one param may be read both ways ([`crate::Capability::mixed_vector_reads`]); the backend emits one vector
+    /// one param may be read both ways ([`crate::CodegenSupport::mixed_vector_reads`]); the backend emits one vector
     /// instruction where `align_bytes` covers the whole vector and scalar loads where it does not. SpirvVulkan has
     /// typed resources: a param every access of which is a vector-aligned load of one vector type is declared with
     /// that vector element and read by group; any other param reads its lanes as scalar loads (same values, no
@@ -309,7 +309,7 @@ impl<'a> Emitter<'a> {
         };
         let vec_llty = self.scalar_llty(dest_ty)?;
         let v = self.fresh();
-        if self.target != Target::SpirvVulkan {
+        if self.target != CodegenTarget::SpirvVulkan {
             let (ptr, _, addrspace) = self.element_ptr(place, w)?;
             let _ = writeln!(
                 w,

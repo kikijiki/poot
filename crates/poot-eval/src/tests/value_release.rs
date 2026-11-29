@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::test_support::graph_fixtures;
-use poot_graph_ir::{BinOp, Builder, StateRole, TensorType, ValueId};
+use poot_graph_ir::{Builder, ElementwiseBinOp, StateRole, TensorType, ValueId};
 use poot_tensor::HostTensor;
 
 use crate::walk::releases_after_each_equation;
@@ -27,10 +27,10 @@ fn chain() -> (
         .state_input("state", TensorType::f32([2]), StateRole::Recurrent)
         .unwrap();
     let x = b.constant("x", TensorType::f32([2])).unwrap();
-    let a = b.binary(BinOp::Mul, x, x).unwrap();
-    let sum = b.binary(BinOp::Add, a, x).unwrap();
-    let c = b.binary(BinOp::Mul, sum, a).unwrap();
-    let next = b.binary(BinOp::Add, state, c).unwrap();
+    let a = b.binary(ElementwiseBinOp::Mul, x, x).unwrap();
+    let sum = b.binary(ElementwiseBinOp::Add, a, x).unwrap();
+    let c = b.binary(ElementwiseBinOp::Mul, sum, a).unwrap();
+    let next = b.binary(ElementwiseBinOp::Add, state, c).unwrap();
     let graph =
         graph_fixtures::finish_with_state_and_validations(b, c, &[(state, next)], &[]).unwrap();
     let inputs = HashMap::from([

@@ -95,8 +95,8 @@ fn ptx(body: &poot_kernel_ir::Body, tag: &str) -> String {
         .join("poot-codegen-test")
         .join(format!("gemv-vector-{tag}"));
     std::fs::create_dir_all(&dir).unwrap();
-    let out = poot_codegen::artifact_path(&dir, tag, poot_codegen::Target::Nvptx);
-    poot_codegen::compile(body, poot_codegen::Target::Nvptx, &out)
+    let out = poot_codegen::artifact_path(&dir, tag, poot_codegen::CodegenTarget::Nvptx);
+    poot_codegen::compile(body, poot_codegen::CodegenTarget::Nvptx, &out)
         .unwrap_or_else(|error| panic!("{tag}: {error}"));
     std::fs::read_to_string(&out).unwrap()
 }

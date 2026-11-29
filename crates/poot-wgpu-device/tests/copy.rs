@@ -8,7 +8,7 @@ use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_wgpu_device::device::WgpuDevice;
 
-/// SC-001. Mutation: make `Context::copy_bytes` return `elem_count * width` unrounded; wgpu rejects the 6-byte `copy_buffer_to_buffer`.
+/// SC-001. Mutation: make `WgpuContext::copy_bytes` return `elem_count * width` unrounded; wgpu rejects the 6-byte `copy_buffer_to_buffer`.
 #[test]
 fn copy_of_an_odd_byte_length_is_exact_on_wgpu() {
     let Some(mut device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {
@@ -18,7 +18,7 @@ fn copy_of_an_odd_byte_length_is_exact_on_wgpu() {
 }
 
 /// A copy reads its source from the byte offset it is given, never from the first byte. Mutation: bind the copy's
-/// source at byte 0 in `Context::copy_words_into` (ignore `src_offset`): the destination holds the first bytes of the source.
+/// source at byte 0 in `WgpuContext::copy_words_into` (ignore `src_offset`): the destination holds the first bytes of the source.
 #[test]
 fn copy_from_an_offset_reads_the_source_window_on_wgpu() {
     let Some(mut device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {

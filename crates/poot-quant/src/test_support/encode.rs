@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use crate::format::{Storage, WeightFormat};
+use crate::format::{OperandStorage, WeightFormat};
 use crate::scalar::{e2m1_to_f32, e8m0_to_f32};
 use crate::{PackedPayload, PackedWeight, PackedWeightError, SourceRole, StoredBytes};
 use poot_tensor::float::f32_to_f16;
@@ -89,7 +89,7 @@ pub fn encode(
         _ => return Err(EncodeError::UnsupportedFormat { format }),
     };
     let weight = PackedWeight::try_new(format, [rows, cols])?;
-    let Storage::Blocks(layout) = format.descriptor().storage else {
+    let OperandStorage::Blocks(layout) = format.descriptor().storage else {
         unreachable!("{format:?} has a block encoder, so block storage");
     };
     debug_assert_eq!(layout.values, BLOCK_VALUES);

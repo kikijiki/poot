@@ -22,7 +22,7 @@
 //! an unmeasured one's are priors and its plan says so. Register residency (a unit holds fewer workgroups when a lane's
 //! registers fill the file) is not modelled.
 
-use poot_kernelgen::{GemvRows, LaneMap, LoadDepth, PackedRunSharing};
+use poot_kernelgen::{GemvRows, LoadDepth, PackedRunSharing, WarpLaneMap};
 use poot_quant::format::WeightFormat;
 use poot_target::calibration::GemvDevice;
 use poot_target::{Backend, DeviceCaps, Queried, SubgroupSupport};
@@ -102,7 +102,7 @@ fn modelled_cycles(
     let rounds = workgroups.div_ceil(units as usize * per_unit).max(1);
     let busiest = workgroups.div_ceil(rounds).div_ceil(units as usize);
     let warps_per_unit = (busiest * geometry.width as usize) as f64 / f64::from(warp);
-    let lines = body.lines_per_trip(LaneMap {
+    let lines = body.lines_per_trip(WarpLaneMap {
         warp_lanes: warp,
         lanes_per_col,
     });

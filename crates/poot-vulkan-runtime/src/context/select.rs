@@ -1,7 +1,7 @@
 //! Which physical device the context opens: every device with a compute queue family and the memory this
 //! runtime's buffers need is a candidate, and the best-ranked candidate wins.
 
-use crate::RuntimeError;
+use crate::VulkanError;
 use crate::util::find_memory_type;
 use ash::vk;
 
@@ -70,14 +70,14 @@ impl DeviceFacts {
 /// Pick the device to open. A candidate has a compute queue family and [`BUFFER_MEMORY`]; candidates rank by
 /// device type, then by device-local heap size, then by enumeration order. No candidate is a typed refusal
 /// that says which requirement the enumerated devices failed.
-pub(crate) fn pick_device(devices: &[DeviceFacts]) -> Result<Pick, RuntimeError> {
+pub(crate) fn pick_device(devices: &[DeviceFacts]) -> Result<Pick, VulkanError> {
     let with_compute: Vec<(usize, u32)> = devices
         .iter()
         .enumerate()
         .filter_map(|(i, d)| d.compute_family().map(|family| (i, family)))
         .collect();
     if with_compute.is_empty() {
-        return Err(RuntimeError::NoComputeDevice);
+        return Err(VulkanError::NoComputeDevice);
     }
     with_compute
         .into_iter()
@@ -93,7 +93,7 @@ pub(crate) fn pick_device(devices: &[DeviceFacts]) -> Result<Pick, RuntimeError>
             device,
             queue_family,
         })
-        .ok_or(RuntimeError::NoMappableDeviceLocalMemory)
+        .ok_or(VulkanError::NoMappableDeviceLocalMemory)
 }
 
 #[cfg(test)]
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(pick_device(&devices).unwrap().device, 1);
         assert!(matches!(
             pick_device(&devices[..1]),
-            Err(RuntimeError::NoComputeDevice)
+            Err(VulkanError::NoComputeDevice)
         ));
     }
 
@@ -231,7 +231,7 @@ mod tests {
         );
         assert!(matches!(
             pick_device(std::slice::from_ref(&discrete)),
-            Err(RuntimeError::NoMappableDeviceLocalMemory)
+            Err(VulkanError::NoMappableDeviceLocalMemory)
         ));
         let integrated = device(
             vk::PhysicalDeviceType::INTEGRATED_GPU,

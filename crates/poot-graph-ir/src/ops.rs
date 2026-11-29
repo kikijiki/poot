@@ -7,7 +7,7 @@ use crate::builder::{Builder, Traced};
 
 use crate::error::{BuilderError, Requirement};
 
-use crate::op::{BinOp, RedOp, UnOp};
+use crate::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 
 use crate::types::{DType, Scalar};
 
@@ -36,12 +36,11 @@ pub use activation::decay_mask_from_cumlog;
 #[cfg(any(test, feature = "test-support"))]
 pub use activation::decay_mask_from_gates;
 pub use activation::{geglu, gelu, gelu_erf, relu, sigmoid, silu, softcap, softplus, swiglu, tanh};
+pub(crate) use attention::attention_over_keys;
 pub use attention::{
-    AttentionKeys, LiveAttention, attention, attention_live, attention_masked,
-    attention_masked_sinks, attention_masked_softcap, attention_softcap, paged_view, repeat_kv,
-    repeat_kv_tiled,
+    AttentionKeys, LiveAttention, MaskedAttention, attention, attention_live, attention_masked,
+    attention_softcap, masked_attention, paged_view, repeat_kv, repeat_kv_tiled,
 };
-pub(crate) use attention::{KeyedAttention, attention_over_keys};
 pub use block_top_k::block_top_k_packed;
 pub use linear::linear;
 pub use norm::{layernorm, layernorm_no_bias, rmsnorm, rmsnorm_no_weight};

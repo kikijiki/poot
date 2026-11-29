@@ -1,7 +1,7 @@
 //! The `Ty::Vec` exerciser (spec 134 P1): a vec4 load, splat, lanewise add and vec4 store, end to end on the
 //! SPIR-V path. Test-only; no request generates it.
 
-use poot_codegen::Target;
+use poot_codegen::CodegenTarget;
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Operand, Place, Rvalue, Statement,
     Terminator, Ty,
@@ -115,7 +115,7 @@ fn vec4_add_splat_validates_and_matches_cpu() {
     let dir = std::env::temp_dir()
         .join("poot-kernelgen-unit-test")
         .join("vec4add");
-    let spv_path = poot_codegen::artifact_path(&dir, "vec4add", Target::SpirvVulkan);
+    let spv_path = poot_codegen::artifact_path(&dir, "vec4add", CodegenTarget::SpirvVulkan);
     if which("spirv-val") {
         let v = std::process::Command::new("spirv-val")
             .arg("--target-env")

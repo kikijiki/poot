@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use poot_profile::{DeviceCoverage, HostTiming, MeasuredDevice, TimingSnapshot};
+use poot_profile::{DeviceCoverage, HostTiming, MeasuredDeviceCoverage, TimingSnapshot};
 use poot_runtime_common::Coverage;
 
 use super::recording_engine::{JobSpec, RecordingEngine};
@@ -20,7 +20,7 @@ fn host(wall_ms: u64) -> HostTiming {
 }
 
 fn measured(ms: u64) -> DeviceCoverage {
-    DeviceCoverage::Measured(MeasuredDevice {
+    DeviceCoverage::Measured(MeasuredDeviceCoverage {
         sum_of_dispatch_durations: Some(Duration::from_millis(ms)),
         device_span: Some(Duration::from_millis(ms)),
     })
@@ -30,7 +30,7 @@ fn measured(ms: u64) -> DeviceCoverage {
 fn empty_snapshot(ring: usize, records: usize) -> TimingSnapshot {
     TimingSnapshot::new(
         poot_target::TargetId::Gpu(poot_target::Backend::SpirvVulkan),
-        poot_profile::BuildIdentity::current(),
+        poot_profile::ProfileBuild::current(),
         ring,
         records,
     )
@@ -66,7 +66,10 @@ fn served_timing(timing: Option<TimingSnapshot>, telemetry: TelemetryConfig) -> 
     let (job, submitted) = JobSpec::new("hello", 2).build();
     tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
     drop(tx);
-    assert_eq!(run_engine(&mut engine, &rx, &metrics), Exit::Shutdown);
+    assert!(matches!(
+        run_engine(&mut engine, &rx, &metrics),
+        Exit::Shutdown
+    ));
     assert!(matches!(
         submitted.replies.try_iter().last(),
         Some(GenEvent::Done(..))

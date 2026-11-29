@@ -54,10 +54,10 @@ pub use error::{
     ScanReason, ShapeError, SideOutputReason,
 };
 pub use graph::{
-    BoundaryId, ComputedConst, EditError, Eqn, ExecutionValidationFailure, Export, Graph,
+    Atom, BoundaryId, ComputedConst, EditError, Eqn, ExecutionValidationFailure, Export, Graph,
     GraphEdit, GraphOutput, LayerIndex, LayerOrderError, LayerRuns, LayerTagError,
-    MAX_VALIDATION_PACKET_BYTES, Operand, OutputKind, OwnedSlot, RenameError, Slot, SlotKey,
-    StatePair, StatePolicy, StateRole, StateRows, Storage, ValidationId, ValidationPacketEntry,
+    MAX_VALIDATION_PACKET_BYTES, OutputKind, OwnedSlot, RenameError, Slot, SlotKey, StatePair,
+    StatePolicy, StateRole, StateRows, Storage, ValidationId, ValidationPacketEntry,
     ValidationPacketError, ValidationPacketLayout, ValueId, ValueMeta, ValueTable, Witness,
     WitnessLedger,
 };
@@ -65,10 +65,10 @@ pub use index_guard::{
     GuardValues, GuardedIndex, IndexGuardEmitError, IndexGuardError, emit_index_guard,
 };
 pub use op::{
-    AttentionAttrs, BinOp, BlockTopKAttrs, BlockTopKLayout, ContractionRows, ExpertGrouping,
-    ExpertRows, KeyLayout, KvBound, LaneId, LocalId, MaskOperand, OpClass, OpKind, RedOp,
-    ScanAttrs, ScanFamily, ScanLayout, SelectedAttentionAttrs, SelectedAttentionLayout,
-    SinkOperand, StableRankAttrs, UnOp,
+    AttentionAttrs, BlockTopKAttrs, BlockTopKLayout, ContractionRows, ElementwiseBinOp,
+    ElementwiseUnOp, ExpertGrouping, ExpertRows, KeyLayout, KvBound, LaneId, LocalId, MaskOperand,
+    OpClass, OpKind, RedOp, ScanAttrs, ScanFamily, ScanLayout, SelectedAttentionAttrs,
+    SelectedAttentionLayout, SinkOperand, StableRankAttrs,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use packed_source::packed_source_constants;

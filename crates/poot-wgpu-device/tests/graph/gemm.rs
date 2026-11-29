@@ -180,7 +180,7 @@ fn tiled_gemm_tile_count_threshold_gated_and_correct() {
 fn large_elementwise_readback_matches_cpu() {
     // A large (~8.4M element, ~33 MB) elementwise op via the eager gpu.run path reads back GPU==CPU. Isolated card 095: large-buffer
     // readback and the eager path are fine, so the tiled-GEMM failure is in the kernel's compute.
-    use poot_graph_ir::op::BinOp as B2;
+    use poot_graph_ir::op::ElementwiseBinOp as B2;
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
         return;
@@ -442,7 +442,7 @@ fn indexed_program(case: &IndexedCase, gate: Option<Vec<f32>>) -> IndexedProgram
         inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
         let column = b.reshape(gate_t, vec![m, 1]).unwrap();
         out = b
-            .binary(poot_graph_ir::op::BinOp::Mul, out, column)
+            .binary(poot_graph_ir::op::ElementwiseBinOp::Mul, out, column)
             .unwrap();
     }
     IndexedProgram {
@@ -663,7 +663,7 @@ fn routed_gate_weighting_checkpoint_order_equals_the_oracle_bit_for_bit() {
             .unwrap();
         let out = b
             .binary(
-                poot_graph_ir::op::BinOp::Mul,
+                poot_graph_ir::op::ElementwiseBinOp::Mul,
                 product,
                 b.reshape(gate_t, vec![m, 1]).unwrap(),
             )
@@ -752,7 +752,7 @@ fn indexed_matmul_bf16_experts_match_the_oracle_bit_for_bit() {
                     inputs.insert(gate_t.id(), HostTensor::f32(vec![m], gate));
                     out = b
                         .binary(
-                            poot_graph_ir::op::BinOp::Mul,
+                            poot_graph_ir::op::ElementwiseBinOp::Mul,
                             out,
                             b.reshape(gate_t, vec![m, 1]).unwrap(),
                         )

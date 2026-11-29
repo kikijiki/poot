@@ -5,7 +5,7 @@
 //! on the device the caller opened. The caller compiles and loads the kernel for its own backend; the lanes
 //! and the expected answer live here so every backend asserts the same table.
 
-use poot_executor::{Arg, Device, Dispatch, LaunchKind};
+use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
 
@@ -47,7 +47,7 @@ pub fn check<D: Device>(backend: &str, device: &mut D, kernel: &D::Kernel) {
 
     device.begin().expect("begin");
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel,
             inputs: &[
                 Arg {

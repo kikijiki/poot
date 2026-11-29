@@ -14,8 +14,8 @@ use std::sync::Arc;
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::{BinOp, MatmulPrecision, RedOp};
 use poot_graph_ir::{ComputedConst, Graph, Slot, SlotKey, StateRole, Storage, TensorType, ValueId};
+use poot_graph_ir::{ElementwiseBinOp, MatmulPrecision, RedOp};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, LoraPlan, ShardError, ShardRule, Target,
     multi_device::topology::DeviceId, shard, staged::DevicePlacement, staged::ExpertPlacement,
@@ -86,12 +86,14 @@ fn tensor_partition_over(weights: Arc<WeightMap>, world: u32) -> Partition {
     }
 }
 
-fn two_gpus(backend: Backend) -> TargetSet {
-    gpus(backend, WORLD)
+/// `world` identical devices of `backend` that copy values to one another: the fake topology the
+/// lowering is measured on.
+fn gpus(backend: Backend, world: u32) -> TargetSet {
+    unconnected_gpus(backend, world).with_peer_copies()
 }
 
-/// `world` identical devices of `backend`: the fake topology the lowering is measured on.
-fn gpus(backend: Backend, world: u32) -> TargetSet {
+/// `world` identical devices of `backend` that state no peer copies.
+fn unconnected_gpus(backend: Backend, world: u32) -> TargetSet {
     TargetSet::new(
         ranks(world)
             .into_iter()
@@ -290,14 +292,6 @@ fn decode_step(graph: &Graph) -> Step {
                     HostTensor::i32(shape, map),
                 );
             }
-            Storage::Slot(Slot::Owned(role)) if role == poot_graph_plan::LORA_IDX => {
-                // Alternating rows: adapter 1, no adapter, adapter 2, ...
-                let idx = (0..numel).map(|row| ((row + 1) % 3) as i32).collect();
-                slots.insert(
-                    meta.slot_key().cloned().unwrap(),
-                    HostTensor::i32(shape, idx),
-                );
-            }
             // The paged block table: row `r`'s logical block `i` is pool block `pool_block(r, i)`.
             Storage::State if graph.state_role(input) == Some(StateRole::BlockTable) => {
                 let blocks = shape[1];
@@ -411,7 +405,9 @@ fn walk(
             .iter()
             .map(|&id| {
                 let tensor = match identity(g, id) {
-                    Identity::Computed(payload) => Value::from(payload.tensor()),
+                    Identity::Computed(payload) => {
+                        Value::from(payload.tensor().expect("a typed constant is exact"))
+                    }
                     Identity::Slot(key) => match boundaries.get(&key) {
                         Some(value) => value.clone(),
                         None => match hosted_rows(program, &key, &tables, step) {
@@ -488,7 +484,7 @@ fn whole(
         .iter()
         .map(|&id| {
             let value = match identity(graph, id) {
-                Identity::Computed(payload) => payload.tensor(),
+                Identity::Computed(payload) => payload.tensor().expect("a typed constant is exact"),
                 Identity::Slot(key) => step.slots[&key].clone(),
                 Identity::Named(name) => tensors
                     .get(&name)
@@ -606,9 +602,9 @@ fn a_sharded_program_publishes_reassociating() {
     // Elementwise products and reductions, not matmuls: a contraction against a weight is folded into a
     // narrowed-storage op, which would hide what the shard declares.
     let x4 = b.reshape(x, vec![1, 1, 1, 6]).unwrap();
-    let up_products = b.binary(BinOp::Mul, x4, w_up).unwrap();
+    let up_products = b.binary(ElementwiseBinOp::Mul, x4, w_up).unwrap();
     let hidden = b.reduce(RedOp::Sum, up_products, 3, false).unwrap();
-    let down_products = b.binary(BinOp::Mul, hidden, w_down).unwrap();
+    let down_products = b.binary(ElementwiseBinOp::Mul, hidden, w_down).unwrap();
     let out = b.reduce(RedOp::Sum, down_products, 2, false).unwrap();
     let graph = b.finish(out).unwrap();
     let world = NonZeroU32::new(WORLD).unwrap();
@@ -887,15 +883,14 @@ fn with_adapters(mut mapped: MappedModel, layers: usize, stack: usize, rank: usi
     mapped
 }
 
-/// SC-006: a sharded dense fixture with nonzero adapters on every projection (column-parallel Q/K/V,
-/// gate/up and row-parallel O/down), three rows with alternating adapter ids (1, 2, none), matches
-/// the full adapted graph on the logits and on every rank's slice of every carried value.
+/// Adapters have no sharding rule: a tensor-parallel program whose graph reads adapter factors is
+/// refused by compile, naming a factor and its role, and nothing guesses how to cut it. The driver
+/// refuses an adapter under a tensor placement before it gets here.
 ///
-/// Mutations: (a) in `Sharder::indexed_matmul` read the row-parallel adapter's product as whole (no
-/// reduction of the adapter's partial); (b) in `Sharder::binary` reduce only the base projection and
-/// still call the sum partial (the base is applied once per rank). Each goes red.
+/// Mutation: give the adapter roles a share in `weight_share` (`WeightRole::Lora(_) => Share::Whole`);
+/// compile no longer names an adapter weight and this row goes red.
 #[test]
-fn a_sharded_adapted_qwen2_with_alternating_rows_equals_the_full_adapted_graph() {
+fn a_sharded_adapted_graph_is_refused_for_want_of_an_adapter_rule() {
     let rows = 3;
     let mapped = with_adapters(tiny_qwen2(), 2, 3, 2);
     let graph = decode_graph(&mapped, rows);
@@ -906,68 +901,16 @@ fn a_sharded_adapted_qwen2_with_alternating_rows_equals_the_full_adapted_graph()
         factor_dtype: poot_tensor::DType::F32,
         projections: LoraTarget::ALL.to_vec(),
     };
-    let with_lora = options().with_lora(lora);
 
-    let program = compile(&graph, &mapped.map, &with_lora).expect("the adapted graph shards");
-    let single = poot_graph_plan::test_support::compile_on(
-        &graph,
-        &two_gpus(Backend::Nvptx),
-        DeviceId(0),
-        ExpertPlacement::AllResident,
-        &with_lora,
-    )
-    .expect("the adapted graph compiles whole");
-    let adapted = single.stages().next().unwrap().2.graph();
-
-    let shares = &program.tensor().unwrap().shares;
-    for target in LoraTarget::ALL {
-        let a = WeightId::layer(0, WeightRole::Lora(LoraRole::A(target)));
-        let b = WeightId::layer(0, WeightRole::Lora(LoraRole::B(target)));
-        let row_parallel = matches!(target, LoraTarget::AttnO | LoraTarget::FfnDown);
-        assert_eq!(
-            shares.iter().any(|&(id, axis)| id == a && axis == 1),
-            row_parallel,
-            "{target:?}: A is cut on its input axis exactly for a row-parallel projection"
-        );
-        assert_eq!(
-            shares.iter().any(|&(id, axis)| id == b && axis == 2),
-            !row_parallel,
-            "{target:?}: B is cut on its output axis exactly for a column-parallel projection"
-        );
-    }
-
-    // The compiled adapted graph has no token slot (its embedding is hosted): bind the traced graph's slots
-    // beside its own, and the rows the host copies for the hosted gather, which both the whole graph and the
-    // ranks' stages read.
-    let weights = (&*mapped.store, &*mapped.map);
-    let tables = weight_tensors(weights.1, weights.0);
-    let mut step = decode_step(adapted);
-    for (key, value) in decode_step(&graph).slots {
-        step.slots.entry(key).or_insert(value);
-    }
-    for rows in single.hosted().iter().flat_map(|site| &site.rows) {
-        let value = hosted_rows(&single, &rows.slot, &tables, &step).expect("a hosted slot");
-        step.slots.insert(rows.slot.clone(), value);
-    }
-    assert_walk_matches(
-        &program,
-        adapted,
-        (&*mapped.store, &*mapped.map),
-        &step,
-        &HashMap::new(),
-        "adapted qwen2",
-    );
-
-    // The adapters change the logits, or the row proves nothing.
-    let plain_program = compile(&graph, &mapped.map, &options()).unwrap();
-    let base_step = decode_step(&graph);
-    let with = walk(&program, weights, &step, &HashMap::new());
-    let without = walk(&plain_program, weights, &base_step, &HashMap::new());
-    assert_ne!(
-        with.output.as_f32().unwrap(),
-        without.output.as_f32().unwrap(),
-        "the adapters change the logits"
-    );
+    let error = compile(&graph, &mapped.map, &options().with_lora(lora))
+        .map(|_| ())
+        .expect_err("a sharded adapted graph is refused");
+    let StagedCompileError::Shard(ShardError::NoRule { weight, role, rule }) = error else {
+        panic!("expected a missing sharding rule, got {error}");
+    };
+    assert!(matches!(role, WeightRole::Lora(_)), "{weight}: {role:?}");
+    assert_eq!(weight.role, role);
+    assert_eq!(rule, ShardRule::Megatron);
 }
 
 // ---- the collectives the rule can emit, and what lowers or refuses them -----------------------
@@ -1041,21 +984,19 @@ fn an_op_with_no_rule_on_a_split_axis_is_refused_by_name() {
     );
 }
 
-/// SC-VK: a tensor-parallel program on devices whose runtime has no cross-device collective is
-/// refused by compile before any stage is compiled, naming the collective equation and the missing
-/// capability.
+/// SC-VK: a tensor-parallel program on devices that state no peer copies is refused by compile before
+/// any stage is compiled, naming the exchanged value and the missing capability.
 ///
-/// Mutation: skip `devices::admit_collectives` in `compile_staged`; the program is planned anyway
-/// and the refusal that remains names a point-to-point row of a different equation, so this row goes
-/// red.
+/// Mutation: skip `devices::admit_peer_copies` in `compile_staged`; the program is planned over devices
+/// that cannot exchange anything, so this row goes red.
 #[test]
-fn a_collective_on_a_target_without_collectives_is_refused_by_compile() {
+fn a_collective_on_devices_without_peer_copies_is_refused_by_compile() {
     let mapped = tiny_qwen2();
     let graph = decode_graph(&mapped, 1);
     let backend = Backend::SpirvVulkan;
     let error = compile_staged(
         &graph,
-        &two_gpus(backend),
+        &unconnected_gpus(backend, WORLD),
         &tensor_partition(Arc::clone(&mapped.map)),
         &options(),
     )
@@ -1066,13 +1007,8 @@ fn a_collective_on_a_target_without_collectives_is_refused_by_compile() {
     };
     assert_eq!(
         refusal.missing,
-        poot_graph_plan::Capability::Collective(poot_graph_plan::CollectiveKind::AllReduce),
+        poot_graph_plan::Capability::PeerCopy,
         "{backend:?}"
-    );
-    assert!(
-        matches!(refusal.op, poot_graph_ir::OpKind::AllReduce { .. }),
-        "{backend:?}: the refusal names the collective equation, not {:?}",
-        refusal.op
     );
     assert_eq!(refusal.target, TargetId::Gpu(backend));
 }

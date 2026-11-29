@@ -4,7 +4,7 @@ use ash::vk;
 /// pipeline caching, submission loss and host transfers. Typed so a caller matches on the variant, never on
 /// message text.
 #[derive(Debug, thiserror::Error)]
-pub enum RuntimeError {
+pub enum VulkanError {
     /// The Vulkan loader library could not be dlopened; the Vulkan SDK is not needed to build, but a
     /// loader must exist at run time.
     #[error("failed to load the Vulkan loader (libvulkan.so.1 or equivalent): {0}")]
@@ -98,7 +98,7 @@ pub enum RuntimeError {
     /// overlapping regions.
     #[error("a buffer cannot be copied onto itself")]
     CopyOntoItself,
-    /// A kernel's `Assert`/`Unreachable` fired during a one-shot [`Context::dispatch`].
+    /// A kernel's `Assert`/`Unreachable` fired during a one-shot [`VulkanContext::dispatch`].
     #[error("kernel {kernel:?} asserted (code {code})")]
     KernelAssertFailed {
         /// Name of the kernel that asserted.
@@ -137,23 +137,23 @@ pub enum RuntimeError {
     #[error("this Vulkan queue family writes no device timestamps")]
     TimestampsUnavailable,
     /// Buffers, graphs and pipelines are children of one `VkDevice`; a handle from another
-    /// [`Context`] cannot be bound or recorded here.
+    /// [`VulkanContext`] cannot be bound or recorded here.
     #[error("a {0} belongs to a different Vulkan context")]
     ForeignObject(&'static str),
     /// A submission may still be running after this error: its fence wait failed, or its submit failed
     /// without the guarantee that nothing was queued. The device is poisoned (see
-    /// [`RuntimeError::Poisoned`]) and everything it could reference is leaked, not destroyed.
+    /// [`VulkanError::Poisoned`]) and everything it could reference is leaked, not destroyed.
     #[error("a submitted command buffer was lost ({0}); the Vulkan device is poisoned")]
     SubmissionLost(vk::Result),
     /// A submission's fence was still unsignaled when the configured wait bound passed, so the device
-    /// may be hung. The device is poisoned (see [`RuntimeError::Poisoned`]) and everything it could
+    /// may be hung. The device is poisoned (see [`VulkanError::Poisoned`]) and everything it could
     /// reference is leaked, not destroyed.
     #[error("a submission's fence wait timed out after {secs}s; the Vulkan device is poisoned")]
     WaitTimeout {
         /// The configured bound, in whole seconds.
         secs: u64,
     },
-    /// A call was refused because an earlier submission was lost (see [`RuntimeError::SubmissionLost`]).
+    /// A call was refused because an earlier submission was lost (see [`VulkanError::SubmissionLost`]).
     #[error("{op} refused: an earlier submission was lost, so this Vulkan device is poisoned")]
     Poisoned {
         /// The refused operation, for the message.

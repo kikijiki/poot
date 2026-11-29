@@ -16,7 +16,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use poot_blocks::sampling::SampleSpec;
-use poot_executor::{Collectives, Coordinator, Device, Executor, SharedKernelsMismatch};
+use poot_executor::{DeviceGroup, Executor, SharedKernelsMismatch};
 use poot_graph_ir::op::SampleRule;
 use poot_graph_plan::multi_device::DeviceSpec;
 use poot_graph_plan::{
@@ -26,14 +26,15 @@ use poot_graph_plan::{
 use poot_llm::driver::MatmulPrecision;
 use poot_llm::driver::block_table::BLOCK_SIZE;
 use poot_llm::driver::capacity::{
-    Budget, CapacityRefusal, EncodeNeed, Fit, FitError, Observation, PlanError, Planner,
-    SUPPORT_RESERVE_BYTES, prepare_encode, verify_prepared,
+    Budget, CandidateFit, CandidatePlanError, CapacityRefusal, EncodeNeed, FitError, Observation,
+    Planner, SUPPORT_RESERVE_BYTES, prepare_encode, verify_prepared,
 };
 use poot_llm::driver::error::{DriverError, Unsupported};
 use poot_llm::driver::placement::{BalanceError, LayerBytes, Placement, balance_layers};
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverCaps, DriverOptions, EncodeShapes, Head, Layout,
-    ModelHandle, PlannedPrograms, PoolShape, PreparedSetLimits, Serving, ServingShapes, Warm,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverCaps, DriverOptions, EncodeShapes,
+    EntrySuffix, ModelHandle, PlannedPrograms, PoolShape, PreparedSetLimits, Serving,
+    ServingShapes, Warm,
 };
 use poot_models::io::ModelSchema;
 use poot_models::model::KvDtype;
@@ -382,7 +383,7 @@ pub(crate) enum StartupError {
     Unsupported { refusal: Box<Refusal> },
     /// No candidate of the declared shape domain fits the device memory.
     #[error("the workload does not fit the device memory: {0}")]
-    Capacity(#[source] FitError<Candidate, PlanError>),
+    Capacity(#[source] FitError<Candidate, CandidatePlanError>),
     /// The prepared engine holds more than its plan, or more than the budget observed now.
     #[error("the prepared engine is not admitted: {0}")]
     Admission(#[source] CapacityRefusal),
@@ -406,12 +407,12 @@ impl From<DriverError> for StartupError {
     }
 }
 
-impl From<PlanError> for StartupError {
-    fn from(error: PlanError) -> Self {
+impl From<CandidatePlanError> for StartupError {
+    fn from(error: CandidatePlanError) -> Self {
         match error {
-            PlanError::Driver(error) => error.into(),
-            PlanError::Footprint(error) => Self::Admission(error.into()),
-            PlanError::SharedKernels(error) => Self::PlanningKernels(error),
+            CandidatePlanError::Driver(error) => error.into(),
+            CandidatePlanError::Footprint(error) => Self::Admission(error.into()),
+            CandidatePlanError::SharedKernels(error) => Self::PlanningKernels(error),
         }
     }
 }
@@ -498,12 +499,12 @@ fn driver_options(
 /// draw that also masks to a guided-decoding constraint, and that draw with the OpenAI-bounded top-n
 /// logprobs. A step runs the narrowest rung that serves all its rows. Every sampling rule runs on the
 /// device, so there is no logits head to fall back to.
-const SERVING_HEADS: [Head; 5] = [
-    Head::GREEDY,
-    Head::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP)),
-    Head::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP).adjusted()),
-    Head::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP).guided()),
-    Head::Sample(
+const SERVING_HEADS: [EntrySuffix; 5] = [
+    EntrySuffix::GREEDY,
+    EntrySuffix::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP)),
+    EntrySuffix::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP).adjusted()),
+    EntrySuffix::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP).guided()),
+    EntrySuffix::Sample(
         SampleSpec::draw(SampleRule::GumbelTopKTopP)
             .guided()
             .with_logprobs(crate::api::MAX_LOGPROBS),
@@ -515,7 +516,7 @@ const SERVING_HEADS: [Head; 5] = [
 /// the caller so the shapes can borrow it.
 fn shapes_of<'a>(candidate: &Candidate, rows: &'a [NonZeroUsize; 1]) -> ServingShapes<'a> {
     ServingShapes {
-        layout: Layout::Paged(candidate.pool()),
+        layout: AdmittedKvLayout::Paged(candidate.pool()),
         rows,
         heads: &SERVING_HEADS,
         warm: Warm::Admitted,
@@ -546,43 +547,22 @@ pub(crate) enum Opened {
     /// One device behind a boxed executor.
     One(Box<dyn Executor>),
     /// Several devices under one coordinator, run as a layer pipeline.
-    Pipeline(Box<dyn Group>),
+    Pipeline(Box<dyn DeviceGroup>),
     /// Several devices under one coordinator, run as a tensor-parallel group.
-    Tensor(Box<dyn Group>),
-}
-
-/// A coordinator the driver takes concretely, because a tensor placement loads its weights through the
-/// coordinator before it becomes the driver's `dyn Executor`.
-pub(crate) trait Group {
-    fn executor(&self) -> &dyn Executor;
-
-    fn driver(self: Box<Self>, plan: PlannedPrograms) -> Result<Driver, DriverError>;
-}
-
-/// A coordinator over devices of one kind.
-pub(crate) struct Coordinated<D: Device + Collectives + 'static>(pub(crate) Coordinator<D>);
-
-impl<D: Device + Collectives + 'static> Group for Coordinated<D> {
-    fn executor(&self) -> &dyn Executor {
-        &self.0
-    }
-
-    fn driver(self: Box<Self>, plan: PlannedPrograms) -> Result<Driver, DriverError> {
-        Driver::placed_from_plan(self.0, plan)
-    }
+    Tensor(Box<dyn DeviceGroup>),
 }
 
 /// An opened executor with the placement it runs, resolved: the one thing the driver is built from.
 enum Launch {
     One(Box<dyn Executor>),
-    Group(Box<dyn Group>),
+    Group(Box<dyn DeviceGroup>),
 }
 
 impl Launch {
     fn executor(&self) -> &dyn Executor {
         match self {
             Launch::One(executor) => &**executor,
-            Launch::Group(group) => group.executor(),
+            Launch::Group(group) => &**group,
         }
     }
 
@@ -590,7 +570,7 @@ impl Launch {
     fn driver(self, plan: PlannedPrograms) -> Result<Driver, DriverError> {
         match self {
             Launch::One(executor) => Driver::from_plan(executor, plan),
-            Launch::Group(group) => group.driver(plan),
+            Launch::Group(group) => Driver::placed_from_plan(group, plan),
         }
     }
 }
@@ -611,7 +591,7 @@ fn place(
             Launch::Group(group),
         )),
         Opened::Pipeline(group) => {
-            let targets = group.executor().target_set();
+            let targets = group.target_set();
             let mut specs = Vec::with_capacity(targets.devices().len());
             for &(id, target) in targets.devices() {
                 let usable_bytes = discovered.available(id).ok_or(StartupError::Admission(
@@ -659,9 +639,9 @@ impl EnginePlan {
             choice: args.backend,
             source,
         })?;
-        let opened_executor = match &opened {
+        let opened_executor: &dyn Executor = match &opened {
             Opened::One(executor) => &**executor,
-            Opened::Pipeline(group) | Opened::Tensor(group) => group.executor(),
+            Opened::Pipeline(group) | Opened::Tensor(group) => &**group,
         };
         let device = opened_executor.device_identity();
         let discovered = observe(&Observation::of(opened_executor));
@@ -806,7 +786,7 @@ fn fit_and_prepare(
         other => StartupError::Capacity(other),
     })?;
     let planning = planning_started.elapsed();
-    let Fit {
+    let CandidateFit {
         chosen,
         footprint,
         ledger,
@@ -851,7 +831,7 @@ fn fit_and_prepare(
         Workload::Encode { .. } => {
             // An encode workload opens no sequence: it serves the contiguous layout with nothing prepared
             // beyond its token rows.
-            let mut driver = driver.serve(Layout::Contiguous);
+            let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
             prepare_encode(
                 &mut driver,
                 &encode_shapes_of(&chosen),

@@ -4,8 +4,11 @@
 
 use std::collections::BTreeSet;
 
+use poot_executor::ExecError;
+use poot_llm::driver::error::{DriverError, FailureClass, InvalidRequest};
 use poot_llm::driver::{Encoded, PrefixOutcome, PrefixSkip, Release, RowSpeculation};
 use poot_models::io::RequestInputs;
+use poot_text::TextError;
 
 use super::*;
 use crate::types::{
@@ -77,11 +80,18 @@ fn default_encoded(rows: &[EncodeRow]) -> Encoded {
 type SamplerProbe = Box<dyn FnMut(u64, &mut Sampler) + Send>;
 
 /// A refusal of the request itself, as the fake's hooks return it.
-pub(crate) fn refused(reason: &str) -> EngineError {
-    EngineError::Refused {
-        class: poot_llm::driver::error::FailureClass::Request,
-        reason: reason.to_string(),
-    }
+pub(crate) fn refused() -> EngineError {
+    DriverError::InvalidRequest(InvalidRequest::EmptyStep).into()
+}
+
+/// A device failure that leaves the engine untrusted, its message naming `reason`.
+pub(crate) fn faulted(reason: &str) -> EngineError {
+    DriverError::Device(ExecError::Host(reason.to_string().into())).into()
+}
+
+/// A step that failed on the device with the engine proved intact, its message naming `reason`.
+pub(crate) fn step_failed(reason: &str) -> EngineError {
+    DriverError::EncodeStep(ExecError::Host(reason.to_string().into())).into()
 }
 
 /// A scripted engine. `picks` gives the tokens a row picks given how many tokens it has committed;
@@ -104,6 +114,8 @@ pub(crate) struct RecordingEngine {
     pub(crate) speculation: Option<RowSpeculation>,
     /// Every `release` fails with this.
     pub(crate) release_error: Option<String>,
+    /// A token the detokenizer fails on.
+    pub(crate) undetokenizable: Option<u32>,
     /// Answers each `Encode` step.
     pub(crate) on_encode: EncodeHook,
     /// Sees each row's sampler once per step, as the driver's pick would.
@@ -135,6 +147,7 @@ impl RecordingEngine {
             poisoned: false,
             speculation: None,
             release_error: None,
+            undetokenizable: None,
             on_encode: Box::new(|rows| Ok(default_encoded(rows))),
             probe: Box::new(|_, _| {}),
             adapters: Vec::new(),
@@ -170,6 +183,15 @@ impl RecordingEngine {
     ) -> Self {
         self.on_step = Box::new(hook);
         self
+    }
+
+    fn check_detokenizable(&self, tokens: &[u32]) -> Result<(), TextError> {
+        match self.undetokenizable {
+            Some(bad) if tokens.contains(&bad) => {
+                Err(TextError::Msg(format!("token {bad} has no text")))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn record(&self, event: Event) {
@@ -211,13 +233,16 @@ impl ServeEngine for RecordingEngine {
     }
 
     /// One `<id>` per token.
-    fn decode(&self, tokens: &[u32]) -> anyhow::Result<String> {
+    fn decode(&self, tokens: &[u32]) -> Result<String, TextError> {
+        self.check_detokenizable(tokens)?;
         Ok(tokens.iter().map(|token| format!("<{token}>")).collect())
     }
 
     /// `<id>` for the newest token, so a stop string names tokens.
-    fn piece(&self, tokens: &[u32], _gen_start: usize) -> anyhow::Result<String> {
-        Ok(format!("<{}>", tokens.last().expect("a token")))
+    fn piece(&self, tokens: &[u32], _gen_start: usize) -> Result<String, TextError> {
+        let newest = *tokens.last().expect("a token");
+        self.check_detokenizable(&[newest])?;
+        Ok(format!("<{newest}>"))
     }
 
     fn open(&mut self, request: OpenRequest<'_>) -> Result<Opening<FakeSeq>, EngineError> {
@@ -275,7 +300,7 @@ impl ServeEngine for RecordingEngine {
         self.record(Event::Step(call.clone()));
         self.steps += 1;
         if let Err(error) = (self.on_step)(self.steps, &call) {
-            if matches!(error, EngineError::Fault(_)) {
+            if error.class() == FailureClass::Fault {
                 self.poisoned = true;
             }
             return Err(error);
@@ -329,7 +354,7 @@ impl ServeEngine for RecordingEngine {
     fn release(&mut self, seq: FakeSeq, mode: Release) -> Result<PrefixOutcome, EngineError> {
         self.record(Event::Release { seq: seq.0, mode });
         if let Some(reason) = &self.release_error {
-            return Err(EngineError::Fault(reason.clone()));
+            return Err(faulted(reason));
         }
         // A release frees the sequence's state, which clears a poisoned device in this fake.
         self.poisoned = false;

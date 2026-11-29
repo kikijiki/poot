@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use poot_eval::test_support::weight_map_oracle::eval_mapped;
 use poot_executor::{
-    Device, Dispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats, HostSync,
-    StateScope, StepInputs, StepOutputs,
+    Device, DeviceDispatch, Engine, EntryId, ExecError, ExecutableId, Executor, ExecutorStats,
+    HostSync, StateScope, StepInputs, StepOutputs,
 };
 use poot_graph_ir::op::SampleRule;
 use poot_graph_ir::{Slot, SlotKey};
@@ -41,9 +41,10 @@ use poot_graph_plan::{
 };
 use poot_llm::driver::error::{DriverError, InvalidOptions, Unsupported};
 use poot_llm::driver::{
-    AdapterRef, Admission, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
-    Head, Layout, LoadOptions, MatmulPrecision, ModelHandle, PoolShape, PreparedSetLimits, Release,
-    RowWork, SeqRequest, ServingShapes, State, StepRow, Warm, open_executor, program_retention,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
+    EntrySuffix, GenerateRequest, LoadOptions, MatmulPrecision, ModelHandle, PoolShape,
+    PreparedSetLimits, Release, RowWork, SeqRequest, ServingShapes, State, StepRow, Warm,
+    open_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::{KV_BLOCK, KvDtype, KvLayout, Model, StepShape, StepSpec, TraceError};
@@ -454,7 +455,7 @@ impl Device for FakeDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -524,6 +525,9 @@ impl Executor for Counting {
         limits: poot_graph_plan::CompileLimits,
     ) -> poot_graph_plan::DeviceOptions {
         self.inner.device_options(limits)
+    }
+    fn device_memory(&self) -> Vec<poot_executor::DeviceMemory> {
+        self.inner.device_memory()
     }
     fn free_memory_bytes(&self) -> Option<u64> {
         self.inner.free_memory_bytes()
@@ -655,12 +659,13 @@ fn fake_driver(
     (driver, loads, dir)
 }
 
-const GREEDY: Head = Head::GREEDY;
-const SAMPLED: Head = Head::Sample(poot_blocks::sampling::SampleSpec::draw(SampleRule::Gumbel));
+const GREEDY: EntrySuffix = EntrySuffix::GREEDY;
+const SAMPLED: EntrySuffix =
+    EntrySuffix::Sample(poot_blocks::sampling::SampleSpec::draw(SampleRule::Gumbel));
 
-fn admitted(heads: &[Head]) -> ServingShapes<'_> {
+fn admitted(heads: &[EntrySuffix]) -> ServingShapes<'_> {
     ServingShapes {
-        layout: Layout::Contiguous,
+        layout: AdmittedKvLayout::Contiguous,
         rows: &[NonZeroUsize::MIN],
         heads,
         warm: Warm::Admitted,
@@ -832,7 +837,7 @@ fn assert_generate_matches_the_oracle(choice: BackendChoice, backend: DeviceBack
 
     let mut driver = Driver::new(handle, executor, driver_options(8, 64))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     assert_runs_the_oracles_program(&driver);
     let generation = driver
         .generate(
@@ -1029,7 +1034,7 @@ fn assert_four_paged_rows_equal_single_row_runs(choice: BackendChoice, backend: 
     let handle = Arc::new(load(&dir));
     let mut alone = Driver::new(Arc::clone(&handle), reference, driver_options(8, 64))
         .unwrap()
-        .serve(Layout::Contiguous);
+        .serve(AdmittedKvLayout::Contiguous);
     let batched = Driver::new(handle, executor, driver_options(8, 64)).unwrap();
 
     let want: Vec<Vec<u32>> = ROW_PROMPTS
@@ -1053,12 +1058,12 @@ fn assert_four_paged_rows_equal_single_row_runs(choice: BackendChoice, backend: 
 
     let mut batched = batched
         .prepare(&ServingShapes {
-            layout: Layout::Paged(PoolShape {
+            layout: AdmittedKvLayout::Paged(PoolShape {
                 blocks: nz(8),
                 max_seqs: nz(4),
             }),
             rows: &[nz(4)],
-            heads: &[Head::GREEDY],
+            heads: &[EntrySuffix::GREEDY],
             warm: Warm::Admitted,
             windows: &[],
             adapters: &[],

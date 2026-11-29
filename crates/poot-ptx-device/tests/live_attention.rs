@@ -81,7 +81,7 @@ fn a_declined_live_attention_graph_runs_as_primitives_on_ptx() {
 /// with different lengths, NaN in every key and value past each length) runs as generic primitives at its own
 /// dtype, the two-byte `Select` guarding keys, values and scores. The output is finite and within the two-byte
 /// tier of the guarded graph's CPU evaluation and of the first-`len` keys' oracle. Mutation: emit the select
-/// as an unconditional `if_true` in `emit_select` (kernelgen `fused.rs`); the poisoned tail reaches the
+/// as an unconditional `if_true` in `emit_select` (kernelgen `fused/integer.rs`); the poisoned tail reaches the
 /// matmuls and the finiteness assertion fails.
 #[test]
 fn a_narrow_live_attention_graph_runs_on_ptx_and_never_reads_the_poisoned_tail() {

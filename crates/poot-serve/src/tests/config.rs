@@ -571,15 +571,43 @@ fn the_placement_flag_parses_a_device_group_strictly() {
     }
 }
 
-/// A device group records no device timing: asking for both is a startup error before anything loads.
+/// `--device-timing` opens a device group timed. `wgpu` devices form no group, so no GPU opens
+/// either way, and the two paths are told apart by what each checks first: the timed open refuses
+/// the detail's zero bound, and the counters-only open refuses the missing capability.
+///
+/// Mutation: open every group with `open_group` in `startup::open_ranks`; the detailed open reports
+/// the missing capability instead of the bound.
 #[test]
-fn a_device_group_refuses_device_timing() {
-    let config = config(&["--placement", "tensor:0,1", "--device-timing"]);
-    let error = crate::startup::engine_args(&config, DraftPolicy::Off)
-        .expect_err("a group with device timing");
-    assert!(error.to_string().contains("--device-timing"), "{error}");
-    let ok = self::config(&["--placement", "tensor:0,1"]);
-    assert!(crate::startup::engine_args(&ok, DraftPolicy::Off).is_ok());
+fn device_timing_opens_a_timed_device_group() {
+    use crate::config::TelemetryConfig;
+    use crate::startup::open_ranks;
+    use poot_llm::driver::error::{DriverError, InvalidOptions, Unsupported};
+
+    let refusal = |telemetry| match open_ranks(BackendChoice::Wgpu, &[0, 1], telemetry) {
+        Err(error) => error,
+        Ok(_) => panic!("wgpu devices form no group"),
+    };
+    let detailed = refusal(TelemetryConfig::Detailed(DetailedTiming {
+        max_retained_steps: 0,
+        ..DetailedTiming::default_diagnostic()
+    }));
+    assert!(
+        matches!(
+            detailed,
+            DriverError::InvalidOptions(InvalidOptions::TimingBoundZero {
+                bound: "max_retained_steps"
+            })
+        ),
+        "{detailed}"
+    );
+    let counters = refusal(TelemetryConfig::CountersOnly);
+    assert!(
+        matches!(
+            counters,
+            DriverError::Unsupported(Unsupported::MultiDevice { .. })
+        ),
+        "{counters}"
+    );
 }
 
 /// POOT-1204 SC-004: `--rows` and `--max-seq` take positive whole numbers; zero and text are refused at

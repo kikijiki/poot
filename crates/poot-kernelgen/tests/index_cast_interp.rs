@@ -62,7 +62,7 @@ fn a_cast_step_converts_an_i32_leaf_to_the_nearest_f32() {
     let words = [16_777_217, -1, 0, i32::MIN, 3, 16_777_219];
     let kernel = kg::FusedKernel {
         leaf_tys: vec![kg::LeafTy::I32],
-        steps: vec![kg::FusedStep {
+        steps: vec![kg::ScalarStep {
             op: kg::FusedScalarOp::I32ToF32,
             inputs: vec![kg::FusedInput::Leaf(kg::LeafId::new(0))],
         }],
@@ -98,18 +98,18 @@ fn an_exact_i32_chain_then_a_cast_then_float_arithmetic_is_one_region() {
     let kernel = kg::FusedKernel {
         leaf_tys: vec![kg::LeafTy::I32, kg::LeafTy::I32, kg::LeafTy::F32],
         steps: vec![
-            kg::FusedStep {
+            kg::ScalarStep {
                 op: kg::FusedScalarOp::GeU,
                 inputs: vec![
                     kg::FusedInput::Leaf(kg::LeafId::new(0)),
                     kg::FusedInput::Leaf(kg::LeafId::new(1)),
                 ],
             },
-            kg::FusedStep {
+            kg::ScalarStep {
                 op: kg::FusedScalarOp::I32ToF32,
                 inputs: vec![kg::FusedInput::Step(kg::StepId::new(0))],
             },
-            kg::FusedStep {
+            kg::ScalarStep {
                 op: kg::FusedScalarOp::Binary(poot_kernel_ir::BinOp::Mul),
                 inputs: vec![
                     kg::FusedInput::Step(kg::StepId::new(1)),

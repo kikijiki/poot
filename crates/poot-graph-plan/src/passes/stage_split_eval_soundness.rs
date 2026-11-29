@@ -13,7 +13,7 @@ use poot_graph_ir::ValueId;
 use poot_graph_ir::builder::Builder;
 use poot_graph_ir::graph::Slot;
 use poot_graph_ir::graph::StateRole;
-use poot_graph_ir::op::BinOp;
+use poot_graph_ir::op::ElementwiseBinOp;
 use poot_graph_ir::types::TensorType;
 use poot_tensor::HostTensor;
 
@@ -29,7 +29,7 @@ fn layered_graph(layers: usize) -> (Graph, HashMap<ValueId, Value>) {
     let mut hidden = x;
     let mut state = Vec::new();
     for layer in 0..layers {
-        let scaled = b.binary(BinOp::Mul, hidden, w).unwrap();
+        let scaled = b.binary(ElementwiseBinOp::Mul, hidden, w).unwrap();
         let k_in = b
             .state_input(
                 &format!("k{layer}"),
@@ -37,8 +37,8 @@ fn layered_graph(layers: usize) -> (Graph, HashMap<ValueId, Value>) {
                 StateRole::Recurrent,
             )
             .unwrap();
-        let k_out = b.binary(BinOp::Add, k_in, scaled).unwrap();
-        let next = b.binary(BinOp::Add, scaled, k_out).unwrap();
+        let k_out = b.binary(ElementwiseBinOp::Add, k_in, scaled).unwrap();
+        let next = b.binary(ElementwiseBinOp::Add, scaled, k_out).unwrap();
         state.push((k_in, k_out));
         hidden = next;
     }

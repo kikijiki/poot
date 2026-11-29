@@ -2,7 +2,7 @@
 //! the error (`unwrap`, `expect`, `?`) or goes through `poot_runtime_common::device_skip` (`open_or_skip`), which
 //! panics when the lane requires the backend (`POOT_REQUIRE_<BACKEND>=1`) and prints the `POOT-SKIP` line the lane
 //! gates read otherwise. Device constructors never read the switch themselves, so a hand-written
-//! `match Context::new() { Err(_) => return }` is a skip that passes under a lane that requires the device.
+//! `match WgpuContext::new() { Err(_) => return }` is a skip that passes under a lane that requires the device.
 //!
 //! The scan reads the test code of every crate (files under `tests/`, `tests.rs` and `*_tests.rs`, modules
 //! declared `#[cfg(test)]`, and everything after a column-0 `#[cfg(test)] mod`) and reports each call of a GPU
@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Substrings that open a GPU backend. An unqualified `Context::new(` is wgpu's or raw Vulkan's.
+/// Substrings that open a GPU backend. `Context::new(` is a substring of the wgpu, raw Vulkan and PTX context constructors.
 const CONSTRUCTORS: &[&str] = &[
     "Context::new(",
     "Context::new_with_options(",
@@ -28,6 +28,7 @@ const CONSTRUCTORS: &[&str] = &[
     "open_executor(",
     "open_timed_executor(",
     "open_group(",
+    "open_timed_group(",
 ];
 
 /// `(path suffix, reason)`: test code that opens a device without `open_or_skip`.
@@ -44,6 +45,11 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "crates/poot-llm/src/driver/open.rs",
         "the zero-timing-bound row expects the open to be refused before any device opens",
+    ),
+    (
+        "crates/poot-llm/src/driver/placed_tests.rs",
+        "the group admission row asks the real kinds with no collectives to group and expects the refusal \
+         before any device opens; every other device of the file is a fake",
     ),
     (
         "crates/poot-llm/tests/host/",
@@ -277,7 +283,7 @@ fn workspace_root() -> PathBuf {
 }
 
 /// No test opens a GPU backend in a way that skips silently under a lane that requires it.
-/// Mutation: put `match Context::new() { Ok(c) => c, Err(_) => return }` back into any device test.
+/// Mutation: put `match WgpuContext::new() { Ok(c) => c, Err(_) => return }` back into any device test.
 #[test]
 fn no_test_skips_a_required_backend_silently() {
     let found = findings(&workspace_root());

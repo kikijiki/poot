@@ -1,5 +1,4 @@
 use super::*;
-use poot_llm::driver::error::FailureClass;
 
 #[test]
 fn prometheus_exposition_is_well_formed() {
@@ -158,15 +157,12 @@ fn generation_terminal_failure_accounting_boundary_is_exact_once() {
         match case {
             GenerationFailureAccountingCase::DeliveredDirect
             | GenerationFailureAccountingCase::DroppedDirect => {
-                let _ = job.reply.send(GenEvent::failed(
-                    &metrics,
-                    FailureClass::Fault,
-                    "direct failure",
-                ));
+                let cause = Failure::refused(faulted("direct failure"));
+                let _ = job.reply.send(GenEvent::failed(&metrics, cause));
             }
             GenerationFailureAccountingCase::DeliveredRejection
             | GenerationFailureAccountingCase::DroppedRejection => {
-                reject_job(job, &metrics, FailureClass::Fault, "rejected");
+                reject_job(job, &metrics, Failure::refused(faulted("rejected")));
             }
             GenerationFailureAccountingCase::ActiveFailure
             | GenerationFailureAccountingCase::ActiveShutdown
@@ -175,8 +171,8 @@ fn generation_terminal_failure_accounting_boundary_is_exact_once() {
                 // open. QueuedShutdown: the engine faults on a first request while this one waits.
                 let mut engine = RecordingEngine::new(1).on_step(move |_, _| {
                     Err(match case {
-                        GenerationFailureAccountingCase::ActiveFailure => refused("refused"),
-                        _ => EngineError::Fault("faulted".into()),
+                        GenerationFailureAccountingCase::ActiveFailure => refused(),
+                        _ => faulted("faulted"),
                     })
                 });
                 let (tx, rx) = mpsc::channel();

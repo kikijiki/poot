@@ -4,7 +4,7 @@
 //! engine allocates from the stage programs, never a hand-built plan.
 use std::collections::HashMap;
 
-use poot_graph_ir::{BinOp, Builder, Graph, Slot, TensorType, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, Slot, TensorType};
 
 use super::tests::{options, pipeline, staged};
 use crate::EntryArena;
@@ -31,9 +31,11 @@ fn widening_layers() -> Graph {
                 TensorType::f32(vec![4 * width, width]),
             )
             .unwrap();
-        let wide = b.unary(UnOp::Tanh, b.matmul(h, up).unwrap()).unwrap();
+        let wide = b
+            .unary(ElementwiseUnOp::Tanh, b.matmul(h, up).unwrap())
+            .unwrap();
         let narrow = b.matmul(wide, down).unwrap();
-        h = b.binary(BinOp::Add, h, narrow).unwrap();
+        h = b.binary(ElementwiseBinOp::Add, h, narrow).unwrap();
     }
     b.finish(h).unwrap()
 }

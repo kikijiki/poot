@@ -14,14 +14,14 @@ use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use poot_graph_ir::{BinOp, Builder, Graph};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph};
 use poot_quant::weights::{WeightKey, WeightStore};
 use poot_weights::{
     AttnRole, FfnRole, Mamba2Role, NormRole, WeightId, WeightMap, WeightRole, WeightView,
 };
 
 use crate::components::attention::{AttentionParams, AttentionWeights, attention};
-use crate::components::dims::{Field, Fields};
+use crate::components::dims::{ConfigField, Fields};
 use crate::components::ffn::{PlainMlpWeights, relu2_mlp};
 use crate::components::linear::{Weight, WeightError};
 use crate::components::mamba2::{Mamba2Params, Mamba2Weights, mamba2};
@@ -101,7 +101,7 @@ impl NemotronHConfig {
     /// typed [`ModelError::Config`].
     pub fn from_raw(raw: &RawConfig<'_>) -> Result<Self, ModelError> {
         let fields = Fields::new(raw, FAMILY);
-        let count = |key: &'static str| fields.count(Field::hf(key), None);
+        let count = |key: &'static str| fields.count(ConfigField::hf(key), None);
         let width = count("hidden_size")?;
         let layers = count("num_hidden_layers")?;
         let RawConfig::HfJson { config, .. } = raw else {
@@ -114,9 +114,9 @@ impl NemotronHConfig {
             .as_str()
             .ok_or(fields.error("hybrid_override_pattern", ConfigReason::WrongType))?;
         // `rms_norm_eps` and `layer_norm_epsilon` are one value (both 1e-5 on every released config).
-        let eps = match fields.opt_f32(Field::hf("rms_norm_eps"))? {
+        let eps = match fields.opt_f32(ConfigField::hf("rms_norm_eps"))? {
             Some(eps) => eps,
-            None => fields.float(Field::hf("layer_norm_epsilon"), 1e-5)?,
+            None => fields.float(ConfigField::hf("layer_norm_epsilon"), 1e-5)?,
         };
         let norm = NormParams::new(eps).map_err(|e| e.for_family(FAMILY))?;
         let mamba = Mamba2Params::new(
@@ -130,13 +130,13 @@ impl NemotronHConfig {
         .map_err(|e| e.for_family(FAMILY))?;
         let attention = AttentionParams::nope(
             count("num_attention_heads")?,
-            fields.count(Field::hf("num_key_value_heads"), None)?,
+            fields.count(ConfigField::hf("num_key_value_heads"), None)?,
             count("attention_head_dim")?,
             false,
         )
         .map_err(|e| e.for_family(FAMILY))?;
         for unsupported in ["use_bias", "mamba_proj_bias", "attention_bias", "mlp_bias"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }
@@ -356,7 +356,7 @@ impl Model for NemotronH {
                     Mixer::Attention(w) => attention(b, &step, l, h, w, &p.attention)?,
                     Mixer::Mlp(w) => relu2_mlp(b, h, w)?,
                 };
-                Ok::<_, TraceError>(b.binary(BinOp::Add, x, y)?)
+                Ok::<_, TraceError>(b.binary(ElementwiseBinOp::Add, x, y)?)
             },
         )?;
         Ok(step.finish(b, logits)?)

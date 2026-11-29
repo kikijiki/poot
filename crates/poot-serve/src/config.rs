@@ -14,11 +14,11 @@ use clap::Parser;
 use poot_executor::DetailedTiming;
 use poot_llm::driver::MatmulPrecision;
 use poot_llm::driver::{BackendChoice, LoadOptions};
-use poot_models::model::KvDtype;
+use poot_models::model::{KvDtype, UnknownKvDtype};
 use poot_text::ChatTemplateOverride;
 
 use crate::admin::{AdminKey, LoraAdminPolicy};
-use crate::lifecycle::ServerDrainTimeout;
+use crate::lifecycle::{DrainTimeoutError, ServerDrainTimeout};
 
 /// Connections served at once when `--max-connections` is not given.
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -314,7 +314,10 @@ impl ServeConfig {
 
     /// The LoRA administration policy for a listener bound to `listener_ip`: the key `--lora-admin-key-file`
     /// named, else loopback-only access, else disabled.
-    pub(crate) fn lora_admin_policy(&self, listener_ip: IpAddr) -> anyhow::Result<LoraAdminPolicy> {
+    pub(crate) fn lora_admin_policy(
+        &self,
+        listener_ip: IpAddr,
+    ) -> Result<LoraAdminPolicy, ConfigError> {
         LoraAdminPolicy::from_configured_key(
             listener_ip,
             self.lora_admin_key_file.as_ref().map(AdminKey::as_str),
@@ -341,152 +344,205 @@ impl ServeConfig {
     }
 }
 
-fn parse_placement(spec: &str) -> Result<PlacementSpec, String> {
+/// Why a command-line value is refused. Each is a startup error.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ConfigError {
+    #[error("{spec:?}: expected single, pipeline:ORD,ORD,... or tensor:ORD,ORD,...")]
+    PlacementShape { spec: String },
+    #[error("the GPU ordinal {raw:?} is not a whole number")]
+    Ordinal { raw: String },
+    #[error("GPU {ordinal} is named twice")]
+    RepeatedGpu { ordinal: usize },
+    #[error("a {kind} placement needs at least two GPUs, got {count}")]
+    GroupTooSmall { kind: String, count: usize },
+    #[error("unknown placement {kind:?}: expected single, pipeline or tensor")]
+    UnknownPlacement { kind: String },
+    #[error("must be a non-negative whole number, got {raw:?}")]
+    Negative { raw: String },
+    #[error("is too large, got {raw:?}")]
+    TooLarge { raw: String },
+    #[error("must be a whole number, got {raw:?}")]
+    NotWhole { raw: String },
+    #[error("must be greater than zero, got 0")]
+    Zero,
+    #[error("must be at most {max}, got {value}")]
+    AboveMax { max: usize, value: usize },
+    #[error(transparent)]
+    DrainTimeout(#[from] DrainTimeoutError),
+    #[error("{what} {raw:?} is not a positive integer")]
+    NotPositive { what: &'static str, raw: String },
+    #[error("{raw:?}: expected exact, narrow or split")]
+    MatmulPrecision { raw: String },
+    #[error(transparent)]
+    KvDtype(#[from] UnknownKvDtype),
+    #[error("{spec:?}: expected NGRAM:K")]
+    DraftLookupShape { spec: String },
+    #[error("{spec:?}: expected PATH:K")]
+    DraftModelShape { spec: String },
+    #[error("{spec:?}: the model path is empty")]
+    EmptyDraftPath { spec: String },
+    #[error("cannot read the key file {path:?}: {source}")]
+    KeyFileUnreadable {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path:?}: {source}")]
+    KeyFile {
+        path: String,
+        #[source]
+        source: Box<ConfigError>,
+    },
+    #[error("the LoRA admin key must be one non-empty RFC 6750 b64token")]
+    KeyShape,
+}
+
+fn parse_placement(spec: &str) -> Result<PlacementSpec, ConfigError> {
     if spec == "single" {
         return Ok(PlacementSpec::Single);
     }
-    let (kind, list) = spec.split_once(':').ok_or_else(|| {
-        format!("{spec:?}: expected single, pipeline:ORD,ORD,... or tensor:ORD,ORD,...")
-    })?;
+    let (kind, list) = spec
+        .split_once(':')
+        .ok_or_else(|| ConfigError::PlacementShape { spec: spec.into() })?;
     let mut ordinals = Vec::new();
-    for ordinal in list.split(',') {
-        let ordinal: usize = ordinal
+    for raw in list.split(',') {
+        let ordinal: usize = raw
             .trim()
             .parse()
-            .map_err(|_| format!("the GPU ordinal {ordinal:?} is not a whole number"))?;
+            .map_err(|_| ConfigError::Ordinal { raw: raw.into() })?;
         if ordinals.contains(&ordinal) {
-            return Err(format!("GPU {ordinal} is named twice"));
+            return Err(ConfigError::RepeatedGpu { ordinal });
         }
         ordinals.push(ordinal);
     }
     if ordinals.len() < 2 {
-        return Err(format!(
-            "a {kind} placement needs at least two GPUs, got {}",
-            ordinals.len()
-        ));
+        return Err(ConfigError::GroupTooSmall {
+            kind: kind.into(),
+            count: ordinals.len(),
+        });
     }
     match kind {
         "pipeline" => Ok(PlacementSpec::Pipeline { ordinals }),
         "tensor" => Ok(PlacementSpec::Tensor { ordinals }),
-        other => Err(format!(
-            "unknown placement {other:?}: expected single, pipeline or tensor"
-        )),
+        other => Err(ConfigError::UnknownPlacement { kind: other.into() }),
     }
 }
 
-/// A non-negative whole number. A sign, a fraction, text and an overflow each get their own message, so a
+/// A non-negative whole number. A sign, a fraction, text and an overflow each get their own refusal, so a
 /// bad value is never read as some other number.
-fn whole_number(raw: &str) -> Result<u64, String> {
+fn whole_number(raw: &str) -> Result<u64, ConfigError> {
     let value = raw.trim();
     if value.starts_with('-') {
-        return Err(format!("must be a non-negative whole number, got {raw:?}"));
+        return Err(ConfigError::Negative { raw: raw.into() });
     }
     value.parse::<u64>().map_err(|error| match error.kind() {
-        std::num::IntErrorKind::PosOverflow => format!("is too large, got {raw:?}"),
-        _ => format!("must be a whole number, got {raw:?}"),
+        std::num::IntErrorKind::PosOverflow => ConfigError::TooLarge { raw: raw.into() },
+        _ => ConfigError::NotWhole { raw: raw.into() },
     })
 }
 
-fn parse_count(raw: &str) -> Result<usize, String> {
+fn parse_count(raw: &str) -> Result<usize, ConfigError> {
     let value = whole_number(raw)?;
-    usize::try_from(value).map_err(|_| format!("is too large, got {raw:?}"))
+    usize::try_from(value).map_err(|_| ConfigError::TooLarge { raw: raw.into() })
 }
 
-fn parse_pending_requests(raw: &str) -> Result<NonZeroUsize, String> {
+fn parse_pending_requests(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the pending request count")
 }
 
 /// A body cap in MiB: positive, and small enough that the byte count is exact.
-fn parse_body_mib(raw: &str) -> Result<usize, String> {
+fn parse_body_mib(raw: &str) -> Result<usize, ConfigError> {
     bounded_count(raw, MAX_BODY_MIB)
 }
 
-fn parse_positive_secs(raw: &str) -> Result<Duration, String> {
+fn parse_positive_secs(raw: &str) -> Result<Duration, ConfigError> {
     match whole_number(raw)? {
-        0 => Err("must be greater than zero, got 0".to_string()),
+        0 => Err(ConfigError::Zero),
         secs => Ok(Duration::from_secs(secs)),
     }
 }
 
-fn parse_drain_timeout(raw: &str) -> Result<ServerDrainTimeout, String> {
-    ServerDrainTimeout::from_secs(whole_number(raw)?).map_err(|error| error.to_string())
+fn parse_drain_timeout(raw: &str) -> Result<ServerDrainTimeout, ConfigError> {
+    Ok(ServerDrainTimeout::from_secs(whole_number(raw)?)?)
 }
 
 /// A positive count no larger than `max`, for the timing bounds: zero would disable what the flag
 /// bounds and an unbounded value would defeat the bound.
-fn bounded_count(raw: &str, max: usize) -> Result<usize, String> {
+fn bounded_count(raw: &str, max: usize) -> Result<usize, ConfigError> {
     let value = parse_count(raw)?;
     match value {
-        0 => Err("must be greater than zero, got 0".to_string()),
-        value if value > max => Err(format!("must be at most {max}, got {value}")),
+        0 => Err(ConfigError::Zero),
+        value if value > max => Err(ConfigError::AboveMax { max, value }),
         value => Ok(value),
     }
 }
 
-fn parse_timing_steps(raw: &str) -> Result<usize, String> {
+fn parse_timing_steps(raw: &str) -> Result<usize, ConfigError> {
     bounded_count(raw, MAX_TIMING_STEPS)
 }
 
-fn parse_timing_dispatch_records(raw: &str) -> Result<usize, String> {
+fn parse_timing_dispatch_records(raw: &str) -> Result<usize, ConfigError> {
     bounded_count(raw, MAX_TIMING_DISPATCH_RECORDS)
 }
 
-fn parse_timing_queries(raw: &str) -> Result<usize, String> {
+fn parse_timing_queries(raw: &str) -> Result<usize, ConfigError> {
     bounded_count(raw, MAX_TIMING_QUERIES)
 }
 
-fn parse_timing_sample_every(raw: &str) -> Result<u32, String> {
+fn parse_timing_sample_every(raw: &str) -> Result<u32, ConfigError> {
     let value = bounded_count(raw, MAX_TIMING_SAMPLE_EVERY as usize)?;
     Ok(u32::try_from(value).expect("bounded by u32"))
 }
 
-fn positive(text: &str, what: &str) -> Result<NonZeroUsize, String> {
+fn positive(text: &str, what: &'static str) -> Result<NonZeroUsize, ConfigError> {
     text.trim()
         .parse::<NonZeroUsize>()
-        .map_err(|_| format!("{what} {text:?} is not a positive integer"))
+        .map_err(|_| ConfigError::NotPositive {
+            what,
+            raw: text.into(),
+        })
 }
 
-fn parse_rows(raw: &str) -> Result<NonZeroUsize, String> {
+fn parse_rows(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the row count")
 }
 
-fn parse_max_seq(raw: &str) -> Result<NonZeroUsize, String> {
+fn parse_max_seq(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the position count")
 }
 
-fn parse_expert_pool(raw: &str) -> Result<NonZeroUsize, String> {
+fn parse_expert_pool(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the pool row count")
 }
 
-fn parse_matmul_precision(raw: &str) -> Result<MatmulPrecision, String> {
-    MatmulPrecision::parse(raw).ok_or_else(|| format!("{raw:?}: expected exact, narrow or split"))
+fn parse_matmul_precision(raw: &str) -> Result<MatmulPrecision, ConfigError> {
+    MatmulPrecision::parse(raw).ok_or_else(|| ConfigError::MatmulPrecision { raw: raw.into() })
 }
 
-fn parse_kv_dtype(raw: &str) -> Result<KvDtype, String> {
-    raw.parse()
-        .map_err(|error: poot_models::model::UnknownKvDtype| error.to_string())
+fn parse_kv_dtype(raw: &str) -> Result<KvDtype, ConfigError> {
+    Ok(raw.parse::<KvDtype>()?)
 }
 
-fn parse_draft_mtp(raw: &str) -> Result<NonZeroUsize, String> {
+fn parse_draft_mtp(raw: &str) -> Result<NonZeroUsize, ConfigError> {
     positive(raw, "the draft length")
 }
 
-fn parse_draft_lookup(spec: &str) -> Result<PromptLookup, String> {
+fn parse_draft_lookup(spec: &str) -> Result<PromptLookup, ConfigError> {
     let (ngram, k) = spec
         .split_once(':')
-        .ok_or_else(|| format!("{spec:?}: expected NGRAM:K"))?;
+        .ok_or_else(|| ConfigError::DraftLookupShape { spec: spec.into() })?;
     Ok(PromptLookup {
         ngram: positive(ngram, "the n-gram length")?,
         k: positive(k, "the draft length")?,
     })
 }
 
-fn parse_draft_model(spec: &str) -> Result<DraftModel, String> {
+fn parse_draft_model(spec: &str) -> Result<DraftModel, ConfigError> {
     let (path, k) = spec
         .rsplit_once(':')
-        .ok_or_else(|| format!("{spec:?}: expected PATH:K"))?;
+        .ok_or_else(|| ConfigError::DraftModelShape { spec: spec.into() })?;
     if path.is_empty() {
-        return Err(format!("{spec:?}: the model path is empty"));
+        return Err(ConfigError::EmptyDraftPath { spec: spec.into() });
     }
     Ok(DraftModel {
         path: path.to_string(),

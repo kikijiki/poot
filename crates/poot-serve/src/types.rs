@@ -6,13 +6,15 @@ use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use poot_llm::driver::error::FailureClass;
+use poot_llm::driver::error::{DriverError, FailureClass};
 use poot_llm::driver::identity::RunIdentity;
 use poot_llm::driver::{AdapterRef, DriverCaps, Encoded, ModelHandle};
 use poot_llm::encoders::Pooling;
 use poot_llm::{Sampler, TokenLogprob};
 use poot_models::io::RequestInputs;
+use poot_text::TextError;
 
+use crate::batch::engine::{EngineError, EngineFault};
 use crate::metrics::Metrics;
 use crate::vision::ImageClient;
 
@@ -112,16 +114,28 @@ pub(crate) enum AdminReply {
 }
 
 /// Why an administration operation did not happen. Nothing was applied in any variant.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum AdminError {
-    /// The driver or the request refused it: `class` decides the status.
-    #[error("{reason}")]
-    Refused { class: FailureClass, reason: String },
+    #[error("the served model is an encoder: it generates nothing to adapt")]
+    EncoderModel,
+    #[error("lora adapter {0:?} is already loaded")]
+    AlreadyLoaded(String),
+    #[error("load the adapter at {path:?}: {source}")]
+    Load {
+        path: String,
+        #[source]
+        source: Arc<poot_load::CheckpointLoadError>,
+    },
+    /// The driver refused to capture or prepare the adapter set: its class decides the status.
+    #[error(transparent)]
+    Driver(Arc<DriverError>),
     #[error("lora adapter {0:?} is not registered")]
     NotFound(String),
-    /// The adapter is held by running requests.
-    #[error("{0}")]
-    Busy(String),
+    /// The adapter is held by running requests, so the driver did not unload it.
+    #[error(transparent)]
+    Busy(Arc<DriverError>),
+    #[error("the engine faulted: {0}")]
+    Faulted(Arc<EngineFault>),
     #[error("engine thread is gone")]
     EngineUnavailable,
 }
@@ -129,7 +143,11 @@ pub(crate) enum AdminError {
 impl AdminError {
     pub(crate) fn status(&self) -> u16 {
         match self {
-            AdminError::Refused { class, .. } => class_status(*class),
+            AdminError::EncoderModel | AdminError::AlreadyLoaded(_) | AdminError::Load { .. } => {
+                class_status(FailureClass::Request)
+            }
+            AdminError::Driver(error) => class_status(error.class()),
+            AdminError::Faulted(_) => class_status(FailureClass::Fault),
             AdminError::NotFound(_) => 404,
             AdminError::Busy(_) => 409,
             AdminError::EngineUnavailable => 503,
@@ -281,12 +299,8 @@ pub(crate) enum GenEvent {
 impl GenEvent {
     /// The only production constructor of a failure event. Building the `AccountedGenerationFailure`
     /// records the producer-side terminal error first, even if the receiver is gone.
-    pub(crate) fn failed(
-        metrics: &Metrics,
-        class: FailureClass,
-        message: impl Into<String>,
-    ) -> Self {
-        GenEvent::Failed(AccountedGenerationFailure::new(metrics, class, message))
+    pub(crate) fn failed(metrics: &Metrics, cause: Failure) -> Self {
+        GenEvent::Failed(AccountedGenerationFailure::new(metrics, cause))
     }
 
     /// The `GenEvent`-typed wrapper over [`deliver_terminal`]: build the `Done`, publish its outcome
@@ -392,38 +406,74 @@ impl ChoiceReply {
     }
 }
 
-/// A producer failure whose `requests_errored` increment already happened. The private fields and sole
+/// Why a job the engine took did not complete. It carries the typed cause to the response, which asks it
+/// for the [`FailureClass`] its status is answered with. A cause is shared because one refused step or
+/// one fault fails many requests.
+#[derive(Clone, Debug, thiserror::Error)]
+pub(crate) enum Failure {
+    #[error("the request waited {waited_secs} s for the engine and was not started")]
+    NotStarted { waited_secs: u64 },
+    #[error("a prompt of {prompt} tokens does not fit the engine's {max_seq} positions")]
+    PromptTooLong { prompt: usize, max_seq: usize },
+    #[error("the KV pool cannot hold the request: {needed_blocks} more blocks needed")]
+    KvPoolExhausted { needed_blocks: usize },
+    /// An engine call the loop made for this request was refused; the engine serves on.
+    #[error(transparent)]
+    Refused(Arc<EngineError>),
+    /// The engine's state cannot be trusted any more: every request fails with the same fault.
+    #[error("the engine faulted: {0}")]
+    Faulted(Arc<EngineFault>),
+    /// A generated token could not be turned into text: the request fails rather than lose it.
+    #[error("detokenizing the generated tokens failed: {0}")]
+    Detokenize(Arc<TextError>),
+}
+
+impl Failure {
+    pub(crate) fn refused(error: EngineError) -> Self {
+        Failure::Refused(Arc::new(error))
+    }
+
+    pub(crate) fn class(&self) -> FailureClass {
+        match self {
+            Failure::PromptTooLong { .. } => FailureClass::Request,
+            Failure::NotStarted { .. } | Failure::KvPoolExhausted { .. } => {
+                FailureClass::Unsupported
+            }
+            Failure::Refused(error) => error.class(),
+            Failure::Faulted(_) => FailureClass::Fault,
+            Failure::Detokenize(_) => FailureClass::Step,
+        }
+    }
+}
+
+/// A producer failure whose `requests_errored` increment already happened. The private field and sole
 /// constructor keep uncounted failures out; the distinct type stops the response side counting it again.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct AccountedGenerationFailure {
-    class: FailureClass,
-    message: String,
+    cause: Failure,
 }
 
 impl AccountedGenerationFailure {
     /// Count the failure, then build it: the count exists before the failure can be observed.
-    pub(crate) fn new(metrics: &Metrics, class: FailureClass, message: impl Into<String>) -> Self {
+    pub(crate) fn new(metrics: &Metrics, cause: Failure) -> Self {
         metrics.record_terminal_failure();
-        Self {
-            class,
-            message: message.into(),
-        }
+        Self { cause }
     }
 
     pub(crate) fn class(&self) -> FailureClass {
-        self.class
+        self.cause.class()
     }
 }
 
 impl std::fmt::Display for AccountedGenerationFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.message.fmt(f)
+        self.cause.fmt(f)
     }
 }
 
 /// A generation submission's terminal outcome when it is not [`GenEvent::Done`]: transport loss, an
 /// engine-reported failure, or client cancellation.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum GenerationError {
     #[error("engine thread is gone")]
     EngineUnavailable,

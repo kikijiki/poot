@@ -2,6 +2,7 @@
 # The PTX device lane (`just test-device-ptx`) on a RunPod SECURE-cloud NVIDIA pod, for a machine with no NVIDIA GPU.
 #
 #   scripts/ptx-pod-lane [--bank-case ID]... [--passes N] [--models MANIFEST --checkpoint-filter FILTERSET] [--no-device-lane]
+#   scripts/ptx-pod-lane --checkpoint-lane [--no-device-lane]
 #
 # --models and --checkpoint-filter also run real-checkpoint rows (a filterset of the `device-checkpoint-ptx` profile)
 # with POOT_MODELS_DIR set and POOT_REQUIRE_MODELS=1 on the pod, so a missing model fails instead of skipping. MANIFEST
@@ -10,12 +11,25 @@
 # sha256 there before a row runs. The checkpoint rows' results come back as
 # target/nextest/device-checkpoint-ptx/results.xml; they are a subset of the checkpoint-ptx lane, so the lane's
 # required-case gate does not judge them: a failure, an error or a skip report among them fails this script.
+# --checkpoint-lane runs the WHOLE checkpoint-ptx lane (`just test-checkpoint-ptx`) and judges it with its required-case
+# gate (`check-required-cases.py begin|check checkpoint-ptx`). The filterset is `check-lane-coverage.py --lane-filter
+# checkpoint-ptx`, as in the recipe, so it selects exactly the required rows: parked rows do not run. MANIFEST defaults
+# to scripts/ptx-pod-models/checkpoint-ptx.tsv (about 72 GB the pod downloads and 10 GB uploaded from here, about 8 GB
+# compressed). No row of the lane reads llama.cpp or llamacpp-dump, so the pod gets neither; a row that comes to need
+# one fails there (POOT_REQUIRE_MODELS=1). The mode changes these defaults, each still overridable: PTX_POD_DISK_GB 150,
+# PTX_POD_GPU_TYPES the two GPUs the lane's PTX narrow-gate ceilings were measured on (24 GB or more), and the pod's
+# lifetime (see "Pod lifetime" below; 300 min with the default --max-cmd). The lane's host-CPU oracle row
+# (smollm3_gguf_oracle) peaked at 12.1 GiB of host memory on the dev box, and the largest checkpoint is 13.8 GB; use a
+# pod with 48 GB of host RAM or more.
 # --speed MODEL runs the release poot-bench-runner on the pod in decode-curve mode over models/MODEL (a directory the
 # manifest provides), ABBA of --matmul-precision exact and narrow, and brings the raw JSON lines back as speed/. It needs
 # --models. Same-pod, same-GPU, so the ratio is the policy's.
-# --two-gpu rents a two-GPU pod and runs `test-device-ptx-2gpu` (the justfile's `ptx_2gpu_selection`,
-# POOT_REQUIRE_PTX_2GPU=1) in place of the single-device lane, then its required-case gate; it excludes
-# the other modes. PTX_POD_MAX_PRICE then bounds the whole pod's hourly price.
+# --two-gpu and --four-gpu rent a pod with that many GPUs and run `test-device-ptx-2gpu` or `test-device-ptx-4gpu`
+# (the justfile's `ptx_2gpu_selection` or `ptx_4gpu_selection`, POOT_REQUIRE_PTX_2GPU=1 or _4GPU=1) in place of the
+# single-device lane, then its required-case gate; they exclude each other, the other modes and --no-device-lane.
+# PTX_POD_MAX_PRICE then bounds the whole pod's hourly price.
+# --release (with --two-gpu or --four-gpu only) builds the shipped test archive with the release profile, so a timing a row prints,
+# such as POOT-TP-LAUNCH-COST, comes from an optimized build and says so. Run the default build for correctness.
 # --calibrate also ships the `calibrate_launch` example and runs `scripts/calibrate-launch ptx` (tilings, indexed, gemv) on
 # the pod before the device lane (--calibrate-modes "fragment dense" picks other modes), and brings the raw rows and fitted entries back as calibrate/ (POOT-1490).
 # --keep-warm MINUTES (at most 240) passes `exec --keep-warm` to the orchestrator: the pod is NOT torn down when this run's
@@ -23,7 +37,13 @@
 # image pull). Use it for any multi-step session (a hold, an ABBA, a red/green on one pod): every step but the last needs it,
 # because a plain `exec` deletes its pod the moment its command exits, which strands a session still in progress. The kept
 # pod bills until its window ends (the last step without --keep-warm tears it down; `reap` takes it after the window).
-# --no-device-lane runs only the checkpoint rows (no `test-device-ptx`, kernelgen emit, ptx-check or gate).
+# --no-device-lane runs only the checkpoint rows, speed runs or calibration (no `test-device-ptx`, kernelgen emit,
+# ptx-check or gate). It excludes --bank-case: the pod runs the bank cases after the device lane.
+#
+# Exit status: 0 only if the gates pass AND every step this run asked the pod for returned `NAME_EXIT=0` (the nextest
+# run, the kernelgen emit, ptx-check, the checkpoint rows, each bank case and pass, each speed run, the calibration
+# probe and each mode), as the local recipes keep nextest's own status. A missing line fails like a non-zero one. What
+# did come back is saved first. The last line says PASS or FAIL and the build profile of the shipped test archive.
 #
 # The pod has no `just`, cargo or python, so this driver builds everything here and ships it:
 #   1. `begin ptx` (the required-case gate binds the results file to this run),
@@ -42,65 +62,131 @@
 # and releases it before the pod, whose wait is long and not heavy, so do not wrap it in flock. Needs RUNPOD_API_KEY.
 # Environment: PTX_POD_BUDGET_USD (required, USD: the orchestrator's SpendGuard refuses a pod that could pass it),
 # PTX_POD_GPU_TYPES (tried in order), PTX_POD_MAX_PRICE (USD/h, default 1.0), PTX_POD_MAX_CMD (default 3h),
-# PTX_POD_WORK (default target/ptx-pod-lane), PTX_POD_DISK_GB (container disk, default 40; checkpoints need more).
+# PTX_POD_WORK (default target/ptx-pod-lane), PTX_POD_DISK_GB (container disk, default 40; checkpoints need more),
+# PTX_POD_TTL_MINUTES (see "Pod lifetime").
+# Pod lifetime: the pod removes itself after this many minutes, counted from BEFORE the uploads. Unset, outside
+# --checkpoint-lane: the orchestrator's default, --max-cmd + --keep-warm + 30 min. With --checkpoint-lane the default is
+# --max-cmd + --keep-warm + 120 min (30 for setup, 90 for the upload of about 9 GB at 2 MB/s or better), at least 300.
+# A PTX_POD_TTL_MINUTES shorter than --max-cmd + --keep-warm + 30 min (120 with --checkpoint-lane) is refused. The
+# orchestrator reserves price x (lifetime + 20 min provisioning) of PTX_POD_BUDGET_USD before it creates the pod:
+# 5.33 times the hourly price at 300 min; the script prints the figure when it sets the lifetime.
 # Prints the pod id, its price and the teardown line from the orchestrator.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 : "${RUNPOD_API_KEY:?RUNPOD_API_KEY must be set (it is read only from the environment)}"
 : "${PTX_POD_BUDGET_USD:?PTX_POD_BUDGET_USD must be set: the most this run may spend in total (no default)}"
-gpu_types=${PTX_POD_GPU_TYPES:-"NVIDIA RTX 4000 Ada Generation,NVIDIA A40,NVIDIA RTX PRO 4500 Blackwell,NVIDIA GeForce RTX 4090"}
 max_price=${PTX_POD_MAX_PRICE:-1.0}
 max_cmd=${PTX_POD_MAX_CMD:-3h}
 work=${PTX_POD_WORK:-target/ptx-pod-lane}
-disk_gb=${PTX_POD_DISK_GB:-40}
 passes=3
 calibrate=
 calibrate_modes='tilings indexed gemv'
 keep_warm=
 speed_model=
-two_gpu=
+multi_gpu=
+release=()
 bank_cases=()
 models=
 checkpoint_filter=
+checkpoint_lane=
 device_lane=1
+no_device_lane=
 while [ $# -gt 0 ]; do
   case $1 in
     --bank-case) bank_cases+=("$2"); shift 2 ;;
     --passes) passes=$2; shift 2 ;;
     --models) models=$2; shift 2 ;;
     --checkpoint-filter) checkpoint_filter=$2; shift 2 ;;
+    --checkpoint-lane) checkpoint_lane=1; shift ;;
     --speed) speed_model=$2; shift 2 ;;
     --calibrate) calibrate=1; shift ;;
     --calibrate-modes) calibrate_modes=$2; shift 2 ;;
-    --two-gpu) two_gpu=1; device_lane=; shift ;;
-    --no-device-lane) device_lane=; shift ;;
+    --two-gpu|--four-gpu)
+      [ -z "$multi_gpu" ] || { echo "--two-gpu and --four-gpu exclude each other" >&2; exit 2; }
+      multi_gpu=2; [ "$1" = --four-gpu ] && multi_gpu=4
+      device_lane=; shift ;;
+    --release) release=(--release); shift ;;
+    --no-device-lane) device_lane=; no_device_lane=1; shift ;;
     --keep-warm) keep_warm=$2; shift 2 ;;
-    *) echo "usage: $0 [--bank-case ID]... [--passes N] [--models MANIFEST --checkpoint-filter FILTERSET] [--speed MODEL] [--keep-warm MINUTES] [--no-device-lane]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--bank-case ID]... [--passes N] [--models MANIFEST --checkpoint-filter FILTERSET] [--checkpoint-lane [--models MANIFEST]] [--speed MODEL] [--keep-warm MINUTES] [--no-device-lane] [--two-gpu|--four-gpu [--release]]" >&2; exit 2 ;;
   esac
 done
+if [ -n "$checkpoint_lane" ]; then
+  [ -z "$checkpoint_filter" ] || { echo "--checkpoint-lane and --checkpoint-filter exclude each other: the lane's filter is derived from its case list" >&2; exit 2; }
+  [ -z "$multi_gpu" ] || { echo "--checkpoint-lane excludes --two-gpu and --four-gpu" >&2; exit 2; }
+  models=${models:-scripts/ptx-pod-models/checkpoint-ptx.tsv}
+  checkpoint_filter=$(scripts/check-lane-coverage.py --lane-filter checkpoint-ptx)
+  [ -n "$checkpoint_filter" ] || { echo "the checkpoint-ptx lane filter is empty" >&2; exit 1; }
+fi
+default_gpu_types="NVIDIA RTX 4000 Ada Generation,NVIDIA A40,NVIDIA RTX PRO 4500 Blackwell,NVIDIA GeForce RTX 4090"
+default_disk_gb=40
+if [ -n "$checkpoint_lane" ]; then
+  default_gpu_types="NVIDIA GeForce RTX 4090,NVIDIA RTX PRO 4500 Blackwell"
+  default_disk_gb=150
+fi
+gpu_types=${PTX_POD_GPU_TYPES:-$default_gpu_types}
+disk_gb=${PTX_POD_DISK_GB:-$default_disk_gb}
 if { [ -n "$models" ] && [ -z "$checkpoint_filter" ]; } || { [ -z "$models" ] && [ -n "$checkpoint_filter" ]; }; then
   echo "--models and --checkpoint-filter go together" >&2; exit 2
 fi
-if [ -n "$two_gpu" ] && { [ -n "$models" ] || [ -n "$speed_model" ] || [ -n "$calibrate" ] || [ ${#bank_cases[@]} -gt 0 ]; }; then
-  echo "--two-gpu excludes --models, --speed, --calibrate and --bank-case" >&2; exit 2
+if [ -n "$multi_gpu" ] && { [ -n "$models" ] || [ -n "$speed_model" ] || [ -n "$calibrate" ] || [ ${#bank_cases[@]} -gt 0 ]; }; then
+  echo "--two-gpu and --four-gpu exclude --models, --speed, --calibrate and --bank-case" >&2; exit 2
+fi
+if [ ${#release[@]} -gt 0 ] && [ -z "$multi_gpu" ]; then
+  echo "--release needs --two-gpu or --four-gpu: the other modes run ptx-check from the debug target directory" >&2; exit 2
 fi
 if [ -n "$speed_model" ] && [ -z "$models" ]; then echo "--speed needs --models" >&2; exit 2; fi
-if [ -z "$device_lane" ] && [ -z "$checkpoint_filter" ] && [ -z "$speed_model" ] && [ -z "$two_gpu" ] && [ -z "$calibrate" ]; then
+if [ -n "$no_device_lane" ] && [ -n "$multi_gpu" ]; then echo "--two-gpu and --four-gpu exclude --no-device-lane" >&2; exit 2; fi
+if [ -n "$no_device_lane" ] && [ ${#bank_cases[@]} -gt 0 ]; then
+  echo "--no-device-lane excludes --bank-case: the pod runs the bank cases after the device lane" >&2; exit 2
+fi
+[[ $passes =~ ^[1-9][0-9]*$ ]] || { echo "--passes needs a positive number, got '$passes'" >&2; exit 2; }
+if [ -n "$calibrate" ] && [ -z "${calibrate_modes//[[:space:]]/}" ]; then echo "--calibrate-modes names no mode" >&2; exit 2; fi
+if [ -z "$device_lane" ] && [ -z "$checkpoint_filter" ] && [ -z "$speed_model" ] && [ -z "$multi_gpu" ] && [ -z "$calibrate" ]; then
   echo "--no-device-lane needs --checkpoint-filter or --calibrate: nothing would run" >&2; exit 2
 fi
 
+# the pod's lifetime ("Pod lifetime" above); empty leaves the orchestrator's own default
+minutes_of() { # a --max-cmd value in the orchestrator's grammar (90s, 30m, 2h), in minutes rounded up
+  [[ $1 =~ ^([0-9]+)([smh])$ ]] || return 1
+  local n=$((10#${BASH_REMATCH[1]}))
+  case ${BASH_REMATCH[2]} in s) echo $(((n + 59) / 60)) ;; m) echo "$n" ;; h) echo $((n * 60)) ;; esac
+}
+pod_ttl=${PTX_POD_TTL_MINUTES:-}
+if [ -n "$checkpoint_lane$pod_ttl" ]; then
+  cmd_min=$(minutes_of "$max_cmd") || { echo "PTX_POD_MAX_CMD must look like 90s, 30m or 2h, got '$max_cmd'" >&2; exit 2; }
+  [[ ${keep_warm:-0} =~ ^[0-9]+$ ]] || { echo "--keep-warm needs minutes, got '$keep_warm'" >&2; exit 2; }
+  warm_min=$((10#${keep_warm:-0}))
+  margin=30; [ -z "$checkpoint_lane" ] || margin=120
+  need=$((cmd_min + warm_min + margin))
+  need_text="--max-cmd $cmd_min + --keep-warm $warm_min + $margin for uploads and setup"
+  if [ -z "$pod_ttl" ]; then
+    pod_ttl=$((need > 300 ? need : 300))
+  else
+    [[ $pod_ttl =~ ^[0-9]+$ ]] || { echo "PTX_POD_TTL_MINUTES needs minutes, got '$pod_ttl'" >&2; exit 2; }
+    pod_ttl=$((10#$pod_ttl))
+    [ "$pod_ttl" -ge "$need" ] || { echo "PTX_POD_TTL_MINUTES=$pod_ttl is shorter than the $need min this run needs ($need_text)" >&2; exit 2; }
+  fi
+  echo "pod lifetime $pod_ttl min (needs at least $need: $need_text); the orchestrator reserves price x $((pod_ttl + 20)) min of PTX_POD_BUDGET_USD before it creates the pod"
+fi
+
 results=target/nextest/device-ptx/results.xml
-results_2gpu=target/nextest/device-ptx-2gpu/results.xml
+results_multi=target/nextest/device-ptx-${multi_gpu}gpu/results.xml
 checkpoint_results=target/nextest/device-checkpoint-ptx/results.xml
 rm -rf "$work"; mkdir -p "$work/stage"
+if [ -n "$models" ]; then rm -f "$checkpoint_results"; fi
 if [ -n "$device_lane" ]; then
   scripts/check-required-cases.py --self-test
   scripts/check-required-cases.py begin ptx "$results"
 fi
-if [ -n "$two_gpu" ]; then
+if [ -n "$multi_gpu" ]; then
   scripts/check-required-cases.py --self-test
-  scripts/check-required-cases.py begin ptx-2gpu "$results_2gpu"
+  scripts/check-required-cases.py begin "ptx-${multi_gpu}gpu" "$results_multi"
+fi
+if [ -n "$checkpoint_lane" ]; then
+  scripts/check-required-cases.py --self-test
+  scripts/check-required-cases.py begin checkpoint-ptx "$checkpoint_results"
 fi
 
 # the checkpoints: the `ship` files, checked here against the manifest before they leave, and the download list
@@ -120,11 +206,11 @@ patch_elf() { # stock loader, no nix rpath, no debug info (the upload runs at ab
   strip --strip-debug "$1" 2>/dev/null || true
   patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$1" 2>/dev/null || patchelf --remove-rpath "$1"
 }
-[ -n "$device_lane$two_gpu$models" ] && need_archive=1
+[ -n "$device_lane$multi_gpu$models" ] && need_archive=1
 exec 8>>/tmp/poot-heavy.lock; flock 8
 if [ -n "$need_archive" ]; then
 # 2. the archive. RUSTC_WRAPPER is cleared: a compile cache must not bake its paths into the binaries.
-RUSTC_WRAPPER= cargo nextest archive --lib --bins --tests \
+RUSTC_WRAPPER= cargo nextest archive --lib --bins --tests ${release[@]+"${release[@]}"} \
   -p poot-ptx-device -p poot-ptx-runtime -p poot-kernelgen -p pootc -p poot-llm -p poot-serve \
   --archive-file "$work/archive.tar.zst"
 mkdir "$work/ex"; tar -C "$work/ex" --zstd -xf "$work/archive.tar.zst"; rm "$work/archive.tar.zst"
@@ -168,10 +254,13 @@ fi
 flock -u 8
 # 5. the pod
 just --evaluate ptx_selection > "$work/selection.txt"
-if [ -n "$two_gpu" ]; then
-  just --evaluate ptx_2gpu_selection > "$work/selection.txt"
-  : > "$work/two-gpu"; uploads_two_gpu=(--upload "$work/two-gpu:/root/two-gpu")
-fi
+if [ -n "$multi_gpu" ]; then just --evaluate "ptx_${multi_gpu}gpu_selection" > "$work/selection.txt"; fi
+# Every mode file goes up on every run, empty when its mode is off: a kept-warm pod still has the last run's.
+printf '%s' "$multi_gpu" > "$work/multi-gpu"
+printf '%s' "${no_device_lane:+1}" > "$work/no-device-lane"
+printf '%s' "$checkpoint_filter" > "$work/checkpoint-filter.txt"
+printf '%s' "$speed_model" > "$work/speed-model"
+printf '%s' "${calibrate:+$calibrate_modes}" > "$work/calibrate-modes"
 printf '%s\n' "${bank_cases[@]+"${bank_cases[@]}"}" | sed '/^$/d' > "$work/bank-cases.txt"
 echo "$passes" > "$work/bank-passes"
 # the source tree plus the untracked patched wgpu-hal (step 2b): the Cargo.toml [patch] path must resolve on the pod
@@ -182,7 +271,10 @@ gzip -f "$work/src.tar"
 uploads=(--upload "$work/selection.txt:/root/selection.txt"
   --upload "$work/bank-cases.txt:/root/bank-cases.txt" --upload "$work/bank-passes:/root/bank-passes"
   --upload "$work/src.tar.gz:/root/src.tar.gz"
-  --upload scripts/ptx-pod-lane-remote.sh:/root/ptx-pod-lane-remote.sh ${uploads_two_gpu[@]+"${uploads_two_gpu[@]}"})
+  --upload scripts/ptx-pod-lane-remote.sh:/root/ptx-pod-lane-remote.sh)
+for mode_file in multi-gpu no-device-lane checkpoint-filter.txt speed-model calibrate-modes; do
+  uploads+=(--upload "$work/$mode_file:/root/$mode_file")
+done
 if [ -n "$need_archive" ]; then
   # the pod needs a prebuilt nextest for the stock glibc (the devshell's is a nix binary)
   curl -sfL https://get.nexte.st/latest/linux | tar -C "$work" -xzf -
@@ -191,49 +283,77 @@ if [ -n "$need_archive" ]; then
 fi
 [ ${#bank_cases[@]} -gt 0 ] && uploads+=(--upload "$work/performance_bank:/root/performance_bank")
 if [ -n "$models" ]; then
-  printf '%s\n' "$checkpoint_filter" > "$work/checkpoint-filter.txt"
-  uploads+=(--upload "$work/models.tar.gz:/root/models.tar.gz" --upload "$work/models.tsv:/root/models.tsv"
-    --upload "$work/checkpoint-filter.txt:/root/checkpoint-filter.txt")
+  uploads+=(--upload "$work/models.tar.gz:/root/models.tar.gz" --upload "$work/models.tsv:/root/models.tsv")
 fi
-if [ -n "$calibrate" ]; then
-  printf '%s\n' "$calibrate_modes" > "$work/calibrate-modes"
-  uploads+=(--upload "$work/calibrate_launch:/root/calibrate_launch" --upload "$work/calibrate-modes:/root/calibrate-modes")
-fi
-if [ -n "$speed_model" ]; then
-  printf '%s\n' "$speed_model" > "$work/speed-model"
-  uploads+=(--upload "$work/poot-bench-runner:/root/poot-bench-runner" --upload "$work/speed-model:/root/speed-model")
-fi
-if [ -z "$device_lane" ] && [ -z "$two_gpu" ]; then
-  : > "$work/no-device-lane"
-  uploads+=(--upload "$work/no-device-lane:/root/no-device-lane")
-fi
+if [ -n "$calibrate" ]; then uploads+=(--upload "$work/calibrate_launch:/root/calibrate_launch"); fi
+if [ -n "$speed_model" ]; then uploads+=(--upload "$work/poot-bench-runner:/root/poot-bench-runner"); fi
+exec_rc=0
 cargo run -q --release -p poot-orchestrator -- exec --budget-usd "$PTX_POD_BUDGET_USD" --image ghcr.io/kikijiki/poot-bench:latest --cloud secure \
-  --gpu-types "$gpu_types" --max-price-per-hour "$max_price" --gpu-count "$([ -n "$two_gpu" ] && echo 2 || echo 1)" --max-cmd "$max_cmd" --container-disk-gb "$disk_gb" \
-  ${keep_warm:+--keep-warm "$keep_warm"} "${uploads[@]}" --cmd 'bash /root/ptx-pod-lane-remote.sh' | tee "$work/exec.log"
+  --gpu-types "$gpu_types" --max-price-per-hour "$max_price" --gpu-count "${multi_gpu:-1}" --max-cmd "$max_cmd" --container-disk-gb "$disk_gb" \
+  ${keep_warm:+--keep-warm "$keep_warm"} ${pod_ttl:+--pod-ttl "$pod_ttl"} "${uploads[@]}" --cmd 'bash /root/ptx-pod-lane-remote.sh' | tee "$work/exec.log" || exec_rc=$?
 
-# 6. the results come back between markers
-extract() { sed -n "/===$1-BEGIN===/,/===$1-END===/p" "$work/exec.log" | sed '1d;$d'; }
-if [ ${#bank_cases[@]} -gt 0 ]; then mkdir -p "$work/bank"; extract BANK | base64 -d | tar -C "$work/bank" -xzf -; fi
+# 6. the results come back between markers. Whatever came back is saved and judged, even after a failure.
 status=0
-if [ -n "$calibrate" ]; then mkdir -p "$work/calibrate"; extract CALIBRATE | base64 -d | tar -C "$work/calibrate" -xzf -; fi
-if [ -n "$speed_model" ]; then mkdir -p "$work/speed"; extract SPEED | base64 -d | tar -C "$work/speed" -xzf -; fi
+if [ "$exec_rc" -ne 0 ]; then echo "ptx-pod-lane: poot-orchestrator exec failed (exit $exec_rc); judging what came back" >&2; status=1; fi
+extract() { sed -n "/===$1-BEGIN===/,/===$1-END===/p" "$work/exec.log" | sed '1d;$d'; }
+lost() { echo "ptx-pod-lane: no usable $1 block came back from the pod" >&2; status=1; }
+save_dir() { mkdir -p "$2"; extract "$1" | base64 -d | tar -C "$2" -xzf - || lost "$1"; }
+save_xml() {
+  mkdir -p "$(dirname "$2")"
+  if ! extract "$1" | base64 -d | gunzip > "$2" || [ ! -s "$2" ]; then rm -f "$2"; lost "$1"; fi
+}
+if [ ${#bank_cases[@]} -gt 0 ]; then save_dir BANK "$work/bank"; fi
+if [ -n "$calibrate" ]; then save_dir CALIBRATE "$work/calibrate"; fi
+if [ -n "$speed_model" ]; then save_dir SPEED "$work/speed"; fi
 if [ -n "$models" ]; then
-  mkdir -p "$(dirname "$checkpoint_results")"
-  extract CHECKPOINT-RESULTS | base64 -d | gunzip > "$checkpoint_results"
-  # A subset of the checkpoint-ptx lane: every row it ran must pass, and none may report a skip.
-  ran=$(grep -c '<testcase ' "$checkpoint_results" || true)
-  bad=$(grep -cE '<(failure|error)[ >]' "$checkpoint_results" || true)
-  skips=$(grep -c 'POOT-SKIP' "$checkpoint_results" || true)
-  echo "checkpoint rows: $ran ran, $bad failed or errored, $skips skip reports"
-  if [ "$ran" -eq 0 ] || [ "$bad" -ne 0 ] || [ "$skips" -ne 0 ]; then status=1; fi
+  save_xml CHECKPOINT-RESULTS "$checkpoint_results"
+  if [ -n "$checkpoint_lane" ]; then
+    # The whole lane: every required row ran and passed, none skipped, nothing unclassified.
+    scripts/check-required-cases.py check checkpoint-ptx "$checkpoint_results" || status=1
+  elif [ -f "$checkpoint_results" ]; then
+    # A subset of the checkpoint-ptx lane: every row it ran must pass, and none may report a skip.
+    ran=$(grep -c '<testcase ' "$checkpoint_results" || true)
+    bad=$(grep -cE '<(failure|error)[ >]' "$checkpoint_results" || true)
+    skips=$(grep -c 'POOT-SKIP' "$checkpoint_results" || true)
+    echo "checkpoint rows: $ran ran, $bad failed or errored, $skips skip reports"
+    if [ "$ran" -eq 0 ] || [ "$bad" -ne 0 ] || [ "$skips" -ne 0 ]; then status=1; fi
+  fi
 fi
-if [ -n "$two_gpu" ]; then
-  mkdir -p "$(dirname "$results_2gpu")"
-  extract RESULTS | base64 -d | gunzip > "$results_2gpu"
-  scripts/check-required-cases.py check ptx-2gpu "$results_2gpu" || status=1
+if [ -n "$multi_gpu" ]; then
+  save_xml RESULTS "$results_multi"
+  scripts/check-required-cases.py check "ptx-${multi_gpu}gpu" "$results_multi" || status=1
 fi
 if [ -n "$device_lane" ]; then
-  extract RESULTS | base64 -d | gunzip > "$results"
+  save_xml RESULTS "$results"
   scripts/check-required-cases.py check ptx "$results" || status=1
 fi
+
+# The gates read reports only; each step's own exit code counts too (the local recipes keep nextest's status, and a
+# green report says nothing about the emit step, ptx-check or a side step). One line per requested step, all 0.
+steps=()
+if [ -n "$models" ]; then steps+=(CHECKPOINT); fi
+if [ -n "$multi_gpu" ]; then steps+=(NEXTEST); fi
+if [ -n "$device_lane" ]; then steps+=(NEXTEST EMIT PTXCHECK); fi
+for case_id in ${bank_cases[@]+"${bank_cases[@]}"}; do
+  for pass in $(seq 1 "$passes"); do steps+=("BANK_${pass}_$case_id"); done
+done
+if [ -n "$speed_model" ]; then steps+=(SPEED_1 SPEED_2 SPEED_3 SPEED_4); fi
+if [ -n "$calibrate" ]; then
+  steps+=(CALIBRATE_PROBE)
+  for mode in $calibrate_modes; do steps+=("CALIBRATE_$mode"); done
+fi
+for step in "${steps[@]}"; do
+  codes=$(awk -v key="${step}_EXIT=" 'index($0, key) == 1 { print substr($0, length(key) + 1) }' "$work/exec.log" | sort -u)
+  if [ "$codes" != 0 ]; then
+    if [ -z "$codes" ]; then echo "pod step failed: no ${step}_EXIT line came back" >&2
+    else echo "pod step failed: ${step}_EXIT=${codes//$'\n'/ }" >&2; fi
+    status=1
+  fi
+done
+
+if [ -z "$need_archive" ]; then build_profile="none (no test archive shipped)"
+elif [ ${#release[@]} -gt 0 ]; then build_profile="release (for timings; correctness is the debug run)"
+else build_profile=debug; fi
+verdict=PASS; [ "$status" -eq 0 ] || verdict=FAIL
+echo "ptx-pod-lane: $verdict, test archive build profile: $build_profile, ${#steps[@]} pod steps required"
 exit $status

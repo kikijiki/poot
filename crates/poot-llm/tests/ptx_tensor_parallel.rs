@@ -13,9 +13,13 @@
 //! `POOT_REQUIRE_PTX_2GPU=1` (two) or `POOT_REQUIRE_PTX_4GPU=1` (the four-way row).
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use poot_executor::{Coordinator, Device, Engine, Executor, NoSync};
-use poot_executor_parity::token_step::{Step, decode_steps};
+use poot_executor::{
+    Coordinator, CoordinatorCounters, DetailedTiming, Device, DeviceCounters, DeviceGroup, Engine,
+    Executor, NoSync,
+};
+use poot_executor_parity::token_step::{TokenStep, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{IndexRange, Slot};
 use poot_graph_plan::{
@@ -23,8 +27,10 @@ use poot_graph_plan::{
     staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
     staged::TargetSet, staged::compile_staged,
 };
+use poot_llm::driver::{BackendChoice, open_timed_group};
 use poot_models::test_support::dense::{Dense, Family};
 use poot_models::test_support::weight_map::{MappedModel, trace};
+use poot_profile::{Mark, Report, WindowReport};
 use poot_ptx_device::PtxDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_test_util::assert_close_scaled;
@@ -37,7 +43,7 @@ const CAPACITY: usize = 32;
 
 /// Token-by-token decode of `ids` from position 0, refusing a run that would leave the traced
 /// capacity (a position past it is rejected at bind, and the row would test the rejection).
-fn decode(ids: &[i32]) -> Vec<Step> {
+fn decode(ids: &[i32]) -> Vec<TokenStep> {
     assert!(
         ids.len() <= CAPACITY,
         "{} steps exceed the traced capacity {CAPACITY}",
@@ -78,11 +84,11 @@ fn options() -> CompileOptions {
         .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact)
 }
 
-fn logits<E: Executor>(
+fn logits<E: Executor + ?Sized>(
     exec: &mut E,
     exe: poot_executor::ExecutableId,
     entry: poot_executor::EntryId,
-    steps: &[Step],
+    steps: &[TokenStep],
 ) -> Vec<Vec<f32>> {
     steps
         .iter()
@@ -99,7 +105,7 @@ fn logits<E: Executor>(
 }
 
 /// The single-device program's logits for `steps`, and the numerics class that program publishes.
-fn single_device(mapped: &MappedModel, steps: &[Step]) -> (Vec<Vec<f32>>, Tier2Class) {
+fn single_device(mapped: &MappedModel, steps: &[TokenStep]) -> (Vec<Vec<f32>>, Tier2Class) {
     let device = PtxDevice::open(0).unwrap();
     let target = device.target();
     let mut engine = Engine::new(device);
@@ -114,6 +120,61 @@ fn single_device(mapped: &MappedModel, steps: &[Step]) -> (Vec<Vec<f32>>, Tier2C
         logits(&mut engine, exe, entry, steps),
         program.numerics_class(),
     )
+}
+
+/// The fixture's decode step as a tensor-parallel program, one rank per device of `set`.
+fn tensor_program(mapped: &MappedModel, set: &TargetSet) -> StagedProgram {
+    let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
+    compile_staged(
+        &g,
+        set,
+        &Partition {
+            experts: ExpertPlacement::AllResident,
+            devices: DevicePlacement::Tensor {
+                rule: ShardRule::Megatron,
+                devices: set.devices().iter().map(|&(id, _)| id).collect(),
+                weights: Arc::clone(&mapped.map),
+            },
+        },
+        &options(),
+    )
+    .unwrap_or_else(|error| panic!("compile_staged: {error}"))
+}
+
+/// Print what a step cost the group, averaged over the steps of `report`'s window: launches and
+/// event operations summed over the ranks, and the host time. The `POOT-TP-LAUNCH-COST` line is the
+/// measurement a pod run records (the lane keeps a passing row's output in its JUnit report).
+fn print_launch_cost(
+    before: &CoordinatorCounters,
+    after: &CoordinatorCounters,
+    report: &WindowReport,
+    stages: usize,
+) {
+    let steps = report.steps as f64;
+    let per_step = |figure: fn(&DeviceCounters) -> u64| {
+        let total: u64 = after
+            .devices
+            .iter()
+            .zip(&before.devices)
+            .map(|(now, then)| figure(now) - figure(then))
+            .sum();
+        total as f64 / steps
+    };
+    let micros = |time: Duration| time.as_secs_f64() * 1e6 / steps;
+    println!(
+        "POOT-TP-LAUNCH-COST: ranks={} stages={stages} steps={} per step: launches={:.2} \
+         event_records={:.2} event_waits={:.2} host_encode_us={:.1} host_wait_us={:.1} \
+         host_wall_us={:.1} ({})",
+        after.devices.len(),
+        report.steps,
+        per_step(|d| d.launches),
+        per_step(|d| d.event_records),
+        per_step(|d| d.event_waits),
+        micros(report.host.encode),
+        micros(report.host.wait),
+        micros(report.host.wall),
+        report.build,
+    );
 }
 
 /// A tensor-parallel coordinator that has prepared the fixture's decode entry on both devices.
@@ -132,22 +193,9 @@ fn tensor_parallel(devices: Vec<PtxDevice>, mapped: &MappedModel) -> Group {
             .map(|(&id, device)| (id, device.target(), device.memory_topology()))
             .collect(),
     )
-    .unwrap();
-    let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
-    let program = compile_staged(
-        &g,
-        &set,
-        &Partition {
-            experts: ExpertPlacement::AllResident,
-            devices: DevicePlacement::Tensor {
-                rule: ShardRule::Megatron,
-                devices: ids.clone(),
-                weights: Arc::clone(&mapped.map),
-            },
-        },
-        &options(),
-    )
-    .unwrap_or_else(|error| panic!("compile_staged: {error}"));
+    .unwrap()
+    .with_peer_copies();
+    let program = tensor_program(mapped, &set);
     let mut coordinator = Coordinator::new(ids.into_iter().zip(devices).collect()).unwrap();
     let exe = coordinator
         .load_tensor_weights(
@@ -244,6 +292,7 @@ fn qwen3_tensor_parallel_decode_matches_single_device_on_ptx() {
 
 /// SC-004 on the device: over sixteen unchanged steps each rank has one recording session and
 /// instantiates no native graph after the first step, and the weights read from the store do not move.
+/// The fifteen warm steps' launch cost is printed ([`print_launch_cost`]).
 ///
 /// Mutation: rebuild the executable per token; the bytes read from the store grow every step and the
 /// graph counter moves.
@@ -257,8 +306,16 @@ fn sixteen_tensor_parallel_steps_upload_the_weight_shares_once_on_ptx() {
     let before = group.coordinator.counters();
     let read = group.coordinator.stats().weight_bytes_read;
     assert!(read > 0, "the first step uploaded the shares");
+    let warm = group.coordinator.stats().timing.mark();
     logits(&mut group.coordinator, group.exe, group.entry, &steps[1..]);
     let after = group.coordinator.counters();
+    let report = Report::window(
+        &group.coordinator.stats().timing,
+        &warm,
+        &[group.entry.raw()],
+    );
+    assert_eq!(report.steps, steps.len() as u64 - 1);
+    print_launch_cost(&before, &after, &report, group.program.stages().count());
     assert_eq!(
         group.coordinator.stats().weight_bytes_read,
         read,
@@ -276,6 +333,52 @@ fn sixteen_tensor_parallel_steps_upload_the_weight_shares_once_on_ptx() {
             a.device
         );
         assert!(a.launches > b.launches);
+    }
+}
+
+/// A tensor group opened as serve opens it under `--device-timing` ([`open_timed_group`]) measures
+/// every stage of every step on the stage's own GPU.
+///
+/// Mutation: open the ranks with `TimingOptions::CountersOnly` in `group_of`; no stage has a device
+/// time.
+#[test]
+fn a_timed_tensor_parallel_group_measures_every_stage_on_ptx() {
+    // The skip is `open_two`'s; the group then opens the same two GPUs itself.
+    let Some(devices) = open_two() else { return };
+    drop(devices);
+    let mapped = Dense::new(Family::Qwen2).model();
+    let mut group = open_timed_group(
+        BackendChoice::Ptx,
+        &[0, 1],
+        DetailedTiming::default_diagnostic(),
+    )
+    .unwrap_or_else(|error| panic!("a timed two-GPU group opens: {error}"));
+    let program = tensor_program(&mapped, &group.target_set());
+    let exe = group
+        .load_tensor_weights(
+            Arc::clone(&mapped.store),
+            Arc::clone(&mapped.map),
+            program.tensor().expect("a tensor-parallel program"),
+        )
+        .unwrap();
+    let entry = group.add_entry(exe, &program).unwrap();
+    let steps = decode(&TOKENS);
+    logits(&mut *group, exe, entry, &steps);
+
+    let report = Report::window(&group.stats().timing, &Mark::default(), &[entry.raw()]);
+    assert_eq!(report.steps, steps.len() as u64);
+    let expected: Vec<(u64, u32, u32)> = program
+        .stages()
+        .map(|(stage, device, _)| (entry.raw(), stage.0, device.0))
+        .collect();
+    let published: Vec<(u64, u32, u32)> = report.stages.keys().copied().collect();
+    assert_eq!(published, expected, "every stage, on its own GPU");
+    for (stage, bucket) in &report.stages {
+        assert_eq!(bucket.steps, steps.len() as u64, "{stage:?}");
+        assert!(
+            bucket.device.is_some_and(|time| time > Duration::ZERO),
+            "{stage:?}: the stage's GPU measured it: {bucket:?}"
+        );
     }
 }
 

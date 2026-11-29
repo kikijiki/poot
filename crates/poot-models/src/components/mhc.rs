@@ -12,7 +12,7 @@
 //! orientation and at F32 (the elementwise work is F32), so a family declares them however its
 //! checkpoint stores them; [`MhcSiteWeights`] and [`MhcHeadWeights`] do that for a mapped weight.
 
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, ops};
+use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_weights::{MhcRole, WeightId, WeightMap, WeightRole};
 
 use super::linear::{Weight, WeightError};
@@ -122,7 +122,12 @@ fn mix_of(b: &Builder, x: Traced, projection: Traced, p: &MhcParams) -> Result<T
 fn collapse(b: &Builder, x: Traced, pre: Traced, p: &MhcParams) -> Result<Traced, TraceError> {
     let (rows, tokens, _) = dims(b, x, p)?;
     let pre = b.reshape(pre, vec![rows, tokens, p.streams, 1])?;
-    Ok(b.reduce(RedOp::Sum, b.binary(BinOp::Mul, pre, x)?, 2, false)?)
+    Ok(b.reduce(
+        RedOp::Sum,
+        b.binary(ElementwiseBinOp::Mul, pre, x)?,
+        2,
+        false,
+    )?)
 }
 
 /// Sum over the stream axis that precedes the last, keeping it as an axis of one.
@@ -150,26 +155,42 @@ pub fn mhc_pre(
     let bases = |lo: usize, hi: usize| Ok::<_, TraceError>(b.slice(base, 0, lo, hi)?);
     let scaled = |w: Traced, scale_ix: usize, base: Traced| {
         let s = b.slice(scale, 0, scale_ix, scale_ix + 1)?;
-        Ok::<_, TraceError>(b.binary(BinOp::Add, b.binary(BinOp::Mul, w, s)?, base)?)
+        Ok::<_, TraceError>(b.binary(
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Mul, w, s)?,
+            base,
+        )?)
     };
 
     let pre_logits = scaled(mixes(0, hc)?, 0, bases(0, hc)?)?;
-    let pre = b.binary_scalar(BinOp::Add, ops::sigmoid(b, pre_logits)?, Scalar::F32(eps))?;
+    let pre = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        ops::sigmoid(b, pre_logits)?,
+        Scalar::F32(eps),
+    )?;
 
     let post_logits = scaled(mixes(hc, 2 * hc)?, 1, bases(hc, 2 * hc)?)?;
-    let post = b.binary_scalar(BinOp::Mul, ops::sigmoid(b, post_logits)?, Scalar::F32(2.0))?;
+    let post = b.binary_scalar(
+        ElementwiseBinOp::Mul,
+        ops::sigmoid(b, post_logits)?,
+        Scalar::F32(2.0),
+    )?;
 
     let comb_w = b.reshape(mixes(2 * hc, (2 + hc) * hc)?, vec![rows, tokens, hc, hc])?;
     let comb_b = b.reshape(bases(2 * hc, (2 + hc) * hc)?, vec![hc, hc])?;
     let comb_logits = scaled(comb_w, 2, comb_b)?;
-    let comb = b.binary_scalar(BinOp::Add, ops::softmax(b, comb_logits)?, Scalar::F32(eps))?;
+    let comb = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        ops::softmax(b, comb_logits)?,
+        Scalar::F32(eps),
+    )?;
 
     // One column normalization, then `sinkhorn_iters - 1` rounds of rows and columns.
     let divide_by = |m: Traced, sum: Traced| {
         Ok::<_, TraceError>(b.binary(
-            BinOp::Div,
+            ElementwiseBinOp::Div,
             m,
-            b.binary_scalar(BinOp::Add, sum, Scalar::F32(eps))?,
+            b.binary_scalar(ElementwiseBinOp::Add, sum, Scalar::F32(eps))?,
         )?)
     };
     let mut comb = divide_by(comb, sum_over_rows(b, comb)?)?;
@@ -200,9 +221,9 @@ pub fn mhc_post(
     let (rows, tokens, width) = dims(b, residual, p)?;
     let post = b.reshape(post, vec![rows, tokens, p.streams, 1])?;
     let output = b.reshape(output, vec![rows, tokens, 1, width])?;
-    let placed = b.binary(BinOp::Mul, post, output)?;
+    let placed = b.binary(ElementwiseBinOp::Mul, post, output)?;
     let comb_t = b.transpose(comb, vec![0, 1, 3, 2])?;
-    Ok(b.binary(BinOp::Add, placed, b.matmul(comb_t, residual)?)?)
+    Ok(b.binary(ElementwiseBinOp::Add, placed, b.matmul(comb_t, residual)?)?)
 }
 
 /// The model's closing collapse of the widened streams `x[rows, tokens, streams, width]` into
@@ -217,8 +238,16 @@ pub fn mhc_head(
     p: &MhcParams,
 ) -> Result<Traced, TraceError> {
     let mixes = mix_of(b, x, projection, p)?;
-    let logits = b.binary(BinOp::Add, b.binary(BinOp::Mul, mixes, scale)?, base)?;
-    let pre = b.binary_scalar(BinOp::Add, ops::sigmoid(b, logits)?, Scalar::F32(p.hc_eps))?;
+    let logits = b.binary(
+        ElementwiseBinOp::Add,
+        b.binary(ElementwiseBinOp::Mul, mixes, scale)?,
+        base,
+    )?;
+    let pre = b.binary_scalar(
+        ElementwiseBinOp::Add,
+        ops::sigmoid(b, logits)?,
+        Scalar::F32(p.hc_eps),
+    )?;
     collapse(b, x, pre, p)
 }
 

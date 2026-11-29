@@ -1,4 +1,4 @@
-use crate::RuntimeError;
+use crate::VulkanError;
 use crate::driver::ResourceDispatch;
 use crate::validation::Validation;
 use ash::vk;
@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// Shared owner for the complete native parent chain. Every child that can escape `Context` holds one.
+/// Shared owner for the complete native parent chain. Every child that can escape `VulkanContext` holds one.
 ///
 /// It also carries the device's poison flag (the Vulkan form of ROCm's Card 494/602 rule). Once a
 /// submission's fence wait fails, or a submit fails without the spec's guarantee that nothing was
 /// queued, the device may still be executing work that references any buffer, pipeline, pool or
 /// command buffer of this device. From then on every child's `Drop` leaks its native objects instead of
 /// destroying them, the owner leaks the device, instance and loader, and every operation that would
-/// touch the device or a mapped buffer returns [`RuntimeError::Poisoned`].
+/// touch the device or a mapped buffer returns [`VulkanError::Poisoned`].
 ///
 /// The owner is `Send + Sync` (every field is: `ash`'s function tables and handles are plain data, the
 /// poison flag is atomic, and the queue sits behind a mutex), so every child that holds an
@@ -45,7 +45,7 @@ pub(crate) struct DeviceOwner {
 
 /// Exclusive use of the device: the queue, and with it the mapped memory GPU work reads and writes. Held
 /// across a whole replay, every submit and fence wait in it, so a host copy through a buffer's mapping
-/// ([`crate::DeviceBuffer::write_with`] and the rest) cannot overlap device access: the copy needs a guard
+/// ([`crate::VulkanBuffer::write_with`] and the rest) cannot overlap device access: the copy needs a guard
 /// of its own and gets one only between submissions. A submit takes the guard by reference, so no
 /// submission runs without one.
 pub(crate) struct QueueGuard<'a>(MutexGuard<'a, vk::Queue>);
@@ -84,9 +84,9 @@ impl DeviceOwner {
     }
 
     /// Refuse `op` once the device is poisoned.
-    pub(crate) fn check_live(&self, op: &'static str) -> Result<(), RuntimeError> {
+    pub(crate) fn check_live(&self, op: &'static str) -> Result<(), VulkanError> {
         if self.is_poisoned() {
-            return Err(RuntimeError::Poisoned { op });
+            return Err(VulkanError::Poisoned { op });
         }
         Ok(())
     }
@@ -96,10 +96,10 @@ impl DeviceOwner {
     ///
     /// A submit that fails with `VK_ERROR_OUT_OF_HOST_MEMORY` or `VK_ERROR_OUT_OF_DEVICE_MEMORY`
     /// leaves every referenced object unaffected (the `vkQueueSubmit` spec guarantees it), so it returns
-    /// [`RuntimeError::Vk`] and the caller may destroy what it built. Any other submit failure
+    /// [`VulkanError::Vk`] and the caller may destroy what it built. Any other submit failure
     /// (`VK_ERROR_DEVICE_LOST` is the spec's signal that it could not keep that guarantee) leaves the
     /// work possibly pending: the device is poisoned and the call returns
-    /// [`RuntimeError::SubmissionLost`], after which the caller must destroy nothing.
+    /// [`VulkanError::SubmissionLost`], after which the caller must destroy nothing.
     ///
     /// # Safety
     ///
@@ -113,7 +113,7 @@ impl DeviceOwner {
         queue: &QueueGuard<'_>,
         command_buffer: vk::CommandBuffer,
         fence: vk::Fence,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), VulkanError> {
         let command_buffers = [command_buffer];
         let submit_info = vk::SubmitInfo::default().command_buffers(&command_buffers);
         // SAFETY: the caller upholds the command-buffer, fence and lifetime contract above, and
@@ -129,14 +129,14 @@ impl DeviceOwner {
             ) => Err(e.into()),
             Err(e) => {
                 self.poisoned.store(true, Ordering::Release);
-                Err(RuntimeError::SubmissionLost(e))
+                Err(VulkanError::SubmissionLost(e))
             }
         }
     }
 
     /// Wait for the submission that signals `fence`, bounded by the configured wait timeout. A failed
     /// wait leaves the work possibly pending: the device is poisoned and the call returns
-    /// [`RuntimeError::SubmissionLost`] (or [`RuntimeError::WaitTimeout`] when the fence outlasted the
+    /// [`VulkanError::SubmissionLost`] (or [`VulkanError::WaitTimeout`] when the fence outlasted the
     /// bound), after which the caller must destroy nothing.
     ///
     /// # Safety
@@ -144,7 +144,7 @@ impl DeviceOwner {
     /// `fence` is a child of this device that a submission made through [`Self::submit`] signals, and
     /// the device's queue guard is held by the caller for the whole wait, so no host copy overlaps the
     /// submission's GPU access.
-    pub(crate) unsafe fn wait_submission(&self, fence: vk::Fence) -> Result<(), RuntimeError> {
+    pub(crate) unsafe fn wait_submission(&self, fence: vk::Fence) -> Result<(), VulkanError> {
         // SAFETY: the caller guarantees `fence` is this device's and has a submission signalling it.
         if let Err(e) = unsafe {
             self.dispatch
@@ -152,11 +152,11 @@ impl DeviceOwner {
         } {
             self.poisoned.store(true, Ordering::Release);
             return Err(if e == vk::Result::TIMEOUT {
-                RuntimeError::WaitTimeout {
+                VulkanError::WaitTimeout {
                     secs: self.wait_timeout.as_secs(),
                 }
             } else {
-                RuntimeError::SubmissionLost(e)
+                VulkanError::SubmissionLost(e)
             });
         }
         Ok(())
@@ -197,7 +197,7 @@ impl Drop for DeviceOwner {
 }
 
 /// The Vulkan objects of one compiled kernel (spec 133 P2 slice 1): shader module, descriptor-set
-/// layout, pipeline layout and compute pipeline. Built once per kernel key by [`Context::pipeline`];
+/// layout, pipeline layout and compute pipeline. Built once per kernel key by [`VulkanContext::pipeline`];
 /// every recorded dispatch of it only builds a descriptor set. A recorded graph holds shared ownership
 /// of every pipeline it references, so a pipeline may outlive the context cache and is destroyed before
 /// its shared device owner.

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use poot_eval::fp8::e4m3fn_tensor;
 use poot_eval::{EvalOptions, Value};
 use poot_graph_ir::{
-    BinOp, Eqn, Graph, GraphEdit, OpKind, Operand, Scalar, Slot, SlotKey, Storage, TensorType,
-    ValueId, ValueMeta,
+    Atom, ElementwiseBinOp, Eqn, Graph, GraphEdit, OpKind, Scalar, Slot, SlotKey, Storage,
+    TensorType, ValueId, ValueMeta,
 };
 use poot_tensor::HostTensor;
 
@@ -48,8 +48,8 @@ fn build_graph() -> (Graph, ValueId, ValueId) {
         None,
     ));
     g.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Sub),
-        inputs: vec![Operand::Value(id_val), Operand::Lit(Scalar::I32(3))],
+        op: OpKind::Binary(ElementwiseBinOp::Sub),
+        inputs: vec![Atom::Value(id_val), Atom::Lit(Scalar::I32(3))],
         out: local_row,
         layer: None,
     });
@@ -60,8 +60,8 @@ fn build_graph() -> (Graph, ValueId, ValueId) {
         None,
     ));
     g.eqns_mut().push(Eqn {
-        op: OpKind::Binary(BinOp::Mul),
-        inputs: vec![Operand::Value(local_row), Operand::Value(local_row)],
+        op: OpKind::Binary(ElementwiseBinOp::Mul),
+        inputs: vec![Atom::Value(local_row), Atom::Value(local_row)],
         out: squared,
         layer: None,
     });

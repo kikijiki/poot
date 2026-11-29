@@ -248,7 +248,7 @@ fn gather_nonaxis0_plan_selection() {
         let spec = movement_of(&plan_, &choice_);
         assert_eq!(
             spec.storage,
-            poot_kernelgen::Storage::Elements { carrier },
+            poot_kernelgen::LaneStorage::Elements { carrier },
             "{dt:?} {backend:?}"
         );
         assert!(
@@ -614,7 +614,7 @@ fn index_remap_layout_plan_selection() {
     );
     assert_eq!(
         movement_of(&plan_, &choice_).storage,
-        poot_kernelgen::Storage::Elements {
+        poot_kernelgen::LaneStorage::Elements {
             carrier: poot_kernel_ir::Ty::I32
         }
     );
@@ -627,7 +627,7 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
     // exercises the axis-0 gather kernel as a producer feeding fused regions and as a consumer of them (a gather whose `data` is
     // a fused result). `acc` stays rank-2 `[rows, D]` (D fixed, only the row count changes via gather) so every step stays
     // shape-valid.
-    use poot_graph_ir::op::{BinOp, RedOp, UnOp};
+    use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
     use poot_graph_plan::{cse, fuse};
     let _gpu_guard = gpu_lock();
     let Some((mut gpu, target)) = open_engine_or_skip() else {
@@ -688,15 +688,27 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
         for _ in 0..steps {
             match rng() % 5 {
                 0 => {
-                    let op = [UnOp::Neg, UnOp::Tanh, UnOp::Erf][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseUnOp::Neg,
+                        ElementwiseUnOp::Tanh,
+                        ElementwiseUnOp::Erf,
+                    ][(rng() as usize) % 3];
                     acc = b.unary(op, acc).unwrap();
                 }
                 1 => {
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][(rng() as usize) % 3];
                     acc = b.binary(op, acc, acc).unwrap(); // self-binary keeps the shape
                 }
                 2 => {
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul][(rng() as usize) % 3];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][(rng() as usize) % 3];
                     acc = b.binary(op, acc, bcast).unwrap(); // [1, d] broadcasts over the rows
                 }
                 3 => {
@@ -781,8 +793,8 @@ fn gather_composition_gpu_matches_cpu_over_random_graphs() {
 /// POOT-725: no I32 value has a second lane, so the Gather index, the Cast source and the DUS start read the
 /// slot as `Slice<i32>`; v3 writes at a runtime I32 index from a named `Slot::Activation` input.
 ///
-/// Mutation (never left in the tree): encode an I32 slot's words as f32 values in `lanes::encode_host` (the
-/// old mirror lane). Observed: v0 `wgpu elem 0: 1077936100 vs cpu 3.518228`, v1 `wgpu elem 24: 0.9320391 vs
+/// Mutation (never left in the tree): write an I32 slot's words to the device as f32 values (the old mirror
+/// lane). Observed: v0 `wgpu elem 0: 1077936100 vs cpu 3.518228`, v1 `wgpu elem 24: 0.9320391 vs
 /// cpu 0.5182281`, v2 `wgpu elem 24: 0.9320391 vs cpu 3.518228` and v3 `wgpu elem 32: 0.9995736 vs cpu 0`
 /// (the write misses its offset).
 #[test]

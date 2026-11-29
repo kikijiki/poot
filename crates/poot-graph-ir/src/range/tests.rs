@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::builder::Builder;
-use crate::graph::{Operand, Slot};
+use crate::graph::{Atom, Slot};
 use crate::types::{DType, TensorType};
 
 const UPPER: usize = 4;
@@ -25,7 +25,9 @@ fn a_float_value_has_no_range_and_an_undeclared_i32_input_is_every_word() {
     let word = b
         .constant("w", TensorType::new(vec![2], DType::I32))
         .unwrap();
-    let sum = b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0)).unwrap();
+    let sum = b
+        .binary_scalar(ElementwiseBinOp::Add, x, Scalar::F32(1.0))
+        .unwrap();
     let out = b.cast(word, DType::F32).unwrap();
     let graph = b.finish(out).unwrap();
     let ranges = value_ranges(&graph);
@@ -45,7 +47,7 @@ fn iota_argtopk_and_comparisons_are_bounded_by_their_definitions() {
     let ids = b.arg_top_k(scores, 2).unwrap();
     assert_eq!(range_of(b, ids), r(0, 6));
 
-    for op in [BinOp::Ge, BinOp::GeU] {
+    for op in [ElementwiseBinOp::Ge, ElementwiseBinOp::GeU] {
         let b = Builder::for_tests();
         let x = b
             .constant("x", TensorType::new(vec![3], DType::I32))
@@ -65,12 +67,20 @@ fn arithmetic_is_interval_arithmetic_and_a_possible_wrap_is_every_word() {
             IndexRange::below(10).unwrap(),
         )
         .unwrap();
-    let add = b.binary_scalar(BinOp::Add, pos, Scalar::I32(5)).unwrap();
-    let sub = b.binary_scalar(BinOp::Sub, pos, Scalar::I32(5)).unwrap();
-    let mul = b.binary_scalar(BinOp::Mul, pos, Scalar::I32(-3)).unwrap();
-    let max = b.binary_scalar(BinOp::Max, pos, Scalar::I32(7)).unwrap();
+    let add = b
+        .binary_scalar(ElementwiseBinOp::Add, pos, Scalar::I32(5))
+        .unwrap();
+    let sub = b
+        .binary_scalar(ElementwiseBinOp::Sub, pos, Scalar::I32(5))
+        .unwrap();
+    let mul = b
+        .binary_scalar(ElementwiseBinOp::Mul, pos, Scalar::I32(-3))
+        .unwrap();
+    let max = b
+        .binary_scalar(ElementwiseBinOp::Max, pos, Scalar::I32(7))
+        .unwrap();
     let wraps = b
-        .binary_scalar(BinOp::Add, pos, Scalar::I32(i32::MAX))
+        .binary_scalar(ElementwiseBinOp::Add, pos, Scalar::I32(i32::MAX))
         .unwrap();
     let out = b.concat(0, &[add, sub, mul, max, wraps]).unwrap();
     let graph = b.finish(out).unwrap();
@@ -89,11 +99,15 @@ fn arithmetic_is_interval_arithmetic_and_a_possible_wrap_is_every_word() {
 fn select_is_the_union_of_its_branches_and_movement_keeps_the_range() {
     let b = Builder::for_tests();
     let low = b.iota_i32(3).unwrap();
-    let high = b.binary_scalar(BinOp::Add, low, Scalar::I32(10)).unwrap();
+    let high = b
+        .binary_scalar(ElementwiseBinOp::Add, low, Scalar::I32(10))
+        .unwrap();
     let c = b
         .constant("c", TensorType::new(vec![3], DType::I32))
         .unwrap();
-    let flag = b.binary_scalar(BinOp::Ge, c, Scalar::I32(1)).unwrap();
+    let flag = b
+        .binary_scalar(ElementwiseBinOp::Ge, c, Scalar::I32(1))
+        .unwrap();
     let picked = b.select(flag, low, high).unwrap();
     let moved = b.reshape(picked, vec![3, 1]).unwrap();
     let moved = b.transpose(moved, vec![1, 0]).unwrap();
@@ -105,7 +119,11 @@ fn select_is_the_union_of_its_branches_and_movement_keeps_the_range() {
 fn a_gather_reads_a_subset_of_its_table() {
     let b = Builder::for_tests();
     let table = b
-        .binary_scalar(BinOp::Add, b.iota_i32(4).unwrap(), Scalar::I32(100))
+        .binary_scalar(
+            ElementwiseBinOp::Add,
+            b.iota_i32(4).unwrap(),
+            Scalar::I32(100),
+        )
         .unwrap();
     let index = b
         .constant("index", TensorType::new(vec![5], DType::I32))
@@ -123,7 +141,7 @@ fn the_guard_output_is_below_its_bound_without_matching_the_chain() {
     let guard = b.guard_index_bounds(raw, UPPER).unwrap();
     // The raw selector proves nothing; the guarded one is `[0, UPPER)` and its successor `[1, UPPER]`.
     let successor = b
-        .binary_scalar(BinOp::Add, guard.guarded, Scalar::I32(1))
+        .binary_scalar(ElementwiseBinOp::Add, guard.guarded, Scalar::I32(1))
         .unwrap();
     let (raw_id, guarded, succ) = (raw.id(), guard.guarded.id(), successor.id());
     let graph = b.finish(successor).unwrap();
@@ -143,7 +161,7 @@ fn clamped_ranges_name_the_guard_condition_they_rest_on() {
         .unwrap();
     let guard = b.guard_index_bounds(raw, UPPER).unwrap();
     let successor = b
-        .binary_scalar(BinOp::Add, guard.guarded, Scalar::I32(1))
+        .binary_scalar(ElementwiseBinOp::Add, guard.guarded, Scalar::I32(1))
         .unwrap();
     let pos = b
         .slot_ranged(
@@ -152,7 +170,9 @@ fn clamped_ranges_name_the_guard_condition_they_rest_on() {
             IndexRange::below(UPPER).unwrap(),
         )
         .unwrap();
-    let declared = b.binary_scalar(BinOp::Add, pos, Scalar::I32(1)).unwrap();
+    let declared = b
+        .binary_scalar(ElementwiseBinOp::Add, pos, Scalar::I32(1))
+        .unwrap();
     let iota = b.iota_i32(UPPER).unwrap();
     let out = b.concat(0, &[successor, declared, iota]).unwrap();
     let graph = b.finish(out).unwrap();
@@ -161,7 +181,7 @@ fn clamped_ranges_name_the_guard_condition_they_rest_on() {
         .eqns()
         .iter()
         .find_map(|eqn| match (&eqn.op, eqn.inputs.as_slice()) {
-            (OpKind::Select, [Operand::Value(condition), ..]) => Some(*condition),
+            (OpKind::Select, [Atom::Value(condition), ..]) => Some(*condition),
             _ => None,
         })
         .expect("the guard's select");
@@ -188,7 +208,9 @@ fn a_comparison_narrows_only_the_value_it_compares() {
     let other = b
         .constant("other", TensorType::new(vec![3], DType::I32))
         .unwrap();
-    let flag = b.binary_scalar(BinOp::Ge, x, Scalar::I32(4)).unwrap();
+    let flag = b
+        .binary_scalar(ElementwiseBinOp::Ge, x, Scalar::I32(4))
+        .unwrap();
     let clamped_below = b.select(flag, other, x).unwrap();
     let clamped_above = b.select(flag, x, other).unwrap();
     let (below, above) = (clamped_below.id(), clamped_above.id());
@@ -205,9 +227,15 @@ fn a_comparison_narrows_only_the_value_it_compares() {
     let x = b
         .constant("x", TensorType::new(vec![3], DType::I32))
         .unwrap();
-    let invalid = b.binary_scalar(BinOp::GeU, x, Scalar::I32(4)).unwrap();
+    let invalid = b
+        .binary_scalar(ElementwiseBinOp::GeU, x, Scalar::I32(4))
+        .unwrap();
     let one = b
-        .binary_scalar(BinOp::Max, b.iota_i32(3).unwrap(), Scalar::I32(1))
+        .binary_scalar(
+            ElementwiseBinOp::Max,
+            b.iota_i32(3).unwrap(),
+            Scalar::I32(1),
+        )
         .unwrap();
     let picked = b.select(invalid, one, x).unwrap();
     assert_eq!(range_of(b, picked), r(0, 4));
@@ -220,7 +248,9 @@ fn a_comparison_narrows_only_the_value_it_compares() {
     let y = b
         .constant("y", TensorType::new(vec![3], DType::I32))
         .unwrap();
-    let invalid = b.binary_scalar(BinOp::GeU, y, Scalar::I32(4)).unwrap();
+    let invalid = b
+        .binary_scalar(ElementwiseBinOp::GeU, y, Scalar::I32(4))
+        .unwrap();
     let picked = b.select(invalid, b.iota_i32(3).unwrap(), x).unwrap();
     assert_eq!(range_of(b, picked), IndexRange::I32);
 }
@@ -315,7 +345,7 @@ fn cast_range(build: impl FnOnce(&Builder, crate::Traced) -> crate::Traced) -> I
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![4])).unwrap();
-    let indicator = b.binary(BinOp::Ge, x, y).unwrap();
+    let indicator = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
     let expr = build(&b, indicator);
     let cast = b.cast(expr, DType::I32).unwrap();
     range_of(b, cast)
@@ -329,12 +359,13 @@ fn an_indicator_times_its_complement_casts_to_zero_or_one() {
     let range = cast_range(|b, ind| {
         let not = b
             .binary_scalar(
-                BinOp::Add,
-                b.binary_scalar(BinOp::Mul, ind, Scalar::F32(-1.0)).unwrap(),
+                ElementwiseBinOp::Add,
+                b.binary_scalar(ElementwiseBinOp::Mul, ind, Scalar::F32(-1.0))
+                    .unwrap(),
                 Scalar::F32(1.0),
             )
             .unwrap();
-        b.binary(BinOp::Mul, ind, not).unwrap()
+        b.binary(ElementwiseBinOp::Mul, ind, not).unwrap()
     });
     assert_eq!(range, r(0, 2));
 }
@@ -346,7 +377,7 @@ fn an_indicator_times_its_complement_casts_to_zero_or_one() {
 fn bounds_past_the_exact_f32_integers_or_not_whole_prove_nothing() {
     let scaled = |scale: f32| {
         cast_range(move |b, ind| {
-            b.binary_scalar(BinOp::Mul, ind, Scalar::F32(scale))
+            b.binary_scalar(ElementwiseBinOp::Mul, ind, Scalar::F32(scale))
                 .unwrap()
         })
     };
@@ -365,8 +396,8 @@ fn an_unbounded_f32_operand_proves_nothing() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
     let y = b.constant("y", TensorType::f32(vec![4])).unwrap();
-    let ind = b.binary(BinOp::Ge, x, y).unwrap();
-    let product = b.binary(BinOp::Mul, ind, x).unwrap();
+    let ind = b.binary(ElementwiseBinOp::Ge, x, y).unwrap();
+    let product = b.binary(ElementwiseBinOp::Mul, ind, x).unwrap();
     let cast = b.cast(product, DType::I32).unwrap();
     assert_eq!(range_of(b, cast), IndexRange::I32);
 }

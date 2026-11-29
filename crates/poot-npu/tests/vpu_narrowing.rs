@@ -21,7 +21,7 @@ use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, NoSync};
 use poot_executor_parity::{Fixture, fixture_weights, staged_on};
-use poot_graph_ir::{BinOp, Builder, Scalar, Slot, TensorType, Traced, UnOp};
+use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Scalar, Slot, TensorType, Traced};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore, WeightStoreBuilder};
 use poot_tensor::{DType, HostTensor};
@@ -86,9 +86,9 @@ fn mlp_fragment() -> Fixture {
     let down_w = b.constant("down", f32s(&[HIDDEN, INTER])).unwrap();
     let gate = linear(&b, x, gate_w);
     let up = linear(&b, x, up_w);
-    let hidden = b.binary(BinOp::Mul, gate, up).unwrap();
+    let hidden = b.binary(ElementwiseBinOp::Mul, gate, up).unwrap();
     let down = linear(&b, hidden, down_w);
-    let out = b.binary(BinOp::Add, down, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, down, x).unwrap();
     let graph = b.finish(out).unwrap();
     let mut store = WeightStore::builder();
     weight(&mut store, "gate", &[INTER, HIDDEN], 1, 0.05);
@@ -117,7 +117,8 @@ fn attention_fragment() -> Fixture {
             .unwrap();
         let bias = b.constant(&format!("{name}_b"), f32s(&[1, width])).unwrap();
         let bias = b.broadcast(bias, vec![TOKENS, width]).unwrap();
-        b.binary(BinOp::Add, linear(&b, x, w), bias).unwrap()
+        b.binary(ElementwiseBinOp::Add, linear(&b, x, w), bias)
+            .unwrap()
     };
     let q = project("q", q_width);
     let k = project("k", kv_width);
@@ -141,9 +142,9 @@ fn attention_fragment() -> Fixture {
     let kt = b.transpose(k, vec![0, 1, 3, 2]).unwrap();
     let scores = b.matmul(q, kt).unwrap();
     let scores = b
-        .binary_scalar(BinOp::Mul, scores, Scalar::F32(0.125))
+        .binary_scalar(ElementwiseBinOp::Mul, scores, Scalar::F32(0.125))
         .unwrap();
-    let weights = b.unary(UnOp::Exp, scores).unwrap();
+    let weights = b.unary(ElementwiseUnOp::Exp, scores).unwrap();
     let mixed = b.matmul(weights, v).unwrap();
     let mixed = b.transpose(mixed, vec![0, 2, 1, 3]).unwrap();
     let mixed = b.reshape(mixed, vec![TOKENS, q_width]).unwrap();
@@ -252,7 +253,7 @@ fn the_f32_fragments_stay_within_the_recorded_narrowing_contract() {
 fn doubling_fixture() -> Fixture {
     let b = Builder::for_tests();
     let x = b.slot_named(Slot::Activation, "x", f32s(&[4])).unwrap();
-    let out = b.binary(BinOp::Add, x, x).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
     Fixture {
         name: "doubling_f32",
         graph: b.finish(out).unwrap(),

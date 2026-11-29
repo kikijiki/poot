@@ -851,7 +851,7 @@ fn a_bf16_checkpoint_keeps_the_grouped_o_projection_bf16_resident() {
                         poot_graph_ir::OpKind::Cast { .. }
                     ) && matches!(
                         eqn.inputs.first(),
-                        Some(poot_graph_ir::Operand::Value(w)) if *w == id
+                        Some(poot_graph_ir::Atom::Value(w)) if *w == id
                     )),
                     "{tokens}-token step on {backend:?}: {name} has no widened F32 copy"
                 );
@@ -864,7 +864,7 @@ fn a_bf16_checkpoint_keeps_the_grouped_o_projection_bf16_resident() {
                         }
                     ) && matches!(
                         eqn.inputs.get(1),
-                        Some(poot_graph_ir::Operand::Value(w)) if *w == id
+                        Some(poot_graph_ir::Atom::Value(w)) if *w == id
                     )),
                     "{tokens}-token step on {backend:?}: {name} is read by a grouped dense contraction"
                 );

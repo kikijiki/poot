@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use common::{step, token_pos, zero_state};
-use poot_executor::{DetailedTiming, Device, Dispatch, Engine, Executor, NoSync, StepInputs};
+use poot_executor::{DetailedTiming, Device, DeviceDispatch, Engine, Executor, NoSync, StepInputs};
 use poot_graph_ir::{Builder, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
@@ -29,8 +29,9 @@ use poot_llm::driver::capacity::Planner;
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Head, Layout, LoadOptions,
-    ModelHandle, PreparedSetLimits, ServingShapes, Warm, open_timed_executor, program_retention,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions, EntrySuffix,
+    GenerateRequest, LoadOptions, ModelHandle, PreparedSetLimits, ServingShapes, Warm,
+    open_timed_executor, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::{FamilyKey, KvDtype, LogitRows, StepSpec};
@@ -377,7 +378,7 @@ impl Device for CountingDevice {
     fn begin(&mut self) -> Result<(), CountingError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), CountingError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), CountingError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), CountingError> {
@@ -440,9 +441,9 @@ fn planned_state_bytes(family: FamilyKey) -> u64 {
         .plan(
             options(),
             &ServingShapes {
-                layout: Layout::Contiguous,
+                layout: AdmittedKvLayout::Contiguous,
                 rows: &[NonZeroUsize::MIN],
-                heads: &[Head::GREEDY],
+                heads: &[EntrySuffix::GREEDY],
                 warm: Warm::Admitted,
                 windows: &[],
                 adapters: &[],
@@ -815,7 +816,7 @@ fn generate(
         executor,
         DriverOptions { draft, ..options() },
     )?
-    .serve(Layout::Contiguous);
+    .serve(AdmittedKvLayout::Contiguous);
     // A repeating prompt and a one-token n-gram, so prompt lookup proposes drafts the random fixture
     // then rejects: a rejected draft left folded in the GDN state would change what greedy decode
     // generates.

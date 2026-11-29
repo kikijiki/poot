@@ -17,7 +17,7 @@ mod common;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, Engine};
 use poot_executor_parity::Fixture;
-use poot_graph_ir::{BinOp, Builder, Graph, Outputs, Slot, StateRole, TensorType};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Outputs, Slot, StateRole, TensorType};
 use poot_npu::{XdnaConfig, XdnaDevice};
 use poot_quant::weights::WeightStore;
 
@@ -28,7 +28,7 @@ fn add_consts() -> Row {
     let b = Builder::for_tests();
     let x = b.constant("a", TensorType::f32(vec![2, 3])).unwrap();
     let y = b.constant("b", TensorType::f32(vec![2, 3])).unwrap();
-    let out = b.binary(BinOp::Add, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("a", &[2, 3], |i| i as f32 + 1.0),
@@ -50,7 +50,7 @@ fn sub_consts() -> Row {
     let b = Builder::for_tests();
     let x = b.constant("a", TensorType::f32(vec![2, 3])).unwrap();
     let y = b.constant("b", TensorType::f32(vec![2, 3])).unwrap();
-    let out = b.binary(BinOp::Sub, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Sub, x, y).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("a", &[2, 3], |i| 100.0 + i as f32),
@@ -76,8 +76,8 @@ fn scale_shift_slot() -> Row {
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![4, 8])).unwrap();
     let bias = b.constant("bias", TensorType::f32(vec![4, 8])).unwrap();
-    let scaled = b.binary(BinOp::Mul, x, w).unwrap();
-    let out = b.binary(BinOp::Add, scaled, bias).unwrap();
+    let scaled = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, scaled, bias).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("w", &[4, 8], |i| (i % 7) as f32 - 3.0),
@@ -106,8 +106,8 @@ fn mul_sub_fractional() -> Row {
         .unwrap();
     let w = b.constant("w", TensorType::f32(vec![3, 5])).unwrap();
     let d = b.constant("d", TensorType::f32(vec![3, 5])).unwrap();
-    let scaled = b.binary(BinOp::Mul, x, w).unwrap();
-    let out = b.binary(BinOp::Sub, scaled, d).unwrap();
+    let scaled = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
+    let out = b.binary(ElementwiseBinOp::Sub, scaled, d).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("w", &[3, 5], |i| 0.37 * i as f32 - 2.0),
@@ -137,7 +137,7 @@ fn running_sum_state() -> Row {
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![2, 4]))
         .unwrap();
-    let next = b.binary(BinOp::Add, state, x).unwrap();
+    let next = b.binary(ElementwiseBinOp::Add, state, x).unwrap();
     let graph: Graph = b
         .finish(Outputs::new(next).with_state(&[(state, next)]))
         .unwrap();
@@ -193,7 +193,7 @@ fn add_of(name: &'static str, n: usize) -> Row {
     let b = Builder::for_tests();
     let x = b.constant("a", TensorType::f32(vec![n])).unwrap();
     let y = b.constant("b", TensorType::f32(vec![n])).unwrap();
-    let out = b.binary(BinOp::Add, x, y).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
     let graph = b.finish(out).unwrap();
     let store = store(&[
         constant("a", &[n], |i| (i % 97) as f32),
@@ -423,7 +423,7 @@ struct LinkedAdd {
 }
 
 fn linked_add(n: usize) -> LinkedAdd {
-    use poot_codegen::{KernelCache, Target, Toolchain};
+    use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
     use poot_kernelgen::{
         BodyLimits, Fold, FusedInput, FusedKernel, FusedScalarOp, KernelRequest, Layout, LeafId,
         LeafTy, PointwiseForm, PointwiseSpec, ViewOperand,
@@ -483,7 +483,7 @@ fn linked_add(n: usize) -> LinkedAdd {
         &[(&generated.body).into()],
         &single_tile_recipe(AieTargetId::Xdna2, &abi),
         &Toolchain::from_env(),
-        &KernelCache::at(dir.join("cache"), Target::AieCore),
+        &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
         std::num::NonZeroU64::new(1 << 24).unwrap(),
     )
     .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the add: {e}"));
@@ -509,7 +509,7 @@ fn f32_bytes(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
 /// recorded, runs, and the device fails or computes over the wrong length instead of returning `Bindings`.
 #[test]
 fn a_dispatch_that_is_not_the_kernels_abi_is_refused_before_it_runs() {
-    use poot_executor::{Arg, Dispatch, LaunchKind};
+    use poot_executor::{Arg, DeviceDispatch, LaunchKind};
     use poot_npu::XdnaError;
     use poot_npu_artifacts::AieInvocation;
     use poot_runtime_common::BufferRole;
@@ -552,7 +552,7 @@ fn a_dispatch_that_is_not_the_kernels_abi_is_refused_before_it_runs() {
                         inputs: &[Arg<'_, XdnaDevice>],
                         output: Arg<'_, XdnaDevice>| {
         device.begin().unwrap();
-        let result = device.dispatch(Dispatch {
+        let result = device.dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs,
             output,
@@ -600,7 +600,7 @@ fn a_dispatch_that_is_not_the_kernels_abi_is_refused_before_it_runs() {
     // The refusals left the device usable: the valid dispatch runs and computes a + b.
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &inputs,
             output: arg(&out, N),
@@ -644,7 +644,7 @@ fn a_byte_artifact_kernel_is_refused_at_load() {
     let artifact = compile_kernel(
         &body,
         Backend::Nvptx,
-        &poot_codegen::artifact_path(&dir, "ptx_add", poot_codegen::Target::Nvptx),
+        &poot_codegen::artifact_path(&dir, "ptx_add", poot_codegen::CodegenTarget::Nvptx),
     )
     .expect("the add kernel compiles to PTX");
     let _ = std::fs::remove_dir_all(&dir);
@@ -723,7 +723,7 @@ fn an_artifact_whose_last_binding_is_read_only_is_refused_at_load() {
 /// (repeat the row beside more busy processes than the host has cores).
 #[test]
 fn a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers() {
-    use poot_executor::{Arg, Dispatch, LaunchKind};
+    use poot_executor::{Arg, DeviceDispatch, LaunchKind};
     use poot_npu::XdnaError;
     use poot_npu_artifacts::AieInvocation;
     use poot_runtime_common::BufferRole;
@@ -763,7 +763,7 @@ fn a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers() {
     ];
     device.begin().unwrap();
     device
-        .dispatch(Dispatch {
+        .dispatch(DeviceDispatch {
             kernel: &kernel,
             inputs: &inputs,
             output: Arg {

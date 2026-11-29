@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use poot_graph_ir::{BinOp, UnOp};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp};
 
 use super::{broadcast_source, element_count, row_major_strides};
 use crate::operand::{initialized_arc_slice, try_initialized_arc_slice};
@@ -15,28 +15,28 @@ use poot_tensor::HostTensor;
 
 /// F32 `Unary`. I32-only ops never reach it: the walks route an I32 output to [`unary_i32`]. Reads
 /// through [`HostTensor::to_f32`], so a BF16/F16 operand widens exactly.
-pub(crate) fn unary_f32(op: UnOp, x: &HostTensor) -> Result<HostTensor, EvalError> {
+pub(crate) fn unary_f32(op: ElementwiseUnOp, x: &HostTensor) -> Result<HostTensor, EvalError> {
     let data: Vec<f32> = x
         .to_f32()?
         .iter()
         .map(|&v| match op {
-            UnOp::Neg => -v,
-            UnOp::Exp => v.exp(),
-            UnOp::Log => v.ln(),
-            UnOp::Sqrt => v.sqrt(),
-            UnOp::Recip => 1.0 / v,
+            ElementwiseUnOp::Neg => -v,
+            ElementwiseUnOp::Exp => v.exp(),
+            ElementwiseUnOp::Log => v.ln(),
+            ElementwiseUnOp::Sqrt => v.sqrt(),
+            ElementwiseUnOp::Recip => 1.0 / v,
             // True libm tanh/erf, independent of the devices' expansions, so GPU==CPU rows check device
             // accuracy.
-            UnOp::Tanh => libm::tanhf(v),
-            UnOp::Erf => libm::erff(v),
-            UnOp::Not => unreachable!("I32-only unary ops are evaluated through ints"),
+            ElementwiseUnOp::Tanh => libm::tanhf(v),
+            ElementwiseUnOp::Erf => libm::erff(v),
+            ElementwiseUnOp::Not => unreachable!("I32-only unary ops are evaluated through ints"),
         })
         .collect();
     Ok(HostTensor::f32(x.shape().to_vec(), data))
 }
 
-/// The one definition of the F32 `Max` combiner, shared by `BinOp::Max` and `RedOp::Max`: max-number
-/// (`BinOp::Max`'s documented rule, `llvm.maxnum` in the LLVM-based lowerings): a NaN operand yields the other
+/// The one definition of the F32 `Max` combiner, shared by `ElementwiseBinOp::Max` and `RedOp::Max`: max-number
+/// (`ElementwiseBinOp::Max`'s documented rule, `llvm.maxnum` in the LLVM-based lowerings): a NaN operand yields the other
 /// operand, and only two NaNs yield NaN.
 pub(crate) fn max_number(a: f32, b: f32) -> f32 {
     a.max(b)
@@ -45,7 +45,7 @@ pub(crate) fn max_number(a: f32, b: f32) -> f32 {
 /// F32 `Binary` with numpy broadcasting to `out_shape`. Reads through [`HostTensor::to_f32`], so a
 /// BF16/F16 operand widens exactly.
 pub(crate) fn binary_f32(
-    op: BinOp,
+    op: ElementwiseBinOp,
     a: &HostTensor,
     b: &HostTensor,
     out_shape: &[usize],
@@ -58,19 +58,19 @@ pub(crate) fn binary_f32(
         let av = a_view[broadcast_flat(&idx, a.shape())];
         let bv = b_view[broadcast_flat(&idx, b.shape())];
         *slot = match op {
-            BinOp::Add => av + bv,
-            BinOp::Sub => av - bv,
-            BinOp::Mul => av * bv,
-            BinOp::Div => av / bv,
-            BinOp::Max => max_number(av, bv),
-            BinOp::Ge => (av >= bv) as i32 as f32,
-            BinOp::GeU
-            | BinOp::RemU
-            | BinOp::And
-            | BinOp::Or
-            | BinOp::Xor
-            | BinOp::Shl
-            | BinOp::Shr => {
+            ElementwiseBinOp::Add => av + bv,
+            ElementwiseBinOp::Sub => av - bv,
+            ElementwiseBinOp::Mul => av * bv,
+            ElementwiseBinOp::Div => av / bv,
+            ElementwiseBinOp::Max => max_number(av, bv),
+            ElementwiseBinOp::Ge => (av >= bv) as i32 as f32,
+            ElementwiseBinOp::GeU
+            | ElementwiseBinOp::RemU
+            | ElementwiseBinOp::And
+            | ElementwiseBinOp::Or
+            | ElementwiseBinOp::Xor
+            | ElementwiseBinOp::Shl
+            | ElementwiseBinOp::Shr => {
                 unreachable!("I32-only binary ops are evaluated through ints")
             }
         };
@@ -90,15 +90,19 @@ pub(crate) struct I32Operand<'a> {
 /// `Ge`/`GeU` are signed and unsigned ordering as a 0/1 word; `RemU` is unsigned remainder and fails
 /// closed on a zero divisor; shifts use the low five bits of the shift amount. `Div` has no total
 /// exact semantics and is refused.
-pub(crate) fn binary_i32_word(op: BinOp, left: i32, right: i32) -> Result<i32, EvalError> {
+pub(crate) fn binary_i32_word(
+    op: ElementwiseBinOp,
+    left: i32,
+    right: i32,
+) -> Result<i32, EvalError> {
     Ok(match op {
-        BinOp::Add => left.wrapping_add(right),
-        BinOp::Sub => left.wrapping_sub(right),
-        BinOp::Mul => left.wrapping_mul(right),
-        BinOp::Max => left.max(right),
-        BinOp::Ge => i32::from(left >= right),
-        BinOp::GeU => i32::from((left as u32) >= (right as u32)),
-        BinOp::RemU => {
+        ElementwiseBinOp::Add => left.wrapping_add(right),
+        ElementwiseBinOp::Sub => left.wrapping_sub(right),
+        ElementwiseBinOp::Mul => left.wrapping_mul(right),
+        ElementwiseBinOp::Max => left.max(right),
+        ElementwiseBinOp::Ge => i32::from(left >= right),
+        ElementwiseBinOp::GeU => i32::from((left as u32) >= (right as u32)),
+        ElementwiseBinOp::RemU => {
             // Fail closed on a zero divisor: unsigned remainder has no defined value there, and the
             // graph contract for hash moduli is that they are fixed nonzero primes.
             let divisor = right as u32;
@@ -110,20 +114,20 @@ pub(crate) fn binary_i32_word(op: BinOp, left: i32, right: i32) -> Result<i32, E
             }
             ((left as u32) % divisor) as i32
         }
-        BinOp::And => left & right,
-        BinOp::Or => left | right,
-        BinOp::Xor => left ^ right,
-        BinOp::Shl => ((left as u32) << ((right as u32) & 31)) as i32,
-        BinOp::Shr => ((left as u32) >> ((right as u32) & 31)) as i32,
-        BinOp::Div => return Err(i32_div_refused()),
+        ElementwiseBinOp::And => left & right,
+        ElementwiseBinOp::Or => left | right,
+        ElementwiseBinOp::Xor => left ^ right,
+        ElementwiseBinOp::Shl => ((left as u32) << ((right as u32) & 31)) as i32,
+        ElementwiseBinOp::Shr => ((left as u32) >> ((right as u32) & 31)) as i32,
+        ElementwiseBinOp::Div => return Err(i32_div_refused()),
     })
 }
 
 /// Refuse an I32 `Binary` op that has no total word semantics (`Div`) before any operand is read, so
 /// the refusal does not depend on the operands (an empty or malformed operand is refused the same way).
-pub(crate) fn check_binary_i32(op: BinOp) -> Result<(), EvalError> {
+pub(crate) fn check_binary_i32(op: ElementwiseBinOp) -> Result<(), EvalError> {
     match op {
-        BinOp::Div => Err(i32_div_refused()),
+        ElementwiseBinOp::Div => Err(i32_div_refused()),
         _ => Ok(()),
     }
 }
@@ -134,9 +138,9 @@ fn i32_div_refused() -> EvalError {
 
 /// The I32 `Unary` word: bitwise `Not`. Float unaries
 /// have no I32 meaning and are refused.
-pub(crate) fn unary_i32_word(op: UnOp, value: i32) -> Result<i32, EvalError> {
+pub(crate) fn unary_i32_word(op: ElementwiseUnOp, value: i32) -> Result<i32, EvalError> {
     match op {
-        UnOp::Not => Ok(!value),
+        ElementwiseUnOp::Not => Ok(!value),
         _ => Err(EvalError::unsupported(
             "unary",
             format!("I32 Unary({op:?}) has no integer semantics"),
@@ -200,7 +204,7 @@ pub(crate) fn select_word<W: SelectLane>(condition: i32, if_true: W, if_false: W
 /// Fills the output `Arc` in place (554c/554d): no intermediate `Vec` copied into
 /// it afterward.
 pub(crate) fn binary_i32(
-    op: BinOp,
+    op: ElementwiseBinOp,
     left: I32Operand<'_>,
     right: I32Operand<'_>,
     out_shape: &[usize],
@@ -221,7 +225,7 @@ pub(crate) fn binary_i32(
 }
 
 /// I32 `Unary`, word by word through [`unary_i32_word`]; the output has the operand's shape.
-pub(crate) fn unary_i32(op: UnOp, x: I32Operand<'_>) -> Result<Arc<[i32]>, EvalError> {
+pub(crate) fn unary_i32(op: ElementwiseUnOp, x: I32Operand<'_>) -> Result<Arc<[i32]>, EvalError> {
     try_initialized_arc_slice(x.words.len(), |index| unary_i32_word(op, x.words[index]))
 }
 
@@ -263,7 +267,7 @@ pub(crate) fn select<W: SelectLane>(
 mod tests {
     use super::*;
 
-    /// The float `Max` rule of `BinOp::Max` is max-number: `Max(NaN, 1)` is 1 in either operand order, and
+    /// The float `Max` rule of `ElementwiseBinOp::Max` is max-number: `Max(NaN, 1)` is 1 in either operand order, and
     /// only two NaNs give NaN.
     ///
     /// Mutation: make `max_number` return NaN when either operand is NaN; the first two cells come back NaN
@@ -272,7 +276,7 @@ mod tests {
     fn max_ignores_a_nan_operand_and_is_nan_only_for_two_nans() {
         let a = HostTensor::f32(vec![4], vec![f32::NAN, 1.0, f32::NAN, 2.0]);
         let b = HostTensor::f32(vec![4], vec![1.0, f32::NAN, f32::NAN, 1.0]);
-        let out = binary_f32(BinOp::Max, &a, &b, &[4]).unwrap();
+        let out = binary_f32(ElementwiseBinOp::Max, &a, &b, &[4]).unwrap();
         let out = out.as_f32().unwrap();
         assert_eq!(out[0], 1.0, "Max(NaN, 1) must be 1, got {}", out[0]);
         assert_eq!(out[1], 1.0, "Max(1, NaN) must be 1, got {}", out[1]);

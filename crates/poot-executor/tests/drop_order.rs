@@ -10,8 +10,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use poot_executor::{Device, DeviceTime, Dispatch, Engine, Executor, NoSync, StepInputs};
-use poot_graph_ir::{BinOp, Builder, Slot, SlotKey, StateRole, TensorType};
+use poot_executor::{Device, DeviceDispatch, DeviceTime, Engine, Executor, NoSync, StepInputs};
+use poot_graph_ir::{Builder, ElementwiseBinOp, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target, staged::StagedProgram};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
@@ -121,7 +121,7 @@ impl Device for LoggingDevice {
         Ok(())
     }
 
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), Failed> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), Failed> {
         Ok(())
     }
 
@@ -186,12 +186,12 @@ fn program() -> (StagedProgram, Arc<WeightStore>, Arc<WeightMap>) {
     let b = Builder::for_tests();
     let x = b.slot(Slot::Activation, TensorType::f32(vec![4])).unwrap();
     let w = b.constant("w", TensorType::f32(vec![4])).unwrap();
-    let scaled = b.binary(BinOp::Mul, x, w).unwrap();
+    let scaled = b.binary(ElementwiseBinOp::Mul, x, w).unwrap();
     let k_in = b
         .state_input("k", TensorType::f32(vec![4]), StateRole::Recurrent)
         .unwrap();
-    let k_out = b.binary(BinOp::Add, k_in, scaled).unwrap();
-    let out = b.binary(BinOp::Add, scaled, k_out).unwrap();
+    let k_out = b.binary(ElementwiseBinOp::Add, k_in, scaled).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, scaled, k_out).unwrap();
     let g = b
         .finish(poot_graph_ir::Outputs::new(out).with_state(&[(k_in, k_out)]))
         .unwrap();

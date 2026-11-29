@@ -13,7 +13,7 @@
 //! ([`poot_quant::PackedWeight::slab_words`], the per-expert word padding of the uploaded table).
 
 use poot_kernel_ir::{BinOp, Body, Local, Ty};
-use poot_quant::format::Storage;
+use poot_quant::format::OperandStorage;
 
 use super::decode_plan::DecodePlan;
 use super::planar::{PlanarPlan, PlanarRow};
@@ -123,7 +123,7 @@ pub(super) fn indexed_register_tiled(
 ) -> Result<Body, KernelGenError> {
     let descriptor = format.descriptor();
     let decode = match descriptor.storage {
-        Storage::Planar(_) => Decode::Planar(PlanarPlan::of(&descriptor)?.on(conversions)),
+        OperandStorage::Planar(_) => Decode::Planar(PlanarPlan::of(&descriptor)?.on(conversions)),
         _ => Decode::Block(DecodePlan::of(&descriptor)?.on(conversions)),
     };
     let sources = match &decode {
@@ -259,7 +259,7 @@ fn emit_stub_run(
 ) -> Result<StubRun, KernelGenError> {
     let descriptor = format.descriptor();
     let decode = match descriptor.storage {
-        Storage::Planar(_) => Decode::Planar(PlanarPlan::of(&descriptor)?),
+        OperandStorage::Planar(_) => Decode::Planar(PlanarPlan::of(&descriptor)?),
         _ => Decode::Block(DecodePlan::of(&descriptor)?),
     };
     let sources = match &decode {
@@ -740,7 +740,7 @@ mod tests {
                 storage: None,
             }],
             steps: vec![Step {
-                op: Op::Binary(poot_kernel_ir::BinOp::Mul),
+                op: crate::FloatOp::new(Op::Binary(poot_kernel_ir::BinOp::Mul)).expect("an f32 op"),
                 inputs: vec![In::Head, In::Leaf(0)],
             }],
             output: In::Step(0),

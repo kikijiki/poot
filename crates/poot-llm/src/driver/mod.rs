@@ -27,9 +27,9 @@
 //!
 //! The scope is immutable for a driver's life: its model (config, weight binding schema), the target
 //! the executor drives, and the two [`CompileOptions`]. A different value of any of them is a different
-//! driver. Inside it the key is `(Program, StepShape, Head, InputSet)`: [`Program`] names the driver
+//! driver. Inside it the key is `(ProgramRole, StepShape, EntrySuffix, InputSet)`: [`ProgramRole`] names the driver
 //! service the entry runs, [`StepShape`] carries rows, tokens, capacity, KV layout and logit rows,
-//! [`Head`] names the suffix and the [`InputSet`] the carriable request inputs the entry binds.
+//! [`EntrySuffix`] names the suffix and the [`InputSet`] the carriable request inputs the entry binds.
 //! Every input of a program is bound by kind through [`bind`], from the model's own schema.
 
 mod bind;
@@ -93,8 +93,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use poot_executor::{
-    Collectives, Coordinator, Device, EntryId, ExecError, ExecutableId, Executor, HostSync,
-    LateInputs, NoSync, StepInputs,
+    DeviceGroup, EntryId, ExecError, ExecutableId, Executor, HostSync, LateInputs, NoSync,
+    StepInputs,
 };
 use poot_graph_ir::ForwardSlotMap;
 pub use poot_graph_ir::MatmulPrecision;
@@ -117,8 +117,8 @@ use bind::{Binder, BoundSlot, PassInput, RequestFrame, StepColumns};
 use crate::GenerationControl;
 use crate::core::sampler::{Sampler, TokenLogprob};
 pub use caps::{
-    DriverCaps, HeadSet, InputCaps, Layout, LoraCaps, PoolShape, ServingShapes, StateResidency,
-    WindowCap,
+    AdmittedKvLayout, DriverCaps, HeadSet, InputCaps, LoraCaps, PoolShape, ServingShapes,
+    StateResidency, WindowCap,
 };
 use chunks::ChunkPolicy;
 pub use encode::{EncodeCaps, EncodeRequest, EncodeRow, EncodeShapes, Encoded};
@@ -130,7 +130,8 @@ use ledger::{Held, Reservation};
 pub use lora::{AdapterRef, AdapterSet, AdapterSource, AdapterSpec, GenerationId, LoraIdx};
 pub use oneshot::{ChatOptions, ChatSession, OneShotError, Sampling, TextRequest, generate_text};
 pub use open::{
-    BackendChoice, open_executor, open_group, open_timed_executor, report_launch_environment,
+    BackendChoice, open_executor, open_group, open_timed_executor, open_timed_group,
+    report_launch_environment,
 };
 use placement::{Placed, Placement};
 pub use prefix_cache::{PrefixOutcome, PrefixSkip};
@@ -141,427 +142,13 @@ pub use speculate::{
 };
 pub use step::{Admission, Release, RowResult, RowWork, SeqId, SeqRequest, StepRow};
 pub use stops::FinishReason;
-pub use suffix::Head;
+pub use suffix::EntrySuffix;
 
-/// The bound on what a driver retains: prepared entries by count, and by the bytes their charge
-/// ([`DriverOptions::charge`]) reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreparedSetLimits {
-    /// Most prepared entries the driver holds.
-    pub max_entries: NonZeroUsize,
-    /// Most host bytes those entries retain together, as [`DriverOptions::charge`] counts them.
-    pub max_retained_bytes: NonZeroU64,
-}
+mod generation;
+mod retention;
 
-/// One owner of retained bytes that several prepared entries can hold at once, such as a kernel every
-/// entry of one shape family shares. Identity is the key: two entries naming the same key hold the same
-/// owner, whatever copies of its data their programs carry.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SharedOwner {
-    /// Identity of the owner: entries naming the same key hold the one owner.
-    pub key: String,
-    /// Host bytes the owner holds, charged once however many entries hold it.
-    pub bytes: u64,
-}
-
-/// What a program retains on the host while its entry stays prepared. The first entry to hold a shared
-/// owner is charged its bytes, later holders are charged nothing for it, and the last release returns
-/// them; `private` bytes belong to the one entry. Weights are shared by every entry of an executable and
-/// are never charged here.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Retention {
-    /// The shared owners this entry holds, each charged once across the entries that hold it.
-    pub shared: Vec<SharedOwner>,
-    /// Bytes held by this entry alone.
-    pub private: u64,
-}
-
-impl Retention {
-    /// A retention of `bytes` held by one entry alone.
-    pub fn private(bytes: u64) -> Self {
-        Self {
-            shared: Vec::new(),
-            private: bytes,
-        }
-    }
-}
-
-/// How a driver measures what a compiled program retains.
-pub type RetentionCharge = fn(&StagedProgram) -> Retention;
-
-/// The host bytes a program's graph, plans and kernel bodies retain. Its value table, equations and
-/// per-equation plans are private to the entry. Each distinct kernel body, keyed by its plan key, is a
-/// shared owner: entries of one executable load a kernel once however many plans name it. The bytes are
-/// the body's own size; the compiled artifact is the executor's and is bounded by
-/// `CompileLimits::max_artifact_bytes` where it is loaded, and device memory is not counted here.
-pub fn program_retention(program: &StagedProgram) -> Retention {
-    let mut retention = Retention::default();
-    let mut seen = HashSet::new();
-    let mut own = |key: &str, body: &poot_kernel_ir::Body, retention: &mut Retention| {
-        if seen.insert(key.to_string()) {
-            retention.shared.push(SharedOwner {
-                key: key.to_string(),
-                bytes: body_bytes(body),
-            });
-        }
-    };
-    for (_, _, p) in program.stages() {
-        let graph = p.graph();
-        let values = graph.values().len() * size_of::<poot_graph_ir::ValueMeta>();
-        let eqns = graph.eqns().len()
-            * (size_of::<poot_graph_ir::Eqn>() + size_of::<poot_graph_plan::Plan>());
-        retention.private += (values + eqns) as u64;
-        for (_, plan) in p.planned() {
-            match plan {
-                poot_graph_plan::Plan::Dispatches(dispatches) => {
-                    for dispatch in dispatches.iter() {
-                        own(dispatch.key(), dispatch.body(), &mut retention);
-                    }
-                }
-                poot_graph_plan::Plan::Alias(_)
-                | poot_graph_plan::Plan::View { .. }
-                | poot_graph_plan::Plan::Graph
-                | poot_graph_plan::Plan::SideOutput { .. } => {}
-            }
-        }
-    }
-    retention
-}
-
-/// The host bytes of a kernel body: its locals, blocks and statements.
-fn body_bytes(body: &poot_kernel_ir::Body) -> u64 {
-    let blocks: usize = body
-        .blocks
-        .iter()
-        .map(|block| {
-            size_of::<poot_kernel_ir::BasicBlock>()
-                + block.statements.len() * size_of::<poot_kernel_ir::Statement>()
-        })
-        .sum();
-    (body.locals.len() * size_of::<poot_kernel_ir::LocalDecl>() + blocks) as u64
-}
-
-/// The finite trace limits of the workloads this crate serves, for a step of at most `max_tokens`
-/// tokens. Measured on the 659 workload (a 0.5B-parameter model of 24 layers, ISL=570 prefill; POOT-733): the
-/// graph holds 2,778 values and 2,389 equations, 776 bytes of scalar literals and about 0.95 MB of
-/// owned storage, and a 64-layer tower of the same family 7,378 values and 6,349 equations; decode is
-/// one value fewer. The values, equations and literal bytes below are 100x and more above the 24-layer
-/// measurement so a deeper or recurrence-unrolled family still fits, and the owned-byte cap is 1 GiB.
-/// Each is a hard cap on what one trace may build, not a target.
-///
-/// A caller with another workload states its own [`poot_graph_ir::TraceLimits`]; nothing here is
-/// consulted unless a caller asks for it.
-pub const fn serving_trace_limits(max_tokens: NonZeroUsize) -> poot_graph_ir::TraceLimits {
-    poot_graph_ir::TraceLimits {
-        max_tokens,
-        max_values: NonZeroUsize::new(1 << 20).unwrap(),
-        max_eqns: NonZeroUsize::new(1 << 20).unwrap(),
-        max_literal_bytes: NonZeroU64::new(1 << 24).unwrap(),
-        max_owned_bytes: NonZeroU64::new(1 << 30).unwrap(),
-    }
-}
-
-/// Every choice the caller makes about a driver; there is no `Default`.
-#[derive(Clone, Debug)]
-pub struct DriverOptions {
-    /// Compile options of the prefill programs.
-    pub prefill: CompileOptions,
-    /// Compile options of the decode programs, the one-token step included.
-    pub decode: CompileOptions,
-    /// The KV positions the driver's state holds. State is keyed by (name, aval) inside an executable,
-    /// so one driver has one capacity; a request of more positions is refused. Capacity only sizes
-    /// buffers: each step carries its live positions in `Slot::Pos` (the kernel-side live-length bound
-    /// is Card 730's).
-    pub capacity: NonZeroUsize,
-    /// New tokens per full prefill step: a multiple of the model's prefill granule.
-    pub prefill_chunk: NonZeroUsize,
-    /// The finite limits every traced step runs under: `trace.max_tokens` is the most new tokens a
-    /// traced step may carry (the limit the prefill chunk must fit), and the values, equations, literal
-    /// bytes and owned storage a step's graph may hold bound its construction. A step that exceeds one
-    /// is refused with the exact resource named, before the excess is built.
-    pub trace: poot_graph_ir::TraceLimits,
-    /// The bound on the prepared set: entry count and retained bytes.
-    pub prepared: PreparedSetLimits,
-    /// How a compiled program's retained host bytes are measured; [`program_retention`] is the
-    /// standard measure.
-    pub charge: RetentionCharge,
-    /// How a decode row proposes tokens to verify ([`speculate`]).
-    pub draft: DraftPolicy,
-    /// The widest verify window the programs of a later step read the hidden-state carry over; `Some`
-    /// makes every target program write the carry ([`StepShape::hidden`]), sized for the window or the
-    /// widest prefill piece, whichever is larger. The draft policy that consumes the carry names its
-    /// window ([`DraftPolicy::carry_window`]): a [`DraftPolicy::Mtp`] driver refuses options that
-    /// name none or a narrower one. `None` writes none.
-    pub hidden_window: Option<NonZeroUsize>,
-    /// The KV cache dtype the user asked for, overriding the model's preference; `None` takes the model's
-    /// preference or the engine default ([`KvDtype::resolve`]). One dtype per driver: state is keyed by
-    /// (name, aval), so every program of the driver declares its caches in it.
-    pub kv_dtype: Option<KvDtype>,
-    /// How the programs of the driver read their contraction and attention operands: whether the planner may
-    /// narrow them into the target's matrix units ([`MatmulPrecision`]). `None` takes the engine default
-    /// ([`MatmulPrecision::DEFAULT`]). One policy per driver, like the KV dtype, so every program of it (prefill,
-    /// decode, verify) rounds alike and a speculative verify window agrees with plain decode.
-    pub matmul_precision: Option<MatmulPrecision>,
-}
-
-impl DriverOptions {
-    /// The prepared entries a [`DriverOptions::generation`] driver may hold.
-    const GENERATION_ENTRIES: usize = 64;
-    /// The host bytes those entries may retain.
-    const GENERATION_RETAINED_BYTES: u64 = 1 << 32;
-
-    /// A replay driver of `capacity` positions that prefills in pieces of at most `prefill_chunk`, with
-    /// no draft policy and the standard prepared-set bounds. The one place those constants live: a
-    /// caller that needs other limits overrides the field it differs in.
-    pub fn generation(capacity: NonZeroUsize, prefill_chunk: NonZeroUsize) -> Self {
-        let compile = CompileOptions::new(CompileLimits::STANDARD);
-        DriverOptions {
-            prefill: compile.clone(),
-            decode: compile,
-            capacity,
-            prefill_chunk,
-            trace: serving_trace_limits(prefill_chunk),
-            prepared: PreparedSetLimits {
-                max_entries: NonZeroUsize::new(Self::GENERATION_ENTRIES).expect("nonzero"),
-                max_retained_bytes: NonZeroU64::new(Self::GENERATION_RETAINED_BYTES)
-                    .expect("nonzero"),
-            },
-            charge: program_retention,
-            draft: DraftPolicy::Off,
-            hidden_window: None,
-            kv_dtype: None,
-            matmul_precision: None,
-        }
-    }
-
-    /// A tower or encoder of `positions` positions: an `encode` step is stateless and takes the whole
-    /// extent, so the capacity and the prefill piece are both `positions`.
-    pub fn tower(positions: NonZeroUsize) -> Self {
-        Self::generation(positions, positions)
-    }
-
-    /// These options with `draft` as the draft policy and the hidden-state window it reads
-    /// ([`DraftPolicy::carry_window`]).
-    pub fn with_draft(self, draft: DraftPolicy) -> Self {
-        DriverOptions {
-            hidden_window: draft.carry_window(),
-            draft,
-            ..self
-        }
-    }
-
-    /// These options with the range detector on or off for every program of the driver
-    /// ([`CompileOptions::range_check`]): an f16-narrowed step that leaves f16's range is then a typed validation
-    /// fault naming the first op and layer. Off, the programs are the ones compiled without the detector.
-    pub fn with_range_check(mut self, on: bool) -> Self {
-        self.prefill = self.prefill.with_range_check(on);
-        self.decode = self.decode.with_range_check(on);
-        self
-    }
-}
-
-/// One sequence to generate. `sampler` carries its own knobs, penalty history, constraint and seed.
-pub struct GenerateRequest {
-    /// The prompt's token ids; must not be empty.
-    pub prompt: Vec<u32>,
-    /// The most new tokens to generate; the prompt plus this must fit the driver's capacity.
-    pub max_new: usize,
-    /// Picks each token; its knobs, penalty history, constraint and seed live here.
-    pub sampler: Sampler,
-    /// Stop strings: generation ends when the output contains one, and the returned text ends
-    /// before it.
-    pub stops: Vec<String>,
-    /// Keep generating through the model's end-of-sequence token (it is then an ordinary token of the
-    /// output): for fixed-length measurements. A request that ends on EOS leaves this off.
-    pub ignore_eos: bool,
-}
-
-/// The sequence that carries a conversation between its turns ([`Driver::generate_turn`]): none until
-/// the first turn opens it.
-#[derive(Debug, Default)]
-pub struct Conversation {
-    seq: Option<SeqId>,
-}
-
-impl GenerateRequest {
-    /// The `max_new` of a run over a `prompt_tokens`-token prompt in a window of `max_positions`
-    /// positions. `None` asks for the rest of the window, so the run ends at EOS, a stop string or the
-    /// window's end; an explicit count must fit it. A prompt that leaves no position for a generated
-    /// token, or a count that overruns the window, is [`InvalidRequest::Capacity`].
-    pub fn max_new_within(
-        prompt_tokens: usize,
-        max_positions: usize,
-        requested: Option<usize>,
-    ) -> Result<usize, InvalidRequest> {
-        if prompt_tokens == 0 {
-            return Err(InvalidRequest::EmptyPrompt);
-        }
-        let room = max_positions.saturating_sub(prompt_tokens);
-        match requested {
-            Some(max_new) if max_new <= room => Ok(max_new),
-            None if room > 0 => Ok(room),
-            _ => Err(InvalidRequest::Capacity {
-                prompt: prompt_tokens,
-                max_new: requested.unwrap_or(1),
-                max: max_positions,
-            }),
-        }
-    }
-}
-
-/// One finished generation: its tokens, why it ended, and the optional logprobs and phase timing.
-#[derive(Debug)]
-pub struct Generation {
-    /// The generated tokens, not including the end-of-sequence token that ended the run.
-    pub tokens: Vec<u32>,
-    /// Why generation ended.
-    pub finish: FinishReason,
-    /// One record per token, when the request's sampler recorded logprobs.
-    pub logprobs: Vec<TokenLogprob>,
-    /// What the executor measured for the prompt and for the tokens after the first; `Some` only on a
-    /// driver built [`Driver::with_phase_timing`], because taking it snapshots the executor's timing.
-    pub timing: Option<GenerationTiming>,
-}
-
-/// The work of one phase of a generation and the host wall time the executor measured for its steps
-/// (`poot_profile::HostTiming::wall` summed over them: the engine's own clock, which excludes sampling,
-/// detokenization and the sink).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PhaseTiming {
-    /// Tokens the phase covered.
-    pub tokens: usize,
-    /// Engine wall time of the phase's steps.
-    pub wall: std::time::Duration,
-    /// Weight and carried-state bytes the plan reads for this phase's steps ([`ReadTraffic`]): the
-    /// engine's own count from the planned storage of each value a dispatch reads.
-    pub bytes: u64,
-}
-
-impl PhaseTiming {
-    /// Tokens per second of engine wall time; `None` when the executor measured no time.
-    pub fn tokens_per_second(&self) -> Option<f64> {
-        (!self.wall.is_zero()).then(|| self.tokens as f64 / self.wall.as_secs_f64())
-    }
-
-    /// Milliseconds of engine wall time per token; `None` for no tokens or no measured time.
-    pub fn ms_per_token(&self) -> Option<f64> {
-        (self.tokens > 0 && !self.wall.is_zero())
-            .then(|| self.wall.as_secs_f64() * 1e3 / self.tokens as f64)
-    }
-
-    /// Bytes the plan reads per token of this phase; `None` for no tokens.
-    pub fn bytes_per_token(&self) -> Option<f64> {
-        (self.tokens > 0).then(|| self.bytes as f64 / self.tokens as f64)
-    }
-
-    /// The phase against `ceiling`: `None` unless both a time and a byte count were measured.
-    pub fn roofline(&self, ceiling: poot_profile::Ceiling) -> Option<poot_profile::Roofline> {
-        poot_profile::Roofline::of(self.bytes_per_token()?, self.ms_per_token()?, ceiling)
-    }
-}
-
-impl std::ops::Add for PhaseTiming {
-    type Output = Self;
-
-    /// The work and engine time of two phases run one after the other.
-    fn add(self, other: Self) -> Self {
-        Self {
-            tokens: self.tokens + other.tokens,
-            wall: self.wall + other.wall,
-            bytes: self.bytes.saturating_add(other.bytes),
-        }
-    }
-}
-
-impl std::ops::Sub for PhaseTiming {
-    type Output = Self;
-
-    /// The work between two readings of a running total (`later - earlier`).
-    fn sub(self, earlier: Self) -> Self {
-        Self {
-            tokens: self.tokens.saturating_sub(earlier.tokens),
-            wall: self.wall.saturating_sub(earlier.wall),
-            bytes: self.bytes.saturating_sub(earlier.bytes),
-        }
-    }
-}
-
-/// The prefill and decode phases of one generation. Prefill ends with the step that yields the first
-/// token, so the first token belongs to prefill and decode counts the tokens that follow it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct GenerationTiming {
-    /// The prompt phase, ending with the step that yields the first token.
-    pub prefill: PhaseTiming,
-    /// The tokens after the first.
-    pub decode: PhaseTiming,
-    /// The decode phase against the device's pinned ceiling; `None` for a device without one, or a
-    /// decode that took no measured time.
-    pub decode_roofline: Option<poot_profile::Roofline>,
-}
-
-/// Receives each generated token with the text it adds. Any `FnMut(u32, &str) -> GenerationControl`
-/// is one.
-pub trait TokenSink {
-    /// Receive one generated token `id` and the `text` it adds; `Break` ends generation, `Continue`
-    /// goes on.
-    fn token(&mut self, id: u32, text: &str) -> GenerationControl;
-}
-
-impl<F: FnMut(u32, &str) -> GenerationControl> TokenSink for F {
-    fn token(&mut self, id: u32, text: &str) -> GenerationControl {
-        self(id, text)
-    }
-}
-
-/// What the driver has done, for the prepared-set and compile-once assertions.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DriverStats {
-    /// Programs compiled (cold preparations; a refused one counts, a warm replay never does).
-    pub compiles: u64,
-    /// Programs taken from a planning pass instead of compiled ([`PlannedPrograms`]).
-    pub replayed: u64,
-    /// The compiler each stage of every compiled program planned with (POOT-1505,
-    /// [`poot_graph_plan::Program::register_feedback`]), in compile order: `None` for a stage the register model
-    /// planned alone. A receipt reads it to say whether its plans had the device compiler's feedback.
-    pub planned_with: Vec<(
-        poot_graph_plan::multi_device::topology::DeviceId,
-        Option<poot_target::KernelCompiler>,
-    )>,
-    /// Entries added to the executor.
-    pub entries_added: u64,
-    /// Steps run, of every kind; each step of a chain counts.
-    pub steps: u64,
-    /// Chained dispatches run ([`step::RowWork::Chain`]): several steps for one host wait.
-    pub chains: u64,
-    /// Bytes the plan reads, summed over the steps run, split by whether the step's entry was a
-    /// decode entry ([`ReadTraffic`]).
-    pub decode_read_bytes: u64,
-    /// Bytes the plan reads, summed over the prefill steps run.
-    pub prefill_read_bytes: u64,
-    /// Picks that took the host sampling path.
-    pub host_picks: u64,
-    /// What the draft policy did across the rows stepped.
-    pub speculation: SpeculationStats,
-    /// The same rounds by draft position: where in a round the drafts stop being kept.
-    pub positions: PositionAcceptance,
-    /// What a recurrent target's rollback cost the executor, on a driver built `with_phase_timing`.
-    pub rollback: RollbackTiming,
-    /// What the draft passes and the verify windows cost the executor, on a driver built
-    /// `with_phase_timing`.
-    pub passes: PassTiming,
-    /// What the expert residency managers did, summed over the executables (zero without a pool).
-    pub residency: ResidencyCounters,
-}
-
-/// Which entries [`Driver::prepare`] warms.
-#[derive(Clone, Copy, Debug)]
-pub enum Warm<'a> {
-    /// Every token piece any prompt can plan to: the full chunk and the power-of-two multiples of the
-    /// granule below it (the finite set the chunk plan admits).
-    Admitted,
-    /// Exactly the pieces these prompt lengths plan to.
-    Prompts(&'a [usize]),
-}
+pub use generation::*;
+pub use retention::*;
 
 /// Whose program an entry is: the served model's, the draft model's under a
 /// [`DraftPolicy::DraftModel`], or the copies of a speculative round's rollback ([`snapshot`]), which move state and run no model.
@@ -583,7 +170,7 @@ enum ModelRole {
 /// reads it from ([`ModelSchema::step`], [`ModelSchema::encode`], [`ModelSchema::draft`]). A family
 /// never adds one; a decode step is a `Step` of one token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Program {
+pub enum ProgramRole {
     /// Continue a sequence's carried state and return logits.
     Step,
     /// One stateless pass over whole rows, returning hidden states or scores.
@@ -592,22 +179,22 @@ pub enum Program {
     Draft,
 }
 
-impl Program {
+impl ProgramRole {
     /// The standard id of the program, for refusals.
     fn id(self) -> ProgramId {
         match self {
-            Program::Step => ProgramId::STEP,
-            Program::Encode => ProgramId::ENCODE,
-            Program::Draft => ProgramId::DRAFT,
+            ProgramRole::Step => ProgramId::STEP,
+            ProgramRole::Encode => ProgramId::ENCODE,
+            ProgramRole::Draft => ProgramId::DRAFT,
         }
     }
 
     /// `schema`'s spec of this program.
     fn spec_in(self, schema: &ModelSchema, family: FamilyKey) -> Result<&ProgramSpec, Unsupported> {
         match self {
-            Program::Step => schema.step(),
-            Program::Encode => schema.encode(),
-            Program::Draft => schema.draft(),
+            ProgramRole::Step => schema.step(),
+            ProgramRole::Encode => schema.encode(),
+            ProgramRole::Draft => schema.draft(),
         }
         .ok_or(Unsupported::Trace(TraceError::ProgramUnsupported {
             family,
@@ -619,9 +206,9 @@ impl Program {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct EntryKey {
     role: ModelRole,
-    program: Program,
+    program: ProgramRole,
     shape: StepShape,
-    head: Head,
+    head: EntrySuffix,
     /// The adapter-set generation this entry was prepared for; `None` is the base weights.
     adapters: Option<GenerationId>,
     /// The carriable request inputs the entry binds: the program variant it traces.
@@ -699,9 +286,9 @@ pub struct Unprepared;
 /// What a [`Driver`] is in: [`Unprepared`], or [`Serving`] once `prepare` has admitted a layout. The
 /// open, step, commit and release surface exists only on a [`Serving`] driver, so a step before
 /// `prepare` does not compile.
-pub trait State: sealed::Sealed {
+pub trait State: sealed::SealedState {
     /// The layout `prepare` admitted; `None` before.
-    fn admitted_layout(&self) -> Option<Layout>;
+    fn admitted_layout(&self) -> Option<AdmittedKvLayout>;
     /// Sequences open in this state.
     fn open_sequences(&self) -> usize;
     /// Drop the cached prefix blocks of an unloaded adapter generation.
@@ -709,13 +296,13 @@ pub trait State: sealed::Sealed {
 }
 
 mod sealed {
-    pub trait Sealed {}
-    impl Sealed for super::Unprepared {}
-    impl Sealed for super::Serving {}
+    pub trait SealedState {}
+    impl SealedState for super::Unprepared {}
+    impl SealedState for super::Serving {}
 }
 
 impl State for Unprepared {
-    fn admitted_layout(&self) -> Option<Layout> {
+    fn admitted_layout(&self) -> Option<AdmittedKvLayout> {
         None
     }
 
@@ -727,7 +314,7 @@ impl State for Unprepared {
 }
 
 impl State for Serving {
-    fn admitted_layout(&self) -> Option<Layout> {
+    fn admitted_layout(&self) -> Option<AdmittedKvLayout> {
         Some(self.layout())
     }
 
@@ -849,21 +436,31 @@ impl Driver<Unprepared> {
         ))
     }
 
-    /// A driver over a multi-device `coordinator`, with the model placed as `placement` says: a pipeline
+    /// A driver over a multi-device `group`, with the model placed as `placement` says: a pipeline
     /// loads the whole weight map on every device and each stage binds what it reads; a tensor
     /// placement loads each rank's own share of every weight the rule divides
-    /// ([`Coordinator::load_tensor_weights`]). Either way the executable is loaded once, and nothing
+    /// ([`DeviceGroup::load_tensor_weights`]). Either way the executable is loaded once, and nothing
     /// uploads until an entry is added.
-    ///
-    /// The coordinator is taken by value and concrete because a tensor placement loads through it
-    /// before it becomes the driver's `dyn Executor`.
-    pub fn placed<D: Device + Collectives + 'static>(
+    pub fn placed(
         handle: Arc<ModelHandle>,
-        mut coordinator: Coordinator<D>,
+        group: Box<dyn DeviceGroup>,
         options: DriverOptions,
         placement: Placement,
     ) -> Result<Self, DriverError> {
-        let placed = Placed::resolve(coordinator.target_set(), placement)?;
+        let placed = Placed::resolve(group.target_set(), placement)?;
+        Self::over_group(handle, group, options, placed)
+    }
+
+    /// [`Driver::placed`] with the placement already resolved: every program is compiled for
+    /// `placed`'s target set. That is the group's own set, except in the capacity planner, which
+    /// passes its caller's: what the recording devices it forms its group from can do says nothing
+    /// about the devices planned for.
+    fn over_group(
+        handle: Arc<ModelHandle>,
+        mut group: Box<dyn DeviceGroup>,
+        options: DriverOptions,
+        placed: Placed,
+    ) -> Result<Self, DriverError> {
         Self::compose_config(&options.draft, &placed)?;
         let chunks = Self::check_options(&handle, &options)?;
         let weights = Arc::new(handle.model().weights().clone());
@@ -871,20 +468,14 @@ impl Driver<Unprepared> {
         let exe = match placed.placement() {
             Placement::Tensor { rule } => {
                 let tensor = Self::tensor_shares(&handle, &options, &placed, &weights, *rule)?;
-                coordinator.load_tensor_weights(store, Arc::clone(&weights), &tensor)?
+                group.load_tensor_weights(store, Arc::clone(&weights), &tensor)?
             }
             Placement::Single | Placement::Pipeline { .. } => {
-                coordinator.load_weights(store, Arc::clone(&weights))?
+                group.load_weights(store, Arc::clone(&weights))?
             }
         };
         Ok(Self::assemble(
-            handle,
-            Box::new(coordinator),
-            exe,
-            options,
-            chunks,
-            placed,
-            weights,
+            handle, group, exe, options, chunks, placed, weights,
         ))
     }
 
@@ -1050,7 +641,10 @@ impl<S: State> Driver<S> {
                 Feature::RecurrentState,
             )
             .with_if(
-                matches!(self.state.admitted_layout(), Some(Layout::Paged(_))),
+                matches!(
+                    self.state.admitted_layout(),
+                    Some(AdmittedKvLayout::Paged(_))
+                ),
                 Feature::PagedKv,
             )
     }
@@ -1157,7 +751,9 @@ impl<S: State> Driver<S> {
     /// executable already refusing steps) and nothing else depends on their state. Open sequences
     /// would lose their cache to a reset, and a paged layout's registered prefixes would point at
     /// zeroed blocks, so only a driver with no open sequence on the contiguous layout recovers;
-    /// anything else is returned as it came and its caller owns the recovery.
+    /// anything else is returned as it came and its caller owns the recovery. A reset that fails is
+    /// logged and `error` is still the answer: it is the cause, and the next step reports what the reset
+    /// left behind.
     fn recover_after(&mut self, error: DriverError) -> DriverError {
         let needs_reset = matches!(
             error,
@@ -1172,15 +768,15 @@ impl<S: State> Driver<S> {
         let alone = self.state.open_sequences() == 0
             && matches!(
                 self.state.admitted_layout(),
-                None | Some(Layout::Contiguous)
+                None | Some(AdmittedKvLayout::Contiguous)
             );
         if !(needs_reset && alone) {
             return error;
         }
-        match self.reset_executables() {
-            Ok(()) => error,
-            Err(reset) => reset,
+        if let Err(reset) = self.reset_executables() {
+            tracing::error!(%reset, "the executables of a failed run could not be reset");
         }
+        error
     }
 
     /// `reset_state(All)` on `exe` and a reset of its residency manager, together.
@@ -1253,8 +849,8 @@ impl<S: State> Driver<S> {
 
     /// The compile options of an entry: a decode step compiles with the decode options, every other
     /// step with the prefill options.
-    fn options_for(&self, program: Program, shape: StepShape) -> CompileOptions {
-        let options = if program == Program::Step && shape.is_decode() {
+    fn options_for(&self, program: ProgramRole, shape: StepShape) -> CompileOptions {
+        let options = if program == ProgramRole::Step && shape.is_decode() {
             self.settings.options.decode.clone()
         } else {
             self.settings.options.prefill.clone()
@@ -1280,7 +876,7 @@ impl<S: State> Driver<S> {
         self.compose(
             FeatureSet::NONE
                 .with_if(key.adapters.is_some(), Feature::Adapters)
-                .with_if(key.program == Program::Encode, Feature::Encode),
+                .with_if(key.program == ProgramRole::Encode, Feature::Encode),
         )?;
         if let Some(generation) = key.adapters
             && !self.lora.contains(generation)
@@ -1367,7 +963,7 @@ impl<S: State> Driver<S> {
         let reservation = self.admit(&program)?;
         let exe = match (key.adapters, key.program) {
             (Some(generation), _) => self.adapter_exe(generation)?,
-            (None, Program::Encode) if key.role == ModelRole::Target => {
+            (None, ProgramRole::Encode) if key.role == ModelRole::Target => {
                 self.encode_exe(key.shape)?
             }
             (None, _) => exe,
@@ -1471,7 +1067,7 @@ impl<S: State> Driver<S> {
         program: &StagedProgram,
         reservation: Reservation,
         io: EntryIo,
-        (program_kind, shape): (Program, StepShape),
+        (program_kind, shape): (ProgramRole, StepShape),
     ) -> Result<Prepared, DriverError> {
         let id = self.runtime.executor.add_entry(exe, program)?;
         capacity::log_device_memory(
@@ -1492,7 +1088,7 @@ impl<S: State> Driver<S> {
             exe,
             held: reservation.held,
             traffic: program.read_traffic(),
-            decode: program_kind == Program::Step && shape.is_decode(),
+            decode: program_kind == ProgramRole::Step && shape.is_decode(),
             host_fed: program.host_fed(),
             slots: io.slots,
             output: io.output,
@@ -1825,7 +1421,7 @@ impl Driver<Serving> {
         request: GenerateRequest,
         sink: &mut dyn TokenSink,
     ) -> Result<Generation, DriverError> {
-        let heads = [Head::serving(&request.sampler)];
+        let heads = [EntrySuffix::serving(&request.sampler)];
         let shapes = ServingShapes::turn(self.state.layout(), &heads);
         capacity::log_device_memory(&*self.runtime.executor, "turn start");
         self.extend(&shapes)?;
@@ -1900,7 +1496,7 @@ impl Driver<Serving> {
             });
         }
         self.check_admission(prompt, max_new)?;
-        let head = Head::serving(sampler);
+        let head = EntrySuffix::serving(sampler);
         let shapes = ServingShapes {
             layout: self.state.layout(),
             rows: &[NonZeroUsize::MIN],

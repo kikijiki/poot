@@ -10,7 +10,7 @@
 //! - a 6-byte slot viewed as f32 is refused by `Device::view` (not whole elements), on a device that holds the six
 //!   bytes it was asked for; one that allocates whole words (raw Vulkan) holds eight, and admits two f32s.
 
-use poot_executor::{Arg, Device, Dispatch, LaunchKind};
+use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
 
@@ -41,7 +41,7 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
     let probe = |device: &mut D, input: &D::Buffer| -> Result<(), String> {
         let ran = (|| {
             device.begin()?;
-            device.dispatch(Dispatch {
+            device.dispatch(DeviceDispatch {
                 kernel: len_probe,
                 inputs: &[Arg {
                     buffer: input,

@@ -24,7 +24,7 @@ pub enum PtxGpuError {
     Ptx(#[source] Box<poot_ptx_runtime::PtxError>),
     /// Generating or compiling a kernel for the `Nvptx` target failed.
     #[error("codegen: {0}")]
-    Codegen(#[source] Box<poot_codegen::CompileError>),
+    Codegen(#[source] Box<poot_codegen::CodegenError>),
 }
 
 impl From<poot_ptx_runtime::PtxError> for PtxGpuError {
@@ -33,8 +33,8 @@ impl From<poot_ptx_runtime::PtxError> for PtxGpuError {
     }
 }
 
-impl From<poot_codegen::CompileError> for PtxGpuError {
-    fn from(error: poot_codegen::CompileError) -> Self {
+impl From<poot_codegen::CodegenError> for PtxGpuError {
+    fn from(error: poot_codegen::CodegenError) -> Self {
         PtxGpuError::Codegen(Box::new(error))
     }
 }

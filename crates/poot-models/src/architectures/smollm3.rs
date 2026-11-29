@@ -30,7 +30,7 @@
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
-use crate::components::dims::{DenseDims, DenseSpec, Field, Fields, dense_keys};
+use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::model::{ConfigReason, FamilyKey, ModelError};
 use crate::names::gguf::{GGUF_BASE, GGUF_PAIRED_QK};
 use crate::names::{FusedDims, HF_BASE, NameRow, family_weights_fused};
@@ -88,7 +88,8 @@ fn rotates(fields: &Fields<'_>, layers: usize) -> Result<Vec<bool>, ModelError> 
             }
         }
         None => {
-            let interval = fields.count(Field::hf(INTERVAL), Some(DEFAULT_NO_ROPE_INTERVAL))?;
+            let interval =
+                fields.count(ConfigField::hf(INTERVAL), Some(DEFAULT_NO_ROPE_INTERVAL))?;
             Ok(Smollm3Config::no_rope_pattern(layers, interval))
         }
     }
@@ -107,7 +108,7 @@ impl StandardFamily for Smollm3 {
         let fields = Fields::new(raw, FAMILY);
         let dims = DenseDims::read(&fields, &SPEC)?;
         for unsupported in ["attention_bias", "mlp_bias", "use_sliding_window"] {
-            if fields.flag(Field::hf(unsupported), false)? {
+            if fields.flag(ConfigField::hf(unsupported), false)? {
                 return Err(fields.error(unsupported, ConfigReason::Unsupported));
             }
         }

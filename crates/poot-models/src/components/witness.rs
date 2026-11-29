@@ -6,7 +6,9 @@
 //! id alone names both ([`WitnessKind::decode`]) and a failure maps back to its condition without
 //! parsing a name.
 
-use poot_graph_ir::{BinOp, Builder, RedOp, Scalar, Traced, UnOp, ValidationId};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, RedOp, Scalar, Traced, ValidationId,
+};
 use poot_tensor::DType;
 
 use super::standard::Step;
@@ -93,30 +95,33 @@ fn sum_to_scalar(b: &Builder, x: Traced) -> Result<Traced, TraceError> {
 
 /// `1 - indicator`, for an indicator that is already 0.0 or 1.0.
 fn logical_not(b: &Builder, indicator: Traced) -> Result<Traced, TraceError> {
-    let negated = b.binary_scalar(BinOp::Mul, indicator, Scalar::F32(-1.0))?;
-    Ok(b.binary_scalar(BinOp::Add, negated, Scalar::F32(1.0))?)
+    let negated = b.binary_scalar(ElementwiseBinOp::Mul, indicator, Scalar::F32(-1.0))?;
+    Ok(b.binary_scalar(ElementwiseBinOp::Add, negated, Scalar::F32(1.0))?)
 }
 
 /// The number of non-finite values of `x`. `Ge(x, x)` is false exactly for NaN and `Ge(|x|, inf)`
 /// true exactly for infinities; there is no `Abs`, so `Max(x, -x)` is the magnitude.
 pub fn nonfinite_count(b: &Builder, x: Traced) -> Result<Traced, TraceError> {
-    let nan = logical_not(b, b.binary(BinOp::Ge, x, x)?)?;
-    let magnitude = b.binary(BinOp::Max, x, b.unary(UnOp::Neg, x)?)?;
-    let infinite = b.binary_scalar(BinOp::Ge, magnitude, Scalar::F32(f32::INFINITY))?;
-    sum_to_scalar(b, b.binary(BinOp::Add, nan, infinite)?)
+    let nan = logical_not(b, b.binary(ElementwiseBinOp::Ge, x, x)?)?;
+    let magnitude = b.binary(ElementwiseBinOp::Max, x, b.unary(ElementwiseUnOp::Neg, x)?)?;
+    let infinite = b.binary_scalar(ElementwiseBinOp::Ge, magnitude, Scalar::F32(f32::INFINITY))?;
+    sum_to_scalar(b, b.binary(ElementwiseBinOp::Add, nan, infinite)?)
 }
 
 /// The number of entries of `sum` that are not finite positive numbers. Comparisons keep the value
 /// on the left (the planner rejects a literal left operand) and are false for NaN.
 pub fn unusable_sum_count(b: &Builder, sum: Traced) -> Result<Traced, TraceError> {
-    let negated = b.binary_scalar(BinOp::Mul, sum, Scalar::F32(-1.0))?;
+    let negated = b.binary_scalar(ElementwiseBinOp::Mul, sum, Scalar::F32(-1.0))?;
     // sum <= f32::MAX is false for +inf, sum >= f32::MIN false for -inf, sum > 0 false at zero.
-    let below_max = b.binary_scalar(BinOp::Ge, negated, Scalar::F32(-f32::MAX))?;
-    let above_min = b.binary_scalar(BinOp::Ge, sum, Scalar::F32(f32::MIN))?;
-    let positive = logical_not(b, b.binary_scalar(BinOp::Ge, negated, Scalar::F32(0.0))?)?;
+    let below_max = b.binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(-f32::MAX))?;
+    let above_min = b.binary_scalar(ElementwiseBinOp::Ge, sum, Scalar::F32(f32::MIN))?;
+    let positive = logical_not(
+        b,
+        b.binary_scalar(ElementwiseBinOp::Ge, negated, Scalar::F32(0.0))?,
+    )?;
     let usable = b.binary(
-        BinOp::Mul,
-        b.binary(BinOp::Mul, below_max, above_min)?,
+        ElementwiseBinOp::Mul,
+        b.binary(ElementwiseBinOp::Mul, below_max, above_min)?,
         positive,
     )?;
     sum_to_scalar(b, logical_not(b, usable)?)
@@ -126,7 +131,7 @@ pub fn unusable_sum_count(b: &Builder, sum: Traced) -> Result<Traced, TraceError
 /// (`GeU`) is an exact I32 `0`/`1` indicator of an id at or past `experts` or negative, widened to F32, so this
 /// is an ordinary F32 witness, not an in-graph clamp.
 pub fn out_of_range_count(b: &Builder, ids: Traced, experts: usize) -> Result<Traced, TraceError> {
-    let outside = b.binary_scalar(BinOp::GeU, ids, Scalar::I32(experts as i32))?;
+    let outside = b.binary_scalar(ElementwiseBinOp::GeU, ids, Scalar::I32(experts as i32))?;
     sum_to_scalar(b, b.cast(outside, DType::F32)?)
 }
 

@@ -2,7 +2,7 @@ use std::ffi::{CStr, c_char};
 
 use ash::vk;
 
-use crate::error::RuntimeError;
+use crate::error::VulkanError;
 
 /// The shader and storage features a physical device supports out of those poot's SPIR-V can declare:
 /// the `Float16`/`Int8`/`Int16`/`Int64`/`Float64` arithmetic capabilities, 8- and 16-bit storage-buffer
@@ -147,7 +147,7 @@ impl DeviceFeatures {
 
     /// Create the logical device with every supported feature enabled.
     ///
-    /// Refuses ([`RuntimeError::RobustBufferAccessUnsupported`]) a device without `robustBufferAccess`:
+    /// Refuses ([`VulkanError::RobustBufferAccessUnsupported`]) a device without `robustBufferAccess`:
     /// debranched SPIR-V (`poot_codegen::debranch`) continues past a failed bounds assert and is sound
     /// only because robust buffer access makes the skipped access harmless.
     ///
@@ -160,9 +160,9 @@ impl DeviceFeatures {
         instance: &ash::Instance,
         physical_device: vk::PhysicalDevice,
         queue_infos: &[vk::DeviceQueueCreateInfo<'_>],
-    ) -> Result<ash::Device, RuntimeError> {
+    ) -> Result<ash::Device, VulkanError> {
         if !self.robust_buffer_access {
-            return Err(RuntimeError::RobustBufferAccessUnsupported);
+            return Err(VulkanError::RobustBufferAccessUnsupported);
         }
         let mut extension_names: Vec<*const c_char> = Vec::new();
         if self.cooperative_matrix {
@@ -233,20 +233,20 @@ mod tests {
         // SAFETY: the refusal returns before `physical_device` or `instance` are used.
         let result = unsafe { features.create_device(&instance, vk::PhysicalDevice::null(), &[]) };
         assert!(
-            matches!(result, Err(RuntimeError::RobustBufferAccessUnsupported)),
+            matches!(result, Err(VulkanError::RobustBufferAccessUnsupported)),
             "expected the typed robustBufferAccess refusal, got {:?}",
             result.map(|_| ())
         );
     }
 
     /// SC-001: on the local GPU the features the runtime enables include `robustBufferAccess`. Queries
-    /// the device the way `Context::new` does and checks the very struct `create_device` passes to
+    /// the device the way `VulkanContext::new` does and checks the very struct `create_device` passes to
     /// `vkCreateDevice`. Mutation: remove `.robust_buffer_access(true)` from `enabled_core`.
     #[test]
     fn the_enabled_core_features_include_robust_buffer_access() {
         let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
             poot_runtime_common::DeviceBackend::Vulkan,
-            crate::Context::new(),
+            crate::VulkanContext::new(),
         ) else {
             return;
         };

@@ -1,15 +1,15 @@
 use crate::buffer::{check_device_args, kernel_lens, resolve_groups, x_extent};
 use crate::pipeline::{DeviceTimingResult, EncodeItem};
 use crate::{
-    Binding, CachedDispatch, Context, DeviceBuffer, PendingDeviceTiming, PendingFault, QueuedWork,
-    RuntimeError,
+    CachedDispatch, PendingDeviceTiming, PendingFault, QueuedWork, WgpuBuffer, WgpuContext,
+    WgpuError, WgpuKernelArg,
 };
 use poot_codegen::CompiledKernel;
 use poot_runtime_common::BufferRole;
 use std::time::Duration;
 use wgpu::util::DeviceExt;
 
-/// [`Context::build_dispatch_objects`]'s result: the pipeline, bind group, resolved grid, the
+/// [`WgpuContext::build_dispatch_objects`]'s result: the pipeline, bind group, resolved grid, the
 /// optional error-word buffer, and the role-tagged live-bytes guards for the length buffer and (when
 /// present) the error-word buffer (Card 547a SC-005).
 type DispatchObjects = (
@@ -21,9 +21,9 @@ type DispatchObjects = (
     Option<std::sync::Arc<poot_runtime_common::AllocGuard>>,
 );
 
-impl Context {
+impl WgpuContext {
     /// Stage an asserting dispatch's error-word storage buffer as a [`PendingFault`] instead of reading
-    /// it back now (card 531c): [`Context::submit_cached`] makes no per-dispatch sync, so it calls this
+    /// it back now (card 531c): [`WgpuContext::submit_cached`] makes no per-dispatch sync, so it calls this
     /// for each recorded dispatch that has one; the word is read back and checked at the next call that
     /// already syncs with the device (`Self::stage_pending_faults` / `Self::check_staged_faults`).
     /// `storage` is the `CachedDispatch`'s own, charged for that dispatch's whole lifetime.
@@ -68,7 +68,7 @@ impl Context {
 
     /// Read every buffer [`Self::stage_pending_faults`] returned - already mapped by the caller's own
     /// `map_async` + `poll(Wait)`, which waits for the whole submission, not only the buffers it names
-    /// explicitly - and raise the first nonzero one as [`RuntimeError::KernelAssertFailed`]. Card 531c: must run before the caller returns `Ok`.
+    /// explicitly - and raise the first nonzero one as [`WgpuError::KernelAssertFailed`]. Card 531c: must run before the caller returns `Ok`.
     pub(crate) fn check_staged_faults(
         &self,
         staged: &[(
@@ -76,14 +76,14 @@ impl Context {
             wgpu::Buffer,
             std::sync::Arc<poot_runtime_common::AllocGuard>,
         )],
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), WgpuError> {
         for (label, staging, _) in staged {
             let code = {
                 let data = staging.slice(..).get_mapped_range();
                 bytemuck::cast_slice::<u8, u32>(&data)[0]
             };
             if code != 0 {
-                return Err(RuntimeError::KernelAssertFailed {
+                return Err(WgpuError::KernelAssertFailed {
                     kernel: label.clone(),
                     code,
                 });
@@ -94,7 +94,7 @@ impl Context {
 
     /// Build (once) the pipeline + length buffer + bind group + workgroup-count grid for one dispatch
     /// over caller-supplied buffer handles and a compiler-produced `kernel` (card 608). Used by
-    /// [`Context::build_cached_dispatch`] (card 156 phase 3/4: once at cache-build time, never per
+    /// [`WgpuContext::build_cached_dispatch`] (card 156 phase 3/4: once at cache-build time, never per
     /// step). Counts every `create_buffer_init` (the length buffer) and `create_bind_group` call so
     /// callers can assert a warm cached path makes none per step (SC-001); `cached_pipeline` counts
     /// pipeline builds separately.
@@ -102,13 +102,13 @@ impl Context {
     /// Checks `ins`/`out` against `kernel`'s argument schema (card 608, SC-002) before building anything.
     /// When `kernel.has_trap()` this binds and zeroes the reserved error-word buffer, since the compiled
     /// module declares that binding, and returns it as the 4th tuple element. This function does not
-    /// read it back here; [`Context::build_cached_dispatch`] instead stores it in the returned
+    /// read it back here; [`WgpuContext::build_cached_dispatch`] instead stores it in the returned
     /// [`CachedDispatch`], since that buffer is reused across every step and must be re-zeroed and
-    /// re-registered by [`Context::submit_cached`] each time, not once at build time (card 531c).
+    /// re-registered by [`WgpuContext::submit_cached`] each time, not once at build time (card 531c).
     ///
     /// `ins_lens`/`out_len` (Card 547b) are each buffer's own logical device-element
     /// count from the plan, index-aligned with `ins` plus `out` last: the length buffer this builds
-    /// carries these, never `DeviceBuffer::elem_count()` (an arena slot's buffer is sized to its
+    /// carries these, never `WgpuBuffer::elem_count()` (an arena slot's buffer is sized to its
     /// largest occupant, which can exceed this particular dispatch's operand).
     pub(crate) fn build_dispatch_objects(
         &self,
@@ -116,17 +116,17 @@ impl Context {
         kernel: &CompiledKernel,
         wg: [u32; 3],
         threads: [u32; 3],
-        ins: &[Binding<'_>],
-        out: Binding<'_>,
-    ) -> Result<DispatchObjects, RuntimeError> {
-        let buffers: Vec<&DeviceBuffer> = ins.iter().map(|b| b.buffer).collect();
+        ins: &[WgpuKernelArg<'_>],
+        out: WgpuKernelArg<'_>,
+    ) -> Result<DispatchObjects, WgpuError> {
+        let buffers: Vec<&WgpuBuffer> = ins.iter().map(|b| b.buffer).collect();
         check_device_args(kernel, &buffers, out.buffer)?;
         // wgpu validates a binding offset against the limit of the device it opened: refuse it here, typed, before
         // anything is recorded.
         let alignment = u64::from(self.device.limits().min_storage_buffer_offset_alignment);
         for (param, bound) in ins.iter().chain([&out]).enumerate() {
             if !bound.offset.is_multiple_of(alignment) {
-                return Err(RuntimeError::MisalignedBinding {
+                return Err(WgpuError::MisalignedBinding {
                     param,
                     offset: bound.offset,
                     alignment,
@@ -161,7 +161,7 @@ impl Context {
             std::mem::size_of_val(lengths.as_slice()),
         );
         // Error word: one u32, zeroed (card 531c); the caller decides how/when to check it back, see
-        // this function's doc comment. COPY_DST: `Context::submit_cached` re-zeroes this same buffer
+        // this function's doc comment. COPY_DST: `WgpuContext::submit_cached` re-zeroes this same buffer
         // with `queue.write_buffer` on every later step when this dispatch is cached (card 531c).
         let err_storage = needs_error_word.then(|| {
             self.device
@@ -177,7 +177,7 @@ impl Context {
         let error_storage_guard =
             needs_error_word.then(|| self.tag_alloc(poot_runtime_common::BufferRole::Staging, 4));
         // A window of the buffer from its offset to its end: the kernel's own length bounds its reads.
-        fn window<'a>(b: &'a Binding<'_>) -> wgpu::BindingResource<'a> {
+        fn window<'a>(b: &'a WgpuKernelArg<'_>) -> wgpu::BindingResource<'a> {
             wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &b.buffer.buf,
                 offset: b.offset,
@@ -230,7 +230,7 @@ impl Context {
     /// `elem_count` is step-invariant for a fixed-shape decode graph), rebuilt fresh per dispatch per call
     /// elsewhere (SF-2). The caller (poot-wgpu-device's `DecodeCache`) holds the returned [`CachedDispatch`] and
     /// re-encodes it every step via
-    /// [`Context::submit_cached`].
+    /// [`WgpuContext::submit_cached`].
     #[expect(
         clippy::too_many_arguments,
         reason = "the dispatch contract's own tuple: kernel, workgroup and thread shape, each input with its planned length, and the output with its length"
@@ -242,9 +242,9 @@ impl Context {
         kernel: &CompiledKernel,
         wg: [u32; 3],
         threads: [u32; 3],
-        ins: &[Binding<'_>],
-        out: Binding<'_>,
-    ) -> Result<CachedDispatch, RuntimeError> {
+        ins: &[WgpuKernelArg<'_>],
+        out: WgpuKernelArg<'_>,
+    ) -> Result<CachedDispatch, WgpuError> {
         let (pipeline, bind_group, groups, error_storage, length_buffer_guard, error_storage_guard) =
             self.build_dispatch_objects(key, kernel, wg, threads, ins, out)?;
         Ok(CachedDispatch {
@@ -274,10 +274,7 @@ impl Context {
     /// does not reach every dispatch, though: a trap-bearing one still costs one `label.to_string()`
     /// per replayed step, inside `record_pending_fault` above (review F5) - a known remaining
     /// per-dispatch allocation, out of SC-003's measured surface (its fixture has no trap kernel).
-    pub fn submit_cached(
-        &self,
-        dispatches: &[&CachedDispatch],
-    ) -> Result<QueuedWork, RuntimeError> {
+    pub fn submit_cached(&self, dispatches: &[&CachedDispatch]) -> Result<QueuedWork, WgpuError> {
         for d in dispatches {
             if let Some(err) = &d.error_storage {
                 self.queue
@@ -327,7 +324,7 @@ impl Context {
     /// pending readback. `0` means unbounded. Past the bound, wait for and fold the oldest pending
     /// entries first (`DrainPolicy::WaitForCapacity`, the only policy today) - an explicit,
     /// declared synchronization this configuration asked for, never a silent one.
-    fn drain_for_capacity(&self) -> Result<(), RuntimeError> {
+    fn drain_for_capacity(&self) -> Result<(), WgpuError> {
         let bound = self.max_in_flight_queries.get();
         if bound == 0 {
             return Ok(());
@@ -356,12 +353,12 @@ impl Context {
     /// pass.
     ///
     /// Card 600 (SC-003): `items` is a lazy, caller-built [`EncodeItem`] iterator (never a `Vec`), so
-    /// this function and [`Context::submit_cached`] make no host allocation of their own per replayed
+    /// this function and [`WgpuContext::submit_cached`] make no host allocation of their own per replayed
     /// step.
     pub(crate) fn submit_encoded<'a>(
         &self,
         items: impl ExactSizeIterator<Item = EncodeItem<'a>> + Clone,
-    ) -> Result<QueuedWork, RuntimeError> {
+    ) -> Result<QueuedWork, WgpuError> {
         self.health.check_live("submit")?;
         let mut enc = self
             .device
@@ -482,7 +479,7 @@ impl Context {
 mod step_encode_allocation_tests {
     use crate::context::dispatch::CompiledKernel;
     use crate::pipeline::EncodeItem;
-    use crate::{CachedDispatch, Context, DeviceBuffer, QueuedWork};
+    use crate::{CachedDispatch, QueuedWork, WgpuBuffer, WgpuContext};
     use poot_kernel_ir::fixtures;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
@@ -490,19 +487,20 @@ mod step_encode_allocation_tests {
     fn kernel(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
         let dir = std::env::temp_dir().join("poot-wgpu-runtime-dispatch-alloc-tests");
         std::fs::create_dir_all(&dir).unwrap();
-        let path = poot_codegen::artifact_path(&dir, name, poot_codegen::Target::SpirvVulkan);
+        let path =
+            poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
         let artifact =
             poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &path).unwrap();
         poot_codegen::kernel_handle(body, &artifact).unwrap()
     }
 
     fn cached(
-        ctx: &Context,
+        ctx: &WgpuContext,
         label: &str,
         key: &str,
         kernel: &CompiledKernel,
-        inputs: &[&DeviceBuffer],
-        output: &DeviceBuffer,
+        inputs: &[&WgpuBuffer],
+        output: &WgpuBuffer,
         threads: u32,
     ) -> CachedDispatch {
         let input_lens: Vec<usize> = inputs.iter().map(|b| b.elem_count()).collect();
@@ -515,16 +513,16 @@ mod step_encode_allocation_tests {
             &inputs
                 .iter()
                 .zip(&input_lens)
-                .map(|(buffer, &len)| crate::Binding::at_base(buffer, len))
+                .map(|(buffer, &len)| crate::WgpuKernelArg::at_base(buffer, len))
                 .collect::<Vec<_>>(),
-            crate::Binding::at_base(output, output.elem_count()),
+            crate::WgpuKernelArg::at_base(output, output.elem_count()),
         )
         .unwrap()
     }
 
     /// 4 add dispatches sharing one kernel/key but each over its own distinct input/output buffers -
     /// shaped like a dense decode step's batch of independent per-layer dispatches.
-    fn four_dispatches(ctx: &Context) -> (Vec<CachedDispatch>, Vec<DeviceBuffer>) {
+    fn four_dispatches(ctx: &WgpuContext) -> (Vec<CachedDispatch>, Vec<WgpuBuffer>) {
         let add = kernel(&fixtures::add_kernel(), "sc600-add");
         let a: Vec<_> = (0..4)
             .map(|i| ctx.upload_f32(&[(i + 1) as f32; 17]))
@@ -555,12 +553,12 @@ mod step_encode_allocation_tests {
     ///
     /// MUTATION (recorded here, not left in the tree; Card 600 SC-001): add
     /// `self.bind_group_creates.set(self.bind_group_creates.get() + dispatches.len());` at the top
-    /// of `Context::submit_cached`'s body, simulating a bind group rebuilt per dispatch on every
+    /// of `WgpuContext::submit_cached`'s body, simulating a bind group rebuilt per dispatch on every
     /// replay. Result: RED - `bind_group_creates` reads delta 64 (4 dispatches * 16 steps) over the
     /// measured steps instead of 0. Reverted: GREEN (both readings recorded in the card).
     #[test]
     fn dense_decode_replay_creates_no_bind_groups_pipelines_or_length_buffers_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let (dispatches, _outputs) = four_dispatches(&ctx);
@@ -588,7 +586,7 @@ mod step_encode_allocation_tests {
     /// inputs make the expected sums exact in f32, so this is bit-for-bit `assert_eq!`, never a
     /// tolerance): every dispatch binds its own buffers, not a neighbor's.
     ///
-    /// MUTATION (recorded here, not left in the tree; Card 600 SC-002): in `Context::submit_cached`,
+    /// MUTATION (recorded here, not left in the tree; Card 600 SC-002): in `WgpuContext::submit_cached`,
     /// change `bind_group: &d.bind_group` to `bind_group: &dispatches[0].bind_group` (every dispatch
     /// reuses dispatch 0's bind group - "two dispatches with different buffers" sharing one bind
     /// group). Result: RED - every dispatch now writes dispatch 0's output buffer, so outputs 1..3
@@ -596,7 +594,7 @@ mod step_encode_allocation_tests {
     /// 17.0 (observed: dispatch 1 `left: [0.0; 17]` vs `right: [13.0; 17]`). Reverted: GREEN.
     #[test]
     fn dense_decode_replay_with_distinct_buffers_matches_exact_expected_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let (dispatches, outputs) = four_dispatches(&ctx);
@@ -612,16 +610,16 @@ mod step_encode_allocation_tests {
         }
     }
 
-    /// `Context::submit_cached`'s pre-Card-600 shape, kept only here (never reintroduced into
+    /// `WgpuContext::submit_cached`'s pre-Card-600 shape, kept only here (never reintroduced into
     /// `dispatch.rs`): collect the dispatch list into a fresh `Vec<EncodeItem>`, then hand
     /// `submit_encoded` a fresh iterator rewrapping that `Vec`'s borrowed fields (so this helper
     /// needs no `EncodeItem: Clone` impl in production code - `slice::Iter` is `Clone` for any
     /// element type). Everything downstream of that hand-off - the dispatches, buffers, pipelines,
     /// bind groups and wgpu calls `submit_encoded` itself makes - is identical to the fixed path.
     fn submit_cached_pre_fix_shape(
-        ctx: &Context,
+        ctx: &WgpuContext,
         dispatches: &[&CachedDispatch],
-    ) -> Result<QueuedWork, crate::RuntimeError> {
+    ) -> Result<QueuedWork, crate::WgpuError> {
         let items: Vec<EncodeItem> = dispatches
             .iter()
             .map(|d| EncodeItem {
@@ -666,7 +664,7 @@ mod step_encode_allocation_tests {
     /// surface.
     #[test]
     fn dense_decode_replay_allocates_less_than_the_pre_fix_shape_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, Context::new()) else {
+        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
             return;
         };
         let (dispatches, _outputs) = four_dispatches(&ctx);

@@ -6,7 +6,8 @@
 //! Every row drives the production `compile` for each backend and reads what `Program::planned()` holds.
 
 use poot_graph_ir::{
-    BinOp, Builder, Graph, MatmulPrecision, OpKind, Operand, RedOp, StateRole, TensorType, Traced,
+    Atom, Builder, ElementwiseBinOp, Graph, MatmulPrecision, OpKind, RedOp, StateRole, TensorType,
+    Traced,
 };
 use poot_graph_plan::{
     CompileError, CompileOptions, KernelChoice, PlanError, Program, StorageGap, Target, compile,
@@ -134,7 +135,9 @@ fn a_transposed_weight_with_a_second_consumer_keeps_the_transpose_and_the_matmul
     let y = b.matmul(x, wt).unwrap();
     let column_sums = b.reduce(RedOp::Sum, wt, 0, false).unwrap();
     let row_sums = b.reduce(RedOp::Sum, y, 0, false).unwrap();
-    let total = b.binary(BinOp::Add, row_sums, column_sums).unwrap();
+    let total = b
+        .binary(ElementwiseBinOp::Add, row_sums, column_sums)
+        .unwrap();
     let g = b.finish(total).unwrap();
     for backend in backends() {
         let program = program(&g, backend);
@@ -223,7 +226,7 @@ fn weight_storages(program: &Program) -> (BufferStorage, BufferStorage) {
         .planned()
         .find(|(eqn, _)| is_dense_f16(&eqn.op))
         .expect("the contraction is planned");
-    let Operand::Value(weight) = eqn.inputs[1] else {
+    let Atom::Value(weight) = eqn.inputs[1] else {
         panic!("the weight operand is a value");
     };
     let named = match request(program, is_dense_f16) {
@@ -303,7 +306,7 @@ fn an_f16_weight_with_a_second_reader_is_not_folded() {
     let rows = b.cast(b.gather(w, 0, ids).unwrap(), DType::F32).unwrap();
     let y = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
     let total = b
-        .binary(BinOp::Add, total_sum(&b, y), total_sum(&b, rows))
+        .binary(ElementwiseBinOp::Add, total_sum(&b, y), total_sum(&b, rows))
         .unwrap();
     let g = b.finish(total).unwrap();
     let options = exact_options();
@@ -350,7 +353,11 @@ fn a_packed_f16_weight_with_a_native_reader_is_a_typed_refusal() {
     let y = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
     let widened = b.cast(w, DType::F32).unwrap();
     let total = b
-        .binary(BinOp::Add, total_sum(&b, y), total_sum(&b, widened))
+        .binary(
+            ElementwiseBinOp::Add,
+            total_sum(&b, y),
+            total_sum(&b, widened),
+        )
         .unwrap();
     let traced = b.finish(total).unwrap();
     // The contraction the fold would make of the projection, written into the graph directly: the fold itself
@@ -365,7 +372,7 @@ fn a_packed_f16_weight_with_a_native_reader_is_a_typed_refusal() {
             weight: DType::F16,
             precision: poot_graph_ir::OperandPrecision::Exact,
         };
-        matmul.inputs[1] = Operand::Value(w.id());
+        matmul.inputs[1] = Atom::Value(w.id());
     })
     .unwrap();
     let options = exact_options();
@@ -402,8 +409,8 @@ fn biased_residual_projection(m: usize, weight: DType) -> Graph {
     let projection = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
     let out = b
         .binary(
-            BinOp::Add,
-            b.binary(BinOp::Add, projection, bias).unwrap(),
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, projection, bias).unwrap(),
             residual,
         )
         .unwrap();
@@ -474,8 +481,8 @@ fn a_biased_residual_tiled_matmul_head_is_one_epilogue_contraction() {
             let head = b.matmul(x, w).unwrap();
             let out = b
                 .binary(
-                    BinOp::Add,
-                    b.binary(BinOp::Add, head, bias).unwrap(),
+                    ElementwiseBinOp::Add,
+                    b.binary(ElementwiseBinOp::Add, head, bias).unwrap(),
                     residual,
                 )
                 .unwrap();
@@ -531,8 +538,9 @@ fn biased_residual_matmul(xs: Vec<usize>, ws: Vec<usize>, head_dtype: DType) -> 
         .unwrap();
     let out = b
         .binary(
-            BinOp::Add,
-            b.binary(BinOp::Add, b.matmul(x, w).unwrap(), bias).unwrap(),
+            ElementwiseBinOp::Add,
+            b.binary(ElementwiseBinOp::Add, b.matmul(x, w).unwrap(), bias)
+                .unwrap(),
             residual,
         )
         .unwrap();
@@ -716,7 +724,7 @@ fn a_grouped_bf16_projection_plans_one_grouped_dense_contraction_and_no_transpos
                 .planned()
                 .find(|(eqn, _)| is_grouped_bf16(&eqn.op))
                 .expect("the contraction is planned");
-            let Operand::Value(weight) = eqn.inputs[1] else {
+            let Atom::Value(weight) = eqn.inputs[1] else {
                 panic!("the weight operand is a value");
             };
             match request(&program, is_grouped_bf16) {
@@ -778,7 +786,7 @@ fn a_grouped_bf16_projection_keeps_its_checkpoint_weight_under_narrow() {
                 .planned()
                 .find(|(eqn, _)| is_grouped_bf16(&eqn.op))
                 .expect("the contraction is planned");
-            let Operand::Value(weight) = eqn.inputs[1] else {
+            let Atom::Value(weight) = eqn.inputs[1] else {
                 panic!("the weight operand is a value");
             };
             assert_eq!(program.graph().aval(weight).dtype, DType::BF16, "{label}");
@@ -817,7 +825,7 @@ fn a_blocked_weight_with_a_second_consumer_is_not_folded() {
                 .fold(v, |v, axis| b.reduce(RedOp::Sum, v, axis, false).unwrap())
         };
         b.binary(
-            BinOp::Add,
+            ElementwiseBinOp::Add,
             sum_all(y),
             sum_all(b.cast(blocks, DType::F32).unwrap()),
         )
@@ -917,7 +925,7 @@ fn a_grouped_contraction_over_a_weight_without_grouped_rows_is_a_typed_refusal()
                 groups: GROUPS,
                 precision: poot_graph_ir::OperandPrecision::Exact,
             };
-            draft.eqns_mut()[matmul].inputs = vec![Operand::Value(x.id()), Operand::Value(w.id())];
+            draft.eqns_mut()[matmul].inputs = vec![Atom::Value(x.id()), Atom::Value(w.id())];
         })
         .expect("a grouped contraction over an arithmetic float weight is well typed");
         let options = exact_options();

@@ -29,7 +29,7 @@ struct TripLoad {
 /// The lanes of one warp over the columns of a workgroup: how many lanes read one weight row, and how many lanes
 /// issue together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LaneMap {
+pub struct WarpLaneMap {
     /// Lanes that issue one instruction together.
     pub warp_lanes: u32,
     /// Lanes that share one output column (`width / cols` of the launch): adjacent runs of one weight row.
@@ -110,7 +110,7 @@ impl GemvBodyCost {
     /// groups are not served for free (POOT-1611: on sm_120 a warp whose groups read distinct lines is no slower than
     /// one whose groups read the same line; the counter that would say which mechanism, `ncu`, was unavailable, so the
     /// compiler splitting the groups' loads is not excluded). A uniform load is one line.
-    pub fn lines_per_trip(&self, lanes: LaneMap) -> f64 {
+    pub fn lines_per_trip(&self, lanes: WarpLaneMap) -> f64 {
         let line = GLOBAL_REQUEST_BYTES as f64;
         let group = f64::from(lanes.lanes_per_col.clamp(1, lanes.warp_lanes.max(1)));
         let groups = (f64::from(lanes.warp_lanes.max(1)) / group).ceil();
@@ -256,7 +256,7 @@ mod tests {
     fn a_warps_lines_follow_how_its_lanes_share_rows() {
         let cost = cost(WeightFormat::Q4_K, 16, 1, 1);
         let lines = |lanes_per_col| {
-            cost.lines_per_trip(LaneMap {
+            cost.lines_per_trip(WarpLaneMap {
                 warp_lanes: 32,
                 lanes_per_col,
             })
@@ -273,7 +273,7 @@ mod tests {
                             loads: vec![*load],
                             ..cost.clone()
                         };
-                        only.lines_per_trip(LaneMap {
+                        only.lines_per_trip(WarpLaneMap {
                             warp_lanes: 32,
                             lanes_per_col,
                         })

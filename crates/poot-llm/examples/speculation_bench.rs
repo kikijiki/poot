@@ -32,8 +32,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest, Layout, LoadOptions,
-    ModelHandle, open_executor,
+    AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions, GenerateRequest,
+    LoadOptions, ModelHandle, open_executor,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::registry::Registry;
@@ -150,7 +150,7 @@ fn main() -> Result<()> {
     if timed {
         driver = driver.with_phase_timing();
     }
-    let mut driver = driver.serve(Layout::Contiguous);
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
 
     let mut rates = Vec::new();
     let mut hash = 0;

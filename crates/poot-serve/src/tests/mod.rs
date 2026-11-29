@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use poot_llm::driver::{
-    AdapterRef, DriverCaps, HeadSet, InputCaps, Layout, LoadOptions, ModelHandle, RowSpeculation,
-    StateResidency,
+    AdapterRef, AdmittedKvLayout, DriverCaps, HeadSet, InputCaps, LoadOptions, ModelHandle,
+    RowSpeculation, StateResidency,
 };
 use poot_llm::encoders::Pooling;
 use poot_llm::{GenerationControl, Sampler};
@@ -18,16 +18,16 @@ use poot_models::registry::Registry;
 
 use crate::admin::LoraAdminPolicy;
 use crate::api::{
-    ChatReq, CompletionReq, GuidedDecodeError, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
-    MAX_STOP_SEQUENCES, ResponseFormatConstraint, Stop, StreamOptions, UnsupportedCapabilityError,
-    apply_guided, clamp_logprobs, clamp_n, classify_handler_error, default_max, parse_tool_calls,
-    reject_unsupported_modality, resolve_forced_tools, response_format_constraint, sampler_of,
-    suppress_stream_usage, tool_call_stream_deltas,
+    ApiError, ChatReq, CompletionReq, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
+    MAX_STOP_SEQUENCES, RefusalKind, ResponseFormatConstraint, Stop, StreamOptions, apply_guided,
+    clamp_logprobs, clamp_n, default_max, parse_tool_calls, reject_unsupported_modality,
+    resolve_forced_tools, response_format_constraint, sampler_of, suppress_stream_usage,
+    tool_call_stream_deltas,
 };
 use crate::batch::commit::{SlotFate, commit_tokens};
 use crate::batch::engine::{
-    EngineError, Exit, OpenRequest, Opening, Row, RowResult, ServeEngine, Work, run_engine,
-    run_engine_thread,
+    EngineCall, EngineError, Exit, OpenRequest, Opening, Row, RowResult, ServeEngine, Work,
+    run_engine, run_engine_thread,
 };
 use crate::batch::schedule::schedule_prefill_admissions;
 use crate::batch::slot::{Slot, reject_job};
@@ -49,8 +49,8 @@ use crate::lifecycle::{
 };
 use crate::metrics::{CacheMetrics, Histogram, Metrics, SpeculativeMetrics, TimingMetrics};
 use crate::types::{
-    Completion, EngineMsg, EngineView, FinishReason, GenEvent, GenerationError, Job, PerTokenInfo,
-    PromptInput, SHUTDOWN, Served, terminal_delivery_probe,
+    Completion, EngineMsg, EngineView, Failure, FinishReason, GenEvent, GenerationError, Job,
+    PerTokenInfo, PromptInput, SHUTDOWN, Served, terminal_delivery_probe,
 };
 use poot_llm::driver::stops::StopScanner;
 
@@ -73,11 +73,12 @@ mod streaming;
 mod telemetry;
 mod terminal_done;
 mod tool_codec;
+mod typed_errors;
 mod write_deadline;
 
 use recording_engine::{
-    Event, FakeSeq, JobSpec, RecordingEngine, Submitted, embed_inputs, outcome, refused, serve,
-    tokens_of,
+    Event, FakeSeq, JobSpec, RecordingEngine, Submitted, embed_inputs, faulted, outcome, refused,
+    serve, step_failed, tokens_of,
 };
 
 /// What a scripted generation of the test double returns: the generated tokens and text, and why it
@@ -162,8 +163,8 @@ where
                 GenEvent::deliver_done(&metrics, &reply, completion);
             }
             Err(e) => {
-                let class = poot_llm::driver::error::FailureClass::Fault;
-                let _ = reply.send(GenEvent::failed(&metrics, class, format!("{e:#}")));
+                let cause = Failure::refused(faulted(&format!("{e:#}")));
+                let _ = reply.send(GenEvent::failed(&metrics, cause));
             }
         }
     }

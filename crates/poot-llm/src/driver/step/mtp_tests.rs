@@ -12,9 +12,9 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 
 use poot_blocks::sampling::SampleSpec;
-use poot_executor::{Device, Dispatch, Engine};
+use poot_executor::{Device, DeviceDispatch, Engine};
 use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::{BinOp, Graph, Slot, SlotKey};
+use poot_graph_ir::{ElementwiseBinOp, Graph, Slot, SlotKey};
 use poot_graph_plan::{CompileLimits, CompileOptions, Target};
 use poot_models::components::embed::{EMBEDS, embeds_input};
 use poot_models::components::standard::Step;
@@ -41,8 +41,8 @@ use crate::driver::error::{DriverError, InvalidOptions, Unsupported};
 use crate::driver::speculate::{NotSpeculated, ProposalObserver};
 use crate::driver::tests::tiny_text;
 use crate::driver::{
-    AdapterRef, Admission, BackendChoice, DraftPolicy, Driver, DriverOptions, Feature,
-    GenerationId, Head, Incompatible, Layout, LoraIdx, ModelHandle, PassTiming, PoolShape,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
+    EntrySuffix, Feature, GenerationId, Incompatible, LoraIdx, ModelHandle, PassTiming, PoolShape,
     PrefixOutcome, PrefixSkip, PreparedSetLimits, Release, RowResult, RowSpeculation, RowWork,
     SeqId, SeqRequest, Serving, ServingShapes, StepRow, Warm,
 };
@@ -126,7 +126,11 @@ impl Model for Toy {
                 .guarded,
             DType::F32,
         )?;
-        let seed = b.binary(BinOp::Add, token, b.cast(step.pos(), DType::F32)?)?;
+        let seed = b.binary(
+            ElementwiseBinOp::Add,
+            token,
+            b.cast(step.pos(), DType::F32)?,
+        )?;
         let mut hidden =
             b.broadcast(b.reshape(seed, vec![rows, n, 1])?, vec![rows, n, TOY_WIDTH])?;
         if let Some(rows_in) = step.embeds() {
@@ -141,13 +145,13 @@ impl Model for Toy {
                 let own = step.recurrent_state(&b, "toy.mtp", DType::F32, &[TOY_WIDTH])?;
                 let last = b.slice(seed, 1, n - 1, n)?;
                 let folded = b.binary(
-                    BinOp::Add,
+                    ElementwiseBinOp::Add,
                     own.current(),
                     b.broadcast(last, vec![rows, TOY_WIDTH])?,
                 )?;
                 step.carry_recurrent(&b, own, folded)?;
             }
-            let mixed = b.binary(BinOp::Add, read, hidden)?;
+            let mixed = b.binary(ElementwiseBinOp::Add, read, hidden)?;
             step.carry_last_hidden(&b, &carry, mixed)?;
             mixed
         } else {
@@ -155,7 +159,7 @@ impl Model for Toy {
                 let own = step.recurrent_state(&b, "toy.target", DType::F32, &[TOY_WIDTH])?;
                 let last = b.slice(seed, 1, n - 1, n)?;
                 let folded = b.binary(
-                    BinOp::Add,
+                    ElementwiseBinOp::Add,
                     own.current(),
                     b.broadcast(last, vec![rows, TOY_WIDTH])?,
                 )?;
@@ -300,7 +304,7 @@ impl Device for FakeDevice {
     fn begin(&mut self) -> Result<(), FakeError> {
         Ok(())
     }
-    fn dispatch(&mut self, _d: Dispatch<'_, Self>) -> Result<(), FakeError> {
+    fn dispatch(&mut self, _d: DeviceDispatch<'_, Self>) -> Result<(), FakeError> {
         Ok(())
     }
     fn copy(&mut self, _src: &(), _src_offset: u64, _dst: &()) -> Result<(), FakeError> {
@@ -374,11 +378,11 @@ fn toy_driver(kind: Kind, draft: DraftPolicy) -> Result<Driver, DriverError> {
     )
 }
 
-fn toy_shapes(layout: Layout) -> ServingShapes<'static> {
+fn toy_shapes(layout: AdmittedKvLayout) -> ServingShapes<'static> {
     ServingShapes {
         layout,
         rows: &[NonZeroUsize::MIN],
-        heads: &[Head::GREEDY],
+        heads: &[EntrySuffix::GREEDY],
         warm: Warm::Admitted,
         windows: &[],
         adapters: &[],
@@ -386,8 +390,8 @@ fn toy_shapes(layout: Layout) -> ServingShapes<'static> {
     }
 }
 
-fn paged() -> Layout {
-    Layout::Paged(PoolShape {
+fn paged() -> AdmittedKvLayout {
+    AdmittedKvLayout::Paged(PoolShape {
         blocks: nz(8),
         max_seqs: nz(2),
     })
@@ -486,7 +490,7 @@ fn an_mtp_policy_without_a_carry_window_is_refused_typed() {
 pub(in crate::driver) fn witness_mtp_recurrent_draft_state() -> DriverError {
     toy_driver(Kind::RecurrentMtp, mtp(2))
         .unwrap()
-        .prepare(&toy_shapes(Layout::Contiguous))
+        .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
         .expect_err("a recurrent MTP program is refused")
         .error
 }
@@ -511,18 +515,18 @@ fn an_mtp_program_with_recurrent_state_is_refused_typed() {
     );
     toy_driver(Kind::Plain, mtp(2))
         .unwrap()
-        .prepare(&toy_shapes(Layout::Contiguous))
+        .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
         .expect("a KV-only MTP program prepares");
 }
 
 /// A family whose schema declares no `draft` program is refused typed before anything compiles.
-/// Mutation: none of the driver's; the refusal is `Program::spec_in` (the schema has no draft
+/// Mutation: none of the driver's; the refusal is `ProgramRole::spec_in` (the schema has no draft
 /// program), reported through `Unsupported::Trace`.
 #[test]
 fn a_family_without_an_mtp_program_is_refused_typed() {
     let driver = toy_driver(Kind::NoMtp, mtp(2)).unwrap();
     let error = driver
-        .prepare(&toy_shapes(Layout::Contiguous))
+        .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
         .expect_err("a family with no MTP program is refused")
         .error;
     assert!(
@@ -542,7 +546,7 @@ fn a_family_without_an_mtp_program_is_refused_typed() {
 pub(in crate::driver) fn witness_mtp_adapters() -> DriverError {
     let mut driver = toy_driver(Kind::Plain, mtp(2))
         .unwrap()
-        .prepare(&toy_shapes(Layout::Contiguous))
+        .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
         .unwrap();
     let adapter = AdapterRef::Adapter {
         generation: GenerationId::unissued(1),
@@ -566,7 +570,7 @@ fn a_prompt_with_embedding_rows_is_not_speculated_under_an_mtp_policy() {
         poot_models::components::embed::embeds_inputs(TOY_WIDTH, vec![1], vec![0.0; TOY_WIDTH])
             .unwrap();
     let run = |inputs: RequestInputs| {
-        let shapes = toy_shapes(Layout::Contiguous);
+        let shapes = toy_shapes(AdmittedKvLayout::Contiguous);
         let mut driver = toy_driver(Kind::Plain, mtp(2))
             .unwrap()
             .prepare(&shapes)
@@ -656,7 +660,7 @@ fn a_resumed_sequence_reuses_one_position_less_under_an_mtp_policy() {
     let reused = |kind: Kind, draft: DraftPolicy| {
         let mut driver = toy_driver(kind, draft)
             .unwrap()
-            .prepare(&toy_shapes(Layout::Contiguous))
+            .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
             .unwrap();
         let (seq, _) = open_prefilled(&mut driver, &[1, 2, 3, 4, 5, 6], 8);
         driver.resume(seq, &[1, 2, 3, 4, 5, 6, 7, 8], 8).unwrap()
@@ -692,7 +696,7 @@ fn a_resumed_sequence_reuses_one_position_less_under_an_mtp_policy() {
 fn a_short_commit_leaves_no_stale_draft() {
     let mut driver = toy_driver(Kind::Plain, mtp(2))
         .unwrap()
-        .prepare(&toy_shapes(Layout::Contiguous))
+        .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
         .unwrap();
     let (seq, _) = open_prefilled(&mut driver, &[1, 2, 3, 4], 16);
     let mut sampler = Sampler::greedy();
@@ -898,7 +902,7 @@ struct Served {
 fn prepare(
     driver: Driver,
     prompts: &[usize],
-    layout: Layout,
+    layout: AdmittedKvLayout,
     rows: &[NonZeroUsize],
 ) -> Driver<Serving> {
     driver
@@ -906,9 +910,9 @@ fn prepare(
             layout,
             rows,
             heads: &[
-                Head::GREEDY,
-                Head::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP)),
-                Head::Logits,
+                EntrySuffix::GREEDY,
+                EntrySuffix::Sample(SampleSpec::draw(SampleRule::GumbelTopKTopP)),
+                EntrySuffix::Logits,
             ],
             warm: Warm::Prompts(prompts),
             windows: &[],
@@ -923,7 +927,7 @@ fn prepare_one(driver: Driver, prompt: &[u32]) -> Driver<Serving> {
     prepare(
         driver,
         &[prompt.len()],
-        Layout::Contiguous,
+        AdmittedKvLayout::Contiguous,
         &[NonZeroUsize::MIN],
     )
 }
@@ -1143,7 +1147,7 @@ fn mtp_proposals_equal_the_oracle_chain(choice: BackendChoice) {
 /// its first proposal leaves the oracle's.
 fn mtp_two_rows_equal_off(choice: BackendChoice) {
     let handle = glm_handle(FixtureHead::Random);
-    let layout = Layout::Paged(PoolShape {
+    let layout = AdmittedKvLayout::Paged(PoolShape {
         blocks: nz(8),
         max_seqs: nz(2),
     });

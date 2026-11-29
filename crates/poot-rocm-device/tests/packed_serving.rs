@@ -1242,7 +1242,7 @@ fn packed_loaders_match_the_oracle_on_every_output_on_rocm() {
 /// ordinal, as card 628 first did; the Q4_K row goes red on wgpu while the other formats stay green.
 #[test]
 fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_rocm() {
-    use poot_graph_ir::op::{BinOp, ContractionHead};
+    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp};
     use poot_test_util::assert_close_scaled;
     let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
         return;
@@ -1273,7 +1273,7 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_rocm() {
             .unwrap();
             let out = if with_bias {
                 let bias = b.constant("bias", TensorType::f32(vec![OUT])).unwrap();
-                b.binary(BinOp::Add, head, bias).unwrap()
+                b.binary(ElementwiseBinOp::Add, head, bias).unwrap()
             } else {
                 head
             };
@@ -1353,7 +1353,7 @@ fn a_packed_gemv_head_is_shared_with_the_standalone_gemv_on_rocm() {
 /// chain row go red.
 #[test]
 fn a_packed_gemv_epilogue_agrees_with_the_standalone_head_chain_on_rocm() {
-    use poot_graph_ir::op::{BinOp, ContractionHead, UnOp};
+    use poot_graph_ir::op::{ContractionHead, ElementwiseBinOp, ElementwiseUnOp};
     use poot_graph_ir::types::Scalar;
     use poot_test_util::assert_close_scaled;
     let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
@@ -1393,12 +1393,12 @@ fn a_packed_gemv_epilogue_agrees_with_the_standalone_head_chain_on_rocm() {
             let residual = b
                 .constant("residual", TensorType::f32(vec![1, OUT]))
                 .unwrap();
-            let biased = b.binary(BinOp::Add, head, bias).unwrap();
-            let activated = b.unary(UnOp::Tanh, biased).unwrap();
+            let biased = b.binary(ElementwiseBinOp::Add, head, bias).unwrap();
+            let activated = b.unary(ElementwiseUnOp::Tanh, biased).unwrap();
             let scaled = b
-                .binary_scalar(BinOp::Mul, activated, Scalar::F32(0.5))
+                .binary_scalar(ElementwiseBinOp::Mul, activated, Scalar::F32(0.5))
                 .unwrap();
-            let out = b.binary(BinOp::Add, scaled, residual).unwrap();
+            let out = b.binary(ElementwiseBinOp::Add, scaled, residual).unwrap();
             let g = b.finish(out).unwrap();
             let key = g.meta(x.id()).slot_key().unwrap().clone();
             (g, x.id(), key)

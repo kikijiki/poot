@@ -2,7 +2,7 @@
 //! and verify against the CPU oracle. Analog of `ptx-check` for the AMD path.
 //!
 //! The `--add` invocation:
-//!  1. Compiles `fixtures::add_kernel` to HSACO via `poot-codegen::Target::AmdGcn`.
+//!  1. Compiles `fixtures::add_kernel` to HSACO via `poot-codegen::CodegenTarget::AmdGcn`.
 //!  2. Opens a `RocmContext` (hsa_init + agent pick + queue + memory pools) on the AMD iGPU.
 //!  3. Uploads a/b f32 arrays (HMM/SVM: the same pointer is host + device visible).
 //!  4. Allocates c + the kernarg buffer.
@@ -20,7 +20,7 @@
 use std::path::PathBuf;
 
 use poot_codegen::{
-    ArtifactMismatch, CompileError, Target, artifact_path, compile_kernel, kernel_handle,
+    ArtifactMismatch, CodegenError, CodegenTarget, artifact_path, compile_kernel, kernel_handle,
 };
 use poot_kernel_ir::fixtures;
 use poot_rocm_runtime::{KernargSlot, RocmContext, RocmError};
@@ -120,7 +120,7 @@ fn run_add() -> Result<(), CheckError> {
         );
         AmdArch::gfx1151()
     });
-    let target = Target::AmdGcn(arch);
+    let target = CodegenTarget::AmdGcn(arch);
     let out = artifact_path(&dir, "add", target);
     let artifact = compile_kernel(&body, poot_target::Backend::AmdGcn(arch), &out)?;
     eprintln!(
@@ -218,7 +218,7 @@ fn run_agent_list() -> Result<(), CheckError> {
 #[derive(Debug, thiserror::Error)]
 enum CheckError {
     #[error(transparent)]
-    Codegen(#[from] CompileError),
+    Codegen(#[from] CodegenError),
     #[error(transparent)]
     Artifact(#[from] ArtifactMismatch),
     #[error(transparent)]

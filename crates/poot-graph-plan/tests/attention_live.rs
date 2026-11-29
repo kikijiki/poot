@@ -8,10 +8,10 @@ use std::collections::HashMap;
 
 use poot_eval::test_support::live_attention::{Inputs, LiveAttentionFixture, LiveAttentionGraph};
 use poot_eval::{EvalError, EvalOptions, Value, eval};
-use poot_graph_ir::ops::{attention_masked_softcap, repeat_kv};
+use poot_graph_ir::ops::{MaskedAttention, masked_attention, repeat_kv};
 use poot_graph_ir::{
-    AttentionAttrs, BinOp, Builder, Eqn, Graph, KeyLayout, KvBound, OpKind, Operand, Scalar,
-    TensorType, ValueId,
+    Atom, AttentionAttrs, Builder, ElementwiseBinOp, Eqn, Graph, KeyLayout, KvBound, OpKind,
+    Scalar, TensorType, ValueId,
 };
 use poot_graph_plan::{
     Capability, CompileError, CompileOptions, KernelChoice, Plan, PlanError, Target, compile,
@@ -185,11 +185,11 @@ fn unproved_guards_stay_generic_and_a_score_mask_stays_capacity() {
     off_by_one.graph =
         poot_graph_ir::test_support::graph_fixtures::derive(&off_by_one.graph, |draft| {
             for eqn in draft.eqns_mut().iter_mut() {
-                let key_ends = matches!(eqn.op, OpKind::Binary(BinOp::Add))
-                    && matches!(eqn.inputs.first(), Some(Operand::Value(id)) if iotas.contains(id))
-                    && matches!(eqn.inputs.get(1), Some(Operand::Lit(Scalar::I32(1))));
+                let key_ends = matches!(eqn.op, OpKind::Binary(ElementwiseBinOp::Add))
+                    && matches!(eqn.inputs.first(), Some(Atom::Value(id)) if iotas.contains(id))
+                    && matches!(eqn.inputs.get(1), Some(Atom::Lit(Scalar::I32(1))));
                 if key_ends {
-                    eqn.inputs[1] = Operand::Lit(Scalar::I32(2));
+                    eqn.inputs[1] = Atom::Lit(Scalar::I32(2));
                 }
             }
         })
@@ -239,7 +239,7 @@ fn unproved_guards_stay_generic_and_a_score_mask_stays_capacity() {
         )
         .unwrap();
     let mask = poot_graph_ir::ops::causal_mask_from_pos(&b, pos, cap, None).unwrap();
-    let out = attention_masked_softcap(&b, q, k, v, 1, 0.5, mask, None).unwrap();
+    let out = masked_attention(&b, MaskedAttention::new(q, k, v, 1, 0.5, mask)).unwrap();
     let graph = b.finish(out).unwrap();
     let optimized = compiled(&graph).unwrap();
     let [attrs] = attentions(&optimized)[..] else {
@@ -417,7 +417,14 @@ fn gemma2_softcap_decode_and_mla_select_the_streaming_attention_schedule() {
         )
         .unwrap();
     let mask = poot_graph_ir::ops::causal_mask_from_pos(&b, pos, cap, None).unwrap();
-    let out = attention_masked_softcap(&b, q, k, v, hq / hkv, 0.25, mask, Some(50.0)).unwrap();
+    let out = masked_attention(
+        &b,
+        MaskedAttention {
+            attn_logit_softcap: Some(50.0),
+            ..MaskedAttention::new(q, k, v, hq / hkv, 0.25, mask)
+        },
+    )
+    .unwrap();
     let gemma2 = b.finish(out).unwrap();
 
     // DeepSeek-V2 MLA: per-head `k_nope` (128) and the one shared `k_pe` (64) the tracer broadcasts and
@@ -447,7 +454,7 @@ fn gemma2_softcap_decode_and_mla_select_the_streaming_attention_schedule() {
     let key = b
         .concat(3, &[k_nope, repeat_kv(&b, k_pe, hq).unwrap()])
         .unwrap();
-    let out = attention_masked_softcap(&b, q, key, v, 1, 0.07, mask, None).unwrap();
+    let out = masked_attention(&b, MaskedAttention::new(q, key, v, 1, 0.07, mask)).unwrap();
     let mla = b.finish(out).unwrap();
 
     for (name, target) in targets() {
@@ -467,7 +474,7 @@ fn gemma2_softcap_decode_and_mla_select_the_streaming_attention_schedule() {
         assert_eq!((spec.dk, spec.dv), (192, 128), "{name}: MLA widths");
         assert_eq!(
             spec.key,
-            poot_kernelgen::KeyLayout::Split { shared_dim: 64 },
+            poot_graph_ir::KeyLayout::Split { shared_dim: 64 },
             "{name}"
         );
         assert!(
@@ -545,8 +552,8 @@ fn the_live_bound_builds_its_key_ends_in_exact_i32() {
                 }
             ) && g
                 .aval(match eqn.inputs[0] {
-                    Operand::Value(id) => id,
-                    Operand::Lit(_) => unreachable!("a cast reads a value"),
+                    Atom::Value(id) => id,
+                    Atom::Lit(_) => unreachable!("a cast reads a value"),
                 })
                 .dtype
                 == poot_tensor::DType::F32
@@ -739,7 +746,7 @@ fn a_narrow_capacity_attention_chain_stays_the_decomposition() {
         let k = input("k", vec![1, hq, cap, d]);
         let v = input("v", vec![1, hq, cap, d]);
         let mask = input("mask", vec![1, 1, 1, cap]);
-        let out = attention_masked_softcap(&b, q, k, v, 1, 0.5, mask, None).unwrap();
+        let out = masked_attention(&b, MaskedAttention::new(q, k, v, 1, 0.5, mask)).unwrap();
         let graph = b.finish(out).unwrap();
         // SPIR-V stores no bf16, so the narrow chain compiles for the AMD target.
         let backend = poot_target::Backend::AmdGcn(poot_target::AmdArch::gfx1151());

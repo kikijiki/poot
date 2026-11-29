@@ -4,12 +4,12 @@
 
 use poot_weights::{AttnRole, ExpertProj, FfnRole, MoeRole, NormRole, WeightRole};
 
-use super::{FusedPart, NameRow, Presence, Source};
+use super::{FusedPart, NameRow, Presence, TensorSource};
 
 const fn layer_fused(role: WeightRole, stem: &'static str, part: FusedPart) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerFused {
+        source: TensorSource::LayerFused {
             prefix: "blk.",
             stem,
             part,
@@ -31,7 +31,7 @@ pub(crate) const GGUF_FUSED_QKV_GATE_UP: &[NameRow] = &[
 const fn layer_linear(role: WeightRole, stem: &'static str) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: "blk.",
             stem,
         },
@@ -42,7 +42,7 @@ const fn layer_linear(role: WeightRole, stem: &'static str) -> NameRow {
 const fn layer_tensor(role: WeightRole, suffix: &'static str, presence: Presence) -> NameRow {
     NameRow {
         role,
-        source: Source::LayerTensor {
+        source: TensorSource::LayerTensor {
             prefix: "blk.",
             suffix,
         },
@@ -57,17 +57,17 @@ const fn layer_tensor(role: WeightRole, suffix: &'static str, presence: Presence
 pub(crate) const GGUF_BASE: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("token_embd.weight"),
+        source: TensorSource::Tensor("token_embd.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("output_norm.weight"),
+        source: TensorSource::Tensor("output_norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("output"),
+        source: TensorSource::Linear("output"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     layer_linear(WeightRole::Attn(AttnRole::Q), ".attn_q"),
@@ -112,7 +112,7 @@ pub(crate) const GGUF_BASE: &[NameRow] = &[
 pub(crate) const GGUF_PAIRED_QK: &[NameRow] = &[
     NameRow {
         role: WeightRole::Attn(AttnRole::Q),
-        source: Source::PairedHeads(&Source::LayerLinear {
+        source: TensorSource::PairedHeads(&TensorSource::LayerLinear {
             prefix: "blk.",
             stem: ".attn_q",
         }),
@@ -120,7 +120,7 @@ pub(crate) const GGUF_PAIRED_QK: &[NameRow] = &[
     },
     NameRow {
         role: WeightRole::Attn(AttnRole::K),
-        source: Source::PairedHeads(&Source::LayerLinear {
+        source: TensorSource::PairedHeads(&TensorSource::LayerLinear {
             prefix: "blk.",
             stem: ".attn_k",
         }),
@@ -128,7 +128,7 @@ pub(crate) const GGUF_PAIRED_QK: &[NameRow] = &[
     },
     NameRow {
         role: WeightRole::Attn(AttnRole::QBias),
-        source: Source::PairedHeads(&Source::LayerTensor {
+        source: TensorSource::PairedHeads(&TensorSource::LayerTensor {
             prefix: "blk.",
             suffix: ".attn_q.bias",
         }),
@@ -136,7 +136,7 @@ pub(crate) const GGUF_PAIRED_QK: &[NameRow] = &[
     },
     NameRow {
         role: WeightRole::Attn(AttnRole::KBias),
-        source: Source::PairedHeads(&Source::LayerTensor {
+        source: TensorSource::PairedHeads(&TensorSource::LayerTensor {
             prefix: "blk.",
             suffix: ".attn_k.bias",
         }),
@@ -212,7 +212,7 @@ pub(crate) const GGUF_POST_NORMS: &[NameRow] = &[
 const fn mpt_qkv(role: AttnRole, part: FusedPart) -> NameRow {
     NameRow {
         role: WeightRole::Attn(role),
-        source: Source::LayerFused {
+        source: TensorSource::LayerFused {
             prefix: "blk.",
             stem: ".attn_qkv",
             part,
@@ -226,17 +226,17 @@ const fn mpt_qkv(role: AttnRole, part: FusedPart) -> NameRow {
 pub(crate) const GGUF_MPT: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("token_embd.weight"),
+        source: TensorSource::Tensor("token_embd.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("output_norm.weight"),
+        source: TensorSource::Tensor("output_norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("output"),
+        source: TensorSource::Linear("output"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     mpt_qkv(AttnRole::Q, FusedPart::Q),
@@ -263,32 +263,32 @@ pub(crate) const GGUF_MPT: &[NameRow] = &[
 pub(crate) const GGUF_BLOOM: &[NameRow] = &[
     NameRow {
         role: WeightRole::Embed,
-        source: Source::Tensor("token_embd.weight"),
+        source: TensorSource::Tensor("token_embd.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::EmbedNorm,
-        source: Source::Tensor("token_embd_norm.weight"),
+        source: TensorSource::Tensor("token_embd_norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::EmbedNormBias,
-        source: Source::Tensor("token_embd_norm.bias"),
+        source: TensorSource::Tensor("token_embd_norm.bias"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNorm,
-        source: Source::Tensor("output_norm.weight"),
+        source: TensorSource::Tensor("output_norm.weight"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::FinalNormBias,
-        source: Source::Tensor("output_norm.bias"),
+        source: TensorSource::Tensor("output_norm.bias"),
         presence: Presence::Required,
     },
     NameRow {
         role: WeightRole::Head,
-        source: Source::Linear("output"),
+        source: TensorSource::Linear("output"),
         presence: Presence::TiedTo(WeightRole::Embed),
     },
     layer_fused(WeightRole::Attn(AttnRole::Q), ".attn_qkv", FusedPart::Q),
@@ -411,7 +411,7 @@ pub(crate) const GGUF_GEMMA4_MOE: &[NameRow] = &[
 pub(crate) const GGUF_GEMMA4: &[NameRow] = &[
     NameRow {
         role: WeightRole::Attn(AttnRole::V),
-        source: Source::LayerLinear {
+        source: TensorSource::LayerLinear {
             prefix: "blk.",
             stem: ".attn_v",
         },

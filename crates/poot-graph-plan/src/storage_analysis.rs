@@ -17,7 +17,7 @@ use crate::{
     value_ids,
 };
 use poot_graph_ir::op::OpKind;
-use poot_graph_ir::{Eqn, Graph, Operand, ValueId, ValueTable};
+use poot_graph_ir::{Atom, Eqn, Graph, ValueId, ValueTable};
 use poot_kernel_ir::Ty;
 
 /// Card 526: every value's physical storage (dtype and packing) for one graph on one backend,
@@ -181,7 +181,7 @@ fn check_param_elements(
         .eqns()
         .iter()
         .filter_map(|eqn| match (&eqn.op, eqn.inputs.as_slice()) {
-            (OpKind::SideOutput { index, .. }, [Operand::Value(region)]) => {
+            (OpKind::SideOutput { index, .. }, [Atom::Value(region)]) => {
                 Some(((*region, *index), eqn.out))
             }
             _ => None,
@@ -305,7 +305,7 @@ fn packed_weight_read(eqn: &Eqn) -> Option<(ValueId, usize, StorageKind)> {
         OpKind::DenseRowGather { source } => (*source, 0),
         op => (op.dense_weight()?, 1),
     };
-    let Some(Operand::Value(value)) = eqn.inputs.get(position) else {
+    let Some(Atom::Value(value)) = eqn.inputs.get(position) else {
         return None;
     };
     dense_contraction_weight_storage(dtype)
@@ -332,7 +332,7 @@ fn dense_contraction_weight_storages(
     for (&value, &kind) in &weights {
         let sole_reader = g.eqns().iter().all(|eqn| {
             eqn.inputs.iter().enumerate().all(|(position, operand)| {
-                !matches!(operand, Operand::Value(read) if *read == value)
+                !matches!(operand, Atom::Value(read) if *read == value)
                     || packed_weight_read(eqn) == Some((value, position, kind))
             })
         });
@@ -365,7 +365,7 @@ fn e4m3_row_gather_table_storages(
             OpKind::DenseRowGather {
                 source: DType::E4M3FN,
             },
-            Some(Operand::Value(table)),
+            Some(Atom::Value(table)),
         ) => Some(*table),
         _ => None,
     };
@@ -373,7 +373,7 @@ fn e4m3_row_gather_table_storages(
     for &table in &tables {
         let sole_reader = g.eqns().iter().all(|eqn| {
             eqn.inputs.iter().enumerate().all(|(position, operand)| {
-                !matches!(operand, Operand::Value(read) if *read == table)
+                !matches!(operand, Atom::Value(read) if *read == table)
                     || (position == 0 && gathers(eqn) == Some(table))
             })
         });
@@ -578,7 +578,7 @@ mod value_storage_tests {
         poot_graph_ir::ValueId,
     ) {
         use poot_graph_ir::Slot;
-        use poot_graph_ir::op::BinOp;
+        use poot_graph_ir::op::ElementwiseBinOp;
         let b = Builder::for_tests();
 
         let (rows, cols) = (8usize, 3usize);
@@ -588,7 +588,7 @@ mod value_storage_tests {
         let idx_b = b
             .constant("idx_b", TensorType::new(vec![2], DType::I32))
             .unwrap();
-        let idx = b.binary(BinOp::GeU, idx_a, idx_b).unwrap();
+        let idx = b.binary(ElementwiseBinOp::GeU, idx_a, idx_b).unwrap();
         let gather_table = b
             .constant(
                 "gather_table",
@@ -692,7 +692,7 @@ mod value_storage_tests {
     #[test]
     fn an_i32_value_read_through_a_slice_f32_param_is_a_typed_plan_error() {
         use poot_graph_ir::Scalar;
-        use poot_graph_ir::op::BinOp;
+        use poot_graph_ir::op::ElementwiseBinOp;
 
         let build = |dtype: DType| {
             let b = Builder::for_tests();
@@ -701,7 +701,7 @@ mod value_storage_tests {
                 DType::I32 => Scalar::I32(1),
                 _ => Scalar::F32(1.0),
             };
-            let y = b.binary_scalar(BinOp::Add, x, scalar).unwrap();
+            let y = b.binary_scalar(ElementwiseBinOp::Add, x, scalar).unwrap();
             (b.finish(y).unwrap(), x.id(), y.id())
         };
         let (f32_graph, ..) = build(DType::F32);
@@ -738,11 +738,13 @@ mod value_storage_tests {
     #[test]
     fn an_f32_write_into_a_two_byte_buffer_is_refused() {
         use poot_graph_ir::Scalar;
-        use poot_graph_ir::op::BinOp;
+        use poot_graph_ir::op::ElementwiseBinOp;
 
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
-        let y = b.binary_scalar(BinOp::Add, x, Scalar::F32(1.0)).unwrap();
+        let y = b
+            .binary_scalar(ElementwiseBinOp::Add, x, Scalar::F32(1.0))
+            .unwrap();
         let (f32_graph, y) = (b.finish(y).unwrap(), y.id());
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(vec![4])).unwrap();
@@ -853,7 +855,7 @@ mod value_storage_tests {
             .slot(Slot::Token, TensorType::new(vec![4], DType::I32))
             .unwrap();
         let rows = b.gather(table, 0, token).unwrap();
-        let neg = b.unary(poot_graph_ir::UnOp::Neg, rows).unwrap();
+        let neg = b.unary(poot_graph_ir::ElementwiseUnOp::Neg, rows).unwrap();
         let g = b.finish(neg).unwrap();
         let gather = g
             .eqns()
@@ -967,7 +969,7 @@ mod value_storage_tests {
         width: usize,
         second_reader: bool,
     ) -> (Graph, poot_graph_ir::ValueId) {
-        use poot_graph_ir::{BinOp, RedOp, Slot};
+        use poot_graph_ir::{ElementwiseBinOp, RedOp, Slot};
 
         let b = Builder::for_tests();
         let table = b
@@ -992,7 +994,8 @@ mod value_storage_tests {
                 )
                 .unwrap()
             };
-            b.binary(BinOp::Add, sum(gathered), sum(widened)).unwrap()
+            b.binary(ElementwiseBinOp::Add, sum(gathered), sum(widened))
+                .unwrap()
         } else {
             gathered
         };
@@ -1060,9 +1063,12 @@ mod value_storage_tests {
 #[cfg(test)]
 mod kv_stride_tests {
     use crate::refusal::Pins;
-    use poot_graph_ir::ops::{AttentionKeys, attention_live, causal_mask_from_pos};
+    use poot_graph_ir::ops::{
+        AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos,
+    };
     use poot_graph_ir::{
-        BinOp, Builder, Graph, IndexRange, Outputs, RedOp, Scalar, Slot, StateRole, TensorType,
+        Builder, ElementwiseBinOp, Graph, IndexRange, Outputs, RedOp, Scalar, Slot, StateRole,
+        TensorType,
     };
     use poot_target::{AmdArch, Backend, DeviceCaps};
     use poot_tensor::DType;
@@ -1142,17 +1148,24 @@ mod kv_stride_tests {
             Reader::Attention => {
                 let mask = causal_mask_from_pos(&b, pos, cap, None).unwrap();
                 let len = b
-                    .binary_scalar(BinOp::Add, b.reshape(pos, vec![1]).unwrap(), Scalar::I32(1))
+                    .binary_scalar(
+                        ElementwiseBinOp::Add,
+                        b.reshape(pos, vec![1]).unwrap(),
+                        Scalar::I32(1),
+                    )
                     .unwrap();
                 attention_live(
                     &b,
-                    q,
-                    AttentionKeys::Single(k),
-                    v,
-                    1,
-                    0.125,
-                    mask,
-                    None,
+                    MaskedAttention {
+                        q,
+                        keys: AttentionKeys::Single(k),
+                        v,
+                        mask,
+                        n_rep: 1,
+                        scale: 0.125,
+                        attn_logit_softcap: None,
+                        sinks: None,
+                    },
                     len,
                 )
                 .unwrap()
@@ -1160,7 +1173,7 @@ mod kv_stride_tests {
             }
             Reader::Reduce => {
                 let total = |x| b.reduce(RedOp::Sum, x, 2, true).unwrap();
-                b.binary(BinOp::Add, total(k), total(v)).unwrap()
+                b.binary(ElementwiseBinOp::Add, total(k), total(v)).unwrap()
             }
         };
         b.finish(Outputs::new(out).with_state(&[(k_in, k), (v_in, v)]))

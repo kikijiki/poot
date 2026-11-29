@@ -35,7 +35,10 @@ pub struct PackedLoweringRow {
 /// sub-factors): `DecodePlan` (`poot-kernelgen`) reads both shapes off the same descriptor fields, so
 /// admission never distinguishes them.
 fn admits_blocks(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
-    matches!(descriptor.storage, poot_quant::format::Storage::Blocks(_))
+    matches!(
+        descriptor.storage,
+        poot_quant::format::OperandStorage::Blocks(_)
+    )
 }
 
 /// Every planar-storage descriptor (card 542c, dquant.md D3/D4's staging predicate): the six E4M3
@@ -44,13 +47,16 @@ fn admits_blocks(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
 /// admission is the storage shape, never a format list (`admits_blocks`'s doc, restated for the
 /// other front end).
 fn admits_planar(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
-    matches!(descriptor.storage, poot_quant::format::Storage::Planar(_))
+    matches!(
+        descriptor.storage,
+        poot_quant::format::OperandStorage::Planar(_)
+    )
 }
 
 /// `admits_blocks(d) || admits_planar(d)`: every descriptor `poot-kernelgen`'s two front ends cover
-/// (dquant.md D4, "two addressing front ends... come from `Storage`"). `Contraction` admits both storages; `RowGather` stays block-only (`admits_blocks`) - its one
+/// (dquant.md D4, "two addressing front ends... come from `OperandStorage`"). `Contraction` admits both storages; `RowGather` stays block-only (`admits_blocks`) - its one
 /// production consumer is GGUF token-embedding gather, and no planar format's row is gathered today
-/// (`poot_kernelgen::packed::row_gather`'s explicit refusal for `Storage::Planar`).
+/// (`poot_kernelgen::packed::row_gather`'s explicit refusal for `OperandStorage::Planar`).
 fn admits_blocks_or_planar(descriptor: &poot_quant::format::FormatDescriptor) -> bool {
     admits_blocks(descriptor) || admits_planar(descriptor)
 }
@@ -263,7 +269,7 @@ mod packed_lowering_tests {
     }
 
     /// Card 542c: `RowGather` stays block-only - no production consumer gathers a planar-format
-    /// row, and `poot_kernelgen::packed::row_gather` itself refuses `Storage::Planar` (the emitter's
+    /// row, and `poot_kernelgen::packed::row_gather` itself refuses `OperandStorage::Planar` (the emitter's
     /// own precondition this table's `RowGather` row must never route past).
     #[test]
     fn the_real_table_does_not_admit_a_planar_format_for_row_gather() {

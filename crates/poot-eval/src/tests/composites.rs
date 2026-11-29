@@ -17,7 +17,8 @@ use poot_graph_ir::op::{
     RowStep,
 };
 use poot_graph_ir::{
-    BinOp, Builder, Graph, OpKind, Operand, RedOp, Scalar, TensorType, Traced, UnOp, ValueId, ops,
+    Atom, Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, OpKind, RedOp, Scalar, TensorType,
+    Traced, ValueId, ops,
 };
 use poot_tensor::{DType, HostTensor};
 
@@ -80,7 +81,7 @@ pub(super) fn graph_over(
 pub(super) fn one_equation(op: OpKind, inputs: &[HostTensor]) -> (Graph, HashMap<ValueId, Value>) {
     graph_over(inputs, |b, traced| {
         let mut plan = b.append_plan(0).unwrap();
-        let operands = traced.iter().map(|t| Operand::Value(t.id())).collect();
+        let operands = traced.iter().map(|t| Atom::Value(t.id())).collect();
         let out = plan.equation(op, operands).expect("the composite types");
         plan.declare_result(out).expect("declare the result");
         let mut prepared = b.preflight_append(plan).expect("preflight the append");
@@ -183,7 +184,7 @@ fn flash_prefill_composite_is_the_traced_prefill_attention() {
     );
 }
 
-/// A per-head sink: `Attention { sink: PerHead }` is `ops::attention_masked_sinks` (bit for bit), and both
+/// A per-head sink: `Attention { sink: PerHead }` is `ops::masked_attention` with sinks (bit for bit), and both
 /// equal the definition written out in `f64` — the sink is one more logit in each row's softmax that
 /// weighs into the maximum and the normalizer and has no value row. Sinks above and below the scores both
 /// occur, so a sink dropped from the maximum or from the normalizer changes the result.
@@ -207,7 +208,16 @@ fn sink_composite_is_the_traced_sink_attention_and_the_softmax_with_one_more_log
             ..AttentionAttrs::new(n_rep, scale, None)
         }),
         &inputs,
-        |b, t| ops::attention_masked_sinks(b, t[0], t[1], t[2], n_rep, scale, t[3], t[4]).unwrap(),
+        |b, t| {
+            ops::masked_attention(
+                b,
+                ops::MaskedAttention {
+                    sinks: Some(t[4]),
+                    ..ops::MaskedAttention::new(t[0], t[1], t[2], n_rep, scale, t[3])
+                },
+            )
+            .unwrap()
+        },
     );
 
     let composite = evaluate(&one_equation(
@@ -377,10 +387,16 @@ fn contraction_epilogue_composite_is_the_traced_matmul_then_chain() {
     let region = FusedRegion {
         n_inputs: 3,
         steps: vec![
-            step(FusedOp::Binary(BinOp::Add), vec![local(0), local(1)]),
-            step(FusedOp::Binary(BinOp::Add), vec![local(3), local(2)]),
             step(
-                FusedOp::Binary(BinOp::Mul),
+                FusedOp::Binary(ElementwiseBinOp::Add),
+                vec![local(0), local(1)],
+            ),
+            step(
+                FusedOp::Binary(ElementwiseBinOp::Add),
+                vec![local(3), local(2)],
+            ),
+            step(
+                FusedOp::Binary(ElementwiseBinOp::Mul),
                 vec![local(4), FusedOperand::Lit(Scalar::F32(0.5))],
             ),
         ],
@@ -401,8 +417,8 @@ fn contraction_epilogue_composite_is_the_traced_matmul_then_chain() {
     };
     assert_composite_matches_chain("contraction_epilogue", op, &inputs, |b, t| {
         let biased = ops::linear(b, t[0], t[1], Some(t[2])).unwrap();
-        let summed = b.binary(BinOp::Add, biased, t[3]).unwrap();
-        b.binary_scalar(BinOp::Mul, summed, Scalar::F32(0.5))
+        let summed = b.binary(ElementwiseBinOp::Add, biased, t[3]).unwrap();
+        b.binary_scalar(ElementwiseBinOp::Mul, summed, Scalar::F32(0.5))
             .unwrap()
     });
 }
@@ -416,14 +432,20 @@ fn fused_composite_is_the_traced_pointwise_chain() {
     let region = FusedRegion {
         n_inputs: 2,
         steps: vec![
-            step(FusedOp::Unary(UnOp::Neg), vec![local(0)]),
-            step(FusedOp::Unary(UnOp::Exp), vec![local(2)]),
+            step(FusedOp::Unary(ElementwiseUnOp::Neg), vec![local(0)]),
+            step(FusedOp::Unary(ElementwiseUnOp::Exp), vec![local(2)]),
             step(
-                FusedOp::Binary(BinOp::Add),
+                FusedOp::Binary(ElementwiseBinOp::Add),
                 vec![local(3), FusedOperand::Lit(Scalar::F32(1.0))],
             ),
-            step(FusedOp::Binary(BinOp::Div), vec![local(0), local(4)]),
-            step(FusedOp::Binary(BinOp::Mul), vec![local(5), local(1)]),
+            step(
+                FusedOp::Binary(ElementwiseBinOp::Div),
+                vec![local(0), local(4)],
+            ),
+            step(
+                FusedOp::Binary(ElementwiseBinOp::Mul),
+                vec![local(5), local(1)],
+            ),
         ],
         output: LocalId::new(6),
         pack: Vec::new(),
@@ -431,7 +453,7 @@ fn fused_composite_is_the_traced_pointwise_chain() {
     let inputs = [data(&[3, 7], 27, 3.0), data(&[3, 7], 28, 1.0)];
     assert_composite_matches_chain("fused swiglu", OpKind::Fused(region), &inputs, |b, t| {
         let silu = ops::silu(b, t[0]).unwrap();
-        b.binary(BinOp::Mul, silu, t[1]).unwrap()
+        b.binary(ElementwiseBinOp::Mul, silu, t[1]).unwrap()
     });
 }
 
@@ -447,16 +469,19 @@ fn i32_fused_composite_with_pack_lanes_is_the_traced_word_chain() {
     let region = FusedRegion {
         n_inputs: 2,
         steps: vec![
-            step(FusedOp::Binary(BinOp::Add), vec![lane(0), lane(1)]),
             step(
-                FusedOp::Binary(BinOp::Mul),
+                FusedOp::Binary(ElementwiseBinOp::Add),
+                vec![lane(0), lane(1)],
+            ),
+            step(
+                FusedOp::Binary(ElementwiseBinOp::Mul),
                 vec![
                     FusedOperand::Local(LocalId::new(2)),
                     FusedOperand::Lit(Scalar::I32(3)),
                 ],
             ),
             step(
-                FusedOp::Binary(BinOp::Sub),
+                FusedOp::Binary(ElementwiseBinOp::Sub),
                 vec![
                     FusedOperand::Local(LocalId::new(3)),
                     FusedOperand::Local(LocalId::new(1)),
@@ -486,9 +511,11 @@ fn i32_fused_composite_with_pack_lanes_is_the_traced_word_chain() {
         |b, t| {
             let first = b.slice(t[0], 1, 0, 1).unwrap();
             let second = b.slice(t[0], 1, 1, 2).unwrap();
-            let sum = b.binary(BinOp::Add, first, second).unwrap();
-            let scaled = b.binary_scalar(BinOp::Mul, sum, Scalar::I32(3)).unwrap();
-            let difference = b.binary(BinOp::Sub, scaled, t[1]).unwrap();
+            let sum = b.binary(ElementwiseBinOp::Add, first, second).unwrap();
+            let scaled = b
+                .binary_scalar(ElementwiseBinOp::Mul, sum, Scalar::I32(3))
+                .unwrap();
+            let difference = b.binary(ElementwiseBinOp::Sub, scaled, t[1]).unwrap();
             b.concat(1, &[sum, difference]).unwrap()
         },
     );
@@ -507,13 +534,19 @@ fn fused_row_composite_is_the_traced_softmax() {
                 op: RedOp::Max,
                 input: local(0),
             },
-            pointwise(FusedOp::Binary(BinOp::Sub), vec![local(0), local(1)]),
-            pointwise(FusedOp::Unary(UnOp::Exp), vec![local(2)]),
+            pointwise(
+                FusedOp::Binary(ElementwiseBinOp::Sub),
+                vec![local(0), local(1)],
+            ),
+            pointwise(FusedOp::Unary(ElementwiseUnOp::Exp), vec![local(2)]),
             RowStep::Reduce {
                 op: RedOp::Sum,
                 input: local(3),
             },
-            pointwise(FusedOp::Binary(BinOp::Div), vec![local(3), local(4)]),
+            pointwise(
+                FusedOp::Binary(ElementwiseBinOp::Div),
+                vec![local(3), local(4)],
+            ),
         ],
         output: LocalId::new(5),
         side_outputs: Vec::new(),
@@ -627,7 +660,7 @@ fn an_error_inside_a_decomposition_names_the_composite_equation() {
     let region = FusedRegion {
         n_inputs: 2,
         steps: vec![FusedStep {
-            op: FusedOp::Binary(BinOp::RemU),
+            op: FusedOp::Binary(ElementwiseBinOp::RemU),
             inputs: vec![
                 FusedOperand::Local(LocalId::new(0)),
                 FusedOperand::Local(LocalId::new(1)),
@@ -669,7 +702,7 @@ fn widened(tensor: &HostTensor) -> Vec<f32> {
 }
 
 /// A `[1, 1]` epilogue region `head <op> leaf`, one step.
-fn one_step_region(op: BinOp) -> FusedRegion {
+fn one_step_region(op: ElementwiseBinOp) -> FusedRegion {
     FusedRegion {
         n_inputs: 2,
         steps: vec![FusedStep {
@@ -715,12 +748,12 @@ fn a_narrow_head_rounds_before_its_residual_in_the_composite_and_the_chain() {
             head: ContractionHead::MatMul {
                 precision: poot_graph_ir::OperandPrecision::Exact,
             },
-            region: one_step_region(BinOp::Add),
+            region: one_step_region(ElementwiseBinOp::Add),
         };
         let composite = evaluate(&one_equation(op, &inputs)).unwrap();
         let chain = evaluate(&graph_over(&inputs, |b, t| {
             let head = b.matmul(t[0], t[1]).unwrap();
-            b.binary(BinOp::Add, head, t[2]).unwrap()
+            b.binary(ElementwiseBinOp::Add, head, t[2]).unwrap()
         }))
         .unwrap();
         assert_eq!(
@@ -754,11 +787,11 @@ fn every_step_of_a_narrow_epilogue_rounds_through_the_head_dtype() {
         n_inputs: 2,
         steps: vec![
             FusedStep {
-                op: FusedOp::Binary(BinOp::Add),
+                op: FusedOp::Binary(ElementwiseBinOp::Add),
                 inputs: vec![local(0), local(1)],
             },
             FusedStep {
-                op: FusedOp::Binary(BinOp::Add),
+                op: FusedOp::Binary(ElementwiseBinOp::Add),
                 inputs: vec![local(2), local(1)],
             },
         ],

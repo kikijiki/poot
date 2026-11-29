@@ -7,7 +7,9 @@
 //! reads its operands as its attribute says.
 
 use poot_graph_ir::op::{ContractionHead, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId};
-use poot_graph_ir::{AttentionAttrs, BinOp, FragmentDtype, OpKind, OperandPrecision, ops};
+use poot_graph_ir::{
+    AttentionAttrs, ElementwiseBinOp, FragmentDtype, OpKind, OperandPrecision, ops,
+};
 use poot_tensor::{DType, HostTensor};
 
 use super::composites::{data, evaluate, graph_over, one_equation};
@@ -292,7 +294,7 @@ fn a_contraction_epilogue_reads_its_head_operands_as_declared() {
     let region = FusedRegion {
         n_inputs: 2,
         steps: vec![FusedStep {
-            op: FusedOp::Binary(BinOp::Add),
+            op: FusedOp::Binary(ElementwiseBinOp::Add),
             inputs: vec![
                 FusedOperand::Local(LocalId::new(0)),
                 FusedOperand::Local(LocalId::new(1)),
@@ -314,7 +316,7 @@ fn a_contraction_epilogue_reads_its_head_operands_as_declared() {
             &[x.clone(), w.clone(), bias.clone()],
             |b, t| {
                 let head = b.matmul_as(t[0], t[1], precision).unwrap();
-                b.binary(BinOp::Add, head, t[2]).unwrap()
+                b.binary(ElementwiseBinOp::Add, head, t[2]).unwrap()
             },
         ))
         .unwrap();
@@ -370,21 +372,25 @@ fn attention_rounds_its_operands_as_declared() {
         let kt = b.transpose(k, vec![0, 1, 3, 2]).unwrap();
         let scores = b.matmul_as(t[0], kt, F16).unwrap();
         let scores = b
-            .binary_scalar(BinOp::Mul, scores, poot_graph_ir::Scalar::F32(scale))
+            .binary_scalar(
+                ElementwiseBinOp::Mul,
+                scores,
+                poot_graph_ir::Scalar::F32(scale),
+            )
             .unwrap();
-        let scores = b.binary(BinOp::Add, scores, t[3]).unwrap();
+        let scores = b.binary(ElementwiseBinOp::Add, scores, t[3]).unwrap();
         let last = 3;
         let m = b
             .reduce(poot_graph_ir::RedOp::Max, scores, last, true)
             .unwrap();
         let e = b
             .unary(
-                poot_graph_ir::UnOp::Exp,
-                b.binary(BinOp::Sub, scores, m).unwrap(),
+                poot_graph_ir::ElementwiseUnOp::Exp,
+                b.binary(ElementwiseBinOp::Sub, scores, m).unwrap(),
             )
             .unwrap();
         let denom = b.reduce(poot_graph_ir::RedOp::Sum, e, last, true).unwrap();
-        let p = b.binary(BinOp::Div, e, denom).unwrap();
+        let p = b.binary(ElementwiseBinOp::Div, e, denom).unwrap();
         b.matmul_as(p, v, F16).unwrap()
     }))
     .unwrap();

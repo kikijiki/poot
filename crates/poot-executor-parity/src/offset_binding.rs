@@ -6,7 +6,7 @@
 //! exactly when the device read `a` from its offset (read from the base, it compares word `i` with word `i + 64`).
 //! The caller compiles and loads the kernel for its own backend.
 
-use poot_executor::{Arg, Device, Dispatch, LaunchKind};
+use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
 
@@ -36,7 +36,7 @@ fn dispatch<D: Device>(
     out: &D::Buffer,
 ) -> Result<(), D::Error> {
     device.begin()?;
-    device.dispatch(Dispatch {
+    device.dispatch(DeviceDispatch {
         kernel,
         inputs: &[
             Arg {

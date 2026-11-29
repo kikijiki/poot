@@ -179,9 +179,10 @@ fn submit_stops_forwarding_when_client_disconnects() {
         forwarded, 2,
         "submit stops forwarding once the client is gone"
     );
-    assert_eq!(
-        result.expect_err("client cancellation cannot be terminal success"),
-        GenerationError::ClientCancelled
+    let error = result.expect_err("client cancellation cannot be terminal success");
+    assert!(
+        matches!(error, GenerationError::ClientCancelled),
+        "{error:?}"
     );
 }
 

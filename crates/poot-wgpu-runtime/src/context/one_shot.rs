@@ -1,14 +1,14 @@
 //! Test support (ADR-0113): one dispatch outside an executor, for the kernel-level tests of this crate,
 //! `poot-kernelgen` and `pootc`. Both entry points are a one-dispatch recording on the executor's own path
-//! ([`Context::build_cached_dispatch`] then [`Context::submit_cached`]), so a kernel test runs the pipeline,
+//! ([`WgpuContext::build_cached_dispatch`] then [`WgpuContext::submit_cached`]), so a kernel test runs the pipeline,
 //! bind-group, length-buffer and error-word code a served step runs.
 
-use crate::{Binding, Context, DeviceBuffer, RuntimeError};
+use crate::{WgpuBuffer, WgpuContext, WgpuError, WgpuKernelArg};
 use poot_codegen::CompiledKernel;
 use poot_runtime_common::BufferRole;
 use poot_target::{BufferStorage, ElementKind, LogicalDType};
 
-/// A host kernel buffer of [`Context::dispatch`] (test support): raw bytes + native element kind (for the length buffer and the schema check, card
+/// A host kernel buffer of [`WgpuContext::dispatch`] (test support): raw bytes + native element kind (for the length buffer and the schema check, card
 /// 608) + whether the kernel writes it (writable buffers are read back into its bytes after dispatch).
 ///
 /// `bytes` and the element count are private, with no setter for either (card 608, SC-004): the only way
@@ -101,37 +101,37 @@ impl KernelBuffer {
     }
 }
 
-/// `buffer::check_device_args` for the host-buffer [`Context::dispatch`], whose `buffers` are already in
+/// `buffer::check_device_args` for the host-buffer [`WgpuContext::dispatch`], whose `buffers` are already in
 /// binding order (inputs then the single output).
 fn check_kernel_buffer_args(
     kernel: &CompiledKernel,
     buffers: &[KernelBuffer],
-) -> Result<(), RuntimeError> {
+) -> Result<(), WgpuError> {
     let elements: Vec<ElementKind> = buffers.iter().map(KernelBuffer::element).collect();
     poot_codegen::check_element_schema(kernel.args(), &elements)?;
     Ok(())
 }
 
-impl Context {
+impl WgpuContext {
     /// Record `kernel` over the whole of `ins` and `out` and submit it once, without a host sync: a kernel
     /// assert it fires is raised at the next call that already syncs with the device. `key` names the cached
     /// pipeline.
     ///
     /// # Errors
     ///
-    /// Whatever [`Context::build_cached_dispatch`] refuses, or the submission fails with.
+    /// Whatever [`WgpuContext::build_cached_dispatch`] refuses, or the submission fails with.
     pub fn submit_once(
         &self,
         key: &str,
         kernel: &CompiledKernel,
         wg: [u32; 3],
         threads: [u32; 3],
-        ins: &[&DeviceBuffer],
-        out: &DeviceBuffer,
-    ) -> Result<(), RuntimeError> {
-        let ins: Vec<Binding<'_>> = ins
+        ins: &[&WgpuBuffer],
+        out: &WgpuBuffer,
+    ) -> Result<(), WgpuError> {
+        let ins: Vec<WgpuKernelArg<'_>> = ins
             .iter()
-            .map(|&buffer| Binding::at_base(buffer, buffer.elem_count()))
+            .map(|&buffer| WgpuKernelArg::at_base(buffer, buffer.elem_count()))
             .collect();
         let recorded = self.build_cached_dispatch(
             key,
@@ -140,7 +140,7 @@ impl Context {
             wg,
             threads,
             &ins,
-            Binding::at_base(out, out.elem_count()),
+            WgpuKernelArg::at_base(out, out.elem_count()),
         )?;
         self.submit_cached(&[&recorded])?;
         Ok(())
@@ -148,7 +148,7 @@ impl Context {
 
     /// Run `kernel` once over host buffers, in binding order: upload every buffer, submit one recording,
     /// wait, and read each writable buffer back into its bytes. A kernel assert that fired is
-    /// [`RuntimeError::KernelAssertFailed`] naming `label`.
+    /// [`WgpuError::KernelAssertFailed`] naming `label`.
     ///
     /// # Errors
     ///
@@ -161,7 +161,7 @@ impl Context {
         wg: [u32; 3],
         threads: [u32; 3],
         buffers: &mut [KernelBuffer],
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(), WgpuError> {
         check_kernel_buffer_args(kernel, buffers)?;
         let device_buffers = buffers
             .iter()
@@ -179,11 +179,11 @@ impl Context {
                 self.record_upload_transfer(host.bytes().len());
                 Ok(buffer)
             })
-            .collect::<Result<Vec<_>, RuntimeError>>()?;
+            .collect::<Result<Vec<_>, WgpuError>>()?;
         let (out, ins) = device_buffers
             .split_last()
             .expect("the schema check admitted the kernel's output buffer");
-        let ins: Vec<&DeviceBuffer> = ins.iter().collect();
+        let ins: Vec<&WgpuBuffer> = ins.iter().collect();
         self.submit_once(label, kernel, wg, threads, &ins, out)?;
         self.flush_faults_and_wait()?;
         for (host, device) in buffers.iter_mut().zip(&device_buffers) {
@@ -261,15 +261,15 @@ mod kernel_buffer_tests {
 /// widened value can share with a buffer of a different logical meaning; see
 /// [`poot_target::BufferStorage`]). A caller that legitimately changes what a reused buffer holds (e.g.
 /// a slot cache hit whose lane flips between two uploads of one buffer) retags it first via
-/// [`DeviceBuffer::with_storage`], so the check here only ever catches a genuine mismatch.
+/// [`WgpuBuffer::with_storage`], so the check here only ever catches a genuine mismatch.
 pub(super) fn checked_storage(
     op: &'static str,
-    buf: &DeviceBuffer,
+    buf: &WgpuBuffer,
     expected: BufferStorage,
-) -> Result<(), RuntimeError> {
+) -> Result<(), WgpuError> {
     let actual = buf.storage();
     if actual != expected {
-        return Err(RuntimeError::RepresentationMismatch {
+        return Err(WgpuError::RepresentationMismatch {
             op,
             expected,
             actual,
@@ -278,17 +278,17 @@ pub(super) fn checked_storage(
     Ok(())
 }
 
-impl Context {
+impl WgpuContext {
     /// Overwrite an existing device buffer's contents in place: no new `wgpu::Buffer`, just a queued
     /// `write_buffer` (ordered before any command buffer submitted afterward on this queue). `buf` must
     /// have been created with `COPY_DST` (see `upload_u32_writable`); writing into a plain
-    /// [`Context::upload_f32`] buffer panics in wgpu validation. `data.len()` must equal `buf.elem_count`
+    /// [`WgpuContext::upload_f32`] buffer panics in wgpu validation. `data.len()` must equal `buf.elem_count`
     /// (the caller size-guards this; see `bind_resident`'s per-slot-kind numel check).
     ///
     /// A release check on `buf`'s storage (card 527, R471-009): a caller that legitimately changes what
     /// a reused buffer holds (a slot cache hit whose lane flips) retags it first with
-    /// [`DeviceBuffer::with_storage`], so this only ever refuses a genuine mismatch.
-    pub fn write_f32(&self, buf: &DeviceBuffer, data: &[f32]) -> Result<(), RuntimeError> {
+    /// [`WgpuBuffer::with_storage`], so this only ever refuses a genuine mismatch.
+    pub fn write_f32(&self, buf: &WgpuBuffer, data: &[f32]) -> Result<(), WgpuError> {
         checked_storage("write_f32", buf, BufferStorage::f32())?;
         debug_assert_eq!(
             buf.elem_count,

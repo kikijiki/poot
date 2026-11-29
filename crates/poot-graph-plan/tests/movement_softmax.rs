@@ -6,7 +6,7 @@
 
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::builder::Builder;
-use poot_graph_ir::op::{BinOp, UnOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp};
 use poot_graph_ir::types::TensorType;
 use poot_graph_plan::{collapse_reshape_chains, cse, fuse};
 use poot_tensor::HostTensor;
@@ -42,14 +42,14 @@ fn reshape_collapse_is_value_identical() {
             vec![4, 6],
         )
         .unwrap();
-    let scaled = b.binary(BinOp::Mul, r, r).unwrap(); // [4,6], pointwise over the reshaped layout
+    let scaled = b.binary(ElementwiseBinOp::Mul, r, r).unwrap(); // [4,6], pointwise over the reshaped layout
     // a separate decode-attention-style run: reshape -> no-op transpose -> reshape.
     let y = b.constant("y", TensorType::f32(vec![1, 1, 24])).unwrap();
     let yt = b
         .transpose(b.reshape(y, vec![1, 1, 4, 6]).unwrap(), vec![0, 2, 1, 3])
         .unwrap(); // no-op at seq 1
     let yr = b.reshape(yt, vec![4, 6]).unwrap();
-    let out = b.binary(BinOp::Add, scaled, yr).unwrap();
+    let out = b.binary(ElementwiseBinOp::Add, scaled, yr).unwrap();
     let g = b.finish(out).unwrap();
 
     let inputs = {
@@ -187,7 +187,7 @@ fn fused_equals_unfused_over_random_movement_graphs() {
         for _ in 0..5 + rng.below(8) as usize {
             let (v, vs) = pool[rng.below(pool.len() as u64) as usize].clone();
             let (nv, ns): (Traced, Vec<usize>) = match rng.below(7) {
-                0 => (b.unary(UnOp::Neg, v).unwrap(), vs.clone()),
+                0 => (b.unary(ElementwiseUnOp::Neg, v).unwrap(), vs.clone()),
                 1 => {
                     // pointwise binary with a same-shape pool partner (else with itself) - fusion fodder.
                     let partner = pool
@@ -195,7 +195,11 @@ fn fused_equals_unfused_over_random_movement_graphs() {
                         .find(|(_, s)| *s == vs)
                         .map(|(t, _)| *t)
                         .unwrap_or(v);
-                    let op = [BinOp::Add, BinOp::Sub, BinOp::Mul][rng.below(3) as usize];
+                    let op = [
+                        ElementwiseBinOp::Add,
+                        ElementwiseBinOp::Sub,
+                        ElementwiseBinOp::Mul,
+                    ][rng.below(3) as usize];
                     (b.binary(op, v, partner).unwrap(), vs.clone())
                 }
                 2 => {
@@ -214,7 +218,7 @@ fn fused_equals_unfused_over_random_movement_graphs() {
                         ns[ax] = 2 + rng.below(2) as usize;
                         (b.broadcast(v, ns.clone()).unwrap(), ns)
                     } else {
-                        (b.unary(UnOp::Neg, v).unwrap(), vs.clone())
+                        (b.unary(ElementwiseUnOp::Neg, v).unwrap(), vs.clone())
                     }
                 }
                 5 => {
@@ -304,9 +308,9 @@ fn fused_multi_axis_broadcast_leaf_matches_unfused() {
         let bc = b.broadcast(leaf, vec![m, n, k]).unwrap();
         let other = b.constant("other", TensorType::f32(vec![m, n, k])).unwrap();
         // a short pointwise chain on top so `fuse` has something to merge the broadcast read into.
-        let sum = b.binary(BinOp::Add, bc, other).unwrap();
-        let out = b.unary(UnOp::Neg, sum).unwrap();
-        let out = b.binary(BinOp::Mul, out, other).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, bc, other).unwrap();
+        let out = b.unary(ElementwiseUnOp::Neg, sum).unwrap();
+        let out = b.binary(ElementwiseBinOp::Mul, out, other).unwrap();
         let g = b.finish(out).unwrap();
 
         let mut inputs = HashMap::new();
@@ -375,8 +379,8 @@ fn fused_pointwise_over_empty_tensor_edges() {
         let b = Builder::for_tests();
         let x = b.constant("x", TensorType::f32(shape.clone())).unwrap();
         let y = b.constant("y", TensorType::f32(shape.clone())).unwrap();
-        let sum = b.binary(BinOp::Add, x, y).unwrap();
-        let neg = b.unary(UnOp::Neg, sum).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+        let neg = b.unary(ElementwiseUnOp::Neg, sum).unwrap();
         // a movement op (reshape to the same numel, still 0) on top, so the fused region carries a zero-size value through a
         // shape change.
         let reshaped = b.reshape(neg, shape.clone()).unwrap();

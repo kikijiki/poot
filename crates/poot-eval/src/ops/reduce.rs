@@ -62,7 +62,7 @@ pub(crate) fn reduce(
 mod tests {
     use super::*;
 
-    /// `RedOp::Max` has `BinOp::Max`'s rule: NaN elements are skipped, and a row of only NaN is the identity, negative infinity.
+    /// `RedOp::Max` has `ElementwiseBinOp::Max`'s rule: NaN elements are skipped, and a row of only NaN is the identity, negative infinity.
     ///
     /// Mutation: use a propagating max in `max_number`; the first row comes back NaN and this goes red on
     /// `a NaN element must be skipped`.
