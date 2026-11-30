@@ -5,7 +5,7 @@
 //! as an ordinary external dependency, which has no such cycle.
 
 use poot_codegen::emit_llvm_ir;
-use poot_codegen::{CodegenError, CodegenTarget, EmitError, artifact_path, compile};
+use poot_codegen::{CodegenError, CodegenTarget, EmitError, EmitRefusal, artifact_path, compile};
 use poot_kernel_ir::fixtures;
 use poot_kernel_ir::test_support::{
     e4m3fn_encode_kernel, gemv_loop_kernel, vadd_loop_kernel, wmma_tile,
@@ -646,12 +646,12 @@ fn wmma_unsupported_amd_family_is_typed_error() {
         let target = CodegenTarget::AmdGcn(AmdArch::new(gfx, 64));
         let err = emit_llvm_ir(&body, target)
             .expect_err(&format!("WMMA on {gfx} must be a typed error, not IR"));
-        let EmitError::Unsupported(msg) = err else {
-            panic!("expected EmitError::Unsupported, got {err:?}")
-        };
         assert!(
-            msg.contains("unsupported") && msg.contains(gfx),
-            "error must name the unsupported target {gfx}: {msg}"
+            matches!(
+                &err,
+                EmitError::Unsupported(EmitRefusal::AmdMatrixUnit { arch }) if arch.mcpu() == gfx
+            ),
+            "the refusal must name the unsupported target {gfx}: {err:?}"
         );
     }
 }
@@ -708,12 +708,12 @@ fn wmma_dtype_target_mismatch_is_typed_error() {
     );
     let err = emit_llvm_ir(&bf16_body, CodegenTarget::SpirvVulkan)
         .expect_err("Bf16 fragments on SpirvVulkan must be a typed error");
-    let EmitError::Unsupported(msg) = err else {
-        panic!("expected EmitError::Unsupported, got {err:?}")
-    };
     assert!(
-        msg.to_lowercase().contains("bf16"),
-        "error must name the bf16 mismatch: {msg}"
+        matches!(
+            err,
+            EmitError::Unsupported(EmitRefusal::Bf16OnSpirv | EmitRefusal::Bf16FragmentOnSpirv)
+        ),
+        "the refusal must be the bf16 one: {err:?}"
     );
 }
 
@@ -779,12 +779,16 @@ fn wmma_dtype_tile_mismatch_is_typed_error() {
     let body = Body::new("wmma_dtype_tile_mismatch", 1, locals, vec![block]);
     let err = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151()))
         .expect_err("a dtype/tile-element mismatch must be a typed error");
-    let EmitError::Unsupported(msg) = err else {
-        panic!("expected EmitError::Unsupported, got {err:?}")
-    };
     assert!(
-        msg.contains("F16") && msg.contains("BF16"),
-        "error must name both the declared dtype and the tile's element type: {msg}"
+        matches!(
+            err,
+            EmitError::Unsupported(EmitRefusal::FragmentElement {
+                dtype: WmmaDtype::F16,
+                element: Ty::BF16,
+                expected: Ty::F16,
+            })
+        ),
+        "the refusal must hold the declared dtype and the tile's element type: {err:?}"
     );
 }
 

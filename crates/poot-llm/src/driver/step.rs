@@ -246,6 +246,15 @@ impl RowPlan {
     }
 }
 
+/// Whether one device step of a `role` entry over `plans` decodes a batch: the served model's step, with two
+/// or more rows that feed decode tokens and pick. A draft model's or the MTP layer's step only proposes
+/// tokens, so it counts for nothing however many rows it holds. A prefill piece is not a decode, and a row
+/// that only catches up its state picks nothing.
+fn decodes_a_batch(role: ModelRole, plans: &[RowPlan]) -> bool {
+    let decoding = plans.iter().filter(|plan| !plan.prefill && plan.picks > 0);
+    role == ModelRole::Target && decoding.count() >= 2
+}
+
 /// A live row of an executed entry: its sequence, and the sampler a suffix input or host pick reads.
 pub(super) struct Lane<'a> {
     pub(super) seq: SeqId,
@@ -994,6 +1003,9 @@ impl Driver<Serving> {
             self.runtime
                 .executor
                 .step_chain(entries[0].exe, &steps, &feed, &mut NoSync)?;
+        if decodes_a_batch(key.role, plans) {
+            self.stats.batched_decode_steps += depth as u64;
+        }
         let mut picked = vec![Vec::with_capacity(depth); lanes.len()];
         for step in 0..depth {
             let bytes = outputs.read(step)?;
@@ -1212,7 +1224,7 @@ impl Driver<Serving> {
         if plans.iter().all(|plan| plan.picks == 0) {
             return Ok(Readback::Tokens(vec![Vec::new(); lanes.len()]));
         }
-        match key.head {
+        let readback = match key.head {
             EntrySuffix::Sample(spec) => {
                 let bytes = outputs.read()?;
                 let mut picked = Vec::with_capacity(lanes.len());
@@ -1234,20 +1246,22 @@ impl Driver<Serving> {
                 }
                 drop(outputs);
                 self.settle_history(key.head, lanes, plans);
-                Ok(Readback::Tokens(picked))
+                Readback::Tokens(picked)
             }
             EntrySuffix::Logits => {
                 let rows = host_sample::read_logits(&mut outputs)?;
                 drop(outputs);
                 self.settle_history(key.head, lanes, plans);
                 let vocab = rows.len() / (entry_rows * positions);
-                Ok(Readback::Logits {
+                Readback::Logits {
                     rows,
                     vocab,
                     positions,
-                })
+                }
             }
-        }
+        };
+        self.stats.batched_decode_steps += u64::from(decodes_a_batch(key.role, plans));
+        Ok(readback)
     }
 
     /// Bind the sampling suffix's per-step inputs of `spec` into `columns`. The draw: one row each of seed,

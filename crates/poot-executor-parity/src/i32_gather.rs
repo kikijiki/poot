@@ -8,30 +8,38 @@ use poot_executor::Executor;
 use poot_graph_ir::Storage;
 use poot_graph_plan::Target;
 
-use crate::{ConstFixture, run_once};
+use crate::{ConstFixture, ParityError, RowCheck, run_once};
 
 fn run_case(
     exec: &mut dyn Executor,
     target: Target,
     case: &GatherCase,
-) -> Result<poot_tensor::HostTensor, String> {
+) -> Result<poot_tensor::HostTensor, ParityError> {
     let mut consts = Vec::new();
     let mut slots = Vec::new();
     for (id, tensor) in case.inputs(&case.graph) {
         let meta = case.graph.meta(id);
         match meta.storage {
             Storage::Const => {
-                let name = meta.name().ok_or("a const without a name")?.into_owned();
+                let name = meta
+                    .name()
+                    .ok_or_else(|| RowCheck::UnnamedConst.at(format!("input v{id}")))?
+                    .into_owned();
                 consts.push(ConstFixture {
                     name: Box::leak(name.into_boxed_str()),
                     tensor,
                 });
             }
             Storage::Slot(_) => slots.push(StepFixture {
-                key: meta.slot_key().ok_or("a slot without a key")?.clone(),
+                key: meta
+                    .slot_key()
+                    .ok_or_else(|| RowCheck::UnkeyedSlot.at(format!("input v{id}")))?
+                    .clone(),
                 tensor,
             }),
-            ref other => return Err(format!("unexpected input v{id}: {other:?}")),
+            other => {
+                return Err(RowCheck::UnexpectedInput { storage: other }.at(format!("input v{id}")));
+            }
         }
     }
     run_once(exec, target, &case.graph, &consts, &slots)

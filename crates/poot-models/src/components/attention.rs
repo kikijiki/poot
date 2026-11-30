@@ -454,9 +454,9 @@ fn first_positions(b: &Builder, step: &Step) -> Result<Vec<Traced>, TraceError> 
 
 /// What a cache stores per row: `kv_heads` heads of `head_dim` elements at the step's capacity.
 #[derive(Clone, Copy, Debug)]
-struct CacheDims {
-    kv_heads: usize,
-    head_dim: usize,
+pub(crate) struct CacheDims {
+    pub(crate) kv_heads: usize,
+    pub(crate) head_dim: usize,
 }
 
 /// The contiguous layout: row `r` writes its `tokens` new positions at its own first position
@@ -550,35 +550,12 @@ pub(crate) fn first_writes(b: &Builder, step: &Step) -> Result<Vec<Traced>, Trac
 /// A user's explicit dtype still overrides it.
 pub(crate) const CONTRACTION_READ_KV: KvDtype = KvDtype::F32;
 
-/// The step's cache `name` of `layer` (`[rows, hkv, capacity, d]` contiguous, or one
-/// `[pool_slots, hkv, d]` pool under a paged layout) with the new `[rows, hkv, tokens, d]` values
-/// written into it and carried to the next step; returns the `[rows, hkv, capacity, d]` cache
-/// attention reads, in logical order. A pool and a private cache are different buffers, so they
-/// carry different names: one executable can hold both without a schema clash.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a model-builder helper: the builder, step and layer coordinates and the module's tensors are distinct graph values; called once per layer from one place"
-)]
+/// The step's cache `name` of `layer` (`[rows, kv_heads, capacity, head_dim]` contiguous, or one
+/// `[pool_slots, kv_heads, head_dim]` pool under a paged layout) with the new
+/// `[rows, kv_heads, tokens, head_dim]` values written into it and carried to the next step; returns the
+/// `[rows, kv_heads, capacity, head_dim]` cache attention reads, in logical order. A pool and a private cache are
+/// different buffers, so they carry different names: one executable can hold both without a schema clash.
 pub(crate) fn carried_cache(
-    b: &Builder,
-    step: &Step,
-    write_at: &[Traced],
-    layer: usize,
-    name: &str,
-    new: Traced,
-    hkv: usize,
-    d: usize,
-) -> Result<Traced, TraceError> {
-    let dims = CacheDims {
-        kv_heads: hkv,
-        head_dim: d,
-    };
-    carried(b, step, write_at, layer, name, new, dims)
-}
-
-/// One cache of `dims`: the body of [`carried_cache`] and of attention's own key and value caches, declared
-/// at the step's capacity and returned `[rows, kv_heads, capacity, head_dim]`.
-fn carried(
     b: &Builder,
     step: &Step,
     write_at: &[Traced],
@@ -677,11 +654,16 @@ fn attention_with(
         kv_heads: hkv,
         head_dim: d,
     };
-    let k_cache = carried(b, step, &write_at, layer, "k", k, dims)?;
-    let v_cache = carried(b, step, &write_at, layer, "v", v, dims)?;
+    let k_cache = carried_cache(b, step, &write_at, layer, "k", k, dims)?;
+    let v_cache = carried_cache(b, step, &write_at, layer, "v", v, dims)?;
+    let operands = ScoreOperands {
+        query: q,
+        keys: k_cache,
+        values: v_cache,
+    };
     let out = match select {
-        Some(select) => score_selected(b, step, q, k_cache, v_cache, w, p, select)?,
-        None => score_masked(b, step, q, k_cache, v_cache, w, p)?,
+        Some(select) => score_selected(b, step, operands, w, p, select)?,
+        None => score_masked(b, step, operands, w, p)?,
     };
     finish(b, out, gate, w, rows, t, p.heads * d)
 }
@@ -778,38 +760,47 @@ fn project(
     Ok(Projected { q, k, v, gate })
 }
 
+/// What a score step reads: the heads-first query and the key and value caches.
+#[derive(Clone, Copy)]
+struct ScoreOperands {
+    query: Traced,
+    keys: Traced,
+    values: Traced,
+}
+
 /// The score step over a block selection: only the selected blocks' keys and the query's own unfinished
 /// block are read: no mask over the capacity, and the stored positions past it are never visited.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the score step reads the whole attention's inputs"
-)]
 fn score_selected(
     b: &Builder,
     step: &Step,
-    q: Traced,
-    k_cache: Traced,
-    v_cache: Traced,
+    operands: ScoreOperands,
     w: &AttentionWeights,
     p: &AttentionParams,
     select: BlockSelector<'_>,
 ) -> Result<Traced, TraceError> {
+    let ScoreOperands {
+        query: q,
+        keys: k_cache,
+        values: v_cache,
+    } = operands;
     if w.sinks.is_some() || p.alibi || p.window.is_some() {
         return Err(WiringError::SelectionWithBiasedScores.into());
     }
     let BlockSelection { ids, ratio } = select(b)?;
     Ok(ops::selected_attention(
         b,
-        q,
-        k_cache,
-        v_cache,
-        ids,
-        step.pos(),
-        p.heads / p.kv_heads,
-        p.scale,
-        p.softcap,
-        ratio,
-        poot_graph_ir::OperandPrecision::Exact,
+        ops::BlockSelectedAttention {
+            q,
+            k: k_cache,
+            v: v_cache,
+            ids,
+            pos: step.pos(),
+            n_rep: p.heads / p.kv_heads,
+            scale: p.scale,
+            softcap: p.softcap,
+            ratio,
+            precision: poot_graph_ir::OperandPrecision::Exact,
+        },
     )?)
 }
 
@@ -817,12 +808,15 @@ fn score_selected(
 fn score_masked(
     b: &Builder,
     step: &Step,
-    q: Traced,
-    k_cache: Traced,
-    v_cache: Traced,
+    operands: ScoreOperands,
     w: &AttentionWeights,
     p: &AttentionParams,
 ) -> Result<Traced, TraceError> {
+    let ScoreOperands {
+        query: q,
+        keys: k_cache,
+        values: v_cache,
+    } = operands;
     let shape = step.shape();
     let (rows, t, cap) = (shape.rows.get(), shape.tokens.get(), shape.capacity.get());
     let (hq, hkv) = (p.heads, p.kv_heads);

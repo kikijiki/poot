@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    CodegenTarget, EmitError, Emitter, Local, Operand, Place, ProjectionElem, Rvalue, Statement,
-    Ty, align_of, const_ty, fmt_const,
+    CodegenTarget, EmitError, EmitRefusal, Emitter, Local, Operand, Place, PlaceAccess,
+    ProjectionElem, Rvalue, Statement, Ty, align_of, const_ty, fmt_const,
 };
 
 impl<'a> Emitter<'a> {
@@ -12,7 +12,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         if !self.is_param(slice) {
-            return Err(EmitError::Unsupported("Len of a non-param".into()));
+            return Err(EmitRefusal::LenOfNonParam.into());
         }
         match self.target {
             // A narrowed body truncates the ABI's i64 length to its i32 `usize`: the planner proved it fits.
@@ -148,9 +148,11 @@ impl<'a> Emitter<'a> {
             let idx_local = match place.projection.as_slice() {
                 [ProjectionElem::Index(i)] => *i,
                 other => {
-                    return Err(EmitError::Unsupported(format!(
-                        "array projection {other:?}"
-                    )));
+                    return Err(EmitRefusal::Projection {
+                        access: PlaceAccess::PrivateArray,
+                        projection: other.to_vec(),
+                    }
+                    .into());
                 }
             };
             let elem_llty = self.scalar_llty(&elem)?;
@@ -184,7 +186,13 @@ impl<'a> Emitter<'a> {
         // projection must be [Deref, Index(idx)].
         let idx_local = match place.projection.as_slice() {
             [ProjectionElem::Deref, ProjectionElem::Index(i)] => *i,
-            other => return Err(EmitError::Unsupported(format!("projection {other:?}"))),
+            other => {
+                return Err(EmitRefusal::Projection {
+                    access: PlaceAccess::SliceElement,
+                    projection: other.to_vec(),
+                }
+                .into());
+            }
         };
         let elem = self.slice_elem(place.local)?;
         let elem_llty = self.scalar_llty(&elem)?;
@@ -303,9 +311,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         let Ty::Vec { elem, lanes } = dest_ty else {
-            return Err(EmitError::Unsupported(
-                "VectorLoad requires a Ty::Vec destination local".into(),
-            ));
+            return Err(EmitRefusal::VectorDestination { op: "VectorLoad" }.into());
         };
         let vec_llty = self.scalar_llty(dest_ty)?;
         let v = self.fresh();
@@ -414,8 +420,10 @@ impl<'a> Emitter<'a> {
 fn vector_index_local(place: &Place) -> Result<Local, EmitError> {
     match place.projection.as_slice() {
         [ProjectionElem::Deref, ProjectionElem::Index(i)] => Ok(*i),
-        other => Err(EmitError::Unsupported(format!(
-            "vector projection {other:?}"
-        ))),
+        other => Err(EmitRefusal::Projection {
+            access: PlaceAccess::Vector,
+            projection: other.to_vec(),
+        }
+        .into()),
     }
 }

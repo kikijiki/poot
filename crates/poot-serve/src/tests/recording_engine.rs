@@ -187,9 +187,10 @@ impl RecordingEngine {
 
     fn check_detokenizable(&self, tokens: &[u32]) -> Result<(), TextError> {
         match self.undetokenizable {
-            Some(bad) if tokens.contains(&bad) => {
-                Err(TextError::Msg(format!("token {bad} has no text")))
-            }
+            Some(bad) if tokens.contains(&bad) => Err(TextError::Tokenizer {
+                op: poot_text::TokenizerOp::Decode,
+                source: format!("token {bad} has no text").into(),
+            }),
             _ => Ok(()),
         }
     }
@@ -409,7 +410,9 @@ impl ServeEngine for RecordingEngine {
                     .adapters
                     .iter()
                     .position(|loaded| *loaded == name)
-                    .ok_or_else(|| AdminError::NotFound(name.clone()))?;
+                    .ok_or_else(|| AdminError::NotFound {
+                        adapter: name.clone(),
+                    })?;
                 self.adapters.remove(position);
                 Ok(AdminReply::Unloaded(info(position, &name)))
             }

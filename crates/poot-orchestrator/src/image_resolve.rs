@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
-use crate::cuda::CudaVersion;
+use crate::cuda::{CudaVersion, CudaVersionError};
 
 /// Accept headers so a multi-arch tag returns the index/list manifest (digest = index).
 pub(crate) const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
@@ -42,13 +42,31 @@ pub(crate) trait ImageLabels {
 pub(crate) fn image_min_cuda(
     resolver: &dyn ImageLabels,
     image: &str,
-) -> Result<Option<CudaVersion>, String> {
-    let labels = resolver.labels(image).map_err(|e| e.to_string())?;
-    labels
+) -> Result<Option<CudaVersion>, MinCudaError> {
+    resolver
+        .labels(image)?
         .get(MIN_CUDA_LABEL)
         .map(|text| text.parse::<CudaVersion>())
         .transpose()
-        .map_err(|e| format!("label {MIN_CUDA_LABEL} of {image}: {e}"))
+        .map_err(|source| MinCudaError::Label {
+            image: image.to_owned(),
+            source,
+        })
+}
+
+/// Why an image's host CUDA floor could not be read.
+#[derive(Debug, Error)]
+pub(crate) enum MinCudaError {
+    /// The registry did not give the image's labels.
+    #[error(transparent)]
+    Labels(#[from] ImageResolveError),
+    /// The label holds something that is no version.
+    #[error("label {MIN_CUDA_LABEL} of {image}: {source}")]
+    Label {
+        image: String,
+        #[source]
+        source: CudaVersionError,
+    },
 }
 
 /// The digest of the linux/amd64 manifest of an OCI index or Docker manifest list; `None` when `index` is a plain
@@ -540,16 +558,22 @@ mod tests {
     fn an_image_label_gives_the_floor_and_no_label_gives_none() {
         let floor = image_min_cuda(&labelled(&[(MIN_CUDA_LABEL, "13.0")]), "img").unwrap();
         assert_eq!(floor, Some("13.0".parse().unwrap()));
-        assert_eq!(
+        assert!(matches!(
             image_min_cuda(&labelled(&[("other", "x")]), "img"),
             Ok(None)
-        );
-        assert!(image_min_cuda(&labelled(&[(MIN_CUDA_LABEL, "thirteen")]), "img").is_err());
+        ));
+        assert!(matches!(
+            image_min_cuda(&labelled(&[(MIN_CUDA_LABEL, "thirteen")]), "img"),
+            Err(MinCudaError::Label { source, .. }) if source.text == "thirteen"
+        ));
         let down = FakeLabels(Err(ImageResolveError::Http {
             context: "c".into(),
             detail: "d".into(),
         }));
-        assert!(image_min_cuda(&down, "img").is_err());
+        assert!(matches!(
+            image_min_cuda(&down, "img"),
+            Err(MinCudaError::Labels(ImageResolveError::Http { .. }))
+        ));
     }
 
     #[test]

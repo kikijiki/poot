@@ -19,7 +19,9 @@ use poot_target::{BufferStorage, FragmentDtype, RoundingConversions};
 
 use crate::KernelGenError;
 use crate::emit::{Emit, copy};
-use crate::fused::{FloatOp, emit_leaf_offset, emit_scalar_op, narrow_store};
+use crate::fused::{
+    FloatOp, LeafView, OffsetLocals, OutputSpace, emit_leaf_offset, emit_scalar_op, narrow_store,
+};
 use crate::helpers::{
     Layout, WeightLane, elem, ld, row_major_strides, slice_dtype, view_eff_strides,
 };
@@ -249,11 +251,15 @@ pub(crate) fn emit_epilogue(
                             e,
                             epilogue,
                             conversions,
-                            j,
-                            lanes[j],
-                            &out_strides,
-                            out_index,
-                            leaves[j],
+                            LeafRead {
+                                index: j,
+                                lane: lanes[j],
+                                buffer: leaves[j],
+                            },
+                            OutputElement {
+                                strides: &out_strides,
+                                index: out_index,
+                            },
                         )
                     });
                     copy(value)
@@ -276,11 +282,15 @@ pub(crate) fn emit_epilogue(
                 e,
                 epilogue,
                 conversions,
-                j,
-                lanes[j],
-                &out_strides,
-                out_index,
-                leaves[j],
+                LeafRead {
+                    index: j,
+                    lane: lanes[j],
+                    buffer: leaves[j],
+                },
+                OutputElement {
+                    strides: &out_strides,
+                    index: out_index,
+                },
             )
         }),
         EpilogueInput::Lit(value) => {
@@ -289,34 +299,54 @@ pub(crate) fn emit_epilogue(
     }
 }
 
-/// Leaf `j` of `epilogue` (in `buffer`, read through `lane`, a half decoded as `conversions` says) at the
-/// broadcast position of output element `out_index`, widened to f32.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the leaf, its lane and buffer, and the output position it broadcasts to"
-)]
+/// One epilogue leaf to read: which leaf, the lane it is read through when it is packed, and its buffer.
+#[derive(Clone, Copy)]
+struct LeafRead {
+    index: usize,
+    lane: Option<WeightLane>,
+    buffer: Local,
+}
+
+/// The output element a leaf broadcasts to: its flat index and the output strides that split it.
+#[derive(Clone, Copy)]
+struct OutputElement<'a> {
+    strides: &'a [usize],
+    index: Local,
+}
+
+/// Leaf `leaf` of `epilogue` (a half decoded as `conversions` says) at the broadcast position of output element
+/// `at`, widened to f32.
 fn read_leaf(
     e: &mut Emit,
     epilogue: &Epilogue,
     conversions: RoundingConversions,
-    j: usize,
-    lane: Option<WeightLane>,
-    out_strides: &[usize],
-    out_index: Local,
-    buffer: Local,
+    leaf: LeafRead,
+    at: OutputElement<'_>,
 ) -> Local {
+    let LeafRead {
+        index: j,
+        lane,
+        buffer,
+    } = leaf;
+    let OutputElement {
+        strides: out_strides,
+        index: out_index,
+    } = at;
     let (dt, shape, out_shape) = (&epilogue.dt, &epilogue.leaves[j].shape, &epilogue.out_shape);
     let (eff, base) = view_eff_strides(out_shape, shape, &Layout::contiguous(shape));
     let offset = {
         let (al, stmts) = e.parts();
         let offset = al.add(Ty::Usize, true);
         emit_leaf_offset(
-            &eff,
-            base,
-            out_strides,
-            out_shape,
-            out_index,
-            offset,
+            LeafView { eff: &eff, base },
+            OutputSpace {
+                strides: out_strides,
+                shape: out_shape,
+            },
+            OffsetLocals {
+                index: out_index,
+                offset,
+            },
             al,
             stmts,
         );

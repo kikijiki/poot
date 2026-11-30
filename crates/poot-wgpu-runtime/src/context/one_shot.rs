@@ -3,7 +3,7 @@
 //! ([`WgpuContext::build_cached_dispatch`] then [`WgpuContext::submit_cached`]), so a kernel test runs the pipeline,
 //! bind-group, length-buffer and error-word code a served step runs.
 
-use crate::{WgpuBuffer, WgpuContext, WgpuError, WgpuKernelArg};
+use crate::{CachedDispatchRequest, WgpuBuffer, WgpuContext, WgpuError, WgpuKernelArg};
 use poot_codegen::CompiledKernel;
 use poot_runtime_common::BufferRole;
 use poot_target::{BufferStorage, ElementKind, LogicalDType};
@@ -133,12 +133,16 @@ impl WgpuContext {
             .iter()
             .map(|&buffer| WgpuKernelArg::at_base(buffer, buffer.elem_count()))
             .collect();
-        let recorded = self.build_cached_dispatch(
-            key,
+        // A one-shot dispatch is reported under its cache key.
+        let request = CachedDispatchRequest {
+            label: key,
             key,
             kernel,
-            wg,
+            workgroup: wg,
             threads,
+        };
+        let recorded = self.build_cached_dispatch(
+            request,
             &ins,
             WgpuKernelArg::at_base(out, out.elem_count()),
         )?;

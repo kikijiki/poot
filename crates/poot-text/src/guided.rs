@@ -1,6 +1,6 @@
 //! Guided decoding: Constraint (choice/regex/JSON-schema/grammar/tool-call) and token masks.
 
-use crate::error::{OptionExt, Result};
+use crate::error::{GuidedJsonError, Result, TextError};
 use crate::grammar;
 use crate::tokenize::TextCodec;
 
@@ -10,10 +10,12 @@ impl TextCodec {
     pub fn build_choice_constraint(&self, choices: &[String]) -> Result<Constraint> {
         let mut seqs = Vec::with_capacity(choices.len());
         for c in choices {
-            let enc = self
-                .tokenizer
-                .encode(c.as_str(), false)
-                .map_err(|e| err!("encode choice {c:?}: {e}"))?;
+            let enc = self.tokenizer.encode(c.as_str(), false).map_err(|source| {
+                TextError::EncodeChoice {
+                    choice: c.clone(),
+                    source,
+                }
+            })?;
             seqs.push(enc.get_ids().to_vec());
         }
         Ok(Constraint::choices(seqs, self.eos))
@@ -27,7 +29,7 @@ impl TextCodec {
         let dfa = self.guided_dfa(pattern)?;
         let start = dfa
             .start_state_forward(&Input::new("").anchored(Anchored::Yes))
-            .map_err(|e| err!("guided regex start state: {e}"))?;
+            .map_err(TextError::GuidedRegexStart)?;
         Ok(Constraint::regex(
             dfa,
             start,
@@ -66,7 +68,10 @@ impl TextCodec {
                 )
                 .thompson(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
                 .build(&whole)
-                .map_err(|e| err!("compile guided regex {pattern:?}: {e}"))?,
+                .map_err(|source| TextError::GuidedRegex {
+                    pattern: pattern.to_string(),
+                    source: Box::new(source),
+                })?,
         );
         let mut cache = lock_cache(&self.guided_dfa_cache);
         if cache.len() >= CAP {
@@ -988,7 +993,11 @@ pub(crate) fn int_bound_regex(lo: Option<i64>, hi: Option<i64>) -> Result<String
     let body = match (lo, hi) {
         (Some(lo), Some(hi)) => {
             if lo > hi {
-                bail!("guided_json: integer minimum {lo} > maximum {hi}");
+                return Err(GuidedJsonError::IntegerBounds {
+                    minimum: lo,
+                    maximum: hi,
+                }
+                .into());
             }
             // i128 so i64::MIN negates safely.
             let (lo, hi) = (lo as i128, hi as i128);
@@ -1056,7 +1065,7 @@ fn json_format_regex(name: &str) -> Option<&'static str> {
 /// of entering the JSON. The parser trims the body, so a single newline round-trips.
 pub(crate) fn tool_call_regex(forced: &[(String, serde_json::Value)]) -> Result<String> {
     if forced.is_empty() {
-        bail!("tool_call: no tools to force");
+        return Err(TextError::NoToolToForce);
     }
     let mut alts = Vec::with_capacity(forced.len());
     for (name, params) in forced {
@@ -1149,18 +1158,21 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
     // Resolve a local JSON-Pointer `$ref` ("#/$defs/Name", "#/definitions/Name", ...) against the root
     // document. Only same-document refs are supported; an external/remote ref (not starting with `#`) errors.
     fn resolve_ref<'a>(root: &'a serde_json::Value, r: &str) -> Result<&'a serde_json::Value> {
-        let ptr = r.strip_prefix('#').context(
-            "guided_json: only local \"#/...\" $ref is supported (no external/remote refs)",
-        )?;
-        root.pointer(ptr)
-            .with_context(|| format!("guided_json: $ref {r:?} does not resolve in the schema"))
+        let ptr = r.strip_prefix('#').ok_or(GuidedJsonError::RemoteRef)?;
+        root.pointer(ptr).ok_or_else(|| {
+            GuidedJsonError::DanglingRef {
+                reference: r.to_string(),
+            }
+            .into()
+        })
     }
     // Refuse regex text that would pass [`MAX_SCHEMA_REGEX_BYTES`] once `len` more bytes are counted.
     fn within_bound(len: usize) -> Result<()> {
         if len > MAX_SCHEMA_REGEX_BYTES {
-            bail!(
-                "guided_json: the schema compiles to more than {MAX_SCHEMA_REGEX_BYTES} bytes of regex"
-            );
+            return Err(GuidedJsonError::TooLarge {
+                limit: MAX_SCHEMA_REGEX_BYTES,
+            }
+            .into());
         }
         Ok(())
     }
@@ -1188,7 +1200,10 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
         // generator shape). A ref already on the active path is a true cycle - not expressible as a regex.
         if let Some(serde_json::Value::String(r)) = schema.get("$ref") {
             if active.iter().any(|a| a == r) {
-                bail!("guided_json: recursive $ref {r:?} is not expressible as a finite regex");
+                return Err(GuidedJsonError::RecursiveRef {
+                    reference: r.clone(),
+                }
+                .into());
             }
             let target = resolve_ref(root, r)?;
             active.push(r.clone());
@@ -1206,7 +1221,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
             schema.get("oneOf").or_else(|| schema.get("anyOf"))
         {
             if subs.is_empty() {
-                bail!("guided_json: oneOf/anyOf needs at least one subschema");
+                return Err(GuidedJsonError::EmptyAlternation.into());
             }
             let mut alts: Vec<String> = Vec::with_capacity(subs.len());
             let mut total = 0usize;
@@ -1233,12 +1248,17 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
         let ty = schema
             .get("type")
             .and_then(|t| t.as_str())
-            .context("guided_json: each schema node needs a \"type\" (or \"enum\")")?;
+            .ok_or(GuidedJsonError::UntypedNode)?;
         // a `{min,max}` regex quantifier (max optional -> unbounded); errors if min > max.
-        fn rep(min: u64, max: Option<u64>, what: &str) -> Result<String> {
+        fn rep(min: u64, max: Option<u64>, keywords: &'static str) -> Result<String> {
             if let Some(m) = max {
                 if min > m {
-                    bail!("guided_json: {what} min {min} > max {m}");
+                    return Err(GuidedJsonError::CountBounds {
+                        keywords,
+                        minimum: min,
+                        maximum: m,
+                    }
+                    .into());
                 }
                 Ok(format!("{{{min},{m}}}"))
             } else {
@@ -1292,10 +1312,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
                     .iter()
                     .any(|k| schema.get(k).is_some())
                 {
-                    bail!(
-                        "guided_json: `number` range bounds (minimum/maximum) are not supported; use \
-                         `integer` bounds or omit them"
-                    );
+                    return Err(GuidedJsonError::NumberBounds.into());
                 }
                 "-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][-+]?[0-9]+)?".to_string()
             }
@@ -1303,7 +1320,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
             "array" => {
                 let items = schema
                     .get("items")
-                    .context("guided_json: array needs \"items\"")?;
+                    .ok_or(GuidedJsonError::ArrayWithoutItems)?;
                 let item = value_regex(items, ws, root, active)?;
                 let (min, max) = (u64_of("minItems").unwrap_or(0), u64_of("maxItems"));
                 // [ ws (items, comma-separated, count in [min,max]) ws ]. The inner (,item) group repeats
@@ -1320,7 +1337,12 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
                 }
             }
             "object" => object_regex(schema, ws, root, active)?,
-            other => bail!("guided_json: unsupported type {other:?}"),
+            other => {
+                return Err(GuidedJsonError::UnsupportedType {
+                    name: other.to_string(),
+                }
+                .into());
+            }
         })
     }
     fn object_regex(
@@ -1332,7 +1354,7 @@ pub(crate) fn json_schema_to_regex(schema: &serde_json::Value) -> Result<String>
         let props = schema
             .get("properties")
             .and_then(|p| p.as_object())
-            .context("guided_json: object needs \"properties\"")?;
+            .ok_or(GuidedJsonError::ObjectWithoutProperties)?;
         if props.is_empty() {
             return Ok(format!("\\{{{ws}\\}}"));
         }
@@ -1937,6 +1959,68 @@ mod guided_mask_fuzz {
 #[cfg(test)]
 mod schema_regex_tests {
     use super::{int_bound_regex, json_schema_to_regex};
+    use crate::error::{GuidedJsonError, TextError};
+
+    /// Every refusal of a schema is its own variant holding what was wrong, so a caller matches it instead
+    /// of searching the message. Mutation: return another variant at any one refusal.
+    #[test]
+    fn a_refused_schema_names_what_is_wrong_with_it() {
+        use serde_json::json;
+        let named = |reference: &str| reference.to_string();
+        for (schema, wanted) in [
+            (
+                json!({"type": "integer", "minimum": 2, "maximum": 1}),
+                GuidedJsonError::IntegerBounds {
+                    minimum: 2,
+                    maximum: 1,
+                },
+            ),
+            (
+                json!({"type": "string", "minLength": 3, "maxLength": 2}),
+                GuidedJsonError::CountBounds {
+                    keywords: "minLength/maxLength",
+                    minimum: 3,
+                    maximum: 2,
+                },
+            ),
+            (
+                json!({"type": "number", "minimum": 0}),
+                GuidedJsonError::NumberBounds,
+            ),
+            (json!({"$ref": "http://x/y"}), GuidedJsonError::RemoteRef),
+            (
+                json!({"$ref": "#/$defs/Absent"}),
+                GuidedJsonError::DanglingRef {
+                    reference: named("#/$defs/Absent"),
+                },
+            ),
+            (
+                json!({"$ref": "#/$defs/Node", "$defs": {"Node": {"$ref": "#/$defs/Node"}}}),
+                GuidedJsonError::RecursiveRef {
+                    reference: named("#/$defs/Node"),
+                },
+            ),
+            (json!({"anyOf": []}), GuidedJsonError::EmptyAlternation),
+            (json!({}), GuidedJsonError::UntypedNode),
+            (
+                json!({"type": "null"}),
+                GuidedJsonError::UnsupportedType {
+                    name: named("null"),
+                },
+            ),
+            (json!({"type": "array"}), GuidedJsonError::ArrayWithoutItems),
+            (
+                json!({"type": "object"}),
+                GuidedJsonError::ObjectWithoutProperties,
+            ),
+        ] {
+            let refused = json_schema_to_regex(&schema);
+            assert!(
+                matches!(&refused, Err(TextError::GuidedJson(found)) if *found == wanted),
+                "{schema}: wanted {wanted:?}, got {refused:?}"
+            );
+        }
+    }
 
     #[test]
     fn json_schema_to_regex_accepts_and_rejects() {

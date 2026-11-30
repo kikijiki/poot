@@ -11,7 +11,7 @@ use poot_graph_ir::{Builder, Traced, ops};
 use poot_weights::{AttnRole, MlaRole, WeightId, WeightMap, WeightRole};
 
 use super::config::DeepseekV4Config;
-use crate::components::attention::{carried_cache, first_writes};
+use crate::components::attention::{CacheDims, carried_cache, first_writes};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::norm;
 use crate::components::rope::{RopeRows, apply_rope};
@@ -129,7 +129,11 @@ pub(super) fn local(
         a.rope_dim,
     )?;
     let write_at = first_writes(b, step)?;
-    let cache = carried_cache(b, step, &write_at, layer, "kv", kv, 1, a.head_dim)?;
+    let dims = CacheDims {
+        kv_heads: 1,
+        head_dim: a.head_dim,
+    };
+    let cache = carried_cache(b, step, &write_at, layer, "kv", kv, dims)?;
     Ok(Local {
         q,
         q_res,

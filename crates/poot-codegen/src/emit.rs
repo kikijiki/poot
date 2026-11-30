@@ -13,7 +13,7 @@ use poot_kernel_ir::{
     MemoryScope, Operand, Place, ProjectionElem, Rvalue, Statement, Terminator, Ty,
 };
 
-use crate::{CodegenTarget, EmitError};
+use crate::{AieCoreGap, CodegenTarget, EmitError, EmitRefusal, PlaceAccess};
 
 /// Body -> target-shaped textual LLVM IR. A `Rvalue::BinaryOpNoContract` is marked in the IR itself, per
 /// target (see `Emitter::emit_binop_no_contract`), so the text alone carries every marker `compile_with`'s
@@ -29,9 +29,7 @@ pub fn emit_llvm_ir(body: &Body, target: CodegenTarget) -> Result<String, EmitEr
         && self::core::usize_llty_of(target) == "i64"
         && !crate::capability(target).narrow_index
     {
-        return Err(EmitError::Unsupported(format!(
-            "a 32-bit index width on {target:?}: narrowed index math lowers on NVPTX only"
-        )));
+        return Err(EmitRefusal::NarrowIndex { target }.into());
     }
     let mut structured = body.clone();
     // SpirvVulkan only, and in this order: first remove every Assert/Unreachable-derived Trap branch
@@ -120,9 +118,10 @@ fn intrinsic_overload(llty: &str) -> Result<&'static str, EmitError> {
         "float" => "f32",
         "double" => "f64",
         other => {
-            return Err(EmitError::Unsupported(format!(
-                "no overloaded-intrinsic suffix for the LLVM type `{other}`"
-            )));
+            return Err(EmitRefusal::IntrinsicOverload {
+                llty: other.to_string(),
+            }
+            .into());
         }
     })
 }

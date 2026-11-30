@@ -197,9 +197,7 @@ fn run_add() -> Result<(), CheckError> {
         );
         Ok(())
     } else {
-        Err(CheckError::Rocm(RocmError::Hsa(format!(
-            "{failures} element(s) disagreed with CPU oracle"
-        ))))
+        Err(CheckError::Disagreement { failures })
     }
 }
 
@@ -225,12 +223,15 @@ enum CheckError {
     Rocm(#[from] RocmError),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{failures} element(s) disagreed with CPU oracle")]
+    Disagreement { failures: u32 },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use poot_rocm_runtime::HsaStatus;
+    use poot_runtime_common::{Library, LoadScope};
 
     /// A host without a ROCm device is a non-result only while ROCm is not required.
     #[test]
@@ -257,16 +258,23 @@ mod tests {
     /// A missing KFD node makes `hsa_init`'s OUT_OF_RESOURCES a no-device outcome; with the node
     /// present the same status is a real failure, and so is any other driver status.
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "only the loader makes a DlError, and opening a library is unsafe"
+    )]
     fn out_of_resources_is_no_device_only_without_the_kfd_node() {
         assert!(is_no_device(&out_of_resources(), false));
         assert!(!is_no_device(&out_of_resources(), true));
         let other = RocmError::Driver(HsaStatus { code: 0x1000 });
         assert!(!is_no_device(&other, false));
         assert!(is_no_device(&RocmError::NoGpuAgent, true));
-        assert!(is_no_device(
-            &RocmError::LibraryNotFound(String::new()),
-            true
-        ));
+        // SAFETY: the name resolves to no file, so nothing is loaded and no initializer runs.
+        let missing = unsafe {
+            Library::open(c"libpoot-no-such-library.so.0", LoadScope::Local)
+                .err()
+                .expect("no such library")
+        };
+        assert!(is_no_device(&RocmError::LibraryNotFound(missing), true));
         assert!(!is_no_device(&RocmError::DeviceMemoryRing, false));
     }
 }

@@ -150,32 +150,36 @@ pub fn run_fused_against_reference(
     target: poot_graph_plan::Target,
     pairs: &[(Fixture, Fixture)],
     policy: impl Into<crate::Policy>,
-) -> Result<(), String> {
+) -> Result<(), crate::ParityError> {
+    use crate::RowCheck;
+    use crate::error::CallContext;
     let policy = policy.into();
     for (fused, reference) in pairs {
         let (fused_launches, fused_sides) = launches_and_side_outputs(exec, target, fused, policy);
         let (reference_launches, reference_sides) =
             launches_and_side_outputs(exec, target, reference, policy);
         if fused_sides <= reference_sides {
-            return Err(format!(
-                "{}: {fused_sides} side outputs fused, {reference_sides} in the reference",
-                fused.name
-            ));
+            return Err(RowCheck::SideOutputs {
+                fused: fused_sides,
+                reference: reference_sides,
+            }
+            .at(fused.name));
         }
         if fused_launches >= reference_launches {
-            return Err(format!(
-                "{}: {fused_launches} launches fused, {reference_launches} in the reference",
-                fused.name
-            ));
+            return Err(RowCheck::Launches {
+                fused: fused_launches,
+                reference: reference_launches,
+            }
+            .at(fused.name));
         }
-        let bits = |outputs: Vec<HostTensor>| -> Result<Vec<Vec<u32>>, String> {
+        let bits = |outputs: Vec<HostTensor>| -> Result<Vec<Vec<u32>>, crate::ParityError> {
             outputs
                 .iter()
                 .map(|tensor| {
                     tensor
                         .to_f32()
                         .map(|values| values.iter().map(|v| v.to_bits()).collect())
-                        .map_err(|e| format!("an output does not read as f32: {e}"))
+                        .at(|| format!("{}: an output does not read as f32", fused.name))
                 })
                 .collect()
         };
@@ -183,12 +187,12 @@ pub fn run_fused_against_reference(
         let want = bits(crate::run_outputs_under(exec, target, reference, policy)?)?;
         for (step, (got, want)) in got.iter().zip(&want).enumerate() {
             if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
-                return Err(format!(
-                    "{}: step {step}, element {i}: {} fused, {} in the reference",
-                    fused.name,
-                    f32::from_bits(got[i]),
-                    f32::from_bits(want[i])
-                ));
+                return Err(RowCheck::FusedElement {
+                    element: i,
+                    fused: f32::from_bits(got[i]),
+                    reference: f32::from_bits(want[i]),
+                }
+                .at(format!("{}: step {step}", fused.name)));
             }
         }
     }

@@ -660,16 +660,18 @@ mod tests {
             .unwrap();
         let out = ops::selected_attention(
             &b,
-            q,
-            k,
-            v,
-            ids,
-            pos,
-            case.n_rep,
-            case.scale(),
-            None,
-            case.ratio,
-            poot_graph_ir::OperandPrecision::Exact,
+            ops::BlockSelectedAttention {
+                q,
+                k,
+                v,
+                ids,
+                pos,
+                n_rep: case.n_rep,
+                scale: case.scale(),
+                softcap: None,
+                ratio: case.ratio,
+                precision: poot_graph_ir::OperandPrecision::Exact,
+            },
         )
         .unwrap();
         let graph = b.finish(Outputs::new(out)).unwrap();

@@ -2658,6 +2658,7 @@ poot-llm	poot-llm	model-free	driver::step::mtp_tests::a_family_without_an_mtp_pr
 poot-llm	poot-llm	model-free	driver::step::mtp_tests::a_prompt_with_embedding_rows_is_not_speculated_under_an_mtp_policy
 poot-llm	poot-llm	model-free	driver::step::mtp_tests::a_resumed_sequence_reuses_one_position_less_under_an_mtp_policy
 poot-llm	poot-llm	model-free	driver::step::mtp_tests::a_short_commit_leaves_no_stale_draft
+poot-llm	poot-llm	model-free	driver::step::mtp_tests::an_mtp_draft_chain_over_two_rows_is_not_a_batched_decode_step
 poot-llm	poot-llm	model-free	driver::step::mtp_tests::an_mtp_policy_without_a_carry_window_is_refused_typed
 poot-llm	poot-llm	model-free	driver::step::mtp_tests::an_mtp_program_with_recurrent_state_is_refused_typed
 poot-llm	poot-llm	model-free	driver::step::mtp_tests::prefix_reuse_is_refused_under_an_mtp_policy
@@ -2735,12 +2736,14 @@ poot-llm	poot-llm	model-free	driver::tests::serving_tests::an_encode_row_with_an
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::an_overflowing_max_new_is_a_capacity_refusal
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::embedding_rows_under_a_draft_model_are_admitted_but_not_speculated
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::embedding_rows_under_an_adapter_are_refused_before_admission
+poot-llm	poot-llm	model-free	driver::tests::serving_tests::every_step_of_a_two_row_chain_counts_as_a_batched_decode_step
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::four_chained_decode_steps_run_with_one_host_wait
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::generate_is_the_serving_surface_driven_for_one_row
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::generate_with_the_contiguous_slot_taken_is_slots_busy
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::misuse_is_a_typed_refusal
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::mrope_positions_on_a_model_without_sectioned_rope_are_refused_before_admission
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::mrope_positions_that_do_not_cover_the_prompt_are_refused_before_admission
+poot-llm	poot-llm	model-free	driver::tests::serving_tests::only_a_step_that_decodes_two_rows_counts_as_a_batched_decode_step
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::only_committed_tokens_enter_the_sampler
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::opening_a_recurrent_sequence_zeroes_its_state_row
 poot-llm	poot-llm	model-free	driver::tests::serving_tests::recurrent_rows_address_their_slots_and_a_readmitted_slot_zeroes_only_its_row
@@ -3994,6 +3997,7 @@ poot-models	poot-models::schema_binds_every_slot	model-free	every_slot_of_every_
 poot-models	poot-models::staged_qwen2_oracle	model-free	a_lora_graph_cut_across_stages_equals_the_unpartitioned_adapted_graph
 poot-models	poot-models::staged_qwen2_oracle	model-free	a_qwen2_pipeline_cut_after_layers_zero_and_one_equals_the_uncut_oracle
 poot-models	poot-models::staged_qwen2_oracle	model-free	a_qwen2_pipeline_on_two_ptx_devices_places_each_layers_weights_on_its_stage
+poot-models	poot-models::supported_models	model-free	a_batch_named_case_that_decodes_no_model_leaves_the_batched_decode_count
 poot-models	poot-models::supported_models	model-free	a_lane_count_is_the_cases_that_exercise_the_feature
 poot-models	poot-models::supported_models	model-free	a_real_dimension_cell_is_the_planners_verdict_at_the_real_width
 poot-models	poot-models::supported_models	model-free	a_target_lacking_a_capability_shows_the_typed_refusal
@@ -4825,6 +4829,7 @@ poot-rocm-device	poot-rocm-device::schedule_policy	device	scan_schedules_match_t
 poot-rocm-device	poot-rocm-device::selected_attention_receipt	device	block_top_k_and_selected_attention_device_times
 poot-rocm-device	poot-rocm-device::strided_read	device	read_rate_rises_with_the_dram_channels_a_stride_reaches
 poot-rocm-runtime	poot-rocm-runtime	device	context::caps_tests::a_live_agent_reports_the_limits_rocminfo_prints
+poot-rocm-runtime	poot-rocm-runtime	device	tests::a_bound_kernarg_survives_a_zero_fill_that_lands_late
 poot-rocm-runtime	poot-rocm-runtime	device	tests::a_buffer_past_u32_elements_allocates_and_its_tail_is_writable
 poot-rocm-runtime	poot-rocm-runtime	device	tests::a_fault_with_nothing_pending_is_named_by_every_refused_call
 poot-rocm-runtime	poot-rocm-runtime	device	tests::a_freed_buffer_with_copies_in_flight_does_not_dirty_the_next_allocation
@@ -4838,6 +4843,7 @@ poot-rocm-runtime	poot-rocm-runtime	device	tests::a_unified_memory_device_leaves
 poot-rocm-runtime	poot-rocm-runtime	device	tests::a_write_at_an_offset_leaves_its_neighbours_intact_and_bad_ranges_are_typed
 poot-rocm-runtime	poot-rocm-runtime	device	tests::agent_enumeration_works
 poot-rocm-runtime	poot-rocm-runtime	device	tests::allocate_returns_zeroed_device_memory_after_dirty_reuse
+poot-rocm-runtime	poot-rocm-runtime	device	tests::an_enqueued_replay_keeps_its_buffers_until_the_host_completes_it
 poot-rocm-runtime	poot-rocm-runtime	device	tests::an_invalid_aql_packet_inactivates_the_queue_into_a_typed_fault
 poot-rocm-runtime	poot-rocm-runtime	device	tests::an_out_of_bounds_store_is_a_typed_device_lost_and_poisons_the_context
 poot-rocm-runtime	poot-rocm-runtime	device	tests::bf16_round_trips_through_the_storage_typed_primitives_with_exactly_elems_times_2_bytes
@@ -4921,6 +4927,7 @@ poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::a_device_
 poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::a_missing_capability_fails_when_the_backend_is_required
 poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::a_missing_capability_is_a_skip_when_the_backend_is_not_required
 poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::a_missing_device_is_a_skip_when_the_backend_is_not_required
+poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::an_opened_device_rows_logged_errors_are_in_its_output
 poot-runtime-common	poot-runtime-common	model-free	device_skip::tests::fail_if_required_passes_the_error_through_unless_required
 poot-runtime-common	poot-runtime-common	model-free	dl::tests::a_missing_library_reports_the_loader_message
 poot-runtime-common	poot-runtime-common	model-free	dl::tests::open_first_reports_the_last_loader_message_when_none_loads
@@ -5479,7 +5486,10 @@ poot-test-util	poot-test-util::library_environment	model-free	modules_declared_c
 poot-test-util	poot-test-util::library_environment	model-free	the_scan_finds_every_spelling_and_ignores_what_is_not_code
 poot-test-util	poot-test-util::no_baked_checkout_paths	model-free	no_source_bakes_a_checkout_path_at_compile_time
 poot-test-util	poot-test-util::no_baked_checkout_paths	model-free	the_scan_recognises_a_baked_path
-poot-test-util	poot-test-util::no_string_errors	model-free	serve_the_loader_and_the_text_services_have_no_string_errors
+poot-test-util	poot-test-util::no_string_errors	model-free	the_checked_crates_have_no_string_errors
+poot-test-util	poot-test-util::no_string_errors	model-free	the_scan_reads_macro_bodies
+poot-test-util	poot-test-util::no_string_errors	model-free	the_scan_sees_a_string_behind_an_alias_or_a_wrapper
+poot-test-util	poot-test-util::no_string_errors	model-free	the_scan_sees_a_string_variant_of_an_error_type
 poot-test-util	poot-test-util::no_string_errors	model-free	the_scan_sees_every_spelling_and_skips_only_test_code
 poot-test-util	poot-test-util::one_narrow_float_codec	model-free	each_narrow_float_format_has_one_codec
 poot-test-util	poot-test-util::one_narrow_float_codec	model-free	the_codec_scan_finds_a_copy_by_name_or_idiom
@@ -5547,6 +5557,7 @@ poot-text	poot-text	model-free	guided::guided_mask_fuzz::json_acceptor_rejects_m
 poot-text	poot-text	model-free	guided::guided_mask_fuzz::json_value_constraint_mask_matches_acceptor_and_serde_eos
 poot-text	poot-text	model-free	guided::guided_mask_fuzz::token_mask_allows_exactly_the_extendable_tokens
 poot-text	poot-text	model-free	guided::guided_mask_fuzz::tool_call_regex_forces_a_valid_schema_conforming_call
+poot-text	poot-text	model-free	guided::schema_regex_tests::a_refused_schema_names_what_is_wrong_with_it
 poot-text	poot-text	model-free	guided::schema_regex_tests::int_bound_regex_handles_one_sided_and_open
 poot-text	poot-text	model-free	guided::schema_regex_tests::int_range_regex_matches_exactly_the_range
 poot-text	poot-text	model-free	guided::schema_regex_tests::json_schema_number_bounds_error_not_silently_ignored

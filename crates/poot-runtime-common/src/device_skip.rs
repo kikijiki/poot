@@ -1,10 +1,13 @@
-//! Device-test skip helpers (card 671: `poot-runtime-common::DeviceBackend`'s `open_or_skip[_with]` had no
-//! production caller, only device-row tests across the GPU backend crates - dead under the strict dead-pub
-//! rule: a test reference is never a use).
+//! Device-test open and skip helpers (card 671: `poot-runtime-common::DeviceBackend`'s
+//! `open_or_skip[_with]` had no production caller, only device-row tests across the GPU backend crates -
+//! dead under the strict dead-pub rule: a test reference is never a use).
 //!
 //! [`fail_if_required`] panics with the exact "required {label} device unavailable instead of skipping" message
 //! when the backend is required, otherwise hands the error straight back; the skip helpers print their own
 //! `POOT-SKIP:` line after it. Device constructors never read the switch: a test opens through these helpers.
+//!
+//! The open also installs the test log ([`log_to_test_output`]), so every device row that opens through these
+//! helpers reports what the libraries logged under it.
 //!
 //! `skip_unavailable`/`skip_unavailable_with` (the no-value-to-pass-through twins of these) were deleted by
 //! card 548: ROCm's own device-row tests (`poot-rocm-device/src/tests/helpers.rs`) were their last caller.
@@ -29,7 +32,21 @@ pub fn fail_if_required<E: std::fmt::Display>(
     error
 }
 
-/// Pass a successfully opened device through, or skip (panicking first when `backend` is required).
+/// Write the libraries' warnings and errors to the output the test harness captures, so a lane log holds
+/// them. Part of what a lost device says is only logged: the engine logs the error of an abort that is the
+/// first call to see the loss, and the driver logs a reset that fails. The process keeps its first
+/// subscriber, so later opens (and a test that scopes its own subscriber) change nothing.
+fn log_to_test_output() {
+    // `Err` means a subscriber is already installed, which is what this call is for.
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_ansi(false)
+        .with_test_writer()
+        .try_init();
+}
+
+/// Pass a successfully opened device through, or skip (panicking first when `backend` is required). The
+/// test log is installed from here on ([`log_to_test_output`]); what the open itself logged came earlier.
 pub fn open_or_skip<T, E: std::fmt::Display>(
     backend: DeviceBackend,
     opened: Result<T, E>,
@@ -43,6 +60,7 @@ pub fn open_or_skip_with<T, E: std::fmt::Display>(
     get: impl Fn(&str) -> Option<String>,
     opened: Result<T, E>,
 ) -> Option<T> {
+    log_to_test_output();
     match opened {
         Ok(device) => Some(device),
         Err(error) => {
@@ -72,6 +90,40 @@ pub fn skip_unsupported_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// POOT-1659: after a device row has opened its device, a library's `tracing` error is in the output
+    /// the test harness reports for that row. Some of what a lost device says is only logged (the engine
+    /// when an abort is the first call to see the loss, the driver when a reset fails), so without this
+    /// the lane log never holds it. The row runs itself in a child process, because the subscriber and
+    /// the output are process-wide. Mutation: do not call `log_to_test_output` in `open_or_skip_with`;
+    /// the child's output holds no logged line.
+    #[test]
+    fn an_opened_device_rows_logged_errors_are_in_its_output() {
+        const CHILD: &str = "POOT_TEST_LOG_CHILD";
+        const LOGGED: &str = "logged by a library under a device row";
+        if std::env::var_os(CHILD).is_some() {
+            let opened: Result<(), &str> = Ok(());
+            open_or_skip_with(DeviceBackend::Rocm, |_| None, opened);
+            tracing::error!("{LOGGED}");
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "the child failed: {child:?}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran no row: {stdout}"
+        );
+        assert!(
+            stdout.contains(LOGGED),
+            "the logged error must be in the row's output, got {stdout:?}"
+        );
+    }
 
     /// An environment that sets exactly the named variables to `1`.
     fn env_with(names: &'static [&'static str]) -> impl Fn(&str) -> Option<String> {

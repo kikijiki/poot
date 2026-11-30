@@ -12,7 +12,7 @@ use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, RedOp, Scalar, Slot, Trace
 use poot_weights::{QsaRole, WeightId, WeightRole};
 
 use super::*;
-use crate::components::attention::carried_cache;
+use crate::components::attention::{CacheDims, carried_cache};
 use crate::components::norm::NormKind;
 use crate::components::standard::oracle::{Fx, random};
 use crate::model::{LogitRows, StepShape};
@@ -142,7 +142,11 @@ fn repooled_keys(
     let (rows, t, cap) = (s.rows.get(), s.tokens.get(), s.capacity.get());
     let raw = b.reshape(linear(b, x, &w.k, None)?, vec![rows, 1, t, d.dim])?;
     let write_at = first_writes(b, step)?;
-    let keys = carried_cache(b, step, &write_at, 0, "index_reference", raw, 1, d.dim)?;
+    let dims = CacheDims {
+        kv_heads: 1,
+        head_dim: d.dim,
+    };
+    let keys = carried_cache(b, step, &write_at, 0, "index_reference", raw, dims)?;
     repool(b, keys, w, d, cap)
 }
 

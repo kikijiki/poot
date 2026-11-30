@@ -6,7 +6,7 @@ use poot_target::{BufferStorage, RoundingConversions};
 
 use super::Schedule;
 use super::epilogue::{BoundEpilogue, Epilogue};
-use super::gemv::{GemvLaunch, Phased, RunAt, gemv_body};
+use super::gemv::{GemvLaunch, GemvParams, Phased, RunAt, gemv_body};
 use super::tiled::{TiledBody, TiledExtents, TiledLaunch, TiledWeight, tiled_body};
 use crate::KernelGenError;
 use crate::emit::{Emit, bin, copy};
@@ -256,9 +256,13 @@ fn dense_gemv(
     });
     Ok(gemv_body(
         name,
-        al,
-        3 + leaf_count as u32 + 1,
-        [activation, metadata, out],
+        GemvParams {
+            al,
+            count: 3 + leaf_count as u32 + 1,
+            activation,
+            metadata,
+            out,
+        },
         launch,
         conversions,
         epilogue,

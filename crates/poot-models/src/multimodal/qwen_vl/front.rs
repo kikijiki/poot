@@ -21,8 +21,8 @@ use super::processor::{
 use super::tower::{GridError, MAX_PATCHES, Qwen25VlVisionParams};
 use crate::io::ValueError;
 use crate::multimodal::front_end::{
-    ChatTurn, FrontEnd, FrontEndError, Image, Media, Prepared, TowerError, Towers, TurnMediaError,
-    check_turn_media, prompt_inputs,
+    ChatTurn, FrontEnd, FrontEndError, Image, Media, MediaRefusal, Prepared, TowerError, Towers,
+    TurnMediaError, check_turn_media, prompt_inputs,
 };
 use crate::multimodal::mrope::{
     MropeConfigMetadata, MropeGrid, MropePositionAssemblyError, MropeProcessorTimingError,
@@ -149,11 +149,13 @@ impl From<Qwen25VlError> for FrontEndError {
     fn from(error: Qwen25VlError) -> Self {
         match error {
             Qwen25VlError::Tower(tower) => tower.into(),
-            Qwen25VlError::Turns(_)
-            | Qwen25VlError::TooManyMediaItems { .. }
+            Qwen25VlError::Turns(turns) => turns.into(),
+            refused @ Qwen25VlError::TooManyPatches { .. } => {
+                MediaRefusal::TowerStep(Box::new(refused)).into()
+            }
+            refused @ (Qwen25VlError::TooManyMediaItems { .. }
             | Qwen25VlError::Image(_)
-            | Qwen25VlError::Grid { .. }
-            | Qwen25VlError::TooManyPatches { .. } => FrontEndError::Refused(error.to_string()),
+            | Qwen25VlError::Grid { .. }) => MediaRefusal::Unservable(Box::new(refused)).into(),
             other => FrontEndError::Failed(Box::new(other)),
         }
     }
@@ -737,9 +739,12 @@ mod tests {
     #[test]
     fn what_the_client_gets_wrong_is_refused_before_the_tower_runs() {
         let small = image(12, 8, 1);
-        let refused = |result: Result<Prepared, FrontEndError>, needle: &str| match result {
-            Err(FrontEndError::Refused(reason)) => {
-                assert!(reason.contains(needle), "{reason}");
+        let refused = |result: Result<Prepared, FrontEndError>,
+                       class: fn(&MediaRefusal) -> bool,
+                       needle: &str| match result {
+            Err(FrontEndError::Refused(refusal)) => {
+                assert!(class(&refusal), "{refusal:?}");
+                assert!(refusal.to_string().contains(needle), "{refusal}");
             }
             other => panic!("expected a refusal naming {needle:?}, got {other:?}"),
         };
@@ -750,10 +755,17 @@ mod tests {
                 &mut [Media::Image(&small)],
                 &mut towers,
             ),
+            |refusal| {
+                matches!(
+                    refusal,
+                    MediaRefusal::Turns(TurnMediaError::Mismatch { turns: 2, media: 1 })
+                )
+            },
             "turns hold 2",
         );
         refused(
             prepare(&[ChatTurn::user(0, "hello")], &mut [], &mut towers),
+            |refusal| matches!(refusal, MediaRefusal::Turns(TurnMediaError::NoMedia)),
             "at least one",
         );
         let many: Vec<Media<'_>> = (0..MAX_MEDIA_ITEMS + 1)
@@ -766,6 +778,7 @@ mod tests {
                 &mut many,
                 &mut towers,
             ),
+            |refusal| matches!(refusal, MediaRefusal::Unservable(_)),
             "64-item cap",
         );
         // 164 x 100 pixels of 2-pixel patches: an 82 x 50 grid, 4100 patches against the tower's 4096.
@@ -776,6 +789,7 @@ mod tests {
                 &mut [Media::Image(&big)],
                 &mut towers,
             ),
+            |refusal| matches!(refusal, MediaRefusal::TowerStep(_)),
             "4096",
         );
         assert!(
@@ -795,7 +809,8 @@ mod tests {
         };
         assert!(matches!(
             prepare(&turns, &mut [Media::Image(&small)], &mut refusing),
-            Err(FrontEndError::Refused(reason)) if reason.contains("too big")
+            Err(FrontEndError::Refused(MediaRefusal::TowerStep(cause)))
+                if cause.to_string().contains("too big")
         ));
         let mut failing = FakeTowers {
             refuse: Some(TowerError::Failed("device lost".into())),

@@ -2,7 +2,7 @@
 //! The Card 552 typed device-timing path's forced per-dispatch attribution is the control, never a
 //! timing baseline.
 
-use crate::{CachedDispatch, WgpuBuffer, WgpuContext, WgpuError};
+use crate::{CachedDispatch, CachedDispatchRequest, WgpuBuffer, WgpuContext, WgpuError};
 use poot_codegen::CompiledKernel;
 use poot_kernel_ir::test_support::square_kernel;
 use poot_kernel_ir::{Body, fixtures};
@@ -30,11 +30,13 @@ fn cached(
 ) -> CachedDispatch {
     let input_lens: Vec<usize> = inputs.iter().map(|b| b.elem_count()).collect();
     ctx.build_cached_dispatch(
-        label,
-        key,
-        kernel,
-        [64, 1, 1],
-        [threads, 1, 1],
+        CachedDispatchRequest {
+            label,
+            key,
+            kernel,
+            workgroup: [64, 1, 1],
+            threads: [threads, 1, 1],
+        },
         &inputs
             .iter()
             .zip(&input_lens)
@@ -248,11 +250,13 @@ fn a_dispatch_length_past_u32_is_a_typed_refusal_gpu() {
         .expect("alloc");
     let build = |out_len: usize| {
         ctx.build_cached_dispatch(
-            "packing-length",
-            "packing-length-add",
-            &add,
-            [64, 1, 1],
-            [8, 1, 1],
+            CachedDispatchRequest {
+                label: "packing-length",
+                key: "packing-length-add",
+                kernel: &add,
+                workgroup: [64, 1, 1],
+                threads: [8, 1, 1],
+            },
             &[
                 crate::WgpuKernelArg::at_base(&a, 8),
                 crate::WgpuKernelArg::at_base(&b, 8),

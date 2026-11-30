@@ -94,7 +94,8 @@ pub use data_movement::{
 pub use elementwise::{cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16};
 pub use fp8::{e4m3fn_packed_to_f32, f32_to_e4m3fn_packed};
 pub use fused::{
-    fused, fused_i32_views_grid, fused_i32_views_grid_pack, fused_row_parallel_views, fused_views,
+    RowGrid, fused, fused_i32_views_grid, fused_i32_views_grid_pack, fused_row_parallel_views,
+    fused_views,
 };
 pub use gemv::attn_scores_v_gemv_lds;
 pub use matmul::{matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid};

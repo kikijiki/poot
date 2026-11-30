@@ -121,26 +121,50 @@ pub fn selected_block_mask(
     b.binary(ElementwiseBinOp::Add, read, causal)
 }
 
+/// The operands and attributes of one block-selected attention.
+#[derive(Clone, Copy)]
+pub struct BlockSelectedAttention {
+    /// The queries `[B, Hq, Lq, D]`.
+    pub q: Traced,
+    /// The keys `[B, Hkv, Lk, D]`.
+    pub k: Traced,
+    /// The values `[B, Hkv, Lk, Dv]`.
+    pub v: Traced,
+    /// The blocks each query selected, `[B, 1, Lq, K]` I32.
+    pub ids: Traced,
+    /// The queries' positions `[B, Lq]` I32.
+    pub pos: Traced,
+    /// Query heads per key/value head (`Hq / Hkv`).
+    pub n_rep: usize,
+    /// Multiplier on the `Q K^T` scores.
+    pub scale: f32,
+    /// `Some(c)` applies `c * tanh(scores / c)` to the scaled scores.
+    pub softcap: Option<f32>,
+    /// The positions each selected block covers.
+    pub ratio: usize,
+    /// How Q, K, V and the probabilities enter the two products.
+    pub precision: OperandPrecision,
+}
+
 /// The output `[B, Hq, Lq, Dv]` of `OpKind::SelectedAttention` over `q`, `k`, `v`, `ids` and `pos`: dense attention
 /// under [`selected_block_mask`]. Quadratic in nothing but `Lk`, so a long context costs the oracle a dense
 /// attention and one `[B, Lq, K, blocks]` indicator.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the attention operands, the block ids and positions that select keys, and the scalar attributes (n_rep, scale, softcap, ratio, precision) of one op in the op's own order; each is a distinct graph value or typed scalar the shape rule reads, and the callers build them from locals of the same names"
-)]
 pub fn selected_attention(
     b: &Builder,
-    q: Traced,
-    k: Traced,
-    v: Traced,
-    ids: Traced,
-    pos: Traced,
-    n_rep: usize,
-    scale: f32,
-    softcap: Option<f32>,
-    ratio: usize,
-    precision: OperandPrecision,
+    attention: BlockSelectedAttention,
 ) -> Result<Traced, BuilderError> {
+    let BlockSelectedAttention {
+        q,
+        k,
+        v,
+        ids,
+        pos,
+        n_rep,
+        scale,
+        softcap,
+        ratio,
+        precision,
+    } = attention;
     let lk = b.aval(k)?.shape[2];
     let mask = selected_block_mask(b, ids, pos, ratio, lk)?;
     attention_over_keys(

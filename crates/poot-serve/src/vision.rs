@@ -295,7 +295,7 @@ impl ImageClient {
             .map_err(|_| VisionFault::ThreadGone)?;
         let prepared = self.await_answer(&answer, client_gone)?;
         prepared.map_err(|error| match error {
-            FrontEndError::Refused(reason) => Refused::invalid(reason).into(),
+            FrontEndError::Refused(refusal) => Refused::invalid(refusal).into(),
             failed @ FrontEndError::Failed(_) => VisionFault::FrontEnd(failed).into(),
         })
     }

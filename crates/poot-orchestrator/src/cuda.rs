@@ -12,12 +12,21 @@ pub(crate) struct CudaVersion {
     patch: u32,
 }
 
+/// A text that is not a CUDA version.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{text:?} is not a CUDA version (major.minor[.patch], e.g. 13.0)")]
+pub(crate) struct CudaVersionError {
+    pub(crate) text: String,
+}
+
 impl FromStr for CudaVersion {
-    type Err = String;
+    type Err = CudaVersionError;
 
     /// `major.minor` or `major.minor.patch`, each field decimal digits.
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let bad = || format!("{text:?} is not a CUDA version (major.minor[.patch], e.g. 13.0)");
+        let bad = || CudaVersionError {
+            text: text.to_string(),
+        };
         let fields: Vec<u32> = text
             .trim()
             .split('.')

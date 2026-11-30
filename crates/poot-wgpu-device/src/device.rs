@@ -18,7 +18,8 @@ use poot_graph_plan::Target;
 use poot_runtime_common::{BufferRole, DeviceIdentity};
 use poot_target::{Backend, BufferStorage, TargetId};
 use poot_wgpu_runtime::{
-    CachedDispatch, WgpuBuffer, WgpuContext, WgpuContextOptions, WgpuError, WgpuKernelArg,
+    CachedDispatch, CachedDispatchRequest, WgpuBuffer, WgpuContext, WgpuContextOptions, WgpuError,
+    WgpuKernelArg,
 };
 use std::num::NonZeroUsize;
 
@@ -267,15 +268,17 @@ impl Device for WgpuDevice {
             }
         }
         let inputs: Vec<WgpuKernelArg<'_>> = d.inputs.iter().map(binding).collect();
-        let cached = self.ctx.build_cached_dispatch(
-            &d.kernel.key,
-            &d.kernel.key,
-            &d.kernel.kernel,
+        // The plan key is both what the dispatch is reported under and what its pipeline is cached under.
+        let request = CachedDispatchRequest {
+            label: &d.kernel.key,
+            key: &d.kernel.key,
+            kernel: &d.kernel.kernel,
             workgroup,
             threads,
-            &inputs,
-            binding(&d.output),
-        )?;
+        };
+        let cached = self
+            .ctx
+            .build_cached_dispatch(request, &inputs, binding(&d.output))?;
         self.push(Recorded::Dispatches(vec![(cached, d.work)]))
     }
 

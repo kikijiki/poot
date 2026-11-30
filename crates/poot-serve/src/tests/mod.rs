@@ -18,7 +18,7 @@ use poot_models::registry::Registry;
 
 use crate::admin::LoraAdminPolicy;
 use crate::api::{
-    ApiError, ChatReq, CompletionReq, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
+    ApiError, ChatReq, CompletionReq, GuidedFields, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
     MAX_STOP_SEQUENCES, RefusalKind, ResponseFormatConstraint, Stop, StreamOptions, apply_guided,
     clamp_logprobs, clamp_n, default_max, parse_tool_calls, reject_unsupported_modality,
     resolve_forced_tools, response_format_constraint, sampler_of, suppress_stream_usage,

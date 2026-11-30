@@ -200,15 +200,31 @@ impl SpendArgs {
 }
 
 /// A positive, finite USD amount.
-fn parse_usd(text: &str) -> Result<f64, String> {
-    let usd: f64 = text
-        .parse()
-        .map_err(|e| format!("{text:?} is not a number: {e}"))?;
+fn parse_usd(text: &str) -> Result<f64, UsdError> {
+    let usd: f64 = text.parse().map_err(|source| UsdError::NotANumber {
+        text: text.to_string(),
+        source,
+    })?;
     if usd.is_finite() && usd > 0.0 {
         Ok(usd)
     } else {
-        Err(format!("{text:?} must be a positive amount of USD"))
+        Err(UsdError::NotPositive {
+            text: text.to_string(),
+        })
     }
+}
+
+/// Why a USD amount on the command line is refused.
+#[derive(Debug, thiserror::Error)]
+enum UsdError {
+    #[error("{text:?} is not a number: {source}")]
+    NotANumber {
+        text: String,
+        #[source]
+        source: std::num::ParseFloatError,
+    },
+    #[error("{text:?} must be a positive amount of USD")]
+    NotPositive { text: String },
 }
 
 /// `halt`: stop spending, durably.

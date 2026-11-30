@@ -1125,6 +1125,7 @@ fn assert_four_paged_rows_equal_single_row_runs(choice: BackendChoice, backend: 
             "row {r}: four paged rows vs its single-row run"
         );
     }
+    poot_test_util::lane_evidence::batched_decode(batched.stats().batched_decode_steps);
     for lane in &lanes {
         batched.release(lane.seq, Release::Finished).unwrap();
     }

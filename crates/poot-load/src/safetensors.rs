@@ -374,11 +374,13 @@ pub fn pack_quantized_linears(
     };
     let part = |prefix: &str,
                 suffix: &str,
-                expected: &'static [DType; 1]|
+                expected: &'static [DType]|
      -> Result<DenseWeight, CheckpointLoadError> {
         let name = format!("{prefix}{suffix}");
         match store.get(&name) {
-            Some(WeightEntry::Dense(dense)) if dense.dtype() == expected[0] => Ok(dense.clone()),
+            Some(WeightEntry::Dense(dense)) if expected.contains(&dense.dtype()) => {
+                Ok(dense.clone())
+            }
             Some(WeightEntry::Dense(dense)) => Err(layout(
                 name,
                 LayoutFault::Dtype {
@@ -735,9 +737,9 @@ fn pack_mxfp4_experts(store: &WeightStore) -> Result<WeightStore, CheckpointLoad
         let [experts, out, groups, BLOCK_BYTES] = blocks.shape()[..] else {
             return Err(layout(
                 &blocks_name,
-                LayoutFault::Axes {
+                LayoutFault::BlockStack {
                     found: blocks.shape().to_vec(),
-                    axes: "[experts, out, K/32, 16]",
+                    block_bytes: BLOCK_BYTES,
                 },
             ));
         };

@@ -15,6 +15,7 @@
 //! The page `website/docs/develop/supported-models.md` keeps its prose; this test owns only the text
 //! between [`BEGIN`] and [`END`]. The test fails when the page differs from what the generator renders;
 //! `just supported-models-regen` rewrites it. The output is sorted, carries no timestamp and escapes `|`.
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -312,70 +313,78 @@ fn pin_cell(pin: &Pin, real: &[Fixtured], reference: &RefTarget) -> Cell {
 struct Feature {
     /// The row heading.
     name: &'static str,
-    /// Whether a required case (its binary id and its test name) exercises the feature.
-    exercised_by: fn(binary: &str, test: &str) -> bool,
+    /// Whether a required case exercises the feature.
+    exercised_by: fn(case: &Case) -> bool,
+}
+
+/// One case a device lane requires.
+struct Case {
+    binary: String,
+    test: String,
+    /// The lane's `<lane>.batched-decode.txt` lists the case: it reports from the driver that a model
+    /// decoded in a batch, and the lane run fails if it reports none.
+    batched_decode: bool,
 }
 
 fn features() -> [Feature; 11] {
     [
         Feature {
             name: "Served models and server startup (`poot-serve`)",
-            exercised_by: |binary, _| binary.starts_with("poot-serve"),
+            exercised_by: |case| case.binary.starts_with("poot-serve"),
         },
         Feature {
             name: "Paged KV cache",
-            exercised_by: |_, test| test.contains("paged"),
+            exercised_by: |case| case.test.contains("paged"),
         },
         Feature {
             name: "Batched decode",
-            exercised_by: |_, test| test.contains("batch"),
+            exercised_by: |case| case.batched_decode,
         },
         Feature {
             name: "Prefix caching (reuse across requests)",
-            exercised_by: |_, test| test.contains("prefix"),
+            exercised_by: |case| case.test.contains("prefix"),
         },
         Feature {
             name: "Speculative decoding: prompt lookup and draft model",
-            exercised_by: |binary, test| {
-                binary.contains("speculate") || test.contains("speculation")
+            exercised_by: |case| {
+                case.binary.contains("speculate") || case.test.contains("speculation")
             },
         },
         Feature {
             name: "Speculative decoding: the model's own MTP layer",
-            exercised_by: |_, test| test.contains("mtp"),
+            exercised_by: |case| case.test.contains("mtp"),
         },
         Feature {
             name: "Sampled decoding",
-            exercised_by: |_, test| test.contains("sampled"),
+            exercised_by: |case| case.test.contains("sampled"),
         },
         Feature {
             name: "LoRA adapters",
-            exercised_by: |_, test| test.contains("lora"),
+            exercised_by: |case| case.test.contains("lora"),
         },
         Feature {
             name: "Guided decoding (regex, JSON schema, grammar)",
-            exercised_by: |_, test| test.contains("guided"),
+            exercised_by: |case| case.test.contains("guided"),
         },
         Feature {
             name: "Embeddings and prompt embeds",
-            exercised_by: |_, test| test.contains("embed"),
+            exercised_by: |case| case.test.contains("embed"),
         },
         Feature {
             name: "Planning against the attached device's own limits",
-            exercised_by: |_, test| test.contains("attached_device"),
+            exercised_by: |case| case.test.contains("attached_device"),
         },
     ]
 }
 
-/// The cases each device lane requires: `(binary id, test name)` lines of
-/// `scripts/required-device-cases/<lane>.txt`, in file order.
+/// The cases each device lane requires, in the order of `scripts/required-device-cases/<lane>.txt`.
 struct LaneCases {
     /// `(column heading, cases)` per lane, in the matrix's column order.
-    lanes: Vec<(&'static str, Vec<(String, String)>)>,
+    lanes: Vec<(&'static str, Vec<Case>)>,
 }
 
 impl LaneCases {
-    /// Read the lists of the wgpu, raw Vulkan, ROCm and PTX lanes.
+    /// Read the required and batched-decode lists of the wgpu, raw Vulkan, ROCm and PTX lanes.
     fn read(root: &Path) -> Self {
         let lanes = [
             ("wgpu", "wgpu"),
@@ -385,26 +394,44 @@ impl LaneCases {
         ]
         .into_iter()
         .map(|(column, lane)| {
-            let path = root.join(format!("scripts/required-device-cases/{lane}.txt"));
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-            (column, Self::parse(&text))
+            let read = |list: &str| {
+                let path = root.join(format!("scripts/required-device-cases/{list}.txt"));
+                std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+            };
+            let batched = read(&format!("{lane}.batched-decode"));
+            (column, Self::parse(&read(lane), &batched))
         })
         .collect();
         Self { lanes }
     }
 
+    /// The cases of a required list, each marked when the batched-decode list names it too. A
+    /// batched-decode line that names no required case is refused: it would be counted nowhere.
+    fn parse(required: &str, batched_decode: &str) -> Vec<Case> {
+        let mut batched: BTreeSet<(&str, &str)> = Self::lines(batched_decode).collect();
+        let cases = Self::lines(required)
+            .map(|(binary, test)| Case {
+                binary: binary.to_string(),
+                test: test.to_string(),
+                batched_decode: batched.remove(&(binary, test)),
+            })
+            .collect();
+        assert!(
+            batched.is_empty(),
+            "batched-decode cases the lane does not require: {batched:?}"
+        );
+        cases
+    }
+
     /// The `binary<TAB>test` lines of a list; `#` lines are comments.
-    fn parse(text: &str) -> Vec<(String, String)> {
+    fn lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
         text.lines()
             .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
             .map(|line| {
-                let (binary, test) = line
-                    .split_once('\t')
-                    .unwrap_or_else(|| panic!("a required case is `binary<TAB>test`: {line:?}"));
-                (binary.to_string(), test.to_string())
+                line.split_once('\t')
+                    .unwrap_or_else(|| panic!("a case is `binary<TAB>test`: {line:?}"))
             })
-            .collect()
     }
 
     /// How many cases of `column`'s lane exercise `feature`.
@@ -413,7 +440,7 @@ impl LaneCases {
             .iter()
             .filter(|(lane, _)| *lane == column)
             .flat_map(|(_, cases)| cases)
-            .filter(|(binary, test)| (feature.exercised_by)(binary, test))
+            .filter(|case| (feature.exercised_by)(case))
             .count()
     }
 }
@@ -780,7 +807,10 @@ fn lanes_table(lanes: &LaneCases, targets: &[RefTarget]) -> String {
          requires to run and pass (`scripts/required-device-cases/`).\n\n\
          - **Required** carries the number of cases that exercise the feature on that backend. It is a \
          requirement of the lane; the lane's run on the device turns it into a result.\n\
-         - **No case** says the lane requires none. That is not a refusal.\n"
+         - **No case** says the lane requires none. That is not a refusal.\n\
+         - **Batched decode** counts the cases that show one device step decoding two or more sequences of a \
+         model. Each reads this from the engine's own step counter, and the lane run fails a counted case that \
+         does not report it. The other rows count cases by name.\n"
     )
     .unwrap();
     out.push_str(&header("Feature", targets));
@@ -1169,7 +1199,7 @@ fn a_lane_count_is_the_cases_that_exercise_the_feature() {
                 \n";
     let lanes = LaneCases {
         lanes: vec![
-            ("PTX", LaneCases::parse(text)),
+            ("PTX", LaneCases::parse(text, "")),
             ("wgpu", Vec::new()),
             ("Vulkan", Vec::new()),
         ],
@@ -1190,6 +1220,35 @@ fn a_lane_count_is_the_cases_that_exercise_the_feature() {
         rendered.contains("Guided decoding (regex, JSON schema, grammar) | <span class=\"matrix-status matrix-status--unverified\">No case</span> | <span class=\"matrix-status matrix-status--unverified\">No case</span> | <span class=\"matrix-status matrix-status--unverified\">No case</span> | <span class=\"matrix-status matrix-status--lane\">Required</span> 2 cases"),
         "{rendered}"
     );
+}
+
+/// POOT-1669: "Batched decode" counts the cases the lane's batched-decode list names, so a required case
+/// that only has `batch` in its name (here the refusals of requests that cannot batch, which run no model
+/// step) leaves the count where it was. A listed case the lane does not require is refused. Mutation: count
+/// by name (`case.test.contains("batch")`): the added case raises the count.
+#[test]
+fn a_batch_named_case_that_decodes_no_model_leaves_the_batched_decode_count() {
+    let decodes = "poot-llm\tdriver::device_tests::mixed_step_qwen2_ptx\n";
+    let refuses = "poot-llm\tdriver::device_tests::encode_refuses_what_it_cannot_batch_ptx\n";
+    let count = |required: &str| {
+        let lanes = LaneCases {
+            lanes: vec![("PTX", LaneCases::parse(required, decodes))],
+        };
+        let feature = features()
+            .into_iter()
+            .find(|f| f.name == "Batched decode")
+            .expect("a listed feature");
+        lanes.count("PTX", &feature)
+    };
+    let before = count(decodes);
+    assert_eq!(
+        count(&format!("{refuses}{decodes}")),
+        before,
+        "a case named for batching that decodes no model changed the count"
+    );
+    assert_eq!(before, 1, "the listed case counts, whatever its name");
+    let unrequired = std::panic::catch_unwind(|| LaneCases::parse(refuses, decodes));
+    assert!(unrequired.is_err(), "a listed case must be a required one");
 }
 
 /// The PTX lane's real list requires cases for the features the hand-written table used to mark `No` for

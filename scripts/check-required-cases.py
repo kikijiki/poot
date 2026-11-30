@@ -27,6 +27,12 @@ same reason, which must name the card that makes it pass (POOT-1454). The lane d
 coverage gate (scripts/check-lane-coverage.py) counts it as listed, so the test stays in the inventory and
 visible. A parked row that runs and passes fails the gate until it is moved back to the required list.
 
+A lane may also have `<lane>.batched-decode.txt` (`binary_id<TAB>test_name`): the required cases that show a model
+decoding in a batch, which the supported-models page counts. Each reports it from the driver's step counter as a
+`POOT-EVIDENCE batched-decode:` line (`poot_test_util::lane_evidence`). The gate holds the list and the reports
+against each other: a listed row that reports nothing fails the lane, a required row that reports and is not
+listed fails it too, and so does a listed row the lane does not require. The name of a test counts for nothing.
+
 The results file is bound to its run. A lane recipe calls `begin <lane> <results>` before the run, which deletes
 the results file and stamps a start marker beside it, and `check <lane> <results>` after it, which rejects a
 results file that is missing, older than the marker, or written by another nextest profile than
@@ -76,6 +82,8 @@ CHECKPOINT_STYLE_LANES = ("checkpoint", "checkpoint-large", "npu-toolchain", "re
 MODEL_FREE_LANE = "model-free"
 
 SKIP_REPORT = re.compile(r"(?:^|\s)POOT-SKIP(?::|\s|$)")
+# Not anchored to a line start: libtest may print its own text on the line a test's first output goes to.
+BATCHED_DECODE_REPORT = re.compile(r"(?:^|\s)POOT-EVIDENCE batched-decode:")
 
 
 class Problem(Exception):
@@ -279,6 +287,41 @@ def load_results(
     return results
 
 
+def parse_evidence_list(path: Path | None) -> tuple[set[tuple[str, str]], list[str]]:
+    """The rows of a lane's evidence list, plus every schema problem in it. A lane without the file lists none."""
+    if path is None or not path.is_file():
+        return set(), []
+    rows: set[tuple[str, str]] = set()
+    problems: list[str] = []
+    data_lines: list[str] = []
+    for lineno, line in enumerate(path.read_text(encoding="ascii").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 2 or not all(parts):
+            problems.append(f"evidence list malformed at line {lineno}: expected binary_id<TAB>test_name: {line}")
+            continue
+        row = (parts[0], parts[1])
+        if row in rows:
+            problems.append(f"evidence list has a duplicate row: {row[0]} {row[1]}")
+        rows.add(row)
+        data_lines.append(line)
+    if data_lines != sorted(data_lines):
+        problems.append(f"evidence list is not in canonical sorted order: {rel(path)}")
+    return rows, problems
+
+
+def batched_decode_reports(results_path: Path) -> set[tuple[str, str]]:
+    """The rows of a results file whose captured output reports a batched decode. Call after `load_results` has
+    accepted the file."""
+    reports = set()
+    for case in ET.parse(results_path).getroot().iter("testcase"):
+        output = (element_text(case.find(tag)) or "" for tag in ("system-out", "system-err"))
+        if any(BATCHED_DECODE_REPORT.search(text) for text in output):
+            reports.add((case.get("classname") or "", case.get("name") or ""))
+    return reports
+
+
 def check(
     list_path: Path,
     results_path: Path,
@@ -287,6 +330,7 @@ def check(
     bound_lane: str | None = None,
     parked_path: Path | None = None,
     list_lane: str | None = None,
+    evidence_path: Path | None = None,
 ) -> int:
     """Fail unless every required case in list_path ran and passed in results_path.
 
@@ -294,11 +338,14 @@ def check(
     classification cannot rot either. A skipped row fails wherever it is listed. bound_lane binds the results
     file to its run (see `load_results`). A parked row (parked_path) is in neither list and is not run; if it
     runs and passes, it fails the gate until it is moved back to the required list, so a parking cannot outlive
-    its fix."""
+    its fix. evidence_path names the required rows that must report a batched decode, and no other required row
+    may report one."""
     rows, problems = parse_required_list(list_path, list_lane)
     unlisted, unlisted_problems = parse_unlisted_list(unlisted_path)
     parked, parked_problems = parse_parked_list(parked_path)
-    problems += unlisted_problems + parked_problems
+    evidence, evidence_problems = parse_evidence_list(evidence_path)
+    problems += unlisted_problems + parked_problems + evidence_problems
+    problems += [f"batched-decode row is not a required case: {b} {t}" for b, t in sorted(evidence - set(rows))]
     both = sorted(set(rows) & set(unlisted))
     problems += [f"row is both required and unlisted: {b} {t}" for b, t in both]
     problems += [f"row is both required and parked: {b} {t}" for b, t in sorted(set(rows) & set(parked))]
@@ -310,6 +357,17 @@ def check(
         except Problem as error:
             problems.append(str(error))
     if results is not None:
+        reports = batched_decode_reports(results_path)
+        for binary, test in rows:
+            if results.get((binary, test), ("did not run",))[0] != "passed":
+                continue
+            if (binary, test) in evidence and (binary, test) not in reports:
+                problems.append(
+                    f"case is listed as a batched decode but its run reported none: {binary} {test}"
+                )
+            elif (binary, test) not in evidence and (binary, test) in reports:
+                where = rel(evidence_path) if evidence_path is not None else "the lane's batched-decode list"
+                problems.append(f"case reported a batched decode (list it in {where}): {binary} {test}")
         for binary, test in rows:
             verdict = results.get((binary, test))
             if verdict is None:
@@ -345,8 +403,10 @@ def check(
         print(f"required-case gate: {len(problems)} problem(s) for {label}", file=sys.stderr)
         return 1
     parked_note = f", {len(parked)} parked" if parked else ""
+    evidence_note = f", {len(evidence)} reported a batched decode" if evidence else ""
     print(
-        f"required cases ({label}): {len(rows)} ran and passed, {len(unlisted)} deliberately unlisted{parked_note}"
+        f"required cases ({label}): {len(rows)} ran and passed{evidence_note}, "
+        f"{len(unlisted)} deliberately unlisted{parked_note}"
     )
     return 0
 
@@ -418,12 +478,13 @@ def run_fixture(
     unlisted_text: str | None = "",
     run: "BoundRun | None" = None,
     parked_text: str | None = None,
+    evidence_text: str | None = None,
 ) -> tuple[int, str]:
     """Run the gate against fixture files; returns its exit status and captured stderr.
 
     unlisted_text None leaves the lane without an unlisted list. run binds the results file to a lane run: its
     start marker and the age of the results relative to it. parked_text None leaves the lane without a parked
-    list."""
+    list, evidence_text None without a batched-decode list."""
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         list_path = directory / "required.txt"
@@ -442,10 +503,19 @@ def run_fixture(
         parked_path = directory / "parked.txt"
         if parked_text is not None:
             parked_path.write_text(parked_text, encoding="ascii")
+        evidence_path = directory / "batched-decode.txt"
+        if evidence_text is not None:
+            evidence_path.write_text(evidence_text, encoding="ascii")
         captured = io.StringIO()
         with redirect_stderr(captured), redirect_stdout(io.StringIO()):
             status = check(
-                list_path, results_path, "fixture", unlisted_path, run.lane if run else None, parked_path
+                list_path,
+                results_path,
+                "fixture",
+                unlisted_path,
+                run.lane if run else None,
+                parked_path,
+                evidence_path=evidence_path,
             )
     return status, captured.getvalue()
 
@@ -488,9 +558,10 @@ def expect_rejection(
     unlisted_text: str | None = "",
     run: BoundRun | None = None,
     parked_text: str | None = None,
+    evidence_text: str | None = None,
 ) -> bool:
     """The gate must fail the fixture and name the mismatch; a pass here means a mutation lives."""
-    status, output = run_fixture(list_text, results_xml, unlisted_text, run, parked_text)
+    status, output = run_fixture(list_text, results_xml, unlisted_text, run, parked_text, evidence_text)
     if status == 0:
         print(f"required-case mutation unexpectedly passed: {label}", file=sys.stderr)
         return False
@@ -700,6 +771,58 @@ def self_test() -> int:
         if not expect_rejection(label, needle, list_text, results_xml, "", None, parked_text):
             return 1
 
+    # A batched-decode count rests on what each listed run reported, never on a test's name.
+    alpha_reports = fixture_with_alpha("      <system-out>POOT-EVIDENCE batched-decode: 3 steps\n</system-out>")
+    alpha_listed = "poot-wgpu-device::fixture\talpha_case\n"
+    status, output = run_fixture(FIXTURE_LIST_AB, alpha_reports, evidence_text=alpha_listed)
+    if status != 0:
+        print("required-case check rejected a listed row that reported its batched decode", file=sys.stderr)
+        print(output, file=sys.stderr)
+        return 1
+    print("required-case check accepted: a listed row reported its batched decode")
+    beta_reports = FIXTURE_GREEN.replace(
+        '<testcase name="beta_case" classname="poot-wgpu-device::fixture" time="0.001"/>',
+        '<testcase name="beta_case" classname="poot-wgpu-device::fixture" time="0.001">'
+        "<system-out>POOT-EVIDENCE batched-decode: 1 steps\n</system-out></testcase>",
+    )
+    status, output = run_fixture(only_alpha, beta_reports, beta_unlisted)
+    if status != 0:
+        print("required-case check rejected an unlisted row's batched-decode report", file=sys.stderr)
+        print(output, file=sys.stderr)
+        return 1
+    print("required-case check accepted: a row the lane does not require may report a batched decode")
+    evidence_cases = [
+        # Mutation: drop the listed-without-a-report check in `check`; any `batch`-named row can be listed.
+        (
+            "a listed row that reported no batched decode",
+            "case is listed as a batched decode but its run reported none: poot-wgpu-device::fixture alpha_case",
+            FIXTURE_GREEN,
+            alpha_listed,
+        ),
+        # Mutation: drop the reported-and-unlisted check; the page undercounts without a word.
+        (
+            "a required row that reported a batched decode and is not listed",
+            "case reported a batched decode (list it in",
+            alpha_reports,
+            "",
+        ),
+        (
+            "a listed row the lane does not require",
+            "batched-decode row is not a required case: poot-wgpu-device::fixture gamma_case",
+            FIXTURE_GREEN,
+            "poot-wgpu-device::fixture\tgamma_case\n",
+        ),
+        (
+            "a malformed evidence row",
+            "evidence list malformed at line 1",
+            FIXTURE_GREEN,
+            "poot-wgpu-device::fixture alpha_case\n",
+        ),
+    ]
+    for label, needle, results_xml, evidence_text in evidence_cases:
+        if not expect_rejection(label, needle, FIXTURE_LIST_AB, results_xml, evidence_text=evidence_text):
+            return 1
+
     # The results file is bound to its run (card 1218, SC-001).
     status, output = run_fixture(FIXTURE_LIST_AB, FIXTURE_GREEN, "", BoundRun("fixture", 1_000_000))
     if status != 0:
@@ -869,6 +992,7 @@ def main(argv: list[str]) -> int:
             REQUIRED_DIR / f"{lane}.unlisted.txt",
             lane,
             REQUIRED_DIR / f"{lane}.parked.txt",
+            evidence_path=REQUIRED_DIR / f"{lane}.batched-decode.txt",
         )
     print(usage, file=sys.stderr)
     return 0 if argv in (["--help"], ["-h"]) else 2

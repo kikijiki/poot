@@ -16,7 +16,7 @@ use poot_graph_ir::{Builder, ElementwiseBinOp, RedOp, Scalar, Traced, ops};
 use poot_tensor::DType;
 use poot_weights::{AttnRole, CompressRole, DsaRole, MlaRole, WeightId, WeightMap, WeightRole};
 
-use super::attention::{carried_cache, first_writes};
+use super::attention::{CacheDims, carried_cache, first_writes};
 use super::linear::{Weight, WeightError, linear};
 use super::mla::SelectorView;
 use super::norm::{NormParams, norm};
@@ -136,7 +136,11 @@ pub fn dsa_scores(
     )?;
     let k = apply_rope(b, b.reshape(k, vec![rows, 1, t, di])?, &rope)?;
     let write_at = first_writes(b, step)?;
-    let keys = carried_cache(b, step, &write_at, layer, "index", k, 1, di)?; // [rows, 1, cap, di]
+    let dims = CacheDims {
+        kv_heads: 1,
+        head_dim: di,
+    };
+    let keys = carried_cache(b, step, &write_at, layer, "index", k, dims)?; // [rows, 1, cap, di]
 
     let weights = linear(b, x, &w.weights, None)?; // [rows, t, hi]
     let weights = b.reshape(b.transpose(weights, vec![0, 2, 1])?, vec![rows, hi, t, 1])?;
@@ -189,28 +193,56 @@ pub struct PooledDsaParams {
     pool_topk: usize,
 }
 
+/// The dimensions of the latent attention of a [`PooledDsaParams`] layer.
+#[derive(Clone, Copy, Debug)]
+pub struct PooledDsaDims {
+    /// The attention head count.
+    pub heads: usize,
+    /// The width of the low-rank query.
+    pub q_rank: usize,
+    /// The width of the latent the keys and values are read from.
+    pub kv_rank: usize,
+    /// The per-head query/key width.
+    pub qk_dim: usize,
+    /// The per-head value width.
+    pub v_dim: usize,
+}
+
+/// The pooled indexer of a [`PooledDsaParams`] layer.
+#[derive(Clone, Copy, Debug)]
+pub struct PooledIndexerDims {
+    /// The indexer's head count.
+    pub heads: usize,
+    /// The indexer's per-head width.
+    pub dim: usize,
+    /// The raw tokens it keeps: `topk / pool` complete pools.
+    pub topk: usize,
+    /// The consecutive keys one pool covers.
+    pub pool: usize,
+}
+
 impl PooledDsaParams {
-    /// `heads` heads of `qk_dim` query/key and `v_dim` value channels, read from a `kv_rank`-wide
-    /// latent through a `q_rank`-wide low-rank query, normalized with `norm`. The indexer has
-    /// `index_heads` heads of `index_dim` channels, pools `pool` consecutive keys into one and keeps
-    /// the best `index_topk / pool` complete pools (so `index_topk` raw tokens) plus the tokens
-    /// after the last complete pool.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the constructor takes each dimension and sub-module of its checkpoint config separately; a config record would only move the same fields into a struct built at the one call site"
-    )]
+    /// A latent attention of `dims`, normalized with `norm`. The `indexer` pools `pool` consecutive keys into one
+    /// and keeps the best `topk / pool` complete pools (so `topk` raw tokens) plus the tokens after the last
+    /// complete pool.
     pub fn new(
-        heads: usize,
-        q_rank: usize,
-        kv_rank: usize,
-        qk_dim: usize,
-        v_dim: usize,
+        dims: PooledDsaDims,
         norm: NormParams,
-        index_heads: usize,
-        index_dim: usize,
-        index_topk: usize,
-        pool: usize,
+        indexer: PooledIndexerDims,
     ) -> Result<Self, ParamError> {
+        let PooledDsaDims {
+            heads,
+            q_rank,
+            kv_rank,
+            qk_dim,
+            v_dim,
+        } = dims;
+        let PooledIndexerDims {
+            heads: index_heads,
+            dim: index_dim,
+            topk: index_topk,
+            pool,
+        } = indexer;
         for (field, value) in [
             ("num_attention_heads", heads),
             ("q_lora_rank", q_rank),
@@ -305,6 +337,14 @@ impl PooledDsaWeights {
     }
 }
 
+/// What the pooled indexer reads of a layer: the normalized hidden state (the keys, gates and head weights) and
+/// the low-rank query (the indexer's query).
+#[derive(Clone, Copy)]
+struct IndexerInputs {
+    hidden: Traced,
+    qr: Traced,
+}
+
 /// The pooled indexer's keep mask of the cached positions, one row per query token: `[rows, 1,
 /// tokens, capacity]`, `0` for a position the token attends and [`MASK_HIDDEN`] for the others.
 ///
@@ -316,20 +356,16 @@ impl PooledDsaWeights {
 /// their positions, plus every position after its last complete pool up to itself. The keys the
 /// step caches carry the position axis like attention's own (`kv.l{layer}.index`); a pool not yet
 /// written is never complete.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a model-builder helper: the builder, step and layer coordinates and the module's tensors are distinct graph values; called once per layer from one place"
-)]
 fn pooled_keep(
     b: &Builder,
     step: &Step,
     write_at: &[Traced],
     layer: usize,
-    x: Traced,
-    qr: Traced,
+    inputs: IndexerInputs,
     w: &PooledDsaWeights,
     p: &PooledDsaParams,
 ) -> Result<Traced, TraceError> {
+    let IndexerInputs { hidden: x, qr } = inputs;
     let shape = step.shape();
     let (rows, t, cap) = (shape.rows.get(), shape.tokens.get(), shape.capacity.get());
     let (hi, di, pool) = (p.index_heads, p.index_dim, p.pool);
@@ -346,7 +382,11 @@ fn pooled_keep(
     let gate = linear(b, x, &w.pool_gate, None)?;
     let new = b.reshape(b.concat(2, &[key, gate])?, vec![rows, 1, t, 2 * di])?;
     // `[rows, 1, cap, 2 * dim]`: the key and the gate of every cached position.
-    let cached = carried_cache(b, step, write_at, layer, "index", new, 1, 2 * di)?;
+    let dims = CacheDims {
+        kv_heads: 1,
+        head_dim: 2 * di,
+    };
+    let cached = carried_cache(b, step, write_at, layer, "index", new, dims)?;
 
     // The position of every token and of every cached slot, as exact F32 integers.
     let pos = b.reshape(b.cast(step.pos(), DType::F32)?, vec![rows, t, 1])?;
@@ -529,8 +569,10 @@ pub fn pooled_dsa(
         layer,
         "c",
         b.reshape(latent, vec![rows, 1, t, rank])?,
-        1,
-        rank,
+        CacheDims {
+            kv_heads: 1,
+            head_dim: rank,
+        },
     )?;
     // Every head's keys and values from the whole cached latent.
     let kv = linear(b, b.reshape(c, vec![rows, cap, rank])?, &w.kv_b, None)?;
@@ -540,7 +582,8 @@ pub fn pooled_dsa(
     )?;
     let (k, v) = (b.slice(kv, 3, 0, qk)?, b.slice(kv, 3, qk, qk + vd)?);
 
-    let mask = pooled_keep(b, step, &write_at, layer, x, qr, w, p)?;
+    let inputs = IndexerInputs { hidden: x, qr };
+    let mask = pooled_keep(b, step, &write_at, layer, inputs, w, p)?;
     let out = ops::attention_masked(b, q, k, v, 1, 1.0 / (qk as f32).sqrt(), mask)?;
     let out = b.reshape(b.transpose(out, vec![0, 2, 1, 3])?, vec![rows, t, h * vd])?;
     linear(b, out, &w.out, None)
@@ -763,18 +806,26 @@ mod tests {
 
         fn params() -> PooledDsaParams {
             PooledDsaParams::new(
-                HEADS,
-                Q_RANK,
-                KV_RANK,
-                QK,
-                V,
+                dims(),
                 NormParams::new(EPS).unwrap(),
-                INDEX_HEADS,
-                INDEX_DIM,
-                POOL * POOL_TOPK,
-                POOL,
+                PooledIndexerDims {
+                    heads: INDEX_HEADS,
+                    dim: INDEX_DIM,
+                    topk: POOL * POOL_TOPK,
+                    pool: POOL,
+                },
             )
             .unwrap()
+        }
+
+        fn dims() -> PooledDsaDims {
+            PooledDsaDims {
+                heads: HEADS,
+                q_rank: Q_RANK,
+                kv_rank: KV_RANK,
+                qk_dim: QK,
+                v_dim: V,
+            }
         }
 
         /// Every weight of the layer, by id.
@@ -1109,15 +1160,21 @@ mod tests {
         #[test]
         fn params_refuse_a_budget_that_is_not_whole_pools() {
             let norm = NormParams::new(EPS).unwrap();
+            let indexer = |topk, pool| PooledIndexerDims {
+                heads: 2,
+                dim: 4,
+                topk,
+                pool,
+            };
             assert_eq!(
-                PooledDsaParams::new(HEADS, Q_RANK, KV_RANK, QK, V, norm, 2, 4, 5, 2),
+                PooledDsaParams::new(dims(), norm, indexer(5, 2)),
                 Err(ParamError::new(
                     "index_topk",
                     ConfigReason::NotDivisible { by: 2 }
                 ))
             );
             assert_eq!(
-                PooledDsaParams::new(HEADS, Q_RANK, KV_RANK, QK, V, norm, 2, 4, 4, 0),
+                PooledDsaParams::new(dims(), norm, indexer(4, 0)),
                 Err(ParamError::new("index_kpool", ConfigReason::Zero))
             );
         }

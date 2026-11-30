@@ -4,7 +4,7 @@ use crate::bindings::{
     hsa_queue_t, hsa_status_t,
 };
 use crate::context::{DevicePoison, PoisonState};
-use crate::{DeviceFault, HsaStatus, RocmError, bindings, ffi};
+use crate::{DeviceFault, HsaStatus, QueueViolation, RocmError, bindings, ffi};
 use std::ffi::c_void;
 use std::sync::{Mutex, Weak};
 
@@ -75,22 +75,20 @@ pub(crate) fn validate_created_queue(
     actual: QueueProperties,
 ) -> Result<(), RocmError> {
     if actual.queue_type != request.queue_type {
-        return Err(RocmError::QueueContract(format!(
-            "requested type {}, HSA returned type {}",
-            request.queue_type, actual.queue_type
-        )));
+        return Err(RocmError::QueueContract(QueueViolation::Type {
+            requested: request.queue_type,
+            returned: actual.queue_type,
+        }));
     }
     if actual.features & HSA_QUEUE_FEATURE_KERNEL_DISPATCH == 0 {
-        return Err(RocmError::QueueContract(format!(
-            "returned features {:#x} omit kernel dispatch",
-            actual.features
-        )));
+        return Err(RocmError::QueueContract(QueueViolation::NoKernelDispatch {
+            features: actual.features,
+        }));
     }
     if actual.size == 0 || !actual.size.is_power_of_two() {
-        return Err(RocmError::QueueContract(format!(
-            "returned queue size {} is not a nonzero power of two",
-            actual.size
-        )));
+        return Err(RocmError::QueueContract(QueueViolation::Size {
+            size: actual.size,
+        }));
     }
     Ok(())
 }

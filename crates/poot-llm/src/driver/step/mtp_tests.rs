@@ -28,6 +28,7 @@ use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::BufferRole;
 use poot_target::Backend;
 use poot_tensor::{DType, HostTensor};
+use poot_test_util::lane_evidence::batched_decode;
 use poot_test_util::per_backend;
 use poot_text::{ChatFormat, HermesToolCodec};
 use poot_weights::WeightMap;
@@ -729,6 +730,52 @@ fn a_short_commit_leaves_no_stale_draft() {
     );
 }
 
+/// A batched decode step is the served model's. Two sequences decode in one driver step under an MTP
+/// policy: the layer's draft chain steps both rows in one entry and counts nothing, and the target's
+/// verify window over the two rows counts once. Mutation: drop the role test in `decodes_a_batch`; the
+/// chain step counts as well.
+#[test]
+fn an_mtp_draft_chain_over_two_rows_is_not_a_batched_decode_step() {
+    let rows = [nz(1), nz(2)];
+    let shapes = ServingShapes {
+        rows: &rows,
+        ..toy_shapes(paged())
+    };
+    let mut driver = toy_driver(Kind::Plain, mtp(2))
+        .unwrap()
+        .prepare(&shapes)
+        .unwrap();
+    let (first, _) = open_prefilled(&mut driver, &[1, 2, 3, 4], 16);
+    let (second, _) = open_prefilled(&mut driver, &[5, 6, 7], 16);
+    assert_eq!(driver.stats().batched_decode_steps, 0, "one row at a time");
+    let mut samplers = [Sampler::greedy(), Sampler::greedy()];
+    let mut work: Vec<StepRow<'_>> = [first, second]
+        .into_iter()
+        .zip(&mut samplers)
+        .map(|(seq, sampler)| StepRow {
+            seq,
+            work: RowWork::Decode { ahead: &[] },
+            sampler,
+        })
+        .collect();
+    let results = driver.step(&mut work).unwrap();
+    // Each row verified two drafts: the one its catch-up left, and one from a chain step over both rows.
+    for result in &results {
+        assert!(
+            matches!(
+                result.speculation,
+                RowSpeculation::Verified { proposed: 2, .. }
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        driver.stats().batched_decode_steps,
+        1,
+        "only the target's step over the two rows is a batched decode"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The device half: the GLM-5.3-Flash fixture, the one family with an MTP layer.
 // ---------------------------------------------------------------------------------------------
@@ -1154,7 +1201,10 @@ fn mtp_two_rows_equal_off(choice: BackendChoice) {
     let rows = [nz(1), nz(2)];
     let prepare_pair =
         |driver: Driver| prepare(driver, &[PROMPT.len(), OTHER_PROMPT.len()], layout, &rows);
-    let serve_pair = |driver: &mut Driver<Serving>| -> Pair {
+    // Beside the pair: the driver steps in which both rows decoded and fed the same width. The target is
+    // recurrent, so rows of different widths run as an entry each.
+    let serve_pair = |driver: &mut Driver<Serving>| -> (Pair, u64) {
+        let mut paired = 0;
         let log = log_proposals(driver);
         let mut seqs = Vec::new();
         for prompt in [&PROMPT[..], &OTHER_PROMPT[..]] {
@@ -1195,17 +1245,25 @@ fn mtp_two_rows_equal_off(choice: BackendChoice) {
                     sampler,
                 });
             }
+            let decoding = work
+                .iter()
+                .filter(|row| matches!(row.work, RowWork::Decode { .. }))
+                .count();
             let results = driver.step(&mut work).unwrap();
             drop(work);
+            // A decode row feeds its query token and its drafts.
+            let mut widths = [1, 1];
             for (seq, drafts) in log.lock().unwrap().drain(..) {
                 let i = seqs
                     .iter()
                     .position(|(s, _)| *s == seq)
                     .expect("a stepped row");
+                widths[i] += drafts.len();
                 if !drafts.is_empty() {
                     proposals.push((held[i].clone(), drafts));
                 }
             }
+            paired += u64::from(decoding == 2 && widths[0] == widths[1]);
             for (&i, result) in live.iter().zip(results) {
                 if result.tokens.is_empty() {
                     continue;
@@ -1219,23 +1277,31 @@ fn mtp_two_rows_equal_off(choice: BackendChoice) {
         for (seq, _) in seqs {
             driver.release(seq, Release::Finished).unwrap();
         }
-        (out, proposals)
+        ((out, proposals), paired)
     };
     let Some(off) = glm_driver(choice, &handle, DraftPolicy::Off) else {
         return;
     };
     let mut off = prepare_pair(off);
-    let reference = serve_pair(&mut off);
+    let (reference, _) = serve_pair(&mut off);
     assert!(reference.1.is_empty(), "Off proposes nothing");
     let driver = glm_driver(choice, &handle, mtp(K)).expect("the device opened a moment ago");
     let mut driver = prepare_pair(driver);
     assert_runs_the_oracles_program(&driver, KvDtype::F32);
-    let (served, proposals) = serve_pair(&mut driver);
+    let ((served, proposals), paired) = serve_pair(&mut driver);
     assert_eq!(
         served, reference.0,
         "Mtp rows differ from Off on {choice:?}"
     );
     assert!(driver.stats().speculation.rounds > 0);
+    // The target runs each of those steps as one device step of two rows, and nothing else counts. The
+    // layer's draft chain steps both rows too: it is not the served model decoding.
+    assert_eq!(
+        driver.stats().batched_decode_steps,
+        paired,
+        "batched decode steps against driver steps that decoded both rows at one width on {choice:?}"
+    );
+    batched_decode(driver.stats().batched_decode_steps);
     assert!(proposals.len() >= 10, "{}", proposals.len());
     for (round, (committed, drafts)) in proposals.iter().enumerate() {
         assert_eq!(

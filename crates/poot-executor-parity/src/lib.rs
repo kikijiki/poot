@@ -41,6 +41,7 @@ pub mod coresident;
 pub mod device_sampling;
 pub mod dispatch_length;
 pub mod echo;
+mod error;
 pub mod f16_range;
 pub mod float_ne;
 pub mod gdn;
@@ -70,6 +71,8 @@ pub mod write_probe;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use error::CallContext;
+pub use error::{CallError, ParityError, RowCheck, StepDifference};
 use poot_eval::test_support::StepFixture;
 use poot_executor::{Executor, NoSync, StateScope, StepInputs};
 use poot_graph_ir::analysis::Tier2Class;
@@ -511,9 +514,10 @@ struct BoundStep<'a> {
 }
 
 impl<'a> BoundStep<'a> {
-    fn new(g: &Graph, values: &'a [StepFixture]) -> Result<Self, String> {
+    fn new(g: &Graph, values: &'a [StepFixture]) -> Result<Self, ParityError> {
         let mut maps = Vec::new();
         for v in values.iter().filter(|v| v.key.role() == Slot::WriteMap) {
+            let at = || format!("write map {}", v.key);
             let pool = g
                 .inputs()
                 .iter()
@@ -521,13 +525,12 @@ impl<'a> BoundStep<'a> {
                 .find(|meta| meta.slot_key() == Some(&v.key))
                 .and_then(|meta| meta.range())
                 .map(|range| range.hi_exclusive() as usize)
-                .ok_or_else(|| format!("write map {} declares no pool range", v.key))?;
+                .ok_or_else(|| RowCheck::WriteMapWithoutPool.at(at()))?;
             let words = v
                 .tensor
                 .as_i32()
-                .ok_or_else(|| format!("write map {} is not I32", v.key))?;
-            let map = ForwardSlotMap::new(words.to_vec(), pool)
-                .map_err(|e| format!("write map {}: {e}", v.key))?;
+                .ok_or_else(|| RowCheck::WriteMapNotI32.at(at()))?;
+            let map = ForwardSlotMap::new(words.to_vec(), pool).at(at)?;
             maps.push((v.key.clone(), map));
         }
         Ok(Self { values, maps })
@@ -667,14 +670,14 @@ pub fn staged_under(
     try_staged_under(exec, fixture, target, policy).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// [`staged_under`] returning the compile error (its debug text, which names the refusal), for a row that expects
-/// the planner's typed refusal.
+/// [`staged_under`] returning the compile error, for a row that expects the planner's typed refusal
+/// ([`ParityError::refused_capability`]).
 pub fn try_staged_under(
     exec: &dyn Executor,
     fixture: &Fixture,
     target: Target,
     policy: impl Into<Policy>,
-) -> Result<StagedProgram, String> {
+) -> Result<StagedProgram, ParityError> {
     let policy = policy.into();
     let options = CompileOptions {
         fragment_only: policy.fragment_only,
@@ -695,10 +698,10 @@ pub(crate) fn try_compile_fixture(
     fixture: &Fixture,
     target: Target,
     options: &CompileOptions,
-) -> Result<StagedProgram, String> {
+) -> Result<StagedProgram, ParityError> {
     let g = bound(fixture).0;
     poot_graph_plan::test_support::compile_single(&g, target, options)
-        .map_err(|error| format!("{error:?}"))
+        .at(|| format!("{}: compile_staged", fixture.name))
 }
 
 /// `oracle` is called once per device step, in the exact order `run_parity` steps the device
@@ -726,30 +729,49 @@ fn signal_floor(class: Tier2Class) -> f32 {
 /// The oracle output must also carry signal: its largest element must exceed
 /// [`signal_floor`]. Below the floor every element is inside the tolerance of zero, so a
 /// device that wrote nothing would pass; such a fixture is refused, not compared.
-fn compare_step(class: Tier2Class, got: &HostTensor, want: &HostTensor) -> Result<(), String> {
+fn compare_step(
+    class: Tier2Class,
+    got: &HostTensor,
+    want: &HostTensor,
+) -> Result<(), StepDifference> {
     if got.dtype() != want.dtype() || got.shape() != want.shape() {
-        return Err(format!(
-            "{} {:?} vs the oracle's {} {:?}",
-            got.dtype(),
-            got.shape(),
-            want.dtype(),
-            want.shape()
-        ));
+        return Err(StepDifference::Type {
+            got_dtype: got.dtype(),
+            got_shape: got.shape().to_vec(),
+            want_dtype: want.dtype(),
+            want_shape: want.shape().to_vec(),
+        });
     }
     let (Ok(got), Ok(want)) = (got.to_f32(), want.to_f32()) else {
-        return Err("the output does not read as f32".to_string());
+        return Err(StepDifference::Unreadable);
     };
     let signal = want.iter().fold(0.0f32, |most, v| most.max(v.abs()));
     let floor = signal_floor(class);
     if signal.partial_cmp(&floor) != Some(std::cmp::Ordering::Greater) {
-        return Err(format!(
-            "the oracle's largest element is {signal}, not above the {class:?} signal floor {floor}: \
-             the fixture cannot show a wrong device"
-        ));
+        return Err(StepDifference::NoSignal {
+            signal,
+            class,
+            floor,
+        });
     }
     let tolerance = class.tolerance();
-    poot_test_util::check_close_unit_floor(&got, &want, tolerance)
-        .map_err(|worst| format!("{worst} outside the {class:?} tolerance {tolerance}"))
+    poot_test_util::check_close_unit_floor(&got, &want, tolerance).map_err(|worst| {
+        StepDifference::OffTolerance {
+            worst,
+            class,
+            tolerance,
+        }
+    })
+}
+
+/// [`compare_step`] as a row's check at `at`.
+fn require_step(
+    class: Tier2Class,
+    got: &HostTensor,
+    want: &HostTensor,
+    at: impl FnOnce() -> String,
+) -> Result<(), ParityError> {
+    compare_step(class, got, want).map_err(|difference| RowCheck::from(difference).at(at()))
 }
 
 /// Asserts every element of `got` is within `class.tolerance() * max(|oracle|, 1)` of the oracle's `want`: the
@@ -810,7 +832,7 @@ pub fn run_once(
     g: &Graph,
     consts: &[ConstFixture],
     slots: &[StepFixture],
-) -> Result<HostTensor, String> {
+) -> Result<HostTensor, ParityError> {
     run_once_under(exec, target, g, consts, slots, MatmulPrecision::Exact)
 }
 
@@ -823,7 +845,7 @@ pub fn run_once_under(
     consts: &[ConstFixture],
     slots: &[StepFixture],
     policy: impl Into<Policy>,
-) -> Result<HostTensor, String> {
+) -> Result<HostTensor, ParityError> {
     run_once_classed_under(exec, target, g, consts, slots, policy).map(|(output, _)| output)
 }
 
@@ -836,26 +858,26 @@ pub fn run_once_classed_under(
     consts: &[ConstFixture],
     slots: &[StepFixture],
     policy: impl Into<Policy>,
-) -> Result<(HostTensor, Tier2Class), String> {
+) -> Result<(HostTensor, Tier2Class), ParityError> {
     let policy = policy.into();
+    let call = |what: &'static str| move || format!("run_once: {what}");
     let mut builder = WeightStore::builder();
     for c in consts {
+        let at = || format!("run_once: const `{}`", c.name);
         let dense = DenseWeight::try_new(
             c.tensor.dtype(),
             c.tensor.shape().to_vec(),
             StoredBytes::from(c.tensor.view().bytes().to_vec()),
         )
-        .map_err(|e| format!("run_once: const `{}`: {e}", c.name))?;
-        builder
-            .insert(c.name, WeightEntry::Dense(dense))
-            .map_err(|e| format!("run_once: const `{}`: {e}", c.name))?;
+        .at(at)?;
+        builder.insert(c.name, WeightEntry::Dense(dense)).at(at)?;
     }
     let store = builder.build();
     let mut weights = ConstWeights::new(&store);
     let g = weights.graph(g);
     let exe = exec
         .load_weights(Arc::new(store.clone()), Arc::new(weights.map()))
-        .map_err(|e| format!("run_once: load_weights: {e}"))?;
+        .at(call("load_weights"))?;
     let staged = poot_graph_plan::test_support::compile_single(
         &g,
         target,
@@ -866,11 +888,9 @@ pub fn run_once_classed_under(
                 .with_matmul_precision(policy.precision)
         },
     )
-    .map_err(|e| format!("run_once: compile_staged: {e}"))?;
+    .at(call("compile_staged"))?;
     let class = staged.numerics_class();
-    let entry = exec
-        .add_entry(exe, &staged)
-        .map_err(|e| format!("run_once: add_entry: {e}"))?;
+    let entry = exec.add_entry(exe, &staged).at(call("add_entry"))?;
     let output = exec
         .step(
             exe,
@@ -878,13 +898,11 @@ pub fn run_once_classed_under(
             &BoundStep::new(&g, slots)?.inputs(),
             &mut NoSync,
         )
-        .map_err(|e| format!("run_once: step: {e}"))?
+        .at(call("step"))?
         .to_host()
-        .map_err(|e| format!("run_once: read: {e}"))?;
-    exec.remove_entry(exe, entry)
-        .map_err(|e| format!("run_once: remove_entry: {e}"))?;
-    exec.unload(exe)
-        .map_err(|e| format!("run_once: unload: {e}"))?;
+        .at(call("read"))?;
+    exec.remove_entry(exe, entry).at(call("remove_entry"))?;
+    exec.unload(exe).at(call("unload"))?;
     Ok((output, class))
 }
 
@@ -943,7 +961,7 @@ pub fn run_parity(
     target: Target,
     fixture: &Fixture,
     oracle: &mut Oracle<'_>,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     run_parity_under(exec, target, fixture, MatmulPrecision::Exact, oracle)
 }
 
@@ -957,15 +975,14 @@ pub fn run_parity_under(
     fixture: &Fixture,
     policy: impl Into<Policy>,
     oracle: &mut Oracle<'_>,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
+    let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
         .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
-        .map_err(|e| format!("{}: load_weights: {e}", fixture.name))?;
+        .at(call("load_weights"))?;
     let program = staged_under(exec, fixture, target, policy);
     let class = program.numerics_class();
-    let entry = exec
-        .add_entry(exe, &program)
-        .map_err(|e| format!("{}: add_entry: {e}", fixture.name))?;
+    let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;
     for (i, step) in fixture.steps.iter().enumerate() {
         let expected = oracle(step);
         let got = exec
@@ -975,12 +992,12 @@ pub fn run_parity_under(
                 &BoundStep::new(&fixture.graph, step)?.inputs(),
                 &mut NoSync,
             )
-            .map_err(|e| format!("{}: step {i}: {e}", fixture.name))?
+            .at(|| format!("{}: step {i}", fixture.name))?
             .to_host()
-            .map_err(|e| format!("{}: read {i}: {e}", fixture.name))?;
-        compare_step(class, &got, &expected).map_err(|e| {
+            .at(|| format!("{}: read {i}", fixture.name))?;
+        require_step(class, &got, &expected, || {
             format!(
-                "{}: step {i}'s replayed output does not match the oracle: {e}",
+                "{}: step {i}'s replayed output does not match the oracle",
                 fixture.name
             )
         })?;
@@ -994,17 +1011,16 @@ pub fn run_parity_under(
             &BoundStep::new(&fixture.graph, first)?.inputs(),
             &mut NoSync,
         )
-        .map_err(|e| format!("{}: repeat step: {e}", fixture.name))?
+        .at(call("repeat step"))?
         .to_host()
-        .map_err(|e| format!("{}: repeat read: {e}", fixture.name))?;
-    compare_step(class, &got, &expected).map_err(|e| {
-        format!(
-            "{}: the repeated replay step does not match the oracle: {e}",
-            fixture.name
-        )
-    })?;
-    exec.unload(exe)
-        .map_err(|e| format!("{}: unload: {e}", fixture.name))?;
+        .at(call("repeat read"))?;
+    require_step(
+        class,
+        &got,
+        &expected,
+        call("the repeated replay step does not match the oracle"),
+    )?;
+    exec.unload(exe).at(call("unload"))?;
     Ok(())
 }
 
@@ -1015,7 +1031,7 @@ pub fn run_outputs(
     exec: &mut dyn Executor,
     target: Target,
     fixture: &Fixture,
-) -> Result<Vec<HostTensor>, String> {
+) -> Result<Vec<HostTensor>, ParityError> {
     run_outputs_under(exec, target, fixture, MatmulPrecision::Exact)
 }
 
@@ -1025,14 +1041,15 @@ pub fn run_outputs_under(
     target: Target,
     fixture: &Fixture,
     policy: impl Into<Policy>,
-) -> Result<Vec<HostTensor>, String> {
+) -> Result<Vec<HostTensor>, ParityError> {
     let policy = policy.into();
+    let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
         .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
-        .map_err(|e| format!("{}: load_weights: {e}", fixture.name))?;
+        .at(call("load_weights"))?;
     let entry = exec
         .add_entry(exe, &staged_under(exec, fixture, target, policy))
-        .map_err(|e| format!("{}: add_entry: {e}", fixture.name))?;
+        .at(call("add_entry"))?;
     let mut outputs = Vec::with_capacity(fixture.steps.len());
     for (i, step) in fixture.steps.iter().enumerate() {
         outputs.push(
@@ -1042,13 +1059,12 @@ pub fn run_outputs_under(
                 &BoundStep::new(&fixture.graph, step)?.inputs(),
                 &mut NoSync,
             )
-            .map_err(|e| format!("{}: step {i}: {e}", fixture.name))?
+            .at(|| format!("{}: step {i}", fixture.name))?
             .to_host()
-            .map_err(|e| format!("{}: read {i}: {e}", fixture.name))?,
+            .at(|| format!("{}: read {i}", fixture.name))?,
         );
     }
-    exec.unload(exe)
-        .map_err(|e| format!("{}: unload: {e}", fixture.name))?;
+    exec.unload(exe).at(call("unload"))?;
     Ok(outputs)
 }
 
@@ -1059,13 +1075,13 @@ pub fn run_outputs_under(
 fn step_device_time(
     name: &str,
     device_time: &poot_executor::DeviceTime,
-) -> Result<std::time::Duration, String> {
+) -> Result<std::time::Duration, ParityError> {
     let poot_executor::DeviceTime::Measured(measured) = device_time else {
-        return Err(format!("{name}: the device reports no timestamps"));
+        return Err(RowCheck::NoTimestamps.at(name));
     };
     measured
         .device_span
-        .ok_or_else(|| format!("{name}: no device span"))
+        .ok_or_else(|| RowCheck::NoDeviceSpan.at(name))
 }
 
 /// Load `fixture` onto `exec` and step its first step `repeats` times, returning each step's device span
@@ -1076,17 +1092,18 @@ pub fn run_device_times(
     target: Target,
     fixture: &Fixture,
     repeats: usize,
-) -> Result<Vec<std::time::Duration>, String> {
+) -> Result<Vec<std::time::Duration>, ParityError> {
+    let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
         .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
-        .map_err(|e| format!("{}: load_weights: {e}", fixture.name))?;
+        .at(call("load_weights"))?;
     let entry = exec
         .add_entry(exe, &staged_on(exec, fixture, target))
-        .map_err(|e| format!("{}: add_entry: {e}", fixture.name))?;
+        .at(call("add_entry"))?;
     let step = fixture
         .steps
         .first()
-        .ok_or_else(|| format!("{}: no step", fixture.name))?;
+        .ok_or_else(|| RowCheck::NoStep.at(fixture.name))?;
     let mut times = Vec::with_capacity(repeats);
     for i in 0..repeats {
         let out = exec
@@ -1096,12 +1113,11 @@ pub fn run_device_times(
                 &BoundStep::new(&fixture.graph, step)?.inputs(),
                 &mut NoSync,
             )
-            .map_err(|e| format!("{}: step {i}: {e}", fixture.name))?;
+            .at(|| format!("{}: step {i}", fixture.name))?;
         times.push(step_device_time(fixture.name, &out.device_time())?);
         drop(out);
     }
-    exec.unload(exe)
-        .map_err(|e| format!("{}: unload: {e}", fixture.name))?;
+    exec.unload(exe).at(call("unload"))?;
     Ok(times)
 }
 
@@ -1116,7 +1132,7 @@ pub fn receipt(
     fixtures: &[&Fixture],
     rounds: usize,
     repeats: usize,
-) -> Result<Vec<Vec<std::time::Duration>>, String> {
+) -> Result<Vec<Vec<std::time::Duration>>, ParityError> {
     let mut samples = vec![Vec::new(); fixtures.len()];
     for round in 0..rounds {
         let order: Vec<usize> = if round % 2 == 0 {
@@ -1144,15 +1160,14 @@ pub fn run_capture_replay(
     target: Target,
     fixture: &Fixture,
     oracle: &mut Oracle<'_>,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
+    let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
         .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
-        .map_err(|e| format!("{}: load_weights: {e}", fixture.name))?;
+        .at(call("load_weights"))?;
     let program = staged_on(exec, fixture, target);
     let class = program.numerics_class();
-    let entry = exec
-        .add_entry(exe, &program)
-        .map_err(|e| format!("{}: add_entry: {e}", fixture.name))?;
+    let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;
     let mut first_pass = Vec::with_capacity(fixture.steps.len());
     for (i, step) in fixture.steps.iter().enumerate() {
         let expected = oracle(step);
@@ -1163,19 +1178,19 @@ pub fn run_capture_replay(
                 &BoundStep::new(&fixture.graph, step)?.inputs(),
                 &mut NoSync,
             )
-            .map_err(|e| format!("{}: step {i}: {e}", fixture.name))?
+            .at(|| format!("{}: step {i}", fixture.name))?
             .to_host()
-            .map_err(|e| format!("{}: read {i}: {e}", fixture.name))?;
-        compare_step(class, &got, &expected).map_err(|e| {
+            .at(|| format!("{}: read {i}", fixture.name))?;
+        require_step(class, &got, &expected, || {
             format!(
-                "{}: step {i}'s output does not match the oracle: {e}",
+                "{}: step {i}'s output does not match the oracle",
                 fixture.name
             )
         })?;
         first_pass.push(got);
     }
     exec.reset_state(exe, StateScope::All)
-        .map_err(|e| format!("{}: reset_state: {e}", fixture.name))?;
+        .at(call("reset_state"))?;
     for (i, (step, recorded)) in fixture.steps.iter().zip(&first_pass).enumerate() {
         let replayed = exec
             .step(
@@ -1184,9 +1199,9 @@ pub fn run_capture_replay(
                 &BoundStep::new(&fixture.graph, step)?.inputs(),
                 &mut NoSync,
             )
-            .map_err(|e| format!("{}: replay step {i}: {e}", fixture.name))?
+            .at(|| format!("{}: replay step {i}", fixture.name))?
             .to_host()
-            .map_err(|e| format!("{}: replay read {i}: {e}", fixture.name))?;
+            .at(|| format!("{}: replay read {i}", fixture.name))?;
         let (recorded, replayed) = (recorded.view().bytes(), replayed.view().bytes());
         if recorded != replayed {
             let first = recorded
@@ -1194,15 +1209,14 @@ pub fn run_capture_replay(
                 .zip(replayed)
                 .position(|(a, b)| a != b)
                 .unwrap_or(recorded.len().min(replayed.len()));
-            return Err(format!(
-                "{}: replay step {i} is not bit-identical to the first pass (first differing byte {first} of {})",
-                fixture.name,
-                recorded.len()
-            ));
+            return Err(RowCheck::ReplayBytes {
+                first_byte: first,
+                len: recorded.len(),
+            }
+            .at(format!("{}: replay step {i}", fixture.name)));
         }
     }
-    exec.unload(exe)
-        .map_err(|e| format!("{}: unload: {e}", fixture.name))?;
+    exec.unload(exe).at(call("unload"))?;
     Ok(())
 }
 
@@ -1212,7 +1226,7 @@ mod device_time_tests {
 
     use poot_executor::{DeviceTime, MeasuredDeviceTime};
 
-    use super::step_device_time;
+    use super::{ParityError, RowCheck, step_device_time};
 
     /// PTX reports a graph-replay span and no per-dispatch durations: the receipt reads that span.
     ///
@@ -1226,15 +1240,18 @@ mod device_time_tests {
             dispatches: Vec::new(),
         });
         assert_eq!(
-            step_device_time("row", &ptx_shaped),
-            Ok(Duration::from_micros(7))
+            step_device_time("row", &ptx_shaped).expect("a device span"),
+            Duration::from_micros(7)
         );
     }
 
     #[test]
     fn unknown_device_time_is_refused_not_fabricated() {
         let err = step_device_time("row", &DeviceTime::Unknown).unwrap_err();
-        assert!(err.contains("no timestamps"), "{err}");
+        assert!(
+            matches!(&err, ParityError::Check { source, .. } if matches!(**source, RowCheck::NoTimestamps)),
+            "{err:?}"
+        );
     }
 }
 
@@ -1313,7 +1330,16 @@ mod compare_tests {
         let far = perturbed(&want, PUBLISHED_REASSOCIATING, 2.0);
         let err = compare_step(class, &far, &want)
             .expect_err("a result 2x the tolerance off the oracle must fail");
-        assert!(err.contains("outside the Reassociating tolerance"), "{err}");
+        assert!(
+            matches!(
+                err,
+                StepDifference::OffTolerance {
+                    class: Tier2Class::Reassociating,
+                    ..
+                }
+            ),
+            "{err}"
+        );
         compare_step(
             class,
             &perturbed(&want, PUBLISHED_REASSOCIATING, 0.5),
@@ -1408,7 +1434,19 @@ mod compare_tests {
             run_parity(exec.as_mut(), target, &fused_chain(), &mut oracle)
         };
         let err = run(2.0).expect_err("a device 2x the reassociating tolerance off must fail");
-        assert!(err.contains("outside the Reassociating tolerance"), "{err}");
+        assert!(
+            matches!(
+                &err,
+                ParityError::Check { source, .. } if matches!(
+                    **source,
+                    RowCheck::Differs(StepDifference::OffTolerance {
+                        class: Tier2Class::Reassociating,
+                        ..
+                    })
+                )
+            ),
+            "{err:?}"
+        );
         run(0.5).expect("a device 0.5x the tolerance off must pass");
     }
 
@@ -1425,17 +1463,20 @@ mod compare_tests {
 
         let nan = HostTensor::f32(want.shape().to_vec(), vec![f32::NAN; want.numel()]);
         let err = compare_step(class, &nan, &want).expect_err("an all-NaN output must fail");
-        assert!(err.contains("actual NaN"), "{err}");
+        assert!(
+            matches!(&err, StepDifference::OffTolerance { worst, .. } if worst.to_string().contains("actual NaN")),
+            "{err}"
+        );
 
         let wrong_shape = HostTensor::f32(vec![want.numel()], vec![0.0; want.numel()]);
         let err = compare_step(class, &wrong_shape, &want)
             .expect_err("a differently shaped output must fail");
-        assert!(err.contains("vs the oracle's"), "{err}");
+        assert!(matches!(err, StepDifference::Type { .. }), "{err}");
 
         let wrong_dtype = HostTensor::i32(want.shape().to_vec(), vec![0; want.numel()]);
         let err = compare_step(class, &wrong_dtype, &want)
             .expect_err("a differently typed output must fail");
-        assert!(err.contains("vs the oracle's"), "{err}");
+        assert!(matches!(err, StepDifference::Type { .. }), "{err}");
 
         let empty = HostTensor::f32(vec![0], Vec::new());
         assert!(
@@ -1455,7 +1496,7 @@ mod compare_tests {
         let zeros = HostTensor::f32(vec![4, 8], vec![0.0; 32]);
         let err = compare_step(class, &zeros, &zeros)
             .expect_err("an all-zero oracle output must be refused");
-        assert!(err.contains("signal floor"), "{err}");
+        assert!(matches!(err, StepDifference::NoSignal { .. }), "{err}");
         let faint = HostTensor::f32(vec![4, 8], vec![signal_floor(class) * 0.5; 32]);
         assert!(compare_step(class, &faint, &faint).is_err());
         compare_step(class, &oracle_output(), &oracle_output())

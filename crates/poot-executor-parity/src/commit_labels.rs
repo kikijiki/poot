@@ -20,6 +20,9 @@ use poot_quant::weights::WeightStore;
 use poot_tensor::{DType, HostTensor};
 use poot_weights::WeightMap;
 
+use crate::error::CallContext;
+use crate::{ParityError, RowCheck};
+
 /// The late input of the fixture: a constant, built once the first stage is on the device.
 struct Late {
     keys: [SlotKey; 1],
@@ -40,32 +43,28 @@ impl LateInputs for Late {
 pub fn run_dispatch_labels_survive_the_stage_commit(
     exec: &mut dyn Executor,
     target: Target,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
+    let call = |what: &'static str| move || format!("dispatch labels: {what}");
+    let build = || "dispatch labels: build the fixture".to_string();
     let b = Builder::for_tests();
     let state = b
         .state_input("a", TensorType::f32(vec![2]), StateRole::Recurrent)
-        .map_err(|e| e.to_string())?;
+        .at(build)?;
     let x = b
         .slot_named(Slot::Activation, "x", TensorType::f32(vec![2]))
-        .map_err(|e| e.to_string())?;
+        .at(build)?;
     let late = b
         .slot_named(Slot::Activation, "late", TensorType::f32(vec![2]))
-        .map_err(|e| e.to_string())?;
-    let carried = b
-        .binary(ElementwiseBinOp::Add, state, x)
-        .map_err(|e| e.to_string())?;
+        .at(build)?;
+    let carried = b.binary(ElementwiseBinOp::Add, state, x).at(build)?;
     let y = b
         .binary_scalar(ElementwiseBinOp::Add, carried, Scalar::F32(1.0))
-        .map_err(|e| e.to_string())?;
+        .at(build)?;
     let doubled = b
         .binary_scalar(ElementwiseBinOp::Mul, y, Scalar::F32(2.0))
-        .map_err(|e| e.to_string())?;
-    let shifted = b
-        .binary(ElementwiseBinOp::Add, doubled, late)
-        .map_err(|e| e.to_string())?;
-    let out = b
-        .unary(ElementwiseUnOp::Neg, shifted)
-        .map_err(|e| e.to_string())?;
+        .at(build)?;
+    let shifted = b.binary(ElementwiseBinOp::Add, doubled, late).at(build)?;
+    let out = b.unary(ElementwiseUnOp::Neg, shifted).at(build)?;
     let boundary = poot_graph_ir::BoundaryId(y.id());
     let graph = b
         .finish(
@@ -73,7 +72,7 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
                 .with_export(boundary, y)
                 .with_state(&[(state, carried)]),
         )
-        .map_err(|e| e.to_string())?;
+        .at(build)?;
     let program = poot_graph_plan::test_support::compile_single(
         &graph,
         target,
@@ -81,23 +80,23 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
             .compile_options(CompileLimits::STANDARD)
             .with_late(boundary),
     )
-    .map_err(|e| format!("the fixture compiles: {e}"))?;
+    .at(call("compile the fixture"))?;
     if program.late_after().is_none() {
-        return Err("the fixture is cut into two stages by its late input".into());
+        return Err(RowCheck::NotCutByLateInput.at("dispatch labels"));
     }
 
     let store = WeightStore::builder().build();
     let map = WeightMap::builder(&store).build();
     let exe = exec
         .load_weights(Arc::new(store), Arc::new(map))
-        .map_err(|e| e.to_string())?;
-    let entry = exec.add_entry(exe, &program).map_err(|e| e.to_string())?;
+        .at(call("load_weights"))?;
+    let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;
     let x = [1.0f32, 2.0].map(f32::to_le_bytes).concat();
     let mut inputs = StepInputs::new();
     inputs.push(
         SlotKey::new(Slot::Activation, Some("x")),
         &[2],
-        poot_tensor::HostView::new(DType::F32, 2, &x).map_err(|e| e.to_string())?,
+        poot_tensor::HostView::new(DType::F32, 2, &x).at(call("bind x"))?,
     );
     let mut late = Late {
         keys: [SlotKey::new(Slot::Activation, Some("late"))],
@@ -105,15 +104,15 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
     let mark = exec.stats().timing.mark();
     let time = exec
         .step_late(exe, entry, &inputs, &mut late, &mut NoSync)
-        .map_err(|e| e.to_string())?
+        .at(call("step"))?
         .device_time();
     let DeviceTime::Measured(measured) = time else {
-        return Err("a timing-enabled device must report Measured".into());
+        return Err(RowCheck::NotMeasured.at("dispatch labels"));
     };
     let rows = measured.dispatches.len();
     let stats = exec.stats();
     let report = poot_profile::Report::window(&stats.timing, &mark, &[entry.raw()]);
-    exec.unload(exe).map_err(|e| e.to_string())?;
+    exec.unload(exe).at(call("unload"))?;
 
     let named: u64 = report
         .buckets
@@ -122,10 +121,11 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
         .map(|(_, bucket)| bucket.dispatch_count)
         .sum();
     if report.buckets.contains_key("unknown") || named as usize != rows || rows == 0 {
-        return Err(format!(
-            "the step's {rows} dispatch times must each name a plan step, found {:?}",
-            report.buckets
-        ));
+        return Err(RowCheck::UnnamedDispatches {
+            rows,
+            buckets: format!("{:?}", report.buckets),
+        }
+        .at("dispatch labels"));
     }
     Ok(())
 }

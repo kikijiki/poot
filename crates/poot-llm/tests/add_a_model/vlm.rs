@@ -13,7 +13,8 @@ use poot_models::io::{InputValue, RequestInputs};
 use poot_models::model::FamilyKey;
 use poot_models::model::ModelError;
 use poot_models::multimodal::front_end::{
-    ChatTurn, FrontEnd, FrontEndError, Image, Media, Prepared, Towers, check_turn_media,
+    ChatTurn, FrontEnd, FrontEndError, Image, Media, MediaRefusal, Prepared, Towers,
+    check_turn_media,
 };
 use poot_models::registry::{ConfigSource, FamilyEntry, Fixture, ModelParts, RawConfig};
 use poot_quant::weights::WeightStore;
@@ -79,9 +80,9 @@ impl FrontEnd for Preprocessor {
     ) -> Result<Prepared, FrontEndError> {
         check_turn_media(turns, media.len())?;
         let [Media::Image(image)] = media else {
-            return Err(FrontEndError::Refused(
-                "this model takes exactly one image".into(),
-            ));
+            return Err(
+                MediaRefusal::Unservable("this model takes exactly one image".into()).into(),
+            );
         };
         let question = text
             .encode(turns[0].text)

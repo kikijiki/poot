@@ -18,10 +18,11 @@ use poot_graph_ir::{
     Atom, AttentionAttrs, Builder, MatmulPrecision, OpKind, OperandPrecision, Slot, TensorType,
 };
 use poot_graph_plan::Target;
-use poot_graph_plan::{CompileLimits, CompileOptions};
+use poot_graph_plan::{Capability, CompileLimits, CompileOptions};
 use poot_tensor::{DType, HostTensor};
 
-use crate::Fixture;
+use crate::error::CallContext;
+use crate::{Fixture, ParityError, RowCheck};
 
 const HQ: usize = 4;
 const HKV: usize = 2;
@@ -120,7 +121,8 @@ fn run_steps(
     target: Target,
     fixture: &Fixture,
     range_check: bool,
-) -> Result<Vec<HostTensor>, String> {
+) -> Result<Vec<HostTensor>, ParityError> {
+    let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let options = narrowed_options(exec, range_check);
     let staged = crate::compile_fixture(fixture, target, &options);
     let exe = exec
@@ -128,10 +130,8 @@ fn run_steps(
             Arc::new(fixture.store.clone()),
             crate::fixture_weights(fixture),
         )
-        .map_err(|e| format!("{}: load_weights: {e}", fixture.name))?;
-    let entry = exec
-        .add_entry(exe, &staged)
-        .map_err(|e| format!("{}: add_entry: {e}", fixture.name))?;
+        .at(call("load_weights"))?;
+    let entry = exec.add_entry(exe, &staged).at(call("add_entry"))?;
     let mut outputs = Vec::with_capacity(fixture.steps.len());
     let mut failure = None;
     for (i, step) in fixture.steps.iter().enumerate() {
@@ -140,16 +140,17 @@ fn run_steps(
             Ok(mut output) => outputs.push(
                 output
                     .to_host()
-                    .map_err(|e| format!("{}: read {i}: {e}", fixture.name))?,
+                    .at(|| format!("{}: read {i}", fixture.name))?,
             ),
             Err(e) => {
-                failure = Some(format!("{}: step {i}: {e}", fixture.name));
+                failure = Err::<(), _>(e)
+                    .at(|| format!("{}: step {i}", fixture.name))
+                    .err();
                 break;
             }
         }
     }
-    exec.unload(exe)
-        .map_err(|e| format!("{}: unload: {e}", fixture.name))?;
+    exec.unload(exe).at(call("unload"))?;
     failure.map_or(Ok(outputs), Err)
 }
 
@@ -159,35 +160,39 @@ fn expect_fault(
     target: Target,
     fixture: &Fixture,
     names: &[&str],
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     match run_steps(exec, target, fixture, true) {
-        Ok(_) => Err(format!(
-            "{}: the detector let a step past f16's range pass",
-            fixture.name
-        )),
-        Err(message) if names.iter().all(|name| message.contains(name)) => Ok(()),
-        Err(message) => Err(format!(
-            "{}: the fault does not name {names:?}: {message}",
-            fixture.name
-        )),
+        Ok(_) => Err(RowCheck::DetectorPassed.at(fixture.name)),
+        Err(fault) => {
+            let message = fault.to_string();
+            if names.iter().all(|name| message.contains(name)) {
+                Ok(())
+            } else {
+                Err(RowCheck::FaultDoesNotName {
+                    names: names.iter().map(ToString::to_string).collect(),
+                    fault: Box::new(fault),
+                }
+                .at(fixture.name))
+            }
+        }
     }
 }
 
-/// Every step of `fixture` runs and publishes only finite values.
-fn expect_finite(outputs: Vec<HostTensor>, name: &str) -> Result<(), String> {
+/// Every step of `outputs`, the row `name`'s, holds only finite values.
+fn expect_finite(outputs: Vec<HostTensor>, name: &str) -> Result<(), ParityError> {
     for (step, output) in outputs.iter().enumerate() {
         let values = output
             .to_f32()
-            .map_err(|e| format!("{name}: an output does not read as f32: {e}"))?;
+            .at(|| format!("{name}: an output does not read as f32"))?;
         if values.iter().any(|v| !v.is_finite()) {
-            return Err(format!("{name}: step {step}: a non-finite output"));
+            return Err(RowCheck::NonFinite.at(format!("{name}: step {step}")));
         }
     }
     Ok(())
 }
 
 /// The detector's three claims on the device `exec` drives (module docs).
-pub fn run_range_check(exec: &mut dyn Executor, target: Target) -> Result<(), String> {
+pub fn run_range_check(exec: &mut dyn Executor, target: Target) -> Result<(), ParityError> {
     for fixture in crate::f16_range::block_fixtures() {
         expect_fault(exec, target, &fixture, &["f16_range.", ".activation"])?;
     }
@@ -201,15 +206,20 @@ pub fn run_range_check(exec: &mut dyn Executor, target: Target) -> Result<(), St
     if let Err(error) =
         crate::try_compile_fixture(&softcapped, target, &narrowed_options(exec, true))
     {
-        return if error.contains("NoMatrixUnitSchedule") {
+        return if error.refused_capability() == Some(&Capability::NoMatrixUnitSchedule) {
             Ok(())
         } else {
             Err(error)
         };
     }
     let silent = run_steps(exec, target, &softcapped, false)?;
-    expect_finite(silent, softcapped.name)
-        .map_err(|e| format!("{e}: the softcap was expected to keep the overflow finite"))?;
+    expect_finite(
+        silent,
+        &format!(
+            "{}: the softcap was expected to keep the overflow finite",
+            softcapped.name
+        ),
+    )?;
     expect_fault(
         exec,
         target,

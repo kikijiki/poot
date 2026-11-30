@@ -346,13 +346,15 @@ fn a_constraint_that_does_not_compile_is_a_400_and_a_server_text_failure_a_500()
     let refused = apply_guided(
         Sampler::greedy(),
         model.text(),
-        &None,
-        &None,
-        &Some("root ::= (".to_string()),
-        &None,
-        &None,
-        &None,
-        &None,
+        GuidedFields {
+            guided_choice: &None,
+            guided_regex: &None,
+            guided_grammar: &Some("root ::= (".to_string()),
+            guided_json: &None,
+            response_format: &None,
+            tools: &None,
+            tool_choice: &None,
+        },
     )
     .map(drop)
     .expect_err("the grammar does not parse");
@@ -363,7 +365,10 @@ fn a_constraint_that_does_not_compile_is_a_400_and_a_server_text_failure_a_500()
         (400, "invalid_request_error")
     );
 
-    let server = ApiError::from(poot_text::TextError::Msg("a decode failed".into()));
+    let server = ApiError::from(poot_text::TextError::Tokenizer {
+        op: poot_text::TokenizerOp::Decode,
+        source: "a decode failed".into(),
+    });
     assert_eq!(server.status_and_type(), (500, "server_error"));
 }
 

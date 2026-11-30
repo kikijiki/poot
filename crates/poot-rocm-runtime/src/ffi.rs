@@ -34,10 +34,10 @@ impl Hsa {
                 LoadScope::Global,
             )
         }
-        .map_err(|error| super::RocmError::LibraryNotFound(error.to_string()))?;
+        .map_err(super::RocmError::LibraryNotFound)?;
 
         // SAFETY: `lib` was opened under an HSA runtime soname.
-        let funcs = unsafe { Funcs::resolve(&lib) }.map_err(super::RocmError::MissingSymbol)?;
+        let funcs = unsafe { Funcs::resolve(&lib) }?;
         Ok(Hsa { _lib: lib, funcs })
     }
 }
@@ -221,8 +221,9 @@ fnptr!(
     *const bindings::hsa_signal_t,
     bindings::hsa_signal_t
 );
-// Zero-fill of a fresh allocation on the device: `hsa_amd_memory_fill(ptr, value, count)` writes `count`
-// 32-bit words of `value`, so a new buffer is zeroed without a host buffer and a DMA.
+// Zero-fill of a fresh device-pool allocation on the device (`RocmContext::zero_fill`):
+// `hsa_amd_memory_fill(ptr, value, count)` writes `count` 32-bit words of `value`, so a new buffer is zeroed
+// without a host buffer and a DMA.
 fnptr!(
     HsaAmdMemoryFill,
     bindings::hsa_status_t,
@@ -457,13 +458,15 @@ impl Funcs {
     ///
     /// `lib` must be the HSA runtime library, so each symbol has the header declaration its field type
     /// is checked against (see `declared_as!`).
-    unsafe fn resolve(lib: &Library) -> Result<Self, &'static str> {
+    unsafe fn resolve(lib: &Library) -> Result<Self, crate::RocmError> {
         macro_rules! sym {
             ($p:ident) => {{
                 let name = CStr::from_bytes_with_nul(concat!(stringify!($p), "\0").as_bytes()).unwrap();
                 // SAFETY: the field's type equals the header declaration of `$p` (`declared_as!`), and
                 // `lib` is the HSA runtime (caller contract).
-                unsafe { lib.symbol_fn(name) }.ok_or(stringify!($p))?
+                unsafe { lib.symbol_fn(name) }.ok_or(crate::RocmError::MissingSymbol {
+                    symbol: stringify!($p),
+                })?
             }};
         }
         Ok(Funcs {

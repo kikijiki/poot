@@ -77,32 +77,41 @@ fn returned_queue_contract_is_validated_before_use() {
     )
     .expect("a smaller returned ring is valid when its real properties are admitted");
 
-    for actual in [
-        QueueProperties {
-            queue_type: 2,
-            features: 1,
-            size: 1_024,
-        },
-        QueueProperties {
-            queue_type: 0,
-            features: 0,
-            size: 1_024,
-        },
-        QueueProperties {
-            queue_type: 0,
-            features: 1,
-            size: 0,
-        },
-        QueueProperties {
-            queue_type: 0,
-            features: 1,
-            size: 1_000,
-        },
+    let (queue_type, features, size) = (0, 1, 1_024);
+    for (queue_type, features, size, violation) in [
+        (
+            2,
+            features,
+            size,
+            QueueViolation::Type {
+                requested: 0,
+                returned: 2,
+            },
+        ),
+        (
+            queue_type,
+            0,
+            size,
+            QueueViolation::NoKernelDispatch { features: 0 },
+        ),
+        (queue_type, features, 0, QueueViolation::Size { size: 0 }),
+        (
+            queue_type,
+            features,
+            1_000,
+            QueueViolation::Size { size: 1_000 },
+        ),
     ] {
-        assert!(matches!(
-            validate_created_queue(request, actual),
-            Err(RocmError::QueueContract(_))
-        ));
+        let actual = QueueProperties {
+            queue_type,
+            features,
+            size,
+        };
+        let refused = validate_created_queue(request, actual);
+        assert!(
+            matches!(&refused, Err(RocmError::QueueContract(found)) if *found == violation),
+            "{actual:?}: {refused:?}"
+        );
     }
 }
 
@@ -1360,6 +1369,126 @@ fn dropping_a_bound_buffer_keeps_its_allocation_until_the_kernarg_drops() {
     );
 }
 
+/// POOT-1659: an enqueued batch owns what its packets address until the host has proven it complete. The
+/// caller drops the kernarg, which is what an unloaded executable's recording holds, and every data buffer
+/// while the batch is pending: nothing is freed before `synchronize`, whether or not the kernel has run, and
+/// everything is freed by it. Mutation: build the batch's `Held` in `enqueue` with no kernargs; the first
+/// live-bytes check sees the three buffers already freed.
+#[test]
+fn an_enqueued_replay_keeps_its_buffers_until_the_host_completes_it() {
+    let Some(ctx) =
+        open_context_or_skip("an_enqueued_replay_keeps_its_buffers_until_the_host_completes_it")
+    else {
+        return;
+    };
+    let body = poot_kernel_ir::fixtures::add_kernel();
+    let (module, compiled) = compile_and_load(&ctx, "add", &body);
+    let add = ctx
+        .lookup_kernel(&module, compiled.entry_point())
+        .expect("lookup add");
+    let memory = ctx.hsa.memory.clone();
+    let live = || memory.snapshot(BufferRole::Activation).live_bytes;
+    let live_before = live();
+    let [a, b, out] = [(); 3].map(|()| {
+        ctx.allocate_f32(4, BufferRole::Activation)
+            .expect("allocate_f32")
+    });
+    let live_bound = live();
+    assert_eq!(live_bound, live_before + 3 * 4 * 4);
+    let kernarg = ctx
+        .bind_kernarg(
+            &add,
+            &[
+                KernargSlot::at_base(&a, 4),
+                KernargSlot::at_base(&b, 4),
+                KernargSlot::at_base(&out, 4),
+            ],
+        )
+        .expect("bind add");
+    ctx.enqueue_graph_batched(
+        &[(add, kernarg, (4, 1, 1), (4, 1, 1))],
+        &[&[ElementKind::F32; 3]],
+    )
+    .expect("enqueue");
+    drop([a, b, out]);
+
+    assert_eq!(
+        live(),
+        live_bound,
+        "the pending batch must keep the dropped buffers' allocations live"
+    );
+    ctx.synchronize().expect("synchronize");
+    assert_eq!(
+        live(),
+        live_before,
+        "the completed batch releases the allocations"
+    );
+}
+
+/// The fills [`late_fill`] accepted and has not written yet, each `(address, 32-bit words)`.
+static LATE_FILLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// An `hsa_amd_memory_fill` of zeros that reports success before they are in memory: it records the range,
+/// and the row writes it later.
+unsafe extern "C" fn late_fill(
+    ptr: *mut c_void,
+    value: u32,
+    count: usize,
+) -> bindings::hsa_status_t {
+    assert_eq!(value, 0, "the runtime only fills zeros");
+    LATE_FILLS.lock().unwrap().push((ptr as usize, count));
+    bindings::HSA_STATUS_SUCCESS
+}
+
+/// POOT-1659: on gfx1151 `hsa_amd_memory_fill`, a dispatch on ROCr's own queue, returned success while its
+/// zeros were not in memory yet. A fill that lands after the host wrote the allocation zeroes what was
+/// written, and in a kernarg segment those are the buffer pointers the kernel then reads through. So the
+/// host zeroes a host-visible allocation itself and leaves no fill to land. The fake stands for the late
+/// fill: it succeeds at once, and the row writes what it deferred after the bind. Mutation: in `zero_fill`,
+/// send a host-visible allocation to `hsa_amd_memory_fill`; the landed fill zeroes the bound pointers.
+#[test]
+fn a_bound_kernarg_survives_a_zero_fill_that_lands_late() {
+    let Some(mut ctx) = open_context_or_skip("a_bound_kernarg_survives_a_zero_fill") else {
+        return;
+    };
+    assert_eq!(
+        ctx.upload_strategy(),
+        UploadStrategy::HostWrite,
+        "the row is about the host-visible pool"
+    );
+    Arc::get_mut(&mut ctx.hsa)
+        .expect("a context that has allocated nothing is its runtime's only owner")
+        .hsa
+        .funcs
+        .hsa_amd_memory_fill = late_fill;
+    let data = ctx
+        .allocate_f32(4, BufferRole::Input)
+        .expect("allocate the bound buffer");
+    let kernel = KernelHandle::for_test(0, 64, 0, 0, &[]);
+
+    let bound = ctx
+        .bind_kernarg(&kernel, &[KernargSlot::at_base(&data, 4)])
+        .expect("bind");
+    for (address, words) in LATE_FILLS.lock().unwrap().drain(..) {
+        // SAFETY: each range is a fine-pool allocation the row still holds, which is host-visible.
+        unsafe { std::ptr::write_bytes(address as *mut u32, 0, words) };
+    }
+
+    // SAFETY: the segment is a live host-visible allocation of at least `written().len()` bytes, and
+    // nothing runs on the device.
+    let holds = unsafe {
+        std::slice::from_raw_parts(
+            bound.kernarg().alloc.as_ptr() as *const u8,
+            bound.written().len(),
+        )
+    };
+    assert_eq!(
+        holds,
+        bound.written(),
+        "the kernarg segment must hold what bind_kernarg wrote"
+    );
+}
+
 /// Card 602 SC-001: a DMA download whose copy is forced to time out (it waits on a gate signal that
 /// is never decremented while the host waits) leaves the caller's buffer to the host. The staging
 /// buffer is on the leak list; the caller then reuses its buffer, the test opens the gate so the
@@ -1472,13 +1601,14 @@ fn staged_dma_transfers_round_trip_every_byte() {
     assert!(!ctx.is_poisoned());
 }
 
-/// POOT-1100: `allocate` hands back zeroed memory without a host buffer of zeros: the device fills it
-/// (`hsa_amd_memory_fill`) and the tail of fewer than four bytes goes through the ring. Each round writes a
-/// non-zero pattern over a whole device-pool buffer and frees it, so the next allocation of the same size
-/// can land on the dirtied memory; every allocation, of an odd byte length too (three bytes of tail), must
-/// read back all zero.
-/// Mutation: make `zero_fill` return before the `hsa_amd_memory_fill` call; whether this goes red depends on
-/// the pool handing back dirtied memory (recorded in the POOT-1100 report).
+/// POOT-1100: `allocate` hands back zeroed memory without a host buffer of zeros: the device fills a
+/// device-pool allocation (`hsa_amd_memory_fill`, the tail of fewer than four bytes through the ring) and the
+/// host zeroes a host-visible one (POOT-1659). Each round writes a non-zero pattern over a whole buffer of
+/// each pool and frees it, so the next allocation of the same size can land on the dirtied memory; every
+/// allocation, of an odd byte length too (three bytes of tail), must read back all zero.
+/// Mutation: make `zero_fill` return before the `hsa_amd_memory_fill` call, or before the host's
+/// `write_bytes`; whether this goes red depends on the pool handing back dirtied memory (recorded in the
+/// POOT-1100 report).
 #[test]
 fn allocate_returns_zeroed_device_memory_after_dirty_reuse() {
     let Some(ctx) = open_context_or_skip("allocate_returns_zeroed_device_memory_after_dirty_reuse")
@@ -1490,16 +1620,17 @@ fn allocate_returns_zeroed_device_memory_after_dirty_reuse() {
         (BufferStorage::f16(), 1_000_003),
         (BufferStorage::i32(), 1),
     ] {
-        for round in 0..6 {
-            let buffer = ctx
-                .allocate(BufferRole::Weight, storage, elems)
-                .expect("allocate");
+        for (role, round) in [BufferRole::Weight, BufferRole::Input]
+            .into_iter()
+            .flat_map(|role| (0..6).map(move |round| (role, round)))
+        {
+            let buffer = ctx.allocate(role, storage, elems).expect("allocate");
             let mut bytes = vec![0xFFu8; buffer.byte_capacity()];
             ctx.read_bytes(&buffer, &mut bytes).expect("read");
             assert_eq!(
                 first_diff(&bytes, &vec![0u8; bytes.len()]),
                 None,
-                "{storage:?} x {elems}, round {round}: a fresh allocation is zero"
+                "{role:?} {storage:?} x {elems}, round {round}: a fresh allocation is zero"
             );
             write_host_bytes(&ctx, &buffer, 0, &vec![0xA5u8; bytes.len()])
                 .expect("dirty the buffer");
@@ -2244,12 +2375,15 @@ fn lookup_kernel_rejects_a_mismatched_entry_point_and_dispatches_the_right_kerne
     // silently substituted.
     let mismatched = ctx.lookup_kernel(&add_module, square_compiled.entry_point());
     assert!(
-        matches!(mismatched, Err(RocmError::Hsa(_))),
+        matches!(mismatched, Err(RocmError::KernelSymbolMismatch { .. })),
         "got {mismatched:?}"
     );
     let mismatched_reverse = ctx.lookup_kernel(&square_module, add_compiled.entry_point());
     assert!(
-        matches!(mismatched_reverse, Err(RocmError::Hsa(_))),
+        matches!(
+            mismatched_reverse,
+            Err(RocmError::KernelSymbolMismatch { .. })
+        ),
         "got {mismatched_reverse:?}"
     );
 
@@ -3219,8 +3353,10 @@ fn a_loss_while_publishing_in_chunks_reports_every_dispatch() {
 /// page once, however many dispatches bind it, and says how many it left out. Nine `add` kernargs, each
 /// with its first pointer zeroed, are replayed twice behind a stalled slot, and one dispatch binds the
 /// output buffer in nine slots. The fault is recorded as the system event handler records one, in the
-/// output buffer's page. Mutations: drop either `seen` check of `add_changed_kernarg` or
-/// `add_fault_page_binding`; drop either count of the entries past the list.
+/// output buffer's page. The list bounds the report's `Debug` text too, which is what an `unwrap` panic
+/// prints: the ninth segment is nowhere in it. Mutations: drop either `seen` check of
+/// `add_changed_kernarg` or `add_fault_page_binding`; drop either count of the entries past the list; keep
+/// the builder's sets in `InFlightReport`.
 #[test]
 fn a_long_report_lists_each_finding_once_and_counts_the_rest() {
     let Some(ctx) = open_context_or_skip("a_long_report_lists_each_finding_once") else {
@@ -3252,6 +3388,7 @@ fn a_long_report_lists_each_finding_once_and_counts_the_rest() {
             (add.clone(), kernarg, (4, 1, 1), (4, 1, 1))
         })
         .collect();
+    let unlisted_segment = adds[8].1.kernarg().device_ptr().to_string();
     let wide = KernelHandle::for_test(0, 9 * 16, 0, 0, &[]);
     let wide_kernarg = ctx
         .bind_kernarg(&wide, &[KernargSlot::at_base(&out, 4); 9])
@@ -3305,6 +3442,11 @@ fn a_long_report_lists_each_finding_once_and_counts_the_rest() {
     ] {
         assert!(text.contains(clause), "{clause:?} is missing from {text}");
     }
+    let debug = format!("{in_flight:?}");
+    assert!(
+        !debug.contains(&unlisted_segment),
+        "the unlisted segment {unlisted_segment} is printed in {debug}"
+    );
 }
 
 /// SC-d (ROCm): the integer `Rvalue::VectorLoad` fixtures, compiled for the live device through the production path

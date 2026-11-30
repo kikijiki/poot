@@ -33,7 +33,7 @@ use crate::components::dims::{ConfigField, Fields};
 use crate::components::dsa::{DsaParams, DsaWeights, dsa_select};
 use crate::components::ffn::{GatedFfnWeights, gated_ffn};
 use crate::components::linear::WeightError;
-use crate::components::mla::{KvForm, MlaParams, MlaWeights, SelectorView, mla};
+use crate::components::mla::{KvForm, MlaDims, MlaParams, MlaWeights, SelectorView, mla};
 use crate::components::moe::{self, MoeParams, MoeWeights};
 use crate::components::norm::NormParams;
 use crate::components::rope::RopeParams;
@@ -241,12 +241,14 @@ impl DeepseekConfig {
         let scale = softmax_scale_sq / (qk as f32).sqrt();
         let kv = if gguf { KvForm::Split } else { KvForm::Fused };
         let mla = MlaParams::new(
-            heads,
-            kv_rank,
-            q_rank,
-            nope,
-            rope_dim,
-            v_dim,
+            MlaDims {
+                heads,
+                kv_rank,
+                q_rank,
+                nope,
+                rope_dim,
+                v_dim,
+            },
             norm,
             rope.interleaved(),
             scale,

@@ -210,5 +210,7 @@ fn graph_table(funcs: &Funcs, driver: Handle) -> Result<NonNull<GraphTable>, L0E
     check("zeDriverGetExtensionFunctionAddress", unsafe {
         (funcs.driver_get_extension_function_address)(driver, name.as_ptr(), &mut table)
     })?;
-    NonNull::new(table.cast()).ok_or(L0Error::MissingExtension("ZE_extension_graph"))
+    NonNull::new(table.cast()).ok_or(L0Error::MissingExtension {
+        extension: "ZE_extension_graph",
+    })
 }

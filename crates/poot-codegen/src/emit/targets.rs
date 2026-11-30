@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
 use super::{
-    CodegenTarget, EmitError, Emitter, IndexAxis, Rvalue, Statement, Terminator, Ty, axis_index,
-    spirv_index_intrinsic,
+    AieCoreGap, CodegenTarget, EmitError, EmitRefusal, Emitter, IndexAxis, Rvalue, Statement,
+    Terminator, Ty, axis_index, spirv_index_intrinsic,
 };
 
 impl<'a> Emitter<'a> {
@@ -16,10 +16,7 @@ impl<'a> Emitter<'a> {
             // The AIE-core target runs one core, so there is no SPMD dispatch id. A kernel for it must be a sequential
             // loop (the matmul/elementwise loop forms), not one-thread-per-element. Reject by name (FR-004)
             // instead of inventing an index.
-            CodegenTarget::AieCore => Err(EmitError::Unsupported(
-                "thread_index on AIE-core: a single AIE core has no SPMD dispatch id; author the kernel \
-                 as a sequential loop over the tile (the IRON harness handles tiling + data movement)".into(),
-            )),
+            CodegenTarget::AieCore => Err(AieCoreGap::ThreadIndex.into()),
             CodegenTarget::SpirvVulkan => {
                 // Shared 2-D fold reconstruction: the host may launch `[x, y, 1]` workgroups after
                 // folding a 1-D grid over the device cap (`poot_runtime_common::fold_grid`). The linear
@@ -185,10 +182,7 @@ impl<'a> Emitter<'a> {
             Ty::F16 => ("half".into(), "f16".into()),
             // bf16 buffers are NVPTX-only (see scalar_llty); spirv_buf is the SPIR-V path, so reject.
             Ty::BF16 => {
-                return Err(EmitError::Unsupported(
-                    "bf16 compute is NVPTX-only (SPIR-V needs SPV_KHR_bfloat16, unsupported on the Arc)"
-                        .into(),
-                ));
+                return Err(EmitRefusal::Bf16OnSpirv.into());
             }
             Ty::I32 | Ty::U32 | Ty::Usize => ("i32".into(), "i32".into()),
             // spec 134 P1 / FR-004: a vec4 buffer is declared with the `<lanes x elem>` element type directly (the A1
@@ -201,9 +195,11 @@ impl<'a> Emitter<'a> {
                     Ty::F16 => ("half".into(), "f16".into()),
                     Ty::I32 | Ty::U32 | Ty::Usize => ("i32".into(), "i32".into()),
                     other => {
-                        return Err(EmitError::Unsupported(format!(
-                            "vector buffer element {other:?}"
-                        )));
+                        return Err(EmitRefusal::BufferElement {
+                            vector: true,
+                            ty: other.clone(),
+                        }
+                        .into());
                     }
                 };
                 (
@@ -211,7 +207,13 @@ impl<'a> Emitter<'a> {
                     format!("v{lanes}{inner_mangle}"),
                 )
             }
-            other => return Err(EmitError::Unsupported(format!("slice element {other:?}"))),
+            other => {
+                return Err(EmitRefusal::BufferElement {
+                    vector: false,
+                    ty: other.clone(),
+                }
+                .into());
+            }
         };
         let wbit = if writable { 1 } else { 0 };
         let bufty = format!("target(\"spirv.VulkanBuffer\", [0 x {llty}], 12, {wbit})");

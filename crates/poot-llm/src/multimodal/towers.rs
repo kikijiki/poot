@@ -61,7 +61,7 @@ impl Towers for TowerDrivers {
             })
             .map_err(|error| match error {
                 // An item beyond what the tower takes in one step: the client's, not a fault.
-                DriverError::Unsupported(_) => TowerError::Refused(error.to_string()),
+                DriverError::Unsupported(_) => TowerError::Refused(Box::new(error)),
                 other => TowerError::Failed(Box::new(other)),
             })?;
         Ok(encoded

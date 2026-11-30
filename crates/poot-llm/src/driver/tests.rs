@@ -51,7 +51,9 @@ use crate::driver::{
     Generation, Incompatible, LoadOptions, ModelHandle, PreparedSetLimits, Retention, Serving,
     ServingShapes, State, Unprepared, Warm,
 };
-use poot_text::{ChatTemplate, ChatTemplateError, ChatTemplateOverride, TextCodec};
+use poot_text::{
+    ChatRenderError, ChatTemplate, ChatTemplateError, ChatTemplateOverride, TextCodec,
+};
 
 /// The fake model's vocabulary: `<unk>` and `a` .. `k`, ids 0 ..= 11.
 const VOCAB: usize = 12;
@@ -2197,8 +2199,9 @@ fn a_template_that_fails_to_render_is_an_error_not_a_fallback() {
     assert!(
         matches!(
             err,
-            poot_text::TextError::ChatTemplate(ChatTemplateError::Render(ref reason))
-                if reason.contains("no such conversation")
+            poot_text::TextError::ChatTemplate(ChatTemplateError::Render(
+                ChatRenderError::Template(ref cause),
+            )) if cause.to_string().contains("no such conversation")
         ),
         "{err:?}"
     );
@@ -2217,8 +2220,9 @@ fn a_template_that_fails_to_render_is_an_error_not_a_fallback() {
     assert!(
         matches!(
             err,
-            poot_text::TextError::ChatTemplate(ChatTemplateError::Render(ref reason))
-                if reason.contains("no such conversation")
+            poot_text::TextError::ChatTemplate(ChatTemplateError::Render(
+                ChatRenderError::Template(ref cause),
+            )) if cause.to_string().contains("no such conversation")
         ),
         "{err:?}"
     );

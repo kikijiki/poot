@@ -1,0 +1,25 @@
+# The required cases of this lane that show a model decoding in a batch, one per line: binary_id<TAB>test_name.
+# The supported-models page counts these for "Batched decode". Each one asserts that its driver ran a device step
+# decoding two or more rows and reports it (poot_test_util::lane_evidence); scripts/check-required-cases.py fails
+# the lane on a listed case that reports nothing and on a required case that reports and is not listed. Every row
+# is also in wgpu.txt. Hand-maintained, in canonical (LC_ALL=C) order.
+poot-llm	driver::device_tests::a_guided_row_takes_the_adjusted_head_for_the_whole_step_wgpu
+poot-llm	driver::device_tests::a_tied_decode_chains_and_equals_stepwise_decode_wgpu
+poot-llm	driver::device_tests::mixed_step_bloom_wgpu
+poot-llm	driver::device_tests::mixed_step_nemotron_h_wgpu
+poot-llm	driver::device_tests::mixed_step_qwen2_wgpu
+poot-llm	driver::device_tests::mixed_step_qwen35_wgpu
+poot-llm	driver::device_tests::mixed_step_qwen3next_wgpu
+poot-llm	driver::device_tests::packed_q5_0_gguf_generates_like_its_dense_twin_wgpu
+poot-llm	driver::device_tests::packed_q8_0_gguf_generates_like_its_dense_twin_wgpu
+poot-llm	driver::device_tests::paged_four_rows_equal_the_recorded_literals_wgpu
+poot-llm	driver::device_tests::readmit_nemotron_h_wgpu
+poot-llm	driver::device_tests::readmit_qwen3next_wgpu
+poot-llm	driver::device_tests::smolvlm_batched_paged_embeds_match_single_row_runs_wgpu
+poot-llm	driver::device_tests::smolvlm_front_end_requests_served_batched_equal_single_row_captions_wgpu
+poot-llm	driver::step::mtp_tests::mtp_two_rows_equal_off_wgpu
+poot-llm::add_a_model	four_paged_rows_equal_single_row_runs_wgpu
+poot-llm::speculate	paged_mixed_draft_rows_match_wgpu
+poot-llm::speculate	two_paged_greedy_rows_equal_off_wgpu
+poot-llm::speculate_recurrent	a_partial_row_leaves_a_full_accept_row_alone_on_gdn_wgpu
+poot-llm::speculate_recurrent	a_partial_row_leaves_a_full_accept_row_alone_on_mamba2_wgpu

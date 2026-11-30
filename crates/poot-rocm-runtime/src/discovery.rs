@@ -24,7 +24,7 @@ use crate::bindings::{
 use crate::context::DeviceTiming;
 use crate::error::check;
 use crate::ffi::Funcs;
-use crate::{RocmError, bindings};
+use crate::{MissingAgentResource, RocmError, bindings};
 use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
 
@@ -385,7 +385,7 @@ pub(crate) unsafe fn agent_limits(
         .bytes
         .and_then(|bytes| u32::try_from(bytes).ok())
         .ok_or(RocmError::AgentEnum(
-            "the GPU agent reports no group-segment (LDS) region",
+            MissingAgentResource::GroupSegmentRegion,
         ))?;
     Ok(AgentLimits {
         workgroup_max_dim: dims.map(u32::from),

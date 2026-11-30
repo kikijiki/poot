@@ -345,7 +345,7 @@ macro_rules! level_zero_functions {
                         unsafe {
                             lib.symbol_fn::<unsafe extern "C" fn($( $arg ),*) -> ZeResult>(name)
                         }
-                        .ok_or(L0Error::MissingSymbol($symbol))?
+                        .ok_or(L0Error::MissingSymbol { symbol: $symbol })?
                     }, )*
                 })
             }
@@ -405,8 +405,8 @@ impl Loader {
     pub(crate) fn open(soname: &CStr) -> Result<Self, L0Error> {
         // SAFETY: the loader's initializers are sound to run in any process; a non-loader library named
         // here fails symbol resolution below rather than being called.
-        let lib = unsafe { Library::open(soname, LoadScope::Local) }
-            .map_err(|error| L0Error::LibraryNotFound(error.to_string()))?;
+        let lib =
+            unsafe { Library::open(soname, LoadScope::Local) }.map_err(L0Error::LibraryNotFound)?;
         // SAFETY: the library was opened under a name the caller gives as a Level Zero loader.
         let funcs = unsafe { Funcs::resolve(&lib) }?;
         Ok(Loader { funcs, _lib: lib })
@@ -457,7 +457,7 @@ mod tests {
             panic!("a library that does not exist loaded");
         };
         assert!(
-            matches!(&error, L0Error::LibraryNotFound(message) if message.contains("libpoot-no-such-level-zero-loader")),
+            matches!(&error, L0Error::LibraryNotFound(cause) if cause.to_string().contains("libpoot-no-such-level-zero-loader")),
             "{error}"
         );
     }
@@ -468,6 +468,9 @@ mod tests {
         let Err(error) = Loader::open(c"libc.so.6") else {
             panic!("libc exports no Level Zero entry points");
         };
-        assert!(matches!(error, L0Error::MissingSymbol("zeInit")), "{error}");
+        assert!(
+            matches!(error, L0Error::MissingSymbol { symbol: "zeInit" }),
+            "{error}"
+        );
     }
 }

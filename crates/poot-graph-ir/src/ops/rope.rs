@@ -151,7 +151,42 @@ pub fn rope_sectioned(
         .iter()
         .map(|&p| b.gather(sin_table, 0, p))
         .collect::<Result<Vec<Traced>, _>>()?;
-    rope_sectioned_partial(b, x, &cos_secs, &sin_secs, sections, d, rot, last)
+    rope_sectioned_partial(
+        b,
+        x,
+        SectionRows {
+            cos: &cos_secs,
+            sin: &sin_secs,
+        },
+        SectionedRope {
+            sections,
+            width: d,
+            rot,
+            last_axis: last,
+        },
+    )
+}
+
+/// One position-selected cos row and sin row per section, each at full rotated width.
+#[derive(Clone, Copy)]
+pub struct SectionRows<'a> {
+    /// The cos row of each section.
+    pub cos: &'a [Traced],
+    /// The sin row of each section.
+    pub sin: &'a [Traced],
+}
+
+/// The geometry of a sectioned rotation.
+#[derive(Clone, Copy)]
+pub struct SectionedRope<'a> {
+    /// The widths of the contiguous sections of the half-dim frequency axis; they sum to `rot / 2`.
+    pub sections: &'a [usize],
+    /// The width of the rotated tensor's last axis.
+    pub width: usize,
+    /// The leading channels of that axis which are rotated.
+    pub rot: usize,
+    /// The index of that axis.
+    pub last_axis: usize,
 }
 
 /// The sectioned-rope core: reassemble one `rot`-wide cos/sin row from `sections.len()` independently
@@ -164,20 +199,22 @@ pub fn rope_sectioned(
 /// If every `cos_secs[j]` is the same row (all position ids equal), the slices partition `[0, half)`
 /// and `[half, rot)` exactly once with no arithmetic, so the row is reconstructed bit-exactly and the
 /// result matches [`rope`]/[`rope_prefill`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the input, the per-section cos/sin tables and the section geometry (sections, d, rot, last) of one op in the op's own order; the four usize geometry arguments are validated against each other by the shape rule"
-)]
 pub fn rope_sectioned_partial(
     b: &Builder,
     x: Traced,
-    cos_secs: &[Traced],
-    sin_secs: &[Traced],
-    sections: &[usize],
-    d: usize,
-    rot: usize,
-    last: usize,
+    rows: SectionRows<'_>,
+    geometry: SectionedRope<'_>,
 ) -> Result<Traced, BuilderError> {
+    let SectionRows {
+        cos: cos_secs,
+        sin: sin_secs,
+    } = rows;
+    let SectionedRope {
+        sections,
+        width: d,
+        rot,
+        last_axis: last,
+    } = geometry;
     for found in [cos_secs.len(), sin_secs.len()] {
         if found != sections.len() {
             return Err(BuilderError::Requirement {

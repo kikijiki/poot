@@ -53,9 +53,10 @@ impl QuantConfig {
             }
             "compressed-tensors" => {
                 if self.format.as_deref() != Some("float-quantized") {
-                    return Err(
-                        QuantConfigFault::CompressedTensorsFormat(self.format.clone()).into(),
-                    );
+                    return Err(QuantConfigFault::CompressedTensorsFormat {
+                        format: self.format.clone(),
+                    }
+                    .into());
                 }
                 Ok(QuantScheme {
                     kind: QuantKind::Fp8,
@@ -79,7 +80,10 @@ impl QuantConfig {
                 kind: QuantKind::Mxfp4,
                 group_size,
             }),
-            other => Err(QuantConfigFault::Method(other.to_string()).into()),
+            other => Err(QuantConfigFault::Method {
+                method: other.to_string(),
+            }
+            .into()),
         }
     }
 }

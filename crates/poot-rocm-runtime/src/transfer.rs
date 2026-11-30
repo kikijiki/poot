@@ -21,7 +21,8 @@ use crate::queue::{
     refuse_device_memory_ring, validate_created_queue, watch_agent_faults,
 };
 use crate::{
-    HsaStatus, RocmBuffer, RocmContext, RocmContextOptions, RocmError, bindings, publication,
+    HsaStatus, MissingAgentResource, QueueViolation, RocmBuffer, RocmContext, RocmContextOptions,
+    RocmError, bindings, publication,
 };
 use poot_runtime_common::BufferRole;
 use poot_runtime_common::{checked_byte_range, checked_copy, checked_layout};
@@ -128,12 +129,10 @@ impl RocmContext {
             )
         };
         check(pool_iter_status)?;
-        let gpu_coarse_pool = coarse_pool.ok_or(RocmError::AgentEnum(
-            "no COARSE_GRAINED GPU device pool (broken ROCm install?)",
-        ))?;
-        let fine_pool = fine_pool.ok_or(RocmError::AgentEnum(
-            "no FINE_GRAINED system pool (broken ROCm install?)",
-        ))?;
+        let gpu_coarse_pool =
+            coarse_pool.ok_or(RocmError::AgentEnum(MissingAgentResource::CoarseDevicePool))?;
+        let fine_pool =
+            fine_pool.ok_or(RocmError::AgentEnum(MissingAgentResource::FineSystemPool))?;
 
         // Card 125 (FR-004/SC-004): decide the upload strategy for `fine_pool`.
         let mut fine_pool_location: u32 = 0;
@@ -205,9 +204,7 @@ impl RocmContext {
             check(create_status)?;
         }
         if queue.is_null() {
-            return Err(RocmError::QueueContract(
-                "HSA returned success with a null queue".to_string(),
-            ));
+            return Err(RocmError::QueueContract(QueueViolation::Null));
         }
         // SAFETY: `queue` is the non-null queue just created; `QueueLayout` mirrors `hsa_queue_t`, whose
         // fields the runtime does not write after creation.

@@ -17,6 +17,7 @@ pub mod alloc_count;
 pub mod checkpoints;
 pub mod contained_child;
 pub mod device_caps;
+pub mod lane_evidence;
 pub mod qwen_vl;
 pub mod smolvlm;
 pub mod toolchain;
@@ -342,6 +343,7 @@ pub fn linear_ref(x: &[f32], w: &[f32], in_dim: usize, out_dim: usize) -> Vec<f3
 /// round: equal values (including equal infinities) have error 0, a NaN on either side or a non-finite
 /// difference is a fault with an infinite error, and any other pair has the error `error_of` gives. Comparisons
 /// follow ADR-0101 decision 4.
+#[derive(Debug)]
 struct Worst {
     index: usize,
     actual: f64,
@@ -454,15 +456,38 @@ fn unit_floor_error(actual: f64, expected: f64) -> f64 {
     (actual - expected).abs() / expected.abs().max(1.0)
 }
 
-/// `Ok` when every element of `actual` is within `tol * max(|expected|, 1)` of `expected`, else the report of the
-/// worst element. The one definition of the tier-2 element bound (ADR-0101): a NaN, or an infinity where
+/// The element that is furthest past a tolerance, or the first that is a fault.
+#[derive(Debug)]
+pub struct ToleranceExceeded(Worst);
+
+impl ToleranceExceeded {
+    /// The element's index.
+    pub fn index(&self) -> usize {
+        self.0.index
+    }
+}
+
+impl std::fmt::Display for ToleranceExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.describe_f32("worst error"))
+    }
+}
+
+impl std::error::Error for ToleranceExceeded {}
+
+/// `Ok` when every element of `actual` is within `tol * max(|expected|, 1)` of `expected`, else the worst
+/// element. The one definition of the tier-2 element bound (ADR-0101): a NaN, or an infinity where
 /// `expected` is not the same infinity, is never within it. Panics on a length mismatch or two empty slices.
-pub fn check_close_unit_floor(actual: &[f32], expected: &[f32], tol: f32) -> Result<(), String> {
+pub fn check_close_unit_floor(
+    actual: &[f32],
+    expected: &[f32],
+    tol: f32,
+) -> Result<(), ToleranceExceeded> {
     let worst = Worst::of_f32(actual, expected, unit_floor_error);
     if worst.error <= f64::from(tol) {
         Ok(())
     } else {
-        Err(worst.describe_f32("worst error"))
+        Err(ToleranceExceeded(worst))
     }
 }
 
@@ -982,10 +1007,10 @@ mod tests {
         check_close_unit_floor(&[1.0, 10.5], &[1.0, 10.0], 0.05).expect("0.5 <= 0.05 * 10");
         let err =
             check_close_unit_floor(&[1.0, 11.0], &[1.0, 10.0], 0.05).expect_err("1.0 > 0.05 * 10");
-        assert!(err.contains("index 1"), "{err}");
+        assert_eq!(err.index(), 1, "{err}");
         let err =
             check_close_unit_floor(&[f32::NAN], &[1.0], f32::MAX).expect_err("NaN never agrees");
-        assert!(err.contains("actual NaN"), "{err}");
+        assert!(err.to_string().contains("actual NaN"), "{err}");
     }
 
     #[test]

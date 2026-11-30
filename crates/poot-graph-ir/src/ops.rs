@@ -50,7 +50,9 @@ pub use prefill::{attention_prefill, attention_prefill_softcap, rope_prefill};
 pub use rank::{
     canonical_router_scores, stable_descending_rank, stable_descending_rank_masked, top_k_keep_mask,
 };
-pub use rope::{rope, rope_partial, rope_sectioned, rope_sectioned_partial};
+pub use rope::{
+    SectionRows, SectionedRope, rope, rope_partial, rope_sectioned, rope_sectioned_partial,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use rope::{rope_batched, rope_sectioned_batched};
 #[cfg(any(test, feature = "test-support"))]
@@ -59,7 +61,7 @@ pub use scan::{
     linear_attention_prefill, lower_triangle, scan_delta_rule_packed, scan_kda_packed,
     scan_ssd_packed, ssd_chunk, unit_lower_triangular_inverse,
 };
-pub use selected_attention::{selected_attention, selected_block_mask};
+pub use selected_attention::{BlockSelectedAttention, selected_attention, selected_block_mask};
 
 #[cfg(test)]
 mod tests;

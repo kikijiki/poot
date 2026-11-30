@@ -51,8 +51,10 @@ fn fused_family_rejects_leaf_count_mismatch_and_zero_width() {
         &[&[4]],
         &layouts,
         &krk,
-        0,
-        1,
+        poot_kernelgen::RowGrid {
+            width: 0,
+            x_groups: 1,
+        },
         poot_target::RoundingConversions::NONE,
     )
     .expect_err("workgroup width 0 is invalid");

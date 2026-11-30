@@ -9,6 +9,21 @@ use poot_runtime_common::BufferRole;
 use std::time::Duration;
 use wgpu::util::DeviceExt;
 
+/// What one cached dispatch runs: the kernel, the names it is reported and cached under, and its launch shape.
+#[derive(Clone, Copy)]
+pub struct CachedDispatchRequest<'a> {
+    /// The name the dispatch's timing and faults are reported under.
+    pub label: &'a str,
+    /// The key the kernel's pipeline is cached under.
+    pub key: &'a str,
+    /// The compiled kernel.
+    pub kernel: &'a CompiledKernel,
+    /// The workgroup size.
+    pub workgroup: [u32; 3],
+    /// The threads of the whole grid.
+    pub threads: [u32; 3],
+}
+
 /// [`WgpuContext::build_dispatch_objects`]'s result: the pipeline, bind group, resolved grid, the
 /// optional error-word buffer, and the role-tagged live-bytes guards for the length buffer and (when
 /// present) the error-word buffer (Card 547a SC-005).
@@ -231,20 +246,19 @@ impl WgpuContext {
     /// elsewhere (SF-2). The caller (poot-wgpu-device's `DecodeCache`) holds the returned [`CachedDispatch`] and
     /// re-encodes it every step via
     /// [`WgpuContext::submit_cached`].
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the dispatch contract's own tuple: kernel, workgroup and thread shape, each input with its planned length, and the output with its length"
-    )]
     pub fn build_cached_dispatch(
         &self,
-        label: &str,
-        key: &str,
-        kernel: &CompiledKernel,
-        wg: [u32; 3],
-        threads: [u32; 3],
+        request: CachedDispatchRequest<'_>,
         ins: &[WgpuKernelArg<'_>],
         out: WgpuKernelArg<'_>,
     ) -> Result<CachedDispatch, WgpuError> {
+        let CachedDispatchRequest {
+            label,
+            key,
+            kernel,
+            workgroup: wg,
+            threads,
+        } = request;
         let (pipeline, bind_group, groups, error_storage, length_buffer_guard, error_storage_guard) =
             self.build_dispatch_objects(key, kernel, wg, threads, ins, out)?;
         Ok(CachedDispatch {
@@ -479,7 +493,7 @@ impl WgpuContext {
 mod step_encode_allocation_tests {
     use crate::context::dispatch::CompiledKernel;
     use crate::pipeline::EncodeItem;
-    use crate::{CachedDispatch, QueuedWork, WgpuBuffer, WgpuContext};
+    use crate::{CachedDispatch, CachedDispatchRequest, QueuedWork, WgpuBuffer, WgpuContext};
     use poot_kernel_ir::fixtures;
     use poot_runtime_common::DeviceBackend;
     use poot_runtime_common::device_skip::open_or_skip;
@@ -505,11 +519,13 @@ mod step_encode_allocation_tests {
     ) -> CachedDispatch {
         let input_lens: Vec<usize> = inputs.iter().map(|b| b.elem_count()).collect();
         ctx.build_cached_dispatch(
-            label,
-            key,
-            kernel,
-            [64, 1, 1],
-            [threads, 1, 1],
+            CachedDispatchRequest {
+                label,
+                key,
+                kernel,
+                workgroup: [64, 1, 1],
+                threads: [threads, 1, 1],
+            },
             &inputs
                 .iter()
                 .zip(&input_lens)

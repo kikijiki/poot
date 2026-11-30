@@ -5,9 +5,10 @@ use crate::bindings::{
 use crate::buffer::Pool;
 use crate::error::check;
 use crate::hsaco::{BoundKernarg, KernelHandle};
+use crate::in_flight::InFlightBuilder;
 use crate::owner::HsaRuntimeOwner;
 use crate::queue::{QueueLayout, take_queue_reference};
-use crate::{DeviceFault, InFlightReport, RocmError, bindings, ffi};
+use crate::{DeviceFault, RocmError, bindings, ffi};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot};
 use poot_target::MemoryDomain;
 use std::ffi::c_void;
@@ -717,11 +718,14 @@ impl RocmContext {
         for batch in pending {
             self.timeouts.abandon(batch.into());
         }
-        let mut in_flight = Box::<InFlightReport>::default();
+        let mut report = InFlightBuilder::default();
         self.timeouts.for_each_abandoned_dispatch(|kernel, bound| {
-            in_flight.record(self, fault, kernel, bound);
+            report.record(self, fault, kernel, bound);
         });
-        RocmError::DeviceLost { fault, in_flight }
+        RocmError::DeviceLost {
+            fault,
+            in_flight: Box::new(report.finish()),
+        }
     }
 
     pub(crate) fn lock_pending(&self) -> std::sync::MutexGuard<'_, Vec<PendingSubmission>> {

@@ -4,8 +4,9 @@ use crate::spirv_postprocess::NO_CONTRACT_MARKER;
 use poot_tensor::float::e4m3fn_to_f32;
 
 use super::{
-    AtomicOp, BinOp, CodegenTarget, EmitError, Emitter, Fp8Format, NO_CONTRACT_STRICTFP_ATTR,
-    Operand, ResultTy, Rvalue, Ty, align_of, binop_inst, float_bits, int_bits, intrinsic_overload,
+    AieCoreGap, AtomicOp, BinOp, CodegenTarget, EmitError, EmitRefusal, Emitter, Fp8Format,
+    NO_CONTRACT_STRICTFP_ATTR, Operand, ResultTy, Rvalue, Ty, align_of, binop_inst, float_bits,
+    int_bits, intrinsic_overload,
 };
 
 impl<'a> Emitter<'a> {
@@ -103,9 +104,12 @@ impl<'a> Emitter<'a> {
                     (AtomicOp::Xor, false) => "xor",
                     (AtomicOp::Exchange, _) => "xchg",
                     (other_op, _) => {
-                        return Err(EmitError::Unsupported(format!(
-                            "workgroup atomic {other_op:?} on {elem}"
-                        )));
+                        return Err(EmitRefusal::Atomic {
+                            workgroup: true,
+                            op: *other_op,
+                            llty: elem.clone(),
+                        }
+                        .into());
                     }
                 };
                 let us = self.usize_llty();
@@ -155,9 +159,12 @@ impl<'a> Emitter<'a> {
                     (AtomicOp::Xor, false) => "xor",
                     (AtomicOp::Exchange, _) => "xchg",
                     (other_op, _) => {
-                        return Err(EmitError::Unsupported(format!(
-                            "atomic {other_op:?} on {elem_llty}"
-                        )));
+                        return Err(EmitRefusal::Atomic {
+                            workgroup: false,
+                            op: *other_op,
+                            llty: elem_llty.clone(),
+                        }
+                        .into());
                     }
                 };
                 let t = self.fresh();
@@ -191,29 +198,19 @@ impl<'a> Emitter<'a> {
                 array,
             } => {
                 if self.target == CodegenTarget::AieCore {
-                    return Err(EmitError::Unsupported(
-                        "workgroup compare-exchange on AIE-core: a single AIE core has no other CTA to \
-                         CAS against (the kernel must be a sequential loop; data movement is the IRON \
-                         harness's job)"
-                            .into(),
-                    ));
+                    return Err(AieCoreGap::CompareExchange.into());
                 }
                 if self.target == CodegenTarget::SpirvVulkan {
-                    return Err(EmitError::Unsupported(
-                        "compare-exchange on SpirvVulkan: LLVM 22's SPIR-V backend crashes lowering \
-                         `cmpxchg` (SPIRVLegalizePointerCast has no handler for the auto-generated \
-                         `llvm.spv.cmpxchg` intrinsic's ptrcast use) - no valid lowering exists on this \
-                         toolchain (spec 138 Phase 0 probe); CAS is NVPTX/AMDGCN-only for now"
-                            .into(),
-                    ));
+                    return Err(EmitRefusal::CompareExchangeOnSpirv.into());
                 }
                 let decl = &self.body.workgroup_locals[*array as usize];
                 let (n, elem) = (decl.len, decl.elem_ty.clone());
                 if elem.is_float() {
-                    return Err(EmitError::Unsupported(format!(
-                        "workgroup compare-exchange on {elem:?}: CAS is integer-only (LLVM `cmpxchg` \
-                         rejects float; Vulkan has no float OpAtomicCompareExchange)"
-                    )));
+                    return Err(EmitRefusal::FloatCompareExchange {
+                        workgroup: true,
+                        element: elem,
+                    }
+                    .into());
                 }
                 let elem_llty = self.scalar_llty(&elem)?;
                 let (i, _) = self.operand(idx, w)?;
@@ -246,27 +243,18 @@ impl<'a> Emitter<'a> {
                 desired,
             } => {
                 if self.target == CodegenTarget::AieCore {
-                    return Err(EmitError::Unsupported(
-                        "compare-exchange on AIE-core: a single AIE core has no other CTA to CAS against \
-                         (the kernel must be a sequential loop; data movement is the IRON harness's job)"
-                            .into(),
-                    ));
+                    return Err(AieCoreGap::CompareExchange.into());
                 }
                 if self.target == CodegenTarget::SpirvVulkan {
-                    return Err(EmitError::Unsupported(
-                        "compare-exchange on SpirvVulkan: LLVM 22's SPIR-V backend crashes lowering \
-                         `cmpxchg` (SPIRVLegalizePointerCast has no handler for the auto-generated \
-                         `llvm.spv.cmpxchg` intrinsic's ptrcast use) - no valid lowering exists on this \
-                         toolchain (spec 138 Phase 0 probe); CAS is NVPTX/AMDGCN-only for now"
-                            .into(),
-                    ));
+                    return Err(EmitRefusal::CompareExchangeOnSpirv.into());
                 }
                 let elem = self.slice_elem(place.local)?;
                 if elem.is_float() {
-                    return Err(EmitError::Unsupported(format!(
-                        "compare-exchange on {elem:?}: CAS is integer-only (LLVM `cmpxchg` rejects float; \
-                         Vulkan has no float OpAtomicCompareExchange)"
-                    )));
+                    return Err(EmitRefusal::FloatCompareExchange {
+                        workgroup: false,
+                        element: elem,
+                    }
+                    .into());
                 }
                 let (ptr, elem_llty, addrspace) = self.element_ptr(place, w)?;
                 let (e, _) = self.operand(expected, w)?;
@@ -291,9 +279,7 @@ impl<'a> Emitter<'a> {
             // splat it (the same insertelement/extractelement style the WMMA fragment-build code uses).
             Rvalue::VectorSplat(op) => {
                 let Ty::Vec { lanes, .. } = dest_ty else {
-                    return Err(EmitError::Unsupported(
-                        "VectorSplat requires a Ty::Vec destination local".into(),
-                    ));
+                    return Err(EmitRefusal::VectorDestination { op: "VectorSplat" }.into());
                 };
                 // `scalar_llty` refuses `Ty::Vec` on a target without vector codegen.
                 let vecty = self.scalar_llty(dest_ty)?;
@@ -315,9 +301,7 @@ impl<'a> Emitter<'a> {
             Rvalue::VectorExtract { vector, lane } => {
                 let (v, vecty) = self.operand(vector, w)?;
                 let Ty::Vec { elem, .. } = self.operand_ty(vector)? else {
-                    return Err(EmitError::Unsupported(
-                        "VectorExtract requires a Ty::Vec operand".into(),
-                    ));
+                    return Err(EmitRefusal::VectorExtractOperand.into());
                 };
                 let elem_llty = self.scalar_llty(&elem)?;
                 let out = self.fresh();
@@ -487,10 +471,11 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         if !matches!(self.target, CodegenTarget::AmdGcn(_) | CodegenTarget::Nvptx) {
-            return Err(EmitError::Unsupported(format!(
-                "FromLowBits to {to:?} on {:?}: no 16-bit integer to reinterpret",
-                self.target
-            )));
+            return Err(EmitRefusal::FromLowBits {
+                to: to.clone(),
+                target: self.target,
+            }
+            .into());
         }
         let (v, _) = self.operand(operand, w)?;
         let to_llty = self.scalar_llty(to)?;
@@ -509,10 +494,11 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         if self.operand_ty(operand)? != Ty::F32 || *dest_ty != Ty::U32 {
-            return Err(EmitError::Unsupported(format!(
-                "Fp8Encode requires F32 -> U32 byte carrier, got {:?} -> {dest_ty:?}",
-                self.operand_ty(operand)?
-            )));
+            return Err(EmitRefusal::Fp8EncodeTypes {
+                source_type: self.operand_ty(operand)?,
+                destination: dest_ty.clone(),
+            }
+            .into());
         }
         match format {
             Fp8Format::E4M3Fn => {}
@@ -646,9 +632,7 @@ impl<'a> Emitter<'a> {
             MathOp::Round => "llvm.round.f32",
             MathOp::Exp | MathOp::Log => unreachable!(),
             MathOp::Sin | MathOp::Cos => {
-                return Err(EmitError::Unsupported(format!(
-                    "transcendental {op:?} (not needed yet)"
-                )));
+                return Err(EmitRefusal::Transcendental { op }.into());
             }
         };
         self.declares
@@ -946,10 +930,7 @@ impl<'a> Emitter<'a> {
         // on a `Ty::Vec` operand instead of emitting a bogus declare/call (FR-007). Add/Sub/Mul/etc reuse the plain
         // mnemonic path below, which LLVM applies lanewise on `<N x T>` (spec 134 P1: no vector-specific opcodes).
         if matches!(op, BinOp::Min | BinOp::Max) && tya.starts_with('<') {
-            return Err(EmitError::Unsupported(format!(
-                "BinOp::{op:?} on a Ty::Vec operand ({tya}): only elementwise Add/Sub/Mul/etc are wired \
-                 for vectors this increment, not the Min/Max intrinsic path"
-            )));
+            return Err(EmitRefusal::VectorBinOp { op, llty: tya }.into());
         }
         // The AIE core aborts Peano's `llvm.minnum`/`llvm.maxnum` lowering, so a float Min/Max is the compare
         // and select it means (NaN operands are outside the contract: the select returns the second operand).
@@ -1049,10 +1030,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         if self.target == CodegenTarget::AieCore {
-            return Err(EmitError::Unsupported(
-                "BinaryOpNoContract on AieCore: card 628 wires SpirvVulkan/AmdGcn/Nvptx only"
-                    .into(),
-            ));
+            return Err(AieCoreGap::NoContractBinaryOp.into());
         }
         let (va, tya) = self.operand(a, w)?;
         let (vb, _tyb) = self.operand(b, w)?;
@@ -1092,10 +1070,7 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
         if self.target == CodegenTarget::AieCore {
-            return Err(EmitError::Unsupported(
-                "MulAdd on AieCore: the fused multiply-add is lowered for the GPU targets only"
-                    .into(),
-            ));
+            return Err(AieCoreGap::MulAdd.into());
         }
         let (va, ty) = self.operand(a, w)?;
         let (vb, _) = self.operand(b, w)?;

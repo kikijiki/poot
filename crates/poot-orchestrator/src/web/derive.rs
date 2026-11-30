@@ -89,7 +89,7 @@ pub(super) fn eta_secs(elapsed_secs: i64, done: usize, total: usize) -> Option<u
 #[derive(Debug, Clone)]
 pub(super) struct RunpodView {
     pub checked_at: i64,
-    pub pods: Result<HashMap<String, String>, String>,
+    pub pods: Result<HashMap<String, String>, Arc<anyhow::Error>>,
 }
 
 /// Whether RunPod agrees with the DB about a pod.
@@ -120,8 +120,8 @@ pub(super) fn verify(pod: &Pod, view: Option<&RunpodView>, now: i64) -> Verified
     };
     let checked_secs_ago = (now - view.checked_at).max(0);
     match &view.pods {
-        Err(reason) => Verified::Unverified {
-            reason: reason.clone(),
+        Err(error) => Verified::Unverified {
+            reason: format!("{error:#}"),
         },
         Ok(listed) => match listed.get(&pod.id) {
             Some(runpod_status) => Verified::Confirmed {
@@ -253,7 +253,7 @@ pub(super) fn spawn_verifier() -> SharedView {
                         .map(|p| (p.id, p.status.to_string()))
                         .collect()
                 })
-                .map_err(|e| format!("{e:#}"));
+                .map_err(Arc::new);
             if let Ok(mut slot) = out.lock() {
                 *slot = Some(RunpodView {
                     checked_at: now_secs(),
@@ -358,7 +358,7 @@ mod tests {
                         .map(|(id, s)| ((*id).into(), (*s).into()))
                         .collect()
                 })
-                .map_err(String::from),
+                .map_err(|why| Arc::new(anyhow::anyhow!(why.to_string()))),
         }
     }
 

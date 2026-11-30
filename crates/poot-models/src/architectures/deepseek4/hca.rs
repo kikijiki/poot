@@ -19,7 +19,7 @@ use poot_weights::{CompressRole, WeightId, WeightMap, WeightRole};
 use super::config::{DeepseekV4Config, LayerKind};
 use super::csa::overlap_pool;
 use super::sliding::{Compressed, rotate_tail};
-use crate::components::attention::carried_cache;
+use crate::components::attention::{CacheDims, carried_cache};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::norm;
 use crate::components::rope::{RopeParams, rope_strided_rows};
@@ -102,27 +102,41 @@ pub(super) fn windows_in(capacity: usize, rate: usize) -> usize {
     capacity / rate
 }
 
-/// The pooled, normalized and rotated entries of `w`'s windows: `[rows, 1, windows, entry]`, or
+/// One compression of a layer's cache: the compressor's weights, the name its carried histories take, and the
+/// windows it makes.
+#[derive(Clone, Copy)]
+pub(super) struct Compression<'a> {
+    pub(super) weights: &'a CompressorWeights,
+    pub(super) tag: &'a str,
+    /// The positions of one window.
+    pub(super) rate: usize,
+    /// The width of one pooled entry.
+    pub(super) entry: usize,
+    pub(super) pooling: Pooling,
+    /// The rotation of the entries.
+    pub(super) rope: RopeParams,
+}
+
+/// The pooled, normalized and rotated entries of `compression`'s windows: `[rows, 1, windows, entry]`, or
 /// `None` when the cache is shorter than one window. This step's raw projections of `normed` are
-/// written into the compressor's carried histories first (named `tag`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a model-builder helper: the builder, step and layer coordinates and the module's tensors are distinct graph values; called once per layer from one place"
-)]
+/// written into the compressor's carried histories first.
 pub(super) fn entries(
     b: &Builder,
     step: &Step,
     layer: usize,
     normed: Traced,
     write_at: &[Traced],
-    w: &CompressorWeights,
-    tag: &str,
-    rate: usize,
-    entry: usize,
-    pooling: Pooling,
-    rope: RopeParams,
+    compression: Compression<'_>,
     cfg: &DeepseekV4Config,
 ) -> Result<Option<Traced>, TraceError> {
+    let Compression {
+        weights: w,
+        tag,
+        rate,
+        entry,
+        pooling,
+        rope,
+    } = compression;
     let shape = step.shape();
     let (r, t, cap) = (shape.rows.get(), shape.tokens.get(), shape.capacity.get());
     let raw = match pooling {
@@ -131,6 +145,10 @@ pub(super) fn entries(
     };
     let history = |name: &str, weight: &Weight| -> Result<_, TraceError> {
         let new = b.reshape(linear(b, normed, weight, None)?, vec![r, 1, t, raw])?;
+        let dims = CacheDims {
+            kv_heads: 1,
+            head_dim: raw,
+        };
         carried_cache(
             b,
             step,
@@ -138,8 +156,7 @@ pub(super) fn entries(
             layer,
             &format!("{tag}.{name}"),
             new,
-            1,
-            raw,
+            dims,
         )
     };
     let kv = history("kv", &w.kv)?;
@@ -230,21 +247,15 @@ pub(super) fn compressed(
     cfg: &DeepseekV4Config,
 ) -> Result<Option<Compressed>, TraceError> {
     let rate = cfg.hca_rate;
-    let Some(entries) = entries(
-        b,
-        step,
-        layer,
-        normed,
-        write_at,
-        w,
-        "compress",
+    let compression = Compression {
+        weights: w,
+        tag: "compress",
         rate,
-        cfg.attn.head_dim,
-        Pooling::Disjoint,
-        cfg.rope_of(LayerKind::Hca),
-        cfg,
-    )?
-    else {
+        entry: cfg.attn.head_dim,
+        pooling: Pooling::Disjoint,
+        rope: cfg.rope_of(LayerKind::Hca),
+    };
+    let Some(entries) = entries(b, step, layer, normed, write_at, compression, cfg)? else {
         return Ok(None);
     };
     let n = windows_in(step.shape().capacity.get(), rate);

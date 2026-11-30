@@ -291,27 +291,39 @@ fn check_guided_len(field: &str, len: usize, max: usize) -> Result<(), Refused> 
     Ok(())
 }
 
+/// The fields of a request that constrain decoding, as the request carries them: separate, optional, and ranked
+/// by [`apply_guided`].
+#[derive(Clone, Copy)]
+pub(crate) struct GuidedFields<'a> {
+    pub(crate) guided_choice: &'a Option<Vec<String>>,
+    pub(crate) guided_regex: &'a Option<String>,
+    pub(crate) guided_grammar: &'a Option<String>,
+    pub(crate) guided_json: &'a Option<serde_json::Value>,
+    pub(crate) response_format: &'a Option<serde_json::Value>,
+    pub(crate) tools: &'a Option<serde_json::Value>,
+    pub(crate) tool_choice: &'a Option<serde_json::Value>,
+}
+
 /// Apply a guided-decoding constraint to the sampler from the request (specs 040 / 043 / 044).
 /// `guided_choice` (a non-empty string list) constrains output to one of those strings;
 /// `guided_regex` to a regex; `guided_grammar` to a GBNF grammar; `guided_json` to a JSON Schema;
 /// OpenAI `response_format` (`{type: json_schema, json_schema: {schema}}`) to the same JSON-Schema
 /// constraint, and `{type: json_object}` to a free-JSON constraint. Precedence: choice, regex,
 /// grammar, guided_json, then response_format.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the request's guided-decoding fields (choice, regex, grammar, json, response format, tools, tool choice) are separate optional, mutually exclusive constraints the request carries as separate fields"
-)]
 pub(crate) fn apply_guided(
     sampler: Sampler,
     text: &poot_text::TextCodec,
-    guided_choice: &Option<Vec<String>>,
-    guided_regex: &Option<String>,
-    guided_grammar: &Option<String>,
-    guided_json: &Option<serde_json::Value>,
-    response_format: &Option<serde_json::Value>,
-    tools: &Option<serde_json::Value>,
-    tool_choice: &Option<serde_json::Value>,
+    fields: GuidedFields<'_>,
 ) -> Result<Sampler, Refused> {
+    let GuidedFields {
+        guided_choice,
+        guided_regex,
+        guided_grammar,
+        guided_json,
+        response_format,
+        tools,
+        tool_choice,
+    } = fields;
     // A constraint the text services cannot build is the client's: it is built from the request alone.
     let refuse = |error: TextError| Refused::invalid(error);
     // OpenAI `tool_choice` forcing (highest precedence): when the client requires a specific tool (or

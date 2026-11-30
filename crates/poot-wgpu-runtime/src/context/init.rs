@@ -1,7 +1,7 @@
 use crate::timestamps::storage_entry;
 use crate::{
-    CachedPipeline, DeviceHealth, DeviceTimingAccumulator, WgpuContext, WgpuContextOptions,
-    WgpuError,
+    CachedPipeline, DeviceHealth, DeviceLoss, DeviceTimingAccumulator, WgpuContext,
+    WgpuContextOptions, WgpuError,
 };
 use poot_codegen::CompiledKernel;
 use poot_target::ArgAccess;
@@ -152,7 +152,7 @@ impl WgpuContext {
                 force_fallback_adapter: false,
             })
             .await
-            .map_err(|e| WgpuError::NoAdapter(e.to_string()))?;
+            .map_err(WgpuError::NoAdapter)?;
 
         // PASSTHROUGH_SHADERS is required for raw SPIR-V; the rest are enabled only if available.
         // SHADER_I16 and SHADER_INT64 are required too: the codegen's SPIR-V may declare the Int16 and
@@ -210,7 +210,7 @@ impl WgpuContext {
                 trace: wgpu::Trace::Off,
             })
             .await
-            .map_err(|e| WgpuError::DeviceInit(e.to_string()))?;
+            .map_err(WgpuError::DeviceInit)?;
         // The granted device limit (source of truth for dispatch folding), not a hardcoded 65535.
         let max_workgroups = device.limits().max_compute_workgroups_per_dimension;
         // Card 453 D1: raw largest single buffer this device accepts (queried, not hardcoded).
@@ -298,8 +298,11 @@ impl WgpuContext {
         }
         let health = std::sync::Arc::new(DeviceHealth::default());
         let lost = std::sync::Arc::clone(&health);
-        device.set_device_lost_callback(move |reason, message| {
-            lost.lose(format!("{reason:?}: {message}"));
+        device.set_device_lost_callback(move |kind, driver_message| {
+            lost.lose(DeviceLoss {
+                kind,
+                driver_message,
+            });
         });
         let mut context = WgpuContext {
             health,

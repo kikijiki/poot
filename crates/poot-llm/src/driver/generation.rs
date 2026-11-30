@@ -299,6 +299,11 @@ pub struct DriverStats {
     pub steps: u64,
     /// Chained dispatches run ([`step::RowWork::Chain`](crate::driver::step::RowWork::Chain)): several steps for one host wait.
     pub chains: u64,
+    /// Device steps in which the served model decoded two or more rows at once: rows that feed decode
+    /// tokens, not a prompt piece, and pick. Each step of a chain counts. A recurrent model's rows that
+    /// feed different widths run as separate steps, so they do not count together. A draft model's and an
+    /// MTP layer's steps never count.
+    pub batched_decode_steps: u64,
     /// Bytes the plan reads, summed over the steps run, split by whether the step's entry was a
     /// decode entry ([`ReadTraffic`](poot_graph_plan::staged::ReadTraffic)).
     pub decode_read_bytes: u64,

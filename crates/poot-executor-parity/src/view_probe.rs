@@ -38,7 +38,7 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
         "256 bytes are 128 bf16"
     );
 
-    let probe = |device: &mut D, input: &D::Buffer| -> Result<(), String> {
+    let probe = |device: &mut D, input: &D::Buffer| -> Result<(), D::Error> {
         let ran = (|| {
             device.begin()?;
             device.dispatch(DeviceDispatch {
@@ -63,9 +63,8 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
             device.replay(&recording)?;
             device.synchronize()
         })();
-        ran.map_err(|error| {
+        ran.inspect_err(|_| {
             device.abort().expect("a refused dispatch aborts cleanly");
-            error.to_string()
         })
     };
     probe(device, &f32_view).expect("the f32 view runs");
@@ -77,7 +76,7 @@ pub fn an_arena_slot_is_bound_only_through_a_view_it_admits<D: Device>(
         "the probe reads its own length"
     );
     for (what, input) in [("the slot itself", &slot), ("its bf16 view", &bf16_view)] {
-        let refused = probe(device, input).expect_err(what);
+        let refused = probe(device, input).expect_err(what).to_string();
         assert!(
             refused.contains("element-kind mismatch"),
             "{what} is refused by the schema check: {refused}"

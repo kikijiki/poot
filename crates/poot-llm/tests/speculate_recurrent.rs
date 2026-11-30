@@ -1421,6 +1421,7 @@ fn assert_a_partial_row_leaves_a_full_accept_row_alone(
         isolated_rounds > 0,
         "no round had row 0 fully accept beside a rejecting row 1"
     );
+    poot_test_util::lane_evidence::batched_decode(batch.driver.stats().batched_decode_steps);
 }
 
 /// Prompt pairs found by simulating prompt lookup against `DraftPolicy::Off`'s greedy tokens: row 0

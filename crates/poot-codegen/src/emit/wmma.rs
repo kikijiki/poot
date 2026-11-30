@@ -4,7 +4,19 @@ use poot_kernel_ir::{
     FragmentMajor, FragmentRole, FragmentTy, Operand, Ty, WmmaMat, WmmaShape, accumulator_map,
 };
 
-use super::{CodegenTarget, EmitError, Emitter, Local, Place, ProjectionElem};
+use super::{
+    AieCoreGap, CodegenTarget, EmitError, EmitRefusal, Emitter, Local, Place, PlaceAccess,
+    ProjectionElem,
+};
+
+/// The fragment locals of one `dst = a * b + accumulator` matrix multiply.
+#[derive(Clone, Copy)]
+pub(super) struct MmaOperands {
+    pub(super) a: Local,
+    pub(super) b: Local,
+    pub(super) accumulator: Local,
+    pub(super) dst: Local,
+}
 
 impl<'a> Emitter<'a> {
     // ---- WMMA tensor-core intrinsics (spec 025, NVPTX + AMDGPU) ------------------------------------
@@ -30,16 +42,10 @@ impl<'a> Emitter<'a> {
                 WmmaDtype::F16,
             ) => Ok(()),
             (CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_), WmmaDtype::Bf16) => Ok(()),
-            (CodegenTarget::SpirvVulkan, WmmaDtype::Bf16) => Err(EmitError::Unsupported(
-                "SPIR-V/Vulkan cooperative-matrix has no BF16 fragment support (RADV has no \
-                 VK_KHR_shader_bfloat16 - config 13 is f16xf16->f32); use F16 operands"
-                    .into(),
-            )),
-            (CodegenTarget::AieCore, _) => Err(EmitError::Unsupported(
-                "WMMA/cooperative-matrix tensor-core ops require NVPTX, AMDGPU, or SpirvVulkan \
-                 (no AIE-core equivalent)"
-                    .into(),
-            )),
+            (CodegenTarget::SpirvVulkan, WmmaDtype::Bf16) => {
+                Err(EmitRefusal::Bf16FragmentOnSpirv.into())
+            }
+            (CodegenTarget::AieCore, _) => Err(AieCoreGap::MatrixFragments.into()),
         }
     }
 
@@ -56,10 +62,7 @@ impl<'a> Emitter<'a> {
         if shape == poot_kernel_ir::WmmaShape::M16N16K16 {
             Ok(())
         } else {
-            Err(EmitError::Unsupported(format!(
-                "WMMA/cooperative-matrix shape {shape:?} is not implemented (every target's lowering in \
-                 this codegen hard-codes m16n16k16); only WmmaShape::M16N16K16 lowers today"
-            )))
+            Err(EmitRefusal::WmmaShape { shape }.into())
         }
     }
 
@@ -84,11 +87,12 @@ impl<'a> Emitter<'a> {
         if *elem_ty == expected {
             Ok(())
         } else {
-            Err(EmitError::Unsupported(format!(
-                "WmmaLoad dtype {dtype:?} does not match the fragment source's element type {elem_ty:?} \
-                 (expected {expected:?}); a mismatched dtype silently reinterprets bits instead of \
-                 converting them"
-            )))
+            Err(EmitRefusal::FragmentElement {
+                dtype,
+                element: elem_ty.clone(),
+                expected,
+            }
+            .into())
         }
     }
 
@@ -124,9 +128,11 @@ impl<'a> Emitter<'a> {
         if *elem_ty == Ty::F32 {
             Ok(())
         } else {
-            Err(EmitError::Unsupported(format!(
-                "an accumulator fragment tile in LDS must be f32, array {array} holds {elem_ty:?}"
-            )))
+            Err(EmitRefusal::AccumulatorArray {
+                array,
+                element: elem_ty.clone(),
+            }
+            .into())
         }
     }
 
@@ -146,12 +152,7 @@ impl<'a> Emitter<'a> {
         if let Some(arch) = self.amd_arch()
             && arch.matrix_units().is_empty()
         {
-            return Err(EmitError::Unsupported(format!(
-                "WMMA tensor-core codegen unsupported for AMD target {} (wave {}); only \
-                 RDNA3/3.5 (gfx11xx) WMMA 16x16x16 is implemented",
-                arch.mcpu(),
-                arch.wave,
-            )));
+            return Err(EmitRefusal::AmdMatrixUnit { arch }.into());
         }
         Ok(())
     }
@@ -194,10 +195,7 @@ impl<'a> Emitter<'a> {
                 FragmentRole::Matrix(WmmaMat::B) => self.coopmat_ty("half", 1),
                 FragmentRole::Accumulator => self.coopmat_ty("float", 2),
             }),
-            CodegenTarget::AieCore => Err(EmitError::Unsupported(format!(
-                "matrix fragments have no {:?} representation",
-                self.target
-            ))),
+            CodegenTarget::AieCore => Err(AieCoreGap::MatrixFragments.into()),
         }
     }
 
@@ -252,9 +250,11 @@ impl<'a> Emitter<'a> {
         let idx_local = match tile.projection.as_slice() {
             [ProjectionElem::Deref, ProjectionElem::Index(i)] => *i,
             other => {
-                return Err(EmitError::Unsupported(format!(
-                    "coopmat tile projection {other:?}"
-                )));
+                return Err(EmitRefusal::Projection {
+                    access: PlaceAccess::CoopmatTile,
+                    projection: other.to_vec(),
+                }
+                .into());
             }
         };
         let (idx_val, _) = self.load_place(&Place::local(idx_local), w)?;
@@ -339,12 +339,15 @@ impl<'a> Emitter<'a> {
     /// `OpCooperativeMatrixMulAddKHR`: `dst = a * b + c` (fused).
     pub(super) fn emit_wmma_mma_coopmat(
         &mut self,
-        a: Local,
-        b: Local,
-        c: Local,
-        dst: Local,
+        operands: MmaOperands,
         w: &mut String,
     ) -> Result<(), EmitError> {
+        let MmaOperands {
+            a,
+            b,
+            accumulator: c,
+            dst,
+        } = operands;
         let (a_reg, a_ty) = self.load_place(&Place::local(a), w)?;
         let (b_reg, b_ty) = self.load_place(&Place::local(b), w)?;
         let (c_reg, c_ty) = self.load_place(&Place::local(c), w)?;
@@ -873,41 +876,35 @@ impl<'a> Emitter<'a> {
     /// Element access names `(lane, element)`, which only a `Declared` fragment layout defines. AMDGCN gfx11
     /// publishes one; SPIR-V cooperative matrices and NVPTX `wmma` fragments are opaque, so they refuse
     /// (typed) and the schedule stages the accumulator through LDS.
-    fn require_declared_fragment_layout(&self, op: &str) -> Result<(), EmitError> {
+    fn require_declared_fragment_layout(&self, op: &'static str) -> Result<(), EmitError> {
         if self.amd_arch().is_some() {
             self.require_amd_wmma()
         } else {
-            Err(EmitError::Unsupported(format!(
-                "{op} needs a declared accumulator layout (AMDGCN gfx11); {:?} fragments are opaque: stage                  the accumulator through WmmaStoreLds / an accumulator WmmaLoadLds instead",
-                self.target
-            )))
+            Err(EmitRefusal::OpaqueFragmentLayout {
+                op,
+                target: self.target,
+            }
+            .into())
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a WMMA fragment emitter: role, dtype, shape, memory operand, stride, destination and the output writer are independent emission inputs"
-    )]
     pub(super) fn emit_wmma_mma(
         &mut self,
         dtype: poot_kernel_ir::WmmaDtype,
         shape: WmmaShape,
-        a: Local,
-        b: Local,
-        c: Local,
-        dst: Local,
+        operands: MmaOperands,
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype)?;
         self.wmma_check_shape(shape)?;
         if self.target == CodegenTarget::SpirvVulkan {
-            return self.emit_wmma_mma_coopmat(a, b, c, dst, w);
+            return self.emit_wmma_mma_coopmat(operands, w);
         }
         if self.amd_arch().is_some() {
             self.require_amd_wmma()?;
-            return self.emit_wmma_mma_amdgcn(dtype, a, b, c, dst, w);
+            return self.emit_wmma_mma_amdgcn(dtype, operands, w);
         }
-        self.emit_wmma_mma_nvptx(dtype, a, b, c, dst, w)
+        self.emit_wmma_mma_nvptx(dtype, operands, w)
     }
 
     /// NVPTX WMMA MMA: `dtype` inputs / f32 accumulate, row-major. Loads `a`/`b`/`c` from their allocas,
@@ -916,12 +913,15 @@ impl<'a> Emitter<'a> {
     pub(super) fn emit_wmma_mma_nvptx(
         &mut self,
         dtype: poot_kernel_ir::WmmaDtype,
-        a: Local,
-        b: Local,
-        c: Local,
-        dst: Local,
+        operands: MmaOperands,
         w: &mut String,
     ) -> Result<(), EmitError> {
+        let MmaOperands {
+            a,
+            b,
+            accumulator: c,
+            dst,
+        } = operands;
         let ab_ty = Self::nvptx_ab_struct_ty(dtype);
         let ab_fields = Self::nvptx_ab_fields(dtype);
         let (a_val, _) = self.load_place(&Place::local(a), w)?;
@@ -999,12 +999,15 @@ impl<'a> Emitter<'a> {
     pub(super) fn emit_wmma_mma_amdgcn(
         &mut self,
         dtype: poot_kernel_ir::WmmaDtype,
-        a: Local,
-        b: Local,
-        c: Local,
-        dst: Local,
+        operands: MmaOperands,
         w: &mut String,
     ) -> Result<(), EmitError> {
+        let MmaOperands {
+            a,
+            b,
+            accumulator: c,
+            dst,
+        } = operands;
         let (op_ty, intrin) = match dtype {
             poot_kernel_ir::WmmaDtype::Bf16 => (
                 "<16 x i16>",

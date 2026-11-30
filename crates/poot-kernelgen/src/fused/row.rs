@@ -2,10 +2,11 @@
 
 use super::{
     Alloc, BasicBlock, BinOp, BlockId, Body, Constant, Emit, FloatOp, FusedInput, IndexAxis,
-    KernelGenError, Layout, Local, Operand, Place, RoundingConversions, RowKernel, RowOp,
-    RowReduce, RowValue, Rvalue, Statement, Terminator, Ty, WeightLane, WorkgroupLocalDecl, copy,
-    elem, emit_lds_tree_blocks_at, emit_scalar_op, guard, ld, lds_tree_block_count, local,
-    row_major_strides, slice_dtype, store_value, stored_ty, view_eff_strides,
+    KernelGenError, Layout, LdsCombine, LdsTree, Local, Operand, Place, RoundingConversions,
+    RowKernel, RowOp, RowReduce, RowValue, Rvalue, Statement, Terminator, TreeBlocks, Ty,
+    WeightLane, WorkgroupLocalDecl, copy, elem, emit_lds_tree_blocks_at, emit_scalar_op, guard, ld,
+    lds_tree_block_count, local, row_major_strides, slice_dtype, store_value, stored_ty,
+    view_eff_strides,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14,23 +15,49 @@ pub(super) enum RowKind {
     Scalar,
 }
 
-/// Compute a leaf's element offset from the linear output index `i_local`, into `off`: `off` starts at the
-/// leaf's layout `base`, then for each output dim with a nonzero effective stride,
-/// `off += (i / out_strides[d] % out_shape[d]) * eff[d]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the leaf's effective strides and base, the output strides and shape, the flat-index and offset locals, and the allocator and statement sink being appended to; the two `&mut` sinks are the emission's accumulator, which a struct would only wrap"
-)]
+/// How a leaf is read at an output element: its effective stride per output dim and the element it starts at.
+#[derive(Clone, Copy)]
+pub(crate) struct LeafView<'a> {
+    pub(crate) eff: &'a [usize],
+    pub(crate) base: usize,
+}
+
+/// The output index space a flat output index is split over.
+#[derive(Clone, Copy)]
+pub(crate) struct OutputSpace<'a> {
+    pub(crate) strides: &'a [usize],
+    pub(crate) shape: &'a [usize],
+}
+
+/// The locals of one offset computation: the flat output index it reads and the leaf offset it writes.
+#[derive(Clone, Copy)]
+pub(crate) struct OffsetLocals {
+    pub(crate) index: Local,
+    pub(crate) offset: Local,
+}
+
+/// Compute a leaf's element offset from the linear output index: the offset starts at the leaf's layout base, then
+/// for each output dim with a nonzero effective stride,
+/// `offset += (index / out.strides[d] % out.shape[d]) * eff[d]`.
 pub(crate) fn emit_leaf_offset(
-    leaf_eff: &[usize],
-    base: usize,
-    out_strides: &[usize],
-    out_shape: &[usize],
-    i_local: Local,
-    off: Local,
+    leaf: LeafView<'_>,
+    out: OutputSpace<'_>,
+    locals: OffsetLocals,
     al: &mut Alloc,
     stmts: &mut Vec<Statement>,
 ) {
+    let LeafView {
+        eff: leaf_eff,
+        base,
+    } = leaf;
+    let OutputSpace {
+        strides: out_strides,
+        shape: out_shape,
+    } = out;
+    let OffsetLocals {
+        index: i_local,
+        offset: off,
+    } = locals;
     let cu = |x: usize| Operand::Const(Constant::Usize(x as u64));
     stmts.push(Statement::Assign(Place::local(off), Rvalue::Use(cu(base))));
     for (d, &e) in leaf_eff.iter().enumerate() {
@@ -104,12 +131,18 @@ pub(super) fn emit_row_value(
         // a leaf: read it at the broadcast-mapped offset.
         let off = al.add(Ty::Usize, true);
         emit_leaf_offset(
-            &ctx.leaf_eff[local],
-            ctx.leaf_base[local],
-            ctx.out_strides,
-            ctx.out_shape,
-            i_local,
-            off,
+            LeafView {
+                eff: &ctx.leaf_eff[local],
+                base: ctx.leaf_base[local],
+            },
+            OutputSpace {
+                strides: ctx.out_strides,
+                shape: ctx.out_shape,
+            },
+            OffsetLocals {
+                index: i_local,
+                offset: off,
+            },
             al,
             stmts,
         );
@@ -196,6 +229,16 @@ pub(super) fn local_for_leaf(j: usize) -> Local {
     local((j + 1) as u32)
 }
 
+/// The launch of a parallel row body: the lanes of one row's workgroup, and the workgroups across the 2-D grid the
+/// rows are laid over.
+#[derive(Clone, Copy, Debug)]
+pub struct RowGrid {
+    /// The lanes of one workgroup, `w`.
+    pub width: usize,
+    /// The workgroups across the grid.
+    pub x_groups: usize,
+}
+
 /// The parallel twin of [`fused_row`]: one workgroup of `w` lanes per output row. Each `Reduce` step is an LDS
 /// reduction: lanes stride the row into a per-lane partial, the `w` partials are combined by
 /// [`emit_lds_tree_blocks_at`]'s log2-tree (`bop`: `Sum` or `Max`), and every lane reads the result from `LDS[0]`
@@ -214,20 +257,16 @@ pub(super) fn local_for_leaf(j: usize) -> Local {
 /// the written values' shapes: a row value is written at its element of `row_shape`, a per-row scalar at its
 /// row (POOT-1456). Params are the leaves, then one per [`RowKernel::writes`] value. A `Narrow` step rounds as
 /// `conversions` says (the device's, POOT-1458).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the shapes, leaves and kernel of one body, its fold, and how it rounds"
-)]
 pub fn fused_row_parallel_views(
     name: &str,
     row_shape: &[usize],
     leaf_shapes: &[&[usize]],
     leaf_layouts: &[Layout],
     k: &RowKernel,
-    w: usize,
-    x_groups: usize,
+    grid: RowGrid,
     conversions: RoundingConversions,
 ) -> Result<Body, KernelGenError> {
+    let RowGrid { width: w, x_groups } = grid;
     if leaf_shapes.len() != k.n_leaves {
         return Err(KernelGenError::CountMismatch {
             generator: "fused_row_parallel_views",
@@ -506,12 +545,12 @@ pub fn fused_row_parallel_views(
                 emit_lds_tree_blocks_at(
                     &mut al,
                     &mut blocks,
-                    lane,
-                    w,
-                    0,
-                    bop,
-                    round_start,
-                    final_branch,
+                    LdsTree { lane, width: w },
+                    LdsCombine { array: 0, op: bop },
+                    TreeBlocks {
+                        round_start,
+                        final_branch,
+                    },
                 );
                 // final_branch (read-bcast, all lanes): acc_reg = LDS[0]; barrier -> next pass. No lane-0 store guard is
                 // needed: the tree already leaves LDS[0] holding the full combine for every lane.

@@ -22,7 +22,8 @@ use poot_graph_plan::Target;
 use poot_quant::weights::WeightStore;
 use poot_tensor::{DType, HostTensor};
 
-use crate::{Fixture, fixture_weights, staged_on};
+use crate::error::CallContext;
+use crate::{Fixture, ParityError, RowCheck, fixture_weights, staged_on};
 
 /// Rows of the carried pool: the sequences a driver could hold open.
 const SLOTS: usize = 4;
@@ -158,23 +159,27 @@ fn inputs(dtype: DType, slots: [usize; ROWS], live: [bool; ROWS], x: &[i32]) -> 
 }
 
 /// Drive the pool fixture on `exec` once per element type.
-pub fn run_state_pool_row_reset(exec: &mut dyn Executor, target: Target) -> Result<(), String> {
+pub fn run_state_pool_row_reset(
+    exec: &mut dyn Executor,
+    target: Target,
+) -> Result<(), ParityError> {
     for dtype in [DType::F32, DType::I32] {
-        run_dtype(exec, target, dtype).map_err(|e| format!("{dtype:?}: {e}"))?;
+        run_dtype(exec, target, dtype)?;
     }
     Ok(())
 }
 
 /// Rows address their pool rows by slot whatever their order, a masked row commits nothing, `Row(n)` zeroes
 /// exactly pool row `n` (and not the counter), and a refused `Row` zeroes nothing.
-fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<(), String> {
+fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<(), ParityError> {
+    let call = |what: &'static str| move || format!("{dtype:?}: {what}");
     let fixture = fixture(dtype);
     let exe = exec
         .load_weights(Arc::new(fixture.store.clone()), fixture_weights(&fixture))
-        .map_err(|e| format!("load_weights: {e}"))?;
+        .at(call("load_weights"))?;
     let entry = exec
         .add_entry(exe, &staged_on(exec, &fixture, target))
-        .map_err(|e| format!("add_entry: {e}"))?;
+        .at(call("add_entry"))?;
     let mut model = Model {
         pool: [[0; WIDTH]; SLOTS],
         steps: 0,
@@ -188,7 +193,7 @@ fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<()
                slots: [usize; ROWS],
                live: [bool; ROWS],
                x: [i32; ROWS * WIDTH]|
-     -> Result<(), String> {
+     -> Result<(), ParityError> {
         let want = model.step(slots, live, &x);
         let step = inputs(dtype, slots, live, &x);
         let host = exec
@@ -198,25 +203,28 @@ fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<()
                 &crate::BoundStep::new(&fixture.graph, &step)?.inputs(),
                 &mut NoSync,
             )
-            .map_err(|e| format!("{what}: step: {e}"))?
+            .at(|| format!("{dtype:?}: {what}: step"))?
             .to_host()
-            .map_err(|e| format!("{what}: read: {e}"))?;
+            .at(|| format!("{dtype:?}: {what}: read"))?;
+        let at = || format!("{dtype:?}: {what}");
+        let mistyped = || RowCheck::OutputDtype { expected: dtype }.at(at());
         let got: Vec<i32> = match dtype {
-            DType::I32 => host
-                .as_i32()
-                .ok_or_else(|| format!("{what}: the output is not i32"))?
-                .to_vec(),
+            DType::I32 => host.as_i32().ok_or_else(mistyped)?.to_vec(),
             _ => host
                 .as_f32()
-                .ok_or_else(|| format!("{what}: the output is not f32"))?
+                .ok_or_else(mistyped)?
                 .iter()
                 .map(|&v| v as i32)
                 .collect(),
         };
         if got != want {
-            return Err(format!(
-                "{what}: slots {slots:?} live {live:?}: device {got:?} != oracle {want:?}"
-            ));
+            return Err(RowCheck::StateDiverged {
+                slots: slots.to_vec(),
+                live: live.to_vec(),
+                got,
+                want,
+            }
+            .at(at()));
         }
         Ok(())
     };
@@ -258,7 +266,7 @@ fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<()
 
     // A reset of slot 2 restarts that sequence and leaves slots 0, 1 and 3 as they were.
     exec.reset_state(exe, StateScope::Row(2))
-        .map_err(|e| format!("reset_state(Row(2)): {e}"))?;
+        .at(call("reset_state(Row(2))"))?;
     model.pool[2] = [0; WIDTH];
     run(
         exec,
@@ -289,9 +297,10 @@ fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<()
                 }
             ) => {}
         other => {
-            return Err(format!(
-                "Row({SLOTS}) must be a StateRow refusal, got {other:?}"
-            ));
+            return Err(RowCheck::RowNotRefused {
+                got: format!("{other:?}"),
+            }
+            .at(format!("{dtype:?}: Row({SLOTS})")));
         }
     }
     run(
@@ -302,6 +311,6 @@ fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<()
         [true, true],
         [0; ROWS * WIDTH],
     )?;
-    exec.unload(exe).map_err(|e| format!("unload: {e}"))?;
+    exec.unload(exe).at(call("unload"))?;
     Ok(())
 }

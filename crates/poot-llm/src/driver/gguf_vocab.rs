@@ -8,13 +8,16 @@ use poot_text::{GgufVocab, TextError};
 /// type (a non-string token, a score that is not a float, an id beyond `u32`) is a [`TextError`] naming the
 /// key, never a default or a dropped array: it would tokenize differently from the file's intent.
 pub(crate) fn gguf_vocab(index: &GgufIndex) -> Result<GgufVocab, TextError> {
-    fn ill_typed(key: &str, want: &str) -> TextError {
-        TextError::Msg(format!("GGUF `{key}` is not {want}"))
+    fn ill_typed(key: &str, expected: &'static str) -> TextError {
+        TextError::GgufKeyType {
+            key: key.to_string(),
+            expected,
+        }
     }
     fn scalar<T>(
         index: &GgufIndex,
         key: &str,
-        want: &str,
+        want: &'static str,
         read: fn(&GgufValue) -> Option<T>,
     ) -> Result<Option<T>, TextError> {
         index
@@ -25,7 +28,7 @@ pub(crate) fn gguf_vocab(index: &GgufIndex) -> Result<GgufVocab, TextError> {
     fn array<T>(
         index: &GgufIndex,
         key: &str,
-        want: &str,
+        want: &'static str,
         read: fn(&GgufValue) -> Option<T>,
     ) -> Result<Option<Vec<T>>, TextError> {
         index
@@ -170,7 +173,10 @@ mod tests {
             ("tokenizer.ggml.model", GgufValue::U32(1)),
         ] {
             let err = gguf_vocab(&index(&[(key, value)])).unwrap_err();
-            assert!(err.to_string().contains(key), "{key}: {err}");
+            assert!(
+                matches!(&err, poot_text::TextError::GgufKeyType { key: named, .. } if named == key),
+                "{key}: {err}"
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::chat_format::ChatFormat;
 
-use crate::error::{ChatTemplateError, Result, TextError};
+use crate::error::{ChatRenderError, ChatTemplateError, Result, TextError};
 use crate::tokenize::{ChatTemplate, SpecialScanner, TextCodec};
 
 impl TextCodec {
@@ -64,7 +64,7 @@ impl TextCodec {
             .chat_template
             .template
             .as_ref()
-            .ok_or_else(|| TextError::Msg("the model ships no chat template".into()))?;
+            .ok_or(TextError::NoChatTemplate)?;
         self.render_marked(messages, None, |messages, tools| {
             self.render_template(template, messages, tools)
         })
@@ -158,7 +158,7 @@ impl ChatTemplateOverride {
                 })?
             }
         };
-        check_compiles(&template).map_err(|e| ChatTemplateError::Invalid(e.to_string()))?;
+        check_compiles(&template).map_err(ChatTemplateError::Invalid)?;
         Ok(CheckedChatTemplate(template))
     }
 }
@@ -346,9 +346,7 @@ impl<'a> ContentMarks<'a> {
                 close,
                 specials,
             }),
-            _ => Err(ChatTemplateError::Render(
-                "the conversation uses every private-use character".into(),
-            )),
+            _ => Err(ChatTemplateError::Render(ChatRenderError::NoMarkCharacters)),
         }
     }
 
@@ -644,7 +642,7 @@ fn render_jinja_core(
     let mut env = chat_environment();
     env.set_fuel(Some(budget.fuel));
     env.add_template("chat", template)
-        .map_err(|e| ChatTemplateError::Invalid(e.to_string()))?;
+        .map_err(ChatTemplateError::Invalid)?;
     let tmpl = env.get_template("chat").expect("just added");
     // `tools` is undefined when absent so templates take their `{%- if tools %}` no-tools branch.
     let tools_val = tools.map_or(Value::UNDEFINED, Value::from_serialize);
@@ -664,15 +662,11 @@ fn render_jinja_core(
     )
     .map_err(|e| {
         ChatTemplateError::Render(match e.kind() {
-            ErrorKind::OutOfFuel => format!(
-                "the template spent its budget of {} instructions",
-                budget.fuel
-            ),
-            ErrorKind::WriteFailure => format!(
-                "the template rendered more than its budget of {} bytes",
-                budget.max_output
-            ),
-            _ => e.to_string(),
+            ErrorKind::OutOfFuel => ChatRenderError::OutOfFuel { fuel: budget.fuel },
+            ErrorKind::WriteFailure => ChatRenderError::OutputBudget {
+                max_output: budget.max_output,
+            },
+            _ => ChatRenderError::Template(e),
         })
     })?;
     Ok(String::from_utf8(out.buf).expect("minijinja writes whole UTF-8 strings"))
@@ -767,8 +761,9 @@ pub fn chat_from_files(
     chat_template_jinja: Option<&str>,
 ) -> crate::error::Result<(Option<String>, Option<String>, Option<String>)> {
     let (template, bos, eos) = match tokenizer_config {
-        Some(bytes) => parse_tokenizer_config_chat_bytes(bytes)
-            .map_err(|e| err!("tokenizer_config.json: {e}"))?,
+        Some(bytes) => {
+            parse_tokenizer_config_chat_bytes(bytes).map_err(TextError::TokenizerConfig)?
+        }
         None => Default::default(),
     };
     let template = template.or_else(|| chat_template_jinja.map(str::to_string));
@@ -1090,7 +1085,7 @@ mod user_turn_tests {
 mod template_failure_tests {
     use super::{RenderBudget, RenderedChat, render_jinja_core};
     use crate::chat_format::ChatFormat;
-    use crate::error::{ChatTemplateError, TextError};
+    use crate::error::{ChatRenderError, ChatTemplateError, TextError};
     use crate::tokenize::{ChatTemplate, TextCodec};
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::{AddedToken, Tokenizer};
@@ -1119,7 +1114,7 @@ mod template_failure_tests {
         serde_json::json!([{"role": "user", "content": content}])
     }
 
-    fn render_error(template: &str, messages: &serde_json::Value) -> String {
+    fn render_error(template: &str, messages: &serde_json::Value) -> ChatRenderError {
         match codec(template).render_chat_value(messages, None) {
             Err(TextError::ChatTemplate(ChatTemplateError::Render(why))) => why,
             other => panic!("expected a ChatTemplateError::Render, got {other:?}"),
@@ -1131,7 +1126,10 @@ mod template_failure_tests {
     #[test]
     fn a_template_that_raises_is_refused_naming_its_error() {
         let why = render_error("{{ raise_exception('roles must alternate') }}", &user("hi"));
-        assert!(why.contains("roles must alternate"), "got: {why}");
+        assert!(
+            matches!(&why, ChatRenderError::Template(cause) if cause.to_string().contains("roles must alternate")),
+            "got: {why:?}"
+        );
     }
 
     /// SC-003: a template whose recursion costs far more than the chat budget (2^20 calls, finite without a
@@ -1142,11 +1140,8 @@ mod template_failure_tests {
         let template = "{% macro f(n) %}{% if n < 20 %}{{ f(n + 1) }}{{ f(n + 1) }}{% endif %}x{% endmacro %}{{ f(0) }}";
         let why = render_error(template, &user("hi"));
         assert!(
-            why.contains(&format!(
-                "the template spent its budget of {} instructions",
-                RenderBudget::CHAT.fuel
-            )),
-            "got: {why}"
+            matches!(why, ChatRenderError::OutOfFuel { fuel } if fuel == RenderBudget::CHAT.fuel),
+            "got: {why:?}"
         );
     }
 
@@ -1169,7 +1164,10 @@ mod template_failure_tests {
         )
         .unwrap_err();
         assert!(
-            matches!(&err, ChatTemplateError::Render(why) if why.contains("64 bytes")),
+            matches!(
+                err,
+                ChatTemplateError::Render(ChatRenderError::OutputBudget { max_output: 64 })
+            ),
             "got: {err:?}"
         );
     }

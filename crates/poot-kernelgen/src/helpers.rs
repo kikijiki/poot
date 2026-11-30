@@ -48,21 +48,35 @@ pub(crate) fn lds_tree_block_count(w: usize) -> u32 {
 pub(crate) fn emit_lds_tree_blocks(
     al: &mut Alloc,
     blocks: &mut Vec<BasicBlock>,
-    lane: Local,
-    w: usize,
-    round_start: u32,
-    final_branch: u32,
+    tree: LdsTree,
+    at: TreeBlocks,
 ) {
-    emit_lds_tree_blocks_at(
-        al,
-        blocks,
-        lane,
-        w,
-        0,
-        BinOp::Add,
-        round_start,
-        final_branch,
-    );
+    let combine = LdsCombine {
+        array: 0,
+        op: BinOp::Add,
+    };
+    emit_lds_tree_blocks_at(al, blocks, tree, combine, at);
+}
+
+/// The lanes of one LDS tree: the lane id local and the workgroup's width.
+#[derive(Clone, Copy)]
+pub(crate) struct LdsTree {
+    pub(crate) lane: Local,
+    pub(crate) width: usize,
+}
+
+/// What an LDS tree combines: the workgroup array and the commutative operator.
+#[derive(Clone, Copy)]
+pub(crate) struct LdsCombine {
+    pub(crate) array: u8,
+    pub(crate) op: BinOp,
+}
+
+/// Where an LDS tree's blocks sit: the first round's guard, and the block the last round's barrier targets.
+#[derive(Clone, Copy)]
+pub(crate) struct TreeBlocks {
+    pub(crate) round_start: u32,
+    pub(crate) final_branch: u32,
 }
 
 /// `array`/`bop`-parameterized sibling of [`emit_lds_tree_blocks`]: same log2-tree shape, but (a) combines
@@ -71,20 +85,19 @@ pub(crate) fn emit_lds_tree_blocks(
 /// always `BinOp::Add`, for a different commutative monoid (e.g. [`crate::fused::fused_row_parallel_views`]'s
 /// `RowReduce::Max`, which needs `BinOp::Max`). `emit_lds_tree_blocks` is the `array == 0, bop == Add` special
 /// case.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the allocator and the block list being appended to, the lane local, the tree width, the array and operator, and the two block cursors; the cursors are positions in one block list, not independent configuration"
-)]
 pub(crate) fn emit_lds_tree_blocks_at(
     al: &mut Alloc,
     blocks: &mut Vec<BasicBlock>,
-    lane: Local,
-    w: usize,
-    array: u8,
-    bop: BinOp,
-    round_start: u32,
-    final_branch: u32,
+    tree: LdsTree,
+    combine: LdsCombine,
+    at: TreeBlocks,
 ) {
+    let LdsTree { lane, width: w } = tree;
+    let LdsCombine { array, op: bop } = combine;
+    let TreeBlocks {
+        round_start,
+        final_branch,
+    } = at;
     let rounds = lds_tree_rounds(w);
     let t_cmp = al.add(Ty::Bool, false);
     let t_idx2 = al.add(Ty::Usize, false);

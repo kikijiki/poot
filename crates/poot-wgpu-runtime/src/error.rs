@@ -1,4 +1,14 @@
 use poot_target::BufferStorage;
+/// What wgpu's device-lost callback delivered.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{kind:?}: {driver_message}")]
+pub struct DeviceLoss {
+    /// Why wgpu says the device is gone.
+    pub kind: wgpu::DeviceLostReason,
+    /// The driver's own words about it, empty when it gave none.
+    pub driver_message: String,
+}
+
 /// Every failure the wgpu runtime reports: adapter and device setup, dispatch argument validation, and
 /// host transfers. Typed so a caller matches on the variant, never on message text.
 #[derive(Debug, thiserror::Error)]
@@ -30,13 +40,12 @@ pub enum WgpuError {
         /// The device's binding alignment, bytes.
         alignment: u64,
     },
-    /// wgpu found no adapter it can drive; the payload is the request failure's message.
+    /// wgpu found no adapter it can drive.
     #[error("no Vulkan adapter: {0}")]
-    NoAdapter(String),
-    /// The adapter was found but opening the device (or the queue) on it failed; the payload is the
-    /// driver's message.
+    NoAdapter(#[source] wgpu::RequestAdapterError),
+    /// The adapter was found but opening the device (or the queue) on it failed.
     #[error("device init failed: {0}")]
-    DeviceInit(String),
+    DeviceInit(#[source] wgpu::RequestDeviceError),
     /// Mapping a staging buffer for readback failed; wgpu delivered the error to the map callback.
     #[error("readback map failed: {0}")]
     MapFailed(#[source] wgpu::BufferAsyncError),
@@ -61,11 +70,8 @@ pub enum WgpuError {
     },
     /// wgpu reported the device lost (a driver error, a reset, or `destroy`). The context is poisoned
     /// by this error; every later call is [`WgpuError::Poisoned`].
-    #[error("the wgpu device was lost: {reason}")]
-    DeviceLost {
-        /// The reason and message wgpu's device-lost callback delivered.
-        reason: String,
-    },
+    #[error("the wgpu device was lost: {0}")]
+    DeviceLost(#[source] DeviceLoss),
     /// A call was refused because an earlier wait timed out or the device was lost.
     #[error("{op} refused: the wgpu context is poisoned by an earlier device loss or timeout")]
     Poisoned {

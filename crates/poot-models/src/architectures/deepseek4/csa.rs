@@ -18,7 +18,8 @@ use poot_weights::{DsaRole, WeightId, WeightMap, WeightRole};
 
 use super::config::{DeepseekV4Config, LayerKind};
 use super::hca::{
-    CompressorWeights, Owner, Pooling, complete_windows, entries, softmax_pool, windows_in,
+    Compression, CompressorWeights, Owner, Pooling, complete_windows, entries, softmax_pool,
+    windows_in,
 };
 use super::sliding::{Compressed, Local, rotate_tail};
 use crate::components::linear::{Weight, WeightError, linear};
@@ -140,12 +141,14 @@ pub(super) fn compressed(
         layer,
         normed,
         &local.write_at,
-        compressor,
-        "compress",
-        rate,
-        cfg.attn.head_dim,
-        Pooling::Overlapping,
-        rope,
+        Compression {
+            weights: compressor,
+            tag: "compress",
+            rate,
+            entry: cfg.attn.head_dim,
+            pooling: Pooling::Overlapping,
+            rope,
+        },
         cfg,
     );
     let index_keys = entries(
@@ -154,12 +157,14 @@ pub(super) fn compressed(
         layer,
         normed,
         &local.write_at,
-        &indexer.compressor,
-        "indexer",
-        rate,
-        ix.head_dim,
-        Pooling::Overlapping,
-        rope,
+        Compression {
+            weights: &indexer.compressor,
+            tag: "indexer",
+            rate,
+            entry: ix.head_dim,
+            pooling: Pooling::Overlapping,
+            rope,
+        },
         cfg,
     );
     let (Some(keys), Some(index_keys)) = (keys?, index_keys?) else {

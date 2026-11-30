@@ -177,30 +177,87 @@ fn median_at(rates: &[StrideRates], channels: usize) -> &StrideRates {
 }
 
 /// The order the channel model implies, in terms that survive noise: a stride that reaches more channels reads
-/// at least [`ORDER_FLOORS`] times faster (median rate) than one that reaches fewer. `Err` names each broken step.
-pub fn check_order(rates: &[StrideRates]) -> Result<(), String> {
-    let broken: Vec<String> = ORDER_FLOORS
+/// at least [`ORDER_FLOORS`] times faster (median rate) than one that reaches fewer. `Err` holds each broken step.
+pub fn check_order(rates: &[StrideRates]) -> Result<(), ChannelOrderBroken> {
+    let steps: Vec<SlowStride> = ORDER_FLOORS
         .iter()
         .filter_map(|&(few, many, floor)| {
             let (slow, fast) = (median_at(rates, few), median_at(rates, many));
             let ratio = fast.median() / slow.median();
-            (ratio < floor).then(|| {
-                format!(
-                    "{} B ({many} channels) reads a median {:.1} GB/s against {:.1} GB/s at {} B ({few} channels): \
-                     ratio {ratio:.2}, floor {floor:.1}",
-                    fast.stride_bytes,
-                    fast.median(),
-                    slow.median(),
-                    slow.stride_bytes
-                )
+            (ratio < floor).then(|| SlowStride {
+                fast: (fast.stride_bytes, many, fast.median()),
+                slow: (slow.stride_bytes, few, slow.median()),
+                ratio,
+                floor,
             })
         })
         .collect();
-    if broken.is_empty() {
+    if steps.is_empty() {
         Ok(())
     } else {
-        Err(broken.join("\n"))
+        Err(ChannelOrderBroken { steps })
     }
+}
+
+/// One step of the channel order that a measurement does not hold: the stride that reaches more channels
+/// does not read enough faster than the one that reaches fewer. Each side is its stride in bytes, the
+/// channels it reaches and its median rate in GB/s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlowStride {
+    /// The stride that reaches more channels.
+    pub fast: (usize, usize, f64),
+    /// The stride that reaches fewer.
+    pub slow: (usize, usize, f64),
+    /// The ratio of the two medians.
+    pub ratio: f64,
+    /// The ratio the order requires.
+    pub floor: f64,
+}
+
+impl std::fmt::Display for SlowStride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ((bytes, many, median), (slow_bytes, few, slow_median)) = (self.fast, self.slow);
+        write!(
+            f,
+            "{bytes} B ({many} channels) reads a median {median:.1} GB/s against {slow_median:.1} GB/s at \
+             {slow_bytes} B ({few} channels): ratio {:.2}, floor {:.1}",
+            self.ratio, self.floor
+        )
+    }
+}
+
+/// A measurement that does not hold the channel order.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error("{}", lines(.steps))]
+pub struct ChannelOrderBroken {
+    /// Every step it breaks.
+    pub steps: Vec<SlowStride>,
+}
+
+fn lines(steps: &[SlowStride]) -> String {
+    steps
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// No measurement held the channel order.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error("{}", numbered(.attempts))]
+pub struct NeverOrdered {
+    /// What each attempt broke, in order.
+    pub attempts: Vec<ChannelOrderBroken>,
+}
+
+fn numbered(attempts: &[ChannelOrderBroken]) -> String {
+    let count = attempts.len();
+    attempts
+        .iter()
+        .enumerate()
+        .map(|(at, broken)| format!("attempt {} of {count}:\n{broken}", at + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Attempts [`measure_until_ordered`] makes before it reports the order broken.
@@ -216,16 +273,16 @@ pub const ORDER_ATTEMPTS: usize = 5;
 pub fn measure_until_ordered(
     mut measure: impl FnMut() -> Vec<StrideRates>,
     attempts: usize,
-) -> Result<Vec<StrideRates>, String> {
+) -> Result<Vec<StrideRates>, NeverOrdered> {
     let mut broken = Vec::new();
-    for attempt in 1..=attempts {
+    for _ in 0..attempts {
         let rates = measure();
         match check_order(&rates) {
             Ok(()) => return Ok(rates),
-            Err(steps) => broken.push(format!("attempt {attempt} of {attempts}:\n{steps}")),
+            Err(steps) => broken.push(steps),
         }
     }
-    Err(broken.join("\n"))
+    Err(NeverOrdered { attempts: broken })
 }
 
 /// The measured table with the channel model beside it: `min(c * r, ceiling)` with `r` the one-channel and
@@ -308,7 +365,7 @@ mod tests {
     }
 
     /// A broken order is not hidden by the retry: every attempt fails, the count is bounded and each attempt
-    /// is named. Mutation: loop `1..=attempts + 1`; this goes red on the attempt
+    /// is kept. Mutation: loop `0..attempts + 1`; this goes red on the attempt
     /// count assertion.
     #[test]
     fn a_broken_order_fails_every_attempt() {
@@ -327,8 +384,9 @@ mod tests {
         )
         .expect_err("a flat read rate breaks the order in every attempt");
         assert_eq!(taken, ORDER_ATTEMPTS);
+        assert_eq!(broken.attempts.len(), ORDER_ATTEMPTS, "{broken}");
         assert!(
-            broken.contains("attempt 5 of 5"),
+            broken.to_string().contains("attempt 5 of 5"),
             "names each attempt: {broken}"
         );
     }
@@ -345,7 +403,7 @@ mod tests {
         ];
         let broken = check_order(&flat).expect_err("a flat read rate breaks the channel order");
         assert!(
-            broken.contains("floor 1.3"),
+            broken.steps.iter().any(|step| step.floor == 1.3),
             "names the broken step: {broken}"
         );
     }

@@ -95,7 +95,6 @@ impl std::fmt::Display for EngineCall {
 #[error("{call}: {cause}")]
 pub(crate) struct EngineFault {
     pub(crate) call: EngineCall,
-    #[source]
     pub(crate) cause: EngineError,
 }
 
@@ -494,11 +493,11 @@ impl ServeEngine for DriverEngine {
                     .iter()
                     .any(|(loaded, _)| *loaded == name)
                 {
-                    return Err(AdminError::AlreadyLoaded(name));
+                    return Err(AdminError::AlreadyLoaded { adapter: name });
                 }
                 let adapter = LoraAdapter::load(&path).map_err(|error| AdminError::Load {
                     path: path.clone(),
-                    source: Arc::new(error),
+                    load: Arc::new(error),
                 })?;
                 let mut loaded = self.adapters.loaded.clone();
                 loaded.push((name.clone(), adapter));
@@ -513,7 +512,7 @@ impl ServeEngine for DriverEngine {
                     .iter()
                     .position(|(loaded, _)| *loaded == name)
                 else {
-                    return Err(AdminError::NotFound(name));
+                    return Err(AdminError::NotFound { adapter: name });
                 };
                 let mut loaded = self.adapters.loaded.clone();
                 loaded.remove(position);

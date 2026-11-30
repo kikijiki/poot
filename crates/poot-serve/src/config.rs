@@ -381,17 +381,12 @@ pub(crate) enum ConfigError {
     DraftModelShape { spec: String },
     #[error("{spec:?}: the model path is empty")]
     EmptyDraftPath { spec: String },
-    #[error("cannot read the key file {path:?}: {source}")]
-    KeyFileUnreadable {
-        path: String,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("{path:?}: {source}")]
+    #[error("cannot read the key file {path:?}: {io}")]
+    KeyFileUnreadable { path: String, io: std::io::Error },
+    #[error("{path:?}: {refusal}")]
     KeyFile {
         path: String,
-        #[source]
-        source: Box<ConfigError>,
+        refusal: Box<ConfigError>,
     },
     #[error("the LoRA admin key must be one non-empty RFC 6750 b64token")]
     KeyShape,

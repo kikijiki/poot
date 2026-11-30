@@ -542,7 +542,7 @@ fn fragment_contractions_match_the_declared_oracle_on_every_device() {
 /// rounds at both depths (the body emits no tail mask, and the round the pipeline issues past the last is clamped),
 /// and `N = 44` stages a `[K, N]` weight in four-column blocks. Its own row: one process runs a bounded number of
 /// ROCm dispatches (`HSA_STATUS_ERROR_OUT_OF_RESOURCES` past a few hundred in one). Mutation: drop the
-/// `min(round, last_round)` clamp in `tiled_body`'s `stage_round`; the rows read past the buffers.
+/// `min(round, last_round)` clamp in `stage_round` (`contraction/tiled.rs`); the rows read past the buffers.
 #[test]
 fn fragment_contractions_at_whole_rounds_match_the_declared_oracle_on_every_device() {
     let mut failures = Vec::new();

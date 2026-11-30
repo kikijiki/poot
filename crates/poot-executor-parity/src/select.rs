@@ -17,7 +17,7 @@ use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_tensor::{DType, HostTensor};
 
-use crate::Fixture;
+use crate::{Fixture, ParityError, RowCheck};
 
 const QUIET_NAN_PAYLOAD: u32 = 0x7FC0_1234;
 const SIGNALING_NAN: u32 = 0x7F80_0001;
@@ -190,10 +190,14 @@ pub fn select_fixtures() -> Vec<Fixture> {
 
 /// The fixture's F32 output equals the hand-written select words, bit for bit (the I32 case reads its select
 /// back through a `Cast` to F32, since an exact-I32 output has no host readback).
-fn check_bit_exact(fixture: &Fixture, who: &str, got: &HostTensor) -> Result<(), String> {
+fn check_bit_exact(
+    fixture: &Fixture,
+    who: &'static str,
+    got: &HostTensor,
+) -> Result<(), ParityError> {
     let bits: Vec<u32> = got
         .as_f32()
-        .ok_or_else(|| format!("{}: {who} is not F32", fixture.name))?
+        .ok_or_else(|| RowCheck::SelectNotF32 { who }.at(fixture.name))?
         .iter()
         .map(|v| v.to_bits())
         .collect();
@@ -205,17 +209,19 @@ fn check_bit_exact(fixture: &Fixture, who: &str, got: &HostTensor) -> Result<(),
     if bits == expected {
         Ok(())
     } else {
-        Err(format!(
-            "{}: {who} words {bits:#010x?}, want {expected:#010x?}",
-            fixture.name
-        ))
+        Err(RowCheck::SelectWords {
+            who,
+            got: bits,
+            want: expected,
+        }
+        .at(fixture.name))
     }
 }
 
 /// `fixture` compiled for `target` plans its select the way the case says: the standalone F32 cases run a
 /// plain `Select` equation, the fused cases run one `Fused` region that holds the select as a step. A row
 /// then shows which lowering produced its words.
-fn check_lowering(fixture: &Fixture, target: Target) -> Result<(), String> {
+fn check_lowering(fixture: &Fixture, target: Target) -> Result<(), ParityError> {
     let staged = crate::staged(fixture, target);
     let (mut plain, mut fused) = (0, 0);
     for (_, _, program) in staged.stages() {
@@ -242,11 +248,11 @@ fn check_lowering(fixture: &Fixture, target: Target) -> Result<(), String> {
     if (plain, fused) == expected {
         Ok(())
     } else {
-        Err(format!(
-            "{}: (plain Select eqns, fused regions holding a Select) is {:?}, want {expected:?}",
-            fixture.name,
-            (plain, fused)
-        ))
+        Err(RowCheck::SelectLowering {
+            found: (plain, fused),
+            want: expected,
+        }
+        .at(fixture.name))
     }
 }
 
@@ -452,10 +458,19 @@ pub fn assert_select_is_bitwise(exec: &mut dyn Executor, target: Target) {
     let mut failures = Vec::new();
     for fixture in &select_fixtures() {
         let oracle = oracle_for(&fixture.graph, &fixture.store)(&fixture.steps[0]);
-        failures.extend(check_lowering(fixture, target).err());
-        failures.extend(check_bit_exact(fixture, "oracle", &oracle).err());
+        let said = |error: ParityError| error.to_string();
+        failures.extend(check_lowering(fixture, target).map_err(said).err());
+        failures.extend(
+            check_bit_exact(fixture, "oracle", &oracle)
+                .map_err(said)
+                .err(),
+        );
         match crate::run_outputs(exec, target, fixture) {
-            Ok(got) => failures.extend(check_bit_exact(fixture, "device", &got[0]).err()),
+            Ok(got) => failures.extend(
+                check_bit_exact(fixture, "device", &got[0])
+                    .map_err(said)
+                    .err(),
+            ),
             Err(error) => failures.push(format!("{}: device run: {error}", fixture.name)),
         }
     }

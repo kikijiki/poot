@@ -10,15 +10,22 @@ rust-version.workspace = true
 publish = false
 
 [features]
-# ADR-0113: `device_skip` holds the device-test skip helpers no production code calls (card 671). Enabled only
-# from `[dev-dependencies]` edges.
-test-support = []
+# ADR-0113: `device_skip` holds the device-test helpers no production code calls (card 671): the skip helpers,
+# and the test log a device row's open installs. Enabled only from `[dev-dependencies]` edges.
+test-support = ["dep:tracing-subscriber"]
 
 [dependencies]
 # Dynamically loaded (no Vulkan SDK at build time); only the property structs of `vulkan_probe`.
 ash.workspace = true
 libc.workspace = true
 poot-target.workspace = true
+# `device_skip` only (`test-support`): the subscriber that writes a device row's log into its captured output.
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+# This crate's own tests build `device_skip` without the feature, and log one event through it.
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

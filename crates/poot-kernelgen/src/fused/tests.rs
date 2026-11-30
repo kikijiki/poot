@@ -32,8 +32,10 @@ fn a_narrowed_row_output_is_stored_rounded_once() {
             &leaves,
             &layouts,
             kernel,
-            w,
-            1,
+            RowGrid {
+                width: w,
+                x_groups: 1,
+            },
             RoundingConversions::NONE,
         )
         .expect("the row body generates");
@@ -157,8 +159,10 @@ fn fused_row_kernels_emit_valid_nvptx() {
         &leaves,
         &layouts,
         &rmsnorm_kernel(n_cols, 1e-6),
-        4,
-        1,
+        RowGrid {
+            width: 4,
+            x_groups: 1,
+        },
         RoundingConversions::F16,
     )
     .expect("fused_row_parallel_views precondition");
@@ -336,8 +340,10 @@ fn fused_row_parallel_matches_serial_rmsnorm() {
         &leaves,
         &layouts,
         &k,
-        w,
-        1,
+        RowGrid {
+            width: w,
+            x_groups: 1,
+        },
         RoundingConversions::NONE,
     )
     .expect("fused_row_parallel_views precondition");
@@ -406,8 +412,10 @@ fn fused_row_parallel_matches_serial_softmax() {
         &leaves,
         &layouts,
         &k,
-        w,
-        1,
+        RowGrid {
+            width: w,
+            x_groups: 1,
+        },
         RoundingConversions::NONE,
     )
     .expect("fused_row_parallel_views precondition");
@@ -703,8 +711,10 @@ fn row_size_bounds_the_generated_row_bodies() {
                 &leaves,
                 &layouts,
                 &k,
-                w,
-                1,
+                RowGrid {
+                    width: w,
+                    x_groups: 1,
+                },
                 RoundingConversions::NONE,
             )
             .unwrap();
@@ -1133,8 +1143,10 @@ fn a_foreign_op_or_operand_is_a_typed_refusal_from_every_fused_generator() {
             &[shape],
             &layout,
             &k,
-            64,
-            1,
+            RowGrid {
+                width: 64,
+                x_groups: 1,
+            },
             RoundingConversions::NONE,
         )
     };

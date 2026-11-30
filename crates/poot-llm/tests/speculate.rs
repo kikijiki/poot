@@ -1489,7 +1489,8 @@ struct PagedOutput {
 
 /// Serve `rows` together on a paged pool of one two-row entry set: every step feeds each unfinished
 /// row's next prefill piece or decode round, so a short prompt decodes (and speculates) while a long
-/// one is still prefilling. Each row commits what its step returned, up to `new` tokens.
+/// one is still prefilling. Each row commits what its step returned, up to `new` tokens. The rows
+/// must have decoded together in at least one step.
 fn serve_paged(
     driver: Driver,
     mut rows: Vec<PagedRow>,
@@ -1576,6 +1577,7 @@ fn serve_paged(
         compiled,
         "serving the prepared set compiles nothing, whatever the rows propose"
     );
+    poot_test_util::lane_evidence::batched_decode(driver.stats().batched_decode_steps);
     out
 }
 

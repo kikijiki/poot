@@ -15,6 +15,7 @@ from unittest import mock
 HARNESS_DIR = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).with_name("process_tree_fixture.py")
 SIGTERM_DRIVER = Path(__file__).with_name("sigterm_driver.py")
+SIGTERM_HOLD_SWEEP = Path(__file__).with_name("sigterm_hold_sweep.py")
 SIGNAL_PRECEDENCE_DRIVER = Path(__file__).with_name("signal_precedence_driver.py")
 sys.path.insert(0, str(HARNESS_DIR))
 
@@ -77,6 +78,19 @@ def wait_until_absent(pids, timeout_s=UPPER_BOUND_S):
         time.sleep(0.02)
     present = [pid for pid in pids if process_state(pid) is not None]
     raise AssertionError(f"fixture processes were not reaped: {present}")
+
+
+def children_of(pid):
+    """The command line of each direct child of `pid`, by child pid."""
+    children = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            parent = int(stat.read_text(encoding="ascii", errors="replace").rsplit(")", 1)[1].split()[1])
+            if parent == pid:
+                children[int(stat.parent.name)] = (stat.parent / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return children
 
 
 def wait_until_exists(path, timeout_s=UPPER_BOUND_S):
@@ -343,6 +357,55 @@ class ObserverProcessTreeTests(unittest.TestCase):
                 if driver.poll() is None:
                     driver.kill()
                 driver.wait(timeout=UPPER_BOUND_S)
+
+    def test_sigterm_driver_hold_returns_wherever_the_second_sigterm_lands(self):
+        sweep = subprocess.run(
+            [sys.executable, str(SIGTERM_HOLD_SWEEP)],
+            capture_output=True,
+            text=True,
+            timeout=UPPER_BOUND_S,
+        )
+        self.assertEqual(sweep.returncode, 0, sweep.stderr)
+
+    def test_sampler_exits_when_the_observer_is_killed_without_cleanup(self):
+        # SIGKILL runs no cleanup, so nothing tells the sampler to stop. The kill lands where the SIGTERM
+        # test's own cleanup kills a driver that hangs: after the runner's group was signalled and before the
+        # sampler is finished.
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "pids"
+            cleanup_marker = Path(tmp) / "cleanup-started"
+            driver = subprocess.Popen(
+                [sys.executable, str(SIGTERM_DRIVER), str(pid_file), str(cleanup_marker)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            helpers = {}
+            try:
+                runner = wait_for_pid_record(pid_file)[:2]
+                driver.terminate()
+                wait_until_exists(cleanup_marker)
+                helpers = {
+                    pid: command for pid, command in children_of(driver.pid).items() if pid != runner[0]
+                }
+                commands = sorted(helpers.values())
+                self.assertEqual(len(commands), 2, helpers)
+                self.assertIn("resource_tracker", commands[0])
+                self.assertIn("spawn_main", commands[1], "the sampler")
+
+                driver.kill()
+                driver.wait(timeout=UPPER_BOUND_S)
+                wait_until_not_running(list(helpers))
+                wait_until_not_running(runner)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+                driver.wait(timeout=UPPER_BOUND_S)
+                for pid, command in helpers.items():
+                    # Only what this test started and a failure left running; the command line guards the pid.
+                    if process_is_running(pid) and Path(f"/proc/{pid}/cmdline").read_bytes().replace(
+                        b"\0", b" "
+                    ).decode() == command:
+                        os.kill(pid, signal.SIGKILL)
 
     def test_default_sigterm_precedes_concurrent_cleanup_failure(self):
         driver = subprocess.Popen(

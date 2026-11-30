@@ -9,7 +9,8 @@ use poot_executor::{Executor, NoSync, StepInputs};
 use poot_graph_ir::{Builder, ElementwiseBinOp, TensorType};
 use poot_graph_plan::Target;
 
-use crate::{Fixture, fixture_weights, staged_on, store_with};
+use crate::error::CallContext;
+use crate::{Fixture, ParityError, RowCheck, fixture_weights, staged_on, store_with};
 
 const ROWS: usize = 4;
 const COLS: usize = 8;
@@ -43,15 +44,15 @@ pub fn run_coresident(
     exec: &mut dyn Executor,
     target: Target,
     fixtures: &[Fixture],
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     let mut loaded = Vec::with_capacity(fixtures.len());
     for (i, fixture) in fixtures.iter().enumerate() {
         let exe = exec
             .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
-            .map_err(|e| format!("fixture {i}: load_weights: {e}"))?;
+            .at(|| format!("fixture {i}: load_weights"))?;
         let entry = exec
             .add_entry(exe, &staged_on(exec, fixture, target))
-            .map_err(|e| format!("fixture {i}: add_entry: {e}"))?;
+            .at(|| format!("fixture {i}: add_entry"))?;
         loaded.push((exe, entry));
     }
     let forwards = 0..fixtures.len();
@@ -67,25 +68,23 @@ pub fn run_coresident(
             let fixture = &fixtures[i];
             let got = exec
                 .step(exe, entry, &StepInputs::new(), &mut NoSync)
-                .map_err(|e| format!("fixture {i}: round {round}: step: {e}"))?
+                .at(|| format!("fixture {i}: round {round}: step"))?
                 .to_host()
-                .map_err(|e| format!("fixture {i}: round {round}: read: {e}"))?;
+                .at(|| format!("fixture {i}: round {round}: read"))?;
             let want = oracle_for(&fixture.graph, &fixture.store)(&fixture.steps[0]);
             let (got, want) = (got.to_f32().unwrap(), want.to_f32().unwrap());
             let close = |g: &f32, w: &f32| (g - w).abs() <= 1e-5 * (1.0 + w.abs());
             if !got.iter().zip(want.iter()).all(|(g, w)| close(g, w)) {
-                return Err(format!(
-                    "fixture {i}: round {round}: the executable did not compute its own constants \
-                     (got {:?}, want {:?})",
-                    &got[..4],
-                    &want[..4],
-                ));
+                return Err(RowCheck::ForeignConstants {
+                    got: got[..4].to_vec(),
+                    want: want[..4].to_vec(),
+                }
+                .at(format!("fixture {i}: round {round}")));
             }
         }
     }
     for (i, (exe, _)) in loaded.into_iter().enumerate() {
-        exec.unload(exe)
-            .map_err(|e| format!("fixture {i}: unload: {e}"))?;
+        exec.unload(exe).at(|| format!("fixture {i}: unload"))?;
     }
     Ok(())
 }

@@ -56,8 +56,7 @@ fn fused_row_parallel_folded_grid_covers_every_row() {
         &[&[num_rows, n_cols][..]],
         &[kg::Layout::contiguous(&[num_rows, n_cols])],
         &softmax_kernel(n_cols),
-        width,
-        x_groups,
+        kg::RowGrid { width, x_groups },
         poot_target::RoundingConversions::NONE,
     )
     .expect("fused_row_parallel precondition");
@@ -161,8 +160,10 @@ fn fused_row_reads_a_packed_bf16_leaf_as_its_widened_values() {
             kg::Layout::contiguous(&[n_cols]),
         ],
         &rmsnorm_with_packed_scale(n_cols, eps),
-        width,
-        num_rows,
+        kg::RowGrid {
+            width,
+            x_groups: num_rows,
+        },
         poot_target::RoundingConversions::NONE,
     )
     .expect("a packed leaf is a stated lane");
@@ -264,8 +265,10 @@ fn a_row_kernel_writes_a_per_row_scale_and_two_rows_in_one_pass() {
             &[&[num_rows, n_cols][..]],
             &[kg::Layout::contiguous(&[num_rows, n_cols])],
             &norm_with_row_scale(n_cols, eps),
-            width,
-            num_rows,
+            kg::RowGrid {
+                width,
+                x_groups: num_rows,
+            },
             poot_target::RoundingConversions::NONE,
         )
         .expect("a multi-output row kernel");
@@ -328,8 +331,10 @@ fn a_row_kernel_whose_result_is_a_per_row_scalar_reduces_the_full_row() {
             &[&[num_rows, n_cols][..]],
             &[kg::Layout::contiguous(&[num_rows, n_cols])],
             &kernel,
-            width,
-            num_rows,
+            kg::RowGrid {
+                width,
+                x_groups: num_rows,
+            },
             poot_target::RoundingConversions::NONE,
         )
         .expect("a per-row scalar result");

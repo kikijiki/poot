@@ -322,7 +322,13 @@ def _empty_sample_result(baseline_vram):
 
 
 def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
-    """Collect samples in an owned session so stuck tool descendants remain cancellable."""
+    """Collect samples in an owned session so stuck tool descendants remain cancellable.
+
+    The owned session also means that nothing but the observer ends this process. An observer that dies
+    without cleanup (SIGKILL, a crash, the OOM killer) never sets `stop`, so the sampling loop ends as well
+    when the observer's process is gone.
+    """
+    observer_process = multiprocessing.parent_process()
     os.setsid()
     signal.signal(signal.SIGINT, signal.SIG_DFL)
 
@@ -354,7 +360,7 @@ def _sampler_worker(device, gpu_index, interval_s, stop, result_conn):
         t0 = time.time()
         last_series_t = 0.0
         cpu_meter = _make_tree_cpu_sampler(pid)
-        while not stop.is_set():
+        while not stop.is_set() and observer_process.is_alive():
             v = _device_used_bytes(handle)
             if v is not None and v > peak["vram"]:
                 peak["vram"] = v

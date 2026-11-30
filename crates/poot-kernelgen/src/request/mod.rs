@@ -37,7 +37,7 @@ use crate::elementwise::{
 use crate::error::BodyStage;
 use crate::fp8::{e4m3fn_packed_to_f32, f32_to_e4m3fn_packed};
 use crate::fused::{
-    FusedInput, FusedKernel, FusedScalarOp, LeafTy, RowKernel, fused_i32_views_grid,
+    FusedInput, FusedKernel, FusedScalarOp, LeafTy, RowGrid, RowKernel, fused_i32_views_grid,
     fused_i32_views_grid_pack, fused_row_parallel_views, fused_views, pointwise_size, row_size,
 };
 use crate::gemv::attn_scores_v_gemv_lds;

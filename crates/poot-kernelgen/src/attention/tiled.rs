@@ -56,7 +56,8 @@ use crate::data_movement::Cfg;
 use crate::emit::{Emit, bin, cu};
 use crate::helpers::{elem, ld, slice_dtype, slice_f32};
 use crate::microtile::{
-    Acc, Coord, FragmentTile, Geometry, LaneRows, MicroCols, MicroTile, Staged, StagedMajor,
+    Acc, Coord, Elements, FragmentTile, Geometry, HeldA, LaneRows, MicroCols, MicroTile, RowValues,
+    Staged, StagedMajor,
 };
 use crate::precision::narrowed;
 use poot_graph_ir::OperandPrecision;
@@ -714,7 +715,7 @@ pub(super) fn tiled_body(
         dk,
         dv,
         key,
-        score,
+        score: _,
         mask: mask_kind,
         bound,
         sink,
@@ -944,259 +945,41 @@ pub(super) fn tiled_body(
             let by_batch = un(e, BinOp::Mul, tile.b, hkv);
             uu(e, BinOp::Add, by_batch, kv_head)
         });
-        let key_rows = |e: &mut Emit, t: Local| -> (Local, Local) {
-            match read {
-                None => {
-                    let plane = un(e, BinOp::Mul, kv_plane, lk);
-                    let row = uu(e, BinOp::Add, plane, t);
-                    let by_batch = un(e, BinOp::Mul, tile.b, lk);
-                    (row, uu(e, BinOp::Add, by_batch, t))
-                }
-                Some((read, block)) => {
-                    let base = un(e, BinOp::Mul, tile.b, lk / block);
-                    let entry = un(e, BinOp::Div, t, block);
-                    let at = uu(e, BinOp::Add, base, entry);
-                    let word = e.let_(Ty::I32, Rvalue::Use(crate::helpers::copy(elem(read, at))));
-                    let block_id = e.let_(
-                        Ty::Usize,
-                        Rvalue::Cast {
-                            to: Ty::Usize,
-                            operand: op(word),
-                        },
-                    );
-                    let first = un(e, BinOp::Mul, block_id, block);
-                    let within = un(e, BinOp::Rem, t, block);
-                    let slot = uu(e, BinOp::Add, first, within);
-                    let by_slot = un(e, BinOp::Mul, slot, hkv);
-                    let pool_row = uu(e, BinOp::Add, by_slot, kv_head);
-                    (pool_row, pool_row)
-                }
-            }
+        let walk = BlockWalk {
+            spec,
+            layout,
+            tiles: &tiles,
+            scratch,
+            conversions,
+            tile,
+            lane,
+            keys,
+            gs,
+            go,
+            held,
+            row_positions,
+            mask_rows,
+            addresses: KeyAddresses {
+                read,
+                lk,
+                hkv,
+                kv_head,
+                kv_plane,
+                b: tile.b,
+            },
+            operands: KeyOperands {
+                k,
+                k_shared,
+                v,
+                mask,
+                head_dim,
+                shared_dim,
+            },
         };
-        let owners = gs.row_owners();
-        count_to(c, op(keys.first), op(keys.end), bc, |c, k0| {
-            // 1. K^T.
-            let stage = StageKeys {
-                k0,
-                end: keys.end,
-                lane,
-                lanes,
-                bc,
-                kv,
-            };
-            stage.run(
-                c,
-                (k, head_dim),
-                StageOrder::AlongColumns,
-                |e, t| key_rows(e, t).0,
-                |e, j, d, value| {
-                    let slot = staged_word(e, tiles.k, d, j);
-                    let value = narrowed(e, precision, kv.fragment(), conversions, value);
-                    let value = score_grid.micro.stage_value(e, value);
-                    e.write_lds(KV_ARRAY, op(slot), op(value));
-                },
-            );
-            if let Some(k_shared) = k_shared {
-                stage.run(
-                    c,
-                    (k_shared, shared_dim),
-                    StageOrder::AlongColumns,
-                    |e, t| key_rows(e, t).1,
-                    |e, j, d, value| {
-                        let channel = un(e, BinOp::Add, d, head_dim);
-                        let slot = staged_word(e, tiles.k, channel, j);
-                        let value = narrowed(e, precision, kv.fragment(), conversions, value);
-                        let value = score_grid.micro.stage_value(e, value);
-                        e.write_lds(KV_ARRAY, op(slot), op(value));
-                    },
-                );
-            }
-            c.barrier();
-
-            // 2. S = Q K^T, scored and masked; the rows' maxima.
-            let mut acc_s = c.emit(|e| {
-                let mut acc = score_grid.micro.accumulator(e.parts().0);
-                score_grid.micro.zero(e, &mut acc);
-                acc
-            });
-            match (&held, tiles.q) {
-                (None, QTile::Staged(q_tile)) => {
-                    product(c, score_grid.micro, &gs, &mut acc_s, (q_tile, tiles.k), dk);
-                }
-                // A held fragment is a register: its depth step is a compile-time one, so the product is unrolled.
-                (Some(held), QTile::Held { .. }) => c.emit(|e| {
-                    let kappa = score_grid.micro.kappa();
-                    for (step, a) in held.iter().enumerate() {
-                        score_grid
-                            .micro
-                            .step_held(e, &gs, &mut acc_s, a, tiles.k, step * kappa);
-                    }
-                }),
-                _ => unreachable!("Q is held exactly when its tile is"),
-            }
-            // An opaque fragment's elements are read back from workgroup memory, once every wave has stored its own.
-            if score_grid.micro.needs_spill() {
-                c.emit(|e| score_grid.micro.spill(e, &gs, &acc_s, scratch));
-                c.barrier();
-            }
-            let mut s = c.emit(|e| {
-                let mut s = score_grid.micro.elements(e, &gs, acc_s, scratch);
-                s.map(e, |e, _, dot| emit_score(e, score, dot));
-                if let Some(mask_rows) = &mask_rows {
-                    s.map_rows(e, mask_rows, |e, coord, row, value| {
-                        let t = uu(e, BinOp::Add, k0, coord.col);
-                        let t = un(e, BinOp::Min, t, lk - 1);
-                        let at = uu(e, BinOp::Add, row, t);
-                        let added =
-                            e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(mask, at))));
-                        bin(e, Ty::F32, BinOp::Add, op(value), op(added))
-                    });
-                }
-                s
-            });
-            // Only a block some row cannot see whole hides scores.
-            let partial = c.emit(|e| {
-                let block_end = un(e, BinOp::Add, k0, bc);
-                let past_full = bin(e, Ty::Bool, BinOp::Gt, op(block_end), op(keys.full_end));
-                let before_full = bin(e, Ty::Bool, BinOp::Lt, op(k0), op(keys.full_start));
-                bin(e, Ty::Bool, BinOp::BitOr, op(past_full), op(before_full))
-            });
-            c.if_then(partial, |c| {
-                c.emit(|e| {
-                    let hide = |e: &mut Emit,
-                                coord: Coord,
-                                position: Option<Local>,
-                                value: Local| {
-                        let t = uu(e, BinOp::Add, k0, coord.col);
-                        let mut visible = bin(e, Ty::Bool, BinOp::Lt, op(t), op(keys.live_end));
-                        if let (Some(position), MaskKind::Causal { window }) = (position, mask_kind)
-                        {
-                            let seen = bin(e, Ty::Bool, BinOp::Le, op(t), op(position));
-                            visible = bin(e, Ty::Bool, BinOp::BitAnd, op(visible), op(seen));
-                            if let Some(window) = window {
-                                // position - t < window, i.e. t + window > position
-                                let reach = un(e, BinOp::Add, t, window);
-                                let inside = bin(e, Ty::Bool, BinOp::Gt, op(reach), op(position));
-                                visible = bin(e, Ty::Bool, BinOp::BitAnd, op(visible), op(inside));
-                            }
-                        }
-                        select(e, Ty::F32, visible, op(value), f32c(f32::NEG_INFINITY))
-                    };
-                    match &row_positions {
-                        Some(positions) => s.map_rows(e, positions, |e, coord, position, value| {
-                            hide(e, coord, Some(position), value)
-                        }),
-                        None => s.map(e, |e, coord, value| hide(e, coord, None, value)),
-                    }
-                });
-            });
-            c.emit(|e| s.row_reduce(e, BinOp::Max).publish(e, &gs, RED_ARRAY));
-            c.barrier();
-
-            // 3. V over K's storage. Every lane folds the published maxima of the rows it owns into their running
-            // maximum: the score lanes weigh their scores against it, stage P and publish the rows' sums; the
-            // output lanes rescale their rows.
-            stage.run(
-                c,
-                (v, dv),
-                // A fragment tile stores V transposed, `[channel][key]`.
-                match tiles.v.major {
-                    StagedMajor::X => StageOrder::AlongRows,
-                    StagedMajor::K => StageOrder::AlongColumns,
-                },
-                |e, t| key_rows(e, t).0,
-                |e, j, d, value| {
-                    let slot = staged_word(e, tiles.v, j, d);
-                    let value = narrowed(e, precision, kv.fragment(), conversions, value);
-                    let value = out_grid.micro.stage_value(e, value);
-                    e.write_lds(KV_ARRAY, op(slot), op(value));
-                },
-            );
-            // One lane per row folds the published partial maxima into the row's running maximum and publishes the
-            // new maximum and the factor the row's state is rescaled by, so that the `rows x owners` partials are
-            // read once per row and not once per element a lane holds.
-            count(c, op(lane), tile_rows, lanes, |c, r| {
-                c.emit(|e| {
-                    let (old, new) = running_max(e, r, owners);
-                    let alpha = rescale(e, old, new);
-                    e.write_lds(NEW_M_ARRAY, op(r), op(new));
-                    e.write_lds(ALPHA_ARRAY, op(r), op(alpha));
-                });
-            });
-            c.barrier();
-            let alphas = c.emit(|e| {
-                let maxima = gs.row_values(e, |e, row| e.read_lds(Ty::F32, NEW_M_ARRAY, op(row)));
-                s.map_rows(e, &maxima, |e, _, m, value| weight(e, value, m));
-                s.stage(e, tiles.p, |e, p| {
-                    let rounded = narrowed(e, precision, None, conversions, p);
-                    out_grid.micro.stage_value(e, rounded)
-                });
-                s.row_reduce(e, BinOp::Add).publish(e, &gs, RED_ARRAY);
-                go.row_values(e, |e, row| e.read_lds(Ty::F32, ALPHA_ARRAY, op(row)))
-            });
-            if out_grid.micro.needs_spill() {
-                // An opaque accumulator has no element access to rescale in place: spill it, scale the spilled
-                // elements, reload it. P and V are visible after the first barrier, the scaled elements after
-                // the second.
-                c.emit(|e| out_grid.micro.spill(e, &go, &acc_o, scratch));
-                c.barrier();
-                c.emit(|e| out_grid.micro.scale_spilled(e, &go, &alphas, scratch));
-                c.barrier();
-                c.emit(|e| out_grid.micro.reload(e, &go, &mut acc_o, scratch));
-            } else {
-                c.emit(|e| out_grid.micro.scale_rows(e, &mut acc_o, &alphas));
-                c.barrier();
-            }
-
-            // 4. O += P V; one lane per row moves the row's running state on.
-            product(c, out_grid.micro, &go, &mut acc_o, (tiles.p, tiles.v), bc);
-            count(c, op(lane), tile_rows, lanes, |c, r| {
-                c.emit(|e| {
-                    let new = e.read_lds(Ty::F32, NEW_M_ARRAY, op(r));
-                    let alpha = e.read_lds(Ty::F32, ALPHA_ARRAY, op(r));
-                    let l_old = e.read_lds(Ty::F32, L_ARRAY, op(r));
-                    let decayed = bin(e, Ty::F32, BinOp::Mul, op(l_old), op(alpha));
-                    let base = un(e, BinOp::Mul, r, owners);
-                    let sum = (0..owners).fold(decayed, |sum, o| {
-                        let at = un(e, BinOp::Add, base, o);
-                        let part = e.read_lds(Ty::F32, RED_ARRAY, op(at));
-                        bin(e, Ty::F32, BinOp::Add, op(sum), op(part))
-                    });
-                    e.write_lds(L_ARRAY, op(r), op(sum));
-                    e.write_lds(M_ARRAY, op(r), op(new));
-                });
-            });
-            c.barrier();
+        count_to(c, op(walk.keys.first), op(walk.keys.end), bc, |c, k0| {
+            emit_key_block(c, &walk, k0, &mut acc_o);
         });
-
-        // O / l, stored for the real rows.
-        if out_grid.micro.needs_spill() {
-            c.emit(|e| out_grid.micro.spill(e, &go, &acc_o, scratch));
-            c.barrier();
-        }
-        let o = c.emit(|e| {
-            let sums = go.row_values(e, |e, row| e.read_lds(Ty::F32, L_ARRAY, op(row)));
-            let mut o = out_grid.micro.elements(e, &go, acc_o, scratch);
-            o.map_rows(e, &sums, |e, _, l, value| {
-                bin(e, Ty::F32, BinOp::Div, op(value), op(l))
-            });
-            o
-        });
-        o.for_each(|coord, value| {
-            let (i, real) = c.emit(|e| {
-                let i = tile.query(e, coord.row);
-                (i, bin(e, Ty::Bool, BinOp::Lt, op(i), cu(lq)))
-            });
-            c.if_then(real, |c| {
-                c.emit(|e| {
-                    let h = tile.head(e, coord.row);
-                    let row = tile.flat(e, h, i);
-                    let base = un(e, BinOp::Mul, row, dv);
-                    let at = uu(e, BinOp::Add, base, coord.col);
-                    e.assign(elem(out, at), Rvalue::Use(op(value)));
-                });
-            });
-        });
+        emit_output(c, &walk, acc_o, out);
     });
 
     let mut body = c.finish(name);
@@ -1204,6 +987,397 @@ pub(super) fn tiled_body(
     body.unrolling = Unrolling::Generator;
     body.workgroup_locals = layout.locals(dk, dv);
     Ok(body)
+}
+
+/// Where the storage rows of a key are.
+#[derive(Clone, Copy)]
+struct KeyAddresses {
+    /// A paged key's block table and its block length.
+    read: Option<(Local, usize)>,
+    lk: usize,
+    hkv: usize,
+    kv_head: Local,
+    /// The `(batch, kv head)` plane of a dense key.
+    kv_plane: Local,
+    b: Local,
+}
+
+impl KeyAddresses {
+    /// The storage rows of key `t`: of the key's own part, its value, and (dense) its shared part.
+    fn rows(self, e: &mut Emit, t: Local) -> (Local, Local) {
+        let Self {
+            read,
+            lk,
+            hkv,
+            kv_head,
+            kv_plane,
+            b,
+        } = self;
+        match read {
+            None => {
+                let plane = un(e, BinOp::Mul, kv_plane, lk);
+                let row = uu(e, BinOp::Add, plane, t);
+                let by_batch = un(e, BinOp::Mul, b, lk);
+                (row, uu(e, BinOp::Add, by_batch, t))
+            }
+            Some((read, block)) => {
+                let base = un(e, BinOp::Mul, b, lk / block);
+                let entry = un(e, BinOp::Div, t, block);
+                let at = uu(e, BinOp::Add, base, entry);
+                let word = e.let_(Ty::I32, Rvalue::Use(crate::helpers::copy(elem(read, at))));
+                let block_id = e.let_(
+                    Ty::Usize,
+                    Rvalue::Cast {
+                        to: Ty::Usize,
+                        operand: op(word),
+                    },
+                );
+                let first = un(e, BinOp::Mul, block_id, block);
+                let within = un(e, BinOp::Rem, t, block);
+                let slot = uu(e, BinOp::Add, first, within);
+                let by_slot = un(e, BinOp::Mul, slot, hkv);
+                let pool_row = uu(e, BinOp::Add, by_slot, kv_head);
+                (pool_row, pool_row)
+            }
+        }
+    }
+}
+
+/// The key and value operands of the walk, and how a split key's channels divide.
+#[derive(Clone, Copy)]
+struct KeyOperands {
+    k: Local,
+    k_shared: Option<Local>,
+    v: Local,
+    /// The additive mask, when the spec has one.
+    mask: Local,
+    head_dim: usize,
+    shared_dim: usize,
+}
+
+/// What every key block of one workgroup's walk reads, uniform over the walk.
+struct BlockWalk<'a> {
+    spec: &'a AttentionSpec,
+    layout: TiledLayout,
+    tiles: &'a StagedTiles,
+    /// The array an opaque fragment spills to.
+    scratch: Option<u8>,
+    conversions: RoundingConversions,
+    tile: TileRows,
+    lane: Local,
+    keys: KeyRange,
+    /// The geometry of the score product and of the output product.
+    gs: Geometry,
+    go: Geometry,
+    /// The A fragments of a held Q, one per depth step.
+    held: Option<Vec<HeldA>>,
+    /// The score rows' query positions under a causal mask, or their rows of an additive mask.
+    row_positions: Option<RowValues>,
+    mask_rows: Option<RowValues>,
+    addresses: KeyAddresses,
+    operands: KeyOperands,
+}
+
+/// One key block of the walk, the module's four steps: stage `K^T`; score `Q K^T` and publish the rows' maxima;
+/// stage `V`, move the running maxima on, stage `P` and rescale the output; accumulate `O += P V` and move the
+/// rows' state on.
+fn emit_key_block(c: &mut Cfg, walk: &BlockWalk<'_>, k0: Local, acc_o: &mut Acc) {
+    let stage = StageKeys {
+        k0,
+        end: walk.keys.end,
+        lane: walk.lane,
+        lanes: walk.layout.lanes,
+        bc: walk.layout.bc,
+        kv: walk.spec.kv,
+    };
+    emit_stage_keys(c, walk, &stage);
+    let mut s = emit_scores(c, walk, k0);
+    emit_hide_unseen(c, walk, k0, &mut s);
+    c.emit(|e| s.row_reduce(e, BinOp::Max).publish(e, &walk.gs, RED_ARRAY));
+    c.barrier();
+    let alphas = emit_weigh_and_stage_values(c, walk, &stage, s);
+    emit_rescale_output(c, walk, &alphas, acc_o);
+    emit_accumulate_output(c, walk, acc_o);
+}
+
+/// Step 1: `K^T`, a split key's own channels and then its shared ones, and the barrier that publishes it.
+fn emit_stage_keys(c: &mut Cfg, walk: &BlockWalk<'_>, stage: &StageKeys) {
+    let AttentionSpec { kv, precision, .. } = *walk.spec;
+    let KeyOperands {
+        k,
+        k_shared,
+        head_dim,
+        shared_dim,
+        ..
+    } = walk.operands;
+    let (tiles, conversions, addresses) = (walk.tiles, walk.conversions, walk.addresses);
+    let score_grid = walk.layout.score;
+    stage.run(
+        c,
+        (k, head_dim),
+        StageOrder::AlongColumns,
+        |e, t| addresses.rows(e, t).0,
+        |e, j, d, value| {
+            let slot = staged_word(e, tiles.k, d, j);
+            let value = narrowed(e, precision, kv.fragment(), conversions, value);
+            let value = score_grid.micro.stage_value(e, value);
+            e.write_lds(KV_ARRAY, op(slot), op(value));
+        },
+    );
+    if let Some(k_shared) = k_shared {
+        stage.run(
+            c,
+            (k_shared, shared_dim),
+            StageOrder::AlongColumns,
+            |e, t| addresses.rows(e, t).1,
+            |e, j, d, value| {
+                let channel = un(e, BinOp::Add, d, head_dim);
+                let slot = staged_word(e, tiles.k, channel, j);
+                let value = narrowed(e, precision, kv.fragment(), conversions, value);
+                let value = score_grid.micro.stage_value(e, value);
+                e.write_lds(KV_ARRAY, op(slot), op(value));
+            },
+        );
+    }
+    c.barrier();
+}
+
+/// Step 2: `S = Q K^T` into each lane's score tile, scored, with the additive mask added.
+fn emit_scores(c: &mut Cfg, walk: &BlockWalk<'_>, k0: Local) -> Elements {
+    let AttentionSpec { dk, lk, score, .. } = *walk.spec;
+    let BlockWalk {
+        tiles,
+        scratch,
+        gs,
+        held,
+        mask_rows,
+        ..
+    } = walk;
+    let (score_grid, scratch, mask) = (walk.layout.score, *scratch, walk.operands.mask);
+    let mut acc_s = c.emit(|e| {
+        let mut acc = score_grid.micro.accumulator(e.parts().0);
+        score_grid.micro.zero(e, &mut acc);
+        acc
+    });
+    match (held, tiles.q) {
+        (None, QTile::Staged(q_tile)) => {
+            product(c, score_grid.micro, gs, &mut acc_s, (q_tile, tiles.k), dk);
+        }
+        // A held fragment is a register: its depth step is a compile-time one, so the product is unrolled.
+        (Some(held), QTile::Held { .. }) => c.emit(|e| {
+            let kappa = score_grid.micro.kappa();
+            for (step, a) in held.iter().enumerate() {
+                score_grid
+                    .micro
+                    .step_held(e, gs, &mut acc_s, a, tiles.k, step * kappa);
+            }
+        }),
+        _ => unreachable!("Q is held exactly when its tile is"),
+    }
+    // An opaque fragment's elements are read back from workgroup memory, once every wave has stored its own.
+    if score_grid.micro.needs_spill() {
+        c.emit(|e| score_grid.micro.spill(e, gs, &acc_s, scratch));
+        c.barrier();
+    }
+    c.emit(|e| {
+        let mut s = score_grid.micro.elements(e, gs, acc_s, scratch);
+        s.map(e, |e, _, dot| emit_score(e, score, dot));
+        if let Some(mask_rows) = mask_rows {
+            s.map_rows(e, mask_rows, |e, coord, row, value| {
+                let t = uu(e, BinOp::Add, k0, coord.col);
+                let t = un(e, BinOp::Min, t, lk - 1);
+                let at = uu(e, BinOp::Add, row, t);
+                let added = e.let_(Ty::F32, Rvalue::Use(crate::helpers::copy(elem(mask, at))));
+                bin(e, Ty::F32, BinOp::Add, op(value), op(added))
+            });
+        }
+        s
+    })
+}
+
+/// Turn the scores a row cannot see into `-inf`. Only a block some row cannot see whole hides any.
+fn emit_hide_unseen(c: &mut Cfg, walk: &BlockWalk<'_>, k0: Local, s: &mut Elements) {
+    let mask_kind = walk.spec.mask;
+    let bc = walk.layout.bc;
+    let BlockWalk {
+        keys,
+        row_positions,
+        ..
+    } = walk;
+    let partial = c.emit(|e| {
+        let block_end = un(e, BinOp::Add, k0, bc);
+        let past_full = bin(e, Ty::Bool, BinOp::Gt, op(block_end), op(keys.full_end));
+        let before_full = bin(e, Ty::Bool, BinOp::Lt, op(k0), op(keys.full_start));
+        bin(e, Ty::Bool, BinOp::BitOr, op(past_full), op(before_full))
+    });
+    c.if_then(partial, |c| {
+        c.emit(|e| {
+            let hide = |e: &mut Emit, coord: Coord, position: Option<Local>, value: Local| {
+                let t = uu(e, BinOp::Add, k0, coord.col);
+                let mut visible = bin(e, Ty::Bool, BinOp::Lt, op(t), op(keys.live_end));
+                if let (Some(position), MaskKind::Causal { window }) = (position, mask_kind) {
+                    let seen = bin(e, Ty::Bool, BinOp::Le, op(t), op(position));
+                    visible = bin(e, Ty::Bool, BinOp::BitAnd, op(visible), op(seen));
+                    if let Some(window) = window {
+                        // position - t < window, i.e. t + window > position
+                        let reach = un(e, BinOp::Add, t, window);
+                        let inside = bin(e, Ty::Bool, BinOp::Gt, op(reach), op(position));
+                        visible = bin(e, Ty::Bool, BinOp::BitAnd, op(visible), op(inside));
+                    }
+                }
+                select(e, Ty::F32, visible, op(value), f32c(f32::NEG_INFINITY))
+            };
+            match row_positions {
+                Some(positions) => s.map_rows(e, positions, |e, coord, position, value| {
+                    hide(e, coord, Some(position), value)
+                }),
+                None => s.map(e, |e, coord, value| hide(e, coord, None, value)),
+            }
+        });
+    });
+}
+
+/// Step 3: `V` over K's storage. One lane per row folds the published maxima into the row's running maximum; the
+/// score lanes weigh their scores `s` against it, stage `P` and publish the rows' sums. Returns the factor each
+/// output row is rescaled by.
+fn emit_weigh_and_stage_values(
+    c: &mut Cfg,
+    walk: &BlockWalk<'_>,
+    stage: &StageKeys,
+    mut s: Elements,
+) -> RowValues {
+    let AttentionSpec {
+        dv, kv, precision, ..
+    } = *walk.spec;
+    let TiledLayout {
+        rows: tile_rows,
+        lanes,
+        out: out_grid,
+        ..
+    } = walk.layout;
+    let (tiles, conversions, addresses) = (walk.tiles, walk.conversions, walk.addresses);
+    let BlockWalk { gs, go, .. } = walk;
+    let (lane, v) = (walk.lane, walk.operands.v);
+    let owners = gs.row_owners();
+    stage.run(
+        c,
+        (v, dv),
+        // A fragment tile stores V transposed, `[channel][key]`.
+        match tiles.v.major {
+            StagedMajor::X => StageOrder::AlongRows,
+            StagedMajor::K => StageOrder::AlongColumns,
+        },
+        |e, t| addresses.rows(e, t).0,
+        |e, j, d, value| {
+            let slot = staged_word(e, tiles.v, j, d);
+            let value = narrowed(e, precision, kv.fragment(), conversions, value);
+            let value = out_grid.micro.stage_value(e, value);
+            e.write_lds(KV_ARRAY, op(slot), op(value));
+        },
+    );
+    // One lane per row folds the published partial maxima into the row's running maximum and publishes the
+    // new maximum and the factor the row's state is rescaled by, so that the `rows x owners` partials are
+    // read once per row and not once per element a lane holds.
+    count(c, op(lane), tile_rows, lanes, |c, r| {
+        c.emit(|e| {
+            let (old, new) = running_max(e, r, owners);
+            let alpha = rescale(e, old, new);
+            e.write_lds(NEW_M_ARRAY, op(r), op(new));
+            e.write_lds(ALPHA_ARRAY, op(r), op(alpha));
+        });
+    });
+    c.barrier();
+    c.emit(|e| {
+        let maxima = gs.row_values(e, |e, row| e.read_lds(Ty::F32, NEW_M_ARRAY, op(row)));
+        s.map_rows(e, &maxima, |e, _, m, value| weight(e, value, m));
+        s.stage(e, tiles.p, |e, p| {
+            let rounded = narrowed(e, precision, None, conversions, p);
+            out_grid.micro.stage_value(e, rounded)
+        });
+        s.row_reduce(e, BinOp::Add).publish(e, gs, RED_ARRAY);
+        go.row_values(e, |e, row| e.read_lds(Ty::F32, ALPHA_ARRAY, op(row)))
+    })
+}
+
+/// The output lanes rescale their rows by `alphas`, and the barrier that follows publishes `P` and `V`. An opaque
+/// accumulator has no element access to rescale in place: it is spilled, the spilled elements are scaled, and it
+/// is reloaded; `P` and `V` are then visible after the first barrier, the scaled elements after the second.
+fn emit_rescale_output(c: &mut Cfg, walk: &BlockWalk<'_>, alphas: &RowValues, acc_o: &mut Acc) {
+    let (out_grid, go, scratch) = (walk.layout.out, &walk.go, walk.scratch);
+    if out_grid.micro.needs_spill() {
+        c.emit(|e| out_grid.micro.spill(e, go, acc_o, scratch));
+        c.barrier();
+        c.emit(|e| out_grid.micro.scale_spilled(e, go, alphas, scratch));
+        c.barrier();
+        c.emit(|e| out_grid.micro.reload(e, go, acc_o, scratch));
+    } else {
+        c.emit(|e| out_grid.micro.scale_rows(e, acc_o, alphas));
+        c.barrier();
+    }
+}
+
+/// Step 4: `O += P V`, and one lane per row moves the row's running state on.
+fn emit_accumulate_output(c: &mut Cfg, walk: &BlockWalk<'_>, acc_o: &mut Acc) {
+    let TiledLayout {
+        rows: tile_rows,
+        bc,
+        lanes,
+        out: out_grid,
+        ..
+    } = walk.layout;
+    let (tiles, go, lane) = (walk.tiles, &walk.go, walk.lane);
+    let owners = walk.gs.row_owners();
+    product(c, out_grid.micro, go, acc_o, (tiles.p, tiles.v), bc);
+    count(c, op(lane), tile_rows, lanes, |c, r| {
+        c.emit(|e| {
+            let new = e.read_lds(Ty::F32, NEW_M_ARRAY, op(r));
+            let alpha = e.read_lds(Ty::F32, ALPHA_ARRAY, op(r));
+            let l_old = e.read_lds(Ty::F32, L_ARRAY, op(r));
+            let decayed = bin(e, Ty::F32, BinOp::Mul, op(l_old), op(alpha));
+            let base = un(e, BinOp::Mul, r, owners);
+            let sum = (0..owners).fold(decayed, |sum, o| {
+                let at = un(e, BinOp::Add, base, o);
+                let part = e.read_lds(Ty::F32, RED_ARRAY, op(at));
+                bin(e, Ty::F32, BinOp::Add, op(sum), op(part))
+            });
+            e.write_lds(L_ARRAY, op(r), op(sum));
+            e.write_lds(M_ARRAY, op(r), op(new));
+        });
+    });
+    c.barrier();
+}
+
+/// `O / l`, stored for the real rows.
+fn emit_output(c: &mut Cfg, walk: &BlockWalk<'_>, acc_o: Acc, out: Local) {
+    let AttentionSpec { lq, dv, .. } = *walk.spec;
+    let (out_grid, go, scratch, tile) = (walk.layout.out, &walk.go, walk.scratch, walk.tile);
+    if out_grid.micro.needs_spill() {
+        c.emit(|e| out_grid.micro.spill(e, go, &acc_o, scratch));
+        c.barrier();
+    }
+    let o = c.emit(|e| {
+        let sums = go.row_values(e, |e, row| e.read_lds(Ty::F32, L_ARRAY, op(row)));
+        let mut o = out_grid.micro.elements(e, go, acc_o, scratch);
+        o.map_rows(e, &sums, |e, _, l, value| {
+            bin(e, Ty::F32, BinOp::Div, op(value), op(l))
+        });
+        o
+    });
+    o.for_each(|coord, value| {
+        let (i, real) = c.emit(|e| {
+            let i = tile.query(e, coord.row);
+            (i, bin(e, Ty::Bool, BinOp::Lt, op(i), cu(lq)))
+        });
+        c.if_then(real, |c| {
+            c.emit(|e| {
+                let h = tile.head(e, coord.row);
+                let row = tile.flat(e, h, i);
+                let base = un(e, BinOp::Mul, row, dv);
+                let at = uu(e, BinOp::Add, base, coord.col);
+                e.assign(elem(out, at), Rvalue::Use(op(value)));
+            });
+        });
+    });
 }
 
 /// The cooperative staging of one key block: every lane loads a strided share of its `bc` keys' channels,

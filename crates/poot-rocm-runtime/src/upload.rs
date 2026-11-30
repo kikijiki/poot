@@ -17,7 +17,7 @@ use crate::context::{Held, StagingBuffer};
 use crate::error::check;
 use std::ops::Range;
 
-use crate::{RocmContext, RocmError, bindings};
+use crate::{RocmContext, RocmError, UploadStrategy, bindings};
 use poot_runtime_common::{RING_SLOTS, RingCursor, chunks, overlaps, slot_bytes};
 use std::ffi::c_void;
 
@@ -224,9 +224,15 @@ impl RocmContext {
         Ok(())
     }
 
-    /// Zero `len` bytes at device address `dst` on the device: `hsa_amd_memory_fill` over whole words, then
-    /// the tail of fewer than four bytes through the ring. A fresh allocation is zeroed here, not by
-    /// copying a host buffer of zeros.
+    /// Zero `len` bytes of a fresh allocation at device address `dst` in `pool`.
+    ///
+    /// A host-visible allocation (the fine pool under [`UploadStrategy::HostWrite`]) is zeroed by the host,
+    /// never by `hsa_amd_memory_fill`. The host writes such memory next (a kernarg segment, an input), and
+    /// the fill, a dispatch on ROCr's own queue, has returned success on gfx1151 before its zeros were in
+    /// memory, so it can land over that write: zeroed pointers in a kernarg segment are a GPU memory fault.
+    ///
+    /// Any other allocation is filled on the device, not by copying a host buffer of zeros:
+    /// `hsa_amd_memory_fill` over whole words, then the tail of fewer than four bytes through the ring.
     ///
     /// # Safety
     /// `dst` must point to a live allocation of at least `len` bytes, 4-byte aligned.
@@ -246,6 +252,12 @@ impl RocmContext {
         match self.drain_ring(&mut self.lock_ring(), Some(base..base + len), "zero_fill") {
             Err(_) if self.is_poisoned() => {}
             drained => drained?,
+        }
+        if pool == Pool::Fine && self.upload_strategy() == UploadStrategy::HostWrite {
+            // SAFETY: `HostWrite` means the fine pool is host-visible, so `dst` is a host address of `len`
+            // bytes of a live allocation (function contract) that nothing else references yet.
+            unsafe { std::ptr::write_bytes(dst.cast::<u8>(), 0, len) };
+            return Ok(());
         }
         let words = len / 4;
         if words > 0 {

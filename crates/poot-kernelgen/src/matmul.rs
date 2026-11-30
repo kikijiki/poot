@@ -1,10 +1,10 @@
-use crate::KernelGenError;
 use crate::contraction::{Epilogue, emit_epilogue};
 use crate::elementwise::ELEMENTWISE_2D_WORKGROUP_SIZE;
 use crate::emit::Emit;
 use crate::helpers::{
     Alloc, WeightLane, batch_eff, copy, elem, guard, ld, local, row_major_strides, slice_dtype,
 };
+use crate::{KernelGenError, MatmulShapes};
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Local, Operand, Place, Rvalue,
     Statement, Terminator, Ty,
@@ -37,11 +37,12 @@ pub fn matmul_batched_dt_grid(
     matmul_batched_impl(
         name,
         dt,
-        out_shape,
-        a_shape,
-        b_shape,
+        &MatmulShapes {
+            out_shape: out_shape.to_vec(),
+            a_shape: a_shape.to_vec(),
+            b_shape: b_shape.to_vec(),
+        },
         None,
-        &[],
         x_groups,
         conversions,
         AccumulatorStart::Zero,
@@ -52,16 +53,10 @@ pub fn matmul_batched_dt_grid(
 /// store: `C = epilogue(A@B)`. The epilogue's leaves are extra input buffers (a bias, a residual) between `b`
 /// and the output; its dtype is `dt`, and the head result rounds through `dt` before the first step reads it
 /// (see [`Epilogue`]).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the shapes, the epilogue, the fold and the rounding conversions of one body"
-)]
 pub fn matmul_batched_epilogue_dt_grid(
     name: &str,
     dt: Ty,
-    out_shape: &[usize],
-    a_shape: &[usize],
-    b_shape: &[usize],
+    shapes: &MatmulShapes,
     epilogue: &Epilogue,
     x_groups: Option<usize>,
     conversions: RoundingConversions,
@@ -71,11 +66,8 @@ pub fn matmul_batched_epilogue_dt_grid(
     Ok(matmul_batched_impl(
         name,
         dt,
-        out_shape,
-        a_shape,
-        b_shape,
-        Some(epilogue),
-        &lanes,
+        shapes,
+        Some((epilogue, &lanes)),
         x_groups,
         conversions,
         AccumulatorStart::Zero,
@@ -104,11 +96,12 @@ pub(crate) fn matmul_batched_accumulate_grid(
     matmul_batched_impl(
         name,
         Ty::F32,
-        out_shape,
-        a_shape,
-        b_shape,
+        &MatmulShapes {
+            out_shape: out_shape.to_vec(),
+            a_shape: a_shape.to_vec(),
+            b_shape: b_shape.to_vec(),
+        },
         None,
-        &[],
         x_groups,
         // An F32 accumulator over F32 operands rounds through no narrower dtype.
         RoundingConversions::NONE,
@@ -116,22 +109,25 @@ pub(crate) fn matmul_batched_accumulate_grid(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shapes plus the epilogue/weight/fold modes the public entry points fix"
-)]
 fn matmul_batched_impl(
     name: &str,
     dt: Ty,
-    out_shape: &[usize],
-    a_shape: &[usize],
-    b_shape: &[usize],
-    epilogue: Option<&Epilogue>,
-    lanes: &[Option<WeightLane>],
+    shapes: &MatmulShapes,
+    epilogue: Option<(&Epilogue, &[Option<WeightLane>])>,
     x_groups: Option<usize>,
     conversions: RoundingConversions,
     start: AccumulatorStart,
 ) -> Body {
+    let (out_shape, a_shape, b_shape) = (
+        shapes.out_shape.as_slice(),
+        shapes.a_shape.as_slice(),
+        shapes.b_shape.as_slice(),
+    );
+    // The epilogue's leaf lanes are one per leaf; without an epilogue there are none.
+    let (epilogue, lanes): (Option<&Epilogue>, &[Option<WeightLane>]) = match epilogue {
+        Some((epilogue, lanes)) => (Some(epilogue), lanes),
+        None => (None, &[]),
+    };
     let r = out_shape.len();
     let k = a_shape[a_shape.len() - 1];
     let out_strides = row_major_strides(out_shape);

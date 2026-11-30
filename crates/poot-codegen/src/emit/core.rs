@@ -1,9 +1,9 @@
 use std::fmt::Write as _;
 
 use super::{
-    AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, BTreeSet, BlockId, Body, CodegenTarget, EmitError,
-    Emitter, Local, MemoryOrdering, MemoryScope, Operand, Place, Statement, Terminator, Ty,
-    align_of,
+    AIE_CORE_PROLOGUE, AIE_CORE_PROLOGUE_DECL, AieCoreGap, BTreeSet, BlockId, Body, CodegenTarget,
+    EmitError, EmitRefusal, Emitter, Local, MemoryOrdering, MemoryScope, Operand, Place, Statement,
+    Terminator, Ty, align_of, wmma::MmaOperands,
 };
 
 /// The LLVM integer type of `usize` on `target`: `i32` on SPIR-V for Vulkan and the AIE core, `i64` on NVPTX,
@@ -55,10 +55,7 @@ impl<'a> Emitter<'a> {
             Ty::BF16 => match self.target {
                 CodegenTarget::Nvptx => "bfloat".into(),
                 CodegenTarget::SpirvVulkan => {
-                    return Err(EmitError::Unsupported(
-                        "bf16 compute is NVPTX-only (SPIR-V needs SPV_KHR_bfloat16, unsupported on the Arc)"
-                            .into(),
-                    ));
+                    return Err(EmitRefusal::Bf16OnSpirv.into());
                 }
                 // The AIE core loads, stores and converts bf16 (Peano's scalar `fptrunc` is the vector unit's
                 // conversion, which rounds as `AIE_CORE_PROLOGUE` set it).
@@ -78,14 +75,14 @@ impl<'a> Emitter<'a> {
                     format!("<{lanes} x {inner}>")
                 }
                 CodegenTarget::AieCore => {
-                    return Err(EmitError::Unsupported(format!(
-                        "Ty::Vec{{elem={elem:?}, lanes={lanes}}} on {:?}: vector codegen lowers on \
-                         SpirvVulkan, NVPTX and AMDGCN only (spec 134 P1)",
-                        self.target
-                    )));
+                    return Err(EmitRefusal::VectorOnAieCore {
+                        elem: (**elem).clone(),
+                        lanes: *lanes,
+                    }
+                    .into());
                 }
             },
-            other => return Err(EmitError::Unsupported(format!("scalar type {other:?}"))),
+            other => return Err(EmitRefusal::ScalarType { ty: other.clone() }.into()),
         })
     }
 
@@ -182,13 +179,12 @@ impl<'a> Emitter<'a> {
         match &self.body.locals[l.index as usize].ty {
             Ty::Ref { pointee, .. } => match &**pointee {
                 Ty::Slice(elem) => Ok((**elem).clone()),
-                other => Err(EmitError::Unsupported(format!(
-                    "param is &{other:?}, expected &[_]"
-                ))),
+                other => Err(EmitRefusal::ParamPointee {
+                    pointee: other.clone(),
+                }
+                .into()),
             },
-            other => Err(EmitError::Unsupported(format!(
-                "param type {other:?}, expected a slice ref"
-            ))),
+            other => Err(EmitRefusal::ParamType { ty: other.clone() }.into()),
         }
     }
 
@@ -281,10 +277,7 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         if self.target == CodegenTarget::AieCore {
-            return Err(EmitError::Unsupported(
-                "workgroup-local (LDS) memory on AIE-core: a single AIE core has no shared workgroup \
-                 memory; tile staging is the IRON harness's L1/L2 ObjectFifo job, not the kernel's".into(),
-            ));
+            return Err(AieCoreGap::WorkgroupMemory.into());
         }
         // AMDGPU LLVM rejects `zeroinitializer` for addrspace(3) (LDS) globals ("unsupported initializer for address
         // space"), so use `undef` there; SPIR-V and NVPTX accept zeroinitializer.
@@ -318,11 +311,7 @@ impl<'a> Emitter<'a> {
             CodegenTarget::AmdGcn(_) => Ok(4),
             CodegenTarget::Nvptx => Ok(1),
             CodegenTarget::SpirvVulkan => Ok(10),
-            CodegenTarget::AieCore => Err(EmitError::Unsupported(
-                "constant tables on AIE-core: a single AIE core reads its operands from the tile's \
-                 L1 buffers, not from module constants"
-                    .into(),
-            )),
+            CodegenTarget::AieCore => Err(AieCoreGap::ConstantTables.into()),
         }
     }
 
@@ -511,10 +500,11 @@ impl<'a> Emitter<'a> {
             // NVPTX-only; reject it on SpirvVulkan with a named diagnostic.
             if let Ty::Array { elem, len } = &decl.ty {
                 if matches!(self.target, CodegenTarget::SpirvVulkan) {
-                    return Err(EmitError::Unsupported(format!(
-                        "private array local _{idx} ([{len} x _]): the LLVM SPIR-V backend crashes on a \
-                         dynamically-indexed private array (poot-legacy spec-076); this kernel is NVPTX-only"
-                    )));
+                    return Err(EmitRefusal::PrivateArrayOnSpirv {
+                        local: idx,
+                        len: *len,
+                    }
+                    .into());
                 }
                 let elem_llty = self.scalar_llty(elem)?;
                 if matches!(self.target, CodegenTarget::AmdGcn(_)) {
@@ -620,7 +610,15 @@ impl<'a> Emitter<'a> {
                 b,
                 c,
                 dst,
-            } => self.emit_wmma_mma(*dtype, *shape, *a, *b, *c, *dst, w),
+            } => {
+                let operands = MmaOperands {
+                    a: *a,
+                    b: *b,
+                    accumulator: *c,
+                    dst: *dst,
+                };
+                self.emit_wmma_mma(*dtype, *shape, operands, w)
+            }
             Statement::WmmaStore {
                 dtype,
                 shape,
@@ -665,12 +663,7 @@ impl<'a> Emitter<'a> {
             // postprocess rewrite is needed (spec 138 FR-008, as for `atomic_syncscope`).
             Statement::Fence { scope, ordering } => {
                 if self.target == CodegenTarget::AieCore {
-                    return Err(EmitError::Unsupported(
-                        "memory fence on AIE-core: a single AIE core has no other core to fence \
-                         against (the kernel must be a sequential loop; data movement is the IRON \
-                         harness's job)"
-                            .into(),
-                    ));
+                    return Err(AieCoreGap::MemoryFence.into());
                 }
                 let scope_kw = self.fence_syncscope(*scope);
                 let ord_kw = match ordering {
@@ -804,11 +797,7 @@ impl<'a> Emitter<'a> {
                     // A single AIE core has no workgroup to synchronize; a barrier is a GPU/SPMD construct. Reject by name:
                     // an AIE kernel must be a barrier-free sequential loop.
                     CodegenTarget::AieCore => {
-                        return Err(EmitError::Unsupported(
-                            "workgroup Barrier on AIE-core: a single AIE core has no workgroup to \
-                             synchronize (the kernel must be a sequential loop; data movement is the \
-                             IRON harness's job)".into(),
-                        ));
+                        return Err(AieCoreGap::Barrier.into());
                     }
                     // AMDGPU: `@llvm.amdgcn.s.barrier` lowers to `s_barrier`, which synchronizes wave execution but does not by
                     // itself guarantee cross-wave LDS memory visibility. Without an `s_waitcnt lgkmcnt(0)` before the barrier, one
@@ -856,14 +845,8 @@ impl<'a> Emitter<'a> {
                     w.push_str("  unreachable\n");
                     Ok(())
                 }
-                CodegenTarget::SpirvVulkan => Err(EmitError::Unsupported(
-                    "internal error: a Trap terminator reached SpirvVulkan emission; debranch_traps_for_spirv \
-                     should have removed every one (card 531c)"
-                        .into(),
-                )),
-                CodegenTarget::AieCore => Err(EmitError::Unsupported(
-                    "Assert/Unreachable trap on AIE-core: not in the AIE-core PoC subset".into(),
-                )),
+                CodegenTarget::SpirvVulkan => Err(EmitError::UnremovedTrap),
+                CodegenTarget::AieCore => Err(AieCoreGap::Trap.into()),
             },
         }
     }

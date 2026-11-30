@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Image};
+use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Image, MediaRefusal};
 use poot_models::registry::Registry;
 use poot_runtime_common::DeviceBackend;
 
@@ -259,7 +259,11 @@ fn too_many_images_are_refused_before_the_tower_runs() {
         .caption(&images, "describe", 8)
         .expect_err("an oversized batch is refused");
     assert!(
-        matches!(&error, FrontEndError::Refused(reason) if reason.contains("too many image frames")),
+        matches!(
+            &error,
+            FrontEndError::Refused(MediaRefusal::Unservable(cause))
+                if cause.to_string().contains("too many image frames")
+        ),
         "{error}"
     );
     let tower = vlm.session.towers().driver(vlm.tower);

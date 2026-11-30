@@ -104,16 +104,18 @@ fn build_with(
     // The tracer's composition; `compile` forms the `SelectedAttention` the row runs the kernel of.
     let out = ops::selected_attention(
         &b,
-        q_in,
-        k_in,
-        v_in,
-        ids_in,
-        pos_in,
-        case.n_rep,
-        case.scale(),
-        None,
-        case.ratio,
-        poot_graph_ir::OperandPrecision::Exact,
+        ops::BlockSelectedAttention {
+            q: q_in,
+            k: k_in,
+            v: v_in,
+            ids: ids_in,
+            pos: pos_in,
+            n_rep: case.n_rep,
+            scale: case.scale(),
+            softcap: None,
+            ratio: case.ratio,
+            precision: poot_graph_ir::OperandPrecision::Exact,
+        },
     )
     .unwrap();
     let graph = b.finish(Outputs::new(out)).unwrap();

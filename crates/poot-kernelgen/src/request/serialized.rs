@@ -4,8 +4,8 @@ use super::{
     AIE_ENTRY, AieOp, BinOp, Body, BodyBudget, BodyLimits, BodySize, BodyStage, BufferStorage,
     ContractionSpec, ENTRY, ElementKind, ErrorBound, FusedInput, FusedScalarOp, Generated, Grid,
     KernelGenError, KernelLaunch, KernelRequest, LaneStorage, Layout, LeafTy, MovementOp,
-    MovementSpec, NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions, RowSpec,
-    Ty, fused_row_parallel_views, fused_views, leaf_layouts, leaf_shapes,
+    MovementSpec, NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions, RowGrid,
+    RowSpec, Ty, fused_row_parallel_views, fused_views, leaf_layouts, leaf_shapes,
     matmul_batched_accumulate_grid, matmul_batched_dt_grid, movement_body, product, reduce_last_dt,
     row_contract, serialize_grid, unsupported, with,
 };
@@ -283,8 +283,10 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
                 &leaf_shapes(leaves),
                 &leaf_layouts(leaves),
                 kernel,
-                1,
-                rows,
+                RowGrid {
+                    width: 1,
+                    x_groups: rows,
+                },
                 // An AIE core rounds in integer arithmetic, the form every target keeps.
                 RoundingConversions::NONE,
             )?;

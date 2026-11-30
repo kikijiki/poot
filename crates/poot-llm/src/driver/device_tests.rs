@@ -28,6 +28,7 @@ use crate::driver::{
     GenerateRequest, ModelHandle, PoolShape, PrefixOutcome, PrefixSkip, PreparedSetLimits, Release,
     RowWork, SeqId, SeqRequest, Serving, ServingShapes, State, StepRow, Warm, open_executor,
 };
+use poot_test_util::lane_evidence::batched_decode;
 use poot_test_util::per_backend;
 use poot_text::{ChatTemplate, TextCodec};
 
@@ -2731,6 +2732,7 @@ fn packed_gguf_generates_like_its_dense_twin(
         run_to_end(&mut paged, &mut lanes);
         assert_eq!(lanes[0].out, want, "{}: long lane", case.arch);
         assert_eq!(lanes[1].out, want_short, "{}: short lane", case.arch);
+        batched_decode(paged.stats().batched_decode_steps);
         for lane in &lanes {
             paged.release(lane.seq, Release::Finished).unwrap();
         }
@@ -2771,6 +2773,7 @@ per_backend!(
 /// rule 18's coherence references. Checkpoint-device rows under rule 18's memory gates, `#[ignore]`d.
 mod checkpoint {
     use super::*;
+    use poot_runtime_common::BufferRole;
 
     /// Qwen2.5-0.5B's 24 greedy tokens after "The capital of Germany is Berlin. The capital of France
     /// is" (bf16 safetensors and the Q8_0 GGUF agree).
@@ -3299,26 +3302,74 @@ mod checkpoint {
         }
     }
 
+    /// The live weight bytes among `roles`.
+    fn live_weight_bytes(roles: impl IntoIterator<Item = (BufferRole, u64)>) -> u64 {
+        roles
+            .into_iter()
+            .filter(|&(role, _)| role == BufferRole::Weight)
+            .map(|(_, bytes)| bytes)
+            .sum()
+    }
+
+    /// A prompt of more than eight tokens for every checkpoint that runs [`moe_generates`].
+    const TWO_CAPITALS: &str = "The capital of Germany is Berlin. The capital of France is";
+
     /// The old pre-driver MoE coherence rows (qwen3-moe, mixtral, olmoe, gpt-oss, granitemoe tiny checkpoints):
     /// the checkpoint loads through the registry and decodes through the driver, a prefill split into
     /// chunks of four generates the tokens a whole-prompt prefill does, and the continuation is not empty.
     /// The pre-driver engine compared the device with its CPU re-prefill; the driver has no CPU path, so the
     /// independent claim is the chunking invariance of the routed prefill.
+    ///
+    /// The two drivers take turns on one executor: each holds its own copy of the checkpoint on the device, and
+    /// two of olmoe-1b-7b (12.7 GiB each) do not fit a 24 GB card (POOT-1685). One executor, because a ROCm
+    /// runtime does not survive reopening one. The row checks that a driver's weights have left the device when
+    /// it hands the executor back, on the runtime's own counters. Mutation: drop the `unload` loop in
+    /// `Driver::into_executor`; the first driver's weight bytes are still live.
     fn moe_generates(path: &std::path::Path, choice: BackendChoice) {
         let handle = load(path);
-        // Every executor opens before any runs (see `fixture_tokens_equal_the_recorded_literals`).
-        let Some(mut whole) = driver(choice, &handle, 64, 128) else {
+        let Some(executor) = open(choice) else {
             return;
         };
-        let Some(mut chunked) = driver(choice, &handle, 4, 128) else {
-            return;
+        // Eight tokens, a power of two: the whole prompt is one prefill step and the chunk of four is two. A
+        // shorter tail decomposes into the same powers of two at both chunk sizes (five tokens plan [4, 1]).
+        let mut ids = handle.text().encode(TWO_CAPITALS).unwrap();
+        ids.truncate(8);
+        assert_eq!(ids.len(), 8, "{}: the prompt's tokens", path.display());
+        let run = |executor: Box<dyn poot_executor::Executor>, chunk: usize| {
+            let mut driver = Driver::new(Arc::clone(&handle), executor, options(chunk, 128))
+                .unwrap()
+                .serve(AdmittedKvLayout::Contiguous);
+            let tokens = generate(&mut driver, &ids, 12, Sampler::greedy());
+            let steps = driver.stats().steps;
+            assert!(
+                live_weight_bytes(driver.live_role_bytes()) > 0,
+                "chunk {chunk}: a serving driver's weights are counted"
+            );
+            let executor = driver.into_executor().unwrap();
+            let held = executor.device_memory().into_iter().flat_map(|memory| {
+                memory
+                    .live
+                    .into_iter()
+                    .map(|(role, snapshot)| (role, snapshot.live_bytes))
+            });
+            assert_eq!(
+                live_weight_bytes(held),
+                0,
+                "chunk {chunk}: the weight bytes still on the device after the driver ended"
+            );
+            (tokens, steps, executor)
         };
-        let ids = handle.text().encode(CAPITAL).unwrap();
-        let tokens = generate(&mut whole, &ids, 12, Sampler::greedy());
-        let split = generate(&mut chunked, &ids, 12, Sampler::greedy());
+        let (tokens, steps, executor) = run(executor, 64);
+        let (split, split_steps, _) = run(executor, 4);
         let text = handle.text().decode(&tokens).unwrap();
         eprintln!("{}: {text:?}", path.display());
         assert!(!tokens.is_empty(), "{}: nothing generated", path.display());
+        assert_eq!(
+            split_steps,
+            steps + 1,
+            "{}: the chunk of four splits the prefill into one more step",
+            path.display()
+        );
         assert_eq!(tokens, split, "{}: prefill chunking", path.display());
     }
 
@@ -3940,6 +3991,7 @@ fn mixed_step_matches_generate_of(
     for (i, lane) in lanes.iter().enumerate() {
         assert_eq!(lane.out, want[i], "{family} row {i}");
     }
+    batched_decode(driver.stats().batched_decode_steps);
     for lane in &lanes {
         driver.release(lane.seq, Release::Finished).unwrap();
     }
@@ -4092,6 +4144,7 @@ fn readmit_matches_generate(choice: BackendChoice, family: &str) {
         lanes[1].out, want_third,
         "{family}: the re-admitted sequence"
     );
+    batched_decode(driver.stats().batched_decode_steps);
     for lane in &lanes {
         driver.release(lane.seq, Release::Finished).unwrap();
     }
@@ -4354,6 +4407,7 @@ fn a_tied_decode_chains_and_equals_stepwise_decode(choice: BackendChoice) {
     );
     assert_eq!(lanes[0].out, want_plain, "the plain row");
     assert_eq!(lanes[1].out, want_penalized, "the penalized row");
+    batched_decode(driver.stats().batched_decode_steps);
 }
 per_backend!(
     BackendChoice,
@@ -4509,6 +4563,7 @@ fn a_guided_row_takes_the_adjusted_head_for_the_whole_step(choice: BackendChoice
         compiled,
         "changing the row composition between prepared entries compiles nothing"
     );
+    batched_decode(driver.stats().batched_decode_steps);
 }
 per_backend!(
     BackendChoice,
@@ -6259,6 +6314,7 @@ fn smolvlm_batched_paged_embeds_match_single_row_runs(choice: BackendChoice) {
     for (i, lane) in lanes.iter().enumerate() {
         assert_eq!(lane.out, want[i], "request {i} batched equals its own run");
     }
+    batched_decode(driver.stats().batched_decode_steps);
     for lane in &lanes {
         driver.release(lane.seq, Release::Finished).unwrap();
     }
@@ -6361,6 +6417,7 @@ fn smolvlm_front_end_requests_served_batched_equal_single_row_captions(choice: B
     for (i, lane) in lanes.iter().enumerate() {
         assert_eq!(lane.out, want[i], "request {i} batched equals its caption");
     }
+    batched_decode(driver.stats().batched_decode_steps);
     for lane in &lanes {
         driver.release(lane.seq, Release::Finished).unwrap();
     }
@@ -6875,6 +6932,7 @@ fn paged_four_rows_equal_the_recorded_literals(choice: BackendChoice) {
     for (i, lane) in lanes.iter().enumerate() {
         assert_eq!(lane.out, FOUR_ROW_GREEDY[i], "row {i}");
     }
+    batched_decode(driver.stats().batched_decode_steps);
     for lane in &lanes {
         driver.release(lane.seq, Release::Finished).unwrap();
     }
@@ -7864,7 +7922,7 @@ per_backend!(
 /// in the tower to 8192; the front end admits the image, the tower's trace refuses or runs it, and the
 /// row goes red.
 fn qwen25_vl_an_image_past_the_patch_cap_is_a_typed_refusal(choice: BackendChoice) {
-    use poot_models::multimodal::front_end::FrontEndError;
+    use poot_models::multimodal::front_end::{FrontEndError, MediaRefusal};
 
     let (_dir, handle) = qwen_vl_checkpoint(
         2.0,
@@ -7894,7 +7952,11 @@ fn qwen25_vl_an_image_past_the_patch_cap_is_a_typed_refusal(choice: BackendChoic
     let text = Driver::new(Arc::clone(&handle), text, options(16, 32)).unwrap();
     let error = qwen_vl_lower(&handle, &mut towers, &image).unwrap_err();
     assert!(
-        matches!(&error, FrontEndError::Refused(reason) if reason.contains("4100")),
+        matches!(
+            &error,
+            FrontEndError::Refused(MediaRefusal::TowerStep(cause))
+                if cause.to_string().contains("4100")
+        ),
         "{error:?}"
     );
     let tower_id = handle.towers()[0].0;

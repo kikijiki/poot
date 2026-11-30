@@ -172,7 +172,11 @@ fn declared_attention_precision_matches_the_oracle_on_vulkan() {
         poot_graph_ir::OperandPrecision::Split(poot_graph_ir::FragmentDtype::F16),
     )
     .expect_err("a split attention was planned on a matrix unit");
-    assert!(error.contains("NoMatrixUnitSchedule"), "{error}");
+    assert_eq!(
+        error.refused_capability(),
+        Some(&poot_graph_plan::Capability::NoMatrixUnitSchedule),
+        "{error}"
+    );
 }
 
 /// Card 736: the ALiBi attention BLOOM and MPT trace (`alibi_mask_from_pos` over a

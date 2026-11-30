@@ -123,7 +123,11 @@ fn declared_attention_precision_is_refused_by_name_on_wgpu() {
         poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::F16),
     )
     .expect_err("a one-wave fragment attention was planned");
-    assert!(error.contains("NoMatrixUnitSchedule"), "{error}");
+    assert_eq!(
+        error.refused_capability(),
+        Some(&poot_graph_plan::Capability::NoMatrixUnitSchedule),
+        "{error}"
+    );
 }
 
 /// Card 736: the ALiBi attention BLOOM and MPT trace (`alibi_mask_from_pos` over a

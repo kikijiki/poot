@@ -118,19 +118,18 @@ pub(crate) enum AdminReply {
 pub(crate) enum AdminError {
     #[error("the served model is an encoder: it generates nothing to adapt")]
     EncoderModel,
-    #[error("lora adapter {0:?} is already loaded")]
-    AlreadyLoaded(String),
-    #[error("load the adapter at {path:?}: {source}")]
+    #[error("lora adapter {adapter:?} is already loaded")]
+    AlreadyLoaded { adapter: String },
+    #[error("load the adapter at {path:?}: {load}")]
     Load {
         path: String,
-        #[source]
-        source: Arc<poot_load::CheckpointLoadError>,
+        load: Arc<poot_load::CheckpointLoadError>,
     },
     /// The driver refused to capture or prepare the adapter set: its class decides the status.
     #[error(transparent)]
     Driver(Arc<DriverError>),
-    #[error("lora adapter {0:?} is not registered")]
-    NotFound(String),
+    #[error("lora adapter {adapter:?} is not registered")]
+    NotFound { adapter: String },
     /// The adapter is held by running requests, so the driver did not unload it.
     #[error(transparent)]
     Busy(Arc<DriverError>),
@@ -143,12 +142,12 @@ pub(crate) enum AdminError {
 impl AdminError {
     pub(crate) fn status(&self) -> u16 {
         match self {
-            AdminError::EncoderModel | AdminError::AlreadyLoaded(_) | AdminError::Load { .. } => {
-                class_status(FailureClass::Request)
-            }
+            AdminError::EncoderModel
+            | AdminError::AlreadyLoaded { .. }
+            | AdminError::Load { .. } => class_status(FailureClass::Request),
             AdminError::Driver(error) => class_status(error.class()),
             AdminError::Faulted(_) => class_status(FailureClass::Fault),
-            AdminError::NotFound(_) => 404,
+            AdminError::NotFound { .. } => 404,
             AdminError::Busy(_) => 409,
             AdminError::EngineUnavailable => 503,
         }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use poot_executor::Executor;
 use poot_models::multimodal::front_end::{
-    ChatTurn, FrontEnd, FrontEndError, Media, Prepared, TowerId,
+    ChatTurn, FrontEnd, FrontEndError, Media, MediaRefusal, Prepared, TowerId,
 };
 
 use super::decode::decode_image;
@@ -67,7 +67,7 @@ impl FrontEndSession {
             .iter()
             .map(|bytes| decode_image(bytes))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| FrontEndError::Refused(error.to_string()))?;
+            .map_err(|error| MediaRefusal::Decode(Box::new(error)))?;
         let mut media: Vec<Media<'_>> = decoded.iter().map(Media::Image).collect();
         self.prepare(turns, &mut media)
     }

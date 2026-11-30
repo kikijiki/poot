@@ -36,22 +36,27 @@
 //! fault bit in the dispatch's error word and the executor raises a typed fault at its next sync point
 //! (card 531c; R468-007; see `poot-codegen`'s `debranch`). `.rev()`/`.step_by()` are rejected.
 
+mod error;
+
 use poot_kernel_ir as kir;
 use rustc_public::mir as smir;
 use rustc_public::ty::{ConstantKind, FloatTy, GenericArgKind, IntTy, RigidTy, TyKind, UintTy};
 use rustc_public::{CrateDef, CrateItem};
 
-type R<T> = Result<T, String>;
+pub(crate) use error::ImportError;
+use error::{ForLoopShape, OutsideSubset};
 
-fn unsupported<T>(what: impl std::fmt::Display) -> R<T> {
-    Err(format!("unsupported in kernel: {what}"))
+type R<T> = Result<T, ImportError>;
+
+fn unsupported<T>(construct: OutsideSubset) -> R<T> {
+    Err(construct.into())
 }
 
 /// Import one `#[kernel]` item's Stable MIR into a poot [`kir::Body`].
-pub(crate) fn import_item(item: &CrateItem) -> Result<kir::Body, String> {
+pub(crate) fn import_item(item: &CrateItem) -> R<kir::Body> {
     let name = item.name();
     let src = kir::naming::source_name_of_path(&name).unwrap_or_else(|| "kernel".to_string());
-    let body = item.body().ok_or("item has no MIR body")?;
+    let body = item.body().ok_or(ImportError::NoMirBody)?;
     import_body(&kir::naming::mangle(&src), &body)
 }
 
@@ -209,9 +214,7 @@ pub(crate) fn import_body(name: &str, body: &smir::Body) -> R<kir::Body> {
     if let Some(shape) = declared.workgroup {
         raw.workgroup_size = shape;
     } else if let Some(use_) = needs_workgroup_declaration(&raw) {
-        return unsupported(format!(
-            "{use_} needs a declared workgroup shape: add `workgroup(..)` to the kernel's `#[kernel(..)]`"
-        ));
+        return unsupported(OutsideSubset::UndeclaredWorkgroup { needed_by: use_ });
     }
     raw.workgroup_locals = declared.lds;
     Ok(crate::normalize::normalize(raw))
@@ -234,15 +237,13 @@ fn intrinsic_call(func: &smir::Operand, body: &smir::Body) -> Option<String> {
 
 /// The first generic argument of the called function, as a type: `T` of `wg_read::<T>` / `declare_lds::<T>`.
 fn callee_type_arg(func: &smir::Operand, body: &smir::Body) -> R<rustc_public::ty::Ty> {
-    let ty = func
-        .ty(body.locals())
-        .map_err(|e| format!("callee type: {e}"))?;
+    let ty = func.ty(body.locals()).map_err(ImportError::CalleeType)?;
     let TyKind::RigidTy(RigidTy::FnDef(_, args)) = ty.kind() else {
-        return unsupported("an LDS intrinsic call that is not a direct function call");
+        return unsupported(OutsideSubset::IndirectLdsCall);
     };
     match args.0.first() {
         Some(GenericArgKind::Type(ty)) => Ok(*ty),
-        _ => unsupported("an LDS intrinsic call without an element type"),
+        _ => unsupported(OutsideSubset::UntypedLdsCall),
     }
 }
 
@@ -250,19 +251,16 @@ fn callee_type_arg(func: &smir::Operand, body: &smir::Body) -> R<rustc_public::t
 fn lds_element_ty(ty: &rustc_public::ty::Ty) -> R<kir::Ty> {
     match map_ty(ty)? {
         element @ (kir::Ty::F32 | kir::Ty::U32 | kir::Ty::I32) => Ok(element),
-        other => unsupported(format!(
-            "workgroup-local array element type {other:?} (f32, u32 or i32)"
-        )),
+        other => unsupported(OutsideSubset::LdsElement { element: other }),
     }
 }
 
 /// A constant `usize` argument of a declaration call.
-fn declared_usize(op: &smir::Operand, what: &str) -> R<u32> {
+fn declared_usize(op: &smir::Operand, declaration: &'static str) -> R<u32> {
     match map_operand(op)? {
-        kir::Operand::Const(kir::Constant::Usize(n)) => {
-            u32::try_from(n).map_err(|_| format!("{what} {n} does not fit a u32"))
-        }
-        _ => unsupported(format!("{what} must be a constant")),
+        kir::Operand::Const(kir::Constant::Usize(value)) => u32::try_from(value)
+            .map_err(|_| ImportError::DeclarationTooLarge { declaration, value }),
+        _ => unsupported(OutsideSubset::NotConstant { declaration }),
     }
 }
 
@@ -287,10 +285,10 @@ fn declared_launch(body: &smir::Body) -> R<DeclaredLaunch> {
                     declared_usize(&args[2], "the workgroup extent")?,
                 ];
                 if shape.contains(&0) {
-                    return unsupported("a workgroup extent of 0");
+                    return unsupported(OutsideSubset::ZeroWorkgroupExtent);
                 }
                 if declared.workgroup.replace(shape).is_some() {
-                    return unsupported("the workgroup shape is declared twice");
+                    return unsupported(OutsideSubset::WorkgroupDeclaredTwice);
                 }
             }
             Some("declare_lds") if args.len() == 1 => {
@@ -317,19 +315,20 @@ fn check_lds_accesses(body: &smir::Body, declared: &DeclaredLaunch) -> R<()> {
         ) {
             continue;
         }
-        let array = const_lds_array(args.first().ok_or("an LDS access without an array id")?)?;
+        let array = const_lds_array(args.first().ok_or(ImportError::LdsAccessWithoutArray)?)?;
         let Some(decl) = declared.lds.get(usize::from(array)) else {
-            return unsupported(format!(
-                "workgroup-local array {array} is used but not declared (declare it with `lds(T, len)`, in array-id order; {} declared)",
-                declared.lds.len()
-            ));
+            return unsupported(OutsideSubset::UndeclaredLdsArray {
+                array,
+                declared: declared.lds.len(),
+            });
         };
         let accessed = lds_element_ty(&callee_type_arg(func, body)?)?;
         if accessed != decl.elem_ty {
-            return unsupported(format!(
-                "workgroup-local array {array} is declared {:?} but accessed as {accessed:?}",
-                decl.elem_ty
-            ));
+            return unsupported(OutsideSubset::LdsAccessType {
+                array,
+                declared: decl.elem_ty.clone(),
+                accessed,
+            });
         }
     }
     Ok(())
@@ -379,9 +378,7 @@ fn place_operand_local(op: &smir::Operand) -> Option<kir::Local> {
 fn const_lds_array(op: &smir::Operand) -> R<u8> {
     match map_operand(op)? {
         kir::Operand::Const(kir::Constant::Usize(n)) if n < 256 => Ok(n as u8),
-        _ => unsupported(
-            "LDS array id (the first arg of wg_read/wg_write) must be a constant 0..255",
-        ),
+        _ => unsupported(OutsideSubset::LdsArrayId),
     }
 }
 
@@ -655,11 +652,11 @@ fn analyze_range_loops(body: &smir::Body) -> R<Loops> {
             continue;
         }
         let latch_block = bidx;
-        let cond_block = target.ok_or("for-loop: diverging Iterator::next")?;
+        let cond_block = target.ok_or(ForLoopShape::DivergingNext)?;
         let smir::TerminatorKind::SwitchInt { targets, .. } =
             &body.blocks[cond_block].terminator.kind
         else {
-            return unsupported("for-loop: expected switchInt after Iterator::next");
+            return Err(ForLoopShape::NoSwitch.into());
         };
         let (mut body_block, mut exit_block) = (None, None);
         for (v, t) in targets.branches() {
@@ -670,7 +667,7 @@ fn analyze_range_loops(body: &smir::Body) -> R<Loops> {
             }
         }
         let (Some(body_block), Some(exit_block)) = (body_block, exit_block) else {
-            return unsupported("for-loop: unexpected switchInt shape (want None=0, Some=1)");
+            return Err(ForLoopShape::SwitchTargets.into());
         };
         // The counter is the `k = ((opt as Some).0)` Downcast extraction in the body block.
         let counter = body.blocks[body_block]
@@ -689,12 +686,12 @@ fn analyze_range_loops(body: &smir::Body) -> R<Loops> {
                 }
                 None
             })
-            .ok_or("for-loop: couldn't find the loop variable (Some-arm Downcast)")?;
+            .ok_or(ForLoopShape::NoLoopVariable)?;
         // Trace next(&mut iter)'s arg through the alias chain to an into_iter dest, then its Range bounds.
         let (smir::Operand::Copy(p) | smir::Operand::Move(p)) =
-            args.first().ok_or("for-loop: next has no self arg")?
+            args.first().ok_or(ForLoopShape::NoSelfArgument)?
         else {
-            return unsupported("for-loop: next self arg is not a place");
+            return Err(ForLoopShape::SelfNotAPlace.into());
         };
         let mut cur = p.local;
         let (mut iter_block, mut range_local) = (None, None);
@@ -709,7 +706,7 @@ fn analyze_range_loops(body: &smir::Body) -> R<Loops> {
                 None => break,
             }
         }
-        let iter_block = iter_block.ok_or("for-loop: couldn't trace next back to its into_iter")?;
+        let iter_block = iter_block.ok_or(ForLoopShape::UntracedIterator)?;
         let range_local = range_local.unwrap();
         // A range loop reads (start, end) from `range_of`; a `for x in slice` loop has no range (the
         // `into_iter` arg is the slice), so its bound is `0..slice.len()`, materialized later.
@@ -721,10 +718,7 @@ fn analyze_range_loops(body: &smir::Body) -> R<Loops> {
                 Some(map_local(range_local)),
             ),
             None => {
-                return unsupported(
-                    "for-loop: only `for k in a..b` (exclusive), `for k in a..=b` (inclusive), and \
-                     `for x in slice` are supported - `.rev()`/`.step_by()` are not in the subset yet",
-                );
+                return unsupported(OutsideSubset::Iterator);
             }
         };
         loops.push(RangeLoop {
@@ -805,7 +799,9 @@ fn stmt_is_iter_plumbing(
 
 fn map_ty(ty: &rustc_public::ty::Ty) -> R<kir::Ty> {
     let TyKind::RigidTy(rigid) = ty.kind() else {
-        return unsupported(format!("type {:?}", ty.kind()));
+        return unsupported(OutsideSubset::Type {
+            found: format!("{:?}", ty.kind()),
+        });
     };
     match rigid {
         RigidTy::Tuple(elems) if elems.is_empty() => Ok(kir::Ty::Unit),
@@ -826,7 +822,9 @@ fn map_ty(ty: &rustc_public::ty::Ty) -> R<kir::Ty> {
             pointee: Box::new(map_ty(&inner)?),
         }),
         RigidTy::Slice(inner) => Ok(kir::Ty::Slice(Box::new(map_ty(&inner)?))),
-        other => unsupported(format!("type {other:?}")),
+        other => unsupported(OutsideSubset::Type {
+            found: format!("{other:?}"),
+        }),
     }
 }
 
@@ -845,7 +843,9 @@ fn map_place(p: &smir::Place) -> R<kir::Place> {
         .map(|elem| match elem {
             smir::ProjectionElem::Deref => Ok(kir::ProjectionElem::Deref),
             smir::ProjectionElem::Index(l) => Ok(kir::ProjectionElem::Index(map_local(*l))),
-            other => unsupported(format!("place projection {other:?}")),
+            other => unsupported(OutsideSubset::PlaceProjection {
+                found: format!("{other:?}"),
+            }),
         })
         .collect::<R<Vec<_>>>()?;
     Ok(kir::Place {
@@ -859,7 +859,9 @@ fn map_operand(op: &smir::Operand) -> R<kir::Operand> {
         smir::Operand::Copy(p) => Ok(kir::Operand::Copy(map_place(p)?)),
         smir::Operand::Move(p) => Ok(kir::Operand::Move(map_place(p)?)),
         smir::Operand::Constant(c) => map_mir_const(c).map(kir::Operand::Const),
-        other => unsupported(format!("operand {other:?}")),
+        other => unsupported(OutsideSubset::Operand {
+            found: format!("{other:?}"),
+        }),
     }
 }
 
@@ -875,50 +877,60 @@ fn map_mir_const(c: &smir::ConstOperand) -> R<kir::Constant> {
             .const_
             .eval_target_usize()
             .map(kir::Constant::Usize)
-            .map_err(|e| format!("evaluate usize const: {e:?}"));
+            .map_err(unreadable("usize"));
     }
     let ConstantKind::Allocated(alloc) = c.const_.kind() else {
-        return unsupported(format!("non-literal constant kind {:?}", c.const_.kind()));
+        return unsupported(OutsideSubset::ConstantKind {
+            found: format!("{:?}", c.const_.kind()),
+        });
     };
     match ty.kind() {
         TyKind::RigidTy(RigidTy::Bool) => alloc
             .read_bool()
             .map(kir::Constant::Bool)
-            .map_err(|e| format!("bool constant read failed: {e:?}")),
+            .map_err(unreadable("bool")),
         TyKind::RigidTy(RigidTy::Uint(UintTy::Usize)) => alloc
             .read_uint()
             .map(|u| kir::Constant::Usize(u as u64))
-            .map_err(|e| format!("usize constant read failed: {e:?}")),
+            .map_err(unreadable("usize")),
         TyKind::RigidTy(RigidTy::Uint(UintTy::U32)) => alloc
             .read_uint()
             .map(|u| kir::Constant::U32(u as u32))
-            .map_err(|e| format!("u32 constant read failed: {e:?}")),
+            .map_err(unreadable("u32")),
         TyKind::RigidTy(RigidTy::Int(IntTy::I32)) => alloc
             .read_int()
             .map(|i| kir::Constant::I32(i as i32))
-            .map_err(|e| format!("i32 constant read failed: {e:?}")),
+            .map_err(unreadable("i32")),
         TyKind::RigidTy(RigidTy::Float(FloatTy::F32)) => {
-            let bytes = alloc
-                .raw_bytes()
-                .map_err(|e| format!("f32 raw_bytes: {e:?}"))?;
-            let arr: [u8; 4] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| "f32 const not 4 bytes")?;
-            Ok(kir::Constant::F32(f32::from_le_bytes(arr)))
+            let bytes = alloc.raw_bytes().map_err(unreadable("f32"))?;
+            Ok(kir::Constant::F32(f32::from_le_bytes(exact_width(
+                "f32", &bytes,
+            )?)))
         }
         TyKind::RigidTy(RigidTy::Float(FloatTy::F64)) => {
-            let bytes = alloc
-                .raw_bytes()
-                .map_err(|e| format!("f64 raw_bytes: {e:?}"))?;
-            let arr: [u8; 8] = bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| "f64 const not 8 bytes")?;
-            Ok(kir::Constant::F64(f64::from_le_bytes(arr)))
+            let bytes = alloc.raw_bytes().map_err(unreadable("f64"))?;
+            Ok(kir::Constant::F64(f64::from_le_bytes(exact_width(
+                "f64", &bytes,
+            )?)))
         }
-        other => unsupported(format!("constant of type {other:?}")),
+        other => unsupported(OutsideSubset::ConstantType {
+            found: format!("{other:?}"),
+        }),
     }
+}
+
+/// A `map_err` argument: rustc's error as a failure to read a `constant`.
+fn unreadable(constant: &'static str) -> impl FnOnce(rustc_public::Error) -> ImportError {
+    move |source| ImportError::ConstantRead { constant, source }
+}
+
+/// The `N` bytes of a `constant`'s allocation.
+fn exact_width<const N: usize>(constant: &'static str, bytes: &[u8]) -> R<[u8; N]> {
+    bytes.try_into().map_err(|_| ImportError::ConstantWidth {
+        constant,
+        len: bytes.len(),
+        expected: N,
+    })
 }
 
 fn map_binop(op: smir::BinOp) -> R<kir::BinOp> {
@@ -940,7 +952,11 @@ fn map_binop(op: smir::BinOp) -> R<kir::BinOp> {
         Ge => kir::BinOp::Ge,
         Ne => kir::BinOp::Ne,
         Eq => kir::BinOp::Eq,
-        other => return unsupported(format!("binary op {other:?}")),
+        other => {
+            return unsupported(OutsideSubset::BinaryOp {
+                found: format!("{other:?}"),
+            });
+        }
     })
 }
 
@@ -956,7 +972,7 @@ fn map_rvalue(rv: &smir::Rvalue) -> R<kir::Rvalue> {
         // Modern MIR lowers `slice.len()` as `PtrMetadata(slice_ptr)` (the length half of the fat pointer) rather than `Len`; same meaning here.
         smir::Rvalue::UnaryOp(smir::UnOp::PtrMetadata, op) => match op {
             smir::Operand::Copy(p) | smir::Operand::Move(p) => Ok(kir::Rvalue::Len(map_place(p)?)),
-            _ => unsupported("PtrMetadata of a non-place operand"),
+            _ => unsupported(OutsideSubset::PtrMetadataOperand),
         },
         smir::Rvalue::UnaryOp(smir::UnOp::Neg, op) => {
             Ok(kir::Rvalue::UnaryOp(kir::UnOp::Neg, map_operand(op)?))
@@ -978,7 +994,9 @@ fn map_rvalue(rv: &smir::Rvalue) -> R<kir::Rvalue> {
             to: map_ty(ty)?,
             operand: map_operand(op)?,
         }),
-        other => unsupported(format!("rvalue {other:?}")),
+        other => unsupported(OutsideSubset::Rvalue {
+            found: format!("{other:?}"),
+        }),
     }
 }
 
@@ -995,7 +1013,9 @@ fn map_statement(s: &smir::StatementKind) -> R<Option<kir::Statement>> {
         | smir::StatementKind::AscribeUserType { .. }
         | smir::StatementKind::ConstEvalCounter
         | smir::StatementKind::Nop => Ok(None),
-        other => unsupported(format!("statement {other:?}")),
+        other => unsupported(OutsideSubset::Statement {
+            found: format!("{other:?}"),
+        }),
     }
 }
 
@@ -1018,8 +1038,10 @@ fn map_terminator(
         // silent `Return` here would let the kernel finish with whatever it had computed so far, exactly
         // the erasure R468-007 flags).
         smir::TerminatorKind::Unreachable => {
-            let code = trap_code
-                .ok_or("internal error: Unreachable terminator with no trap code assigned")?;
+            let code = trap_code.ok_or(ImportError::NoTrap {
+                terminator: "Unreachable",
+                missing: "code",
+            })?;
             Ok((vec![], kir::Terminator::Trap { code }))
         }
         smir::TerminatorKind::SwitchInt { discr, targets } => {
@@ -1050,9 +1072,10 @@ fn map_terminator(
             target,
             ..
         } => {
-            let trap = assert_trap_block.ok_or(
-                "internal error: Assert terminator with no trap block reserved for this body",
-            )?;
+            let trap = assert_trap_block.ok_or(ImportError::NoTrap {
+                terminator: "Assert",
+                missing: "block",
+            })?;
             let target = map_block(*target);
             let (zero_branch, otherwise) = if *expected {
                 (trap, target)
@@ -1079,7 +1102,9 @@ fn map_terminator(
         } => {
             // A `thread_index*()` dispatch-axis intrinsic becomes a `ThreadIndexCall` terminator.
             if let Some(dim) = thread_index_axis(func, body) {
-                let target = target.ok_or("diverging thread_index*()")?;
+                let target = target.ok_or(ImportError::Diverging {
+                    call: "thread_index*()",
+                })?;
                 return Ok((
                     vec![],
                     kir::Terminator::ThreadIndexCall {
@@ -1100,8 +1125,10 @@ fn map_terminator(
                 .and_then(std_math_method_name)
                 .and_then(math_op_from_name)
             {
-                let target = target.ok_or("diverging math intrinsic")?;
-                let arg = args.first().ok_or("math intrinsic call has no argument")?;
+                let target = target.ok_or(ImportError::Diverging {
+                    call: "math intrinsic",
+                })?;
+                let arg = args.first().ok_or(ImportError::MathWithoutArgument)?;
                 return Ok((
                     vec![kir::Statement::Assign(
                         map_place(destination)?,
@@ -1120,7 +1147,9 @@ fn map_terminator(
                     .and_then(std_math_method_name)
                     .and_then(binary_math_op_from_name)
             {
-                let target = target.ok_or("diverging binary-math intrinsic")?;
+                let target = target.ok_or(ImportError::Diverging {
+                    call: "binary-math intrinsic",
+                })?;
                 return Ok((
                     vec![kir::Statement::Assign(
                         map_place(destination)?,
@@ -1140,7 +1169,7 @@ fn map_terminator(
                     .and_then(std_math_method_name)
                     == Some("from_bits")
             {
-                let target = target.ok_or("diverging from_bits")?;
+                let target = target.ok_or(ImportError::Diverging { call: "from_bits" })?;
                 return Ok((
                     vec![kir::Statement::Assign(
                         map_place(destination)?,
@@ -1164,7 +1193,9 @@ fn map_terminator(
                 // A launch declaration (`#[kernel(workgroup(..), lds(..))]`): read up front by
                 // `declared_launch`, so the call itself lowers to nothing.
                 Some("declare_workgroup" | "declare_lds") => {
-                    let target = target.ok_or("diverging launch declaration")?;
+                    let target = target.ok_or(ImportError::Diverging {
+                        call: "launch declaration",
+                    })?;
                     return Ok((
                         vec![],
                         kir::Terminator::Goto {
@@ -1173,7 +1204,9 @@ fn map_terminator(
                     ));
                 }
                 Some("workgroup_barrier") => {
-                    let target = target.ok_or("diverging workgroup_barrier")?;
+                    let target = target.ok_or(ImportError::Diverging {
+                        call: "workgroup_barrier",
+                    })?;
                     return Ok((
                         vec![],
                         kir::Terminator::Barrier {
@@ -1182,7 +1215,7 @@ fn map_terminator(
                     ));
                 }
                 Some("wg_write") if args.len() == 3 => {
-                    let target = target.ok_or("diverging wg_write")?;
+                    let target = target.ok_or(ImportError::Diverging { call: "wg_write" })?;
                     return Ok((
                         vec![kir::Statement::WorkgroupLocalWrite {
                             array: const_lds_array(&args[0])?,
@@ -1195,7 +1228,7 @@ fn map_terminator(
                     ));
                 }
                 Some("wg_read") if args.len() == 2 => {
-                    let target = target.ok_or("diverging wg_read")?;
+                    let target = target.ok_or(ImportError::Diverging { call: "wg_read" })?;
                     return Ok((
                         vec![kir::Statement::Assign(
                             map_place(destination)?,
@@ -1223,7 +1256,9 @@ fn map_terminator(
                 // temp before this call, so no new local is needed here. `Body::verify` rejects a non-float
                 // operand or a marker on a non-Add/Sub/Mul op; this call site only ever produces `Add`.
                 Some("no_contract_add") if args.len() == 2 => {
-                    let target = target.ok_or("diverging no_contract_add")?;
+                    let target = target.ok_or(ImportError::Diverging {
+                        call: "no_contract_add",
+                    })?;
                     return Ok((
                         vec![kir::Statement::Assign(
                             map_place(destination)?,
@@ -1239,14 +1274,10 @@ fn map_terminator(
                     ));
                 }
                 Some("atomic_add") if args.len() == 3 => {
-                    let target = target.ok_or("diverging atomic_add")?;
-                    let buf = place_operand_local(&args[0]).ok_or(
-                        "atomic_add: the buffer arg must be a slice parameter (a place, not a value)",
-                    )?;
-                    let idx = place_operand_local(&args[1]).ok_or(
-                        "atomic_add: the index arg must be a `usize` local (bind it with `let`), \
-                         not a literal",
-                    )?;
+                    let target = target.ok_or(ImportError::Diverging { call: "atomic_add" })?;
+                    let buf =
+                        place_operand_local(&args[0]).ok_or(OutsideSubset::AtomicAddBuffer)?;
+                    let idx = place_operand_local(&args[1]).ok_or(OutsideSubset::AtomicAddIndex)?;
                     // A parameter local (1..=param_count) holds a `&mut [T]`, so indexing it needs
                     // `[Deref, Index]`, as a direct `buf[i] = ..` reaches codegen. A reborrow temp
                     // (`&mut *buf`) aliases the dereferenced slice (`normalize` propagates it to `*param`,
@@ -1278,14 +1309,11 @@ fn map_terminator(
                 _ => {}
             }
             let callee = callee_last_seg(func, body).unwrap_or_else(|| "<opaque>".into());
-            unsupported(format!(
-                "call to `{callee}` (only the thread/local/group index intrinsics, unary float-math \
-                 like `x.sqrt()`, `x.max()`/`x.min()`, the LDS intrinsics \
-                 `workgroup_barrier()`/`wg_read()`/`wg_write()`, `atomic_add(buffer, index, value)`, and \
-                 `no_contract_add(a, b)` are allowed in a kernel)"
-            ))
+            unsupported(OutsideSubset::Call { callee })
         }
-        other => unsupported(format!("terminator {other:?}")),
+        other => unsupported(OutsideSubset::Terminator {
+            found: format!("{other:?}"),
+        }),
     }
 }
 

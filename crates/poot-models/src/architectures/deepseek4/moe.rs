@@ -130,30 +130,34 @@ impl RoutedWeights {
         match &self.table {
             None => moe::moe(b, step, layer, x, None, &self.moe, &cfg.score_moe),
             Some(table) => {
-                let routes = hash_routes(b, step, layer, x, tokens, &self.moe, table, cfg)?;
+                let rows = RoutedRows { hidden: x, tokens };
+                let routes = hash_routes(b, step, layer, rows, &self.moe, table, cfg)?;
                 moe::experts(b, x, routes, &self.moe, &cfg.hash_moe)
             }
         }
     }
 }
 
+/// The rows a hash layer routes: their hidden states `[rows, tokens, width]` and their token ids.
+#[derive(Clone, Copy)]
+struct RoutedRows {
+    hidden: Traced,
+    tokens: Traced,
+}
+
 /// The routes of a hash layer: the table's experts for each token, weighted by their scores
 /// normalized over the selection and scaled. The three run-time witnesses are the score-routed
 /// router's: finite logits, an in-range selection and a usable selected sum.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a model-builder helper: the builder, step and layer coordinates and the module's tensors are distinct graph values; called once per layer from one place"
-)]
 fn hash_routes(
     b: &Builder,
     step: &Step,
     layer: usize,
-    x: Traced,
-    tokens: Traced,
+    rows: RoutedRows,
     weights: &MoeWeights,
     table: &HashTable,
     cfg: &DeepseekV4Config,
 ) -> Result<Routes, TraceError> {
+    let RoutedRows { hidden: x, tokens } = rows;
     let experts = cfg.hash_moe.experts();
     let k = table.top_k;
     let width = cfg.width;

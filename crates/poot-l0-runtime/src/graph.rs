@@ -101,9 +101,9 @@ impl L0Graph {
     /// The compiled blob, which [`L0Context::load_native_graph`] loads without compiling again.
     pub fn native_binary(&self) -> Result<Vec<u8>, L0Error> {
         let table = self.0.context.graph_table();
-        let get = table
-            .get_native_binary
-            .ok_or(L0Error::MissingSymbol("pfnGetNativeBinary"))?;
+        let get = table.get_native_binary.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnGetNativeBinary",
+        })?;
         let mut size = 0usize;
         // SAFETY: the graph is live; a null buffer asks for the size only.
         check("zeGraphGetNativeBinary", unsafe {
@@ -140,7 +140,9 @@ impl L0Context {
         let table = self.graph_table();
         let get = table
             .device_get_graph_properties_2
-            .ok_or(L0Error::MissingSymbol("pfnDeviceGetGraphProperties2"))?;
+            .ok_or(L0Error::MissingSymbol {
+                symbol: "pfnDeviceGetGraphProperties2",
+            })?;
         let mut properties = DeviceGraphProperties2::new();
         // SAFETY: the device is live and `properties` is a correctly sized, typed structure.
         check("zeDeviceGetGraphProperties2", unsafe {
@@ -182,7 +184,9 @@ impl L0Context {
         build_flags: &str,
     ) -> Result<L0Graph, L0Error> {
         let table = self.graph_table();
-        let create = table.create_2.ok_or(L0Error::MissingSymbol("pfnCreate2"))?;
+        let create = table.create_2.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnCreate2",
+        })?;
         let flags = CString::new(build_flags).map_err(|_| L0Error::GraphString)?;
         let desc = GraphDesc2::new(format, input, &flags, ZE_GRAPH_FLAG_DISABLE_CACHING);
         let mut handle = null_mut();
@@ -234,15 +238,17 @@ impl L0Context {
         build_flags: &str,
     ) -> Result<Vec<String>, L0Error> {
         let table = self.graph_table();
-        let create = table
-            .query_network_create_2
-            .ok_or(L0Error::MissingSymbol("pfnQueryNetworkCreate2"))?;
-        let destroy = table
-            .query_network_destroy
-            .ok_or(L0Error::MissingSymbol("pfnQueryNetworkDestroy"))?;
+        let create = table.query_network_create_2.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnQueryNetworkCreate2",
+        })?;
+        let destroy = table.query_network_destroy.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnQueryNetworkDestroy",
+        })?;
         let layers = table
             .query_network_get_supported_layers
-            .ok_or(L0Error::MissingSymbol("pfnQueryNetworkGetSupportedLayers"))?;
+            .ok_or(L0Error::MissingSymbol {
+                symbol: "pfnQueryNetworkGetSupportedLayers",
+            })?;
         let version = self.graph_device_properties()?.compiler_version;
         let packed = pack_ir(version, ir);
         let flags = CString::new(build_flags).map_err(|_| L0Error::GraphString)?;
@@ -359,9 +365,9 @@ impl GraphInner {
     fn initialize(&mut self) -> Result<(), L0Error> {
         let context = self.context.clone();
         let table = context.graph_table();
-        let get_properties = table
-            .get_properties_2
-            .ok_or(L0Error::MissingSymbol("pfnGetProperties2"))?;
+        let get_properties = table.get_properties_2.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnGetProperties2",
+        })?;
         let mut properties = GraphProperties2::new();
         // SAFETY: the graph is live and `properties` is a correctly sized, typed structure.
         check("zeGraphGetProperties2", unsafe {
@@ -369,7 +375,9 @@ impl GraphInner {
         })?;
         let get_argument = table
             .get_argument_properties
-            .ok_or(L0Error::MissingSymbol("pfnGetArgumentProperties"))?;
+            .ok_or(L0Error::MissingSymbol {
+                symbol: "pfnGetArgumentProperties",
+            })?;
         for index in 0..properties.num_graph_args {
             let mut argument = GraphArgumentProperties::new();
             // SAFETY: the graph is live, `index` is below its argument count, and `argument` is a
@@ -383,7 +391,9 @@ impl GraphInner {
             ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE => {
                 let append = table
                     .append_graph_initialize
-                    .ok_or(L0Error::MissingSymbol("pfnAppendGraphInitialize"))?;
+                    .ok_or(L0Error::MissingSymbol {
+                        symbol: "pfnAppendGraphInitialize",
+                    })?;
                 let mut recording = context.begin_recording()?;
                 let list = recording.list()?;
                 // SAFETY: `list` is open and the graph is live; no profiling query, events or waits.
@@ -394,9 +404,9 @@ impl GraphInner {
                 context.execute(&recording, Duration::from_secs(30))?;
             }
             ZE_GRAPH_STAGE_INITIALIZE => {
-                let initialize = table
-                    .graph_initialize
-                    .ok_or(L0Error::MissingSymbol("pfnGraphInitialize"))?;
+                let initialize = table.graph_initialize.ok_or(L0Error::MissingSymbol {
+                    symbol: "pfnGraphInitialize",
+                })?;
                 // SAFETY: the graph is live.
                 check("zeGraphInitialize", unsafe { initialize(self.handle) })?;
             }
@@ -472,12 +482,12 @@ impl L0RecordingBuilder {
                 given: buffers.len(),
             });
         }
-        let set = table
-            .set_argument_value
-            .ok_or(L0Error::MissingSymbol("pfnSetArgumentValue"))?;
-        let execute = table
-            .append_graph_execute
-            .ok_or(L0Error::MissingSymbol("pfnAppendGraphExecute"))?;
+        let set = table.set_argument_value.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnSetArgumentValue",
+        })?;
+        let execute = table.append_graph_execute.ok_or(L0Error::MissingSymbol {
+            symbol: "pfnAppendGraphExecute",
+        })?;
         let list = self.list()?;
         if !list_context(self).same(&context) {
             return Err(L0Error::ForeignResource { what: "graph" });

@@ -411,10 +411,7 @@ impl RocmContext {
                 &ctx as *const _ as *mut c_void,
             ))?;
         }
-        let sym_name = state
-            .1
-            .or(state.0)
-            .ok_or_else(|| RocmError::Hsa("no KERNEL symbol found in HSACO executable".into()))?;
+        let sym_name = state.1.or(state.0).ok_or(RocmError::NoKernelSymbol)?;
         tracing::trace!(?sym_name, "load_hsaco: found kernel symbol");
         // 6. Look up the kernel symbol by name.
         let mut sym = bindings::hsa_executable_symbol_t { handle: 0 };
@@ -488,10 +485,10 @@ impl RocmContext {
         kernel: &str,
     ) -> Result<KernelHandle, RocmError> {
         if !kernel_symbol_matches(&module.kernel_symbol, kernel) {
-            return Err(RocmError::Hsa(format!(
-                "HSACO contains kernel symbol {:?}, not requested symbol {kernel:?}",
-                module.kernel_symbol
-            )));
+            return Err(RocmError::KernelSymbolMismatch {
+                loaded: module.kernel_symbol.clone(),
+                requested: kernel.to_string(),
+            });
         }
         // The runtime allocated `kernel_object` for the exact symbol at load; after the identity check
         // above, the handle shares the module, so the code object lives as long as any handle does.

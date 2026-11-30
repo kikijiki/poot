@@ -348,9 +348,11 @@ pub fn fused_views(
         (n + 1) as u32,
         al,
         i,
-        bb1,
-        bb2,
-        bb3,
+        PointwiseBlocks {
+            check: bb1,
+            work: bb2,
+            exit: bb3,
+        },
         x_groups,
     ))
 }
@@ -594,31 +596,42 @@ pub fn fused_i32_views_grid_pack(
         (n + 1) as u32,
         al,
         i,
-        bb1,
-        bb2,
-        bb3,
+        PointwiseBlocks {
+            check: bb1,
+            work: bb2,
+            exit: bb3,
+        },
         x_groups,
     ))
 }
 
-/// The body of a one-thread-per-element pointwise kernel from its blocks: `bb1` is the bounds check
-/// (entered with the flat element index `i`), `bb2` the work, `bb3` the early exit. `x_groups: None` reads
-/// the flat thread index; `Some(xg)` reads the 2-D folded grid (`i = (GroupY * xg + GroupX) * wg + LocalX`),
-/// which the launch's `x_groups` (`fold_groups`) and workgroup width must match.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the kernel name, the allocator, the thread-index local and the three prebuilt blocks of one pointwise body, plus the grid fold; the blocks are the emitter's own products threaded through one function, not a configuration to name"
-)]
+/// The blocks a pointwise body's emitter built, blocks 1 to 3 of the body.
+pub(super) struct PointwiseBlocks {
+    /// The bounds check, entered with the flat element index.
+    pub(super) check: BasicBlock,
+    /// The element's work.
+    pub(super) work: BasicBlock,
+    /// The early exit.
+    pub(super) exit: BasicBlock,
+}
+
+/// The body of a one-thread-per-element pointwise kernel from its blocks, whose check reads the flat element
+/// index `i`. `x_groups: None` reads the flat thread index; `Some(xg)` reads the 2-D folded grid
+/// (`i = (GroupY * xg + GroupX) * wg + LocalX`), which the launch's `x_groups` (`fold_groups`) and workgroup
+/// width must match.
 pub(super) fn pointwise_body(
     name: &str,
     param_count: u32,
     mut al: Alloc,
     i: Local,
-    bb1: BasicBlock,
-    bb2: BasicBlock,
-    bb3: BasicBlock,
+    blocks: PointwiseBlocks,
     x_groups: Option<usize>,
 ) -> Body {
+    let PointwiseBlocks {
+        check: bb1,
+        work: bb2,
+        exit: bb3,
+    } = blocks;
     let cu = |x: usize| Operand::Const(Constant::Usize(x as u64));
     match x_groups {
         None => {

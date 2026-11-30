@@ -61,11 +61,11 @@ fn boxing_a_cause_does_not_change_what_an_error_prints() {
         format!("ptx runtime: {}", ptx_cause())
     );
     assert_eq!(
-        poot_rocm_device::RocmGpuError::from(poot_rocm_runtime::RocmError::LibraryNotFound(
-            "t".to_string()
-        ))
+        poot_rocm_device::RocmGpuError::from(poot_rocm_runtime::RocmError::MissingSymbol {
+            symbol: "t"
+        })
         .to_string(),
-        "rocm runtime: libhsa-runtime64.so.1 not found: t"
+        "rocm runtime: hsa symbol missing: t"
     );
 }
 
@@ -142,7 +142,7 @@ fn rocm_chain_links() -> Vec<(&'static str, Box<dyn Error>, Option<String>)> {
         // explicit `#[source]`.
         source_row(
             "poot_rocm_device::RocmGpuError::Rocm -> poot_rocm_runtime::RocmError",
-            poot_rocm_runtime::RocmError::LibraryNotFound("t".to_string()),
+            poot_rocm_runtime::RocmError::MissingSymbol { symbol: "t" },
             poot_rocm_device::RocmGpuError::from,
         ),
         source_row(

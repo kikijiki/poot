@@ -2,12 +2,15 @@
 /// "this machine has no Level Zero NPU" signals a device row turns into a skip.
 #[derive(Debug, thiserror::Error)]
 pub enum L0Error {
-    /// `libze_loader.so.1` is not on the loader path. `0` carries the OS `dlopen` message.
+    /// `libze_loader.so.1` is not on the loader path; the cause carries the OS `dlopen` message.
     #[error("libze_loader.so.1 not found: {0}")]
-    LibraryNotFound(String),
+    LibraryNotFound(#[source] poot_runtime_common::DlError),
     /// The loader library lacks an entry point this runtime calls.
-    #[error("the Level Zero loader has no symbol `{0}`")]
-    MissingSymbol(&'static str),
+    #[error("the Level Zero loader has no symbol `{symbol}`")]
+    MissingSymbol {
+        /// The entry point the library does not export.
+        symbol: &'static str,
+    },
     /// A Level Zero call returned a `ze_result_t` other than success.
     #[error("{call} returned ze_result_t 0x{result:x}")]
     Driver {
@@ -39,8 +42,11 @@ pub enum L0Error {
         given: usize,
     },
     /// The driver does not provide an extension this runtime needs.
-    #[error("the Level Zero driver has no `{0}` extension")]
-    MissingExtension(&'static str),
+    #[error("the Level Zero driver has no `{extension}` extension")]
+    MissingExtension {
+        /// The extension's name.
+        extension: &'static str,
+    },
     /// The driver's graph compiler rejected a graph. `log` is the build log it left, which names the layer.
     #[error("graph creation returned ze_result_t 0x{result:x}: {log}")]
     GraphBuild {

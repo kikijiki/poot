@@ -486,8 +486,11 @@ pub enum SchemaError {
     #[error("request input {0} is declared twice")]
     DuplicateInput(InputId),
     /// Two declared slots (inputs, presence or valid companions, step kinds) share a key.
-    #[error("slot {0} is declared twice")]
-    DuplicateSlot(String),
+    #[error("slot {slot} is declared twice")]
+    DuplicateSlot {
+        /// The slot's key.
+        slot: String,
+    },
     /// A program reads an input the schema does not declare.
     #[error("program {program} reads undeclared input {input}")]
     UnknownInput {
@@ -729,7 +732,9 @@ impl ModelSchemaBuilder {
         let mut slots: Vec<SlotKey> = Vec::new();
         let mut claim = |key: &SlotKey| {
             if StepInput::of_slot(key).is_some() || slots.contains(key) {
-                return Err(SchemaError::DuplicateSlot(key.to_string()));
+                return Err(SchemaError::DuplicateSlot {
+                    slot: key.to_string(),
+                });
             }
             slots.push(key.clone());
             Ok(())
@@ -1290,7 +1295,7 @@ mod tests {
         );
         assert!(matches!(
             build(vec![dense(TOKEN_TYPE, "a", 1), dense(IMAGE, "a", 1)], &[]),
-            SchemaError::DuplicateSlot(_)
+            SchemaError::DuplicateSlot { .. }
         ));
         assert!(matches!(
             build(vec![dense(TOKEN_TYPE, "token", 1)], &[(IMAGE, Presence::Optional)]),

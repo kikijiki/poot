@@ -7,16 +7,19 @@ use poot_target::BufferStorage;
 /// [`RocmError::NoGpuAgent`] are the typed skip-dispatch signals (spec 063 FR-004, FR-005).
 #[derive(Debug, thiserror::Error)]
 pub enum RocmError {
-    /// `libhsa-runtime64.so.1` (or one of its direct dependencies) is not on the loader path. `0`
-    /// carries the OS dlopen error string. Reported at runtime, not build time (FR-004).
+    /// `libhsa-runtime64.so.1` (or one of its direct dependencies) is not on the loader path; the cause
+    /// carries the OS loader's message. Reported at runtime, not build time (FR-004).
     #[error("libhsa-runtime64.so.1 not found: {0}")]
-    LibraryNotFound(String),
+    LibraryNotFound(#[source] poot_runtime_common::DlError),
     /// A required HSA symbol was missing from the loaded library.
-    #[error("hsa symbol missing: {0}")]
-    MissingSymbol(&'static str),
-    /// `hsa_iterate_agents` reported a callback error (e.g. the GPU picker failed).
+    #[error("hsa symbol missing: {symbol}")]
+    MissingSymbol {
+        /// The HSA entry point the library does not export.
+        symbol: &'static str,
+    },
+    /// Enumerating the agent's pools or regions did not find a resource the runtime needs.
     #[error("hsa agent enumeration: {0}")]
-    AgentEnum(&'static str),
+    AgentEnum(MissingAgentResource),
     /// No GPU agent was visible to HSA (only CPU agents, or none). Dispatch tests treat this as a clean
     /// skip (FR-005).
     #[error("no GPU agent found (only CPU agents visible)")]
@@ -24,10 +27,17 @@ pub enum RocmError {
     /// Generic driver / HSA failure.
     #[error("HSA driver error: {0}")]
     Driver(HsaStatus),
-    /// Generic dispatch-side error with a free-form message: kernel lookup failures, kernel-arg packing
-    /// errors, and the oracle-mismatch fallback (`Hsa("N elements ... disagreed with CPU oracle")`).
-    #[error("HSA error: {0}")]
-    Hsa(String),
+    /// A loaded code object's executable holds no symbol of the kernel kind, so it holds no kernel.
+    #[error("no KERNEL symbol found in HSACO executable")]
+    NoKernelSymbol,
+    /// A kernel was looked up in a module that holds another one.
+    #[error("HSACO contains kernel symbol {loaded:?}, not requested symbol {requested:?}")]
+    KernelSymbolMismatch {
+        /// The kernel symbol the module holds.
+        loaded: String,
+        /// The symbol the lookup asked for.
+        requested: String,
+    },
     /// [`RocmContext::load_hsaco`] was given a [`poot_codegen::CompiledKernel`] compiled for a
     /// different backend (card 608): this runtime only ever loads an `AmdGcn`-compiled kernel.
     #[error("ROCm load_hsaco requires an AmdGcn-compiled kernel, got one compiled for {actual:?}")]
@@ -82,7 +92,7 @@ pub enum RocmError {
     },
     /// The queue returned by HSA does not satisfy the requested type/features/size contract.
     #[error("HSA queue contract violation: {0}")]
-    QueueContract(String),
+    QueueContract(#[source] QueueViolation),
     /// The process was launched with `HSA_ALLOCATE_QUEUE_DEV_MEM` set, which may put the packet ring in
     /// device memory; the runtime publishes into a system-memory ring only.
     #[error("HSA_ALLOCATE_QUEUE_DEV_MEM is set; the ROCm queue needs a system-memory packet ring")]
@@ -170,6 +180,55 @@ pub enum RocmError {
         slots: usize,
         /// The kernel's kernarg segment size, in bytes.
         segment: usize,
+    },
+}
+
+/// A pool or region the runtime needs from an agent and did not find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingAgentResource {
+    /// The coarse-grained device pool, where device buffers live.
+    CoarseDevicePool,
+    /// The fine-grained system pool, where host-visible buffers live.
+    FineSystemPool,
+    /// The group-segment (LDS) region, whose size bounds a workgroup's local memory.
+    GroupSegmentRegion,
+}
+
+impl std::fmt::Display for MissingAgentResource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CoarseDevicePool => "no COARSE_GRAINED GPU device pool (broken ROCm install?)",
+            Self::FineSystemPool => "no FINE_GRAINED system pool (broken ROCm install?)",
+            Self::GroupSegmentRegion => "the GPU agent reports no group-segment (LDS) region",
+        })
+    }
+}
+
+/// How the queue HSA returned breaks the request it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum QueueViolation {
+    /// `hsa_queue_create` reported success and returned no queue.
+    #[error("HSA returned success with a null queue")]
+    Null,
+    /// The queue has another type than requested.
+    #[error("requested type {requested}, HSA returned type {returned}")]
+    Type {
+        /// The requested `hsa_queue_type_t`.
+        requested: u32,
+        /// The type the queue reports.
+        returned: u32,
+    },
+    /// The queue does not take kernel dispatch packets.
+    #[error("returned features {features:#x} omit kernel dispatch")]
+    NoKernelDispatch {
+        /// The feature bits the queue reports.
+        features: u32,
+    },
+    /// The queue's size is not one a packet ring can have.
+    #[error("returned queue size {size} is not a nonzero power of two")]
+    Size {
+        /// The size the queue reports, in packets.
+        size: u32,
     },
 }
 

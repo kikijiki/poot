@@ -227,15 +227,16 @@ impl GatherCase {
 /// Run every case through `run` (a backend's compile + executor-contract run of the case's graph) and check
 /// each. Every case runs even after one fails, so the panic names each failing case with its first
 /// difference or its compile/run error.
-pub fn run_all(
+pub fn run_all<E: std::fmt::Display>(
     backend: &str,
     bf16: bool,
-    mut run: impl FnMut(&GatherCase) -> Result<HostTensor, String>,
+    mut run: impl FnMut(&GatherCase) -> Result<HostTensor, E>,
 ) {
     let failures: Vec<String> = cases(bf16)
         .iter()
         .filter_map(|case| {
             run(case)
+                .map_err(|error| error.to_string())
                 .and_then(|got| case.check(backend, &got))
                 .err()
                 .map(|e| format!("{}: {e}", case.name))

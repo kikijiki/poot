@@ -4,7 +4,7 @@
 
 use std::process::Command;
 
-use poot_codegen::{CodegenTarget, EmitError, emit_llvm_ir};
+use poot_codegen::{CodegenTarget, EmitError, EmitRefusal, emit_llvm_ir};
 use poot_kernel_ir::{IndexBound, IndexWidth};
 use poot_kernelgen as kg;
 use poot_quant::format::{GroupMap, WeightFormat};
@@ -169,7 +169,12 @@ fn amdgpu_refuses_a_narrowed_body_by_name() {
     let body = narrowed(&dense(BufferStorage::f32()));
     let refused = emit_llvm_ir(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151()));
     assert!(
-        matches!(&refused, Err(EmitError::Unsupported(reason)) if reason.contains("32-bit index width")),
+        matches!(
+            &refused,
+            Err(EmitError::Unsupported(EmitRefusal::NarrowIndex {
+                target: CodegenTarget::AmdGcn(_)
+            }))
+        ),
         "got {:?}",
         refused.map(|_| "emitted IR")
     );

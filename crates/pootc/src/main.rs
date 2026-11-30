@@ -570,52 +570,73 @@ fn publication_failure(
 ) -> PootFailure {
     match rollback_publication(out_dir, backup_dir, published, backups, faults) {
         Ok(()) => PootFailure::publication(cause),
-        Err(errors) => {
+        Err(faults) => {
             let (recovery, naming_error) = stage.preserve_for_recovery(out_dir);
             let naming = naming_error
                 .map(|error| format!("; {error}"))
                 .unwrap_or_default();
             PootFailure::publication(format!(
                 "{cause}; rollback failed: {}; recovery data retained at {}{naming}",
-                errors.join(", "),
+                faults
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 recovery.display()
             ))
         }
     }
 }
 
+/// A file a rollback could not put back as it was.
+#[derive(Debug, thiserror::Error)]
+#[error("{step} {}: {source}", .destination.display())]
+struct RollbackFault {
+    step: &'static str,
+    destination: PathBuf,
+    #[source]
+    source: std::io::Error,
+}
+
+/// Undo a partial publication. Every file is tried, and each one that fails is returned.
 fn rollback_publication(
     out_dir: &Path,
     backup_dir: &Path,
     published: &[String],
     backups: &[String],
     faults: &mut impl PublicationFaults,
-) -> Result<(), Vec<String>> {
-    let mut errors = Vec::new();
+) -> Result<(), Vec<RollbackFault>> {
+    let mut failed = Vec::new();
     for file in published.iter().rev() {
         let destination = out_dir.join(file);
-        if let Err(error) = std::fs::remove_file(&destination) {
-            errors.push(format!("remove {}: {error}", destination.display()));
+        if let Err(source) = std::fs::remove_file(&destination) {
+            failed.push(RollbackFault {
+                step: "remove",
+                destination,
+                source,
+            });
         }
     }
     for (index, file) in backups.iter().rev().enumerate() {
         let backup = backup_dir.join(file);
         let destination = out_dir.join(file);
-        if faults.fail_before_restore(index) {
-            errors.push(format!(
-                "restore {}: injected rollback failure",
-                destination.display()
-            ));
-            continue;
-        }
-        if let Err(error) = std::fs::rename(&backup, &destination) {
-            errors.push(format!("restore {}: {error}", destination.display()));
+        let restored = if faults.fail_before_restore(index) {
+            Err(std::io::Error::other("injected rollback failure"))
+        } else {
+            std::fs::rename(&backup, &destination)
+        };
+        if let Err(source) = restored {
+            failed.push(RollbackFault {
+                step: "restore",
+                destination,
+                source,
+            });
         }
     }
-    if errors.is_empty() {
+    if failed.is_empty() {
         Ok(())
     } else {
-        Err(errors)
+        Err(failed)
     }
 }
 

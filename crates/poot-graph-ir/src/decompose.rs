@@ -167,18 +167,22 @@ pub fn decompose(
                 return Ok(None);
             };
             let dtype = operands[0].dtype;
+            let k = widened(&b, k, dtype)?;
+            let v = widened(&b, v, dtype)?;
             ops::selected_attention(
                 &b,
-                q,
-                widened(&b, k, dtype)?,
-                widened(&b, v, dtype)?,
-                ids,
-                pos,
-                attrs.n_rep,
-                attrs.scale,
-                attrs.softcap,
-                attrs.ratio,
-                attrs.precision,
+                ops::BlockSelectedAttention {
+                    q,
+                    k,
+                    v,
+                    ids,
+                    pos,
+                    n_rep: attrs.n_rep,
+                    scale: attrs.scale,
+                    softcap: attrs.softcap,
+                    ratio: attrs.ratio,
+                    precision: attrs.precision,
+                },
             )?
         }
         OpKind::BlockTopK(attrs) => {

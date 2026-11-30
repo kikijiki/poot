@@ -4,9 +4,9 @@ use super::{
     AttentionCombineSpec, AttentionSpec, BlockTopKSpec, Body, BodyBudget, BodyLimits, BodySize,
     BodyStage, CastSpec, ContractionSpec, DenseTiledContraction, DeviceCaps, ENTRY, Generated,
     IndexedContraction, KernelGenError, KernelLaunch, KernelRequest, Layout, MovementSpec,
-    PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowSpec, ScanSpec, Schedule,
-    StableRankSpec, StagedWeight, TiledExtents, TiledRead, ViewOperand, Workgroup, arg_top_k_dt,
-    attention_body, attention_combine_body, attn_scores_v_gemv_lds, block_top_k_body,
+    PackedContraction, PackedRows, PointwiseForm, PointwiseSpec, RowGrid, RowSpec, ScanSpec,
+    Schedule, StableRankSpec, StagedWeight, TiledExtents, TiledRead, ViewOperand, Workgroup,
+    arg_top_k_dt, attention_body, attention_combine_body, attn_scores_v_gemv_lds, block_top_k_body,
     cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16, cast_f32_to_f16, cast_i32_to_f32,
     dense_contraction, dense_tiled_contraction, e4m3fn_packed_to_f32, expert_group,
     expert_group_lanes, f32_to_e4m3fn_packed, fold_groups, fused_i32_views_grid,
@@ -265,8 +265,10 @@ pub(super) fn row(spec: &RowSpec, caps: &DeviceCaps) -> Result<Generated, Kernel
                 &leaf_shapes(leaves),
                 &leaf_layouts(leaves),
                 kernel,
-                *width,
-                x,
+                RowGrid {
+                    width: *width,
+                    x_groups: x,
+                },
                 caps.rounding_conversions,
             )?;
             with(body, KernelLaunch::grid([(x * width) as u32, y as u32, 1]))
@@ -306,9 +308,7 @@ pub(super) fn contraction(
                 Some(epilogue) => matmul_batched_epilogue_dt_grid(
                     ENTRY,
                     dt.clone(),
-                    &shapes.out_shape,
-                    &shapes.a_shape,
-                    &shapes.b_shape,
+                    shapes,
                     epilogue,
                     fold.x_groups(caps),
                     caps.rounding_conversions,

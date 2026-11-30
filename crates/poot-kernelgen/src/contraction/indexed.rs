@@ -23,7 +23,7 @@ use poot_target::{BufferStorage, RoundingConversions};
 
 use super::Schedule;
 use super::epilogue::{BoundEpilogue, Epilogue};
-use super::gemv::{GemvLaunch, RunAt, Undivided, gemv_body};
+use super::gemv::{GemvLaunch, GemvParams, RunAt, Undivided, gemv_body};
 use super::tiled::{
     ExpertStep, GroupedRows, TiledBody, TiledExtents, TiledLaunch, TiledWeight, tiled_body,
 };
@@ -269,9 +269,13 @@ fn indexed_gemv(
     });
     Ok(gemv_body(
         name,
-        al,
-        4 + leaf_count as u32 + 1,
-        [activation, metadata, out],
+        GemvParams {
+            al,
+            count: 4 + leaf_count as u32 + 1,
+            activation,
+            metadata,
+            out,
+        },
         launch,
         conversions,
         epilogue,

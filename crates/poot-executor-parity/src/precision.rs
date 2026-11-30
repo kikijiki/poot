@@ -11,7 +11,8 @@ use poot_graph_ir::{
 };
 use poot_tensor::{DType, HostTensor};
 
-use crate::{Fixture, const_fixture};
+use crate::error::CallContext;
+use crate::{Fixture, ParityError, RowCheck, const_fixture};
 
 /// Query heads, key/value heads and head width of a fixture; [`FRAGMENT_HEADS`] is the shape whose rows fill a tiled
 /// fragment attention.
@@ -138,7 +139,7 @@ pub fn run_parity_declared(
     target: poot_graph_plan::Target,
     fixtures: &[Fixture],
     policy: impl Into<crate::Policy>,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     let policy = policy.into();
     for fixture in fixtures {
         let narrowed = crate::staged_under(exec, fixture, target, policy)
@@ -151,10 +152,7 @@ pub fn run_parity_declared(
             })
             .any(|precision| !precision.is_exact());
         if !narrowed {
-            return Err(format!(
-                "{}: no equation of the program compiled under {policy:?} reads narrowed operands",
-                fixture.name
-            ));
+            return Err(RowCheck::NothingNarrowed { policy }.at(fixture.name));
         }
         run_against_declared(exec, target, fixture, policy)?;
     }
@@ -167,7 +165,7 @@ fn run_against_declared(
     target: poot_graph_plan::Target,
     fixture: &Fixture,
     policy: crate::Policy,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     use poot_eval::test_support::weight_map_oracle::oracle_for;
     let declared = if policy.declared {
         poot_graph_plan::declare_operand_precision(
@@ -182,44 +180,55 @@ fn run_against_declared(
             policy.precision,
         )
     }
-    .map_err(|e| format!("{}: declare the precision: {e}", fixture.name))?;
+    .at(|| format!("{}: declare the precision", fixture.name))?;
     let mut oracle = oracle_for(&declared, &fixture.store);
     crate::run_parity_under(exec, target, fixture, policy, &mut oracle)
 }
 
 /// The fragment micro-tile the planner picks for the `attention_prefill_fragment` fixture of `precision` on the device
 /// `exec` drives, or an error naming the schedule it picked instead: the row that proves the parity run exercised the
-/// matrix unit and not the register tiles.
+/// matrix unit and not the register tiles. A planner that refuses the declared attention is the compile error
+/// ([`ParityError::refused_capability`]).
 pub fn planned_fragment_attention(
     exec: &dyn poot_executor::Executor,
     target: poot_graph_plan::Target,
     precision: OperandPrecision,
-) -> Result<poot_kernelgen::AttentionMicro, String> {
+) -> Result<poot_kernelgen::AttentionMicro, ParityError> {
     use poot_kernelgen::{AttentionMicro, AttentionSchedule, KernelRequest};
     let fixture = attention_fixtures(precision)
         .into_iter()
         .find(|fixture| fixture.name == "attention_prefill_fragment")
         .expect("the fragment fixture");
-    let staged = crate::try_staged_under(exec, &fixture, target, MatmulPrecision::Exact)
-        .map_err(|error| format!("the planner refused the declared attention: {error}"))?;
-    let (_, _, program) = staged.stages().next().ok_or("no stage")?;
+    let staged = crate::try_staged_under(exec, &fixture, target, MatmulPrecision::Exact)?;
+    let (_, _, program) = staged
+        .stages()
+        .next()
+        .ok_or_else(|| RowCheck::NoStage.at(fixture.name))?;
     let (eqn, _) = program
         .planned()
         .find(|(eqn, _)| matches!(eqn.op, OpKind::Attention(_)))
-        .ok_or("no attention equation")?;
+        .ok_or_else(|| RowCheck::NoAttention.at(fixture.name))?;
     let spec = match program.kernel_choice(eqn) {
         poot_graph_plan::KernelChoice::Generated(KernelRequest::Attention(spec)) => spec.clone(),
         poot_graph_plan::KernelChoice::Generated(KernelRequest::AttentionRows(rows)) => {
             rows.spec.clone()
         }
-        other => return Err(format!("not a generated attention: {other:?}")),
+        other => {
+            return Err(RowCheck::NotAttentionKernel {
+                choice: format!("{other:?}"),
+            }
+            .at(fixture.name));
+        }
     };
     match spec.schedule {
         AttentionSchedule::Tiled {
             micro: micro @ AttentionMicro::Fragment { .. },
             ..
         } => Ok(micro),
-        other => Err(format!("the planner picked {other:?}, not fragments")),
+        other => Err(RowCheck::NotFragmentSchedule {
+            schedule: Box::new(other),
+        }
+        .at(fixture.name)),
     }
 }
 

@@ -10,7 +10,7 @@ use tokenizers::Tokenizer;
 
 use crate::chat::RenderedChat;
 use crate::chat_format::ChatFormat;
-use crate::error::{OptionExt, Result};
+use crate::error::{Result, TextError, TokenizerOp};
 use crate::tool_call::ToolCallCodec;
 
 /// A GGUF checkpoint's tokenizer metadata as plain data: the `tokenizer.ggml.*` and `tokenizer.chat_template`
@@ -162,7 +162,7 @@ impl TextCodec {
         chat_format: ChatFormat,
     ) -> Result<Self> {
         let tokenizer =
-            Tokenizer::from_bytes(&files.tokenizer).map_err(|e| err!("load tokenizer: {e}"))?;
+            Tokenizer::from_bytes(&files.tokenizer).map_err(TokenizerOp::Load.failed())?;
         let (template, bos_token, eos_token) = crate::chat::chat_from_files(
             files.tokenizer_config.as_deref(),
             files.chat_template_jinja.as_deref(),
@@ -308,7 +308,7 @@ impl TextCodec {
         let ids = if parse_specials {
             self.tokenizer
                 .encode(text, false)
-                .map_err(|e| err!("encode: {e}"))?
+                .map_err(TokenizerOp::Encode.failed())?
                 .get_ids()
                 .to_vec()
         } else {
@@ -328,12 +328,12 @@ impl TextCodec {
         if let Some(normalizer) = self.tokenizer.get_normalizer() {
             pieces
                 .normalize(|part| normalizer.normalize(part))
-                .map_err(|e| err!("normalize: {e}"))?;
+                .map_err(TokenizerOp::Normalize.failed())?;
         }
         if let Some(pre_tokenizer) = self.tokenizer.get_pre_tokenizer() {
             pre_tokenizer
                 .pre_tokenize(&mut pieces)
-                .map_err(|e| err!("pre-tokenize: {e}"))?;
+                .map_err(TokenizerOp::PreTokenize.failed())?;
         }
         let model = self.tokenizer.get_model();
         pieces
@@ -351,10 +351,10 @@ impl TextCodec {
                 }
                 Ok(chars)
             })
-            .map_err(|e| err!("tokenize: {e}"))?;
+            .map_err(TokenizerOp::Tokenize.failed())?;
         let encoding = pieces
             .into_encoding(None, 0, OffsetType::Byte)
-            .map_err(|e| err!("encode: {e}"))?;
+            .map_err(TokenizerOp::Encode.failed())?;
         Ok(encoding.get_ids().to_vec())
     }
 
@@ -383,7 +383,7 @@ impl TextCodec {
             Some(second) => self.tokenizer.encode((first, second), true),
             None => self.tokenizer.encode(first, true),
         }
-        .map_err(|e| err!("encode: {e}"))?;
+        .map_err(TokenizerOp::Encode.failed())?;
         let real = |i: &usize| encoded.get_attention_mask()[*i] == 1;
         let keep: Vec<usize> = (0..encoded.get_ids().len()).filter(real).collect();
         Ok(EncoderTokens {
@@ -404,7 +404,7 @@ impl TextCodec {
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
         self.tokenizer
             .decode(ids, false)
-            .map_err(|e| err!("decode: {e}"))
+            .map_err(TokenizerOp::Decode.failed())
     }
 
     /// Incremental detokenization for streaming: the text contributed by the last token of `tokens`, with
@@ -862,7 +862,7 @@ impl BpePre {
             SplitDelimiterBehavior::Isolated,
             false,
         )
-        .map_err(|e| err!("split: {e}"))?;
+        .map_err(TokenizerOp::Split.failed())?;
         Ok(Sequence::new(vec![
             split.into(),
             ByteLevel::new(false, true, false).into(),
@@ -884,14 +884,12 @@ pub(crate) fn gguf_tokenizer(g: &GgufVocab) -> Result<Tokenizer> {
         return gguf_tokenizer_spm_decoder(g);
     }
 
-    let tokens = g
-        .tokens
-        .as_ref()
-        .context("gguf missing tokenizer.ggml.tokens")?;
-    let merges = g
-        .merges
-        .as_ref()
-        .context("gguf missing tokenizer.ggml.merges")?;
+    let tokens = g.tokens.as_ref().ok_or(TextError::GgufKeyMissing {
+        key: "tokenizer.ggml.tokens",
+    })?;
+    let merges = g.merges.as_ref().ok_or(TextError::GgufKeyMissing {
+        key: "tokenizer.ggml.merges",
+    })?;
 
     let vocab: std::collections::HashMap<String, u32> = tokens
         .iter()
@@ -930,7 +928,7 @@ pub(crate) fn gguf_tokenizer(g: &GgufVocab) -> Result<Tokenizer> {
         .vocab_and_merges(vocab, merges)
         .ignore_merges(pre.ignore_merges())
         .build()
-        .map_err(|e| err!("build bpe: {e}"))?;
+        .map_err(TokenizerOp::BuildBpe.failed())?;
     let mut tok = Tokenizer::new(bpe);
     tok.with_pre_tokenizer(Some(pre.pre_tokenizer()?));
     tok.with_decoder(Some(ByteLevel::new(false, true, true)));
@@ -958,7 +956,9 @@ fn gguf_tokenizer_spm_decoder(g: &GgufVocab) -> Result<Tokenizer> {
     let vocab: HashMap<String, u32> = g
         .tokens
         .as_ref()
-        .context("gguf missing tokenizer.ggml.tokens")?
+        .ok_or(TextError::GgufKeyMissing {
+            key: "tokenizer.ggml.tokens",
+        })?
         .iter()
         .enumerate()
         .map(|(i, s)| (s.clone(), i as u32))
@@ -968,10 +968,12 @@ fn gguf_tokenizer_spm_decoder(g: &GgufVocab) -> Result<Tokenizer> {
         .byte_fallback(true)
         .unk_token("<unk>".to_string())
         .build()
-        .map_err(|e| err!("build spm vocabulary: {e}"))?;
+        .map_err(TokenizerOp::BuildSpmVocabulary.failed())?;
     let mut tok = Tokenizer::new(bpe);
     let mut decs: Vec<DecoderWrapper> = vec![
-        DecoderWrapper::Replace(Replace::new("\u{2581}", " ").map_err(|e| err!("replace: {e}"))?),
+        DecoderWrapper::Replace(
+            Replace::new("\u{2581}", " ").map_err(TokenizerOp::Replace.failed())?,
+        ),
         DecoderWrapper::ByteFallback(ByteFallback::new()),
         DecoderWrapper::Fuse(Fuse::new()),
     ];

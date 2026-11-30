@@ -89,7 +89,20 @@ fn a_wrong_logit_at_a_non_final_position_fails_the_prefill() {
     };
     let err = poot_executor_parity::run_parity(exec.as_mut(), target, &fixture, &mut checked)
         .expect_err("a wrong position-1 logit must fail the prefill");
-    assert!(err.contains("step 0"), "{err}");
+    assert_differs_at(&err, "step 0");
+}
+
+/// `err` is the output of the step `step` differing from the oracle's.
+fn assert_differs_at(err: &poot_executor_parity::ParityError, step: &str) {
+    use poot_executor_parity::{ParityError, RowCheck};
+    assert!(
+        matches!(
+            err,
+            ParityError::Check { at, source }
+                if at.contains(step) && matches!(**source, RowCheck::Differs(_))
+        ),
+        "{err:?}"
+    );
 }
 
 /// A cache entry stored wrongly at position 3 by the prefill is caught by the step that reads it. The
@@ -121,5 +134,5 @@ fn a_corrupted_cache_entry_fails_the_step_that_reads_it() {
     };
     let err = poot_executor_parity::run_parity(exec.as_mut(), target, &fixture, &mut oracle)
         .expect_err("a corrupted cache entry must fail the step that reads it");
-    assert!(err.contains("step 1"), "{err}");
+    assert_differs_at(&err, "step 1");
 }

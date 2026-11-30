@@ -555,14 +555,22 @@ pub enum QuantConfigFault {
         version: Option<String>,
     },
     /// A compressed-tensors format other than float-quantized.
-    #[error("unsupported compressed-tensors format {0:?}; only float-quantized (FP8)")]
-    CompressedTensorsFormat(Option<String>),
+    #[error("unsupported compressed-tensors format {format:?}; only float-quantized (FP8)")]
+    CompressedTensorsFormat {
+        /// The config's `format`.
+        format: Option<String>,
+    },
     /// An FP8 block other than 128 by 128.
     #[error("unsupported fp8 weight_block_size {0:?}; only [128, 128]")]
     Fp8BlockSize(Option<[usize; 2]>),
     /// A `quant_method` poot has no decoder for.
-    #[error("unsupported quant_method {0:?} (gptq, awq, compressed-tensors, fp8, mxfp4 today)")]
-    Method(String),
+    #[error(
+        "unsupported quant_method {method:?} (gptq, awq, compressed-tensors, fp8, mxfp4 today)"
+    )]
+    Method {
+        /// The config's `quant_method`.
+        method: String,
+    },
 }
 
 /// Why a quantized linear's tensors do not form its packed weight
@@ -587,6 +595,14 @@ pub enum LayoutFault {
         found: Vec<usize>,
         /// The axes the scheme reads, such as `[K/8, out]`.
         axes: &'static str,
+    },
+    /// A block stack that is not rank four with one packed block on its last axis.
+    #[error("shape {found:?}, expected [experts, out, K/32, {block_bytes}]")]
+    BlockStack {
+        /// The stored extents.
+        found: Vec<usize>,
+        /// The packed bytes of one block: the last axis's extent.
+        block_bytes: usize,
     },
     /// A tensor whose extents are not the ones its siblings fix.
     #[error("shape {found:?}, expected {expected:?}")]

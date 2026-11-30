@@ -15,8 +15,8 @@ use super::tower::PIXELS;
 use super::{MAX_FRAMES, VISION};
 use crate::io::{InputValue, RequestInputs};
 use crate::multimodal::front_end::{
-    ChatTurn, FrontEnd, FrontEndError, Image, Media, Prepared, TowerError, Towers, TurnMediaError,
-    check_turn_media, prompt_inputs,
+    ChatTurn, FrontEnd, FrontEndError, Image, Media, MediaRefusal, Prepared, TowerError, Towers,
+    TurnMediaError, check_turn_media, prompt_inputs,
 };
 
 /// Why a request's media did not become a prompt.
@@ -71,10 +71,12 @@ impl From<Idefics3Error> for FrontEndError {
     fn from(error: Idefics3Error) -> Self {
         match error {
             Idefics3Error::Tower(tower) => tower.into(),
-            Idefics3Error::Turns(_)
-            | Idefics3Error::NotAnImage
+            Idefics3Error::Turns(turns) => turns.into(),
+            refused @ (Idefics3Error::NotAnImage
             | Idefics3Error::TooManyFrames { .. }
-            | Idefics3Error::Placeholders { .. } => FrontEndError::Refused(error.to_string()),
+            | Idefics3Error::Placeholders { .. }) => {
+                MediaRefusal::Unservable(Box::new(refused)).into()
+            }
             other => FrontEndError::Failed(Box::new(other)),
         }
     }
@@ -562,11 +564,15 @@ mod tests {
             }
         }
         let image = solid(0, 16);
-        let refused = |turns: &[ChatTurn<'_>], media: &mut [Media<'_>], needle: &str| {
+        let refused = |turns: &[ChatTurn<'_>],
+                       media: &mut [Media<'_>],
+                       class: fn(&MediaRefusal) -> bool,
+                       needle: &str| {
             let mut towers = FakeTowers::default();
             match front_end().prepare(turns, media, &mut towers, &codec()) {
-                Err(FrontEndError::Refused(reason)) => {
-                    assert!(reason.contains(needle), "{reason}");
+                Err(FrontEndError::Refused(refusal)) => {
+                    assert!(class(&refusal), "{refusal:?}");
+                    assert!(refusal.to_string().contains(needle), "{refusal}");
                 }
                 other => panic!("expected a refusal naming {needle:?}, got {other:?}"),
             }
@@ -575,9 +581,15 @@ mod tests {
         refused(
             &[ChatTurn::user(2, "b")],
             &mut [Media::Image(&image)],
+            |refusal| matches!(refusal, MediaRefusal::Turns(_)),
             "turns hold 2",
         );
-        refused(&[ChatTurn::user(0, "b")], &mut [], "at least one");
+        refused(
+            &[ChatTurn::user(0, "b")],
+            &mut [],
+            |refusal| matches!(refusal, MediaRefusal::Turns(TurnMediaError::NoMedia)),
+            "at least one",
+        );
         let timestamps = [0.0];
         let mut frames = NoFrames;
         refused(
@@ -591,6 +603,7 @@ mod tests {
                 },
                 frames: &mut frames,
             })],
+            |refusal| matches!(refusal, MediaRefusal::Unservable(_)),
             "images only",
         );
         // A 4x4 image scales to 64x64 and tiles into 8x8 tiles of 8 pixels and a global frame: 65 frames,
@@ -608,8 +621,11 @@ mod tests {
         );
         let mut towers = FakeTowers::default();
         match wide.prepare(&[ChatTurn::user(8, "b")], &mut many, &mut towers, &codec()) {
-            Err(FrontEndError::Refused(reason)) => {
-                assert!(reason.contains("too many image frames"), "{reason}");
+            Err(FrontEndError::Refused(MediaRefusal::Unservable(cause))) => {
+                assert!(
+                    cause.to_string().contains("too many image frames"),
+                    "{cause}"
+                );
             }
             other => panic!("expected a frame-cap refusal, got {other:?}"),
         }

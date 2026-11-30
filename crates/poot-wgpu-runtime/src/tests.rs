@@ -218,11 +218,13 @@ mod pending_fault_tests {
         let out = ctx.alloc_f32(4);
         let cached = ctx
             .build_cached_dispatch(
-                "assert_trap_cached",
-                "assert_trap_cached_key",
-                &spv,
-                [64, 1, 1],
-                [4, 1, 1],
+                crate::CachedDispatchRequest {
+                    label: "assert_trap_cached",
+                    key: "assert_trap_cached_key",
+                    kernel: &spv,
+                    workgroup: [64, 1, 1],
+                    threads: [4, 1, 1],
+                },
                 &[
                     crate::WgpuKernelArg::at_base(&idx, idx.elem_count()),
                     crate::WgpuKernelArg::at_base(&data, data.elem_count()),
@@ -333,11 +335,13 @@ mod pending_fault_tests {
 
         let cached = ctx
             .build_cached_dispatch(
-                "warm_decode_staging",
-                "warm_decode_staging_key",
-                &spv,
-                [64, 1, 1],
-                [4, 1, 1],
+                crate::CachedDispatchRequest {
+                    label: "warm_decode_staging",
+                    key: "warm_decode_staging_key",
+                    kernel: &spv,
+                    workgroup: [64, 1, 1],
+                    threads: [4, 1, 1],
+                },
                 &[
                     crate::WgpuKernelArg::at_base(&idx, idx.elem_count()),
                     crate::WgpuKernelArg::at_base(&data, data.elem_count()),
@@ -502,11 +506,13 @@ mod profiled_dispatch_tests {
         let out = ctx.alloc_f32(5);
         let dispatch = ctx
             .build_cached_dispatch(
-                "add",
-                "add",
-                &spv,
-                [64, 1, 1],
-                [5, 1, 1],
+                crate::CachedDispatchRequest {
+                    label: "add",
+                    key: "add",
+                    kernel: &spv,
+                    workgroup: [64, 1, 1],
+                    threads: [5, 1, 1],
+                },
                 &[
                     crate::WgpuKernelArg::at_base(&a, 5),
                     crate::WgpuKernelArg::at_base(&b, 5),
@@ -570,11 +576,13 @@ mod profiled_dispatch_tests {
         let out = ctx.alloc_f32(5);
         let dispatch = ctx
             .build_cached_dispatch(
-                "add_ts_staging",
-                "add_ts_staging",
-                &spv,
-                [64, 1, 1],
-                [5, 1, 1],
+                crate::CachedDispatchRequest {
+                    label: "add_ts_staging",
+                    key: "add_ts_staging",
+                    kernel: &spv,
+                    workgroup: [64, 1, 1],
+                    threads: [5, 1, 1],
+                },
                 &[
                     crate::WgpuKernelArg::at_base(&a, 5),
                     crate::WgpuKernelArg::at_base(&b, 5),
@@ -1098,11 +1106,13 @@ mod device_timing_tests {
     ) -> CachedDispatch {
         let input_lens: Vec<usize> = inputs.iter().map(|b| b.elem_count()).collect();
         ctx.build_cached_dispatch(
-            label,
-            key,
-            kernel,
-            [64, 1, 1],
-            [threads, 1, 1],
+            crate::CachedDispatchRequest {
+                label,
+                key,
+                kernel,
+                workgroup: [64, 1, 1],
+                threads: [threads, 1, 1],
+            },
             &inputs
                 .iter()
                 .zip(&input_lens)
@@ -1424,7 +1434,7 @@ fn an_upload_to_a_lost_device_is_a_device_loss_not_a_misaligned_range() {
     assert!(
         matches!(
             error,
-            WgpuError::DeviceLost { .. } | WgpuError::StagingRefused { .. }
+            WgpuError::DeviceLost(_) | WgpuError::StagingRefused { .. }
         ),
         "a write to a destroyed device: {error:?}"
     );

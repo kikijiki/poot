@@ -69,6 +69,10 @@ fn main() {
     }
 
     let ctx = PtxContext::new().expect("init PtxContext (libcuda present?)");
+    let probe = Probe {
+        ctx: &ctx,
+        dir: &dir,
+    };
     let fixtures = Fixtures::new(&dir);
     let mut failures = 0;
 
@@ -81,16 +85,11 @@ fn main() {
             let a: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0];
             let b: Vec<f32> = vec![10.0, 20.0, 30.0, 40.0, 50.0];
             let n = a.len();
-            let c = run(
-                &ctx,
-                &dir,
-                "add",
-                "add",
-                &[&a, &b],
-                n,
-                [64, 1, 1],
-                [n as u32, 1, 1],
-            );
+            let launch = ProbeLaunch {
+                block: [64, 1, 1],
+                threads: [n as u32, 1, 1],
+            };
+            let c = run(&probe, "add", &[&a, &b], n, launch);
             let want: Vec<f32> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
             report("add", &c, &want, &mut failures);
         }
@@ -100,16 +99,11 @@ fn main() {
         {
             let x: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
             let n = x.len();
-            let y = run(
-                &ctx,
-                &dir,
-                "square",
-                "square",
-                &[&x],
-                n,
-                [64, 1, 1],
-                [n as u32, 1, 1],
-            );
+            let launch = ProbeLaunch {
+                block: [64, 1, 1],
+                threads: [n as u32, 1, 1],
+            };
+            let y = run(&probe, "square", &[&x], n, launch);
             let want: Vec<f32> = x.iter().map(|v| v * v).collect();
             report("square", &y, &want, &mut failures);
         }
@@ -120,16 +114,11 @@ fn main() {
             let (m, n, k) = (2usize, 3, 4);
             let a: Vec<f32> = (0..m * k).map(|i| i as f32).collect();
             let b: Vec<f32> = (0..k * n).map(|i| (i as f32) * 0.5).collect();
-            let c = run(
-                &ctx,
-                &dir,
-                "matmul",
-                "matmul",
-                &[&a, &b],
-                m * n,
-                [16, 16, 1],
-                [n as u32, m as u32, 1],
-            );
+            let launch = ProbeLaunch {
+                block: [16, 16, 1],
+                threads: [n as u32, m as u32, 1],
+            };
+            let c = run(&probe, "matmul", &[&a, &b], m * n, launch);
             let mut want = vec![0.0f32; m * n];
             for r in 0..m {
                 for col in 0..n {
@@ -147,7 +136,7 @@ fn main() {
     // generated kernels (from kernelgen): exercise the NVPTX emitter paths.
     if fixtures.staged("tanh") {
         let x: Vec<f32> = vec![0.0, 1.0, -1.0, 2.0];
-        let t = run(&ctx, &dir, "tanh", "tanh", &[&x], 4, [64, 1, 1], [4, 1, 1]);
+        let t = run(&probe, "tanh", &[&x], 4, ProbeLaunch::row(4));
         report_close(
             "tanh",
             &t,
@@ -159,7 +148,7 @@ fn main() {
     if fixtures.staged("erf") {
         // erf(0.5) = 0.5204999 and erf(1.5) = 0.9661051 (f32 literals; std has no erf).
         let x: Vec<f32> = vec![0.0, 0.5, -0.5, 1.5];
-        let e = run(&ctx, &dir, "erf", "erf", &[&x], 4, [64, 1, 1], [4, 1, 1]);
+        let e = run(&probe, "erf", &[&x], 4, ProbeLaunch::row(4));
         report_close(
             "erf",
             &e,
@@ -171,31 +160,13 @@ fn main() {
     if fixtures.staged("reduce") {
         // reduce_last sum over cols=4, 2 rows.
         let xr: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
-        let r = run(
-            &ctx,
-            &dir,
-            "reduce",
-            "reduce",
-            &[&xr],
-            2,
-            [64, 1, 1],
-            [2, 1, 1],
-        );
+        let r = run(&probe, "reduce", &[&xr], 2, ProbeLaunch::row(2));
         report("reduce", &r, &[10.0, 100.0], &mut failures);
     }
     // broadcast [3] -> [2,3]
     if fixtures.staged("bcast") {
         let bias: Vec<f32> = vec![10.0, 20.0, 30.0];
-        let b = run(
-            &ctx,
-            &dir,
-            "bcast",
-            "bcast",
-            &[&bias],
-            6,
-            [64, 1, 1],
-            [6, 1, 1],
-        );
+        let b = run(&probe, "bcast", &[&bias], 6, ProbeLaunch::row(6));
         report(
             "bcast",
             &b,
@@ -209,14 +180,11 @@ fn main() {
         let data: Vec<f32> = (0..8).map(|i| i as f32).collect();
         let index: Vec<i32> = vec![3, 1];
         let g = run_inputs(
-            &ctx,
-            &dir,
-            "gather",
+            &probe,
             "gather",
             &[Input::F32(&data), Input::I32(&index)],
             4,
-            [64, 1, 1],
-            [4, 1, 1],
+            ProbeLaunch::row(4),
         );
         report("gather", &g, &[6.0, 7.0, 2.0, 3.0], &mut failures);
     }
@@ -226,14 +194,11 @@ fn main() {
         let operand: Vec<f32> = (0..24).map(|i| i as f32).collect();
         let update: Vec<f32> = vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0];
         let dus = run(
-            &ctx,
-            &dir,
-            "dus",
+            &probe,
             "dus",
             &[&operand, &update],
             24,
-            [64, 1, 1],
-            [24, 1, 1],
+            ProbeLaunch::row(24),
         );
         let mut want_dus: Vec<f32> = (0..24).map(|i| i as f32).collect();
         want_dus[6..9].copy_from_slice(&[100.0, 200.0, 300.0]);
@@ -254,17 +219,27 @@ fn main() {
         let mask: Vec<f32> = (0..cap)
             .map(|t| if t <= 3 { 0.0 } else { -1.0e9 })
             .collect();
+        let launch = ProbeLaunch {
+            block: [lanes as u32, 1, 1],
+            threads: [((hq / n_rep) * lanes) as u32, 1, 1],
+        };
         let got = run(
-            &ctx,
-            &dir,
-            "attention_decode",
+            &probe,
             "attention_decode",
             &[&q, &k, &v, &mask],
             hq * d,
-            [lanes as u32, 1, 1],
-            [((hq / n_rep) * lanes) as u32, 1, 1],
+            launch,
         );
-        let want = attention_decode_ref(&q, &k, &v, &mask, hq, n_rep, cap, d, scale);
+        let want = attention_decode_ref(
+            DecodeOperands {
+                q: &q,
+                k: &k,
+                v: &v,
+                mask: &mask,
+            },
+            DecodeDims { hq, n_rep, cap, d },
+            scale,
+        );
         report_close("attention_decode", &got, &want, 1e-4, &mut failures);
     }
 
@@ -286,23 +261,39 @@ enum Input<'a> {
     I32(&'a [i32]),
 }
 
-/// [`run_inputs`] over all-F32 inputs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a one-shot CLI probe: the context, kernel entry, host inputs, output length and launch shape are the probe's independent knobs, one call per case"
-)]
-fn run(
-    ctx: &PtxContext,
-    dir: &str,
-    label: &str,
-    entry: &str,
-    inputs: &[&[f32]],
-    out_len: usize,
+/// Where the probes run: the context and the directory the staged kernels are in.
+struct Probe<'a> {
+    ctx: &'a PtxContext,
+    dir: &'a str,
+}
+
+/// One probe's launch shape.
+#[derive(Clone, Copy)]
+struct ProbeLaunch {
     block: [u32; 3],
     threads: [u32; 3],
+}
+
+impl ProbeLaunch {
+    /// `threads` threads in one dimension, in blocks of 64.
+    fn row(threads: u32) -> Self {
+        Self {
+            block: [64, 1, 1],
+            threads: [threads, 1, 1],
+        }
+    }
+}
+
+/// [`run_inputs`] over all-F32 inputs.
+fn run(
+    probe: &Probe<'_>,
+    name: &str,
+    inputs: &[&[f32]],
+    out_len: usize,
+    launch: ProbeLaunch,
 ) -> Vec<f32> {
     let inputs: Vec<Input> = inputs.iter().map(|d| Input::F32(d)).collect();
-    run_inputs(ctx, dir, label, entry, &inputs, out_len, block, threads)
+    run_inputs(probe, name, &inputs, out_len, launch)
 }
 
 /// Upload host i32 as a weight buffer through the runtime's production storage-typed allocate-and-write path
@@ -318,24 +309,18 @@ fn upload_i32(ctx: &PtxContext, data: &[i32]) -> Result<PtxBuffer, PtxError> {
     Ok(buffer)
 }
 
-/// Load `<dir>/<label>.ptx`, dispatch `entry` through the PtxContext with read-only `inputs` (uploaded as
-/// their own element kind) and one writable F32 output of `out_len` (allocated), and return the output. `label`
-/// names it for the profiler + the per-kernel device-time line.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a one-shot CLI probe: the context, kernel entry, host inputs, output length and launch shape are the probe's independent knobs, one call per case"
-)]
+/// Load `<dir>/<name>.ptx`, dispatch its entry `name` through the PtxContext with read-only `inputs` (uploaded as
+/// their own element kind) and one writable F32 output of `out_len` (allocated), and return the output.
 fn run_inputs(
-    ctx: &PtxContext,
-    dir: &str,
-    label: &str,
-    entry: &str,
+    probe: &Probe<'_>,
+    name: &str,
     inputs: &[Input],
     out_len: usize,
-    block: [u32; 3],
-    threads: [u32; 3],
+    launch: ProbeLaunch,
 ) -> Vec<f32> {
-    let path = format!("{dir}/{label}.ptx");
+    let Probe { ctx, dir } = *probe;
+    let ProbeLaunch { block, threads } = launch;
+    let path = format!("{dir}/{name}.ptx");
     let ptx = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let in_bufs: Vec<_> = inputs
         .iter()
@@ -356,7 +341,7 @@ fn run_inputs(
         })
         .chain(std::iter::once(ElementKind::F32))
         .collect();
-    let kernel = ptx_kernel(&ptx, entry, &elements);
+    let kernel = ptx_kernel(&ptx, name, &elements);
     ctx.dispatch_dev(
         &kernel,
         block,
@@ -385,22 +370,26 @@ fn det_fill(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
-/// The textbook two-pass decode attention: `softmax(scale * q.k + mask) @ v` per head, GQA `kv = h / n_rep`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a host reference for the probe: q/k/v/mask plus the head, repeat, capacity, width and scale scalars the kernel under test takes, kept positional to mirror it"
-)]
-fn attention_decode_ref(
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    mask: &[f32],
+/// The host operands of the decode-attention reference.
+struct DecodeOperands<'a> {
+    q: &'a [f32],
+    k: &'a [f32],
+    v: &'a [f32],
+    mask: &'a [f32],
+}
+
+/// Its dimensions: query heads, query heads per key/value head, cached keys and head width.
+struct DecodeDims {
     hq: usize,
     n_rep: usize,
     cap: usize,
     d: usize,
-    scale: f32,
-) -> Vec<f32> {
+}
+
+/// The textbook two-pass decode attention: `softmax(scale * q.k + mask) @ v` per head, GQA `kv = h / n_rep`.
+fn attention_decode_ref(operands: DecodeOperands<'_>, dims: DecodeDims, scale: f32) -> Vec<f32> {
+    let DecodeOperands { q, k, v, mask } = operands;
+    let DecodeDims { hq, n_rep, cap, d } = dims;
     let mut out = vec![0.0f32; hq * d];
     for h in 0..hq {
         let kv = h / n_rep;
@@ -589,52 +578,51 @@ impl<'a> Fixtures<'a> {
 
     /// The run's outcome once every fixture was looked for: `Ok` with the summary line, or `Err` with the reason it
     /// is not a pass.
-    fn verdict(&self, failures: u32, required: bool) -> Result<String, String> {
+    fn verdict(&self, failures: u32, required: bool) -> Result<String, NotAPass> {
         let staged = self.staged.get();
         let missing = self.missing.borrow();
+        let dir = || self.dir.to_string();
         if failures > 0 {
-            return Err(format!("{failures} PTX CHECK(S) FAILED"));
+            return Err(NotAPass::Failed { failures });
         }
         if staged == 0 {
-            return Err(format!(
-                "no fixture staged in {}: nothing was checked ({} looked for)",
-                self.dir,
-                missing.len()
-            ));
+            return Err(NotAPass::NothingStaged {
+                dir: dir(),
+                looked_for: missing.len(),
+            });
         }
         let on_disk = self.on_disk();
         let looked_for = self.looked_for.borrow();
-        let unchecked: Vec<&str> = on_disk
+        let unchecked: Vec<String> = on_disk
             .iter()
-            .map(String::as_str)
-            .filter(|label| !looked_for.iter().any(|l| l == label) && !COMPILE_ONLY.contains(label))
+            .filter(|label| {
+                !looked_for.iter().any(|l| l == *label) && !COMPILE_ONLY.contains(&label.as_str())
+            })
+            .cloned()
             .collect();
         if !unchecked.is_empty() {
-            return Err(format!(
-                "staged in {} but neither checked nor listed in COMPILE_ONLY: {}",
-                self.dir,
-                unchecked.join(", ")
-            ));
+            return Err(NotAPass::Unchecked {
+                dir: dir(),
+                labels: unchecked,
+            });
         }
         if required && !missing.is_empty() {
-            return Err(format!(
-                "POOT_REQUIRE_PTX=1 and {} fixture(s) not staged in {}: {}",
-                missing.len(),
-                self.dir,
-                missing.join(", ")
-            ));
+            return Err(NotAPass::RequiredMissing {
+                dir: dir(),
+                labels: missing.clone(),
+            });
         }
-        let stale: Vec<&str> = COMPILE_ONLY
+        let stale: Vec<String> = COMPILE_ONLY
             .iter()
             .copied()
             .filter(|label| !on_disk.iter().any(|l| l == label))
+            .map(str::to_string)
             .collect();
         if required && !stale.is_empty() {
-            return Err(format!(
-                "POOT_REQUIRE_PTX=1 and COMPILE_ONLY lists fixture(s) nothing staged in {}: {}",
-                self.dir,
-                stale.join(", ")
-            ));
+            return Err(NotAPass::StaleCompileOnly {
+                dir: dir(),
+                labels: stale,
+            });
         }
         Ok(format!(
             "ALL PTX CHECKS PASSED ({staged} fixtures run, {} skipped)",
@@ -643,9 +631,34 @@ impl<'a> Fixtures<'a> {
     }
 }
 
+/// Why a run that looked for every fixture is not a pass.
+#[derive(Debug, thiserror::Error)]
+enum NotAPass {
+    #[error("{failures} PTX CHECK(S) FAILED")]
+    Failed { failures: u32 },
+    #[error("no fixture staged in {dir}: nothing was checked ({looked_for} looked for)")]
+    NothingStaged { dir: String, looked_for: usize },
+    #[error(
+        "staged in {dir} but neither checked nor listed in COMPILE_ONLY: {}",
+        .labels.join(", ")
+    )]
+    Unchecked { dir: String, labels: Vec<String> },
+    #[error(
+        "POOT_REQUIRE_PTX=1 and {} fixture(s) not staged in {dir}: {}",
+        .labels.len(),
+        .labels.join(", ")
+    )]
+    RequiredMissing { dir: String, labels: Vec<String> },
+    #[error(
+        "POOT_REQUIRE_PTX=1 and COMPILE_ONLY lists fixture(s) nothing staged in {dir}: {}",
+        .labels.join(", ")
+    )]
+    StaleCompileOnly { dir: String, labels: Vec<String> },
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Fixtures;
+    use super::{Fixtures, NotAPass};
 
     fn stage(name: &str, files: &[&str]) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("ptx-check-{name}-{}", std::process::id()));
@@ -683,7 +696,7 @@ mod tests {
         assert!(!fixtures.staged("add"));
         for required in [false, true] {
             let error = fixtures.verdict(0, required).unwrap_err();
-            assert!(error.contains("no fixture staged"), "{error}");
+            assert!(matches!(error, NotAPass::NothingStaged { .. }), "{error}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -703,7 +716,7 @@ mod tests {
         );
         let error = fixtures.verdict(0, true).unwrap_err();
         assert!(
-            error.contains("POOT_REQUIRE_PTX=1") && error.contains("square"),
+            matches!(&error, NotAPass::RequiredMissing { labels, .. } if labels.contains(&"square".to_string())),
             "{error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -719,7 +732,7 @@ mod tests {
         for required in [false, true] {
             let error = fixtures.verdict(0, required).unwrap_err();
             assert!(
-                error.contains("neither checked nor listed") && error.contains("a_new_kernel"),
+                matches!(&error, NotAPass::Unchecked { labels, .. } if *labels == ["a_new_kernel"]),
                 "{error}"
             );
         }
@@ -742,7 +755,7 @@ mod tests {
         assert!(fixtures.staged("add"));
         let error = fixtures.verdict(0, true).unwrap_err();
         assert!(
-            error.contains("COMPILE_ONLY") && error.contains("wg_sum"),
+            matches!(&error, NotAPass::StaleCompileOnly { labels, .. } if labels.contains(&"wg_sum".to_string())),
             "{error}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -762,7 +775,7 @@ mod tests {
             assert!(fixtures.staged("add"));
             let error = fixtures.verdict(0, true).unwrap_err();
             assert!(
-                error.contains("COMPILE_ONLY") && error.ends_with(left_out),
+                matches!(&error, NotAPass::StaleCompileOnly { labels, .. } if *labels == [*left_out]),
                 "{left_out}: {error}"
             );
             let _ = std::fs::remove_dir_all(&dir);
@@ -781,10 +794,10 @@ mod tests {
         let dir = stage("failed", &["add"]);
         let fixtures = Fixtures::new(dir.to_str().unwrap());
         assert!(fixtures.staged("add"));
-        assert_eq!(
-            fixtures.verdict(2, false).unwrap_err(),
-            "2 PTX CHECK(S) FAILED"
-        );
+        assert!(matches!(
+            fixtures.verdict(2, false),
+            Err(NotAPass::Failed { failures: 2 })
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

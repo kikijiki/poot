@@ -34,6 +34,7 @@ mod emit;
 mod environment;
 mod handle;
 mod kernel;
+mod refusal;
 mod spirv_postprocess;
 mod structurize;
 #[cfg(any(test, feature = "test-support"))]
@@ -53,6 +54,7 @@ pub use handle::{
 };
 pub use kernel::{ArgSchema, CompiledKernel, KernelArgError, KernelCode, check_element_schema};
 use poot_target::AmdArch;
+pub use refusal::{AieCoreGap, EmitRefusal, PlaceAccess, StructurizeError};
 pub use spirv_postprocess::NoContractionError;
 
 /// A codegen backend target.
@@ -218,12 +220,31 @@ pub enum EmitError {
     InvalidBody(#[from] poot_kernel_ir::VerifyError),
     /// The body uses a construct this target's emitter does not implement.
     #[error("unsupported in kernel codegen: {0}")]
-    Unsupported(String),
+    Unsupported(#[source] EmitRefusal),
     /// Control-flow structurization failed: an irreducible CFG, or a fixpoint that blew its block budget.
     /// Its own class rather than `Unsupported`, so a body the pass cannot structure reads as a structurizer
     /// failure and not as an unimplemented feature (card 461).
     #[error("control-flow structurization: {0}")]
-    Structurize(String),
+    Structurize(#[source] StructurizeError),
+    /// A trap terminator reached SPIR-V emission, which has no trap instruction: the pass that rewrites
+    /// every trap into a fault bit left one behind (card 531c). A codegen bug, not a property of the body.
+    #[error(
+        "internal error: a Trap terminator reached SpirvVulkan emission; debranch_traps_for_spirv should \
+         have removed every one (card 531c)"
+    )]
+    UnremovedTrap,
+}
+
+impl From<EmitRefusal> for EmitError {
+    fn from(refusal: EmitRefusal) -> Self {
+        Self::Unsupported(refusal)
+    }
+}
+
+impl From<AieCoreGap> for EmitError {
+    fn from(gap: AieCoreGap) -> Self {
+        Self::Unsupported(EmitRefusal::AieCore(gap))
+    }
 }
 
 /// Why compiling a kernel body to a loadable artifact failed.

@@ -42,16 +42,16 @@ impl AdminKey {
     /// editor or `echo` leaves. An unreadable file, an empty file and a key with any other whitespace
     /// are each an error.
     pub(crate) fn from_file(path: &str) -> std::result::Result<Self, ConfigError> {
-        let raw = std::fs::read_to_string(Path::new(path)).map_err(|source| {
+        let raw = std::fs::read_to_string(Path::new(path)).map_err(|io| {
             ConfigError::KeyFileUnreadable {
                 path: path.into(),
-                source,
+                io,
             }
         })?;
         let key = raw.trim_end_matches(['\n', '\r']);
-        check_key(key).map_err(|source| ConfigError::KeyFile {
+        check_key(key).map_err(|refusal| ConfigError::KeyFile {
             path: path.into(),
-            source: Box::new(source),
+            refusal: Box::new(refusal),
         })?;
         Ok(Self(key.to_string()))
     }

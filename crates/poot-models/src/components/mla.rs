@@ -25,7 +25,7 @@
 use poot_graph_ir::{Builder, Traced, ops};
 use poot_weights::{AttnRole, MlaRole, WeightId, WeightMap, WeightRole};
 
-use super::attention::{carried_cache, first_writes};
+use super::attention::{CacheDims, carried_cache, first_writes};
 use super::linear::{Weight, WeightError, linear};
 use super::norm::{NormParams, norm};
 use super::rope::{RopeParams, apply_rope, rope_rows};
@@ -57,27 +57,42 @@ pub struct MlaParams {
     kv: KvForm,
 }
 
+/// The dimensions of an [`MlaParams`] layer: `heads` heads of `nope + rope_dim` query/key width and `v_dim` value
+/// width over a `kv_rank`-wide latent; the query is low-rank when `q_rank` is set.
+#[derive(Clone, Copy, Debug)]
+pub struct MlaDims {
+    /// The attention head count.
+    pub heads: usize,
+    /// The width of the cached latent.
+    pub kv_rank: usize,
+    /// The width of the low-rank query, if the query is low-rank.
+    pub q_rank: Option<usize>,
+    /// The query/key channels that are not rotated.
+    pub nope: usize,
+    /// The rotated query/key channels.
+    pub rope_dim: usize,
+    /// The per-head value width.
+    pub v_dim: usize,
+}
+
 impl MlaParams {
-    /// `heads` heads of `nope + rope_dim` query/key width and `v_dim` value width over a
-    /// `kv_rank`-wide latent; the query is low-rank when `q_rank` is set. `rope` is the rotation of
-    /// the rotated slice (its width is `rope_dim`) and `scale` the score scale (the family's: it
-    /// carries YaRN's softmax correction).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the constructor takes each dimension and sub-module of its checkpoint config separately; a config record would only move the same fields into a struct built at the one call site"
-    )]
+    /// A layer of `dims`. `rope` is the rotation of the rotated slice (its width is `dims.rope_dim`) and `scale`
+    /// the score scale (the family's: it carries YaRN's softmax correction).
     pub fn new(
-        heads: usize,
-        kv_rank: usize,
-        q_rank: Option<usize>,
-        nope: usize,
-        rope_dim: usize,
-        v_dim: usize,
+        dims: MlaDims,
         norm: NormParams,
         rope: RopeParams,
         scale: f32,
         kv: KvForm,
     ) -> Result<Self, ParamError> {
+        let MlaDims {
+            heads,
+            kv_rank,
+            q_rank,
+            nope,
+            rope_dim,
+            v_dim,
+        } = dims;
         for (field, value) in [
             ("num_attention_heads", heads),
             ("kv_lora_rank", kv_rank),
@@ -259,8 +274,16 @@ pub fn mla(
     let k_pe_new = apply_rope(b, k_pe_new, &rope)?;
 
     let write_at = first_writes(b, step)?;
-    let c = carried_cache(b, step, &write_at, layer, "c", c_new, 1, rank)?;
-    let k_pe = carried_cache(b, step, &write_at, layer, "rope", k_pe_new, 1, rd)?;
+    let latent_dims = CacheDims {
+        kv_heads: 1,
+        head_dim: rank,
+    };
+    let c = carried_cache(b, step, &write_at, layer, "c", c_new, latent_dims)?;
+    let rope_cache_dims = CacheDims {
+        kv_heads: 1,
+        head_dim: rd,
+    };
+    let k_pe = carried_cache(b, step, &write_at, layer, "rope", k_pe_new, rope_cache_dims)?;
 
     // Every head's keys and values from the whole cached latent.
     let (k_nope, v) = match &w.kv_up {
@@ -328,12 +351,14 @@ mod tests {
             .unwrap()
             .interleaved();
         MlaParams::new(
-            HEADS,
-            RANK,
-            q_rank,
-            NOPE,
-            ROPE,
-            V,
+            MlaDims {
+                heads: HEADS,
+                kv_rank: RANK,
+                q_rank,
+                nope: NOPE,
+                rope_dim: ROPE,
+                v_dim: V,
+            },
             NormParams::new(EPS).unwrap(),
             rope,
             SCALE,
@@ -597,18 +622,15 @@ mod tests {
         let rope = RopeParams::new(ROPE, THETA, &RopeFlavor::Plain).unwrap();
         let norm = NormParams::new(EPS).unwrap();
         let new = |heads, rope_dim, scale| {
-            MlaParams::new(
+            let dims = MlaDims {
                 heads,
-                RANK,
-                None,
-                NOPE,
+                kv_rank: RANK,
+                q_rank: None,
+                nope: NOPE,
                 rope_dim,
-                V,
-                norm,
-                rope,
-                scale,
-                KvForm::Fused,
-            )
+                v_dim: V,
+            };
+            MlaParams::new(dims, norm, rope, scale, KvForm::Fused)
         };
         assert_eq!(
             new(0, ROPE, 1.0),

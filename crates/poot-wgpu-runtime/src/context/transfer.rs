@@ -1,5 +1,5 @@
 use crate::pipeline::next_buffer_id;
-use crate::{WgpuBuffer, WgpuContext, WgpuError};
+use crate::{DeviceLoss, WgpuBuffer, WgpuContext, WgpuError};
 use poot_runtime_common::checked_byte_range;
 use poot_target::BufferStorage;
 #[cfg(any(test, feature = "test-support"))]
@@ -44,13 +44,13 @@ impl Default for WgpuContextOptions {
 #[derive(Default)]
 pub(crate) struct DeviceHealth {
     poisoned: std::sync::atomic::AtomicBool,
-    lost: std::sync::OnceLock<String>,
+    lost: std::sync::OnceLock<DeviceLoss>,
 }
 
 impl DeviceHealth {
-    /// The device is gone for `reason`; the first reason is kept.
-    pub(crate) fn lose(&self, reason: String) {
-        let _ = self.lost.set(reason);
+    /// The device is gone; the first loss is kept.
+    pub(crate) fn lose(&self, loss: DeviceLoss) {
+        let _ = self.lost.set(loss);
         self.poison();
     }
 
@@ -70,9 +70,7 @@ impl DeviceHealth {
     /// The typed error for a device wgpu reported lost, if it did.
     pub(crate) fn check_not_lost(&self) -> Result<(), WgpuError> {
         match self.lost.get() {
-            Some(reason) => Err(WgpuError::DeviceLost {
-                reason: reason.clone(),
-            }),
+            Some(loss) => Err(WgpuError::DeviceLost(loss.clone())),
             None => Ok(()),
         }
     }

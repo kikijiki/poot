@@ -1,5 +1,6 @@
 use crate::helpers::{
-    Alloc, copy, elem, emit_lds_tree_blocks, guard, ld, lds_tree_block_count, local, slice_f32,
+    Alloc, LdsTree, TreeBlocks, copy, elem, emit_lds_tree_blocks, guard, ld, lds_tree_block_count,
+    local, slice_f32,
 };
 use poot_kernel_ir::{
     BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Operand, Place, Rvalue, Statement,
@@ -206,7 +207,15 @@ pub fn attn_scores_v_gemv_lds(name: &str, cap: usize, d: usize, w: usize, x_grou
         },
     };
     let mut blocks = vec![bb0, bb1, bb2, bb3, bb4, bb5];
-    emit_lds_tree_blocks(&mut al, &mut blocks, lane, w, round_start, final_branch);
+    emit_lds_tree_blocks(
+        &mut al,
+        &mut blocks,
+        LdsTree { lane, width: w },
+        TreeBlocks {
+            round_start,
+            final_branch,
+        },
+    );
     // final_branch: if lane != 0 -> early return, else store (lane 0 only; LDS[0] now holds the full sum).
     blocks.push(BasicBlock {
         statements: vec![Statement::Assign(

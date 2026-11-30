@@ -16,9 +16,9 @@ use super::source::Source;
 use crate::KernelGenError;
 use crate::PackedRows;
 use crate::contraction::{
-    BoundEpilogue, Epilogue, GemvActivation, GemvBodyCost, GemvLaunch, GemvRows, LoadDepth, Phased,
-    RunAt, Schedule, StagedWeight, TiledBody, TiledExtents, TiledLaunch, TiledWeight, gemv_body,
-    tiled_body,
+    BoundEpilogue, Epilogue, GemvActivation, GemvBodyCost, GemvLaunch, GemvParams, GemvRows,
+    LoadDepth, Phased, RunAt, Schedule, StagedWeight, TiledBody, TiledExtents, TiledLaunch,
+    TiledWeight, gemv_body, tiled_body,
 };
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLayout, elem, guard, ld, local, slice_dtype, slice_f32};
@@ -455,9 +455,13 @@ fn contraction_gemv(
     };
     let mut body = gemv_body(
         name,
-        al,
-        lead + 2 + leaf_count as u32,
-        [activation, metadata, out],
+        GemvParams {
+            al,
+            count: lead + 2 + leaf_count as u32,
+            activation,
+            metadata,
+            out,
+        },
         launch,
         conversions,
         epilogue.map(|epilogue| BoundEpilogue {
@@ -609,9 +613,13 @@ fn contraction_gemv_planar(
     };
     Ok(gemv_body(
         name,
-        al,
-        lead + 1 + (n + leaf_count) as u32,
-        [activation, metadata, out],
+        GemvParams {
+            al,
+            count: lead + 1 + (n + leaf_count) as u32,
+            activation,
+            metadata,
+            out,
+        },
         launch,
         conversions,
         epilogue.map(|epilogue| BoundEpilogue {

@@ -1,11 +1,16 @@
 //! Result-type inference: the one typing rule of each op.
 
+// A typing rule reports a bad graph as a [`ShapeError`], never by panicking.
+#![deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+use std::ops::Range;
+
 use super::{
     ContractionHead, ContractionRows, DType, DTypeClass, DTypeClassExt, ElementwiseBinOp,
-    ElementwiseUnOp, ExpertGrouping, FusedOp, FusedOperand, FusedRegion, FusedStep, LocalId,
-    NonZeroU32, OpClass, OpKind, OperandPrecision, Operands, PackedWeight, RowStep, SampleRule,
-    ScanAttrs, ShapeError, TensorType, broadcast_shapes, infer_attention, infer_block_top_k,
-    infer_selected_attention, infer_stable_rank, reject_i32_region,
+    ElementwiseUnOp, ExpertGrouping, ExpertRows, FusedOp, FusedOperand, FusedRegion, FusedStep,
+    LocalId, NonZeroU32, OpClass, OpKind, OperandPrecision, Operands, PackedWeight, RowStep,
+    SampleRule, ScanAttrs, ShapeError, TensorType, broadcast_shapes, infer_attention,
+    infer_block_top_k, infer_selected_attention, infer_stable_rank, reject_i32_region,
 };
 
 /// Card 529 (R466-011): reject a `DTypeClass::StorageOnly` or `DTypeClass::Packed` operand of an
@@ -107,792 +112,51 @@ pub(super) fn matmul_operand_dtypes_allowed(a: DType, b: DType) -> bool {
 impl OpKind {
     /// Infer the output type from the operand types. Pure, host-only, no data. The single source of
     /// truth for every eqn's result shape/dtype.
-    #[deny(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
     pub fn infer<'a>(&self, operands: impl Into<Operands<'a>>) -> Result<TensorType, ShapeError> {
         let operands = operands.into();
         let ins = operands.types();
         match self {
-            OpKind::Unary(op) => {
-                arity(ins, 1)?;
-                reject_non_arithmetic("Unary", ins[0].dtype)?;
-                if ins[0].dtype == DType::I32 {
-                    if *op != ElementwiseUnOp::Not {
-                        return Err(ShapeError::DtypeOp {
-                            op: "Unary",
-                            dtype: DType::I32,
-                        });
-                    }
-                    return Ok(ins[0].clone());
-                }
-                if *op == ElementwiseUnOp::Not {
-                    return Err(ShapeError::DtypeOp {
-                        op: "Unary(Not)",
-                        dtype: ins[0].dtype,
-                    });
-                }
-                Ok(ins[0].clone())
-            }
-            OpKind::Binary(op) => {
-                arity(ins, 2)?;
-                reject_non_arithmetic("Binary", ins[0].dtype)?;
-                reject_non_arithmetic("Binary", ins[1].dtype)?;
-                // A literal right operand is the baked immediate of `Builder::binary_scalar`: a float tensor
-                // takes either form (the immediate converts), an I32 tensor only an I32 immediate. A value must
-                // have the left operand's dtype exactly, rank 0 or not.
-                let agrees = if operands.is_literal(1) {
-                    ins[0].dtype != DType::I32 || ins[1].dtype == DType::I32
-                } else {
-                    ins[0].dtype == ins[1].dtype
-                };
-                if !agrees {
-                    return Err(ShapeError::Dtype {
-                        a: ins[0].clone(),
-                        b: ins[1].clone(),
-                    });
-                }
-                if ins[0].dtype == DType::I32 {
-                    if *op == ElementwiseBinOp::Div {
-                        return Err(ShapeError::DtypeOp {
-                            op: "Binary(Div)",
-                            dtype: DType::I32,
-                        });
-                    }
-                } else {
-                    if matches!(
-                        op,
-                        ElementwiseBinOp::GeU
-                            | ElementwiseBinOp::RemU
-                            | ElementwiseBinOp::And
-                            | ElementwiseBinOp::Or
-                            | ElementwiseBinOp::Xor
-                            | ElementwiseBinOp::Shl
-                            | ElementwiseBinOp::Shr
-                    ) {
-                        return Err(ShapeError::DtypeOp {
-                            op: match op {
-                                ElementwiseBinOp::GeU => "Binary(GeU)",
-                                ElementwiseBinOp::RemU => "Binary(RemU)",
-                                ElementwiseBinOp::And => "Binary(And)",
-                                ElementwiseBinOp::Or => "Binary(Or)",
-                                ElementwiseBinOp::Xor => "Binary(Xor)",
-                                ElementwiseBinOp::Shl => "Binary(Shl)",
-                                ElementwiseBinOp::Shr => "Binary(Shr)",
-                                _ => "Binary",
-                            },
-                            dtype: ins[0].dtype,
-                        });
-                    }
-                }
-                let shape = broadcast_shapes(&ins[0].shape, &ins[1].shape).ok_or_else(|| {
-                    ShapeError::Broadcast {
-                        a: ins[0].shape.clone(),
-                        b: ins[1].shape.clone(),
-                    }
-                })?;
-                // dtype follows the first operand (the tensor); scalar literals adopt it.
-                Ok(TensorType::new(shape, ins[0].dtype))
-            }
-            OpKind::Select => {
-                arity(ins, 3)?;
-                // The condition is an I32 word (nonzero picks `if_true`); the branches share one
-                // arithmetic or I32 dtype, and the result is that dtype.
-                if ins[0].dtype != DType::I32 {
-                    return Err(ShapeError::DtypeOp {
-                        op: "Select",
-                        dtype: ins[0].dtype,
-                    });
-                }
-                for branch in &ins[1..] {
-                    if !matches!(
-                        branch.dtype.class(),
-                        DTypeClass::Arithmetic | DTypeClass::Index
-                    ) {
-                        return Err(ShapeError::DtypeOp {
-                            op: "Select",
-                            dtype: branch.dtype,
-                        });
-                    }
-                }
-                if ins[1].dtype != ins[2].dtype {
-                    return Err(ShapeError::Dtype {
-                        a: ins[1].clone(),
-                        b: ins[2].clone(),
-                    });
-                }
-                let ab = broadcast_shapes(&ins[1].shape, &ins[2].shape).ok_or_else(|| {
-                    ShapeError::Broadcast {
-                        a: ins[1].shape.clone(),
-                        b: ins[2].shape.clone(),
-                    }
-                })?;
-                let shape =
-                    broadcast_shapes(&ins[0].shape, &ab).ok_or_else(|| ShapeError::Broadcast {
-                        a: ins[0].shape.clone(),
-                        b: ab,
-                    })?;
-                Ok(TensorType::new(shape, ins[1].dtype))
-            }
-            OpKind::Reduce { axis, keepdim, .. } => {
-                arity(ins, 1)?;
-                // Reduce is strictly arithmetic (unlike Unary/Binary, it has no exact-integer form), so
-                // DTypeClass::Index (I32) is rejected here too, not just StorageOnly/Packed (R466-011).
-                if ins[0].dtype.class() != DTypeClass::Arithmetic {
-                    return Err(ShapeError::DtypeOp {
-                        op: "Reduce",
-                        dtype: ins[0].dtype,
-                    });
-                }
-                let mut shape = ins[0].shape.clone();
-                check_axis(*axis, shape.len())?;
-                if *keepdim {
-                    shape[*axis] = 1;
-                } else {
-                    shape.remove(*axis);
-                }
-                Ok(TensorType::new(shape, ins[0].dtype))
-            }
-            OpKind::Broadcast { shape } => {
-                arity(ins, 1)?;
-                // `broadcast_shapes` is symmetric, but this op is directional: the source may only expand to the requested
-                // target. Some compatible joint shape would also accept rank or non-unit extent shrinking when that joint
-                // shape is larger than `shape`.
-                let joint = broadcast_shapes(&ins[0].shape, shape).ok_or_else(|| {
-                    ShapeError::Broadcast {
-                        a: ins[0].shape.clone(),
-                        b: shape.clone(),
-                    }
-                })?;
-                if joint != *shape {
-                    return Err(ShapeError::Broadcast {
-                        a: ins[0].shape.clone(),
-                        b: shape.clone(),
-                    });
-                }
-                Ok(TensorType::new(shape.clone(), ins[0].dtype))
-            }
-            OpKind::Cast { to } => {
-                arity(ins, 1)?;
-                let from = ins[0].dtype;
-                if !cast_admitted(from, *to) {
-                    return Err(ShapeError::CastUnsupported { from, to: *to });
-                }
-                // same shape, new dtype.
-                Ok(TensorType::new(ins[0].shape.clone(), *to))
-            }
-            OpKind::Reshape { shape } => {
-                arity(ins, 1)?;
-                let checked_numel = |shape: &[usize]| {
-                    shape
-                        .iter()
-                        .try_fold(1usize, |count, &extent| count.checked_mul(extent))
-                        .ok_or_else(|| ShapeError::ReshapeElementCountOverflow {
-                            shape: shape.to_vec(),
-                        })
-                };
-                let from_numel = checked_numel(&ins[0].shape)?;
-                let to_numel = checked_numel(shape)?;
-                if to_numel != from_numel {
-                    return Err(ShapeError::Reshape {
-                        from: ins[0].shape.clone(),
-                        to: shape.clone(),
-                        from_numel,
-                        to_numel,
-                    });
-                }
-                Ok(TensorType::new(shape.clone(), ins[0].dtype))
-            }
-            OpKind::Transpose { perm } => {
-                arity(ins, 1)?;
-                let rank = ins[0].rank();
-                // `perm` must be a permutation of `0..rank`: correct length, every entry in range, no duplicates. infer is a
-                // validator: an out-of-range perm must return ShapeError::Perm, never panic on `ins[0].shape[p]`, and a
-                // duplicate like `[0, 0]` must not silently drop an axis.
-                let is_permutation = perm.len() == rank && {
-                    let mut seen = vec![false; rank];
-                    perm.iter()
-                        .all(|&p| p < rank && !std::mem::replace(&mut seen[p], true))
-                };
-                if !is_permutation {
-                    return Err(ShapeError::Perm {
-                        perm: perm.clone(),
-                        rank,
-                    });
-                }
-                let shape = perm.iter().map(|&p| ins[0].shape[p]).collect::<Vec<_>>();
-                Ok(TensorType::new(shape, ins[0].dtype))
-            }
-            OpKind::Slice { axis, start, end } => {
-                arity(ins, 1)?;
-                check_axis(*axis, ins[0].rank())?;
-                let len = ins[0].shape[*axis];
-                if start > end || *end > len {
-                    return Err(ShapeError::Slice {
-                        start: *start,
-                        end: *end,
-                        len,
-                    });
-                }
-                let mut shape = ins[0].shape.clone();
-                shape[*axis] = end - start;
-                Ok(TensorType::new(shape, ins[0].dtype))
-            }
-            OpKind::Concat { axis } => {
-                if ins.is_empty() {
-                    return Err(ShapeError::Arity {
-                        expected: 1,
-                        got: 0,
-                    });
-                }
-                let rank = ins[0].rank();
-                check_axis(*axis, rank)?;
-                let mut shape = ins[0].shape.clone();
-                let mut total = 0;
-                for t in ins {
-                    check_same_dtype(&ins[0], t)?;
-                    // Every operand must share ins[0]'s rank: otherwise the zip dim-check below ignores the extra dims of a
-                    // longer operand, and `t.shape[*axis]` panics when a shorter operand has rank <= axis.
-                    if t.rank() != rank {
-                        return Err(ShapeError::OperandRank {
-                            op: "Concat",
-                            operand: "input",
-                            expected: rank,
-                            actual: t.rank(),
-                        });
-                    }
-                    for (d, (&a, &b)) in t.shape.iter().zip(shape.iter()).enumerate() {
-                        if d != *axis && a != b {
-                            return Err(ShapeError::Concat { dim: d, a, b });
-                        }
-                    }
-                    total += t.shape[*axis];
-                }
-                shape[*axis] = total;
-                Ok(TensorType::new(shape, ins[0].dtype))
-            }
-            OpKind::Iota { len, dtype } => {
-                // Nullary: a compile-time-computed range, shape [len]. `fold_iota` replaces every
-                // Iota with a computed graph constant before planning.
-                arity(ins, 0)?;
-                crate::graph::ComputedConst::check_iota(*len, *dtype)?;
-                Ok(TensorType::new(vec![*len], *dtype))
-            }
-            OpKind::Gather { axis } => {
-                arity(ins, 2)?;
-                let (data, index) = (&ins[0], &ins[1]);
-                check_index_dtype("Gather", index.dtype)?;
-                check_axis(*axis, data.rank())?;
-                // out = data.shape[..axis] ++ index.shape ++ data.shape[axis+1..]. A scalar index (shape []) drops the axis
-                // (embedding/RoPE-row lookup); a vector index [L] replaces the axis with L (e.g. a whole prompt's embeddings).
-                let mut shape = data.shape[..*axis].to_vec();
-                shape.extend_from_slice(&index.shape);
-                shape.extend_from_slice(&data.shape[*axis + 1..]);
-                Ok(TensorType::new(shape, data.dtype))
-            }
-            OpKind::ArgTopK { k } => {
-                // rank [..,E] -> [..,k]: same leading dims, last axis replaced by k. The ids are I32, the index dtype
-                // `IndexedMatMul` and the other index consumers read.
-                arity(ins, 1)?;
-                // The input is the rank, a count computed by arithmetic, never a storage dtype or an index.
-                if ins[0].dtype.class() != DTypeClass::Arithmetic {
-                    return Err(ShapeError::DtypeOp {
-                        op: "ArgTopK",
-                        dtype: ins[0].dtype,
-                    });
-                }
-                let mut shape = ins[0].shape.clone();
-                let extent = last_axis_mut(&mut shape, "ArgTopK", "input")?;
-                if *k > *extent {
-                    return Err(ShapeError::TopK {
-                        k: *k,
-                        extent: *extent,
-                    });
-                }
-                *extent = *k;
-                Ok(TensorType::new(shape, DType::I32))
-            }
-            OpKind::ExpertGroup { experts, block } => {
-                arity(ins, 1)?;
-                check_index_dtype("ExpertGroup", ins[0].dtype)?;
-                if ins[0].rank() != 1 || *experts == 0 || *block == 0 {
-                    return Err(ShapeError::ExpertGroup {
-                        experts: *experts,
-                        block: *block,
-                        ids: ins[0].shape.clone(),
-                    });
-                }
-                let grouping = ExpertGrouping {
-                    rows: ins[0].shape[0],
+            OpKind::Unary(op) => infer_unary(ins, op),
+            OpKind::Binary(op) => infer_binary(operands, op),
+            OpKind::Select => infer_select(ins),
+            OpKind::Reduce { axis, keepdim, .. } => infer_reduce(ins, axis, keepdim),
+            OpKind::Broadcast { shape } => infer_broadcast(ins, shape),
+            OpKind::Cast { to } => infer_cast(ins, to),
+            OpKind::Reshape { shape } => infer_reshape(ins, shape),
+            OpKind::Transpose { perm } => infer_transpose(ins, perm),
+            OpKind::Slice { axis, start, end } => infer_slice(ins, axis, *start..*end),
+            OpKind::Concat { axis } => infer_concat(ins, axis),
+            OpKind::Iota { len, dtype } => infer_iota(ins, len, dtype),
+            OpKind::Gather { axis } => infer_gather(ins, axis),
+            OpKind::ArgTopK { k } => infer_arg_top_k(ins, k),
+            OpKind::ExpertGroup { experts, block } => infer_expert_group(
+                ins,
+                &ExpertGroupAttrs {
                     experts: *experts,
                     block: *block,
-                };
-                Ok(TensorType::new(vec![grouping.len()], DType::I32))
-            }
-            OpKind::ScatterUpdate => {
-                // base[POOL,..rest], src[N,..rest], slots[N] -> base's type. Source row t is written to
-                // pool slot slots[t]; every other pool row passes through from base.
-                arity(ins, 3)?;
-                let (base, src, slots) = (&ins[0], &ins[1], &ins[2]);
-                check_index_dtype("ScatterUpdate", slots.dtype)?;
-                stores_as(base, src)?;
-                let Some((_, rest)) = base.shape.split_first() else {
-                    return Err(ShapeError::RankTooLow {
-                        op: "ScatterUpdate",
-                        operand: "base",
-                        min: 1,
-                        actual: 0,
-                    });
-                };
-                if src.rank() != base.rank() {
-                    return Err(ShapeError::OperandRank {
-                        op: "ScatterUpdate",
-                        operand: "src",
-                        expected: base.rank(),
-                        actual: src.rank(),
-                    });
-                }
-                let &[slots_len] = slots.shape.as_slice() else {
-                    return Err(ShapeError::OperandRank {
-                        op: "ScatterUpdate",
-                        operand: "slots",
-                        expected: 1,
-                        actual: slots.rank(),
-                    });
-                };
-                for (dim, (&expected, &actual)) in
-                    rest.iter().zip(src.shape.iter().skip(1)).enumerate()
-                {
-                    if expected != actual {
-                        return Err(ShapeError::OperandDim {
-                            op: "ScatterUpdate",
-                            operand: "src",
-                            dim: dim + 1,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
-                if slots_len != src.shape[0] {
-                    return Err(ShapeError::OperandDim {
-                        op: "ScatterUpdate",
-                        operand: "slots",
-                        dim: 0,
-                        expected: src.shape[0],
-                        actual: slots_len,
-                    });
-                }
-                Ok(base.clone())
-            }
-            OpKind::MatMul { .. } => {
-                arity(ins, 2)?;
-                let (a, b) = (&ins[0], &ins[1]);
-                reject_non_arithmetic("MatMul", a.dtype)?;
-                reject_non_arithmetic("MatMul", b.dtype)?;
-                if !matmul_operand_dtypes_allowed(a.dtype, b.dtype) {
-                    return Err(ShapeError::MatMulOperandDtype {
-                        a: a.dtype,
-                        b: b.dtype,
-                    });
-                }
-                if a.rank() < 2 || b.rank() < 2 {
-                    return Err(ShapeError::MatMulRank {
-                        a: a.shape.clone(),
-                        b: b.shape.clone(),
-                    });
-                }
-                let (ra, rb) = (a.rank(), b.rank());
-                let (m, k) = (a.shape[ra - 2], a.shape[ra - 1]);
-                let (k2, n) = (b.shape[rb - 2], b.shape[rb - 1]);
-                if k != k2 {
-                    return Err(ShapeError::MatMulContract {
-                        a: a.shape.clone(),
-                        b: b.shape.clone(),
-                    });
-                }
-                let batch =
-                    broadcast_shapes(&a.shape[..ra - 2], &b.shape[..rb - 2]).ok_or_else(|| {
-                        ShapeError::Broadcast {
-                            a: a.shape[..ra - 2].to_vec(),
-                            b: b.shape[..rb - 2].to_vec(),
-                        }
-                    })?;
-                let mut shape = batch;
-                shape.push(m);
-                shape.push(n);
-                Ok(TensorType::new(shape, a.dtype))
-            }
-            OpKind::PackedDequant { descriptor } => {
-                let roles = descriptor.sources();
-                arity(ins, roles.len())?;
-                for (input, role) in ins.iter().zip(roles.iter().copied()) {
-                    let expected = Box::new(TensorType::new(
-                        descriptor.source_shape(role).to_vec(),
-                        DType::I8,
-                    ));
-                    if input.dtype != DType::I8 {
-                        return Err(ShapeError::PackedDequantOperand {
-                            role,
-                            field: "dtype",
-                            expected,
-                            actual: Box::new(input.clone()),
-                        });
-                    }
-                    if input.shape != expected.shape {
-                        return Err(ShapeError::PackedDequantOperand {
-                            role,
-                            field: "shape",
-                            expected,
-                            actual: Box::new(input.clone()),
-                        });
-                    }
-                }
-                Ok(TensorType::f32(descriptor.shape().to_vec()))
-            }
+                },
+            ),
+            OpKind::ScatterUpdate => infer_scatter_update(ins),
+            OpKind::MatMul { .. } => infer_matmul(ins),
+            OpKind::PackedDequant { descriptor } => infer_packed_dequant(ins, descriptor),
             OpKind::PackedContraction {
                 descriptor, rows, ..
-            } => {
-                let lead = rows.leading_operands();
-                arity(ins, lead + descriptor.sources().len())?;
-                let carriers = &ins[lead..];
-                match rows {
-                    ContractionRows::Blocks(_) => {
-                        OpKind::PackedDequant {
-                            descriptor: *descriptor,
-                        }
-                        .infer(carriers)?;
-                    }
-                    ContractionRows::Indexed { experts, .. } => {
-                        check_packed_stack(*descriptor, *experts, carriers)?;
-                    }
-                }
-                let activation = &ins[0];
-                if activation.dtype != DType::F32 {
-                    return Err(ShapeError::PackedContractionDtype {
-                        operand: "activation",
-                        actual: activation.dtype,
-                    });
-                }
-                let [out, k] = descriptor.shape();
-                match *rows {
-                    ContractionRows::Blocks(blocks) => {
-                        if blocks == 0 || out % blocks != 0 {
-                            return Err(ShapeError::PackedContractionBlocks { out, blocks });
-                        }
-                        let block_out = out / blocks;
-                        if blocks == 1 {
-                            let mut shape = activation.shape.clone();
-                            match shape.last_mut() {
-                                Some(last) if activation.rank() >= 2 && *last == k => *last = out,
-                                _ => {
-                                    return Err(ShapeError::PackedContractionActivation {
-                                        expected_k: k,
-                                        actual: activation.clone(),
-                                    });
-                                }
-                            }
-                            Ok(TensorType::f32(shape))
-                        } else {
-                            let shape = activation.shape.as_slice();
-                            if shape.len() != 3 || shape[0] != blocks || shape[2] != k {
-                                return Err(ShapeError::PackedContractionActivation {
-                                    expected_k: k,
-                                    actual: activation.clone(),
-                                });
-                            }
-                            Ok(TensorType::f32(vec![blocks, shape[1], block_out]))
-                        }
-                    }
-                    ContractionRows::Indexed {
-                        experts,
-                        rows: expert_rows,
-                    } => {
-                        let ids = &ins[1];
-                        check_index_dtype("PackedContraction", ids.dtype)?;
-                        let &[rows, activation_k] = activation.shape.as_slice() else {
-                            return Err(ShapeError::PackedContractionActivation {
-                                expected_k: k,
-                                actual: activation.clone(),
-                            });
-                        };
-                        if activation_k != k {
-                            return Err(ShapeError::PackedContractionActivation {
-                                expected_k: k,
-                                actual: activation.clone(),
-                            });
-                        }
-                        let &[ids_len] = ids.shape.as_slice() else {
-                            return Err(ShapeError::OperandRank {
-                                op: "PackedContraction",
-                                operand: "ids",
-                                expected: 1,
-                                actual: ids.rank(),
-                            });
-                        };
-                        let expected = expert_rows.operand_len(rows, experts)?;
-                        if ids_len != expected {
-                            return Err(ShapeError::OperandDim {
-                                op: "PackedContraction",
-                                operand: "ids",
-                                dim: 0,
-                                expected,
-                                actual: ids_len,
-                            });
-                        }
-                        Ok(TensorType::f32(vec![rows, out]))
-                    }
-                }
-            }
-            OpKind::PackedRowGather { descriptor } => {
-                let roles = descriptor.sources().len();
-                arity(ins, roles + 1)?;
-                OpKind::PackedDequant {
-                    descriptor: *descriptor,
-                }
-                .infer(&ins[..roles])?;
-                let ids = &ins[roles];
-                check_index_dtype("PackedRowGather", ids.dtype)?;
-                let mut shape = ids.shape.clone();
-                shape.push(descriptor.shape()[1]);
-                Ok(TensorType::f32(shape))
-            }
+            } => infer_packed_contraction(ins, descriptor, rows),
+            OpKind::PackedRowGather { descriptor } => infer_packed_row_gather(ins, descriptor),
             OpKind::DenseContraction { weight, precision } => {
-                // activation [..,M,K] F32 x weight [N,K] (`weight` dtype) -> [..,M,N] F32. The weight is in checkpoint order,
-                // so its contraction axis is the last one, not the second to last.
-                arity(ins, 2)?;
-                if weight.class() != DTypeClass::Arithmetic {
-                    return Err(ShapeError::DenseContractionWeightDtype { actual: *weight });
-                }
-                let (activation, source) = (&ins[0], &ins[1]);
-                if !admits_activation(*precision, activation.dtype) {
-                    return Err(ShapeError::DenseContractionDtype {
-                        operand: "activation",
-                        actual: activation.dtype,
-                    });
-                }
-                if source.dtype != *weight {
-                    return Err(ShapeError::DenseContractionDtype {
-                        operand: "weight",
-                        actual: source.dtype,
-                    });
-                }
-                if source.rank() != 2 {
-                    return Err(ShapeError::DenseContractionWeightRank {
-                        actual: source.clone(),
-                    });
-                }
-                let &[n, k] = source.shape.as_slice() else {
-                    return Err(ShapeError::DenseContractionWeightRank {
-                        actual: source.clone(),
-                    });
-                };
-                let mut shape = activation.shape.clone();
-                match shape.last_mut() {
-                    Some(last) if activation.rank() >= 2 && *last == k => *last = n,
-                    _ => {
-                        return Err(ShapeError::DenseContractionActivation {
-                            expected_k: k,
-                            actual: activation.clone(),
-                        });
-                    }
-                }
-                Ok(TensorType::f32(shape))
+                infer_dense_contraction(ins, weight, precision)
             }
             OpKind::GroupedDenseContraction {
                 weight,
                 groups,
                 precision,
-            } => {
-                // activation [G, M, K] F32 x weight [G * N, K] (an arithmetic float) -> [G, M, N] F32.
-                arity(ins, 2)?;
-                if weight.class() != DTypeClass::Arithmetic {
-                    return Err(ShapeError::DenseContractionWeightDtype { actual: *weight });
-                }
-                let (activation, source) = (&ins[0], &ins[1]);
-                if !admits_activation(*precision, activation.dtype) {
-                    return Err(ShapeError::DenseContractionDtype {
-                        operand: "activation",
-                        actual: activation.dtype,
-                    });
-                }
-                if source.dtype != *weight {
-                    return Err(ShapeError::DenseContractionDtype {
-                        operand: "weight",
-                        actual: source.dtype,
-                    });
-                }
-                if source.rank() != 2 {
-                    return Err(ShapeError::DenseContractionWeightRank {
-                        actual: source.clone(),
-                    });
-                }
-                let (rows, k) = (source.shape[0], source.shape[1]);
-                if *groups == 0 || rows % groups != 0 {
-                    return Err(ShapeError::GroupedDenseContractionGroups {
-                        groups: *groups,
-                        rows,
-                    });
-                }
-                if activation.rank() != 3
-                    || activation.shape[0] != *groups
-                    || activation.shape[2] != k
-                {
-                    return Err(ShapeError::DenseContractionActivation {
-                        expected_k: k,
-                        actual: activation.clone(),
-                    });
-                }
-                Ok(TensorType::f32(vec![
-                    *groups,
-                    activation.shape[1],
-                    rows / groups,
-                ]))
-            }
-            OpKind::DenseRowGather { source: dtype } => {
-                // table [V, R] (`source` dtype) x index [S..] I32 -> [S.., R] F32. Same row selection as `Gather { axis: 0 }`
-                // with the widening decode folded in, so the output is F32 whatever the table's storage is.
-                arity(ins, 2)?;
-                if dtype.class() != DTypeClass::Arithmetic && *dtype != DType::E4M3FN {
-                    return Err(ShapeError::DenseRowGatherSourceDtype { actual: *dtype });
-                }
-                let (table, index) = (&ins[0], &ins[1]);
-                if table.dtype != *dtype {
-                    return Err(ShapeError::DenseRowGatherDtype {
-                        operand: "table",
-                        actual: table.dtype,
-                    });
-                }
-                if index.dtype != DType::I32 {
-                    return Err(ShapeError::DenseRowGatherDtype {
-                        operand: "index",
-                        actual: index.dtype,
-                    });
-                }
-                if table.rank() != 2 {
-                    return Err(ShapeError::DenseRowGatherTableRank {
-                        actual: table.clone(),
-                    });
-                }
-                let mut shape = index.shape.clone();
-                shape.push(table.shape[1]);
-                Ok(TensorType::f32(shape))
-            }
+            } => infer_grouped_dense_contraction(ins, weight, groups, precision),
+            OpKind::DenseRowGather { source } => infer_dense_row_gather(ins, source),
             OpKind::ContractionEpilogue { head, region } => {
-                // The head's operands, then the region's inputs after local 0 (the head's result). The region
-                // runs over the head's output shape, so the epilogue never reshapes or reduces it.
-                let head_operands = head.operands();
-                arity(ins, head_operands + region.n_inputs.saturating_sub(1))?;
-                if !region.pack.is_empty() || !region.reads_input(LocalId::new(0)) {
-                    return Err(ShapeError::ContractionEpilogueRegion {
-                        packed: !region.pack.is_empty(),
-                    });
-                }
-                let head_ty = head.op().infer(&ins[..head_operands])?;
-                let mut region_ins = vec![head_ty.clone()];
-                region_ins.extend_from_slice(&ins[head_operands..]);
-                let out = region.infer(&region_ins)?;
-                if out.shape != head_ty.shape {
-                    return Err(ShapeError::EpilogueShape {
-                        head: head_ty.shape,
-                        region: out.shape,
-                    });
-                }
-                Ok(out)
+                infer_contraction_epilogue(ins, head, region)
             }
-            OpKind::IndexedMatMul { rows, .. } => {
-                // x[M,K], W[E,K,N], idx[M] -> [M,N]. Each row m contracts x[m] against expert W[idx[m]] (or, grouped,
-                // the expert of its tile: idx is then the ExpertGroup value of the same E and block).
-                arity(ins, 3)?;
-                let (x, w, idx) = (&ins[0], &ins[1], &ins[2]);
-                check_index_dtype("IndexedMatMul", idx.dtype)?;
-                reject_non_arithmetic("IndexedMatMul", x.dtype)?;
-                reject_non_arithmetic("IndexedMatMul", w.dtype)?;
-                if !matmul_operand_dtypes_allowed(x.dtype, w.dtype) {
-                    return Err(ShapeError::MatMulOperandDtype {
-                        a: x.dtype,
-                        b: w.dtype,
-                    });
-                }
-                let rank_error = |operand, expected, actual| ShapeError::OperandRank {
-                    op: "IndexedMatMul",
-                    operand,
-                    expected,
-                    actual,
-                };
-                let &[m, k] = x.shape.as_slice() else {
-                    return Err(rank_error("x", 2, x.rank()));
-                };
-                let &[experts, w_k, n] = w.shape.as_slice() else {
-                    return Err(rank_error("w", 3, w.rank()));
-                };
-                let &[idx_len] = idx.shape.as_slice() else {
-                    return Err(rank_error("idx", 1, idx.rank()));
-                };
-                if w_k != k {
-                    return Err(ShapeError::OperandDim {
-                        op: "IndexedMatMul",
-                        operand: "w",
-                        dim: 1,
-                        expected: k,
-                        actual: w_k,
-                    });
-                }
-                let expected = rows.operand_len(m, experts)?;
-                if idx_len != expected {
-                    return Err(ShapeError::OperandDim {
-                        op: "IndexedMatMul",
-                        operand: "idx",
-                        dim: 0,
-                        expected,
-                        actual: idx_len,
-                    });
-                }
-                Ok(TensorType::new(vec![m, n], x.dtype))
-            }
-            OpKind::DynamicUpdateSlice { axis } => {
-                arity(ins, 3)?;
-                let (operand, update, index) = (&ins[0], &ins[1], &ins[2]);
-                check_index_dtype("DynamicUpdateSlice", index.dtype)?;
-                stores_as(operand, update)?;
-                check_axis(*axis, operand.rank())?;
-                if update.rank() != operand.rank() {
-                    return Err(ShapeError::OperandRank {
-                        op: "DynamicUpdateSlice",
-                        operand: "update",
-                        expected: operand.rank(),
-                        actual: update.rank(),
-                    });
-                }
-                if !index.shape.is_empty() {
-                    return Err(ShapeError::OperandRank {
-                        op: "DynamicUpdateSlice",
-                        operand: "index",
-                        expected: 0,
-                        actual: index.rank(),
-                    });
-                }
-                // every non-axis dim must match; the axis extent must fit (bound checked against the
-                // index at eval time, where the concrete index is known).
-                for (dim, (&expected, &actual)) in
-                    operand.shape.iter().zip(&update.shape).enumerate()
-                {
-                    if dim != *axis && expected != actual {
-                        return Err(ShapeError::OperandDim {
-                            op: "DynamicUpdateSlice",
-                            operand: "update",
-                            dim,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
-                if update.shape.get(*axis) > operand.shape.get(*axis) {
-                    return Err(ShapeError::UpdateSlice {
-                        operand: operand.shape.clone(),
-                        update: update.shape.clone(),
-                        axis: *axis,
-                    });
-                }
-                Ok(operand.clone())
-            }
+            OpKind::IndexedMatMul { rows, .. } => infer_indexed_matmul(ins, rows),
+            OpKind::DynamicUpdateSlice { axis } => infer_dynamic_update_slice(ins, axis),
             OpKind::Fused(region) => region.infer(ins),
             OpKind::FusedRow(region) => reject_i32_region("FusedRow", region.infer(ins)?),
             OpKind::SideOutput { ty, .. } => {
@@ -905,36 +169,899 @@ impl OpKind {
             OpKind::BlockTopK(attrs) => infer_block_top_k(ins, attrs),
             OpKind::StableRank(attrs) => infer_stable_rank(ins, attrs),
             OpKind::SelectedAttention(attrs) => infer_selected_attention(ins, attrs),
-            OpKind::AllReduce { .. } => {
-                // Shape-preserving: each rank holds a same-shaped partial; the collective combines across ranks and returns
-                // the full result in the same shape and dtype.
-                arity(ins, 1)?;
-                if ins[0].dtype.class() != DTypeClass::Arithmetic {
-                    return Err(ShapeError::DtypeOp {
-                        op: "AllReduce",
-                        dtype: ins[0].dtype,
-                    });
-                }
-                Ok(ins[0].clone())
-            }
+            OpKind::AllReduce { .. } => infer_all_reduce(ins),
             OpKind::AllGather { axis, world } => {
                 arity(ins, 1)?;
                 infer_all_gather(&ins[0], *axis, *world)
             }
-            OpKind::RandomUniform { cols } => {
-                arity(ins, 1)?;
-                let seed = &ins[0];
-                if seed.dtype != DType::I32 {
-                    return Err(ShapeError::RandomUniformSeedDtype { actual: seed.dtype });
-                }
-                let mut shape = seed.shape.clone();
-                shape.push(*cols);
-                Ok(TensorType::new(shape, DType::F32))
-            }
+            OpKind::RandomUniform { cols } => infer_random_uniform(ins, cols),
             OpKind::SampleToken { rule } => infer_sample_token(ins, *rule),
         }
     }
+}
 
+/// Elementwise unary: the operand's own type. I32 takes `Not` alone, and only I32 does.
+fn infer_unary(ins: &[TensorType], op: &ElementwiseUnOp) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    reject_non_arithmetic("Unary", ins[0].dtype)?;
+    if ins[0].dtype == DType::I32 {
+        if *op != ElementwiseUnOp::Not {
+            return Err(ShapeError::DtypeOp {
+                op: "Unary",
+                dtype: DType::I32,
+            });
+        }
+        return Ok(ins[0].clone());
+    }
+    if *op == ElementwiseUnOp::Not {
+        return Err(ShapeError::DtypeOp {
+            op: "Unary(Not)",
+            dtype: ins[0].dtype,
+        });
+    }
+    Ok(ins[0].clone())
+}
+
+/// Elementwise binary: the broadcast of the operand shapes in the first operand's dtype.
+fn infer_binary(operands: Operands<'_>, op: &ElementwiseBinOp) -> Result<TensorType, ShapeError> {
+    let ins = operands.types();
+    arity(ins, 2)?;
+    reject_non_arithmetic("Binary", ins[0].dtype)?;
+    reject_non_arithmetic("Binary", ins[1].dtype)?;
+    // A literal right operand is the baked immediate of `Builder::binary_scalar`: a float tensor
+    // takes either form (the immediate converts), an I32 tensor only an I32 immediate. A value must
+    // have the left operand's dtype exactly, rank 0 or not.
+    let agrees = if operands.is_literal(1) {
+        ins[0].dtype != DType::I32 || ins[1].dtype == DType::I32
+    } else {
+        ins[0].dtype == ins[1].dtype
+    };
+    if !agrees {
+        return Err(ShapeError::Dtype {
+            a: ins[0].clone(),
+            b: ins[1].clone(),
+        });
+    }
+    if ins[0].dtype == DType::I32 {
+        if *op == ElementwiseBinOp::Div {
+            return Err(ShapeError::DtypeOp {
+                op: "Binary(Div)",
+                dtype: DType::I32,
+            });
+        }
+    } else {
+        if matches!(
+            op,
+            ElementwiseBinOp::GeU
+                | ElementwiseBinOp::RemU
+                | ElementwiseBinOp::And
+                | ElementwiseBinOp::Or
+                | ElementwiseBinOp::Xor
+                | ElementwiseBinOp::Shl
+                | ElementwiseBinOp::Shr
+        ) {
+            return Err(ShapeError::DtypeOp {
+                op: match op {
+                    ElementwiseBinOp::GeU => "Binary(GeU)",
+                    ElementwiseBinOp::RemU => "Binary(RemU)",
+                    ElementwiseBinOp::And => "Binary(And)",
+                    ElementwiseBinOp::Or => "Binary(Or)",
+                    ElementwiseBinOp::Xor => "Binary(Xor)",
+                    ElementwiseBinOp::Shl => "Binary(Shl)",
+                    ElementwiseBinOp::Shr => "Binary(Shr)",
+                    _ => "Binary",
+                },
+                dtype: ins[0].dtype,
+            });
+        }
+    }
+    let shape =
+        broadcast_shapes(&ins[0].shape, &ins[1].shape).ok_or_else(|| ShapeError::Broadcast {
+            a: ins[0].shape.clone(),
+            b: ins[1].shape.clone(),
+        })?;
+    // dtype follows the first operand (the tensor); scalar literals adopt it.
+    Ok(TensorType::new(shape, ins[0].dtype))
+}
+
+/// [`OpKind::Select`]: an I32 condition over two branches of one dtype.
+fn infer_select(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+    arity(ins, 3)?;
+    // The condition is an I32 word (nonzero picks `if_true`); the branches share one
+    // arithmetic or I32 dtype, and the result is that dtype.
+    if ins[0].dtype != DType::I32 {
+        return Err(ShapeError::DtypeOp {
+            op: "Select",
+            dtype: ins[0].dtype,
+        });
+    }
+    for branch in &ins[1..] {
+        if !matches!(
+            branch.dtype.class(),
+            DTypeClass::Arithmetic | DTypeClass::Index
+        ) {
+            return Err(ShapeError::DtypeOp {
+                op: "Select",
+                dtype: branch.dtype,
+            });
+        }
+    }
+    if ins[1].dtype != ins[2].dtype {
+        return Err(ShapeError::Dtype {
+            a: ins[1].clone(),
+            b: ins[2].clone(),
+        });
+    }
+    let ab =
+        broadcast_shapes(&ins[1].shape, &ins[2].shape).ok_or_else(|| ShapeError::Broadcast {
+            a: ins[1].shape.clone(),
+            b: ins[2].shape.clone(),
+        })?;
+    let shape = broadcast_shapes(&ins[0].shape, &ab).ok_or_else(|| ShapeError::Broadcast {
+        a: ins[0].shape.clone(),
+        b: ab,
+    })?;
+    Ok(TensorType::new(shape, ins[1].dtype))
+}
+
+/// [`OpKind::Reduce`]: an arithmetic operand with one axis dropped, or kept at extent 1.
+fn infer_reduce(
+    ins: &[TensorType],
+    axis: &usize,
+    keepdim: &bool,
+) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    // Reduce is strictly arithmetic (unlike Unary/Binary, it has no exact-integer form), so
+    // DTypeClass::Index (I32) is rejected here too, not just StorageOnly/Packed (R466-011).
+    if ins[0].dtype.class() != DTypeClass::Arithmetic {
+        return Err(ShapeError::DtypeOp {
+            op: "Reduce",
+            dtype: ins[0].dtype,
+        });
+    }
+    let mut shape = ins[0].shape.clone();
+    check_axis(*axis, shape.len())?;
+    if *keepdim {
+        shape[*axis] = 1;
+    } else {
+        shape.remove(*axis);
+    }
+    Ok(TensorType::new(shape, ins[0].dtype))
+}
+
+/// [`OpKind::Broadcast`]: the requested shape, which the operand may only expand to.
+fn infer_broadcast(ins: &[TensorType], shape: &[usize]) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    // `broadcast_shapes` is symmetric, but this op is directional: the source may only expand to the requested
+    // target. Some compatible joint shape would also accept rank or non-unit extent shrinking when that joint
+    // shape is larger than `shape`.
+    let joint = broadcast_shapes(&ins[0].shape, shape).ok_or_else(|| ShapeError::Broadcast {
+        a: ins[0].shape.clone(),
+        b: shape.to_vec(),
+    })?;
+    if joint != *shape {
+        return Err(ShapeError::Broadcast {
+            a: ins[0].shape.clone(),
+            b: shape.to_vec(),
+        });
+    }
+    Ok(TensorType::new(shape.to_vec(), ins[0].dtype))
+}
+
+/// [`OpKind::Cast`]: the operand's shape in an admitted target dtype.
+fn infer_cast(ins: &[TensorType], to: &DType) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    let from = ins[0].dtype;
+    if !cast_admitted(from, *to) {
+        return Err(ShapeError::CastUnsupported { from, to: *to });
+    }
+    // same shape, new dtype.
+    Ok(TensorType::new(ins[0].shape.clone(), *to))
+}
+
+/// [`OpKind::Reshape`]: the requested shape, of the operand's element count.
+fn infer_reshape(ins: &[TensorType], shape: &[usize]) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    let checked_numel = |shape: &[usize]| {
+        shape
+            .iter()
+            .try_fold(1usize, |count, &extent| count.checked_mul(extent))
+            .ok_or_else(|| ShapeError::ReshapeElementCountOverflow {
+                shape: shape.to_vec(),
+            })
+    };
+    let from_numel = checked_numel(&ins[0].shape)?;
+    let to_numel = checked_numel(shape)?;
+    if to_numel != from_numel {
+        return Err(ShapeError::Reshape {
+            from: ins[0].shape.clone(),
+            to: shape.to_vec(),
+            from_numel,
+            to_numel,
+        });
+    }
+    Ok(TensorType::new(shape.to_vec(), ins[0].dtype))
+}
+
+/// [`OpKind::Transpose`]: the operand's axes in `perm` order.
+fn infer_transpose(ins: &[TensorType], perm: &[usize]) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    let rank = ins[0].rank();
+    // `perm` must be a permutation of `0..rank`: correct length, every entry in range, no duplicates. infer is a
+    // validator: an out-of-range perm must return ShapeError::Perm, never panic on `ins[0].shape[p]`, and a
+    // duplicate like `[0, 0]` must not silently drop an axis.
+    let is_permutation = perm.len() == rank && {
+        let mut seen = vec![false; rank];
+        perm.iter()
+            .all(|&p| p < rank && !std::mem::replace(&mut seen[p], true))
+    };
+    if !is_permutation {
+        return Err(ShapeError::Perm {
+            perm: perm.to_vec(),
+            rank,
+        });
+    }
+    let shape = perm.iter().map(|&p| ins[0].shape[p]).collect::<Vec<_>>();
+    Ok(TensorType::new(shape, ins[0].dtype))
+}
+
+/// [`OpKind::Slice`]: `range` of one axis.
+fn infer_slice(
+    ins: &[TensorType],
+    axis: &usize,
+    range: Range<usize>,
+) -> Result<TensorType, ShapeError> {
+    let (start, end) = (&range.start, &range.end);
+    arity(ins, 1)?;
+    check_axis(*axis, ins[0].rank())?;
+    let len = ins[0].shape[*axis];
+    if start > end || *end > len {
+        return Err(ShapeError::Slice {
+            start: *start,
+            end: *end,
+            len,
+        });
+    }
+    let mut shape = ins[0].shape.clone();
+    shape[*axis] = end - start;
+    Ok(TensorType::new(shape, ins[0].dtype))
+}
+
+/// [`OpKind::Concat`]: operands of one dtype and rank, summed along `axis`.
+fn infer_concat(ins: &[TensorType], axis: &usize) -> Result<TensorType, ShapeError> {
+    if ins.is_empty() {
+        return Err(ShapeError::Arity {
+            expected: 1,
+            got: 0,
+        });
+    }
+    let rank = ins[0].rank();
+    check_axis(*axis, rank)?;
+    let mut shape = ins[0].shape.clone();
+    let mut total = 0;
+    for t in ins {
+        check_same_dtype(&ins[0], t)?;
+        // Every operand must share ins[0]'s rank: otherwise the zip dim-check below ignores the extra dims of a
+        // longer operand, and `t.shape[*axis]` panics when a shorter operand has rank <= axis.
+        if t.rank() != rank {
+            return Err(ShapeError::OperandRank {
+                op: "Concat",
+                operand: "input",
+                expected: rank,
+                actual: t.rank(),
+            });
+        }
+        for (d, (&a, &b)) in t.shape.iter().zip(shape.iter()).enumerate() {
+            if d != *axis && a != b {
+                return Err(ShapeError::Concat { dim: d, a, b });
+            }
+        }
+        total += t.shape[*axis];
+    }
+    shape[*axis] = total;
+    Ok(TensorType::new(shape, ins[0].dtype))
+}
+
+/// [`OpKind::Iota`]: the range `[len]` in `dtype`.
+fn infer_iota(ins: &[TensorType], len: &usize, dtype: &DType) -> Result<TensorType, ShapeError> {
+    // Nullary: a compile-time-computed range, shape [len]. `fold_iota` replaces every
+    // Iota with a computed graph constant before planning.
+    arity(ins, 0)?;
+    crate::graph::ComputedConst::check_iota(*len, *dtype)?;
+    Ok(TensorType::new(vec![*len], *dtype))
+}
+
+/// [`OpKind::Gather`]: the index's shape in place of the gathered axis.
+fn infer_gather(ins: &[TensorType], axis: &usize) -> Result<TensorType, ShapeError> {
+    arity(ins, 2)?;
+    let (data, index) = (&ins[0], &ins[1]);
+    check_index_dtype("Gather", index.dtype)?;
+    check_axis(*axis, data.rank())?;
+    // out = data.shape[..axis] ++ index.shape ++ data.shape[axis+1..]. A scalar index (shape []) drops the axis
+    // (embedding/RoPE-row lookup); a vector index [L] replaces the axis with L (e.g. a whole prompt's embeddings).
+    let mut shape = data.shape[..*axis].to_vec();
+    shape.extend_from_slice(&index.shape);
+    shape.extend_from_slice(&data.shape[*axis + 1..]);
+    Ok(TensorType::new(shape, data.dtype))
+}
+
+/// [`OpKind::ArgTopK`]: the operand with its last axis replaced by `k` I32 ids.
+fn infer_arg_top_k(ins: &[TensorType], k: &usize) -> Result<TensorType, ShapeError> {
+    // rank [..,E] -> [..,k]: same leading dims, last axis replaced by k. The ids are I32, the index dtype
+    // `IndexedMatMul` and the other index consumers read.
+    arity(ins, 1)?;
+    // The input is the rank, a count computed by arithmetic, never a storage dtype or an index.
+    if ins[0].dtype.class() != DTypeClass::Arithmetic {
+        return Err(ShapeError::DtypeOp {
+            op: "ArgTopK",
+            dtype: ins[0].dtype,
+        });
+    }
+    let mut shape = ins[0].shape.clone();
+    let extent = last_axis_mut(&mut shape, "ArgTopK", "input")?;
+    if *k > *extent {
+        return Err(ShapeError::TopK {
+            k: *k,
+            extent: *extent,
+        });
+    }
+    *extent = *k;
+    Ok(TensorType::new(shape, DType::I32))
+}
+
+/// The attributes of [`OpKind::ExpertGroup`].
+struct ExpertGroupAttrs {
+    experts: usize,
+    block: usize,
+}
+
+/// [`OpKind::ExpertGroup`]: the I32 vector [`ExpertGrouping`] lays out over the ids.
+fn infer_expert_group(
+    ins: &[TensorType],
+    attrs: &ExpertGroupAttrs,
+) -> Result<TensorType, ShapeError> {
+    let ExpertGroupAttrs { experts, block } = attrs;
+    arity(ins, 1)?;
+    check_index_dtype("ExpertGroup", ins[0].dtype)?;
+    if ins[0].rank() != 1 || *experts == 0 || *block == 0 {
+        return Err(ShapeError::ExpertGroup {
+            experts: *experts,
+            block: *block,
+            ids: ins[0].shape.clone(),
+        });
+    }
+    let grouping = ExpertGrouping {
+        rows: ins[0].shape[0],
+        experts: *experts,
+        block: *block,
+    };
+    Ok(TensorType::new(vec![grouping.len()], DType::I32))
+}
+
+/// [`OpKind::ScatterUpdate`]: the base's type.
+fn infer_scatter_update(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+    // base[POOL,..rest], src[N,..rest], slots[N] -> base's type. Source row t is written to
+    // pool slot slots[t]; every other pool row passes through from base.
+    arity(ins, 3)?;
+    let (base, src, slots) = (&ins[0], &ins[1], &ins[2]);
+    check_index_dtype("ScatterUpdate", slots.dtype)?;
+    stores_as(base, src)?;
+    let Some((_, rest)) = base.shape.split_first() else {
+        return Err(ShapeError::RankTooLow {
+            op: "ScatterUpdate",
+            operand: "base",
+            min: 1,
+            actual: 0,
+        });
+    };
+    if src.rank() != base.rank() {
+        return Err(ShapeError::OperandRank {
+            op: "ScatterUpdate",
+            operand: "src",
+            expected: base.rank(),
+            actual: src.rank(),
+        });
+    }
+    let &[slots_len] = slots.shape.as_slice() else {
+        return Err(ShapeError::OperandRank {
+            op: "ScatterUpdate",
+            operand: "slots",
+            expected: 1,
+            actual: slots.rank(),
+        });
+    };
+    for (dim, (&expected, &actual)) in rest.iter().zip(src.shape.iter().skip(1)).enumerate() {
+        if expected != actual {
+            return Err(ShapeError::OperandDim {
+                op: "ScatterUpdate",
+                operand: "src",
+                dim: dim + 1,
+                expected,
+                actual,
+            });
+        }
+    }
+    if slots_len != src.shape[0] {
+        return Err(ShapeError::OperandDim {
+            op: "ScatterUpdate",
+            operand: "slots",
+            dim: 0,
+            expected: src.shape[0],
+            actual: slots_len,
+        });
+    }
+    Ok(base.clone())
+}
+
+/// [`OpKind::MatMul`]: the broadcast batch axes, then `[M, N]`, in the left operand's dtype.
+fn infer_matmul(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+    arity(ins, 2)?;
+    let (a, b) = (&ins[0], &ins[1]);
+    reject_non_arithmetic("MatMul", a.dtype)?;
+    reject_non_arithmetic("MatMul", b.dtype)?;
+    if !matmul_operand_dtypes_allowed(a.dtype, b.dtype) {
+        return Err(ShapeError::MatMulOperandDtype {
+            a: a.dtype,
+            b: b.dtype,
+        });
+    }
+    if a.rank() < 2 || b.rank() < 2 {
+        return Err(ShapeError::MatMulRank {
+            a: a.shape.clone(),
+            b: b.shape.clone(),
+        });
+    }
+    let (ra, rb) = (a.rank(), b.rank());
+    let (m, k) = (a.shape[ra - 2], a.shape[ra - 1]);
+    let (k2, n) = (b.shape[rb - 2], b.shape[rb - 1]);
+    if k != k2 {
+        return Err(ShapeError::MatMulContract {
+            a: a.shape.clone(),
+            b: b.shape.clone(),
+        });
+    }
+    let batch = broadcast_shapes(&a.shape[..ra - 2], &b.shape[..rb - 2]).ok_or_else(|| {
+        ShapeError::Broadcast {
+            a: a.shape[..ra - 2].to_vec(),
+            b: b.shape[..rb - 2].to_vec(),
+        }
+    })?;
+    let mut shape = batch;
+    shape.push(m);
+    shape.push(n);
+    Ok(TensorType::new(shape, a.dtype))
+}
+
+/// [`OpKind::PackedDequant`]: the descriptor's F32 shape over its I8 carriers.
+fn infer_packed_dequant(
+    ins: &[TensorType],
+    descriptor: &PackedWeight,
+) -> Result<TensorType, ShapeError> {
+    let roles = descriptor.sources();
+    arity(ins, roles.len())?;
+    for (input, role) in ins.iter().zip(roles.iter().copied()) {
+        let expected = Box::new(TensorType::new(
+            descriptor.source_shape(role).to_vec(),
+            DType::I8,
+        ));
+        if input.dtype != DType::I8 {
+            return Err(ShapeError::PackedDequantOperand {
+                role,
+                field: "dtype",
+                expected,
+                actual: Box::new(input.clone()),
+            });
+        }
+        if input.shape != expected.shape {
+            return Err(ShapeError::PackedDequantOperand {
+                role,
+                field: "shape",
+                expected,
+                actual: Box::new(input.clone()),
+            });
+        }
+    }
+    Ok(TensorType::f32(descriptor.shape().to_vec()))
+}
+
+/// [`OpKind::PackedContraction`]: an F32 activation against a packed weight, by blocks or by expert.
+fn infer_packed_contraction(
+    ins: &[TensorType],
+    descriptor: &PackedWeight,
+    rows: &ContractionRows,
+) -> Result<TensorType, ShapeError> {
+    let lead = rows.leading_operands();
+    arity(ins, lead + descriptor.sources().len())?;
+    let carriers = &ins[lead..];
+    match rows {
+        ContractionRows::Blocks(_) => {
+            OpKind::PackedDequant {
+                descriptor: *descriptor,
+            }
+            .infer(carriers)?;
+        }
+        ContractionRows::Indexed { experts, .. } => {
+            check_packed_stack(*descriptor, *experts, carriers)?;
+        }
+    }
+    let activation = &ins[0];
+    if activation.dtype != DType::F32 {
+        return Err(ShapeError::PackedContractionDtype {
+            operand: "activation",
+            actual: activation.dtype,
+        });
+    }
+    let [out, k] = descriptor.shape();
+    match *rows {
+        ContractionRows::Blocks(blocks) => {
+            if blocks == 0 || out % blocks != 0 {
+                return Err(ShapeError::PackedContractionBlocks { out, blocks });
+            }
+            let block_out = out / blocks;
+            if blocks == 1 {
+                let mut shape = activation.shape.clone();
+                match shape.last_mut() {
+                    Some(last) if activation.rank() >= 2 && *last == k => *last = out,
+                    _ => {
+                        return Err(ShapeError::PackedContractionActivation {
+                            expected_k: k,
+                            actual: activation.clone(),
+                        });
+                    }
+                }
+                Ok(TensorType::f32(shape))
+            } else {
+                let shape = activation.shape.as_slice();
+                if shape.len() != 3 || shape[0] != blocks || shape[2] != k {
+                    return Err(ShapeError::PackedContractionActivation {
+                        expected_k: k,
+                        actual: activation.clone(),
+                    });
+                }
+                Ok(TensorType::f32(vec![blocks, shape[1], block_out]))
+            }
+        }
+        ContractionRows::Indexed {
+            experts,
+            rows: expert_rows,
+        } => {
+            let ids = &ins[1];
+            check_index_dtype("PackedContraction", ids.dtype)?;
+            let &[rows, activation_k] = activation.shape.as_slice() else {
+                return Err(ShapeError::PackedContractionActivation {
+                    expected_k: k,
+                    actual: activation.clone(),
+                });
+            };
+            if activation_k != k {
+                return Err(ShapeError::PackedContractionActivation {
+                    expected_k: k,
+                    actual: activation.clone(),
+                });
+            }
+            let &[ids_len] = ids.shape.as_slice() else {
+                return Err(ShapeError::OperandRank {
+                    op: "PackedContraction",
+                    operand: "ids",
+                    expected: 1,
+                    actual: ids.rank(),
+                });
+            };
+            let expected = expert_rows.operand_len(rows, experts)?;
+            if ids_len != expected {
+                return Err(ShapeError::OperandDim {
+                    op: "PackedContraction",
+                    operand: "ids",
+                    dim: 0,
+                    expected,
+                    actual: ids_len,
+                });
+            }
+            Ok(TensorType::f32(vec![rows, out]))
+        }
+    }
+}
+
+/// [`OpKind::PackedRowGather`]: the ids' shape, then the weight's `K`.
+fn infer_packed_row_gather(
+    ins: &[TensorType],
+    descriptor: &PackedWeight,
+) -> Result<TensorType, ShapeError> {
+    let roles = descriptor.sources().len();
+    arity(ins, roles + 1)?;
+    OpKind::PackedDequant {
+        descriptor: *descriptor,
+    }
+    .infer(&ins[..roles])?;
+    let ids = &ins[roles];
+    check_index_dtype("PackedRowGather", ids.dtype)?;
+    let mut shape = ids.shape.clone();
+    shape.push(descriptor.shape()[1]);
+    Ok(TensorType::f32(shape))
+}
+
+/// [`OpKind::DenseContraction`]: `[.., M, K]` against a `[N, K]` weight.
+fn infer_dense_contraction(
+    ins: &[TensorType],
+    weight: &DType,
+    precision: &OperandPrecision,
+) -> Result<TensorType, ShapeError> {
+    // activation [..,M,K] F32 x weight [N,K] (`weight` dtype) -> [..,M,N] F32. The weight is in checkpoint order,
+    // so its contraction axis is the last one, not the second to last.
+    arity(ins, 2)?;
+    if weight.class() != DTypeClass::Arithmetic {
+        return Err(ShapeError::DenseContractionWeightDtype { actual: *weight });
+    }
+    let (activation, source) = (&ins[0], &ins[1]);
+    if !admits_activation(*precision, activation.dtype) {
+        return Err(ShapeError::DenseContractionDtype {
+            operand: "activation",
+            actual: activation.dtype,
+        });
+    }
+    if source.dtype != *weight {
+        return Err(ShapeError::DenseContractionDtype {
+            operand: "weight",
+            actual: source.dtype,
+        });
+    }
+    if source.rank() != 2 {
+        return Err(ShapeError::DenseContractionWeightRank {
+            actual: source.clone(),
+        });
+    }
+    let &[n, k] = source.shape.as_slice() else {
+        return Err(ShapeError::DenseContractionWeightRank {
+            actual: source.clone(),
+        });
+    };
+    let mut shape = activation.shape.clone();
+    match shape.last_mut() {
+        Some(last) if activation.rank() >= 2 && *last == k => *last = n,
+        _ => {
+            return Err(ShapeError::DenseContractionActivation {
+                expected_k: k,
+                actual: activation.clone(),
+            });
+        }
+    }
+    Ok(TensorType::f32(shape))
+}
+
+/// [`OpKind::GroupedDenseContraction`]: `groups` contractions, each over its own rows of one weight.
+fn infer_grouped_dense_contraction(
+    ins: &[TensorType],
+    weight: &DType,
+    groups: &usize,
+    precision: &OperandPrecision,
+) -> Result<TensorType, ShapeError> {
+    // activation [G, M, K] F32 x weight [G * N, K] (an arithmetic float) -> [G, M, N] F32.
+    arity(ins, 2)?;
+    if weight.class() != DTypeClass::Arithmetic {
+        return Err(ShapeError::DenseContractionWeightDtype { actual: *weight });
+    }
+    let (activation, source) = (&ins[0], &ins[1]);
+    if !admits_activation(*precision, activation.dtype) {
+        return Err(ShapeError::DenseContractionDtype {
+            operand: "activation",
+            actual: activation.dtype,
+        });
+    }
+    if source.dtype != *weight {
+        return Err(ShapeError::DenseContractionDtype {
+            operand: "weight",
+            actual: source.dtype,
+        });
+    }
+    if source.rank() != 2 {
+        return Err(ShapeError::DenseContractionWeightRank {
+            actual: source.clone(),
+        });
+    }
+    let (rows, k) = (source.shape[0], source.shape[1]);
+    if *groups == 0 || rows % groups != 0 {
+        return Err(ShapeError::GroupedDenseContractionGroups {
+            groups: *groups,
+            rows,
+        });
+    }
+    if activation.rank() != 3 || activation.shape[0] != *groups || activation.shape[2] != k {
+        return Err(ShapeError::DenseContractionActivation {
+            expected_k: k,
+            actual: activation.clone(),
+        });
+    }
+    Ok(TensorType::f32(vec![
+        *groups,
+        activation.shape[1],
+        rows / groups,
+    ]))
+}
+
+/// [`OpKind::DenseRowGather`]: the rows of a dense table, widened to F32.
+fn infer_dense_row_gather(ins: &[TensorType], dtype: &DType) -> Result<TensorType, ShapeError> {
+    // table [V, R] (`source` dtype) x index [S..] I32 -> [S.., R] F32. Same row selection as `Gather { axis: 0 }`
+    // with the widening decode folded in, so the output is F32 whatever the table's storage is.
+    arity(ins, 2)?;
+    if dtype.class() != DTypeClass::Arithmetic && *dtype != DType::E4M3FN {
+        return Err(ShapeError::DenseRowGatherSourceDtype { actual: *dtype });
+    }
+    let (table, index) = (&ins[0], &ins[1]);
+    if table.dtype != *dtype {
+        return Err(ShapeError::DenseRowGatherDtype {
+            operand: "table",
+            actual: table.dtype,
+        });
+    }
+    if index.dtype != DType::I32 {
+        return Err(ShapeError::DenseRowGatherDtype {
+            operand: "index",
+            actual: index.dtype,
+        });
+    }
+    if table.rank() != 2 {
+        return Err(ShapeError::DenseRowGatherTableRank {
+            actual: table.clone(),
+        });
+    }
+    let mut shape = index.shape.clone();
+    shape.push(table.shape[1]);
+    Ok(TensorType::f32(shape))
+}
+
+/// [`OpKind::ContractionEpilogue`]: the region's type over the head's output shape.
+fn infer_contraction_epilogue(
+    ins: &[TensorType],
+    head: &ContractionHead,
+    region: &FusedRegion,
+) -> Result<TensorType, ShapeError> {
+    // The head's operands, then the region's inputs after local 0 (the head's result). The region
+    // runs over the head's output shape, so the epilogue never reshapes or reduces it.
+    let head_operands = head.operands();
+    arity(ins, head_operands + region.n_inputs.saturating_sub(1))?;
+    if !region.pack.is_empty() || !region.reads_input(LocalId::new(0)) {
+        return Err(ShapeError::ContractionEpilogueRegion {
+            packed: !region.pack.is_empty(),
+        });
+    }
+    let head_ty = head.op().infer(&ins[..head_operands])?;
+    let mut region_ins = vec![head_ty.clone()];
+    region_ins.extend_from_slice(&ins[head_operands..]);
+    let out = region.infer(&region_ins)?;
+    if out.shape != head_ty.shape {
+        return Err(ShapeError::EpilogueShape {
+            head: head_ty.shape,
+            region: out.shape,
+        });
+    }
+    Ok(out)
+}
+
+/// [`OpKind::IndexedMatMul`]: each row of `x` against its expert's slab of `w`.
+fn infer_indexed_matmul(ins: &[TensorType], rows: &ExpertRows) -> Result<TensorType, ShapeError> {
+    // x[M,K], W[E,K,N], idx[M] -> [M,N]. Each row m contracts x[m] against expert W[idx[m]] (or, grouped,
+    // the expert of its tile: idx is then the ExpertGroup value of the same E and block).
+    arity(ins, 3)?;
+    let (x, w, idx) = (&ins[0], &ins[1], &ins[2]);
+    check_index_dtype("IndexedMatMul", idx.dtype)?;
+    reject_non_arithmetic("IndexedMatMul", x.dtype)?;
+    reject_non_arithmetic("IndexedMatMul", w.dtype)?;
+    if !matmul_operand_dtypes_allowed(x.dtype, w.dtype) {
+        return Err(ShapeError::MatMulOperandDtype {
+            a: x.dtype,
+            b: w.dtype,
+        });
+    }
+    let rank_error = |operand, expected, actual| ShapeError::OperandRank {
+        op: "IndexedMatMul",
+        operand,
+        expected,
+        actual,
+    };
+    let &[m, k] = x.shape.as_slice() else {
+        return Err(rank_error("x", 2, x.rank()));
+    };
+    let &[experts, w_k, n] = w.shape.as_slice() else {
+        return Err(rank_error("w", 3, w.rank()));
+    };
+    let &[idx_len] = idx.shape.as_slice() else {
+        return Err(rank_error("idx", 1, idx.rank()));
+    };
+    if w_k != k {
+        return Err(ShapeError::OperandDim {
+            op: "IndexedMatMul",
+            operand: "w",
+            dim: 1,
+            expected: k,
+            actual: w_k,
+        });
+    }
+    let expected = rows.operand_len(m, experts)?;
+    if idx_len != expected {
+        return Err(ShapeError::OperandDim {
+            op: "IndexedMatMul",
+            operand: "idx",
+            dim: 0,
+            expected,
+            actual: idx_len,
+        });
+    }
+    Ok(TensorType::new(vec![m, n], x.dtype))
+}
+
+/// [`OpKind::DynamicUpdateSlice`]: the written operand's type.
+fn infer_dynamic_update_slice(ins: &[TensorType], axis: &usize) -> Result<TensorType, ShapeError> {
+    arity(ins, 3)?;
+    let (operand, update, index) = (&ins[0], &ins[1], &ins[2]);
+    check_index_dtype("DynamicUpdateSlice", index.dtype)?;
+    stores_as(operand, update)?;
+    check_axis(*axis, operand.rank())?;
+    if update.rank() != operand.rank() {
+        return Err(ShapeError::OperandRank {
+            op: "DynamicUpdateSlice",
+            operand: "update",
+            expected: operand.rank(),
+            actual: update.rank(),
+        });
+    }
+    if !index.shape.is_empty() {
+        return Err(ShapeError::OperandRank {
+            op: "DynamicUpdateSlice",
+            operand: "index",
+            expected: 0,
+            actual: index.rank(),
+        });
+    }
+    // every non-axis dim must match; the axis extent must fit (bound checked against the
+    // index at eval time, where the concrete index is known).
+    for (dim, (&expected, &actual)) in operand.shape.iter().zip(&update.shape).enumerate() {
+        if dim != *axis && expected != actual {
+            return Err(ShapeError::OperandDim {
+                op: "DynamicUpdateSlice",
+                operand: "update",
+                dim,
+                expected,
+                actual,
+            });
+        }
+    }
+    if update.shape.get(*axis) > operand.shape.get(*axis) {
+        return Err(ShapeError::UpdateSlice {
+            operand: operand.shape.clone(),
+            update: update.shape.clone(),
+            axis: *axis,
+        });
+    }
+    Ok(operand.clone())
+}
+
+/// [`OpKind::AllReduce`]: the operand's own type.
+fn infer_all_reduce(ins: &[TensorType]) -> Result<TensorType, ShapeError> {
+    // Shape-preserving: each rank holds a same-shaped partial; the collective combines across ranks and returns
+    // the full result in the same shape and dtype.
+    arity(ins, 1)?;
+    if ins[0].dtype.class() != DTypeClass::Arithmetic {
+        return Err(ShapeError::DtypeOp {
+            op: "AllReduce",
+            dtype: ins[0].dtype,
+        });
+    }
+    Ok(ins[0].clone())
+}
+
+/// [`OpKind::RandomUniform`]: `cols` F32 draws per I32 seed.
+fn infer_random_uniform(ins: &[TensorType], cols: &usize) -> Result<TensorType, ShapeError> {
+    arity(ins, 1)?;
+    let seed = &ins[0];
+    if seed.dtype != DType::I32 {
+        return Err(ShapeError::RandomUniformSeedDtype { actual: seed.dtype });
+    }
+    let mut shape = seed.shape.clone();
+    shape.push(*cols);
+    Ok(TensorType::new(shape, DType::F32))
+}
+
+impl OpKind {
     /// Whether this op is defined directly (a primitive) or by its decomposition into primitives (a
     /// composite), ADR-0101 tier 1. ADR-0007, ADR-0039: kernel choice is a plan property, so no op
     /// records one.

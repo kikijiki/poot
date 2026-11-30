@@ -1026,7 +1026,9 @@ fn administration_errors_are_answered_by_their_kind() {
     let model = tiny_model();
     for (error, line) in [
         (
-            AdminError::NotFound("style".into()),
+            AdminError::NotFound {
+                adapter: "style".into(),
+            },
             "HTTP/1.1 404 Not Found",
         ),
         (
@@ -1036,7 +1038,9 @@ fn administration_errors_are_answered_by_their_kind() {
             "HTTP/1.1 409 Conflict",
         ),
         (
-            AdminError::AlreadyLoaded("style".into()),
+            AdminError::AlreadyLoaded {
+                adapter: "style".into(),
+            },
             "HTTP/1.1 400 Bad Request",
         ),
         (
@@ -2166,7 +2170,7 @@ mod device {
         assert!(
             matches!(
                 load("style", &style),
-                Err(AdminError::AlreadyLoaded(name)) if name == "style"
+                Err(AdminError::AlreadyLoaded { adapter }) if adapter == "style"
             ),
             "a name loads once"
         );
@@ -2220,7 +2224,7 @@ mod device {
                     name: "style".into()
                 }
             ),
-            Err(AdminError::NotFound(name)) if name == "style"
+            Err(AdminError::NotFound { adapter }) if adapter == "style"
         ));
 
         // A request that holds the unloaded generation is refused, not served the base weights.

@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use super::{CodegenTarget, EmitError, Emitter, Operand, Ty};
+use super::{AieCoreGap, CodegenTarget, EmitError, EmitRefusal, Emitter, Operand, Ty};
 
 impl<'a> Emitter<'a> {
     /// Lower `Rvalue::SubgroupShuffleXor`: the value `operand` holds in the lane whose `LocalX` is
@@ -15,9 +15,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(String, String), EmitError> {
         let ty = self.operand_ty(operand)?;
         if !matches!(ty, Ty::F32 | Ty::I32 | Ty::U32) {
-            return Err(EmitError::Unsupported(format!(
-                "SubgroupShuffleXor of a {ty:?}: the exchange carries F32, I32 and U32"
-            )));
+            return Err(EmitRefusal::SubgroupShuffleType { ty }.into());
         }
         let (value, llty) = self.operand(operand, w)?;
         let bits = if ty == Ty::F32 {
@@ -29,9 +27,7 @@ impl<'a> Emitter<'a> {
         };
         let received = match self.target {
             CodegenTarget::AieCore => {
-                return Err(EmitError::Unsupported(
-                    "SubgroupShuffleXor on the AIE core: one core has no subgroup to exchange within".into(),
-                ));
+                return Err(AieCoreGap::Subgroup.into());
             }
             // `shfl.sync.bfly` with a full-warp member mask and `c = 0x1f` (segment of 32): lane `i` reads lane
             // `i ^ mask`.

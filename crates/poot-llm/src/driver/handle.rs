@@ -286,10 +286,8 @@ impl ModelHandle {
                 .read_optional(dir, "chat_template.jinja")?
                 .map(String::from_utf8)
                 .transpose()
-                .map_err(|e| {
-                    ModelLoadError::Text(Box::new(TextError::Msg(format!(
-                        "chat_template.jinja: {e}"
-                    ))))
+                .map_err(|error| {
+                    ModelLoadError::Text(Box::new(TextError::ChatTemplateFile(error)))
                 })?,
         };
         Self::build(family, &raw, Arc::new(store), |config| {

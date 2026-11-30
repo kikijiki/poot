@@ -42,6 +42,13 @@ pub struct InFlightReport {
     pub bound_fault_page: Vec<FaultPageBinding>,
     /// Bindings of the faulting page past the first [`LISTED`].
     pub unlisted_fault_page_bindings: usize,
+}
+
+/// An [`InFlightReport`] being built, and what it has counted so far. The sets stay here: they grow with the
+/// replay, and the report's `Debug` text, which an `unwrap` panic prints, is bounded by [`LISTED`].
+#[derive(Default)]
+pub(crate) struct InFlightBuilder {
+    report: InFlightReport,
     /// The segments already counted: replays of one recording share their segments.
     changed_seen: BTreeSet<u64>,
     /// The `(kernel, slot, buffer address)` bindings already counted.
@@ -95,7 +102,12 @@ fn first_changed_word(wrote: &[u8], holds: &[u8]) -> Option<(usize, u64, u64)> {
         })
 }
 
-impl InFlightReport {
+impl InFlightBuilder {
+    /// The report of the dispatches recorded.
+    pub(crate) fn finish(self) -> InFlightReport {
+        self.report
+    }
+
     /// Add one dispatch of a batch of `ctx` not proven complete, for a device lost to `fault`.
     pub(crate) fn record(
         &mut self,
@@ -105,8 +117,8 @@ impl InFlightReport {
         bound: &BoundKernarg,
     ) {
         let name = kernel.symbol();
-        self.dispatches += 1;
-        self.kernels.insert(name.to_owned());
+        self.report.dispatches += 1;
+        self.report.kernels.insert(name.to_owned());
         let segment = bound.kernarg();
         if segment.pool() == Pool::Fine && ctx.upload_strategy() == UploadStrategy::HostWrite {
             let words = segment.alloc.as_ptr() as *const u64;
@@ -130,7 +142,7 @@ impl InFlightReport {
                 });
             }
         } else {
-            self.unread_kernargs += 1;
+            self.report.unread_kernargs += 1;
         }
         let (DeviceFault::MemoryFault { address, .. } | DeviceFault::MemoryError { address, .. }) =
             fault
@@ -157,10 +169,10 @@ impl InFlightReport {
         if !self.changed_seen.insert(changed.kernarg) {
             return;
         }
-        if self.changed_kernargs.len() < LISTED {
-            self.changed_kernargs.push(changed);
+        if self.report.changed_kernargs.len() < LISTED {
+            self.report.changed_kernargs.push(changed);
         } else {
-            self.unlisted_changed_kernargs += 1;
+            self.report.unlisted_changed_kernargs += 1;
         }
     }
 
@@ -170,10 +182,10 @@ impl InFlightReport {
         if !self.fault_page_seen.insert(seen) {
             return;
         }
-        if self.bound_fault_page.len() < LISTED {
-            self.bound_fault_page.push(binding);
+        if self.report.bound_fault_page.len() < LISTED {
+            self.report.bound_fault_page.push(binding);
         } else {
-            self.unlisted_fault_page_bindings += 1;
+            self.report.unlisted_fault_page_bindings += 1;
         }
     }
 }

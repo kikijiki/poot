@@ -31,7 +31,7 @@ pub(crate) use epilogue::{BoundEpilogue, emit_epilogue};
 pub use epilogue::{Epilogue, EpilogueInput, EpilogueLeaf, EpilogueStep};
 #[cfg(any(test, feature = "test-support"))]
 pub use fit::{CostFit, fit_cost_ratios};
-pub(crate) use gemv::{GemvLaunch, Phased, RunAt, gemv_body};
+pub(crate) use gemv::{GemvLaunch, GemvParams, Phased, RunAt, gemv_body};
 pub use gemv_cost::{GemvBodyCost, WarpLaneMap};
 pub(crate) use indexed::{
     META_EXPERTS, META_N, META_PACKED_SLAB_WORDS, RowExpert, emit_poison, emit_row_expert,

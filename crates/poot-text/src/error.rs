@@ -16,11 +16,183 @@ pub enum TextError {
     /// A `guided_grammar` source is refused.
     #[error("guided_grammar: {0}")]
     Grammar(#[from] crate::grammar::GrammarError),
-    /// A tokenizer, template or constraint the services refuse, with the reason: a validation
-    /// failure, or an external error that is not a `std::error::Error` (`tokenizers`,
-    /// `regex-automata`) formatted through [`err!`].
-    #[error("{0}")]
-    Msg(String),
+    /// A `guided_json` or tool-call schema is refused.
+    #[error(transparent)]
+    GuidedJson(#[from] GuidedJsonError),
+    /// A forced tool call with no tool to force.
+    #[error("tool_call: no tools to force")]
+    NoToolToForce,
+    /// The `tokenizers` library failed.
+    #[error("{op}: {source}")]
+    Tokenizer {
+        /// What it was doing.
+        op: TokenizerOp,
+        /// The library's error.
+        #[source]
+        source: tokenizers::Error,
+    },
+    /// A `guided_choice` entry did not tokenize.
+    #[error("encode choice {choice:?}: {source}")]
+    EncodeChoice {
+        /// The choice.
+        choice: String,
+        /// The library's error.
+        #[source]
+        source: tokenizers::Error,
+    },
+    /// The anchored DFA of a guided regex could not be built: the pattern does not parse, or its
+    /// automaton passes the size limits.
+    #[error("compile guided regex {pattern:?}: {source}")]
+    GuidedRegex {
+        /// The caller's pattern.
+        pattern: String,
+        /// The DFA builder's error.
+        #[source]
+        source: Box<regex_automata::dfa::dense::BuildError>,
+    },
+    /// A built guided DFA has no start state for an anchored search.
+    #[error("guided regex start state: {0}")]
+    GuidedRegexStart(#[source] regex_automata::MatchError),
+    /// The checkpoint's `tokenizer_config.json` does not parse.
+    #[error("tokenizer_config.json: {0}")]
+    TokenizerConfig(#[source] serde_json::Error),
+    /// The checkpoint's `chat_template.jinja` is not UTF-8.
+    #[error("chat_template.jinja: {0}")]
+    ChatTemplateFile(#[source] std::string::FromUtf8Error),
+    /// A chat was asked of a template renderer, and the model ships no chat template.
+    #[error("the model ships no chat template")]
+    NoChatTemplate,
+    /// A GGUF lacks a tokenizer key its vocabulary needs.
+    #[error("gguf missing {key}")]
+    GgufKeyMissing {
+        /// The metadata key.
+        key: &'static str,
+    },
+    /// A GGUF tokenizer key holds a value of another type than the key's.
+    #[error("GGUF `{key}` is not {expected}")]
+    GgufKeyType {
+        /// The metadata key.
+        key: String,
+        /// What the key must hold.
+        expected: &'static str,
+    },
+}
+
+/// The step of the `tokenizers` library that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenizerOp {
+    /// Reading `tokenizer.json`.
+    Load,
+    /// Encoding text.
+    Encode,
+    /// The normalizer.
+    Normalize,
+    /// The pre-tokenizer.
+    PreTokenize,
+    /// The model's tokenization of the pre-tokenized pieces.
+    Tokenize,
+    /// Decoding token ids.
+    Decode,
+    /// Building a GGUF vocabulary's split pre-tokenizer.
+    Split,
+    /// Building a GGUF's byte-level BPE.
+    BuildBpe,
+    /// Building a SentencePiece GGUF's vocabulary.
+    BuildSpmVocabulary,
+    /// Building the SentencePiece space replacement.
+    Replace,
+}
+
+impl TokenizerOp {
+    /// A `map_err` argument: the library's error as the failure of this step.
+    pub(crate) fn failed(self) -> impl FnOnce(tokenizers::Error) -> TextError {
+        move |source| TextError::Tokenizer { op: self, source }
+    }
+}
+
+impl std::fmt::Display for TokenizerOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Load => "load tokenizer",
+            Self::Encode => "encode",
+            Self::Normalize => "normalize",
+            Self::PreTokenize => "pre-tokenize",
+            Self::Tokenize => "tokenize",
+            Self::Decode => "decode",
+            Self::Split => "split",
+            Self::BuildBpe => "build bpe",
+            Self::BuildSpmVocabulary => "build spm vocabulary",
+            Self::Replace => "replace",
+        })
+    }
+}
+
+/// Why a JSON schema does not compile to a guided regex.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GuidedJsonError {
+    /// An integer's bounds hold no value.
+    #[error("guided_json: integer minimum {minimum} > maximum {maximum}")]
+    IntegerBounds {
+        /// The inclusive lower bound.
+        minimum: i64,
+        /// The inclusive upper bound.
+        maximum: i64,
+    },
+    /// A length or item count's bounds hold no value.
+    #[error("guided_json: {keywords} min {minimum} > max {maximum}")]
+    CountBounds {
+        /// The two schema keywords.
+        keywords: &'static str,
+        /// The lower bound.
+        minimum: u64,
+        /// The upper bound.
+        maximum: u64,
+    },
+    /// A `number` with range bounds, which a regex over its spellings does not express here.
+    #[error(
+        "guided_json: `number` range bounds (minimum/maximum) are not supported; use `integer` bounds or \
+         omit them"
+    )]
+    NumberBounds,
+    /// A `$ref` into another document.
+    #[error("guided_json: only local \"#/...\" $ref is supported (no external/remote refs)")]
+    RemoteRef,
+    /// A `$ref` that points at nothing in the schema.
+    #[error("guided_json: $ref {reference:?} does not resolve in the schema")]
+    DanglingRef {
+        /// The reference.
+        reference: String,
+    },
+    /// A `$ref` that is reached again while it is being expanded.
+    #[error("guided_json: recursive $ref {reference:?} is not expressible as a finite regex")]
+    RecursiveRef {
+        /// The reference.
+        reference: String,
+    },
+    /// The schema's regex text passes the size bound.
+    #[error("guided_json: the schema compiles to more than {limit} bytes of regex")]
+    TooLarge {
+        /// The bound, in bytes.
+        limit: usize,
+    },
+    /// A `oneOf` or `anyOf` with no subschema.
+    #[error("guided_json: oneOf/anyOf needs at least one subschema")]
+    EmptyAlternation,
+    /// A schema node with neither a type nor an enum.
+    #[error("guided_json: each schema node needs a \"type\" (or \"enum\")")]
+    UntypedNode,
+    /// A `type` the compiler does not know.
+    #[error("guided_json: unsupported type {name:?}")]
+    UnsupportedType {
+        /// The `type` value.
+        name: String,
+    },
+    /// An array schema without `items`.
+    #[error("guided_json: array needs \"items\"")]
+    ArrayWithoutItems,
+    /// An object schema without `properties`.
+    #[error("guided_json: object needs \"properties\"")]
+    ObjectWithoutProperties,
 }
 
 /// Why a chat template the caller supplied in place of the checkpoint's own is refused.
@@ -46,24 +218,32 @@ pub enum ChatTemplateError {
     },
     /// The template does not compile.
     #[error("the chat template does not compile: {0}")]
-    Invalid(String),
-    /// The template compiled but failed to render a conversation (`raise_exception`, an undefined
-    /// access). An override never falls back to the family's hardcoded format.
+    Invalid(#[source] minijinja::Error),
+    /// The template compiled but failed to render a conversation. An override never falls back to the
+    /// family's hardcoded format.
     #[error("the chat template failed to render the conversation: {0}")]
-    Render(String),
+    Render(#[source] ChatRenderError),
 }
 
-/// Same `.context()` on an `Option` as anyhow's, turning `None` into a [`TextError::Msg`].
-pub(crate) trait OptionExt<T> {
-    fn context<C: std::fmt::Display>(self, ctx: C) -> Result<T>;
-    fn with_context<C: std::fmt::Display, F: FnOnce() -> C>(self, f: F) -> Result<T>;
-}
-
-impl<T> OptionExt<T> for Option<T> {
-    fn context<C: std::fmt::Display>(self, ctx: C) -> Result<T> {
-        self.ok_or_else(|| TextError::Msg(ctx.to_string()))
-    }
-    fn with_context<C: std::fmt::Display, F: FnOnce() -> C>(self, f: F) -> Result<T> {
-        self.ok_or_else(|| TextError::Msg(f().to_string()))
-    }
+/// Why a compiled chat template did not render a conversation.
+#[derive(Debug, thiserror::Error)]
+pub enum ChatRenderError {
+    /// The template failed: `raise_exception`, an undefined access, an unknown filter.
+    #[error(transparent)]
+    Template(minijinja::Error),
+    /// The template spent its instruction budget.
+    #[error("the template spent its budget of {fuel} instructions")]
+    OutOfFuel {
+        /// The budget, in engine instructions.
+        fuel: u64,
+    },
+    /// The template wrote more than its output budget.
+    #[error("the template rendered more than its budget of {max_output} bytes")]
+    OutputBudget {
+        /// The budget, in bytes.
+        max_output: usize,
+    },
+    /// No two private-use characters are left to mark the control tokens a client spelled.
+    #[error("the conversation uses every private-use character")]
+    NoMarkCharacters,
 }

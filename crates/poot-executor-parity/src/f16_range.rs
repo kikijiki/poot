@@ -132,7 +132,7 @@ fn assert_f16_operands(
     fixture: &Fixture,
     count: usize,
     policy: crate::Policy,
-) -> Result<(), String> {
+) -> Result<(), crate::ParityError> {
     let staged = crate::staged_under(exec, fixture, target, policy);
     let precisions: Vec<OperandPrecision> = staged
         .stages()
@@ -154,10 +154,11 @@ fn assert_f16_operands(
         .collect();
     let f16 = OperandPrecision::Narrow(FragmentDtype::F16);
     if precisions.len() != count || precisions.iter().any(|&p| p != f16) {
-        return Err(format!(
-            "{}: expected {count} f16 operations, found {precisions:?}",
-            fixture.name
-        ));
+        return Err(crate::RowCheck::OperandPrecisions {
+            expected: count,
+            found: precisions,
+        }
+        .at(fixture.name));
     }
     Ok(())
 }
@@ -168,7 +169,7 @@ fn assert_f16_operands(
 pub fn run_past_range(
     exec: &mut dyn poot_executor::Executor,
     target: poot_graph_plan::Target,
-) -> Result<(), String> {
+) -> Result<(), crate::ParityError> {
     past_range(exec, target, MatmulPrecision::Narrow.into(), true)
 }
 
@@ -179,7 +180,7 @@ pub fn run_past_range_declared(
     exec: &mut dyn poot_executor::Executor,
     target: poot_graph_plan::Target,
     attention: bool,
-) -> Result<(), String> {
+) -> Result<(), crate::ParityError> {
     past_range(
         exec,
         target,
@@ -193,7 +194,8 @@ fn past_range(
     target: poot_graph_plan::Target,
     policy: crate::Policy,
     attention: bool,
-) -> Result<(), String> {
+) -> Result<(), crate::ParityError> {
+    use crate::error::CallContext;
     let fixtures = block_fixtures()
         .into_iter()
         .map(|fixture| (fixture, 4))
@@ -210,12 +212,10 @@ fn past_range(
         for (step, output) in outputs.iter().enumerate() {
             let values = output
                 .to_f32()
-                .map_err(|e| format!("{}: an output does not read as f32: {e}", fixture.name))?;
+                .at(|| format!("{}: an output does not read as f32", fixture.name))?;
             if values.iter().all(|v| v.is_finite()) {
-                return Err(format!(
-                    "{}: step {step}: the overflow reached the output as finite values",
-                    fixture.name
-                ));
+                return Err(crate::RowCheck::OverflowStayedFinite
+                    .at(format!("{}: step {step}", fixture.name)));
             }
         }
     }

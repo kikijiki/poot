@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use super::FAMILY;
 use crate::components::dims::{ConfigField, Fields};
-use crate::components::dsa::PooledDsaParams;
+use crate::components::dsa::{PooledDsaDims, PooledDsaParams, PooledIndexerDims};
 use crate::components::ffn::Glu;
 use crate::components::kda::KdaParams;
 use crate::components::mhc::MhcParams;
@@ -242,16 +242,20 @@ impl Glm53Config {
                     }
                 }
                 PooledDsaParams::new(
-                    count("num_attention_heads")?,
-                    count("q_lora_rank")?,
-                    count("kv_lora_rank")?,
-                    count("qk_nope_head_dim")?,
-                    count("v_head_dim")?,
+                    PooledDsaDims {
+                        heads: count("num_attention_heads")?,
+                        q_rank: count("q_lora_rank")?,
+                        kv_rank: count("kv_lora_rank")?,
+                        qk_dim: count("qk_nope_head_dim")?,
+                        v_dim: count("v_head_dim")?,
+                    },
                     norm,
-                    count("index_n_heads")?,
-                    count("index_head_dim")?,
-                    count("index_topk")?,
-                    count("index_kpool")?,
+                    PooledIndexerDims {
+                        heads: count("index_n_heads")?,
+                        dim: count("index_head_dim")?,
+                        topk: count("index_topk")?,
+                        pool: count("index_kpool")?,
+                    },
                 )
                 .map_err(param)
             })

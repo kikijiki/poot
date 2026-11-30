@@ -23,6 +23,8 @@
 
 use poot_kernel_ir::{BasicBlock, BlockId, Body, Terminator};
 
+use crate::StructurizeError;
+
 /// Successor block indices of a terminator.
 fn successors(t: &Terminator) -> Vec<usize> {
     match t {
@@ -300,7 +302,7 @@ fn duplicate_escape_tail(body: &mut Body, tail: &[usize], idom: &[usize], h: usi
 /// Idempotent; only inserts goto-forwarding blocks, plus a clone of a shared region-external tail when a
 /// selection's arm escapes its own region (card 461). Returns an error naming the construct if the CFG is
 /// irreducible (FR-005), or if the pass cannot converge within its block budget.
-pub(crate) fn structurize(body: &mut Body) -> Result<(), String> {
+pub(crate) fn structurize(body: &mut Body) -> Result<(), StructurizeError> {
     // Every iteration either stops or appends at least one block (a merge block, or a duplicated tail), so
     // bounding the block count bounds the loop. The bound is anchored to the body's size ON ENTRY: the old
     // `guard > blocks.len() * 8 + 256` compared the guard against a count that grows with it, so it could
@@ -314,7 +316,7 @@ pub(crate) fn structurize(body: &mut Body) -> Result<(), String> {
 
 /// [`structurize`] with an explicit ceiling on the body's block count, so the bound itself is testable
 /// (card 461: the pass must never hang the build). `block_budget` is absolute, not relative.
-fn structurize_limited(body: &mut Body, block_budget: usize) -> Result<(), String> {
+fn structurize_limited(body: &mut Body, block_budget: usize) -> Result<(), StructurizeError> {
     let entry_blocks = body.blocks.len();
     // Reject an irreducible CFG up front.
     {
@@ -326,20 +328,16 @@ fn structurize_limited(body: &mut Body, block_budget: usize) -> Result<(), Strin
             .collect();
         let idom = idoms(n, &succs, 0);
         if !is_reducible(n, &succs, &idom) {
-            return Err(
-                "irreducible control flow (a loop with multiple entries) cannot be structurized for \
-                 SPIR-V; the kernel subset should only produce reducible CFGs"
-                    .into(),
-            );
+            return Err(StructurizeError::Irreducible);
         }
     }
     loop {
         if body.blocks.len() > block_budget {
-            return Err(format!(
-                "selection structurization did not converge: the body grew from {entry_blocks} to {} \
-                 blocks (budget {block_budget})",
-                body.blocks.len()
-            ));
+            return Err(StructurizeError::NotConverged {
+                entry_blocks,
+                blocks: body.blocks.len(),
+                block_budget,
+            });
         }
         let n = body.blocks.len();
         let succs: Vec<Vec<usize>> = body
@@ -546,11 +544,7 @@ mod tests {
             switch(1, 3),
             Terminator::Return,
         ]);
-        let err = structurize(&mut b).unwrap_err();
-        assert!(
-            err.contains("irreducible"),
-            "expected irreducible diagnostic, got: {err}"
-        );
+        assert_eq!(structurize(&mut b), Err(StructurizeError::Irreducible));
     }
 
     /// `if a && b { .. } else { .. }` the way MIR writes it (card 461): both conditions branch to the SAME
@@ -645,10 +639,14 @@ mod tests {
         // reaches the ceiling fails with the typed diagnostic instead of appending forever.
         let mut b = short_circuit_with_shared_else();
         let ceiling = b.blocks.len();
-        let err = structurize_limited(&mut b, ceiling).unwrap_err();
+        let refused = structurize_limited(&mut b, ceiling);
         assert!(
-            err.contains("did not converge"),
-            "expected the block-budget diagnostic, got: {err}"
+            matches!(
+                refused,
+                Err(StructurizeError::NotConverged { entry_blocks, blocks, block_budget })
+                    if entry_blocks == ceiling && block_budget == ceiling && blocks > ceiling
+            ),
+            "expected the block-budget error, got: {refused:?}"
         );
     }
 }

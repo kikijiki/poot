@@ -5,8 +5,9 @@ use poot_target::{BufferStorage, FragmentDtype, RoundingConversions};
 use crate::KernelGenError;
 use crate::emit::Emit;
 use crate::helpers::{
-    Alloc, BodySize, Layout, WeightLane, copy, elem, emit_lds_tree_blocks_at, guard, ld,
-    lds_tree_block_count, local, row_major_strides, slice_dtype, view_eff_strides,
+    Alloc, BodySize, Layout, LdsCombine, LdsTree, TreeBlocks, WeightLane, copy, elem,
+    emit_lds_tree_blocks_at, guard, ld, lds_tree_block_count, local, row_major_strides,
+    slice_dtype, view_eff_strides,
 };
 use crate::precision::{fragment_ty, round_to_fragment, store_value, stored_ty};
 

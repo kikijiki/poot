@@ -1,0 +1,6 @@
+# The required cases of this lane that show a model decoding in a batch, one per line: binary_id<TAB>test_name.
+# The supported-models page counts these for "Batched decode". Each one asserts that its driver ran a device step
+# decoding two or more rows and reports it (poot_test_util::lane_evidence); scripts/check-required-cases.py fails
+# the lane on a listed case that reports nothing and on a required case that reports and is not listed. Every row
+# is also in vulkan.txt. Hand-maintained, in canonical (LC_ALL=C) order.
+# This lane requires no such case yet.

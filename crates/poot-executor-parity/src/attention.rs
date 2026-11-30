@@ -8,7 +8,8 @@ use poot_graph_ir::ops::{attention_masked, attention_prefill_softcap};
 use poot_graph_ir::{Builder, TensorType};
 use poot_tensor::HostTensor;
 
-use crate::{Fixture, const_fixture};
+use crate::error::CallContext;
+use crate::{Fixture, ParityError, RowCheck, const_fixture};
 
 const HQ: usize = 4;
 const HKV: usize = 2;
@@ -258,21 +259,21 @@ pub fn paged_attention_fixture() -> Fixture {
 pub fn assert_paged_attention_matches_the_oracle(
     exec: &mut dyn Executor,
     target: poot_graph_plan::Target,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     let fixture = paged_attention_fixture();
     let ops = crate::planned_ops(&fixture, target);
     if !ops.iter().any(|op| op.contains("key=Paged")) {
-        return Err(format!(
-            "paged attention: no attention reads the pools through the slot map: {ops:?}"
-        ));
+        return Err(RowCheck::NotPaged { ops }.at("paged attention"));
     }
     if let Some(movement) = ops
         .iter()
         .find(|op| op.starts_with("gather") || op.starts_with("transpose"))
     {
-        return Err(format!(
-            "paged attention: the plan still materializes the gathered view ({movement}): {ops:?}"
-        ));
+        return Err(RowCheck::GatherMaterialized {
+            movement: movement.clone(),
+            ops,
+        }
+        .at("paged attention"));
     }
     let mut oracle =
         poot_eval::test_support::weight_map_oracle::oracle_for(&fixture.graph, &fixture.store);
@@ -353,21 +354,19 @@ fn split_kv_outputs(
     exec: &mut dyn Executor,
     target: poot_graph_plan::Target,
     passes: usize,
-) -> Result<Vec<Vec<f32>>, String> {
+) -> Result<Vec<Vec<f32>>, ParityError> {
     let fixture = split_kv_fixture();
     let built = fixture.build(true);
     let planned = attention_launches(&built, target);
     if planned != (2, 1) {
-        return Err(format!(
-            "the live decode planned (dispatches, scratch) = {planned:?}, not the split plan (2, 1)"
-        ));
+        return Err(RowCheck::NotSplitPlan { planned }.at("split-KV decode"));
     }
     let inputs = fixture.inputs(&built, &[SPLIT_KV_LIVE_LENGTHS[0]], false);
     let positions: Vec<Vec<i32>> = (0..passes)
         .flat_map(|_| SPLIT_KV_LIVE_LENGTHS.iter().map(|&len| vec![len - 1]))
         .collect();
     crate::live_attention::live_steps(exec, target, &built, &inputs, &positions)
-        .map_err(|e| format!("split-KV run: {e}"))
+        .at(|| "split-KV run".to_string())
 }
 
 /// Run the low-head live decode at [`SPLIT_KV_LIVE_LENGTHS`] over one executable on `exec` at `target`:
@@ -377,28 +376,35 @@ fn split_kv_outputs(
 pub fn assert_split_kv_decode_matches_the_oracle(
     exec: &mut dyn Executor,
     target: poot_graph_plan::Target,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     let split = split_kv_outputs(exec, target, 1)?;
     let fixture = split_kv_fixture();
     let built = fixture.build(true);
     for (i, &len) in SPLIT_KV_LIVE_LENGTHS.iter().enumerate() {
         let inputs = fixture.inputs(&built, &[len], false);
         let want = fixture.oracle(&inputs, &built, &[len]);
-        if split[i].len() != want.len() {
-            return Err(format!(
-                "split-KV live length {len}: {} elements against the oracle's {}",
-                split[i].len(),
-                want.len()
-            ));
+        require_close(&split[i], &want, || format!("split-KV live length {len}"))?;
+    }
+    Ok(())
+}
+
+/// `got` has the oracle's length and every element within [`SPLIT_KV_DEVICE_TOLERANCE`] of it. A NaN or an
+/// infinity panics in `max_abs_error`, naming the element, so a non-finite output fails at any tolerance.
+fn require_close(got: &[f32], want: &[f32], at: impl Fn() -> String) -> Result<(), ParityError> {
+    if got.len() != want.len() {
+        return Err(RowCheck::Length {
+            got: got.len(),
+            want: want.len(),
         }
-        // `max_abs_error` panics on a NaN or an infinity, naming the element: a non-finite output fails
-        // the row at any tolerance.
-        let worst = poot_test_util::max_abs_error(&split[i], &want);
-        if worst > SPLIT_KV_DEVICE_TOLERANCE {
-            return Err(format!(
-                "split-KV live length {len}: worst absolute error {worst} against the oracle exceeds {SPLIT_KV_DEVICE_TOLERANCE}"
-            ));
+        .at(at()));
+    }
+    let worst = poot_test_util::max_abs_error(got, want);
+    if worst > SPLIT_KV_DEVICE_TOLERANCE {
+        return Err(RowCheck::AbsoluteError {
+            worst,
+            tolerance: SPLIT_KV_DEVICE_TOLERANCE,
         }
+        .at(at()));
     }
     Ok(())
 }
@@ -410,16 +416,16 @@ pub fn assert_split_kv_decode_matches_the_oracle(
 pub fn assert_split_kv_decode_replays_bit_identically(
     exec: &mut dyn Executor,
     target: poot_graph_plan::Target,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     let split = split_kv_outputs(exec, target, 2)?;
     let (first, second) = split.split_at(SPLIT_KV_LIVE_LENGTHS.len());
     for (i, (a, b)) in first.iter().zip(second).enumerate() {
         let same = a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
         if !same {
-            return Err(format!(
-                "split-KV replay of live length {} is not bit-identical to the first pass",
+            return Err(RowCheck::ReplayDiffers.at(format!(
+                "split-KV replay of live length {}",
                 SPLIT_KV_LIVE_LENGTHS[i]
-            ));
+            )));
         }
     }
     Ok(())
@@ -437,7 +443,8 @@ const LARGE_CAPACITY: usize = 4096;
 fn planned_grid(
     built: &poot_eval::test_support::live_attention::LiveAttentionGraph,
     target: poot_graph_plan::Target,
-) -> Result<usize, String> {
+) -> Result<usize, ParityError> {
+    let at = "the live decode's grid";
     let program = crate::live_attention::compile_live(&built.graph, target);
     let mut found = None;
     for (_, _, stage) in program.stages() {
@@ -449,17 +456,18 @@ fn planned_grid(
                 spec,
             )) = stage.kernel_choice(eqn)
             else {
-                return Err("the live decode did not plan a generated attention".to_string());
+                return Err(RowCheck::NotGeneratedAttention.at(at));
             };
             let poot_kernelgen::AttentionSchedule::SplitKv { splits, .. } = spec.schedule else {
-                return Err(format!(
-                    "the live decode did not plan the split plan: {spec:?}"
-                ));
+                return Err(RowCheck::NotSplitSchedule {
+                    spec: Box::new(spec.clone()),
+                }
+                .at(at));
             };
             found = Some(splits);
         }
     }
-    found.ok_or_else(|| "the live decode keeps one attention equation".to_string())
+    found.ok_or_else(|| RowCheck::NoAttention.at(at))
 }
 
 /// The split-KV decode over the same live prefix of a 256-key and of a 4096-key cache gives bit-identical
@@ -471,7 +479,7 @@ fn planned_grid(
 pub fn assert_split_kv_decode_is_capacity_independent(
     exec: &mut dyn Executor,
     target: poot_graph_plan::Target,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     let at = |cap| poot_eval::test_support::live_attention::LiveAttentionFixture {
         cap,
         ..split_kv_fixture()
@@ -483,10 +491,13 @@ pub fn assert_split_kv_decode_is_capacity_independent(
         planned_grid(&large_built, target)?,
     );
     if small_grid >= large_grid {
-        return Err(format!(
-            "the two capacities must plan different grids, the larger the wider: {small_grid} splits at \
-             {SMALL_CAPACITY} keys, {large_grid} at {LARGE_CAPACITY}"
-        ));
+        return Err(RowCheck::GridsNotWider {
+            small_grid,
+            small_capacity: SMALL_CAPACITY,
+            large_grid,
+            large_capacity: LARGE_CAPACITY,
+        }
+        .at("split-KV capacity independence"));
     }
     for len in CAPACITY_LIVE_LENGTHS {
         let small_inputs = small.inputs(&small_built, &[len], true);
@@ -519,7 +530,7 @@ pub fn assert_split_kv_decode_is_capacity_independent(
             &small_inputs,
             &positions,
         )
-        .map_err(|e| format!("capacity {SMALL_CAPACITY} live length {len}: {e}"))?;
+        .at(|| format!("capacity {SMALL_CAPACITY} live length {len}"))?;
         let from_large = crate::live_attention::live_steps(
             exec,
             target,
@@ -527,21 +538,24 @@ pub fn assert_split_kv_decode_is_capacity_independent(
             &large_inputs,
             &positions,
         )
-        .map_err(|e| format!("capacity {LARGE_CAPACITY} live length {len}: {e}"))?;
+        .at(|| format!("capacity {LARGE_CAPACITY} live length {len}"))?;
         let bits = |steps: &[Vec<f32>]| -> Vec<u32> {
             steps.iter().flatten().map(|x| x.to_bits()).collect()
         };
         if from_small[0].iter().any(|x| !x.is_finite()) {
-            return Err(format!(
-                "live length {len}: a non-finite output at capacity {SMALL_CAPACITY}: {:?}",
+            return Err(RowCheck::NonFinite.at(format!(
+                "live length {len} at capacity {SMALL_CAPACITY}: {:?}",
                 from_small[0]
-            ));
+            )));
         }
         if bits(&from_small) != bits(&from_large) {
-            return Err(format!(
-                "live length {len}: the output at capacity {LARGE_CAPACITY} ({large_grid} splits) is not \
-                 bit-identical to capacity {SMALL_CAPACITY} ({small_grid} splits)"
-            ));
+            return Err(RowCheck::CapacityDependent {
+                small_grid,
+                small_capacity: SMALL_CAPACITY,
+                large_grid,
+                large_capacity: LARGE_CAPACITY,
+            }
+            .at(format!("live length {len}")));
         }
     }
     Ok(())
@@ -585,7 +599,7 @@ fn gqa_fixtures() -> [poot_eval::test_support::live_attention::LiveAttentionFixt
 pub fn assert_gqa_decode_matches_the_oracle(
     exec: &mut dyn Executor,
     target: poot_graph_plan::Target,
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     for fixture in gqa_fixtures() {
         let label = format!(
             "n_rep {} dk {} dv {}",
@@ -597,29 +611,15 @@ pub fn assert_gqa_decode_matches_the_oracle(
         // The plan must hold the generated attention (at least one dispatch), not the primitives.
         let (dispatches, _) = attention_launches(&built, target);
         if dispatches == 0 {
-            return Err(format!(
-                "{label}: the live decode planned no attention dispatch"
-            ));
+            return Err(RowCheck::NoAttentionDispatch.at(label));
         }
         let inputs = fixture.inputs(&built, &[GQA_LIVE_LENGTHS[0]], false);
         let positions: Vec<Vec<i32>> = GQA_LIVE_LENGTHS.iter().map(|&len| vec![len - 1]).collect();
         let got = crate::live_attention::live_steps(exec, target, &built, &inputs, &positions)
-            .map_err(|e| format!("{label}: grouped-query run: {e}"))?;
+            .at(|| format!("{label}: grouped-query run"))?;
         for (step, &len) in GQA_LIVE_LENGTHS.iter().enumerate() {
             let want = fixture.oracle(&inputs, &built, &[len]);
-            if got[step].len() != want.len() {
-                return Err(format!(
-                    "{label}, live length {len}: {} elements against the oracle's {}",
-                    got[step].len(),
-                    want.len()
-                ));
-            }
-            let worst = poot_test_util::max_abs_error(&got[step], &want);
-            if worst > SPLIT_KV_DEVICE_TOLERANCE {
-                return Err(format!(
-                    "{label}, live length {len}: worst absolute error {worst} against the oracle exceeds {SPLIT_KV_DEVICE_TOLERANCE}"
-                ));
-            }
+            require_close(&got[step], &want, || format!("{label}, live length {len}"))?;
         }
     }
     Ok(())
@@ -728,7 +728,7 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
     exec: &mut dyn Executor,
     targets: &poot_graph_plan::staged::TargetSet,
     devices: [poot_graph_plan::multi_device::topology::DeviceId; 2],
-) -> Result<(), String> {
+) -> Result<(), ParityError> {
     use poot_eval::test_support::live_attention::Inputs;
     use poot_executor::{NoSync, StepInputs};
     use poot_graph_ir::test_support::const_weights::ConstWeights;
@@ -741,6 +741,8 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
     use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
     use poot_tensor::HostView;
 
+    let pipeline = "split-KV pipeline";
+    let call = |what: &'static str| move || format!("split-KV pipeline: {what}");
     let (graph, tensors) = split_kv_pipeline_graph();
     let mut store = WeightStore::builder();
     let mut pos_key = None;
@@ -752,22 +754,24 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
                 let tensor = &tensors
                     .iter()
                     .find(|(n, _)| *n == name)
-                    .ok_or_else(|| format!("no tensor for const {name}"))?
+                    .ok_or_else(|| RowCheck::MissingTensor { name: name.clone() }.at(pipeline))?
                     .1;
                 let dense = DenseWeight::try_new(
                     poot_tensor::DType::F32,
                     tensor.shape().to_vec(),
                     StoredBytes::from(tensor.view().bytes().to_vec()),
                 )
-                .map_err(|e| format!("{name}: {e}"))?;
+                .at(|| format!("{pipeline}: weight {name}"))?;
                 store
                     .insert(name, WeightEntry::Dense(dense))
-                    .map_err(|e| format!("weights: {e}"))?;
+                    .at(call("weights"))?;
             }
             Storage::Slot(Slot::Pos) => {
                 pos_key = Some((meta.slot_key().unwrap().clone(), meta.aval.shape.clone()));
             }
-            other => return Err(format!("unexpected pipeline input storage {other:?}")),
+            other => {
+                return Err(RowCheck::UnexpectedInput { storage: other }.at(pipeline));
+            }
         }
     }
     let store = std::sync::Arc::new(store.build());
@@ -786,27 +790,23 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
         &CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
-    .map_err(|e| format!("compile_staged: {e}"))?;
+    .at(call("compile_staged"))?;
     let mut planned = Vec::new();
     for (_, device, stage) in program.stages() {
         planned.push((device, stage_attention_launches(stage)));
     }
     let want_plan: Vec<_> = devices.iter().map(|&d| (d, Some((2, 1)))).collect();
     if planned != want_plan {
-        return Err(format!(
-            "each stage must plan its one attention as the split plan (2, 1) on its device: {planned:?}"
-        ));
+        return Err(RowCheck::StagePlans { planned }.at(pipeline));
     }
-    let (key, shape) = pos_key.ok_or("the pipeline reads Slot::Pos")?;
+    let (key, shape) = pos_key.ok_or_else(|| RowCheck::NoPositionSlot.at(pipeline))?;
     let exe = exec
         .load_weights(
             std::sync::Arc::clone(&store),
             std::sync::Arc::new(weights.map()),
         )
-        .map_err(|e| format!("load_weights: {e}"))?;
-    let entry = exec
-        .add_entry(exe, &program)
-        .map_err(|e| format!("add_entry: {e}"))?;
+        .at(call("load_weights"))?;
+    let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;
     let mut outcome = Ok(());
     let fixture = split_kv_fixture();
     let single = fixture.build(true);
@@ -828,7 +828,7 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
         );
         let got = exec
             .step(exe, entry, &step_in, &mut NoSync)
-            .map_err(|e| format!("pipeline step at length {len}: {e}"))
+            .at(|| format!("{pipeline} step at length {len}"))
             .and_then(|mut output| {
                 output
                     .read()
@@ -840,7 +840,7 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
                             .map(|chunk| f32::from_le_bytes(*chunk))
                             .collect::<Vec<f32>>()
                     })
-                    .map_err(|e| format!("read: {e}"))
+                    .at(call("read"))
             });
         let got = match got {
             Ok(got) => got,
@@ -858,11 +858,11 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
             ]));
             let layer = fixture.oracle(&inputs, &single, &[len]);
             if layer.len() != want.len() {
-                outcome = Err(format!(
-                    "split-KV pipeline length {len}: {} elements against the oracle's {}",
-                    got.len(),
-                    layer.len()
-                ));
+                outcome = Err(RowCheck::Length {
+                    got: got.len(),
+                    want: layer.len(),
+                }
+                .at(format!("{pipeline} length {len}")));
                 break;
             }
             for (w, l) in want.iter_mut().zip(&layer) {
@@ -872,17 +872,13 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
         if outcome.is_err() {
             break;
         }
-        let worst = poot_test_util::max_abs_error(&got, &want);
-        if worst > SPLIT_KV_DEVICE_TOLERANCE {
-            outcome = Err(format!(
-                "split-KV pipeline live length {len}: worst absolute error {worst} against the oracle exceeds {SPLIT_KV_DEVICE_TOLERANCE}"
-            ));
+        outcome = require_close(&got, &want, || format!("{pipeline} live length {len}"));
+        if outcome.is_err() {
             break;
         }
     }
-    exec.remove_entry(exe, entry)
-        .map_err(|e| format!("remove_entry: {e}"))?;
-    exec.unload(exe).map_err(|e| format!("unload: {e}"))?;
+    exec.remove_entry(exe, entry).at(call("remove_entry"))?;
+    exec.unload(exe).at(call("unload"))?;
     outcome
 }
 

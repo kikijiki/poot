@@ -182,9 +182,10 @@ pub struct Prepared {
 /// Why a tower could not encode a row.
 #[derive(Debug, thiserror::Error)]
 pub enum TowerError {
-    /// The row is the client's to fix: more patches than the tower takes.
-    #[error("{0}")]
-    Refused(String),
+    /// The row is the client's to fix: more patches than the tower takes. The cause is the tower
+    /// driver's own refusal.
+    #[error(transparent)]
+    Refused(Box<dyn Error + Send + Sync>),
     /// The tower or its driver failed.
     #[error(transparent)]
     Failed(Box<dyn Error + Send + Sync>),
@@ -202,17 +203,35 @@ pub trait Towers {
 #[derive(Debug, thiserror::Error)]
 pub enum FrontEndError {
     /// The media or the question are the client's to fix.
-    #[error("{0}")]
-    Refused(String),
+    #[error(transparent)]
+    Refused(#[from] MediaRefusal),
     /// The front end or its tower failed.
     #[error(transparent)]
     Failed(Box<dyn Error + Send + Sync>),
 }
 
+/// Why a request's media or question are refused: which part of the way to a prompt refused them, with the
+/// refusal's own typed error. It names no family: a family's limit is its own error type, carried here.
+#[derive(Debug, thiserror::Error)]
+pub enum MediaRefusal {
+    /// The turns do not carry the request's media.
+    #[error(transparent)]
+    Turns(#[from] TurnMediaError),
+    /// An item's bytes are not an image the driver decodes.
+    #[error(transparent)]
+    Decode(Box<dyn Error + Send + Sync>),
+    /// An item is beyond what a tower takes in one step.
+    #[error(transparent)]
+    TowerStep(Box<dyn Error + Send + Sync>),
+    /// The media are outside what the model's front end takes.
+    #[error(transparent)]
+    Unservable(Box<dyn Error + Send + Sync>),
+}
+
 impl From<TowerError> for FrontEndError {
     fn from(error: TowerError) -> Self {
         match error {
-            TowerError::Refused(reason) => Self::Refused(reason),
+            TowerError::Refused(cause) => MediaRefusal::TowerStep(cause).into(),
             failed @ TowerError::Failed(_) => Self::Failed(Box::new(failed)),
         }
     }
@@ -281,7 +300,7 @@ pub enum TurnMediaError {
 
 impl From<TurnMediaError> for FrontEndError {
     fn from(error: TurnMediaError) -> Self {
-        Self::Refused(error.to_string())
+        MediaRefusal::Turns(error).into()
     }
 }
 

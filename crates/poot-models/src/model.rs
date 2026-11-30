@@ -176,8 +176,11 @@ impl fmt::Display for KvDtype {
 
 /// A KV dtype name that is not one of [`KvDtype::ALL`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown KV cache dtype {0:?} (accepted: f16, bf16, f32)")]
-pub struct UnknownKvDtype(pub String);
+#[error("unknown KV cache dtype {name:?} (accepted: f16, bf16, f32)")]
+pub struct UnknownKvDtype {
+    /// The name given.
+    pub name: String,
+}
 
 impl std::str::FromStr for KvDtype {
     type Err = UnknownKvDtype;
@@ -186,7 +189,9 @@ impl std::str::FromStr for KvDtype {
         Self::ALL
             .into_iter()
             .find(|dtype| dtype.as_str() == name)
-            .ok_or_else(|| UnknownKvDtype(name.to_owned()))
+            .ok_or_else(|| UnknownKvDtype {
+                name: name.to_owned(),
+            })
     }
 }
 

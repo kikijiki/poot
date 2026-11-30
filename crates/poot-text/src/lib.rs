@@ -4,17 +4,6 @@
 //! reads no model weights and opens no device. A GGUF's vocabulary reaches it as plain data
 //! ([`GgufVocab`]); the checkpoint reader that fills it lives in `poot-llm`.
 
-/// `TextError::Msg(format!(...))`. Same argument shape as `anyhow::anyhow!(...)`. Defined at the
-/// crate root so it is textually in scope for the child modules declared below.
-macro_rules! err {
-    ($($arg:tt)*) => { $crate::TextError::Msg(format!($($arg)*)) };
-}
-
-/// `return Err(TextError::Msg(format!(...)))`. Same argument shape as `bail!(...)`.
-macro_rules! bail {
-    ($($arg:tt)*) => { return Err($crate::TextError::Msg(format!($($arg)*))) };
-}
-
 mod chat;
 mod chat_format;
 mod error;
@@ -25,7 +14,9 @@ mod tool_call;
 
 pub use chat::{ChatTemplateOverride, CheckedChatTemplate, RenderedChat, Speaker, chat_from_files};
 pub use chat_format::ChatFormat;
-pub use error::{ChatTemplateError, Result, TextError};
+pub use error::{
+    ChatRenderError, ChatTemplateError, GuidedJsonError, Result, TextError, TokenizerOp,
+};
 pub use guided::{Constraint, JsonAcceptor};
 pub use tokenize::{ChatTemplate, EncoderTokens, GgufVocab, HfTextFiles, TextCodec};
 pub use tool_call::{

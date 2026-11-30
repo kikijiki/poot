@@ -227,8 +227,8 @@ pub(crate) enum Refusal {
     InvalidContentLength,
     #[error("Content-Length appears more than once")]
     DuplicateContentLength,
-    #[error("the {0} header appears more than once")]
-    DuplicateHeader(&'static str),
+    #[error("the {header} header appears more than once")]
+    DuplicateHeader { header: &'static str },
     #[error("Transfer-Encoding is not supported: send the body with a Content-Length")]
     TransferEncoding,
     #[error("a POST needs a Content-Length")]
@@ -255,7 +255,7 @@ impl Refusal {
             Self::HeadersTooLarge => 431,
             Self::InvalidContentLength
             | Self::DuplicateContentLength
-            | Self::DuplicateHeader(_)
+            | Self::DuplicateHeader { .. }
             | Self::TruncatedBody
             | Self::MissingHost
             | Self::BodyNotUtf8 => 400,
@@ -346,7 +346,7 @@ fn single_header(
     value: &str,
 ) -> Result<(), Refusal> {
     if slot.replace(value.trim().to_string()).is_some() {
-        return Err(Refusal::DuplicateHeader(name));
+        return Err(Refusal::DuplicateHeader { header: name });
     }
     Ok(())
 }

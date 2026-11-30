@@ -65,13 +65,15 @@ fn a_forced_call_is_constrained_by_the_models_own_grammar() {
     let mut sampler = apply_guided(
         Sampler::greedy(),
         &text,
-        &None,
-        &None,
-        &None,
-        &None,
-        &None,
-        &tools,
-        &Some(serde_json::json!("required")),
+        GuidedFields {
+            guided_choice: &None,
+            guided_regex: &None,
+            guided_grammar: &None,
+            guided_json: &None,
+            response_format: &None,
+            tools: &tools,
+            tool_choice: &Some(serde_json::json!("required")),
+        },
     )
     .expect("a forced call builds");
     let b = text.encode("b").expect("encode b").pop().expect("a token");
@@ -91,13 +93,15 @@ fn a_model_with_no_tool_codec_is_not_forced() {
     let mut sampler = apply_guided(
         Sampler::greedy(),
         &text,
-        &None,
-        &None,
-        &None,
-        &None,
-        &None,
-        &tools,
-        &Some(serde_json::json!("required")),
+        GuidedFields {
+            guided_choice: &None,
+            guided_regex: &None,
+            guided_grammar: &None,
+            guided_json: &None,
+            response_format: &None,
+            tools: &tools,
+            tool_choice: &Some(serde_json::json!("required")),
+        },
     )
     .expect("an unforceable family is not an error");
     let pick = sampler

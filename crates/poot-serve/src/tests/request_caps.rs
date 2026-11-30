@@ -6,7 +6,7 @@
 use std::cell::Cell;
 use std::io::Cursor;
 
-use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, Prepared};
+use poot_models::multimodal::front_end::{ChatTurn, FrontEndError, MediaRefusal, Prepared};
 
 use super::*;
 use crate::api::{MAX_LOGIT_BIAS_ENTRIES, MAX_STOP_BYTES, MAX_TOTAL_STOP_BYTES};
@@ -41,11 +41,11 @@ impl ImageLowering for FakeFrontEnd {
     ) -> Result<Prepared, FrontEndError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match &self.behaviour {
-            Behaviour::Refuse => Err(FrontEndError::Refused("the fake refuses".into())),
+            Behaviour::Refuse => Err(MediaRefusal::Unservable("the fake refuses".into()).into()),
             Behaviour::Panic => panic!("the fake vision tower broke"),
             Behaviour::Hang(gate) => {
                 let _ = gate.recv();
-                Err(FrontEndError::Refused("released".into()))
+                Err(MediaRefusal::Unservable("released".into()).into())
             }
         }
     }

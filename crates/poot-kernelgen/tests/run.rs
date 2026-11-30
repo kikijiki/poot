@@ -703,9 +703,11 @@ fn matmul_bias_epilogue() {
         &kg::matmul_batched_epilogue_dt_grid(
             "mmbias",
             poot_kernel_ir::Ty::F32,
-            &[1, 1, 3],
-            &[1, 1, 4],
-            &[4, 3],
+            &kg::MatmulShapes {
+                out_shape: vec![1, 1, 3],
+                a_shape: vec![1, 1, 4],
+                b_shape: vec![4, 3],
+            },
             &bias_epilogue(&[1, 1, 3], &[3]),
             None,
             poot_target::RoundingConversions::NONE,
@@ -1342,7 +1344,7 @@ fn dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain() {
 /// the body's epilogue equals the same body without one followed by the two f32 adds on the host, bit for bit,
 /// for three blocks of a ragged row tile.
 ///
-/// Mutation: drop the epilogue from the store chain of `tiled_body` (`contraction/tiled.rs`): the fused output is
+/// Mutation: drop the epilogue from `emit_stores` (`contraction/tiled.rs`): the fused output is
 /// the plain product and this row goes red.
 #[test]
 fn batched_dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain() {
@@ -1854,8 +1856,10 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
                     kg::Layout::contiguous(&[8usize]),
                 ],
                 &rmsnorm_kernel(8, eps),
-                4,
-                1,
+                kg::RowGrid {
+                    width: 4,
+                    x_groups: 1,
+                },
                 poot_target::RoundingConversions::NONE,
             )
             .expect("fused_row_parallel precondition"),
@@ -1868,8 +1872,10 @@ fn every_hot_synthesized_kernel_validates_as_spirv() {
                 &[&[2usize, 10][..]],
                 &[kg::Layout::contiguous(&[2usize, 10])],
                 &softmax_kernel(10),
-                4,
-                1,
+                kg::RowGrid {
+                    width: 4,
+                    x_groups: 1,
+                },
                 poot_target::RoundingConversions::NONE,
             )
             .expect("fused_row_parallel precondition"),
@@ -2050,9 +2056,11 @@ fn matmul_epilogue_chain_matches_cpu() {
     let body = kg::matmul_batched_epilogue_dt_grid(
         "mm_epilogue",
         Ty::F32,
-        &out_shape,
-        &[1, 2, 3, 4],
-        &[1, 1, 4, 5],
+        &kg::MatmulShapes {
+            out_shape: out_shape.to_vec(),
+            a_shape: vec![1, 2, 3, 4],
+            b_shape: vec![1, 1, 4, 5],
+        },
         &chain_epilogue(Ty::F32, &out_shape),
         None,
         poot_target::RoundingConversions::NONE,
@@ -2231,9 +2239,11 @@ fn epilogue_bodies_compile_to_valid_spirv_and_nvptx() {
             let body = kg::matmul_batched_epilogue_dt_grid(
                 "epilogue_serial_narrow",
                 dt.clone(),
-                &[2, 3, 5],
-                &[2, 3, 4],
-                &[2, 4, 5],
+                &kg::MatmulShapes {
+                    out_shape: vec![2, 3, 5],
+                    a_shape: vec![2, 3, 4],
+                    b_shape: vec![2, 4, 5],
+                },
                 &chain_epilogue(dt.clone(), &[2, 3, 5]),
                 None,
                 poot_target::RoundingConversions::NONE,

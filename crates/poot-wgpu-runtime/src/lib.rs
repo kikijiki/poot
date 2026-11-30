@@ -58,9 +58,10 @@ mod timestamps;
 use crate::context::counters::Counter;
 use crate::pipeline::{CachedPipeline, DeviceTimingAccumulator, PendingDeviceTiming, PendingFault};
 pub use buffer::{WgpuBuffer, WgpuKernelArg};
+pub use context::CachedDispatchRequest;
 #[cfg(any(test, feature = "test-support"))]
 pub use context::KernelBuffer;
-pub use error::WgpuError;
+pub use error::{DeviceLoss, WgpuError};
 pub use pipeline::{CachedDispatch, DeviceTimingResult};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

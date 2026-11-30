@@ -29,7 +29,7 @@ use super::{RegisterTiling, Schedule};
 use crate::KernelGenError;
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLane, WeightLayout, elem, guard};
-use crate::microtile::{MicroTile, Staged, StagedMajor, StoreAt};
+use crate::microtile::{Acc, Elements, Geometry, MicroTile, Staged, StagedMajor, StoreAt};
 use crate::precision::{ProductRead, StagedTerms, store_value, stored_ty};
 
 /// The CFG [`tiled_body`] builds: the `GroupX`, `GroupY` and `LocalX` reads, the setup block, the pipelined `K`
@@ -406,33 +406,20 @@ pub(crate) fn tiled_body(
         launch.layout == WeightLayout::Kn,
         "the weight read is the launch's layout"
     );
-    let (shape, run) = (launch.shape, launch.run);
+    let shape = launch.shape;
     let (owners, micro) = (shape.owners, shape.micro);
-    let (edge_m, edge_n) = micro.output_tile(owners.0, owners.1);
     // One LDS row of a staged tile is padded, so the cooperative stores (adjacent lanes adjacent in the tile's
     // rows or columns, or in a row's depth) and the dot reads (adjacent lanes adjacent in a register tile, or a
     // fragment lane reading its row) spread over the banks.
     let [a_tile, b_tile] = shape.tiles();
-    let (stride_a, stride_b) = (a_tile.stride, b_tile.stride);
     let lane_count = shape.lane_count();
-    let depth = shape.depth;
     // The block past the store chain: its return, where an empty grouped tile also goes.
     let ret = STORES + 2 * micro.accumulators() as u32;
     let n_inputs = (params.len() - 1) as u32;
-    // The staged tiles' LDS arrays: the activation's and the weight's (`hi`) parts, then the `lo` part of each
-    // operand that is split ([`StagedTerms`]), then the scratch an `Opaque` fragment spills to.
     let terms = read.staged_terms();
     let scratch = micro
         .needs_spill()
         .then_some((terms.activation + terms.weight) as u8);
-    let a_array = |term: usize| if term == 0 { 0 } else { 2 };
-    let b_array = |term: usize| {
-        if term == 0 {
-            1
-        } else {
-            1 + terms.activation as u8
-        }
-    };
     let mut al = Alloc::new(params);
     let gx = al.add(Ty::Usize, false);
     let gy = al.add(Ty::Usize, false);
@@ -442,23 +429,273 @@ pub(crate) fn tiled_body(
     let b_slab = al.add(Ty::Usize, true);
     let mut acc = micro.accumulator(&mut al);
 
-    let thread_index = |destination: Local, dim: IndexAxis, target: u32| BasicBlock {
+    // --- setup: tile coordinates, the loop-invariant parts of every staged slot, the accumulators ---
+    let (tile, mut setup_statements) = emit_grid_tile(
+        &mut al,
+        launch,
+        TileSources {
+            metadata,
+            out,
+            gx,
+            gy,
+            grouped: grouped.is_some(),
+        },
+    );
+    let mut setup = Emit::new(&mut al);
+
+    // The owner map: which tile row and column each of this lane's accumulator elements is.
+    let geometry = micro.geometry(&mut setup, l, owners.0, owners.1);
+
+    // A grouped tile: tile `tile_row` of the grouping, whose `edge_m` positions start at `row_base` (the grid's one
+    // block; a folded grid's padding workgroup, past it, stores nothing and its reads are clamped in range).
+    let grouped_tile = grouped
+        .as_ref()
+        .map(|grouped| emit_grouped_tile(&mut setup, &tile, grouped.groups));
+    let row_map = grouped_tile.map(|tile| (tile.groups, tile.last_position));
+
+    let lanes = LaneSlots { l, launch, b_slab };
+    let (edge_m, edge_n) = micro.output_tile(owners.0, owners.1);
+    let a_runs = emit_run_slots(
+        &mut setup,
+        lanes,
+        a_tile,
+        RunSource {
+            edge: edge_m,
+            base: tile.row_base,
+            row0: tile.block_row0,
+            max_row: tile.max_row,
+            row_stride: Some(tile.k),
+            row_map,
+        },
+    );
+    let b_slots = match weight {
+        TiledWeight::Rows(_) => emit_run_slots(
+            &mut setup,
+            lanes,
+            b_tile,
+            RunSource {
+                edge: edge_n,
+                base: tile.col_base,
+                row0: tile.block_weight_row0,
+                max_row: tile.max_weight_row,
+                row_stride: None,
+                row_map: None,
+            },
+        ),
+        TiledWeight::Columns { .. } => emit_column_slots(&mut setup, lanes, &tile, b_tile),
+    };
+
+    // A grouped tile's expert: its weight state, the `[K, N]` slab it reads, and the poison its stores add.
+    let mut step_state = Vec::new();
+    let poison = grouped_tile.map(|grouped_at| {
+        let grouped = grouped.expect("a grouped tile has its grouping");
+        let experts = emit_read_meta(&mut setup, metadata, grouped.experts_word);
+        let RowExpert { expert, valid } =
+            emit_row_expert(&mut setup, grouped_at.groups, grouped_at.expert_at, experts);
+        step_state = (grouped.step)(&mut setup, expert);
+        if matches!(weight, TiledWeight::Columns { .. }) {
+            emit_slab(&mut setup, &tile, expert, b_slab);
+        }
+        emit_poison(&mut setup, valid)
+    });
+
+    micro.zero(&mut setup, &mut acc);
+    setup.assign(Place::local(kt), Rvalue::Use(cu(0)));
+    setup_statements.extend(setup.take());
+    let setup_block = BasicBlock {
+        statements: setup_statements,
+        terminator: match grouped_tile {
+            Some(tile) => guard(tile.occupied, ret, PROLOGUE),
+            None => goto(PROLOGUE),
+        },
+    };
+
+    let rounds = Rounds {
+        launch,
+        tile,
+        read,
+        activation,
+        a_runs,
+        b_slots,
+        b_slab,
+        step_state,
+    };
+    let mut dot = Dot {
+        shape,
+        terms,
+        geometry: &geometry,
+        acc: &mut acc,
+    };
+    let pipeline = emit_pipeline(&mut al, &rounds, &mut weight, &mut dot, kt);
+
+    // --- drain and finish: an `Opaque` fragment accumulator spills to workgroup memory and, once every wave has,
+    // is read back element by element; any other accumulator is read in place ---
+    let mut drain = Emit::new(&mut al);
+    micro.spill(&mut drain, &geometry, &acc, scratch);
+    let drain = BasicBlock {
+        statements: drain.take(),
+        terminator: if micro.needs_spill() {
+            barrier(FINISH)
+        } else {
+            goto(FINISH)
+        },
+    };
+    let mut finish = Emit::new(&mut al);
+    let elements = micro.elements(&mut finish, &geometry, acc, scratch);
+    let finish = BasicBlock {
+        statements: finish.take(),
+        terminator: goto(STORES),
+    };
+
+    let mut blocks_out = vec![
+        thread_index(gx, IndexAxis::GroupX, GROUP_Y),
+        thread_index(gy, IndexAxis::GroupY, LANE),
+        thread_index(l, IndexAxis::LocalX, SETUP),
+        setup_block,
+    ];
+    blocks_out.extend(pipeline);
+    blocks_out.extend([drain, finish]);
+    debug_assert_eq!(blocks_out.len() as u32, STORES);
+    let stores = emit_stores(
+        &mut al,
+        elements,
+        OutputStores {
+            out,
+            tile,
+            grouped_tile,
+            poison,
+            epilogue,
+            read,
+        },
+    );
+    blocks_out.extend(stores);
+    debug_assert_eq!(blocks_out.len() as u32, ret);
+    blocks_out.push(BasicBlock {
+        statements: vec![],
+        terminator: Terminator::Return,
+    });
+
+    let mut body = Body::new(name, n_inputs, al.locals, blocks_out);
+    body.workgroup_size = [lane_count as u32, 1, 1];
+    body.workgroup_locals = workgroup_locals(shape, terms, scratch.is_some());
+    body
+}
+
+/// A block that reads one thread index into `destination` and goes to block `target`.
+fn thread_index(destination: Local, dim: IndexAxis, target: u32) -> BasicBlock {
+    BasicBlock {
         statements: vec![],
         terminator: Terminator::ThreadIndexCall {
             destination: Place::local(destination),
             dim,
             target: BlockId { index: target },
         },
-    };
-    let goto = |target: u32| Terminator::Goto {
-        target: BlockId { index: target },
-    };
-    let barrier = |target: u32| Terminator::Barrier {
-        target: BlockId { index: target },
-    };
+    }
+}
 
-    // --- setup: tile coordinates, the loop-invariant parts of every staged slot, the accumulators ---
-    let mut setup = Emit::new(&mut al);
+fn goto(target: u32) -> Terminator {
+    Terminator::Goto {
+        target: BlockId { index: target },
+    }
+}
+
+fn barrier(target: u32) -> Terminator {
+    Terminator::Barrier {
+        target: BlockId { index: target },
+    }
+}
+
+/// The LDS arrays, in array order: the activation, the weight, then the activation's `lo` part and the weight's,
+/// when split ([`StagedTerms`]), then the f32 scratch of an `Opaque` fragment (`spills`).
+fn workgroup_locals(
+    shape: LaunchShape,
+    terms: StagedTerms,
+    spills: bool,
+) -> Vec<WorkgroupLocalDecl> {
+    let micro = shape.micro;
+    let [a_tile, b_tile] = shape.tiles();
+    let arrays = [
+        (a_tile.len, 1),
+        (b_tile.len, 1),
+        (a_tile.len, terms.activation - 1),
+        (b_tile.len, terms.weight - 1),
+    ];
+    let mut locals: Vec<WorkgroupLocalDecl> = arrays
+        .into_iter()
+        .flat_map(|(len, count)| std::iter::repeat_n(len, count))
+        .map(|len| WorkgroupLocalDecl {
+            elem_ty: micro.staged_ty(),
+            len: len as u32,
+        })
+        .collect();
+    let scratch_words = micro.scratch_words(shape.owners.0 * shape.owners.1);
+    if spills {
+        locals.push(WorkgroupLocalDecl {
+            elem_ty: Ty::F32,
+            len: scratch_words as u32,
+        });
+    }
+    locals
+}
+
+/// Where the grid tile's coordinates come from.
+#[derive(Clone, Copy)]
+struct TileSources {
+    metadata: Local,
+    out: Local,
+    gx: Local,
+    gy: Local,
+    /// Whether the rows are grouped by expert ([`GroupedRows`]).
+    grouped: bool,
+}
+
+/// What the setup block knows about this workgroup's tile and the extents around it, loop-invariant.
+#[derive(Clone, Copy)]
+struct GridTile {
+    k: Local,
+    out_per_block: Local,
+    m_per_block: Local,
+    /// The output rows and the blocks they fall in.
+    rows: Local,
+    blocks: Local,
+    weight_rows: Local,
+    max_weight_row: Local,
+    max_row: Local,
+    /// With a `K` tail, the start of the last whole run.
+    last_run: Option<Local>,
+    /// The tile rows of a block's grid.
+    tiles_row: Local,
+    /// The rounds `K` takes, and the last of them.
+    kt_count: Local,
+    last_round: Local,
+    /// The tile's block, and its tile row within it.
+    block: Local,
+    tile_row: Local,
+    /// The tile's first row and column within its block.
+    row_base: Local,
+    col_base: Local,
+    /// The block's first output row and first weight row.
+    block_row0: Local,
+    block_weight_row0: Local,
+}
+
+/// Read the metadata and the output's length, and place this workgroup's tile in the grid.
+fn emit_grid_tile(
+    al: &mut Alloc,
+    launch: TiledLaunch,
+    sources: TileSources,
+) -> (GridTile, Vec<Statement>) {
+    let TileSources {
+        metadata,
+        out,
+        gx,
+        gy,
+        grouped,
+    } = sources;
+    let (shape, run) = (launch.shape, launch.run);
+    let (edge_m, edge_n) = shape.micro.output_tile(shape.owners.0, shape.owners.1);
+    let depth = shape.depth;
+    let mut setup = Emit::new(al);
     let k = emit_read_meta(&mut setup, metadata, META_K);
     let out_per_block = emit_read_meta(&mut setup, metadata, META_OUT_PER_BLOCK);
     let m_per_block = emit_read_meta(&mut setup, metadata, META_M_PER_BLOCK);
@@ -486,8 +723,8 @@ pub(crate) fn tiled_body(
         copy(out_per_block),
     );
     let blocks = match grouped {
-        Some(_) => setup.let_(Ty::Usize, Rvalue::Use(cu(1))),
-        None => bin(
+        true => setup.let_(Ty::Usize, Rvalue::Use(cu(1))),
+        false => bin(
             &mut setup,
             Ty::Usize,
             BinOp::Div,
@@ -583,416 +820,541 @@ pub(crate) fn tiled_body(
         copy(out_per_block),
     );
 
-    // The owner map: which tile row and column each of this lane's accumulator elements is.
-    let geometry = micro.geometry(&mut setup, l, owners.0, owners.1);
-
-    // A grouped tile: tile `tile_row` of the grouping, whose `edge_m` positions start at `row_base` (the grid's one
-    // block; a folded grid's padding workgroup, past it, stores nothing and its reads are clamped in range).
-    let grouped_tile = grouped.as_ref().map(|grouped| {
-        let groups = grouped.groups;
-        let last_position = bin(&mut setup, Ty::Usize, BinOp::Sub, copy(m_per_block), cu(1));
-        let last_tile = bin(&mut setup, Ty::Usize, BinOp::Sub, copy(tiles_row), cu(1));
-        let tile = bin(
-            &mut setup,
-            Ty::Usize,
-            BinOp::Min,
-            copy(tile_row),
-            copy(last_tile),
-        );
-        let expert_at = bin(
-            &mut setup,
-            Ty::Usize,
-            BinOp::Add,
-            copy(m_per_block),
-            copy(tile),
-        );
-        let in_grid = bin(&mut setup, Ty::Bool, BinOp::Eq, copy(block), cu(0));
-        let head_at = bin(
-            &mut setup,
-            Ty::Usize,
-            BinOp::Min,
-            copy(row_base),
-            copy(last_position),
-        );
-        let head = emit_grouped_row(&mut setup, groups, head_at);
-        let real = bin(&mut setup, Ty::Bool, BinOp::Lt, copy(head), copy(rows));
-        let occupied = bin(
-            &mut setup,
-            Ty::Bool,
-            BinOp::BitAnd,
-            copy(in_grid),
-            copy(real),
-        );
-        GroupedTile {
-            groups,
-            last_position,
-            expert_at,
-            in_grid,
-            occupied,
-        }
-    });
-    let row_map = grouped_tile.map(|tile| (tile.groups, tile.last_position));
-
-    // Staged run `q` of a run tile of `edge` rows: run `r = q * lane_count + l` is row `r / runs_per_row`, `K`
-    // offset `(r % runs_per_row) * run` (adjacent lanes adjacent in `K`: the coalesced direction of a row-major
-    // operand). `base` is the tile's first row in its block; `source_row0` and `source_stride` turn the row into
-    // the buffer row the run reads, clamped to the last real one. A row past the block (or the buffer) re-reads a
-    // real row: its output is never stored, and each output depends on its own row and column alone, so no edge
-    // needs a mask. Under `row_map` (a grouping and its last position) the row is a padded position, and the run
-    // reads the row that position holds (a sentinel clamps to the last real row like any edge row).
-    let stage_runs = |setup: &mut Emit,
-                      edge: usize,
-                      (stride, major): (usize, StagedMajor),
-                      base: Local,
-                      source_row0: Local,
-                      max_source_row: Local,
-                      source_stride: Option<Local>,
-                      row_map: Option<(Local, Local)>|
-     -> Vec<StagedSlot> {
-        let runs_per_row = launch.runs_per_row();
-        (0..launch.slots(edge))
-            .map(|q| {
-                let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
-                let k_chunk = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(runs_per_row));
-                let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_chunk), cu(run));
-                let tile_idx = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(runs_per_row));
-                let lds_idx = staged_word(setup, major, stride, k_offset, tile_idx);
-
-                let in_block = bin(setup, Ty::Usize, BinOp::Add, copy(base), copy(tile_idx));
-                let row = bin(
-                    setup,
-                    Ty::Usize,
-                    BinOp::Add,
-                    copy(source_row0),
-                    copy(in_block),
-                );
-                let row = match row_map {
-                    Some((groups, last_position)) => {
-                        let position =
-                            bin(setup, Ty::Usize, BinOp::Min, copy(row), copy(last_position));
-                        emit_grouped_row(setup, groups, position)
-                    }
-                    None => row,
-                };
-                let source_row = bin(
-                    setup,
-                    Ty::Usize,
-                    BinOp::Min,
-                    copy(row),
-                    copy(max_source_row),
-                );
-                let source = match source_stride {
-                    Some(stride) => {
-                        bin(setup, Ty::Usize, BinOp::Mul, copy(source_row), copy(stride))
-                    }
-                    None => source_row,
-                };
-                StagedSlot {
-                    k_offset,
-                    lds_idx,
-                    source,
-                }
-            })
-            .collect()
-    };
-    let a_runs = stage_runs(
-        &mut setup,
-        edge_m,
-        (stride_a, a_tile.major),
-        row_base,
-        block_row0,
+    let grid = GridTile {
+        k,
+        out_per_block,
+        m_per_block,
+        rows,
+        blocks,
+        weight_rows,
+        max_weight_row,
         max_row,
-        Some(k),
-        row_map,
+        last_run,
+        tiles_row,
+        kt_count,
+        last_round,
+        block,
+        tile_row,
+        row_base,
+        col_base,
+        block_row0,
+        block_weight_row0,
+    };
+    (grid, setup.take())
+}
+
+/// Place a grouped tile: tile `tile_row` of the grouping, whether the workgroup is in the grid's one block, and
+/// whether the tile holds a row.
+fn emit_grouped_tile(setup: &mut Emit, grid: &GridTile, groups: Local) -> GroupedTile {
+    let GridTile {
+        m_per_block,
+        tiles_row,
+        tile_row,
+        block,
+        row_base,
+        rows,
+        ..
+    } = *grid;
+    let last_position = bin(setup, Ty::Usize, BinOp::Sub, copy(m_per_block), cu(1));
+    let last_tile = bin(setup, Ty::Usize, BinOp::Sub, copy(tiles_row), cu(1));
+    let tile = bin(
+        setup,
+        Ty::Usize,
+        BinOp::Min,
+        copy(tile_row),
+        copy(last_tile),
     );
-    let b_slots = match weight {
-        TiledWeight::Rows(_) => stage_runs(
-            &mut setup,
-            edge_n,
-            (stride_b, b_tile.major),
-            col_base,
-            block_weight_row0,
-            max_weight_row,
-            None,
-            None,
-        ),
-        // Staged block `q` of a `[K, N]` tile ([`ColumnBlock`]: `cols` columns by `deep` `K` values): block
-        // `r = q * lane_count + l` starts at column `(r % (edge_n / cols)) * cols` and `K` offset
-        // `(r / (edge_n / cols)) * deep` (adjacent lanes adjacent in `N`). `source` is its first column, clamped so
-        // the block ends at the block's last real column: `out_per_block` is a multiple of `cols`, so a block is
-        // wholly in range or wholly past it, and one past it re-reads a real one (its outputs are never stored).
-        // The slab it sits in is `b_slab`: the block's (a padding workgroup's block clamped to the last real one),
-        // or under a grouping the tile's expert's (set with the expert, below).
-        TiledWeight::Columns { .. } => {
-            let max_block = bin(&mut setup, Ty::Usize, BinOp::Sub, copy(blocks), cu(1));
-            let real_block = bin(
-                &mut setup,
+    let expert_at = bin(setup, Ty::Usize, BinOp::Add, copy(m_per_block), copy(tile));
+    let in_grid = bin(setup, Ty::Bool, BinOp::Eq, copy(block), cu(0));
+    let head_at = bin(
+        setup,
+        Ty::Usize,
+        BinOp::Min,
+        copy(row_base),
+        copy(last_position),
+    );
+    let head = emit_grouped_row(setup, groups, head_at);
+    let real = bin(setup, Ty::Bool, BinOp::Lt, copy(head), copy(rows));
+    let occupied = bin(setup, Ty::Bool, BinOp::BitAnd, copy(in_grid), copy(real));
+    GroupedTile {
+        groups,
+        last_position,
+        expert_at,
+        in_grid,
+        occupied,
+    }
+}
+
+/// What every staged slot is cut from: the lane, the launch and the slab a `[K, N]` tile reads.
+#[derive(Clone, Copy)]
+struct LaneSlots {
+    l: Local,
+    launch: TiledLaunch,
+    /// The weight slab a `[K, N]` tile reads: its block's, or a grouped tile's expert's.
+    b_slab: Local,
+}
+
+/// Where the runs of one run tile come from.
+#[derive(Clone, Copy)]
+struct RunSource {
+    /// The tile's rows.
+    edge: usize,
+    /// The tile's first row in its block.
+    base: Local,
+    /// The block's first buffer row, and the last real one.
+    row0: Local,
+    max_row: Local,
+    /// The elements of one buffer row, when the slot's source is the row's first element and not the row.
+    row_stride: Option<Local>,
+    /// A grouping and its last position, when the row is a padded position of the grouping.
+    row_map: Option<(Local, Local)>,
+}
+
+/// The lane's staged runs of one run tile: run `r = q * lane_count + l` is row `r / runs_per_row`, `K` offset
+/// `(r % runs_per_row) * run` (adjacent lanes adjacent in `K`: the coalesced direction of a row-major operand).
+/// The row becomes the buffer row the run reads, clamped to the last real one. A row past the block (or the
+/// buffer) re-reads a real row: its output is never stored, and each output depends on its own row and column
+/// alone, so no edge needs a mask. Under a `row_map` the row is a padded position, and the run reads the row that
+/// position holds (a sentinel clamps to the last real row like any edge row).
+fn emit_run_slots(
+    setup: &mut Emit,
+    lanes: LaneSlots,
+    staged: StagedTile,
+    from: RunSource,
+) -> Vec<StagedSlot> {
+    let LaneSlots { l, launch, .. } = lanes;
+    let RunSource {
+        edge,
+        base,
+        row0: source_row0,
+        max_row: max_source_row,
+        row_stride: source_stride,
+        row_map,
+    } = from;
+    let StagedTile { major, stride, .. } = staged;
+    let (run, lane_count) = (launch.run, launch.shape.lane_count());
+    let runs_per_row = launch.runs_per_row();
+    (0..launch.slots(edge))
+        .map(|q| {
+            let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
+            let k_chunk = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(runs_per_row));
+            let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_chunk), cu(run));
+            let tile_idx = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(runs_per_row));
+            let lds_idx = staged_word(setup, major, stride, k_offset, tile_idx);
+
+            let in_block = bin(setup, Ty::Usize, BinOp::Add, copy(base), copy(tile_idx));
+            let row = bin(
+                setup,
+                Ty::Usize,
+                BinOp::Add,
+                copy(source_row0),
+                copy(in_block),
+            );
+            let row = match row_map {
+                Some((groups, last_position)) => {
+                    let position =
+                        bin(setup, Ty::Usize, BinOp::Min, copy(row), copy(last_position));
+                    emit_grouped_row(setup, groups, position)
+                }
+                None => row,
+            };
+            let source_row = bin(
+                setup,
                 Ty::Usize,
                 BinOp::Min,
-                copy(block),
-                copy(max_block),
+                copy(row),
+                copy(max_source_row),
             );
-            let slab = bin(&mut setup, Ty::Usize, BinOp::Mul, copy(real_block), copy(k));
-            let slab = bin(
-                &mut setup,
-                Ty::Usize,
-                BinOp::Mul,
-                copy(slab),
-                copy(out_per_block),
-            );
-            setup.assign(Place::local(b_slab), Rvalue::Use(copy(slab)));
-            let ColumnBlock { cols, deep } = launch.columns;
-            let max_col = bin(
-                &mut setup,
-                Ty::Usize,
-                BinOp::Sub,
-                copy(out_per_block),
-                cu(cols),
-            );
-            let groups = edge_n / cols;
-            (0..groups * (depth / deep) / lane_count)
-                .map(|q| {
-                    let setup = &mut setup;
-                    let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
-                    let group = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(groups));
-                    let col = bin(setup, Ty::Usize, BinOp::Mul, copy(group), cu(cols));
-                    let k_group = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(groups));
-                    let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_group), cu(deep));
-                    let lds_idx = staged_word(setup, b_tile.major, stride_b, k_offset, col);
-                    let col = bin(setup, Ty::Usize, BinOp::Add, copy(col_base), copy(col));
-                    let source = bin(setup, Ty::Usize, BinOp::Min, copy(col), copy(max_col));
-                    StagedSlot {
-                        k_offset,
-                        lds_idx,
-                        source,
-                    }
-                })
-                .collect()
-        }
-    };
-
-    // A grouped tile's expert: its weight state, the `[K, N]` slab it reads, and the poison its stores add.
-    let mut step_state = Vec::new();
-    let poison = grouped_tile.map(|tile| {
-        let grouped = grouped.expect("a grouped tile has its grouping");
-        let experts = emit_read_meta(&mut setup, metadata, grouped.experts_word);
-        let RowExpert { expert, valid } =
-            emit_row_expert(&mut setup, tile.groups, tile.expert_at, experts);
-        step_state = (grouped.step)(&mut setup, expert);
-        if matches!(weight, TiledWeight::Columns { .. }) {
-            let slab = bin(&mut setup, Ty::Usize, BinOp::Mul, copy(expert), copy(k));
-            let slab = bin(
-                &mut setup,
-                Ty::Usize,
-                BinOp::Mul,
-                copy(slab),
-                copy(out_per_block),
-            );
-            setup.assign(Place::local(b_slab), Rvalue::Use(copy(slab)));
-        }
-        emit_poison(&mut setup, valid)
-    });
-
-    micro.zero(&mut setup, &mut acc);
-    setup.assign(Place::local(kt), Rvalue::Use(cu(0)));
-    let setup_block = BasicBlock {
-        statements: setup.take(),
-        terminator: match grouped_tile {
-            Some(tile) => guard(tile.occupied, ret, PROLOGUE),
-            None => goto(PROLOGUE),
-        },
-    };
-
-    // --- stage: every lane loads its activation runs and reads or decodes its weight slots of round `round`; the
-    // values and the LDS slots they are written to come back, so a pipelined round writes them after its dot ---
-    let mut stage_round = |load: &mut Emit, round: Local| -> Vec<StagedWrite> {
-        let mut writes = Vec::new();
-        let read_round = bin(load, Ty::Usize, BinOp::Min, copy(round), copy(last_round));
-        let kt_base = bin(load, Ty::Usize, BinOp::Mul, copy(read_round), cu(depth));
-        // A run's start. With a `K` tail it is clamped to the last whole run (a run past the end of `K` re-reads it),
-        // and the weight tile is zeroed there (`k_mask`), so the activation tile needs no mask of its own; with
-        // whole rounds no run reaches past `K`.
-        let run_start = |load: &mut Emit, k_offset: Local| {
-            let start = bin(load, Ty::Usize, BinOp::Add, copy(kt_base), copy(k_offset));
-            let clamped = match last_run {
-                Some(last_run) => bin(load, Ty::Usize, BinOp::Min, copy(start), copy(last_run)),
-                None => start,
+            let source = match source_stride {
+                Some(stride) => bin(setup, Ty::Usize, BinOp::Mul, copy(source_row), copy(stride)),
+                None => source_row,
             };
-            (start, clamped)
+            StagedSlot {
+                k_offset,
+                lds_idx,
+                source,
+            }
+        })
+        .collect()
+}
+
+/// The lane's staged blocks of a `[K, N]` tile ([`ColumnBlock`]: `cols` columns by `deep` `K` values): block
+/// `r = q * lane_count + l` starts at column `(r % (edge_n / cols)) * cols` and `K` offset
+/// `(r / (edge_n / cols)) * deep` (adjacent lanes adjacent in `N`). A slot's `source` is its first column, clamped
+/// so the block ends at the block's last real column: `out_per_block` is a multiple of `cols`, so a block is
+/// wholly in range or wholly past it, and one past it re-reads a real one (its outputs are never stored). The slab
+/// it sits in is `b_slab`: the block's (a padding workgroup's block clamped to the last real one), set here, or
+/// under a grouping the tile's expert's, set with the expert.
+fn emit_column_slots(
+    setup: &mut Emit,
+    lanes: LaneSlots,
+    tile: &GridTile,
+    b_tile: StagedTile,
+) -> Vec<StagedSlot> {
+    let LaneSlots { l, launch, b_slab } = lanes;
+    let GridTile {
+        blocks,
+        block,
+        out_per_block,
+        col_base,
+        ..
+    } = *tile;
+    let shape = launch.shape;
+    let (_, edge_n) = shape.micro.output_tile(shape.owners.0, shape.owners.1);
+    let (depth, lane_count) = (shape.depth, shape.lane_count());
+    let max_block = bin(setup, Ty::Usize, BinOp::Sub, copy(blocks), cu(1));
+    let real_block = bin(setup, Ty::Usize, BinOp::Min, copy(block), copy(max_block));
+    emit_slab(setup, tile, real_block, b_slab);
+    let ColumnBlock { cols, deep } = launch.columns;
+    let max_col = bin(setup, Ty::Usize, BinOp::Sub, copy(out_per_block), cu(cols));
+    let groups = edge_n / cols;
+    (0..groups * (depth / deep) / lane_count)
+        .map(|q| {
+            let setup = &mut *setup;
+            let r = bin(setup, Ty::Usize, BinOp::Add, copy(l), cu(q * lane_count));
+            let group = bin(setup, Ty::Usize, BinOp::Rem, copy(r), cu(groups));
+            let col = bin(setup, Ty::Usize, BinOp::Mul, copy(group), cu(cols));
+            let k_group = bin(setup, Ty::Usize, BinOp::Div, copy(r), cu(groups));
+            let k_offset = bin(setup, Ty::Usize, BinOp::Mul, copy(k_group), cu(deep));
+            let lds_idx = staged_word(setup, b_tile.major, b_tile.stride, k_offset, col);
+            let col = bin(setup, Ty::Usize, BinOp::Add, copy(col_base), copy(col));
+            let source = bin(setup, Ty::Usize, BinOp::Min, copy(col), copy(max_col));
+            StagedSlot {
+                k_offset,
+                lds_idx,
+                source,
+            }
+        })
+        .collect()
+}
+
+/// `b_slab = index * K * out_per_block`: the first element of block or expert `index`'s `[K, out_per_block]` slab.
+fn emit_slab(setup: &mut Emit, tile: &GridTile, index: Local, b_slab: Local) {
+    let slab = bin(setup, Ty::Usize, BinOp::Mul, copy(index), copy(tile.k));
+    let slab = bin(
+        setup,
+        Ty::Usize,
+        BinOp::Mul,
+        copy(slab),
+        copy(tile.out_per_block),
+    );
+    setup.assign(Place::local(b_slab), Rvalue::Use(copy(slab)));
+}
+
+/// What staging a round reads, the same for every round.
+struct Rounds {
+    launch: TiledLaunch,
+    tile: GridTile,
+    read: ProductRead,
+    activation: Local,
+    a_runs: Vec<StagedSlot>,
+    b_slots: Vec<StagedSlot>,
+    b_slab: Local,
+    /// What a grouped tile emitted for its expert, handed to every weight run.
+    step_state: Vec<Local>,
+}
+
+impl Rounds {
+    /// A run's start at `K` offset `k_offset` of the round starting at `kt_base`, unclamped and clamped. With a `K`
+    /// tail it is clamped to the last whole run (a run past the end of `K` re-reads it), and the weight tile is
+    /// zeroed there ([`Self::k_mask`]), so the activation tile needs no mask of its own; with whole rounds no run
+    /// reaches past `K`.
+    fn run_start(&self, load: &mut Emit, kt_base: Local, k_offset: Local) -> (Local, Local) {
+        let start = bin(load, Ty::Usize, BinOp::Add, copy(kt_base), copy(k_offset));
+        let clamped = match self.tile.last_run {
+            Some(last_run) => bin(load, Ty::Usize, BinOp::Min, copy(start), copy(last_run)),
+            None => start,
         };
-        // With a `K` tail, 1.0 while `k_at` is inside `K`, else 0.0: the mask of a weight value at `K` offset
-        // `k_at`. None with whole rounds.
-        let k_mask = |load: &mut Emit, k_at: Local| {
-            last_run.is_some().then(|| {
-                let in_range = bin(load, Ty::Bool, BinOp::Lt, copy(k_at), copy(k));
-                load.let_(
-                    Ty::F32,
-                    Rvalue::Cast {
-                        to: Ty::F32,
-                        operand: copy(in_range),
-                    },
-                )
-            })
-        };
-        let masked = |load: &mut Emit, value: Local, mask: Option<Local>| match mask {
-            Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(value), copy(mask)),
-            None => value,
-        };
-        for staged in &a_runs {
-            let (_, start) = run_start(load, staged.k_offset);
-            let first = bin(
+        (start, clamped)
+    }
+
+    /// With a `K` tail, 1.0 while `k_at` is inside `K`, else 0.0: the mask of a weight value at `K` offset
+    /// `k_at`. None with whole rounds.
+    fn k_mask(&self, load: &mut Emit, k_at: Local) -> Option<Local> {
+        self.tile.last_run.is_some().then(|| {
+            let in_range = bin(load, Ty::Bool, BinOp::Lt, copy(k_at), copy(self.tile.k));
+            load.let_(
+                Ty::F32,
+                Rvalue::Cast {
+                    to: Ty::F32,
+                    operand: copy(in_range),
+                },
+            )
+        })
+    }
+
+    /// The staged parts of one weight value, masked and narrowed to the micro-tile's staged type, written at
+    /// `slot` of each part's array.
+    fn stage_weight_value(
+        &self,
+        load: &mut Emit,
+        value: Local,
+        mask: Option<Local>,
+        slot: Local,
+        writes: &mut Vec<StagedWrite>,
+    ) {
+        let terms = self.read.staged_terms();
+        for (term, part) in self.read.weight_terms(load, value).into_iter().enumerate() {
+            let value = match mask {
+                Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(part), copy(mask)),
+                None => part,
+            };
+            let value = self.launch.shape.micro.stage_value(load, value);
+            writes.push((weight_array(terms, term), slot, value));
+        }
+    }
+}
+
+/// The LDS array of part `term` of the staged activation: array 0, and 2 for the `lo` part of a split one.
+fn activation_array(term: usize) -> u8 {
+    if term == 0 { 0 } else { 2 }
+}
+
+/// The LDS array of part `term` of the staged weight: array 1, and past the activation's arrays for the `lo` part
+/// of a split one.
+fn weight_array(terms: StagedTerms, term: usize) -> u8 {
+    if term == 0 {
+        1
+    } else {
+        1 + terms.activation as u8
+    }
+}
+
+/// Stage round `round`: every lane loads its activation runs and reads or decodes its weight slots. The values and
+/// the LDS slots they are written to come back, so a pipelined round writes them after its dot.
+fn stage_round(
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    load: &mut Emit,
+    round: Local,
+) -> Vec<StagedWrite> {
+    let mut writes = Vec::new();
+    let read_round = bin(
+        load,
+        Ty::Usize,
+        BinOp::Min,
+        copy(round),
+        copy(rounds.tile.last_round),
+    );
+    let kt_base = bin(
+        load,
+        Ty::Usize,
+        BinOp::Mul,
+        copy(read_round),
+        cu(rounds.launch.shape.depth),
+    );
+    stage_activation(rounds, load, kt_base, &mut writes);
+    match weight {
+        TiledWeight::Rows(weight_run) => {
+            stage_row_weight(rounds, &mut **weight_run, load, kt_base, &mut writes);
+        }
+        TiledWeight::Columns { weight, lane } => {
+            stage_column_weight(rounds, (*weight, *lane), load, kt_base, &mut writes);
+        }
+    }
+    writes
+}
+
+/// The activation runs of the round starting at `kt_base`.
+fn stage_activation(
+    rounds: &Rounds,
+    load: &mut Emit,
+    kt_base: Local,
+    writes: &mut Vec<StagedWrite>,
+) {
+    let (run, micro) = (rounds.launch.run, rounds.launch.shape.micro);
+    let [a_tile, _] = rounds.launch.shape.tiles();
+    let (read, activation) = (rounds.read, rounds.activation);
+    for staged in &rounds.a_runs {
+        let (_, start) = rounds.run_start(load, kt_base, staged.k_offset);
+        let first = bin(
+            load,
+            Ty::Usize,
+            BinOp::Add,
+            copy(staged.source),
+            copy(start),
+        );
+        for j in 0..run {
+            let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(j));
+            let value = read_activation(load, read.activation_stored, activation, idx);
+            let slot = bin(
                 load,
                 Ty::Usize,
                 BinOp::Add,
-                copy(staged.source),
-                copy(start),
+                copy(staged.lds_idx),
+                cu(j * a_tile.major.k_step(a_tile.stride)),
             );
-            for j in 0..run {
-                let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(j));
-                let value = read_activation(load, read.activation_stored, activation, idx);
-                let slot = bin(
-                    load,
-                    Ty::Usize,
-                    BinOp::Add,
-                    copy(staged.lds_idx),
-                    cu(j * a_tile.major.k_step(stride_a)),
-                );
-                for (term, part) in read.activation_terms(load, value).into_iter().enumerate() {
-                    let part = micro.stage_value(load, part);
-                    writes.push((a_array(term), slot, part));
-                }
+            for (term, part) in read.activation_terms(load, value).into_iter().enumerate() {
+                let part = micro.stage_value(load, part);
+                writes.push((activation_array(term), slot, part));
             }
         }
-        match &mut weight {
-            TiledWeight::Rows(weight_run) => {
-                for staged in &b_slots {
-                    let (unclamped, start) = run_start(load, staged.k_offset);
-                    let mask = k_mask(load, unclamped);
-                    let values =
-                        weight_run(load, &step_state, staged.source, start, run, k, weight_rows);
-                    for (j, &decoded) in values.iter().enumerate() {
-                        let slot = bin(
-                            load,
-                            Ty::Usize,
-                            BinOp::Add,
-                            copy(staged.lds_idx),
-                            cu(j * b_tile.major.k_step(stride_b)),
-                        );
-                        for (term, part) in read.weight_terms(load, decoded).into_iter().enumerate()
-                        {
-                            let value = masked(load, part, mask);
-                            let value = micro.stage_value(load, value);
-                            writes.push((b_array(term), slot, value));
-                        }
-                    }
-                }
-            }
-            // A block's `deep` rows of `K`, each a read of its `cols` adjacent columns; value `(kk, c)` lands at
-            // `K` offset `k_offset + kk` of column `col + c` of the staged tile.
-            TiledWeight::Columns { weight, lane } => {
-                let ColumnBlock { cols, deep } = launch.columns;
-                let max_k = last_run
-                    .is_some()
-                    .then(|| bin(load, Ty::Usize, BinOp::Sub, copy(k), cu(1)));
-                for staged in &b_slots {
-                    for kk in 0..deep {
-                        let k_at = bin(
-                            load,
-                            Ty::Usize,
-                            BinOp::Add,
-                            copy(kt_base),
-                            copy(staged.k_offset),
-                        );
-                        let k_at = bin(load, Ty::Usize, BinOp::Add, copy(k_at), cu(kk));
-                        let mask = k_mask(load, k_at);
-                        let k_read = match max_k {
-                            Some(max_k) => {
-                                bin(load, Ty::Usize, BinOp::Min, copy(k_at), copy(max_k))
-                            }
-                            None => k_at,
-                        };
-                        let row = bin(
-                            load,
-                            Ty::Usize,
-                            BinOp::Mul,
-                            copy(k_read),
-                            copy(out_per_block),
-                        );
-                        let in_slab =
-                            bin(load, Ty::Usize, BinOp::Add, copy(row), copy(staged.source));
-                        let first = bin(load, Ty::Usize, BinOp::Add, copy(b_slab), copy(in_slab));
-                        for c in 0..cols {
-                            let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(c));
-                            let raw = lane.emit_elem(load, read.conversions, *weight, idx);
-                            let at = kk * b_tile.major.k_step(stride_b)
-                                + c * b_tile.major.x_step(stride_b);
-                            let slot =
-                                bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(at));
-                            for (term, part) in read.weight_terms(load, raw).into_iter().enumerate()
-                            {
-                                let value = masked(load, part, mask);
-                                let value = micro.stage_value(load, value);
-                                writes.push((b_array(term), slot, value));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        writes
-    };
-    let write_staged = |e: &mut Emit, writes: &[StagedWrite]| {
-        for &(array, slot, value) in writes {
-            e.write_lds(array, copy(slot), copy(value));
-        }
-    };
+    }
+}
 
-    // --- dot: the round's unrolled micro-tile steps over the two staged tiles ---
-    let staged_a = |term: usize| Staged {
-        array: a_array(term),
-        stride: stride_a,
-        major: a_tile.major,
-    };
-    let staged_b = |term: usize| Staged {
-        array: b_array(term),
-        stride: stride_b,
-        major: b_tile.major,
-    };
-    let (a_parts, b_parts): (Vec<usize>, Vec<usize>) =
-        ((0..terms.activation).collect(), (0..terms.weight).collect());
-    let mut emit_dot = |dot: &mut Emit| {
-        for k in (0..depth).step_by(micro.kappa()) {
+/// The weight runs of an `[N, K]` weight in the round starting at `kt_base`, each read by `weight_run`.
+fn stage_row_weight(
+    rounds: &Rounds,
+    weight_run: &mut WeightRun<'_>,
+    load: &mut Emit,
+    kt_base: Local,
+    writes: &mut Vec<StagedWrite>,
+) {
+    let run = rounds.launch.run;
+    let [_, b_tile] = rounds.launch.shape.tiles();
+    let GridTile { k, weight_rows, .. } = rounds.tile;
+    for staged in &rounds.b_slots {
+        let (unclamped, start) = rounds.run_start(load, kt_base, staged.k_offset);
+        let mask = rounds.k_mask(load, unclamped);
+        let values = weight_run(
+            load,
+            &rounds.step_state,
+            staged.source,
+            start,
+            run,
+            k,
+            weight_rows,
+        );
+        for (j, &decoded) in values.iter().enumerate() {
+            let slot = bin(
+                load,
+                Ty::Usize,
+                BinOp::Add,
+                copy(staged.lds_idx),
+                cu(j * b_tile.major.k_step(b_tile.stride)),
+            );
+            rounds.stage_weight_value(load, decoded, mask, slot, writes);
+        }
+    }
+}
+
+/// The column blocks of a `[K, N]` weight in the round starting at `kt_base`: each block's `deep` rows of `K`,
+/// each a read of its `cols` adjacent columns; value `(kk, c)` lands at `K` offset `k_offset + kk` of column
+/// `col + c` of the staged tile.
+fn stage_column_weight(
+    rounds: &Rounds,
+    (weight, lane): (Local, WeightLane),
+    load: &mut Emit,
+    kt_base: Local,
+    writes: &mut Vec<StagedWrite>,
+) {
+    let [_, b_tile] = rounds.launch.shape.tiles();
+    let stride_b = b_tile.stride;
+    let GridTile {
+        k,
+        out_per_block,
+        last_run,
+        ..
+    } = rounds.tile;
+    let (read, b_slab) = (rounds.read, rounds.b_slab);
+    let ColumnBlock { cols, deep } = rounds.launch.columns;
+    let max_k = last_run
+        .is_some()
+        .then(|| bin(load, Ty::Usize, BinOp::Sub, copy(k), cu(1)));
+    for staged in &rounds.b_slots {
+        for kk in 0..deep {
+            let k_at = bin(
+                load,
+                Ty::Usize,
+                BinOp::Add,
+                copy(kt_base),
+                copy(staged.k_offset),
+            );
+            let k_at = bin(load, Ty::Usize, BinOp::Add, copy(k_at), cu(kk));
+            let mask = rounds.k_mask(load, k_at);
+            let k_read = match max_k {
+                Some(max_k) => bin(load, Ty::Usize, BinOp::Min, copy(k_at), copy(max_k)),
+                None => k_at,
+            };
+            let row = bin(
+                load,
+                Ty::Usize,
+                BinOp::Mul,
+                copy(k_read),
+                copy(out_per_block),
+            );
+            let in_slab = bin(load, Ty::Usize, BinOp::Add, copy(row), copy(staged.source));
+            let first = bin(load, Ty::Usize, BinOp::Add, copy(b_slab), copy(in_slab));
+            for c in 0..cols {
+                let idx = bin(load, Ty::Usize, BinOp::Add, copy(first), cu(c));
+                let raw = lane.emit_elem(load, read.conversions, weight, idx);
+                let at = kk * b_tile.major.k_step(stride_b) + c * b_tile.major.x_step(stride_b);
+                let slot = bin(load, Ty::Usize, BinOp::Add, copy(staged.lds_idx), cu(at));
+                rounds.stage_weight_value(load, raw, mask, slot, writes);
+            }
+        }
+    }
+}
+
+/// Write one round's staged values into workgroup memory.
+fn write_staged(e: &mut Emit, writes: &[StagedWrite]) {
+    for &(array, slot, value) in writes {
+        e.write_lds(array, copy(slot), copy(value));
+    }
+}
+
+/// A round's dot: the unrolled micro-tile steps over the two staged tiles into the lane's accumulator.
+struct Dot<'a> {
+    shape: LaunchShape,
+    terms: StagedTerms,
+    geometry: &'a Geometry,
+    acc: &'a mut Acc,
+}
+
+impl Dot<'_> {
+    fn emit(&mut self, dot: &mut Emit) {
+        let micro = self.shape.micro;
+        let [a_tile, b_tile] = self.shape.tiles();
+        let terms = self.terms;
+        let staged_a = |term: usize| Staged {
+            array: activation_array(term),
+            stride: a_tile.stride,
+            major: a_tile.major,
+        };
+        let staged_b = |term: usize| Staged {
+            array: weight_array(terms, term),
+            stride: b_tile.stride,
+            major: b_tile.major,
+        };
+        for k in (0..self.shape.depth).step_by(micro.kappa()) {
             // A split operand adds a product per pair of parts, `a` parts outermost: the oracle's order.
-            for (a, b) in a_parts
-                .iter()
-                .flat_map(|&a| b_parts.iter().map(move |&b| (a, b)))
+            for (a, b) in (0..terms.activation).flat_map(|a| (0..terms.weight).map(move |b| (a, b)))
             {
-                micro.step(dot, &geometry, &mut acc, staged_a(a), staged_b(b), k);
+                micro.step(dot, self.geometry, self.acc, staged_a(a), staged_b(b), k);
             }
         }
-    };
+    }
+}
 
-    // --- the rounds: a software-pipelined loop ---
-    //
-    // A round's staging is split into the part that issues its loads (and the address arithmetic they read) and the
-    // part that turns the loaded values into staged ones (decode, rounding, narrowing) ([`split_reads`]). Round
-    // `kt + 1`'s loads are issued, a scheduling boundary keeps them ahead of the multiplies, round `kt` is multiplied
-    // from the tiles, and only then are the loaded values used, at the top of the loop header (the use block), a
-    // block with two predecessors (the first multiply and the back edge): no compiler pass sinks a load into it or
-    // hoists its arithmetic above the multiplies, so the loads are in flight during them whatever the target's
-    // scheduler does with the boundary.
-    //
-    // The prologue stages round 0 and makes it visible; the first multiply issues round 1 and multiplies round 0.
-    // Per round: the use block turns round `kt + 1`'s loaded values into staged ones and waits for every wave to
-    // have read round `kt`; the write block stores round `kt + 1` and steps `kt` to it, and a barrier makes it
-    // visible; the issue block issues the next round's loads; the multiply block multiplies round `kt` and leaves
-    // when no next round exists. Two barriers per round. The last round's loads re-read the clamped tail, which
-    // every round may read, and are not used.
+/// The software-pipelined `K` loop, blocks [`PROLOGUE`] to [`MULTIPLY`]; `kt` is the round being multiplied.
+///
+/// A round's staging is split into the part that issues its loads (and the address arithmetic they read) and the
+/// part that turns the loaded values into staged ones (decode, rounding, narrowing) ([`split_reads`]). Round
+/// `kt + 1`'s loads are issued, a scheduling boundary keeps them ahead of the multiplies, round `kt` is multiplied
+/// from the tiles, and only then are the loaded values used, at the top of the loop header (the use block), a
+/// block with two predecessors (the first multiply and the back edge): no compiler pass sinks a load into it or
+/// hoists its arithmetic above the multiplies, so the loads are in flight during them whatever the target's
+/// scheduler does with the boundary.
+///
+/// The prologue stages round 0 and makes it visible; the first multiply issues round 1 and multiplies round 0.
+/// Per round: the use block turns round `kt + 1`'s loaded values into staged ones and waits for every wave to
+/// have read round `kt`; the write block stores round `kt + 1` and steps `kt` to it, and a barrier makes it
+/// visible; the issue block issues the next round's loads; the multiply block multiplies round `kt` and leaves
+/// when no next round exists. Two barriers per round. The last round's loads re-read the clamped tail, which
+/// every round may read, and are not used.
+fn emit_pipeline(
+    al: &mut Alloc,
+    rounds: &Rounds,
+    weight: &mut TiledWeight<'_>,
+    dot: &mut Dot<'_>,
+    kt: Local,
+) -> [BasicBlock; 6] {
+    let kt_count = rounds.tile.kt_count;
     let loop_done = DRAIN;
     // The round whose loads are in flight: `kt + 1`, set where they are issued.
     let ahead = al.add(Ty::Usize, true);
-    let mut staged_e = Emit::new(&mut al);
-    let writes = stage_round(&mut staged_e, ahead);
+    let mut staged_e = Emit::new(al);
+    let writes = stage_round(rounds, weight, &mut staged_e, ahead);
     let (issue, consume) = split_reads(staged_e.take());
     let issue: Vec<Statement> = std::iter::once(Statement::Assign(
         Place::local(ahead),
@@ -1005,21 +1367,21 @@ pub(crate) fn tiled_body(
     let mut multiply = |al: &mut Alloc| {
         let mut e = Emit::new(al);
         e.push(Statement::SchedulingBoundary);
-        emit_dot(&mut e);
+        dot.emit(&mut e);
         let more = bin(&mut e, Ty::Bool, BinOp::Lt, copy(ahead), copy(kt_count));
         BasicBlock {
             statements: e.take(),
             terminator: guard(more, loop_done, USE),
         }
     };
-    let mut prologue_e = Emit::new(&mut al);
-    let first = stage_round(&mut prologue_e, kt);
+    let mut prologue_e = Emit::new(al);
+    let first = stage_round(rounds, weight, &mut prologue_e, kt);
     write_staged(&mut prologue_e, &first);
     let prologue = BasicBlock {
         statements: prologue_e.take(),
         terminator: barrier(FIRST_MULTIPLY),
     };
-    let mut first_multiply = multiply(&mut al);
+    let mut first_multiply = multiply(al);
     first_multiply
         .statements
         .splice(0..0, issue.iter().cloned());
@@ -1027,7 +1389,7 @@ pub(crate) fn tiled_body(
         statements: consume,
         terminator: barrier(WRITE),
     };
-    let mut write_e = Emit::new(&mut al);
+    let mut write_e = Emit::new(al);
     write_staged(&mut write_e, &writes);
     write_e.assign(Place::local(kt), Rvalue::Use(copy(ahead)));
     let write_block = BasicBlock {
@@ -1038,47 +1400,51 @@ pub(crate) fn tiled_body(
         statements: issue,
         terminator: goto(MULTIPLY),
     };
-    let multiply_block = multiply(&mut al);
-
-    // --- drain and finish: an `Opaque` fragment accumulator spills to workgroup memory and, once every wave has,
-    // is read back element by element; any other accumulator is read in place ---
-    let mut drain = Emit::new(&mut al);
-    micro.spill(&mut drain, &geometry, &acc, scratch);
-    let drain = BasicBlock {
-        statements: drain.take(),
-        terminator: if micro.needs_spill() {
-            barrier(FINISH)
-        } else {
-            goto(FINISH)
-        },
-    };
-    let mut finish = Emit::new(&mut al);
-    let elements = micro.elements(&mut finish, &geometry, acc, scratch);
-    let finish = BasicBlock {
-        statements: finish.take(),
-        terminator: goto(STORES),
-    };
-
-    // --- stores: one guarded store per accumulator element, through the row's poison under a walk and the
-    // epilogue if any; a row or column past the block, or a block past the last (a folded grid's padding
-    // workgroups), stores nothing ---
-    let mut blocks_out = vec![
-        thread_index(gx, IndexAxis::GroupX, GROUP_Y),
-        thread_index(gy, IndexAxis::GroupY, LANE),
-        thread_index(l, IndexAxis::LocalX, SETUP),
-        setup_block,
+    let multiply_block = multiply(al);
+    [
         prologue,
         first_multiply,
         use_block,
         write_block,
         issue_block,
         multiply_block,
-        drain,
-        finish,
-    ];
-    debug_assert_eq!(blocks_out.len() as u32, STORES);
-    let stores = elements.store(
-        &mut al,
+    ]
+}
+
+/// What the store chain writes, and what decides whether each element is stored and what it holds.
+struct OutputStores<'a> {
+    out: Local,
+    tile: GridTile,
+    grouped_tile: Option<GroupedTile>,
+    /// What a grouped tile's outputs add: NaN for an expert outside `0..E`.
+    poison: Option<Local>,
+    epilogue: Option<BoundEpilogue<'a>>,
+    read: ProductRead,
+}
+
+/// The store chain: one guarded store per accumulator element, through the row's poison under a walk and the
+/// epilogue if any. A row or column past the block, or a block past the last (a folded grid's padding
+/// workgroups), stores nothing.
+fn emit_stores(al: &mut Alloc, elements: Elements, stores: OutputStores<'_>) -> Vec<BasicBlock> {
+    let OutputStores {
+        out,
+        tile,
+        grouped_tile,
+        poison,
+        epilogue,
+        read,
+    } = stores;
+    let GridTile {
+        row_base,
+        col_base,
+        block_row0,
+        m_per_block,
+        out_per_block,
+        rows,
+        ..
+    } = tile;
+    elements.store(
+        al,
         STORES,
         out,
         out_per_block,
@@ -1140,40 +1506,7 @@ pub(crate) fn tiled_body(
                 None => sum,
             }
         },
-    );
-    blocks_out.extend(stores);
-    debug_assert_eq!(blocks_out.len() as u32, ret);
-    blocks_out.push(BasicBlock {
-        statements: vec![],
-        terminator: Terminator::Return,
-    });
-
-    let mut body = Body::new(name, n_inputs, al.locals, blocks_out);
-    body.workgroup_size = [lane_count as u32, 1, 1];
-    // Array order: activation, weight, then the activation's `lo` part and the weight's, when split, then the
-    // f32 scratch of an `Opaque` fragment.
-    let arrays = [
-        (a_tile.len, 1),
-        (b_tile.len, 1),
-        (a_tile.len, terms.activation - 1),
-        (b_tile.len, terms.weight - 1),
-    ];
-    body.workgroup_locals = arrays
-        .into_iter()
-        .flat_map(|(len, count)| std::iter::repeat_n(len, count))
-        .map(|len| WorkgroupLocalDecl {
-            elem_ty: micro.staged_ty(),
-            len: len as u32,
-        })
-        .collect();
-    let scratch_words = micro.scratch_words(owners.0 * owners.1);
-    if scratch.is_some() {
-        body.workgroup_locals.push(WorkgroupLocalDecl {
-            elem_ty: Ty::F32,
-            len: scratch_words as u32,
-        });
-    }
-    body
+    )
 }
 
 /// One value a round stages: the LDS array, the slot in it and the value written there.

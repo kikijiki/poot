@@ -67,7 +67,7 @@ mod upload;
 pub use aql::{DispatchAxis, DispatchGeometryViolation};
 pub use buffer::RocmBuffer;
 pub use context::{DispatchSpan, RocmContext, RocmContextOptions, UploadStrategy};
-pub use error::{DeviceFault, HsaStatus, RocmError};
+pub use error::{DeviceFault, HsaStatus, MissingAgentResource, QueueViolation, RocmError};
 pub use hsaco::{BatchedDispatch, BoundKernarg, HsacoModule, KernargSlot, KernelHandle};
 pub use in_flight::{ChangedKernarg, FaultPageBinding, InFlightReport};
 

@@ -17,9 +17,9 @@ use poot_text::TextError;
 
 use crate::api::{
     ApiError, ChatChoice, ChatReq, ChatResp, ChatRespMsg, Choice, CompletionReq, CompletionResp,
-    Refused, Stop, Usage, apply_guided, check_choices, clamp_logprobs, clamp_n, is_image_part,
-    logprobs_json, parse_tool_calls, reject_unsupported_modality, resolve_lora_adapter, sampler_of,
-    suppress_stream_usage, tool_call_stream_deltas,
+    GuidedFields, Refused, Stop, Usage, apply_guided, check_choices, clamp_logprobs, clamp_n,
+    is_image_part, logprobs_json, parse_tool_calls, reject_unsupported_modality,
+    resolve_lora_adapter, sampler_of, suppress_stream_usage, tool_call_stream_deltas,
 };
 use crate::http::{error_body, respond_error, write_all_within};
 use crate::lifecycle::{ClientGone, GenerationRequest, peer_closed, submit, submit_encode};
@@ -186,13 +186,15 @@ fn completion_sampler(
     apply_guided(
         sampler,
         model.text(),
-        &req.guided_choice,
-        &req.guided_regex,
-        &req.guided_grammar,
-        &req.guided_json,
-        &req.response_format,
-        &None, // completions carry no tools
-        &None,
+        GuidedFields {
+            guided_choice: &req.guided_choice,
+            guided_regex: &req.guided_regex,
+            guided_grammar: &req.guided_grammar,
+            guided_json: &req.guided_json,
+            response_format: &req.response_format,
+            tools: &None, // completions carry no tools
+            tool_choice: &None,
+        },
     )
 }
 
@@ -304,13 +306,15 @@ fn chat_sampler(
     apply_guided(
         sampler,
         model.text(),
-        &req.guided_choice,
-        &req.guided_regex,
-        &req.guided_grammar,
-        &req.guided_json,
-        &req.response_format,
-        &req.tools,
-        &req.tool_choice,
+        GuidedFields {
+            guided_choice: &req.guided_choice,
+            guided_regex: &req.guided_regex,
+            guided_grammar: &req.guided_grammar,
+            guided_json: &req.guided_json,
+            response_format: &req.response_format,
+            tools: &req.tools,
+            tool_choice: &req.tool_choice,
+        },
     )
 }
 

@@ -2277,3 +2277,85 @@ fn four_chained_decode_steps_run_with_one_host_wait() {
     }
     assert_eq!(waits(&rig) - before, 4, "four ordinary steps, four waits");
 }
+
+/// The counter a device lane's batched-decode cases report: a step counts when two or more of its rows
+/// decode. Rows that prefill together, a row that decodes alone and a decode row beside a prefill piece do
+/// not. Mutations: count every row of the step (drop the `prefill` filter in `decodes_a_batch`): the
+/// prefill-only step counts and the row goes red; count from one decode row: the lone decode counts.
+#[test]
+fn only_a_step_that_decodes_two_rows_counts_as_a_batched_decode_step() {
+    let rig = paged_rig(RigOptions {
+        granule: 1,
+        chunk: 4,
+        ..RigOptions::default()
+    });
+    let mut rig = rig
+        .prepare(&ServingShapes {
+            warm: Warm::Prompts(&[4]),
+            ..shapes(pool(8, 2), &[nz(1), nz(2)], &[EntrySuffix::GREEDY], &[])
+        })
+        .unwrap();
+    let counted = |rig: &Rig<Serving>| rig.driver.stats().batched_decode_steps;
+    let first = open_one(&mut rig, &[4], AdapterRef::Base);
+    let second = open_one(&mut rig, &[5], AdapterRef::Base);
+    step_rows(
+        &mut rig,
+        &mut [(first, PREFILL1, plain()), (second, PREFILL1, plain())],
+    )
+    .unwrap();
+    assert_eq!(counted(&rig), 0, "two prefill rows decode nothing");
+    step_rows(&mut rig, &mut [(first, DECODE, plain())]).unwrap();
+    assert_eq!(counted(&rig), 0, "one decode row is no batch");
+    step_rows(
+        &mut rig,
+        &mut [(first, DECODE, plain()), (second, DECODE, plain())],
+    )
+    .unwrap();
+    assert_eq!(counted(&rig), 1, "two rows decoded in one step");
+
+    rig.driver.release(second, Release::Finished).unwrap();
+    let third = open_one(&mut rig, &[1, 2, 3, 4], AdapterRef::Base);
+    step_rows(
+        &mut rig,
+        &mut [
+            (first, DECODE, plain()),
+            (third, RowWork::Prefill { upto: 4 }, plain()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        counted(&rig),
+        1,
+        "a decode row beside a prompt piece is no batched decode"
+    );
+}
+
+/// A chain over two rows decodes a batch at every one of its steps; a chain over one row never does.
+/// Mutation: do not count in `run_chain`; the two-row chain leaves the counter at zero.
+#[test]
+fn every_step_of_a_two_row_chain_counts_as_a_batched_decode_step() {
+    let depth = nz(4);
+    let (heads, rows) = ([EntrySuffix::GREEDY], [nz(1), nz(2)]);
+    let shapes = ServingShapes {
+        chain: Some(depth),
+        ..shapes(pool(8, 2), &rows, &heads, &[])
+    };
+    let mut rig = paged_rig(RigOptions::default()).prepare(&shapes).unwrap();
+    let first = open_one(&mut rig, &[5], AdapterRef::Base);
+    let second = open_one(&mut rig, &[6], AdapterRef::Base);
+    step_rows(
+        &mut rig,
+        &mut [(first, PREFILL1, plain()), (second, PREFILL1, plain())],
+    )
+    .unwrap();
+    let chain = RowWork::Chain { steps: depth };
+    step_rows(&mut rig, &mut [(first, chain, plain())]).unwrap();
+    assert_eq!(rig.driver.stats().batched_decode_steps, 0, "one row chains");
+    step_rows(
+        &mut rig,
+        &mut [(first, chain, plain()), (second, chain, plain())],
+    )
+    .unwrap();
+    assert_eq!(rig.driver.stats().chains, 2);
+    assert_eq!(rig.driver.stats().batched_decode_steps, 4);
+}
