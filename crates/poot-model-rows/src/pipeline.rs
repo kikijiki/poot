@@ -96,6 +96,7 @@ fn compile_pipeline(g: &Graph, target: Target, after_layers: &[usize]) -> Staged
                 after_layers: after_layers.to_vec(),
                 devices: vec![DeviceId(0); after_layers.len() + 1],
             },
+            residency: None,
         },
         &exact_options(),
     )

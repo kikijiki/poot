@@ -8,6 +8,7 @@
 #[cfg(any(test, feature = "test-support"))]
 pub mod device_skip;
 mod dl;
+pub mod host_memory;
 mod identity;
 mod memory;
 mod ring;

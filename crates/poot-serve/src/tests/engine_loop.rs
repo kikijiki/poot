@@ -494,8 +494,12 @@ fn a_step_whose_results_do_not_match_its_rows_is_a_fault_and_commits_nothing() {
         fn eos(&self) -> &std::collections::BTreeSet<u32> {
             self.0.eos()
         }
-        fn decode(&self, tokens: &[u32]) -> Result<String, poot_text::TextError> {
-            self.0.decode(tokens)
+        fn generated_text(
+            &self,
+            tokens: &[u32],
+            gen_start: usize,
+        ) -> Result<String, poot_text::TextError> {
+            self.0.generated_text(tokens, gen_start)
         }
         fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, poot_text::TextError> {
             self.0.piece(tokens, gen_start)

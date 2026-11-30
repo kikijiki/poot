@@ -4306,6 +4306,131 @@ per_backend!(
     commit_keeps_fewer_than_returned_ptx
 );
 
+/// The `steps` tokens the host sampler picks after `prompt`: [`Sampler::pick`] over the CPU oracle's
+/// last-position logits of the whole sequence so far, the sampler seeded with the prompt and observing
+/// each pick, as the driver does with the device's.
+fn host_reply(
+    handle: &ModelHandle,
+    prompt: &[u32],
+    steps: usize,
+    mut sampler: Sampler,
+) -> Vec<u32> {
+    sampler.seed_context(prompt);
+    let mut tokens = prompt.to_vec();
+    for _ in 0..steps {
+        let whole = [(0, tokens.len())];
+        let logits: Vec<f32> =
+            oracle_step_logits(handle, &tokens, &whole, SERVING_CAPACITY, KvDtype::F32)
+                .pop()
+                .expect("one step")
+                .into_iter()
+                .map(|logit| logit as f32)
+                .collect();
+        let next = sampler.pick(&logits).unwrap() as u32;
+        sampler.observe(next);
+        tokens.push(next);
+    }
+    tokens.split_off(prompt.len())
+}
+
+/// POOT-1257 SC-002 on a device: the penalties and bias the sampling head applies are the host
+/// sampler's. A bias lifts a token the prompt holds once (`kept`) over a token it lacks (`other`), both
+/// over every raw logit. Large presence and frequency penalties leave the prompt's token first, since the
+/// model has not generated it; a large repetition penalty moves the pick to `other`. The second request
+/// reuses the cached block that holds `kept`, so the device history must be seeded from the whole
+/// prompt, not the part this request prefills. The third drops a draw, so the head's own history row,
+/// which holds the dropped token, must be written again from the sampler before the next step.
+///
+/// Mutations: subtract the presence penalty where the token is in the prompt or generated (`seen` for
+/// `produced` in `adjust_logits`); seed the sampler with the prefilled part of the prompt alone
+/// (`seed_context(&seq.tokens[seq.done..seq.prompt_len])` in `Driver::step`); or keep the history row
+/// synced when a commit keeps fewer tokens than the step drew (drop the `history_synced &=` line of
+/// `Driver::commit`).
+fn penalties_match_the_host_sampler(choice: BackendChoice) {
+    const STEPS: usize = 6;
+    let handle = family_handle("qwen2", NO_EOS);
+    let (prompt, _, _) = shared_prompts();
+    // `kept` is the prompt's first token and no other: it lies in a block the prefix cache reuses.
+    let (kept, other) = (prompt[0], 8);
+    assert_eq!(prompt.iter().filter(|&&token| token == kept).count(), 1);
+    assert!(!prompt.contains(&other));
+    let biased = |repetition: f32, additive: f32| {
+        Sampler::greedy()
+            .with_penalties(repetition, additive, additive)
+            .with_logit_bias(std::collections::HashMap::from([
+                (kept, 150.0),
+                (other, 100.0),
+            ]))
+    };
+    let additive = || biased(1.0, 100.0);
+    let repetition = || biased(1000.0, 0.0);
+    let Some(executor) = open(choice) else {
+        return;
+    };
+    let exact = DriverOptions {
+        kv_dtype: Some(KvDtype::F32),
+        ..options(SERVING_CHUNK, SERVING_CAPACITY)
+    };
+    let driver = Driver::new(Arc::clone(&handle), executor, exact).unwrap();
+    assert_runs_the_oracles_program(&driver, KvDtype::F32);
+
+    let want_additive = host_reply(&handle, &prompt, STEPS, additive());
+    let want_repetition = host_reply(&handle, &prompt, STEPS, repetition());
+    assert_eq!(
+        want_additive[..2],
+        [kept, other],
+        "presence and frequency leave the prompt-only token, then take it once generated"
+    );
+    assert_eq!(
+        want_repetition[0], other,
+        "repetition moves the pick off the prompt's token"
+    );
+
+    let adjusted = EntrySuffix::Sample(SampleSpec::draw(SampleRule::Greedy).adjusted());
+    let mut driver = prepare_serving(driver, pool_shape(8, 1), &[1], &[adjusted], &[]);
+    let run = |driver: &mut Driver<Serving>, sampler: Sampler| {
+        let (lane, reused) = Lane::open(driver, &prompt, STEPS, sampler);
+        let mut lanes = [lane];
+        run_to_end(driver, &mut lanes);
+        driver.release(lanes[0].seq, Release::Finished).unwrap();
+        (lanes[0].out.clone(), reused)
+    };
+    let (tokens, reused) = run(&mut driver, additive());
+    assert_eq!((tokens, reused), (want_additive.clone(), 0), "cold");
+    let (tokens, reused) = run(&mut driver, repetition());
+    assert_eq!(reused, 32, "the request hits the prefix cache");
+    assert_eq!(tokens, want_repetition, "after a prefix-cache hit");
+
+    let (lane, _) = Lane::open(&mut driver, &prompt, STEPS, additive());
+    let mut lanes = [lane];
+    while lanes[0].out.is_empty() {
+        step_lanes(&mut driver, &mut lanes, &[0]);
+    }
+    let seq = lanes[0].seq;
+    let mut rows = [StepRow {
+        seq,
+        work: RowWork::Decode { ahead: &[] },
+        sampler: &mut lanes[0].sampler,
+    }];
+    let dropped = driver.step(&mut rows).unwrap().remove(0).tokens;
+    assert_eq!(dropped, [other], "the draw that is dropped");
+    driver.commit(seq, 0, &mut lanes[0].sampler).unwrap();
+    run_to_end(&mut driver, &mut lanes);
+    assert_eq!(lanes[0].out, want_additive, "after a dropped draw");
+    assert_eq!(driver.stats().host_picks, 0, "every pick was the device's");
+}
+per_backend!(
+    BackendChoice,
+    penalties_match_the_host_sampler,
+    penalties_match_the_host_sampler_wgpu,
+    penalties_match_the_host_sampler_rocm,
+    penalties_match_the_host_sampler_ptx
+);
+#[test]
+fn penalties_match_the_host_sampler_vulkan() {
+    penalties_match_the_host_sampler(BackendChoice::Vulkan);
+}
+
 /// The qwen2 fixture with its head tied to the embedding: the checkpoint has no `lm_head.weight`, so the head
 /// is mapped to the embedding's stored tensor and the graph binds it under two ids.
 fn tied_qwen2_handle(eos: u32) -> Arc<ModelHandle> {

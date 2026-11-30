@@ -1,16 +1,17 @@
-//! [`MatrixUnits`]: the matrix-multiply fragments a GPU exposes, one [`FragmentConfig`] per operand dtype
-//! (POOT-1431, POOT-1429). Runtimes report them from the
-//! device; the planner's operand-precision pass and the fragment micro-tile read only this, never a gfx
-//! code, an SM number or a device name.
+//! [`MatrixUnits`]: the matrix-multiply fragments a target's hardware exposes, one [`FragmentConfig`] per
+//! operand dtype (POOT-1431, POOT-1429). A GPU runtime reports them from the device and an AIE target's are its
+//! core's ([`MatrixUnits::aie`]); the planner's operand-precision pass and the fragment micro-tile read only
+//! this, never a gfx code, an SM number or a device name.
 //!
-//! A fragment multiplies two operands of one narrow dtype and accumulates in f32. Only the 16x16x16 shape
-//! lowers today, so a device offers at most one config per dtype and [`MatrixUnits`] stores them by dtype:
-//! it stays `Copy` like [`crate::DeviceCaps`] and a lookup cannot hit two configs.
+//! A fragment multiplies two operands of one narrow dtype and accumulates in f32. Each target has one tile
+//! shape (16x16x16 on the GPUs, 4x8x8 on the AIE2p core), so it offers at most one config per dtype and
+//! [`MatrixUnits`] stores them by dtype: it stays `Copy` like [`crate::DeviceCaps`] and a lookup cannot hit two
+//! configs.
 
-use crate::Queried;
 use crate::calibration::{
     GEFORCE_MATRIX_FMA_RATE, GFX11_MATRIX_FMA_RATE, SM80_MATRIX_FMA_RATE, SM90_MATRIX_FMA_RATE,
 };
+use crate::{AieIsa, Queried};
 
 /// The operand dtype of a matrix fragment. The accumulator is f32 on every config.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -45,12 +46,15 @@ pub struct FragmentShape {
 }
 
 impl FragmentShape {
-    /// The one shape any backend's codegen lowers today.
+    /// The tile of the GPU matrix units.
     pub const M16N16K16: FragmentShape = FragmentShape {
         m: 16,
         n: 16,
         k: 16,
     };
+
+    /// The tile of the AIE2p core's bf16 matrix multiply (`mmul<4, 8, 8>`).
+    pub const M4N8K8: FragmentShape = FragmentShape { m: 4, n: 8, k: 8 };
 }
 
 /// A hardware lane map a fragment's registers follow, documented by the vendor and verified on a device.
@@ -68,8 +72,9 @@ pub enum FragmentLayout {
     /// The element-to-lane map is fixed by the hardware and known: a kernel reads and writes accumulator
     /// elements in place.
     Declared(LaneMap),
-    /// The map is implementation-defined (`VK_KHR_cooperative_matrix`, the NVPTX `wmma` API): elements go
-    /// through one store to shared memory and a reload.
+    /// No map a kernel can use: the map is implementation-defined (`VK_KHR_cooperative_matrix`, the NVPTX
+    /// `wmma` API), or one core holds the fragment in vector registers and has no lanes (the AIE2p core).
+    /// Elements go through one store of the fragment and a reload.
     Opaque,
 }
 
@@ -97,7 +102,9 @@ impl OperandNarrowing {
     /// The contract of `dtype`'s rounding. Measured on gfx1151 (bf16 c = 0.63, f16 c = 0.47, recorded 0.75
     /// with a margin; `measure/gpu_run.log`). It is a property of the round-to-nearest conversion and the f32
     /// accumulation, not of one device, so every target reporting the dtype shares it; each device's own
-    /// contract row re-measures it.
+    /// contract row re-measures it. It bounds the operand rounding alone: what a unit's accumulation costs
+    /// is that unit's numerical contract (the AIE2p's adds are faithful, not correctly rounded, and its core
+    /// converts to nearest even only under the mode every poot body sets on entry).
     pub const fn of(dtype: FragmentDtype) -> Self {
         match dtype {
             FragmentDtype::Bf16 => OperandNarrowing {
@@ -215,7 +222,7 @@ impl RoundingConversions {
     }
 }
 
-/// The matrix units of a device: empty when it has none poot's codegen drives.
+/// The matrix units of a target: empty when it has none poot's codegen drives.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct MatrixUnits {
     configs: [Option<FragmentConfig>; FragmentDtype::ALL.len()],
@@ -249,6 +256,24 @@ impl MatrixUnits {
             units.configs[config.dtype.slot()] = Some(config);
         }
         units
+    }
+
+    /// The matrix unit of an AIE core of `isa`: AIE2p multiplies a 4x8x8 bf16 tile into an f32 accumulator.
+    /// One core holds the whole fragment (a subgroup of one lane, one per kernel) in vector registers a kernel
+    /// cannot address by lane, so the layout is `Opaque`. Nobody sourced the unit's rate over the core's
+    /// scalar FMA rate, so it is `Unknown`.
+    pub fn aie(isa: AieIsa) -> Self {
+        match isa {
+            AieIsa::Aie2p => Self::of([FragmentConfig {
+                dtype: FragmentDtype::Bf16,
+                shape: FragmentShape::M4N8K8,
+                layout: FragmentLayout::Opaque,
+                subgroup: 1,
+                waves: 1,
+                contract: OperandNarrowing::of(FragmentDtype::Bf16),
+                fma_rate: Queried::Unknown,
+            }]),
+        }
     }
 
     /// An AMD GPU by its gfx code: gfx11 (RDNA3 and 3.5) has WMMA 16x16x16 in bf16 and f16 with a known lane

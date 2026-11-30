@@ -36,6 +36,7 @@ fn partition(devices: DevicePlacement) -> Partition {
     Partition {
         experts: ExpertPlacement::AllResident,
         devices,
+        residency: None,
     }
 }
 
@@ -346,6 +347,7 @@ fn unsupported_partitions_are_typed_refusals() {
         refused(Partition {
             experts: ExpertPlacement::Pooled { slots_per_layer: 2 },
             devices: DevicePlacement::Single(DeviceId(0)),
+            residency: None,
         }),
         StagedCompileError::Pool(PoolError::NoRoutedExperts)
     ));
@@ -474,6 +476,7 @@ fn pooled_partition(slots_per_layer: usize) -> Partition {
     Partition {
         experts: ExpertPlacement::Pooled { slots_per_layer },
         devices: DevicePlacement::Single(DeviceId(0)),
+        residency: None,
     }
 }
 

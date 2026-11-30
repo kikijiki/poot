@@ -6,6 +6,8 @@
     reason = "compiled once per test binary, each using a different subset"
 )]
 
+pub(crate) mod linked;
+
 use std::fs::File;
 
 use poot_eval::test_support::StepFixture;

@@ -169,8 +169,9 @@ pub(crate) trait ServeEngine {
     fn widest_piece(&self) -> usize;
     /// The model's end-of-sequence tokens.
     fn eos(&self) -> &BTreeSet<u32>;
-    /// The text of `tokens`.
-    fn decode(&self, tokens: &[u32]) -> Result<String, TextError>;
+    /// The text of the generated tokens `tokens[gen_start..]` whole: the pieces [`Self::piece`] returns
+    /// for them, joined.
+    fn generated_text(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError>;
     /// The text the last token of `tokens` adds, `gen_start` being the first generated position.
     fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError>;
     fn open(&mut self, request: OpenRequest<'_>) -> Result<Opening<Self::Seq>, EngineError>;
@@ -400,8 +401,8 @@ impl ServeEngine for DriverEngine {
         &self.handle.config().eos
     }
 
-    fn decode(&self, tokens: &[u32]) -> Result<String, TextError> {
-        self.handle.text().decode(tokens)
+    fn generated_text(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError> {
+        self.handle.text().generated_text(tokens, gen_start)
     }
 
     fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError> {

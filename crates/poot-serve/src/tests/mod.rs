@@ -18,10 +18,10 @@ use poot_models::registry::Registry;
 
 use crate::admin::LoraAdminPolicy;
 use crate::api::{
-    ApiError, ChatReq, CompletionReq, GuidedFields, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
-    MAX_STOP_SEQUENCES, RefusalKind, ResponseFormatConstraint, Stop, StreamOptions, apply_guided,
-    clamp_logprobs, clamp_n, default_max, parse_tool_calls, reject_unsupported_modality,
-    resolve_forced_tools, response_format_constraint, sampler_of, suppress_stream_usage,
+    ApiError, ChatReq, CompletionReq, Constraints, MAX_CHOICES, MAX_LOGPROBS, MAX_NEW_TOKENS_CAP,
+    MAX_STOP_SEQUENCES, RefusalKind, ReplyId, ReplyKind, RequestBody, ResponseFormatConstraint,
+    Stop, apply_guided, clamp_logprobs, clamp_n, default_max, parse_request, parse_tool_calls,
+    reject_unsupported_modality, resolve_forced_tools, response_format_constraint, sampler_of,
     tool_call_stream_deltas,
 };
 use crate::batch::commit::{SlotFate, commit_tokens};
@@ -65,6 +65,7 @@ mod http_parse;
 mod identity;
 mod ignore_eos;
 mod lifecycle;
+mod openai_surface;
 mod other;
 mod recording_engine;
 mod request_caps;
@@ -439,6 +440,11 @@ fn terminal_token_info() -> PerTokenInfo {
     }
 }
 
+/// A request body as a model route reads it, which must be accepted.
+pub(crate) fn request_of<T: RequestBody>(body: impl std::fmt::Display) -> T {
+    parse_request(&body.to_string()).unwrap_or_else(|refused| panic!("{refused}"))
+}
+
 fn run_generation_stream_handler(
     endpoint: GenerationStreamEndpoint,
     terminal: GenerationStreamTerminal,
@@ -469,17 +475,15 @@ fn run_generation_stream_handler(
         let mut server = server;
         match endpoint {
             GenerationStreamEndpoint::Completion => {
-                let req: CompletionReq = serde_json::from_str(
-                    r#"{"prompt":"a","max_tokens":1,"stream":true,"stop":"ab"}"#,
-                )
-                .expect("completion terminal request");
+                let req: CompletionReq = request_of(
+                    r#"{"prompt":"a","max_tokens":1,"stream":true,"stop":"ab","stream_options":{"include_usage":true}}"#,
+                );
                 stream_completion(&mut server, &served, &handler_metrics, &req)
             }
             GenerationStreamEndpoint::Chat => {
-                let req: ChatReq = serde_json::from_str(
-                    r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":1,"stream":true,"stop":"ab"}"#,
-                )
-                .expect("chat terminal request");
+                let req: ChatReq = request_of(
+                    r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":1,"stream":true,"stop":"ab","stream_options":{"include_usage":true}}"#,
+                );
                 stream_chat(&mut server, &served, &handler_metrics, &req)
             }
         }

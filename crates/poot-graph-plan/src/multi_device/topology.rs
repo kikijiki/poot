@@ -10,6 +10,17 @@ use poot_target::TargetId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DeviceId(pub u32);
 
+/// Which memory a device allocates from, as residency and admission key it: every
+/// [`MemoryDomain::Host`](poot_target::MemoryDomain::Host) device shares one memory, each
+/// [`MemoryDomain::Local`](poot_target::MemoryDomain::Local) device has its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DomainKey {
+    /// The host's memory, shared by every `Host` device.
+    Host,
+    /// The memory of one `Local` device.
+    Device(DeviceId),
+}
+
 /// One device's stable identity, target, and usable capacity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceSpec {

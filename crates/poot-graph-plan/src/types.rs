@@ -22,6 +22,18 @@ pub enum PlanError {
     /// carrying a `PlanError` stays small.
     #[error(transparent)]
     Refused(Box<Refusal>),
+    /// A carried state no equation reads or computes cannot be stored in the home a planned residency gives it:
+    /// there is no equation for a [`Refusal`] to name. A state some equation touches is refused with
+    /// [`crate::Capability::StateStorage`].
+    #[error(
+        "state {state}, which no equation touches, cannot be stored in the form of its home on device {device:?}"
+    )]
+    UntouchedStateStorage {
+        /// The state's name.
+        state: String,
+        /// The device whose home it is.
+        device: crate::multi_device::DeviceId,
+    },
     /// The graph holds a value no device buffer of the target can hold. The check is graph-wide, so it
     /// names a value, not an equation: [`crate::compile`] is the only admission point, and no executor
     /// refuses a value's storage again.

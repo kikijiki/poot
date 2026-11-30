@@ -17,9 +17,11 @@ use poot_text::TextError;
 
 use crate::api::{
     ApiError, ChatChoice, ChatReq, ChatResp, ChatRespMsg, Choice, CompletionReq, CompletionResp,
-    GuidedFields, Refused, Stop, Usage, apply_guided, check_choices, clamp_logprobs, clamp_n,
-    is_image_part, logprobs_json, parse_tool_calls, reject_unsupported_modality,
-    resolve_lora_adapter, sampler_of, suppress_stream_usage, tool_call_stream_deltas,
+    Fields, Refused, ReplyId, ReplyKind, RequestBody, Stop, Usage, apply_guided,
+    chat_logprobs_json, check_choices, clamp_logprobs, clamp_n, completion_logprobs_json,
+    is_image_part, parse_request, parse_tool_calls, reject_unsupported_modality,
+    resolve_forced_tools, resolve_lora_adapter, sampler_of, tool_call_stream_deltas,
+    wants_stream_usage,
 };
 use crate::http::{error_body, respond_error, write_all_within};
 use crate::lifecycle::{ClientGone, GenerationRequest, peer_closed, submit, submit_encode};
@@ -183,19 +185,8 @@ fn completion_sampler(
     if let Some(k) = req.logprobs {
         sampler = sampler.with_logprobs(clamp_logprobs(k));
     }
-    apply_guided(
-        sampler,
-        model.text(),
-        GuidedFields {
-            guided_choice: &req.guided_choice,
-            guided_regex: &req.guided_regex,
-            guided_grammar: &req.guided_grammar,
-            guided_json: &req.guided_json,
-            response_format: &req.response_format,
-            tools: &None, // completions carry no tools
-            tool_choice: &None,
-        },
-    )
+    // Completions carry no tools, so none are forced.
+    apply_guided(sampler, model.text(), &req.constraints, None)
 }
 
 fn shape_chat(
@@ -303,19 +294,8 @@ fn chat_sampler(
     if req.logprobs {
         sampler = sampler.with_logprobs(clamp_logprobs(req.top_logprobs.unwrap_or(0)));
     }
-    apply_guided(
-        sampler,
-        model.text(),
-        GuidedFields {
-            guided_choice: &req.guided_choice,
-            guided_regex: &req.guided_regex,
-            guided_grammar: &req.guided_grammar,
-            guided_json: &req.guided_json,
-            response_format: &req.response_format,
-            tools: &req.tools,
-            tool_choice: &req.tool_choice,
-        },
-    )
+    let forced = resolve_forced_tools(&req.tools, &req.tool_choice)?;
+    apply_guided(sampler, model.text(), &req.constraints, forced.as_deref())
 }
 
 /// Every choice's sampler, built before any job is submitted so a bad constraint is refused up front.
@@ -328,22 +308,19 @@ fn samplers(
 
 /// The completion's generated tokens as the response counts them: a stop string cuts the text, so the
 /// tokens are those of the cut text; any other ending counts the tokens generated.
-fn completion_tokens(
-    model: &ModelHandle,
-    completion: &Completion,
-    text: &str,
-) -> Result<usize, TextError> {
+fn completion_tokens(model: &ModelHandle, completion: &Completion) -> Result<usize, TextError> {
     if completion.finish == crate::types::FinishReason::Stop {
-        Ok(model.text().token_count(text)?)
+        Ok(model.text().token_count(&completion.text)?)
     } else {
         Ok(completion.tokens.len())
     }
 }
 
 /// Stream a completion as SSE: headers, a `data:` chunk per released piece of every choice, then each
-/// choice's finish chunk, a throughput-receipt chunk (usage + timing) and `data: [DONE]`. Once
-/// generation starts the headers are sent, so a mid-stream failure emits an SSE error event and closes
-/// without success metadata. The receipt reports time-to-first-token, total time, and decode tok/s.
+/// choice's finish chunk, the usage chunk when `stream_options.include_usage` asks for it (usage and
+/// timing) and `data: [DONE]`. Once generation starts the headers are sent, so a mid-stream failure
+/// emits an SSE error event and closes without success metadata. The usage chunk reports
+/// time-to-first-token, total time, and decode tok/s.
 pub(crate) fn stream_completion(
     stream: &mut TcpStream,
     served: &Served,
@@ -357,9 +334,10 @@ pub(crate) fn stream_completion(
         let choices = samplers(shaped.n, |i| {
             completion_sampler(&served.model, req, shaped.seed, i)
         })?;
-        Ok((shaped, choices))
+        let reply = ReplyId::new(ReplyKind::Completion, &metrics.model)?;
+        Ok((shaped, choices, reply))
     });
-    let (shaped, choices) = match prepared {
+    let (shaped, choices, reply) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return respond_shaping_error(stream, &e),
     };
@@ -391,11 +369,9 @@ pub(crate) fn stream_completion(
                 kv_used_ratio = format!("{:.3}", info.kv_used_ratio),
                 "token"
             );
-            let chunk = serde_json::json!({
-                "object": "text_completion",
-                "choices": [{ "index": index, "text": piece, "finish_reason": serde_json::Value::Null }],
-            })
-            .to_string();
+            let chunk = reply.chunk(serde_json::json!([
+                { "index": index, "text": piece, "finish_reason": serde_json::Value::Null }
+            ]));
             // A failed write means the client is gone: stop.
             if write_sse_data(stream, &chunk).is_ok() {
                 GenerationControl::Continue(())
@@ -410,12 +386,11 @@ pub(crate) fn stream_completion(
     };
     let mut total_completion = 0usize;
     for (index, completion) in completions.iter().enumerate() {
-        let final_chunk = serde_json::json!({
-            "object": "text_completion",
-            "choices": [{ "index": index, "text": "", "finish_reason": completion.finish.api_name() }],
-        });
+        let final_chunk = reply.chunk(serde_json::json!([
+            { "index": index, "text": "", "finish_reason": completion.finish.api_name() }
+        ]));
         write_sse_data(stream, &final_chunk)?;
-        total_completion += completion_tokens(&served.model, completion, &completion.text)?;
+        total_completion += completion_tokens(&served.model, completion)?;
     }
     let prompt_tokens = completions[0].prompt_tokens;
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -427,14 +402,8 @@ pub(crate) fn stream_completion(
         total_ms = format!("{total_ms:.1}"),
         "stream completion done"
     );
-    if !suppress_stream_usage(&req.stream_options) {
-        let receipt = stream_receipt(
-            "text_completion",
-            prompt_tokens,
-            total_completion,
-            ttft_ms,
-            total_ms,
-        );
+    if wants_stream_usage(&req.stream_options) {
+        let receipt = stream_receipt(&reply, prompt_tokens, total_completion, ttft_ms, total_ms);
         write_sse_data(stream, &receipt)?;
     }
     write_sse_data(stream, &"[DONE]")?;
@@ -453,6 +422,7 @@ pub(crate) fn handle_completion(
     let choices = samplers(shaped.n, |i| {
         completion_sampler(&served.model, req, shaped.seed, i)
     })?;
+    let reply = ReplyId::new(ReplyKind::Completion, &metrics.model)?;
     let completions = submit(
         &served.engine,
         metrics,
@@ -469,14 +439,18 @@ pub(crate) fn handle_completion(
     let mut choices = Vec::with_capacity(completions.len());
     for (index, completion) in completions.iter().enumerate() {
         // A stop sequence trims the returned text, so usage counts only what is returned.
-        let completion_tokens = completion_tokens(&served.model, completion, &completion.text)?;
+        let completion_tokens = completion_tokens(&served.model, completion)?;
         total_completion += completion_tokens;
         choices.push(Choice {
             index,
             text: completion.text.clone(),
             finish_reason: completion.finish.api_name().into(),
             logprobs: req.logprobs.map(|_| {
-                logprobs_json(served.model.text(), &completion.logprobs, completion_tokens)
+                completion_logprobs_json(
+                    served.model.text(),
+                    &completion.logprobs,
+                    completion_tokens,
+                )
             }),
         });
     }
@@ -487,9 +461,7 @@ pub(crate) fn handle_completion(
         "completion done"
     );
     let resp = CompletionResp {
-        id: "cmpl-poot".into(),
-        object: "text_completion".into(),
-        model: metrics.model.clone(),
+        reply,
         choices,
         // OpenAI counts the shared prompt once; completion is summed across choices.
         usage: Usage::new(prompt_tokens, total_completion),
@@ -520,8 +492,8 @@ pub(crate) fn chat_tokens_and_stops(
     Ok((tokens, rendered.stops))
 }
 
-/// `/v1/chat/completions` (non-streaming): render the conversation, generate the assistant turn, and trim
-/// at the turn end.
+/// `/v1/chat/completions` (non-streaming): render the conversation and generate the assistant turn, whose
+/// text ends before the turn-end marker.
 pub(crate) fn handle_chat(
     served: &Served,
     metrics: &Metrics,
@@ -533,6 +505,7 @@ pub(crate) fn handle_chat(
     let choices = samplers(shaped.n, |i| {
         chat_sampler(&served.model, req, shaped.seed, i)
     })?;
+    let reply = ReplyId::new(ReplyKind::Chat, &metrics.model)?;
     let completions = submit(
         &served.engine,
         metrics,
@@ -548,8 +521,8 @@ pub(crate) fn handle_chat(
     let mut total_completion = 0usize;
     let mut choices = Vec::with_capacity(completions.len());
     for (index, completion) in completions.iter().enumerate() {
-        let content = completion.text.trim_end().to_string();
-        let completion_tokens = completion_tokens(&served.model, completion, &content)?;
+        let content = completion.text.clone();
+        let completion_tokens = completion_tokens(&served.model, completion)?;
         total_completion += completion_tokens;
         // If the model's codec finds tool calls in the completion, surface them as message.tool_calls with
         // content=null and finish_reason "tool_calls". Only when the request offered tools; otherwise it
@@ -584,7 +557,7 @@ pub(crate) fn handle_chat(
             message,
             finish_reason,
             logprobs: req.logprobs.then(|| {
-                logprobs_json(served.model.text(), &completion.logprobs, completion_tokens)
+                chat_logprobs_json(served.model.text(), &completion.logprobs, completion_tokens)
             }),
         });
     }
@@ -595,9 +568,7 @@ pub(crate) fn handle_chat(
         "chat completion done"
     );
     let resp = ChatResp {
-        id: "chatcmpl-poot".into(),
-        object: "chat.completion".into(),
-        model: metrics.model.clone(),
+        reply,
         choices,
         usage: Usage::new(prompt_tokens, total_completion),
     };
@@ -606,7 +577,7 @@ pub(crate) fn handle_chat(
 
 /// `/v1/chat/completions` with `stream: true`: SSE `chat.completion.chunk` events. A role delta per
 /// choice, then a content delta per released piece (turn-end / stop markers never released), then each
-/// choice's `finish_reason` chunk, the throughput receipt, and `[DONE]`. Headers are sent before
+/// choice's `finish_reason` chunk, the usage chunk when asked for, and `[DONE]`. Headers are sent before
 /// generation, so a mid-stream failure emits an error event and no success metadata.
 pub(crate) fn stream_chat(
     stream: &mut TcpStream,
@@ -615,7 +586,6 @@ pub(crate) fn stream_chat(
     req: &ChatReq,
 ) -> Result<()> {
     let _inflight = InFlight::enter(metrics);
-    let model = &metrics.model;
     // A second handle on the socket, for the hang-up probe: the shaping of a request with images waits on
     // the vision thread, and the token closure owns the writes.
     let probe = stream.try_clone().ok();
@@ -625,9 +595,10 @@ pub(crate) fn stream_chat(
         let choices = samplers(shaped.n, |i| {
             chat_sampler(&served.model, req, shaped.seed, i)
         })?;
-        Ok((shaped, choices))
+        let reply = ReplyId::new(ReplyKind::ChatChunk, &metrics.model)?;
+        Ok((shaped, choices, reply))
     });
-    let (shaped, choices) = match prepared {
+    let (shaped, choices, reply) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return respond_shaping_error(stream, &e),
     };
@@ -640,10 +611,9 @@ pub(crate) fn stream_chat(
     let mut ttft: Option<Duration> = None;
     // The first chunk of each choice announces the assistant role.
     for index in 0..shaped.n {
-        let role = serde_json::json!({
-            "object": "chat.completion.chunk", "model": model,
-            "choices": [{ "index": index, "delta": { "role": "assistant" }, "finish_reason": serde_json::Value::Null }],
-        });
+        let role = reply.chunk(serde_json::json!([
+            { "index": index, "delta": { "role": "assistant" }, "finish_reason": serde_json::Value::Null }
+        ]));
         if write_sse_data(stream, &role).is_err() {
             // The client is gone before any choice started.
             return stream_generation_error(stream, metrics, &GenerationError::ClientCancelled);
@@ -678,10 +648,9 @@ pub(crate) fn stream_chat(
                 // Output stays buffered; the heartbeat above already probed transport.
                 return GenerationControl::Continue(());
             }
-            let chunk = serde_json::json!({
-                "object": "chat.completion.chunk", "model": model,
-                "choices": [{ "index": index, "delta": { "content": piece }, "finish_reason": serde_json::Value::Null }],
-            });
+            let chunk = reply.chunk(serde_json::json!([
+                { "index": index, "delta": { "content": piece }, "finish_reason": serde_json::Value::Null }
+            ]));
             // A failed write means the client is gone: stop.
             if write_sse_data(stream, &chunk).is_ok() {
                 GenerationControl::Continue(())
@@ -705,30 +674,26 @@ pub(crate) fn stream_chat(
         };
         let finish = if !tool_calls.is_empty() {
             let deltas = tool_call_stream_deltas(&tool_calls);
-            let chunk = serde_json::json!({
-                "object": "chat.completion.chunk", "model": model,
-                "choices": [{ "index": index, "delta": { "tool_calls": deltas }, "finish_reason": serde_json::Value::Null }],
-            });
+            let chunk = reply.chunk(serde_json::json!([
+                { "index": index, "delta": { "tool_calls": deltas }, "finish_reason": serde_json::Value::Null }
+            ]));
             write_sse_data(stream, &chunk)?;
             "tool_calls"
         } else {
             if tools_mode && !completion.text.is_empty() {
                 // Tools offered but no call emitted: deliver the buffered reply as one content delta.
-                let chunk = serde_json::json!({
-                    "object": "chat.completion.chunk", "model": model,
-                    "choices": [{ "index": index, "delta": { "content": completion.text }, "finish_reason": serde_json::Value::Null }],
-                });
+                let chunk = reply.chunk(serde_json::json!([
+                    { "index": index, "delta": { "content": completion.text }, "finish_reason": serde_json::Value::Null }
+                ]));
                 write_sse_data(stream, &chunk)?;
             }
             completion.finish.api_name()
         };
-        let done = serde_json::json!({
-            "object": "chat.completion.chunk", "model": model,
-            "choices": [{ "index": index, "delta": {}, "finish_reason": finish }],
-        });
+        let done = reply.chunk(serde_json::json!([
+            { "index": index, "delta": {}, "finish_reason": finish }
+        ]));
         write_sse_data(stream, &done)?;
-        total_completion +=
-            completion_tokens(&served.model, completion, completion.text.trim_end())?;
+        total_completion += completion_tokens(&served.model, completion)?;
     }
     let prompt_tokens = completions[0].prompt_tokens;
     let total_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -740,14 +705,8 @@ pub(crate) fn stream_chat(
         total_ms = format!("{total_ms:.1}"),
         "stream chat done"
     );
-    if !suppress_stream_usage(&req.stream_options) {
-        let receipt = stream_receipt(
-            "chat.completion.chunk",
-            prompt_tokens,
-            total_completion,
-            ttft_ms,
-            total_ms,
-        );
+    if wants_stream_usage(&req.stream_options) {
+        let receipt = stream_receipt(&reply, prompt_tokens, total_completion, ttft_ms, total_ms);
         write_sse_data(stream, &receipt)?;
     }
     write_sse_data(stream, &"[DONE]")?;
@@ -762,28 +721,40 @@ enum EmbedInput {
     Many(Vec<String>),
 }
 
-#[derive(serde::Deserialize)]
 struct EmbedReq {
     input: EmbedInput,
     /// poot extension: override the pooling, "mean" or "cls". Defaults to the model's `1_Pooling` mode.
-    #[serde(default)]
     pooling: Option<String>,
     /// OpenAI `encoding_format`: "float" (default) or "base64" (openai-python's default).
-    #[serde(default)]
     encoding_format: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+impl RequestBody for EmbedReq {
+    fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        Ok(Self {
+            input: fields.required("input")?,
+            pooling: fields.optional("pooling")?,
+            encoding_format: fields.optional("encoding_format")?,
+        })
+    }
+}
+
 struct RerankReq {
     query: String,
     documents: Vec<String>,
-    #[serde(default)]
     top_n: Option<usize>,
 }
 
-/// An embeddings or rerank body, parsed: malformed JSON is the client's.
-fn parse_body<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Refused> {
-    serde_json::from_str(body).map_err(Refused::invalid)
+impl RequestBody for RerankReq {
+    fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        // A result is a document's index and score: the documents are not sent back.
+        fields.only("return_documents", serde_json::json!(false))?;
+        Ok(Self {
+            query: fields.required("query")?,
+            documents: fields.required("documents")?,
+            top_n: fields.optional("top_n")?,
+        })
+    }
 }
 
 /// The tokens of `text` as an encoder takes them: its special tokens added, and an empty text refused.
@@ -879,7 +850,7 @@ pub(crate) fn handle_embeddings(
     client_gone: ClientGone<'_>,
 ) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
-    let req: EmbedReq = parse_body(body)?;
+    let req: EmbedReq = parse_request(body)?;
     let pooling = match req.pooling.as_deref() {
         None => served.pooling,
         Some(mode) if mode.eq_ignore_ascii_case("cls") => Pooling::Cls,
@@ -945,7 +916,7 @@ pub(crate) fn handle_rerank(
     client_gone: ClientGone<'_>,
 ) -> Result<String, ApiError> {
     let _inflight = InFlight::enter(metrics);
-    let req: RerankReq = parse_body(body)?;
+    let req: RerankReq = parse_request(body)?;
     let ranked = if req.documents.is_empty() {
         Vec::new()
     } else if served
@@ -982,11 +953,10 @@ pub(crate) fn handle_rerank(
     Ok(serde_json::json!({ "results": results }).to_string())
 }
 
-/// Build the final SSE throughput-receipt chunk: OpenAI-shaped `usage` (with `choices: []`) plus a poot
-/// `timing` extension (time-to-first-token, total wall time, decode tokens/sec). `object` matches the
-/// stream (`text_completion` or `chat.completion.chunk`).
+/// Build the final SSE usage chunk of `reply`'s stream: OpenAI-shaped `usage` (with `choices: []`) plus
+/// a poot `timing` extension (time-to-first-token, total wall time, decode tokens/sec).
 pub(crate) fn stream_receipt(
-    object: &str,
+    reply: &ReplyId,
     prompt_tokens: usize,
     completion_tokens: usize,
     ttft_ms: f64,
@@ -999,21 +969,14 @@ pub(crate) fn stream_receipt(
     } else {
         0.0
     };
-    serde_json::json!({
-        "object": object,
-        "choices": [],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
-        "timing": {
-            "ttft_ms": round2(ttft_ms),
-            "total_ms": round2(total_ms),
-            "tokens_per_second": round2(tps),
-        },
-    })
-    .to_string()
+    let mut chunk = reply.chunk(serde_json::json!([]));
+    chunk["usage"] = serde_json::json!(Usage::new(prompt_tokens, completion_tokens));
+    chunk["timing"] = serde_json::json!({
+        "ttft_ms": round2(ttft_ms),
+        "total_ms": round2(total_ms),
+        "tokens_per_second": round2(tps),
+    });
+    chunk.to_string()
 }
 
 /// Test-only count of response-frame write attempts, so a test can assert how many frames a handler

@@ -1342,7 +1342,8 @@ fn ignore_eos_runs_through_the_end_of_sequence_token() {
 }
 
 /// SC-002 (`max_new = 0`): zero tokens, and nothing is traced, compiled, added or dispatched.
-/// Mutation: drop the early return; the loop then prefills and emits a token.
+/// Mutation: let a request of no token reach the loop (answer `NonZeroUsize::new(max_new.max(1))` from
+/// `Driver::token_budget`); the loop then prefills and emits a token.
 #[test]
 fn max_new_zero_generates_nothing_and_touches_no_device() {
     let mut rig = rig_default(logits_script(vec![favoring(1)]));
@@ -1354,6 +1355,78 @@ fn max_new_zero_generates_nothing_and_touches_no_device() {
         (0, 0, 0)
     );
     assert_eq!(rig.world.borrow().add_entry_calls, 0);
+}
+
+/// POOT-1257 SC-003: a turn of `max_new = 0` emits no token and runs no step, on a new conversation and
+/// on one that holds a sequence, and leaves the conversation as it was: the next turn prefills what it
+/// would have. Mutation: let a request of no token reach the loop (answer `NonZeroUsize::new(max_new.max(1))`
+/// from `Driver::token_budget`); the sink receives a token.
+#[test]
+fn a_turn_of_max_new_zero_emits_no_token() {
+    let mut rig = rig_default(logits_script(vec![favoring(1)]));
+    let mut conversation = crate::driver::Conversation::default();
+    let silent = |rig: &mut Rig<Serving>,
+                  conversation: &mut crate::driver::Conversation,
+                  context: &[u32]| {
+        let steps = rig.driver.stats().steps;
+        let mut sunk = Vec::new();
+        let out = rig
+            .driver
+            .generate_turn(
+                conversation,
+                request(context, 0, Sampler::greedy()),
+                &mut |token: u32, _: &str| {
+                    sunk.push(token);
+                    GenerationControl::Continue(())
+                },
+            )
+            .unwrap();
+        assert_eq!((sunk, out.tokens), (Vec::new(), Vec::new()));
+        assert_eq!(out.finish, FinishReason::MaxTokens);
+        assert_eq!(rig.driver.stats().steps, steps, "no step ran");
+    };
+
+    silent(&mut rig, &mut conversation, &[5, 6, 7]);
+    assert_eq!(rig.driver.stats().compiles, 0, "nothing was prepared");
+    let (_, positions) = turn(&mut rig, &mut conversation, &[5, 6, 7], 3);
+    assert_eq!(prefill_positions(&positions, 3, 0), [0, 1, 2]);
+
+    silent(&mut rig, &mut conversation, &[5, 6, 7, 1, 1, 1, 8]);
+    let context = [5, 6, 7, 1, 1, 1, 8, 9];
+    let (_, positions) = turn(&mut rig, &mut conversation, &context, 2);
+    assert_eq!(prefill_positions(&positions, context.len(), 5), [5, 6, 7]);
+}
+
+/// Every generation entry checks the prompt and `max_new` before it prepares anything, a request of no
+/// token included. Mutation: skip `check_admission` in `Driver::token_budget`; the empty prompt of no
+/// token is answered, and the over-long turn compiles its entries before it is refused.
+#[test]
+fn every_generation_entry_checks_the_request_before_preparing_anything() {
+    let mut rig = rig_default(logits_script(vec![favoring(1)]));
+    let capacity = rig.driver.settings.options.capacity.get();
+    for (prompt, max_new) in [(vec![], 0), (vec![5], capacity), (vec![5], capacity + 1)] {
+        let once = run(&mut rig, request(&prompt, max_new, Sampler::greedy())).unwrap_err();
+        let turned = rig
+            .driver
+            .generate_turn(
+                &mut crate::driver::Conversation::default(),
+                request(&prompt, max_new, Sampler::greedy()),
+                &mut |_: u32, _: &str| GenerationControl::Continue(()),
+            )
+            .unwrap_err();
+        for error in [once, turned] {
+            assert!(
+                matches!(
+                    error,
+                    DriverError::InvalidRequest(
+                        InvalidRequest::EmptyPrompt | InvalidRequest::Capacity { .. }
+                    )
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(rig.driver.stats().compiles, 0, "max_new {max_new}");
+    }
 }
 
 /// SC-002 (stop strings): generation ends at the token that completes a stop string, with no decode
@@ -1430,7 +1503,7 @@ fn the_penalty_history_is_seeded_once_from_the_prompt_and_the_penalties_are_boun
 #[test]
 fn an_exhausted_constraint_forces_eos() {
     let text = tiny_text();
-    let constraint = text.build_choice_constraint(&["a b".to_string()]).unwrap();
+    let constraint = text.build_choice_constraint(&["ab".to_string()]).unwrap();
     let mut rig = rig_default(logits_script(vec![favoring(9)]));
     let sampler = Sampler::greedy().with_constraint(constraint);
     let out = run(&mut rig, request(&[5], 10, sampler)).unwrap();

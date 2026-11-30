@@ -135,6 +135,7 @@ fn tensor_program(mapped: &MappedModel, set: &TargetSet) -> StagedProgram {
                 devices: set.devices().iter().map(|&(id, _)| id).collect(),
                 weights: Arc::clone(&mapped.map),
             },
+            residency: None,
         },
         &options(),
     )

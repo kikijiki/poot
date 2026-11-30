@@ -83,6 +83,7 @@ fn tensor_partition_over(weights: Arc<WeightMap>, world: u32) -> Partition {
             devices: ranks(world),
             weights,
         },
+        residency: None,
     }
 }
 

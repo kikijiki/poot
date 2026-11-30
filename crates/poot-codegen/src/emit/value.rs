@@ -19,6 +19,9 @@ impl<'a> Emitter<'a> {
         dest_ty: &Ty,
         w: &mut String,
     ) -> Result<(String, String), EmitError> {
+        if self.target == CodegenTarget::AieCore {
+            self.refuse_aie_bf16_operator(rv)?;
+        }
         match rv {
             Rvalue::Use(op) => self.operand(op, w),
             Rvalue::BinaryOp(op, a, b) => self.emit_binop(*op, a, b, w),
@@ -312,6 +315,22 @@ impl<'a> Emitter<'a> {
                 self.emit_subgroup_shuffle_xor(value, *mask, w)
             }
         }
+    }
+
+    /// Refuse an operator on a bf16 value ([`AieCoreGap::Bf16Operator`]). Loading, storing, selecting and
+    /// converting a bf16 value compute nothing with it, and a matrix fragment's multiply is not an rvalue.
+    fn refuse_aie_bf16_operator(&self, rv: &Rvalue) -> Result<(), EmitError> {
+        let operand_ty = match rv {
+            Rvalue::BinaryOp(_, a, _) | Rvalue::UnaryOp(_, a) | Rvalue::MathUnary(_, a) => {
+                self.operand_ty(a)?
+            }
+            Rvalue::GlobalAtomic { place, .. } => self.place_ty(place)?,
+            _ => return Ok(()),
+        };
+        if operand_ty == Ty::BF16 {
+            return Err(AieCoreGap::Bf16Operator.into());
+        }
+        Ok(())
     }
 
     /// Value-converting numeric cast: int<->float and int width changes (the LLVM conv ops).

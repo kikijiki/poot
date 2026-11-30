@@ -535,10 +535,6 @@ fn served_family(name: &str, choice: BackendChoice) {
         NEW_TOKENS,
         "{name}: reference length"
     );
-    let text = load(&dir)
-        .text()
-        .decode(&expected.tokens)
-        .expect("decode the reference tokens");
     let server = Server::spawn(&dir, flag, &[]);
     let plain = server.complete(&greedy(&PROMPT));
     assert_eq!(
@@ -547,7 +543,7 @@ fn served_family(name: &str, choice: BackendChoice) {
     );
     assert_eq!(
         text_of(&plain),
-        text,
+        expected.text,
         "{name} on {flag}: the served tokens differ from Driver::generate's {:?}",
         expected.tokens
     );
@@ -797,10 +793,9 @@ fn served_sampled(choice: BackendChoice) {
     body["temperature"] = 1.0.into();
     body["seed"] = SEED.into();
     let served = server.complete(&body);
-    let handle = load(&dir);
     assert_eq!(
         text_of(&served),
-        handle.text().decode(&drawn.tokens).unwrap(),
+        drawn.text,
         "{flag}: the served sampled tokens differ from the sampler's {:?} (argmax {:?})",
         drawn.tokens,
         argmax.tokens
@@ -872,7 +867,7 @@ fn served_speculative(choice: BackendChoice, draft: Draft) {
     let served = server.complete(&greedy(&REPEATING_PROMPT));
     assert_eq!(
         text_of(&served),
-        load(&dir).text().decode(&off.tokens).unwrap(),
+        off.text,
         "{flag} {draft:?}: the speculative tokens differ from Off's {:?}",
         off.tokens
     );
@@ -1093,7 +1088,6 @@ fn served_unspeculated_rows_decode_as_off(choice: BackendChoice) {
         penalty.tokens, plain.tokens,
         "the penalty must change the tokens, or the row proves nothing"
     );
-    let handle = load(&dir);
     let server = Server::spawn(
         &dir,
         flag,
@@ -1111,7 +1105,7 @@ fn served_unspeculated_rows_decode_as_off(choice: BackendChoice) {
     let served = server.complete(&body);
     assert_eq!(
         text_of(&served),
-        handle.text().decode(&penalty.tokens).unwrap(),
+        penalty.text,
         "{flag}: a penalised request differs from Off's {:?}",
         penalty.tokens
     );
@@ -1126,7 +1120,7 @@ fn served_unspeculated_rows_decode_as_off(choice: BackendChoice) {
     let served = server.complete(&body);
     assert_eq!(
         text_of(&served),
-        handle.text().decode(&plain.tokens).unwrap(),
+        plain.text,
         "{flag}: a logprobs request differs from Off's {:?}",
         plain.tokens
     );
@@ -1145,7 +1139,7 @@ fn served_unspeculated_rows_decode_as_off(choice: BackendChoice) {
     for choice in choices {
         assert_eq!(
             choice["text"].as_str().unwrap(),
-            handle.text().decode(&penalty.tokens).unwrap(),
+            penalty.text,
             "{flag}: a choice of an n = 2 request differs from Off's {:?}",
             penalty.tokens
         );
@@ -1205,7 +1199,6 @@ fn scaled_except(
 /// The in-process reference of a vision-language checkpoint: its front end on a vision driver and its
 /// text model on a driver of its own, the single-request contiguous run a served request must equal.
 struct VlmReference {
-    handle: Arc<ModelHandle>,
     session: poot_llm::FrontEndSession,
     text: Driver<Serving>,
 }
@@ -1227,7 +1220,6 @@ impl VlmReference {
         .expect("open the vision towers")
         .expect("a vision-language checkpoint has a front end");
         Self {
-            handle: Arc::clone(handle),
             session,
             text: Driver::new(Arc::clone(handle), text, text_options)
                 .expect("a text driver")
@@ -1235,7 +1227,7 @@ impl VlmReference {
         }
     }
 
-    /// The greedy `max_new` tokens of `turns` over the encoded `images`, as text.
+    /// The greedy `max_new` tokens of `turns` over the encoded `images`, as the text the driver streams.
     fn generate(
         &mut self,
         images: &[&Vec<u8>],
@@ -1247,8 +1239,8 @@ impl VlmReference {
             .session
             .prepare_images(&images, turns)
             .expect("the front end lowers the request");
-        let generation = self
-            .text
+        let mut text = String::new();
+        self.text
             .generate_with_inputs(
                 GenerateRequest {
                     prompt: prepared.prompt,
@@ -1258,13 +1250,13 @@ impl VlmReference {
                     ignore_eos: false,
                 },
                 prepared.inputs,
-                &mut |_: u32, _: &str| GenerationControl::Continue(()),
+                &mut |_: u32, piece: &str| {
+                    text.push_str(piece);
+                    GenerationControl::Continue(())
+                },
             )
             .expect("generate");
-        self.handle
-            .text()
-            .decode(&generation.tokens)
-            .expect("decode the generation")
+        text
     }
 }
 
@@ -1510,7 +1502,7 @@ fn served_smolvlm_caption(choice: BackendChoice) {
         assert_eq!(status, 200, "{served}");
         assert_eq!(
             served["choices"][0]["message"]["content"].as_str().unwrap(),
-            want.trim_end(),
+            want,
             "{flag}: the served caption differs from the in-process caption"
         );
     }
@@ -1537,7 +1529,7 @@ fn served_smolvlm_caption(choice: BackendChoice) {
     assert_eq!(status, 200, "{served}");
     assert_eq!(
         served["choices"][0]["message"]["content"].as_str().unwrap(),
-        expected_spelled.trim_end(),
+        expected_spelled,
         "{flag}: the served caption of a spelled mark differs from the in-process caption"
     );
     // A tool result has no place in the image chat template.
@@ -1568,7 +1560,7 @@ fn served_smolvlm_caption(choice: BackendChoice) {
     assert_eq!(status, 200, "{served}");
     assert_eq!(
         served["choices"][0]["message"]["content"].as_str().unwrap(),
-        expected_conversation.trim_end(),
+        expected_conversation,
         "{flag}: the served conversation differs from the in-process caption"
     );
 
@@ -1751,7 +1743,7 @@ fn served_qwen_vl_caption(choice: BackendChoice) {
         assert_eq!(status, 200, "{served}");
         assert_eq!(
             served["choices"][0]["message"]["content"].as_str().unwrap(),
-            want.trim_end(),
+            want,
             "{flag}: the served generation differs from the in-process generation"
         );
     }

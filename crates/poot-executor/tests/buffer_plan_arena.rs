@@ -389,6 +389,7 @@ fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
                 after_layers: vec![0],
                 devices: vec![DeviceId(0); 2],
             },
+            residency: None,
         },
         &REPLAY,
     )

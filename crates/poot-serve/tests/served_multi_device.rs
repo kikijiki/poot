@@ -418,12 +418,12 @@ fn served_greedy_requests_match_the_driver(placement: &str, expect_in_plan: &[&s
             served["usage"]["completion_tokens"], MAX_NEW,
             "{prompt:?}: {served}"
         );
-        let content = served["choices"][0]["logprobs"]["content"]
+        let logprobs = served["choices"][0]["logprobs"]["token_logprobs"]
             .as_array()
             .unwrap_or_else(|| panic!("{prompt:?}: no logprobs: {served}"));
-        assert_eq!(content.len(), reference.logprobs.len(), "{prompt:?}");
-        for (position, (got, want)) in content.iter().zip(&reference.logprobs).enumerate() {
-            let got = got["logprob"].as_f64().expect("a logprob") as f32;
+        assert_eq!(logprobs.len(), reference.logprobs.len(), "{prompt:?}");
+        for (position, (got, want)) in logprobs.iter().zip(&reference.logprobs).enumerate() {
+            let got = got.as_f64().expect("a logprob") as f32;
             assert!(
                 got.is_finite() && (got - want.logprob).abs() <= LOGPROB_TOLERANCE,
                 "{prompt:?} token {position}: served logprob {got}, driver {}",
@@ -431,6 +431,141 @@ fn served_greedy_requests_match_the_driver(placement: &str, expect_in_plan: &[&s
             );
         }
     }
+}
+
+/// The penalty fields of [`penalized`], so a row can send the same bias without them.
+const PENALTY_FIELDS: [&str; 3] = [
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+];
+const PENALIZED_SEEDS: std::ops::Range<u64> = 0..4;
+
+/// `body` with every penalty and a bias, each large against this fixture's logits.
+fn penalized(mut body: serde_json::Value) -> serde_json::Value {
+    body["repetition_penalty"] = serde_json::json!(1.5);
+    body["presence_penalty"] = serde_json::json!(2.0);
+    body["frequency_penalty"] = serde_json::json!(2.0);
+    body["logit_bias"] = serde_json::json!({"3": 2.0, "5": -2.0});
+    body
+}
+
+/// The penalized requests of the two-GPU rows: every prompt greedy, and one prompt over several seeds.
+fn penalized_requests() -> Vec<serde_json::Value> {
+    let greedy = PROMPTS.iter().map(|prompt| greedy_body(prompt));
+    let sampled = PENALIZED_SEEDS.map(|seed| sampled_body(PROMPTS[2], seed));
+    greedy.chain(sampled).map(penalized).collect()
+}
+
+/// `body` as sent for each of the two heads a penalized request runs on: without logprobs it takes
+/// the narrow adjusted draw, and with them the widest head.
+fn on_both_heads(body: &serde_json::Value) -> [serde_json::Value; 2] {
+    let mut bare = body.clone();
+    bare.as_object_mut().expect("a body").remove("logprobs");
+    let mut with_logprobs = body.clone();
+    with_logprobs["logprobs"] = serde_json::json!(1);
+    [bare, with_logprobs]
+}
+
+/// `served` is `reference`'s reply: the same text and length, and where logprobs were asked for the
+/// same tokens at the same log-probabilities.
+fn assert_same_reply(
+    served: &serde_json::Value,
+    reference: &serde_json::Value,
+    request: &serde_json::Value,
+) {
+    assert_eq!(text_of(served), text_of(reference), "{request}");
+    assert_eq!(
+        served["usage"]["completion_tokens"], reference["usage"]["completion_tokens"],
+        "{request}"
+    );
+    if request.get("logprobs").is_none() {
+        return;
+    }
+    let of = |response: &serde_json::Value, key: &str| {
+        response["choices"][0]["logprobs"][key]
+            .as_array()
+            .unwrap_or_else(|| panic!("no {key}: {response}"))
+            .clone()
+    };
+    assert_eq!(of(served, "tokens"), of(reference, "tokens"), "{request}");
+    let got = of(served, "token_logprobs");
+    let want = of(reference, "token_logprobs");
+    assert_eq!(got.len(), want.len(), "{request}");
+    for (position, (got, want)) in got.iter().zip(&want).enumerate() {
+        let got = got.as_f64().expect("a logprob") as f32;
+        let want = want.as_f64().expect("a logprob") as f32;
+        assert!(
+            got.is_finite() && (got - want).abs() <= LOGPROB_TOLERANCE,
+            "{request} token {position}: served logprob {got}, one GPU {want}"
+        );
+    }
+}
+
+/// The one-GPU server's reply to every penalized request on both heads. Panics unless the penalties
+/// matter: for the greedy and for the sampled requests, the same bias without them gives other
+/// tokens.
+fn one_gpu_penalized_replies(single: &Server) -> Vec<(serde_json::Value, serde_json::Value)> {
+    let mut references = Vec::new();
+    let (mut greedy_moved, mut sampled_moved) = (false, false);
+    for body in penalized_requests() {
+        let mut bias_only = body.clone();
+        for field in PENALTY_FIELDS {
+            bias_only.as_object_mut().expect("a body").remove(field);
+        }
+        let moved = text_of(&single.complete(&body)) != text_of(&single.complete(&bias_only));
+        if body["temperature"] == 0.0 {
+            greedy_moved |= moved;
+        } else {
+            sampled_moved |= moved;
+        }
+        for request in on_both_heads(&body) {
+            let reply = single.complete(&request);
+            references.push((request, reply));
+        }
+    }
+    assert!(
+        greedy_moved && sampled_moved,
+        "the penalties must change the tokens, or the row cannot see a wrong count: greedy \
+         {greedy_moved}, sampled {sampled_moved}"
+    );
+    references
+}
+
+/// Greedy and sampled requests with a repetition, presence and frequency penalty and a logit bias,
+/// served through `placement`, return what the one-GPU server returns.
+fn served_penalized_requests_match_one_gpu(placement: &str, expect_in_plan: &str) {
+    if !two_gpus_available() {
+        return;
+    }
+    let single = Server::spawn("single");
+    let references = one_gpu_penalized_replies(&single);
+    drop(single);
+
+    let placed = Server::spawn(placement);
+    let plan = placed.engine_plan();
+    assert!(
+        plan.contains(expect_in_plan),
+        "the server did not run {expect_in_plan:?}: {plan}"
+    );
+    for (request, reference) in &references {
+        assert_same_reply(&placed.complete(request), reference, request);
+    }
+}
+
+/// Penalties and logit_bias over a pipeline cut: the head applies them from the device history while
+/// the layers run on two devices. A history that is missing or wrong where the head reads it gives a
+/// reply that differs from the one-GPU server's.
+#[test]
+fn served_penalized_pipeline_requests_match_one_gpu_ptx() {
+    served_penalized_requests_match_one_gpu("pipeline:0,1", "Pipeline { after_layers: [0] }");
+}
+
+/// Penalties and logit_bias under tensor parallelism: as the pipeline row, with every layer split
+/// over the two devices.
+#[test]
+fn served_penalized_tensor_parallel_requests_match_one_gpu_ptx() {
+    served_penalized_requests_match_one_gpu("tensor:0,1", "Tensor { rule: Megatron }");
 }
 
 /// POOT-451 SC-005 / POOT-750 SC-001: a served two-device pipeline request completes through the one

@@ -1,4 +1,7 @@
-//! OpenAI-compatible API types (request/response structs, serde) and request-shaping helpers.
+//! OpenAI-compatible API types (request/response structs) and request-shaping helpers. Request bodies
+//! are read by `body`'s rules.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use poot_llm::driver::{AdapterRef, DriverCaps};
 use poot_llm::{Sampler, TokenLogprob};
@@ -11,31 +14,25 @@ use serde::{Deserialize, Serialize};
 use crate::types::{EngineView, GenerationError};
 use crate::vision::VisionFault;
 
-/// Sampling knobs shared by `/v1/completions` and `/v1/chat/completions`, flattened into both
-/// request structs. All optional; defaults are greedy with no penalties.
-#[derive(Deserialize, Default)]
+mod body;
+
+pub(crate) use body::{Fields, RequestBody, parse_request};
+
+/// Sampling knobs shared by `/v1/completions` and `/v1/chat/completions`. All optional; defaults are
+/// greedy with no penalties.
 pub(crate) struct SamplingParams {
-    #[serde(default)]
     pub(crate) temperature: f32,
-    #[serde(default)]
     pub(crate) top_k: usize,
-    #[serde(default = "default_top_p")]
     pub(crate) top_p: f32,
     /// The sampling seed. Absent, the request draws one from the OS ([`SamplingParams::resolve_seed`]);
     /// a given seed makes the request reproducible.
-    #[serde(default)]
     pub(crate) seed: Option<u64>,
-    #[serde(default)]
     pub(crate) min_p: f32,
     /// HF/CTRL multiplicative repetition penalty (1.0 = off).
-    #[serde(default = "default_rep")]
     pub(crate) repetition_penalty: f32,
-    #[serde(default)]
     pub(crate) presence_penalty: f32,
-    #[serde(default)]
     pub(crate) frequency_penalty: f32,
     /// OpenAI `logit_bias`: token id (as a JSON string key, per the OpenAI API) -> additive bias.
-    #[serde(default)]
     pub(crate) logit_bias: std::collections::HashMap<String, f32>,
 }
 
@@ -44,6 +41,20 @@ pub(crate) struct SamplingParams {
 pub(crate) const MAX_LOGIT_BIAS_ENTRIES: usize = 10_000;
 
 impl SamplingParams {
+    fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        Ok(Self {
+            temperature: fields.optional("temperature")?.unwrap_or(0.0),
+            top_k: fields.optional("top_k")?.unwrap_or(0),
+            top_p: fields.optional("top_p")?.unwrap_or(1.0),
+            seed: fields.optional("seed")?,
+            min_p: fields.optional("min_p")?.unwrap_or(0.0),
+            repetition_penalty: fields.optional("repetition_penalty")?.unwrap_or(1.0),
+            presence_penalty: fields.optional("presence_penalty")?.unwrap_or(0.0),
+            frequency_penalty: fields.optional("frequency_penalty")?.unwrap_or(0.0),
+            logit_bias: fields.optional("logit_bias")?.unwrap_or_default(),
+        })
+    }
+
     /// Refuse a request whose sampling knobs cost more per token than the cap allows.
     pub(crate) fn check(&self) -> Result<(), Refused> {
         let entries = self.logit_bias.len();
@@ -61,12 +72,17 @@ impl SamplingParams {
         if let Some(seed) = self.seed {
             return Ok(seed);
         }
-        let mut bytes = [0u8; 8];
-        SystemRandom::new()
-            .fill(&mut bytes)
-            .map_err(|_| ApiError::RandomSource)?;
-        Ok(u64::from_le_bytes(bytes))
+        Ok(u64::from_le_bytes(os_random()?))
     }
+}
+
+/// `N` bytes from the OS random source.
+fn os_random<const N: usize>() -> Result<[u8; N], ApiError> {
+    let mut bytes = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| ApiError::RandomSource)?;
+    Ok(bytes)
 }
 
 /// Build a sampler from the request's optional fields (default greedy). A positive temperature
@@ -118,12 +134,11 @@ pub(crate) fn resolve_lora_adapter(
     })
 }
 
-/// Build the OpenAI-style `logprobs` object from the per-token records, giving each token id its
+/// The OpenAI chat `logprobs` object of the per-token records: a `content` array giving each token id its
 /// surface bytes (the vocabulary piece, so a word-initial SentencePiece token keeps its leading
-/// space) and the text of those bytes. Uses the chat-completions `content` array shape for both
-/// endpoints. Records are truncated to `limit` so they align with the returned (possibly
-/// stop-trimmed) text.
-pub(crate) fn logprobs_json(
+/// space) and the text of those bytes. Records are truncated to `limit` so they align with the returned
+/// (possibly stop-trimmed) text.
+pub(crate) fn chat_logprobs_json(
     text: &TextCodec,
     records: &[TokenLogprob],
     limit: usize,
@@ -144,6 +159,47 @@ pub(crate) fn logprobs_json(
         })
         .collect();
     serde_json::json!({ "content": content })
+}
+
+/// The `/v1/completions` `logprobs` object, OpenAI's legacy completions shape: parallel `tokens`,
+/// `token_logprobs`, `top_logprobs` (a token-to-logprob map per token) and `text_offset`, the
+/// characters of the tokens before each one. Token texts and truncation as in [`chat_logprobs_json`];
+/// alternatives that spell the same text keep the more probable one.
+pub(crate) fn completion_logprobs_json(
+    text: &TextCodec,
+    records: &[TokenLogprob],
+    limit: usize,
+) -> serde_json::Value {
+    let piece = |id: u32| String::from_utf8_lossy(&text.token_bytes(id)).into_owned();
+    let records = &records[..records.len().min(limit)];
+    let tokens: Vec<String> = records.iter().map(|r| piece(r.token)).collect();
+    let text_offset: Vec<usize> = tokens
+        .iter()
+        .scan(0, |at, token| {
+            let start = *at;
+            *at += token.chars().count();
+            Some(start)
+        })
+        .collect();
+    let token_logprobs: Vec<f32> = records.iter().map(|r| r.logprob).collect();
+    let top_logprobs: Vec<serde_json::Map<String, serde_json::Value>> = records
+        .iter()
+        .map(|r| {
+            let mut map = serde_json::Map::new();
+            // Most probable first, so the first of two equal texts stays.
+            for &(id, logprob) in &r.top {
+                map.entry(piece(id))
+                    .or_insert_with(|| serde_json::json!(logprob));
+            }
+            map
+        })
+        .collect();
+    serde_json::json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    })
 }
 
 /// What kind of refusal a request met before it ran: it decides the OpenAI error `type`.
@@ -291,46 +347,77 @@ fn check_guided_len(field: &str, len: usize, max: usize) -> Result<(), Refused> 
     Ok(())
 }
 
-/// The fields of a request that constrain decoding, as the request carries them: separate, optional, and ranked
-/// by [`apply_guided`].
-#[derive(Clone, Copy)]
-pub(crate) struct GuidedFields<'a> {
-    pub(crate) guided_choice: &'a Option<Vec<String>>,
-    pub(crate) guided_regex: &'a Option<String>,
-    pub(crate) guided_grammar: &'a Option<String>,
-    pub(crate) guided_json: &'a Option<serde_json::Value>,
-    pub(crate) response_format: &'a Option<serde_json::Value>,
-    pub(crate) tools: &'a Option<serde_json::Value>,
-    pub(crate) tool_choice: &'a Option<serde_json::Value>,
+/// The fields of a request that constrain what is decoded, the same on both generation routes. All
+/// optional; [`apply_guided`] ranks them.
+#[derive(Default)]
+pub(crate) struct Constraints {
+    /// guided decoding (vLLM extension): the output is exactly one of these strings.
+    pub(crate) guided_choice: Option<Vec<String>>,
+    /// guided decoding (vLLM extension): the output matches this regex.
+    pub(crate) guided_regex: Option<String>,
+    /// guided decoding (vLLM extension): the output matches this GBNF context-free grammar.
+    pub(crate) guided_grammar: Option<String>,
+    /// guided decoding (vLLM extension): the output conforms to this JSON Schema.
+    pub(crate) guided_json: Option<serde_json::Value>,
+    /// OpenAI structured outputs: `{"type":"json_schema","json_schema":{"schema":{..}}}` enforces that
+    /// schema (same constraint as `guided_json`); `{"type":"text"}` is unconstrained. Lower precedence
+    /// than the explicit `guided_*` fields.
+    pub(crate) response_format: Option<serde_json::Value>,
 }
 
-/// Apply a guided-decoding constraint to the sampler from the request (specs 040 / 043 / 044).
-/// `guided_choice` (a non-empty string list) constrains output to one of those strings;
-/// `guided_regex` to a regex; `guided_grammar` to a GBNF grammar; `guided_json` to a JSON Schema;
-/// OpenAI `response_format` (`{type: json_schema, json_schema: {schema}}`) to the same JSON-Schema
-/// constraint, and `{type: json_object}` to a free-JSON constraint. Precedence: choice, regex,
-/// grammar, guided_json, then response_format.
+impl Constraints {
+    fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        Ok(Self {
+            guided_choice: fields.optional("guided_choice")?,
+            guided_regex: fields.optional("guided_regex")?,
+            guided_grammar: fields.optional("guided_grammar")?,
+            guided_json: fields.optional("guided_json")?,
+            response_format: fields.optional("response_format")?,
+        })
+    }
+
+    /// Each constraint by name and whether it would shape the output: what `ignore_eos` contradicts. A
+    /// `response_format` of plain text shapes nothing.
+    fn shaping(&self) -> [(&'static str, bool); 5] {
+        let constrains = self.response_format.as_ref().is_some_and(|format| {
+            format.get("type").and_then(|kind| kind.as_str()) != Some("text")
+        });
+        [
+            ("`guided_choice`", self.guided_choice.is_some()),
+            ("`guided_regex`", self.guided_regex.is_some()),
+            ("`guided_grammar`", self.guided_grammar.is_some()),
+            ("`guided_json`", self.guided_json.is_some()),
+            ("`response_format`", constrains),
+        ]
+    }
+}
+
+/// Apply a request's decoding constraint to the sampler (specs 040 / 043 / 044). `forced`, the calls a
+/// chat's `tool_choice` forces ([`resolve_forced_tools`]), comes first. Then `guided_choice` (a non-empty
+/// string list) constrains output to one of those strings; `guided_regex` to a regex; `guided_grammar` to
+/// a GBNF grammar; `guided_json` to a JSON Schema; OpenAI `response_format` (`{type: json_schema,
+/// json_schema: {schema}}`) to the same JSON-Schema constraint, and `{type: json_object}` to a free-JSON
+/// constraint. Precedence: forced tools, choice, regex, grammar, guided_json, then response_format.
 pub(crate) fn apply_guided(
     sampler: Sampler,
     text: &poot_text::TextCodec,
-    fields: GuidedFields<'_>,
+    constraints: &Constraints,
+    forced: Option<&[(String, serde_json::Value)]>,
 ) -> Result<Sampler, Refused> {
-    let GuidedFields {
+    let Constraints {
         guided_choice,
         guided_regex,
         guided_grammar,
         guided_json,
         response_format,
-        tools,
-        tool_choice,
-    } = fields;
+    } = constraints;
     // A constraint the text services cannot build is the client's: it is built from the request alone.
     let refuse = |error: TextError| Refused::invalid(error);
     // OpenAI `tool_choice` forcing (highest precedence): when the client requires a specific tool (or
     // any tool), the model's tool-call codec constrains the output to exactly one schema-conforming call
     // in its own markup. A model whose codec cannot be forced falls through to the model + template.
-    if let Some(forced) = resolve_forced_tools(tools, tool_choice)?
-        && let Some(constraint) = text.forced_tool_constraint(&forced).map_err(refuse)?
+    if let Some(forced) = forced
+        && let Some(constraint) = text.forced_tool_constraint(forced).map_err(refuse)?
     {
         return Ok(sampler.with_constraint(constraint));
     }
@@ -497,16 +584,6 @@ pub(crate) fn bound_max_tokens(requested: usize) -> usize {
     requested.min(MAX_NEW_TOKENS_CAP)
 }
 
-pub(crate) fn default_top_p() -> f32 {
-    1.0
-}
-pub(crate) fn default_rep() -> f32 {
-    1.0
-}
-pub(crate) fn default_n() -> usize {
-    1
-}
-
 /// Upper bound on OpenAI `n` (card 224): the fan-out loop in `handle_completion`/`handle_chat`/
 /// `stream_chat` runs `n` sequential generations and pre-sizes a `Vec` to `n`, so an unclamped `n`
 /// is an unbounded-resource DoS.
@@ -572,138 +649,142 @@ impl Stop {
     }
 }
 
-/// OpenAI `stream_options`: opt-in streaming extras. The only supported field is `include_usage`,
-/// which controls whether the stream carries a final usage/receipt chunk before `[DONE]`.
-/// `#[serde(default)]` here and on its callers means `{"stream_options":{}}` parses to
-/// `include_usage: None` (not treated as opted out).
-#[derive(Deserialize, Default)]
+/// OpenAI `stream_options`: opt-in streaming extras. The one supported option is `include_usage`,
+/// which asks for a final usage chunk before `[DONE]`.
 pub(crate) struct StreamOptions {
-    #[serde(default)]
     pub(crate) include_usage: Option<bool>,
 }
 
-/// poot streams a final usage/throughput-receipt chunk (`stream_receipt`) by default. This predates
-/// OpenAI's `stream_options.include_usage` and nothing internal consumes it, so the default stays
-/// "always emit" for backward compatibility. Only an explicit `include_usage: false` suppresses it;
-/// absent `stream_options` or `include_usage: true` both emit. Card 220 Bug C.
-pub(crate) fn suppress_stream_usage(stream_options: &Option<StreamOptions>) -> bool {
-    stream_options.as_ref().and_then(|o| o.include_usage) == Some(false)
+impl StreamOptions {
+    fn read(fields: &mut Fields) -> Result<Option<Self>, Refused> {
+        let Some(mut options) = fields.object("stream_options")? else {
+            return Ok(None);
+        };
+        let include_usage = options.optional("include_usage")?;
+        // No chunk carries OpenAI's random `obfuscation` padding.
+        options.only("include_obfuscation", serde_json::json!(false))?;
+        options.finish()?;
+        Ok(Some(Self { include_usage }))
+    }
 }
 
-#[derive(Deserialize)]
+/// Whether a stream ends with the usage chunk ([`stream_receipt`](crate::handlers::stream_receipt)):
+/// only for `include_usage: true`, as in OpenAI's API.
+pub(crate) fn wants_stream_usage(stream_options: &Option<StreamOptions>) -> bool {
+    stream_options.as_ref().and_then(|o| o.include_usage) == Some(true)
+}
+
 pub(crate) struct CompletionReq {
     pub(crate) prompt: String,
-    #[serde(default = "default_max")]
     pub(crate) max_tokens: usize,
-    #[serde(default)]
     pub(crate) stream: bool,
-    /// OpenAI streaming extras (card 220 Bug C): `{"include_usage": false}` suppresses the final
-    /// usage/receipt chunk. Absent or `include_usage: true` keeps the default (always emit).
-    #[serde(default)]
+    /// OpenAI streaming extras ([`wants_stream_usage`]).
     pub(crate) stream_options: Option<StreamOptions>,
-    #[serde(flatten)]
     pub(crate) sampling: SamplingParams,
-    #[serde(default)]
     pub(crate) stop: Option<Stop>,
     /// vLLM's `ignore_eos`: generate to `max_tokens` whatever the model samples ([`check_ignore_eos`]). Absent
     /// or `false` is the request as it always was.
-    #[serde(default)]
     pub(crate) ignore_eos: bool,
     /// legacy completions `logprobs`: when set, include that many top alternatives per token.
-    #[serde(default)]
     pub(crate) logprobs: Option<usize>,
-    /// guided decoding (vLLM extension): constrain the completion to be exactly one of these strings.
-    #[serde(default)]
-    pub(crate) guided_choice: Option<Vec<String>>,
-    /// guided decoding (vLLM extension): constrain the completion to match this regex.
-    #[serde(default)]
-    pub(crate) guided_regex: Option<String>,
-    /// guided decoding (vLLM extension): constrain the completion to a GBNF context-free grammar.
-    #[serde(default)]
-    pub(crate) guided_grammar: Option<String>,
-    /// guided decoding (vLLM extension): constrain the completion to this JSON Schema.
-    #[serde(default)]
-    pub(crate) guided_json: Option<serde_json::Value>,
-    /// OpenAI structured outputs: `{"type":"json_schema","json_schema":{"schema":{..}}}` enforces that
-    /// schema (same constraint as `guided_json`); `{"type":"text"}` is unconstrained. Lower precedence
-    /// than the explicit `guided_*` fields.
-    #[serde(default)]
-    pub(crate) response_format: Option<serde_json::Value>,
+    pub(crate) constraints: Constraints,
     /// OpenAI `n`: how many independent completions to return (default 1).
-    #[serde(default = "default_n")]
     pub(crate) n: usize,
     /// poot extension (spec 248, epic 129 B8): select a loaded LoRA adapter by name. Resolved to an
     /// adapter selection by [`resolve_lora_adapter`] before the job reaches the engine; an unknown name
     /// is a 400, not a fallback to the un-adapted base (and no adapter is loaded yet). Absent or `null`
     /// means no adapter.
-    #[serde(default)]
     pub(crate) lora_adapter: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl RequestBody for CompletionReq {
+    fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        let n = fields.optional("n")?.unwrap_or(1);
+        // A completion's text is the generated text: the prompt is never echoed in front of it.
+        fields.only("echo", serde_json::json!(false))?;
+        // Every candidate generated is returned: there is no larger set the best are picked from.
+        fields.only("best_of", serde_json::json!(clamp_n(n)))?;
+        Ok(Self {
+            prompt: fields.required("prompt")?,
+            max_tokens: fields.optional("max_tokens")?.unwrap_or_else(default_max),
+            stream: fields.optional("stream")?.unwrap_or(false),
+            stream_options: StreamOptions::read(fields)?,
+            sampling: SamplingParams::read(fields)?,
+            stop: fields.optional("stop")?,
+            ignore_eos: fields.optional("ignore_eos")?.unwrap_or(false),
+            logprobs: fields.optional("logprobs")?,
+            constraints: Constraints::read(fields)?,
+            n,
+            lora_adapter: fields.optional("lora_adapter")?,
+        })
+    }
+}
+
 pub(crate) struct ChatReq {
     pub(crate) messages: Vec<ChatMsg>,
-    #[serde(default = "default_max")]
     pub(crate) max_tokens: usize,
     /// OpenAI's newer chat field, superseding the deprecated `max_tokens` for chat completions. When
     /// present it wins; see [`ChatReq::effective_max_tokens`].
-    #[serde(default)]
     pub(crate) max_completion_tokens: Option<usize>,
-    #[serde(default)]
     pub(crate) stream: bool,
-    /// OpenAI streaming extras (card 220 Bug C): `{"include_usage": false}` suppresses the final
-    /// usage/receipt chunk. Absent or `include_usage: true` keeps the default (always emit).
-    #[serde(default)]
+    /// OpenAI streaming extras ([`wants_stream_usage`]).
     pub(crate) stream_options: Option<StreamOptions>,
-    #[serde(flatten)]
     pub(crate) sampling: SamplingParams,
-    #[serde(default)]
     pub(crate) stop: Option<Stop>,
     /// vLLM's `ignore_eos`: generate to the token cap whatever the model samples ([`check_ignore_eos`]). Absent
     /// or `false` is the request as it always was.
-    #[serde(default)]
     pub(crate) ignore_eos: bool,
     /// OpenAI chat `logprobs`: when true, return the chosen tokens' log-probabilities.
-    #[serde(default)]
     pub(crate) logprobs: bool,
     /// OpenAI chat `top_logprobs` (0-20): how many alternatives to include per token (requires `logprobs`).
-    #[serde(default)]
     pub(crate) top_logprobs: Option<usize>,
-    /// guided decoding (vLLM extension): constrain the reply to be exactly one of these strings.
-    #[serde(default)]
-    pub(crate) guided_choice: Option<Vec<String>>,
-    /// guided decoding (vLLM extension): constrain the reply to match this regex.
-    #[serde(default)]
-    pub(crate) guided_regex: Option<String>,
-    /// guided decoding (vLLM extension): constrain the reply to a GBNF context-free grammar.
-    #[serde(default)]
-    pub(crate) guided_grammar: Option<String>,
-    /// guided decoding (vLLM extension): constrain the reply to this JSON Schema.
-    #[serde(default)]
-    pub(crate) guided_json: Option<serde_json::Value>,
-    /// OpenAI structured outputs: `{"type":"json_schema","json_schema":{"schema":{..}}}` enforces that
-    /// schema (same constraint as `guided_json`); `{"type":"text"}` is unconstrained. Lower precedence
-    /// than the explicit `guided_*` fields.
-    #[serde(default)]
-    pub(crate) response_format: Option<serde_json::Value>,
+    pub(crate) constraints: Constraints,
     /// OpenAI `n`: how many independent completions to return (default 1).
-    #[serde(default = "default_n")]
     pub(crate) n: usize,
     /// OpenAI tool / function calling (spec 046): the function definitions the model may call, passed
     /// verbatim into the model's jinja `chat_template` (its tool-use branch renders the schemas and
     /// instruction). The model's tool-call output is parsed back into `message.tool_calls`.
-    #[serde(default)]
     pub(crate) tools: Option<serde_json::Value>,
     /// OpenAI `tool_choice` ("auto" / "none" / "required" / a named function). For "required" or a named
     /// function on a model whose tool-call codec can be forced, generation is constrained to exactly one
     /// schema-conforming call in that codec's markup (see `resolve_forced_tools` / `apply_guided`);
     /// "auto"/"none" and a codec that cannot be forced leave the decision to the template + model.
-    #[serde(default)]
     pub(crate) tool_choice: Option<serde_json::Value>,
     /// poot extension (spec 248, epic 129 B8): the same field and resolution path as
     /// [`CompletionReq::lora_adapter`], for chat completions.
-    #[serde(default)]
     pub(crate) lora_adapter: Option<String>,
+}
+
+impl RequestBody for ChatReq {
+    fn read(fields: &mut Fields) -> Result<Self, Refused> {
+        // No reply is limited to one tool call: every call parsed from it is returned.
+        fields.only("parallel_tool_calls", serde_json::json!(true))?;
+        // No completion is kept once it is answered.
+        fields.only("store", serde_json::json!(false))?;
+        let messages = fields
+            .required::<Vec<serde_json::Value>>("messages")?
+            .into_iter()
+            .enumerate()
+            .map(|(index, message)| ChatMsg::read(&format!("messages[{index}]"), message))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            messages,
+            max_tokens: fields.optional("max_tokens")?.unwrap_or_else(default_max),
+            max_completion_tokens: fields.optional("max_completion_tokens")?,
+            stream: fields.optional("stream")?.unwrap_or(false),
+            stream_options: StreamOptions::read(fields)?,
+            sampling: SamplingParams::read(fields)?,
+            stop: fields.optional("stop")?,
+            ignore_eos: fields.optional("ignore_eos")?.unwrap_or(false),
+            logprobs: fields.optional("logprobs")?.unwrap_or(false),
+            top_logprobs: fields.optional("top_logprobs")?,
+            constraints: Constraints::read(fields)?,
+            n: fields.optional("n")?.unwrap_or(1),
+            tools: fields.optional("tools")?,
+            tool_choice: fields.optional("tool_choice")?,
+            lora_adapter: fields.optional("lora_adapter")?,
+        })
+    }
 }
 
 /// A request's `ignore_eos` against the fields it cannot be combined with. A request that generates to its
@@ -726,31 +807,13 @@ fn check_ignore_eos(ignore_eos: bool, present: &[(&'static str, bool)]) -> Resul
     )))
 }
 
-/// A `response_format` that constrains the output: anything but plain text.
-fn constrains_output(response_format: &Option<serde_json::Value>) -> bool {
-    response_format
-        .as_ref()
-        .is_some_and(|format| format.get("type").and_then(|kind| kind.as_str()) != Some("text"))
-}
-
 impl CompletionReq {
     /// Whether the request generates to its token cap (`ignore_eos`), or the refusal of a request that
     /// asks for that beside a field it contradicts.
     pub(crate) fn ignores_eos(&self) -> Result<bool, Refused> {
-        check_ignore_eos(
-            self.ignore_eos,
-            &[
-                ("`stop`", self.stop.is_some()),
-                ("`guided_choice`", self.guided_choice.is_some()),
-                ("`guided_regex`", self.guided_regex.is_some()),
-                ("`guided_grammar`", self.guided_grammar.is_some()),
-                ("`guided_json`", self.guided_json.is_some()),
-                (
-                    "`response_format`",
-                    constrains_output(&self.response_format),
-                ),
-            ],
-        )
+        let mut shaping = vec![("`stop`", self.stop.is_some())];
+        shaping.extend(self.constraints.shaping());
+        check_ignore_eos(self.ignore_eos, &shaping)
     }
 
     /// The generation cap: `max_tokens` (else the default), bounded by [`bound_max_tokens`].
@@ -762,22 +825,13 @@ impl CompletionReq {
 impl ChatReq {
     /// As [`CompletionReq::ignores_eos`], with the tool fields a chat adds.
     pub(crate) fn ignores_eos(&self) -> Result<bool, Refused> {
-        check_ignore_eos(
-            self.ignore_eos,
-            &[
-                ("`stop`", self.stop.is_some()),
-                ("`guided_choice`", self.guided_choice.is_some()),
-                ("`guided_regex`", self.guided_regex.is_some()),
-                ("`guided_grammar`", self.guided_grammar.is_some()),
-                ("`guided_json`", self.guided_json.is_some()),
-                (
-                    "`response_format`",
-                    constrains_output(&self.response_format),
-                ),
-                ("`tools`", self.tools.is_some()),
-                ("`tool_choice`", self.tool_choice.is_some()),
-            ],
-        )
+        let mut shaping = vec![("`stop`", self.stop.is_some())];
+        shaping.extend(self.constraints.shaping());
+        shaping.extend([
+            ("`tools`", self.tools.is_some()),
+            ("`tool_choice`", self.tool_choice.is_some()),
+        ]);
+        check_ignore_eos(self.ignore_eos, &shaping)
     }
 
     /// The generation cap: `max_completion_tokens` (the current OpenAI field) wins over the deprecated
@@ -840,51 +894,59 @@ impl Usage {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(try_from = "ChatMsgRaw")]
+/// One chat message, as the chat template takes it.
+#[derive(Serialize)]
 pub(crate) struct ChatMsg {
     pub(crate) role: String,
     // Optional so an assistant tool-call turn (`content: null`) and the full OpenAI message shape
     // round-trip (spec 046 multi-turn); serialized as `null` when absent, which templates treat as
-    // falsy. Deserialization accepts the content-part array form (text parts joined; other part types
+    // falsy. A request may send the content-part array form (text parts joined; other part types
     // recorded in `non_text_parts` so a model without that front end can refuse them), so clients that
     // always send `content: [{type:text,...}]` do not 400.
-    #[serde(default)]
     pub(crate) content: Option<String>,
     /// Non-text content-part `type` strings seen while flattening `content` (e.g. `image_url`).
     /// Empty for plain strings, null, and text-only arrays. Not re-serialized: templates and OpenAI
     /// round-trips see the flattened text form only.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub(crate) non_text_parts: Vec<String>,
     /// The `url` of each image part that carries one (`image_url`, `input_image`), in order. Not
     /// re-serialized: the chat template sees the flattened text, and an image reaches the model through
     /// the image front end.
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     pub(crate) image_urls: Vec<String>,
     /// Assistant turn's prior tool calls (OpenAI history echo), passed to the template so it re-renders
     /// the `<tool_call>` markup for a multi-turn tool conversation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_calls: Option<serde_json::Value>,
     /// `role: "tool"` result messages (OpenAI `tool_call_id`) + the function name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) name: Option<String>,
 }
 
-/// Intermediate form so one `content` value can flatten to text and record non-text part types without a
-/// second pass over the raw request body.
-#[derive(Deserialize)]
-struct ChatMsgRaw {
-    role: String,
-    #[serde(default)]
-    content: serde_json::Value,
-    #[serde(default)]
-    tool_calls: Option<serde_json::Value>,
-    #[serde(default)]
-    tool_call_id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
+impl ChatMsg {
+    /// The message `value` at `path` of the body. A key of a message that is none of these is ignored:
+    /// clients echo a reply's own fields back (`refusal`, `annotations`).
+    fn read(path: &str, value: serde_json::Value) -> Result<Self, Refused> {
+        let mut fields = Fields::of_object(path, value)?;
+        let role = fields.required("role")?;
+        let content = fields.take("content").unwrap_or(serde_json::Value::Null);
+        let FlatContent {
+            text,
+            non_text_parts,
+            image_urls,
+        } = flatten_chat_content(&content).map_err(|error| fields.wrong("content", error))?;
+        Ok(Self {
+            role,
+            content: text,
+            non_text_parts,
+            image_urls,
+            tool_calls: fields.optional("tool_calls")?,
+            tool_call_id: fields.optional("tool_call_id")?,
+            name: fields.optional("name")?,
+        })
+    }
 }
 
 /// Why a message's `content` value is refused.
@@ -896,27 +958,6 @@ pub(crate) enum ContentError {
     TextPartWithoutText,
     #[error("`content` must be a string, an array of content parts, or null")]
     Shape,
-}
-
-impl TryFrom<ChatMsgRaw> for ChatMsg {
-    type Error = ContentError;
-
-    fn try_from(raw: ChatMsgRaw) -> Result<Self, ContentError> {
-        let FlatContent {
-            text,
-            non_text_parts,
-            image_urls,
-        } = flatten_chat_content(&raw.content)?;
-        Ok(ChatMsg {
-            role: raw.role,
-            content: text,
-            non_text_parts,
-            image_urls,
-            tool_calls: raw.tool_calls,
-            tool_call_id: raw.tool_call_id,
-            name: raw.name,
-        })
-    }
 }
 
 /// A `content` value flattened: the text, the `type` of each non-text part and the image urls.
@@ -981,11 +1022,73 @@ pub(crate) struct Choice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) logprobs: Option<serde_json::Value>,
 }
+
+/// The OpenAI `object` of a reply, and the prefix of its id.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplyKind {
+    /// A completion, streamed or not: its chunks are completions too.
+    Completion,
+    /// A whole chat completion.
+    Chat,
+    /// A chunk of a streamed chat completion.
+    ChatChunk,
+}
+
+impl ReplyKind {
+    fn object(self) -> &'static str {
+        match self {
+            Self::Completion => "text_completion",
+            Self::Chat => "chat.completion",
+            Self::ChatChunk => "chat.completion.chunk",
+        }
+    }
+
+    fn id_prefix(self) -> &'static str {
+        match self {
+            Self::Completion => "cmpl",
+            Self::Chat | Self::ChatChunk => "chatcmpl",
+        }
+    }
+}
+
+/// What identifies one request's reply: the same on the whole body, or on every chunk of its stream.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct ReplyId {
+    id: String,
+    object: &'static str,
+    /// When the request was taken up, in Unix seconds.
+    created: u64,
+    model: String,
+}
+
+impl ReplyId {
+    /// A new id for one request's reply of `kind` from `model`.
+    pub(crate) fn new(kind: ReplyKind, model: &str) -> Result<Self, ApiError> {
+        let random = u128::from_be_bytes(os_random()?);
+        Ok(Self {
+            id: format!("{}-{random:032x}", kind.id_prefix()),
+            object: kind.object(),
+            // A clock before 1970 has no Unix time: it reads as the epoch.
+            created: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            model: model.to_string(),
+        })
+    }
+
+    /// One chunk of this reply's stream holding `choices`.
+    pub(crate) fn chunk(&self, choices: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id, "object": self.object, "created": self.created, "model": self.model,
+            "choices": choices,
+        })
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct CompletionResp {
-    pub(crate) id: String,
-    pub(crate) object: String,
-    pub(crate) model: String,
+    #[serde(flatten)]
+    pub(crate) reply: ReplyId,
     pub(crate) choices: Vec<Choice>,
     pub(crate) usage: Usage,
 }
@@ -1021,9 +1124,8 @@ pub(crate) struct ToolCallFn {
 }
 #[derive(Serialize)]
 pub(crate) struct ChatResp {
-    pub(crate) id: String,
-    pub(crate) object: String,
-    pub(crate) model: String,
+    #[serde(flatten)]
+    pub(crate) reply: ReplyId,
     pub(crate) choices: Vec<ChatChoice>,
     pub(crate) usage: Usage,
 }

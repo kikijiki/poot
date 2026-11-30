@@ -44,6 +44,7 @@ fn compile_for(g: &Graph, backend: Backend) -> Result<StagedProgram, StagedCompi
         &Partition {
             experts: ExpertPlacement::AllResident,
             devices: DevicePlacement::Single(DeviceId(0)),
+            residency: None,
         },
         &CompileOptions::new(CompileLimits::STANDARD),
     )
@@ -194,6 +195,7 @@ fn a_device_indexed_site_across_devices_is_refused() {
                 after_layers: vec![0],
                 devices: vec![DeviceId(0), DeviceId(1)],
             },
+            residency: None,
         },
         &CompileOptions::new(CompileLimits::STANDARD),
     )
@@ -402,6 +404,7 @@ fn a_tied_embedding_is_not_hosted_and_an_untied_one_is() {
             &Partition {
                 experts: ExpertPlacement::AllResident,
                 devices: DevicePlacement::Single(DeviceId(0)),
+                residency: None,
             },
             &CompileOptions::new(CompileLimits::STANDARD).with_aliases(aliases),
         )

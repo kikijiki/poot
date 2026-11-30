@@ -10,9 +10,7 @@ poot-rocm-runtime	context::caps_tests::a_gfx11_agent_reports_its_register_file	R
 poot-rocm-runtime	context::caps_tests::agent_values_come_out_in_their_own_caps_fields	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	context::caps_tests::an_agents_performance_figures_follow_its_gfx_code	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	host_memory::tests::a_host_below_its_floor_leaves_the_device_nothing	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	host_memory::tests::a_meminfo_without_a_readable_mem_available_is_none	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	host_memory::tests::a_pool_below_the_host_bound_stands	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
-poot-rocm-runtime	host_memory::tests::mem_available_is_read_in_bytes	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	host_memory::tests::the_host_floor_bounds_a_pool_that_reports_more	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	publication::tests::admitted_359_packet_graph_reports_one_successful_production_submission	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`
 poot-rocm-runtime	publication::tests::each_chunk_writes_bodies_then_reverse_headers_then_rings	ROCm runtime row against the mock HSA driver or host arithmetic; drives no device, and runs under `just test`

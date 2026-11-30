@@ -189,6 +189,18 @@ pub struct Generation {
     pub timing: Option<GenerationTiming>,
 }
 
+impl Generation {
+    /// The generation of a request that asked for no token: nothing ran.
+    pub(super) fn none_asked() -> Self {
+        Self {
+            tokens: Vec::new(),
+            finish: FinishReason::MaxTokens,
+            logprobs: Vec::new(),
+            timing: None,
+        }
+    }
+}
+
 /// The work of one phase of a generation and the host wall time the executor measured for its steps
 /// (`poot_profile::HostTiming::wall` summed over them: the engine's own clock, which excludes sampling,
 /// detokenization and the sink).

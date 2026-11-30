@@ -13,7 +13,9 @@ can correct that choice.
 ## What a device reports
 
 Each runtime reports the matrix-multiply **fragments** its device exposes as `MatrixUnits`, one config per operand dtype. A
-fragment multiplies two operands of one narrow dtype and accumulates in f32. Only the 16x16x16 shape is lowered, in `bf16` or `f16`.
+fragment multiplies two operands of one narrow dtype and accumulates in f32. On the GPUs only the 16x16x16 shape is lowered,
+in `bf16` or `f16`. This page covers the GPUs; an NPU core's matrix unit is described on the
+[NPU page](./npu.mdx#matrix-fragments).
 
 | Backend | Source | Dtypes |
 | --- | --- | --- |

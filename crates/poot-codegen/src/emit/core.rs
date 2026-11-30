@@ -57,8 +57,10 @@ impl<'a> Emitter<'a> {
                 CodegenTarget::SpirvVulkan => {
                     return Err(EmitRefusal::Bf16OnSpirv.into());
                 }
-                // The AIE core loads, stores and converts bf16 (Peano's scalar `fptrunc` is the vector unit's
-                // conversion, which rounds as `AIE_CORE_PROLOGUE` set it).
+                // The AIE core loads, stores and converts bf16, and multiplies it in a matrix fragment; every
+                // scalar operator over it is refused (`refuse_aie_bf16_operator`). A float converts once, as
+                // `AIE_CORE_PROLOGUE` set it (Peano's scalar `fptrunc` is the vector unit's conversion); an
+                // integer converts through f32 first, so one above 2^24 rounds twice.
                 CodegenTarget::AieCore => "bfloat".into(),
                 // AMDGPU (gfx1151) supports bf16 via WMMA (card 110). The backend accepts `bfloat` on GFX11+; ocml bf16
                 // arithmetic is absent, but WMMA does not need it.

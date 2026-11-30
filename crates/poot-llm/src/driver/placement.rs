@@ -117,6 +117,8 @@ impl Placed {
                     weights: Arc::clone(weights),
                 },
             },
+            // No two devices of these placements hold one state.
+            residency: None,
         }
     }
 }

@@ -46,6 +46,7 @@ fn aie_caps() -> AieCaps {
             core_work_per_run: Queried::Known(12_000_000),
         },
         step_widths: poot_target::StepWidths::NONE,
+        matrix_units: AieTargetId::Xdna2.matrix_units(),
     }
 }
 

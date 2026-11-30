@@ -38,9 +38,9 @@ Encode and administration jobs take turns between generation steps. On a decoder
 | Route                 | Fields                                                                                                                                                          |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST /v1/embeddings` | `input` (a string or a list), `pooling` (`mean` or `cls`; default from the checkpoint's `1_Pooling` config, else `mean`), `encoding_format` (`float` or `base64`, little-endian f32 bytes) |
-| `POST /v1/rerank`     | `query`, `documents`, `top_n`. Response: `{"results": [{"index", "relevance_score"}]}`, most relevant first.                                                  |
+| `POST /v1/rerank`     | `query`, `documents`, `top_n`, `return_documents` (`false` only). Response: `{"results": [{"index", "relevance_score"}]}`, most relevant first.               |
 
-An empty text or `input`, an unknown `pooling` or `encoding_format`, and malformed JSON are `400`. Engine errors are answered by class; see [OpenAI-compatible API](./api.md). Every request counts in the request metrics: its latency, and its encoded tokens as prompt tokens.
+An empty text or `input`, an unknown `pooling` or `encoding_format`, an unsupported field (such as OpenAI's `dimensions`) and malformed JSON are `400`. Duplicate keys, wrong types, `null`, `model` and `user` are handled as on the [other routes](./api.md#request-fields). Engine errors are answered by class; see [OpenAI-compatible API](./api.md). Every request counts in the request metrics: its latency, and its encoded tokens as prompt tokens.
 
 ## In a program
 

@@ -89,6 +89,21 @@ impl FragmentTy {
             major: FragmentMajor::Row,
         }
     }
+
+    /// The logical `(rows, columns)` of the tile the fragment holds: `m x k` for A, `k x n` for B and `m x n`
+    /// for the accumulator.
+    pub const fn extents(&self) -> (u32, u32) {
+        let (m, n, k) = (
+            self.shape.m as u32,
+            self.shape.n as u32,
+            self.shape.k as u32,
+        );
+        match self.role {
+            FragmentRole::Matrix(WmmaMat::A) => (m, k),
+            FragmentRole::Matrix(WmmaMat::B) => (k, n),
+            FragmentRole::Accumulator => (m, n),
+        }
+    }
 }
 
 /// The declared element map of an accumulator fragment on a target whose accumulator layout is public
@@ -97,7 +112,10 @@ impl FragmentTy {
 /// address a fragment by this `(lane, element)` pair; targets whose fragment layout is opaque (SPIR-V
 /// cooperative matrix, NVPTX `wmma`) refuse them and go through an LDS store and reload instead.
 pub mod accumulator_map {
-    use super::COLLECTIVE_LANES;
+    use super::{COLLECTIVE_LANES, WmmaShape};
+
+    /// The one tile the map describes. No other shape's accumulator has addressable elements.
+    pub const SHAPE: WmmaShape = WmmaShape::M16N16K16;
 
     /// Accumulator elements one lane holds (a 16x16 tile over a 32-lane collective).
     pub const ELEMENTS_PER_LANE: u32 = 8;
@@ -136,9 +154,9 @@ ir_node! {
 }
 
 ir_node! {
-    /// The `m x n x k` tile shape a matrix-fragment op operates over (card 530). Every target implemented
-    /// today only lowers 16x16x16 (`M16N16K16`); the field exists so a future shape needs no new op, only a
-    /// new codegen arm and a typed refusal for targets that lack it.
+    /// The `m x n x k` tile shape a matrix-fragment op operates over (card 530): `C[m, n] += A[m, k] * B[k, n]`.
+    /// A target lowers only the shapes its matrix unit has and refuses every other one with a typed error, so
+    /// a new unit needs no new op, only a new shape, its [`FragmentHolder`] and a codegen arm.
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
     pub struct WmmaShape {
         /// Rows of the output tile.
@@ -151,10 +169,36 @@ ir_node! {
 }
 
 impl WmmaShape {
-    /// The 16x16x16 tile, the only shape every target lowers.
+    /// The 16x16x16 tile of the GPU matrix units.
     pub const M16N16K16: WmmaShape = WmmaShape {
         m: 16,
         n: 16,
         k: 16,
     };
+
+    /// The tile of the AIE2p core's bf16 matrix multiply (`mmul<4, 8, 8>`): `A[4, 8] * B[8, 8]`.
+    pub const M4N8K8: WmmaShape = WmmaShape { m: 4, n: 8, k: 8 };
+
+    /// Who holds a fragment of this shape and executes the ops over it; `None` for a shape no matrix unit
+    /// has, which [`Body::verify`](crate::Body::verify) refuses.
+    pub fn holder(self) -> Option<FragmentHolder> {
+        if self == WmmaShape::M16N16K16 {
+            Some(FragmentHolder::Subgroup)
+        } else if self == WmmaShape::M4N8K8 {
+            Some(FragmentHolder::Core)
+        } else {
+            None
+        }
+    }
+}
+
+/// Who holds one matrix fragment, which fixes what executes a `Wmma*` statement over it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum FragmentHolder {
+    /// The [`COLLECTIVE_LANES`] lanes of one subgroup: the fragment is spread over them, and every lane executes
+    /// each of its ops together or none does.
+    Subgroup,
+    /// One core of a target with no SPMD lanes: the core holds the whole fragment and executes each of its ops
+    /// alone, so there is no participation to keep uniform. A body with such a fragment is one thread.
+    Core,
 }

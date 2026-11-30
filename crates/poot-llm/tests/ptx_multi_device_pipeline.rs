@@ -84,6 +84,7 @@ fn compile(
         &Partition {
             experts: ExpertPlacement::AllResident,
             devices,
+            residency: None,
         },
         &options(),
     )

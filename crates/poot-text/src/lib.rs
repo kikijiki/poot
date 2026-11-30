@@ -17,7 +17,7 @@ pub use chat_format::ChatFormat;
 pub use error::{
     ChatRenderError, ChatTemplateError, GuidedJsonError, Result, TextError, TokenizerOp,
 };
-pub use guided::{Constraint, JsonAcceptor};
+pub use guided::{ChoicePrefix, Constraint, JsonAcceptor};
 pub use tokenize::{ChatTemplate, EncoderTokens, GgufVocab, HfTextFiles, TextCodec};
 pub use tool_call::{
     HermesToolCodec, LlamaToolCodec, MistralToolCodec, ParsedToolCall, ToolCallCodec,

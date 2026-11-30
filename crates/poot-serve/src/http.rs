@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::admin::{LoraAdminPolicy, handle_lora_admin, respond_lora_admin_denial};
-use crate::api::{ChatReq, CompletionReq};
+use crate::api::{ChatReq, CompletionReq, parse_request};
 use crate::engine_plan::{EngineHealth, EngineState};
 use crate::handlers::{
     handle_chat, handle_completion, handle_embeddings, handle_rerank, stream_chat,
@@ -876,28 +876,18 @@ fn serve_model<R: BufRead>(
     let result = match route {
         ModelRoute::Embeddings => handle_embeddings(served, metrics, &body, &client_gone),
         ModelRoute::Rerank => handle_rerank(served, metrics, &body, &client_gone),
-        ModelRoute::Completions => {
-            let req: CompletionReq = match serde_json::from_str(&body) {
-                Ok(r) => r,
-                Err(e) => return respond_error(stream, 400, e, "invalid_request_error"),
-            };
-            if req.stream {
-                // SSE: one chunk per token, then a throughput receipt and [DONE].
-                return stream_completion(stream, served, metrics, &req);
-            }
-            handle_completion(served, metrics, &req, &client_gone)
-        }
-        ModelRoute::Chat => {
-            let req: ChatReq = match serde_json::from_str(&body) {
-                Ok(r) => r,
-                Err(e) => return respond_error(stream, 400, e, "invalid_request_error"),
-            };
-            if req.stream {
-                // SSE chat: a chat.completion.chunk delta per token, then finish, receipt and [DONE].
-                return stream_chat(stream, served, metrics, &req);
-            }
-            handle_chat(served, metrics, &req, &client_gone)
-        }
+        ModelRoute::Completions => match parse_request::<CompletionReq>(&body) {
+            // SSE: one chunk per token, then the usage chunk if asked for and [DONE].
+            Ok(req) if req.stream => return stream_completion(stream, served, metrics, &req),
+            Ok(req) => handle_completion(served, metrics, &req, &client_gone),
+            Err(refused) => Err(refused.into()),
+        },
+        ModelRoute::Chat => match parse_request::<ChatReq>(&body) {
+            // SSE chat: a chat.completion.chunk delta per token, then finish, usage and [DONE].
+            Ok(req) if req.stream => return stream_chat(stream, served, metrics, &req),
+            Ok(req) => handle_chat(served, metrics, &req, &client_gone),
+            Err(refused) => Err(refused.into()),
+        },
     };
 
     match result {

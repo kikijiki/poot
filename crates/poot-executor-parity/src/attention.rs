@@ -786,6 +786,7 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
                 after_layers: vec![0],
                 devices: devices.to_vec(),
             },
+            residency: None,
         },
         &CompileOptions::new(CompileLimits::STANDARD)
             .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),

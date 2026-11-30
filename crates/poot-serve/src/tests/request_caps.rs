@@ -141,10 +141,9 @@ fn chat_with_images(urls: &[String]) -> ChatReq {
         urls.iter()
             .map(|url| serde_json::json!({ "type": "image_url", "image_url": { "url": url } })),
     );
-    serde_json::from_value(serde_json::json!({
+    request_of(serde_json::json!({
         "messages": [{ "role": "user", "content": content }]
     }))
-    .expect("a chat request")
 }
 
 fn refusal(error: &ApiError) -> &str {
@@ -234,7 +233,7 @@ fn images_within_the_caps_reach_the_front_end() {
 }
 
 fn completion(body: serde_json::Value) -> CompletionReq {
-    serde_json::from_value(body).expect("a completion request")
+    request_of(body)
 }
 
 /// SC-003. 10,001 `logit_bias` entries are a 400. Mutation: delete the entries check in

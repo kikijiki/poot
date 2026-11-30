@@ -135,6 +135,8 @@ let staged = compile_staged(
     &Partition {
         experts: ExpertPlacement::AllResident,
         devices: DevicePlacement::Single(DeviceId(0)),
+        // One device: no other device holds this program's states.
+        residency: None,
     },
     &CompileOptions::new(CompileLimits::STANDARD),
 )?;

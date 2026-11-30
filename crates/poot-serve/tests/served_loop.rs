@@ -177,11 +177,11 @@ fn sampled_and_guided_requests_return_the_samplers_tokens(backend: &str) {
         "no seed in 0..16 left the greedy text {greedy_text:?}: the sampler is not used"
     );
 
-    // A one-token choice the greedy run does not start with: the constraint, not luck, makes the text equal
-    // it. One token, because the fixture's vocabulary holds no end-of-sequence token for the constraint to
-    // finish on.
+    // A one-byte choice the greedy run does not start with: the constraint, not luck, makes the text
+    // equal it. One byte, so that one token is the whole of it: a longer choice may be spelled over
+    // several tokens, which one `max_tokens` would cut short.
     let first_greedy = text_of(&server.complete(&greedy("a", 1)));
-    let choice = ["ab", "c", "b"]
+    let choice = ["c", "b"]
         .into_iter()
         .find(|choice| *choice != first_greedy)
         .unwrap();

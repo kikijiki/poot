@@ -406,10 +406,22 @@ fn schemas_of_the_wrong_shape_are_errors_not_panics() {
 #[test]
 fn a_choice_list_of_any_size_builds_inside_the_budget() {
     let codec = codec();
-    let choices: Vec<String> = (0..50_000).map(|i| format!("choice {i}")).collect();
+    // Spelled in the bytes the vocabulary has single tokens for.
+    let choices: Vec<String> = (0..50_000).map(|i| format!("c{i:016b}")).collect();
     let mut constraint = bounded("50k choices", || codec.build_choice_constraint(&choices))
-        .expect("choices are encoded, not compiled");
+        .expect("choices are sorted, not compiled");
     walk_a_few_steps(&mut constraint);
+    let long = vec!["a".repeat(1 << 22), "b".repeat(1 << 22)];
+    let mut constraint = bounded("two 4 MiB choices", || codec.build_choice_constraint(&long))
+        .expect("a choice of any length builds");
+    walk_a_few_steps(&mut constraint);
+    let unspellable = "z".repeat(1 << 22);
+    let error = bounded("a choice the vocabulary cannot spell", || {
+        codec.build_choice_constraint(&[unspellable])
+    })
+    .err()
+    .expect("no token spells `z` alone");
+    assert!(error.to_string().len() < 256, "{error}");
     let mut empty =
         bounded("no choices", || codec.build_choice_constraint(&[])).expect("an empty list builds");
     walk_a_few_steps(&mut empty);

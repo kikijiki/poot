@@ -53,27 +53,28 @@ fn a_model_with_a_custom_tool_codec_has_its_calls_parsed() {
     assert!(parse_tool_calls(&fixture(), "plain reply").is_empty());
 }
 
+/// What `tool_choice: "required"` over one tool named `b` forces.
+fn required_b() -> Option<Vec<(String, serde_json::Value)>> {
+    resolve_forced_tools(
+        &Some(serde_json::json!([
+            {"type": "function", "function": {"name": "b", "parameters": {"type": "object"}}}
+        ])),
+        &Some(serde_json::json!("required")),
+    )
+    .expect("a forcing choice over a tool")
+}
+
 /// SC-002: a forced tool call is constrained by the fixture codec's own grammar. The sampler is handed
 /// logits that favour `a`; the forced tool is named `b`, so a constrained pick is `b`. Mutation: force
 /// with the Hermes grammar in `apply_guided`; nothing starts with `<tool_call>` and the pick is not `b`.
 #[test]
 fn a_forced_call_is_constrained_by_the_models_own_grammar() {
     let text = fixture();
-    let tools = Some(serde_json::json!([
-        {"type": "function", "function": {"name": "b", "parameters": {"type": "object"}}}
-    ]));
     let mut sampler = apply_guided(
         Sampler::greedy(),
         &text,
-        GuidedFields {
-            guided_choice: &None,
-            guided_regex: &None,
-            guided_grammar: &None,
-            guided_json: &None,
-            response_format: &None,
-            tools: &tools,
-            tool_choice: &Some(serde_json::json!("required")),
-        },
+        &Constraints::default(),
+        required_b().as_deref(),
     )
     .expect("a forced call builds");
     let b = text.encode("b").expect("encode b").pop().expect("a token");
@@ -87,21 +88,11 @@ fn a_forced_call_is_constrained_by_the_models_own_grammar() {
 #[test]
 fn a_model_with_no_tool_codec_is_not_forced() {
     let text = spm_codec(ChatFormat::Gemma);
-    let tools = Some(serde_json::json!([
-        {"type": "function", "function": {"name": "b", "parameters": {"type": "object"}}}
-    ]));
     let mut sampler = apply_guided(
         Sampler::greedy(),
         &text,
-        GuidedFields {
-            guided_choice: &None,
-            guided_regex: &None,
-            guided_grammar: &None,
-            guided_json: &None,
-            response_format: &None,
-            tools: &tools,
-            tool_choice: &Some(serde_json::json!("required")),
-        },
+        &Constraints::default(),
+        required_b().as_deref(),
     )
     .expect("an unforceable family is not an error");
     let pick = sampler

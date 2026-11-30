@@ -810,17 +810,25 @@ fn a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers() {
 /// POOT-1273 SC-004: the XDNA device reports the `Host` memory domain (its buffers are system DRAM, the memory
 /// the iGPU shares), with no share mechanism and an unmeasured staging cost until POOT-1279 and POOT-1280, so a
 /// target set that holds it keys it with a `Host` GPU. The GPU side of that claim is the ROCm and wgpu
-/// `memory_topology` rows, which assert the same `Host` topology of the iGPU.
+/// `memory_topology` rows, which assert the same `Host` topology of the iGPU. POOT-1274: it states the size of
+/// the host's memory, which admission holds the `Host` domain against: its own budget is a locked-memory ceiling,
+/// not that size.
 /// Mutation: make `XdnaDevice::memory_topology` report `Local`; both assertions go red.
+/// Mutation: build the topology with `MemoryTopology::unmeasured`; the memory's size is unknown and the first
+/// assertion goes red.
 #[test]
 fn the_xdna_device_reports_the_host_domain_and_keys_with_a_host_gpu() {
-    use poot_graph_plan::staged::{DeviceId, DomainKey, TargetSet};
-    use poot_target::{MemoryDomain, MemoryTopology};
+    use poot_graph_plan::multi_device::DomainKey;
+    use poot_graph_plan::staged::{DeviceId, TargetSet};
+    use poot_runtime_common::host_memory::meminfo_bytes;
+    use poot_target::{MemoryDomain, MemoryTopology, Queried};
 
     let Some((_lock, device)) = device(XdnaConfig::default()) else {
         return;
     };
-    let host = MemoryTopology::unmeasured(MemoryDomain::Host);
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("Linux states its memory");
+    let total = meminfo_bytes(&meminfo, "MemTotal").expect("a total");
+    let host = MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total));
     assert_eq!(device.memory_topology(), host);
 
     let set = TargetSet::new(vec![

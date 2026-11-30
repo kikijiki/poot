@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::{OpKind, StateRole, Storage, ValueId};
 
-use super::devices::value_bytes;
+use crate::multi_device::accounting::value_bytes;
 use crate::{Plan, Program, value_ids};
 
 /// The bytes one step of a program reads from its weights and carried state.

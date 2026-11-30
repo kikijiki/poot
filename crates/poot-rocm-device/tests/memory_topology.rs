@@ -6,9 +6,13 @@ use poot_executor::Device;
 use poot_rocm_device::device::RocmDevice;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
-use poot_target::{MemoryDomain, MemoryTopology};
+use poot_runtime_common::host_memory::meminfo_bytes;
+use poot_target::{MemoryDomain, MemoryTopology, Queried};
 
+/// POOT-1274: it also states the size of the host's memory, which admission holds the `Host` domain against.
 /// Mutation: make `memory_domain_for_pool` ignore the pool and return `Local`; this row goes red on the iGPU.
+/// Mutation: build the topology with `MemoryTopology::unmeasured`; the memory's size is unknown and the row goes
+/// red.
 #[test]
 fn the_apu_reports_the_host_domain_on_rocm() {
     let Some(device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
@@ -19,9 +23,11 @@ fn the_apu_reports_the_host_domain_on_rocm() {
         eprintln!("POOT-SKIP: the ROCm device is not an APU");
         return;
     }
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("Linux states its memory");
+    let total = meminfo_bytes(&meminfo, "MemTotal").expect("a total");
     assert_eq!(
         device.memory_topology(),
-        MemoryTopology::unmeasured(MemoryDomain::Host),
-        "an APU is Host, shares nothing and has no measured staging cost"
+        MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total)),
+        "an APU is Host on this host's memory, shares nothing and has no measured staging cost"
     );
 }

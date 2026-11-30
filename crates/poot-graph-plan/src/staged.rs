@@ -19,26 +19,29 @@
 //!    producer and a keyed input of each consumer. When the stages sit on distinct devices, each hop
 //!    that crosses devices is a [`Transfer`], refused with [`Capability::PeerCopy`] before any stage is
 //!    compiled when the target set's devices carry no peer copies.
-//! 5. per-stage [`crate::compile`] on the stage's own target, never with LoRA again, then the link and
-//!    transfer schemas are checked. Across devices a weight must be one tensor wherever it is read, and
-//!    each device's exact footprint is admitted against its budget.
+//! 5. per-stage [`crate::compile`] on the stage's own target, never with LoRA again, with each carried
+//!    state in its device's home form where the partition states a [`ResidencyPlan`]; then the link and
+//!    transfer schemas are checked. Across devices a weight must be one tensor wherever it is read, and the
+//!    exact footprint of each memory domain is admitted against its budget.
 //!
 //! [`Capability::PeerCopy`]: crate::Capability::PeerCopy
 
 use crate::passes::{CutSite, StageAssignment, split_stages};
-use crate::passes::{HostedGather, IndexSource};
+use crate::passes::{HostedGather, HostedSite, IndexSource};
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use poot_graph_ir::analysis::{NumericsProperty, Tier2Class};
 use poot_graph_ir::{BoundaryId, Graph, SlotKey, TensorType, ValueId};
-#[cfg(any(test, feature = "test-support"))]
-use poot_target::MemoryDomain;
-use poot_target::{BufferStorage, MemoryTopology};
+use poot_target::{BufferStorage, MemoryDomain, MemoryTopology};
 use poot_weights::{WeightId, WeightMap};
 
+use crate::compile::compile_in_homes;
 pub use crate::multi_device::DeviceId;
-use crate::multi_device::{AccountingError, ByteCategories, TopologyError};
+use crate::multi_device::accounting::value_bytes;
+use crate::multi_device::{
+    AccountingError, ByteCategories, DomainKey, ResidencyPlan, TopologyError,
+};
 use crate::passes::{GraphBudget, PoolError, PoolSite, ShardError, StageSplitError, expand_ranks};
 use crate::{CompileError, CompileOptions, Program, Refusal, ShardRule, Target, shard};
 
@@ -101,27 +104,12 @@ impl SyncPoint {
     }
 }
 
-/// Which memory a device allocates from, as the residency planner keys it: every `Host` device shares one
-/// memory, each `Local` device has its own.
-///
-/// No production code reads it yet: the residency planner (POOT-1274) is its consumer and lifts the
-/// `test-support` gate (ADR-0113) when it lands.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DomainKey {
-    /// The host's memory, shared by every [`MemoryDomain::Host`] device.
-    Host,
-    /// The memory of one [`MemoryDomain::Local`] device.
-    Device(DeviceId),
-}
-
 /// The devices an executor exposes, each with the target `compile` plans for and the memory topology its
 /// runtime reported.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TargetSet {
     devices: Vec<(DeviceId, Target)>,
-    /// The topology of `devices[i]`, in the same order; read by [`Self::domain_key`] (and so by the
-    /// residency planner, POOT-1274).
+    /// The topology of `devices[i]`, in the same order; empty for [`Self::single`].
     topologies: Vec<MemoryTopology>,
     /// Whether the devices copy values to one another ([`Self::with_peer_copies`]).
     peer_copies: bool,
@@ -177,16 +165,24 @@ impl TargetSet {
         &self.devices
     }
 
-    /// The memory `device` allocates from: one key for every `Host` device, one per `Local` device. `None`
-    /// for a device not in the set and for the lone device of [`Self::single`], which has no topology.
-    /// Gated like [`DomainKey`] until the residency planner (POOT-1274) consumes it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn domain_key(&self, device: DeviceId) -> Option<DomainKey> {
+    /// The memory topology of `device`. `None` for a device not in the set and for the lone device of
+    /// [`Self::single`].
+    pub fn topology(&self, device: DeviceId) -> Option<MemoryTopology> {
         let index = self.devices.iter().position(|(id, _)| *id == device)?;
-        match self.topologies.get(index)?.domain {
-            MemoryDomain::Host => Some(DomainKey::Host),
-            MemoryDomain::Local => Some(DomainKey::Device(device)),
-        }
+        self.topologies.get(index).copied()
+    }
+
+    /// The memory `device` allocates from: one key for every `Host` device, one per `Local` device. The lone
+    /// device of [`Self::single`] shares its memory with no other, so its key is its own. `None` for a device
+    /// not in the set.
+    pub fn domain_key(&self, device: DeviceId) -> Option<DomainKey> {
+        self.devices.iter().find(|(id, _)| *id == device)?;
+        Some(
+            match self.topology(device).map(|topology| topology.domain) {
+                Some(MemoryDomain::Host) => DomainKey::Host,
+                Some(MemoryDomain::Local) | None => DomainKey::Device(device),
+            },
+        )
     }
 }
 
@@ -236,6 +232,13 @@ pub struct Partition {
     pub experts: ExpertPlacement,
     /// How the stages are placed on devices.
     pub devices: DevicePlacement,
+    /// Where the carried states live. A plan ([`crate::multi_device::plan_residency`]) is for a program whose
+    /// stages all run on one device ([`DevicePlacement::Single`]) of the several that each hold every state:
+    /// each compile stores each state as the plan's home on its device does. `None`: no two devices hold one
+    /// state, so each has the one home on the device that uses it, in that device's own choice of form. That
+    /// is the whole residency of a one-device executable, and of a pipeline or a tensor-parallel group, whose
+    /// stages each hold their own layers' states or their own rank's share.
+    pub residency: Option<Arc<ResidencyPlan>>,
 }
 
 /// One boundary value crossing from the stage that exports it to a stage that reads it. The value
@@ -301,7 +304,7 @@ pub struct StagedProgram {
     stages: Vec<(StageId, DeviceId, Program)>,
     links: Vec<Link>,
     transfers: Vec<Transfer>,
-    footprints: Vec<(DeviceId, ByteCategories)>,
+    footprints: Vec<(DomainKey, ByteCategories)>,
     sync_points: Vec<SyncPoint>,
     /// Every gather-only table the program hosts: the rows each step copies from the checkpoint mapping,
     /// at bind time or at one of `sync_points`.
@@ -392,9 +395,9 @@ impl StagedProgram {
         &self.transfers
     }
 
-    /// What each device holds, by category, when the stages sit on distinct devices; empty on one
-    /// device. The footprint admission checked against each device's budget at plan time; the plan tests read it back.
-    pub fn footprints(&self) -> &[(DeviceId, ByteCategories)] {
+    /// What each memory domain holds, by category, when the stages sit on distinct devices; empty on one
+    /// device. The footprint admission checked against each domain's budget at plan time; the plan tests read it back.
+    pub fn footprints(&self) -> &[(DomainKey, ByteCategories)] {
         &self.footprints
     }
 
@@ -527,9 +530,17 @@ pub enum StagedCompileError {
         /// The type a later stage binds.
         second: Box<TensorType>,
     },
-    /// A device's footprint does not fit its budget.
+    /// A memory domain's footprint does not fit its memory, or a device's its budget.
     #[error(transparent)]
     Capacity(AccountingError),
+    /// A planned residency gives a state a stage reads or commits no home on the stage's device.
+    #[error("the residency plan gives state {state} no home on device {device:?}")]
+    NoStateHome {
+        /// The state's name.
+        state: String,
+        /// The stage's device.
+        device: DeviceId,
+    },
     /// The device reported no memory budget.
     #[error("device {0:?} has no measured memory budget, so its footprint cannot be admitted")]
     UnknownBudget(DeviceId),
@@ -580,6 +591,53 @@ impl From<StageSplitError> for StagedCompileError {
     }
 }
 
+/// The whole graph as the stages are cut from it, and what a compile of any part of it takes.
+pub(crate) struct Uncut<'g> {
+    /// The adapted graph with its gather-only tables hosted.
+    pub(crate) graph: Cow<'g, Graph>,
+    /// The hosted gather sites.
+    sites: Vec<HostedSite>,
+    /// The caller's options with the LoRA rewrite already applied, so no stage takes it again.
+    pub(crate) stage_options: CompileOptions,
+}
+
+/// Steps 2 and 2b of [`compile_staged`]: the whole-graph rewrites every compile of the graph starts from.
+pub(crate) fn uncut_graph<'g>(
+    g: &'g Graph,
+    options: &CompileOptions,
+) -> Result<Uncut<'g>, StagedCompileError> {
+    let adapted = lora::apply(g, options)?;
+    let hosted = hosted::apply(adapted, &options.aliases)?;
+    let stage_options = CompileOptions {
+        lora: None,
+        ..options.clone()
+    };
+    Ok(Uncut {
+        graph: hosted.graph,
+        sites: hosted.sites,
+        stage_options,
+    })
+}
+
+/// Compile one stage's graph for its device, its carried states in the homes a planned `residency` gives
+/// that device.
+fn compile_stage(
+    graph: &Graph,
+    placed: &devices::StagePlacement,
+    residency: Option<&ResidencyPlan>,
+    options: &CompileOptions,
+) -> Result<Program, StagedCompileError> {
+    let homes = residency
+        .map(|plan| plan.stage_homes(graph, placed.device))
+        .transpose()?;
+    Ok(compile_in_homes(
+        graph,
+        &placed.target,
+        &options.for_device(placed.device),
+        homes.as_ref(),
+    )?)
+}
+
 /// Compile `g` for the partition's devices: the fixed step list in the module doc.
 pub fn compile_staged(
     g: &Graph,
@@ -588,16 +646,26 @@ pub fn compile_staged(
     options: &CompileOptions,
 ) -> Result<StagedProgram, StagedCompileError> {
     let mut placement = devices::resolve(targets, partition)?;
-    let adapted = lora::apply(g, options)?;
     if matches!(partition.experts, ExpertPlacement::Pooled { .. }) && placement.spans_devices() {
         return Err(StagedCompileError::Unsupported(
             UnsupportedPartition::PooledAcrossDevices,
         ));
     }
-    let hosted = hosted::apply(adapted, &options.aliases)?;
-    let adapted = hosted.graph;
+    // A planned residency gives each device the whole of every state: a pipeline stage holds its own layers'
+    // states and a tensor rank its own share, which no two devices may share.
+    let residency = partition.residency.as_deref();
+    if residency.is_some() && !matches!(partition.devices, DevicePlacement::Single(_)) {
+        return Err(StagedCompileError::Unsupported(
+            UnsupportedPartition::PlannedResidencyOverDividedState,
+        ));
+    }
+    let Uncut {
+        graph: adapted,
+        sites,
+        stage_options,
+    } = uncut_graph(g, options)?;
     // A device-computed index is read at a sync of one device, as a pooled selection's ids are.
-    if hosted.sites.iter().any(|site| site.device_index.is_some())
+    if sites.iter().any(|site| site.device_index.is_some())
         && (placement.spans_devices()
             || matches!(partition.devices, DevicePlacement::Tensor { .. }))
     {
@@ -606,10 +674,6 @@ pub fn compile_staged(
         ));
     }
     let budget = GraphBudget::of(&options.limits);
-    let stage_options = CompileOptions {
-        lora: None,
-        ..options.clone()
-    };
 
     // A tensor-parallel group is sharded after the adapter rewrite and before any cut: each rank's
     // equations become its own stages, in segments between the collectives.
@@ -654,18 +718,14 @@ pub fn compile_staged(
     // Where each device-indexed gather site is cut: right before the first equation that reads its rows, in the
     // graph the stages are cut from. Every site with a device index has a reader, or it would not be hosted.
     let mut gather_cuts: Vec<(usize, usize)> = Vec::new();
-    for (site, hosted_site) in hosted.sites.iter().enumerate() {
+    for (site, hosted_site) in sites.iter().enumerate() {
         if hosted_site.device_index.is_some() {
             let position = hosted::cut_before_first_reader(&adapted, hosted_site)
                 .expect("a hosted gather's rows are read by an equation");
             gather_cuts.push((site, position));
         }
     }
-    let hosted_gathers: Vec<HostedGather> = hosted
-        .sites
-        .iter()
-        .map(|site| site.gather.clone())
-        .collect();
+    let hosted_gathers: Vec<HostedGather> = sites.iter().map(|site| site.gather.clone()).collect();
 
     let uncut = match &rank_cuts {
         Some(cuts) => cuts.is_empty(),
@@ -684,11 +744,7 @@ pub fn compile_staged(
     if uncut && late_site.is_none() {
         let only = &placement.stages[0];
         let mut program = StagedProgram::single(
-            crate::compile(
-                &adapted,
-                &only.target,
-                &stage_options.for_device(only.device),
-            )?,
+            compile_stage(&adapted, only, residency, &stage_options)?,
             only.device,
         );
         program.tensor = tensor;
@@ -731,11 +787,7 @@ pub fn compile_staged(
     devices::admit_peer_copies(&adapted, &split.boundaries, &placement, targets)?;
     let mut stages = Vec::with_capacity(split.stages.len());
     for (index, (stage, placed)) in split.stages.iter().zip(&placement.stages).enumerate() {
-        let program = crate::compile(
-            &stage.graph,
-            &placed.target,
-            &stage_options.for_device(placed.device),
-        )?;
+        let program = compile_stage(&stage.graph, placed, residency, &stage_options)?;
         stages.push((StageId(index as u32), placed.device, program));
     }
 
@@ -781,7 +833,7 @@ pub fn compile_staged(
                 export: sides.export,
                 import: sides.import,
                 storage: sides.storage,
-                bytes: devices::value_bytes(&sides.aval, sides.storage),
+                bytes: value_bytes(&sides.aval, sides.storage),
             });
         }
     }
@@ -790,8 +842,10 @@ pub fn compile_staged(
     if placement.spans_devices() {
         let stage_graphs: Vec<&Graph> = split.stages.iter().map(|stage| &stage.graph).collect();
         devices::check_shared_weights(&stage_graphs)?;
-        footprints = devices::footprints(&stages, &transfers, &links);
-        devices::admit_capacity(&placement, &footprints)?;
+        let per_device = devices::device_footprints(&stages, &transfers, &links);
+        let domains = devices::domain_footprints(targets, &per_device);
+        devices::admit_domains(targets, &placement, &domains, &per_device)?;
+        footprints = domains.into_iter().collect();
     }
 
     // One sync per pooled selection and per device-indexed gather, after the stage that computes its ids. The

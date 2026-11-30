@@ -4,9 +4,10 @@
 //! through mutable buffer bindings, and no local read on a path where it was never assigned.
 
 use super::{
-    BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant, ConstantTableDecl, FragmentRole,
-    FragmentTy, IndexAxis, Local, Operand, Place, ProjectionElem, Rvalue, Statement, Terminator,
-    Ty, WmmaDtype, WmmaMat, WmmaShape, WorkgroupLocalDecl, accumulator_map,
+    BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant, ConstantTableDecl,
+    FragmentHolder, FragmentRole, FragmentTy, IndexAxis, Local, Operand, Place, ProjectionElem,
+    Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaMat, WmmaShape, WorkgroupLocalDecl,
+    accumulator_map,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -124,14 +125,39 @@ pub enum VerifyErrorKind {
         /// The read-only buffer parameter.
         param: Local,
     },
-    /// A matrix-fragment op's `shape` is not one every codegen target implements (card 530). Only `M16N16K16` is implemented today; this is the IR-level half of the check
-    /// (`poot_codegen::emit`'s `wmma_check_shape` is the target-lowering half) so a malformed shape is
-    /// caught before any codegen sees it, matching every other well-formedness check here.
+    /// A matrix-fragment op's `shape` is not one any matrix unit has: it has no [`FragmentHolder`]. This is
+    /// the IR-level half of the check (which target lowers which shape is `poot_codegen::emit`'s
+    /// `wmma_check_target`), so a malformed shape is caught before any codegen sees it, matching every other
+    /// well-formedness check here.
     #[error(
-        "matrix-fragment shape {shape:?} is not implemented (only WmmaShape::M16N16K16 lowers today)"
+        "matrix-fragment shape {shape:?} is not implemented (the matrix units are WmmaShape::M16N16K16 and \
+         WmmaShape::M4N8K8)"
     )]
     UnsupportedWmmaShape {
         /// The shape the op carries.
+        shape: WmmaShape,
+    },
+    /// An op over a fragment one core holds ([`FragmentHolder::Core`]) in a body of more than one thread: the
+    /// target of such a fragment has no SPMD lanes, so its body is one thread, which executes the op alone.
+    #[error(
+        "a {shape:?} fragment is held by one core with no lanes, but the body's workgroup is {workgroup:?}, \
+         not [1, 1, 1]"
+    )]
+    OneCoreFragmentLanes {
+        /// The shape the op carries.
+        shape: WmmaShape,
+        /// The body's workgroup shape.
+        workgroup: [u32; 3],
+    },
+    /// A fragment element access ([`Statement::WmmaElemRead`], [`Statement::WmmaElemWrite`]) on a shape whose
+    /// accumulator has no per-lane element map ([`accumulator_map`] describes the subgroup-held 16x16 tile
+    /// alone): the fragment's registers cannot be addressed, so the schedule stores the accumulator.
+    #[error(
+        "the accumulator of a {shape:?} fragment has no per-lane element map: its elements are reached by \
+         storing it"
+    )]
+    OpaqueFragmentElement {
+        /// The accumulator fragment's shape.
         shape: WmmaShape,
     },
     /// A matrix-fragment op's local is not declared as the fragment type the op needs (cards 530/663): the
@@ -546,7 +572,9 @@ impl Body {
                 ..
             } => {
                 self.check_wmma_shape(*shape)?;
-                self.writable_element(tile)?;
+                let element = self.writable_element(tile)?;
+                // The accumulator is f32 on every matrix unit: a store of another element would reinterpret it.
+                expect_ty("fragment store tile", &Ty::F32, &element.ty)?;
                 self.expect_fragment(*src, FragmentTy::accumulator(*dtype, *shape))
             }
             Statement::WmmaZero { dtype, shape, dst } => {
@@ -640,10 +668,15 @@ impl Body {
         }
     }
 
-    /// `l` must be an accumulator fragment and `idx` one of its per-lane elements.
+    /// `l` must be an accumulator fragment of the shape [`accumulator_map`] describes, and `idx` one of its
+    /// per-lane elements.
     fn check_accumulator_element(&self, l: Local, idx: u8) -> Check<()> {
         match self.declared(l)? {
-            Ty::Fragment(f) if f.role == FragmentRole::Accumulator => {}
+            Ty::Fragment(f) if f.role == FragmentRole::Accumulator => {
+                if f.shape != accumulator_map::SHAPE {
+                    return Err(VerifyErrorKind::OpaqueFragmentElement { shape: f.shape });
+                }
+            }
             other => {
                 return Err(VerifyErrorKind::InvalidOperandType {
                     what: "fragment element access",
@@ -658,14 +691,18 @@ impl Body {
         }
     }
 
-    /// Card 530: only `WmmaShape::M16N16K16` is implemented by any target's codegen
-    /// today; a body naming a different shape is malformed at the IR level, the same way an
-    /// out-of-range local or a type-mismatched operand is.
+    /// A shape no matrix unit has is malformed at the IR level, the same way an out-of-range local or a
+    /// type-mismatched operand is. A shape one core holds belongs to a one-thread body.
     fn check_wmma_shape(&self, shape: WmmaShape) -> Check<()> {
-        if shape == WmmaShape::M16N16K16 {
-            Ok(())
-        } else {
-            Err(VerifyErrorKind::UnsupportedWmmaShape { shape })
+        match shape.holder() {
+            None => Err(VerifyErrorKind::UnsupportedWmmaShape { shape }),
+            Some(FragmentHolder::Core) if self.workgroup_size != [1, 1, 1] => {
+                Err(VerifyErrorKind::OneCoreFragmentLanes {
+                    shape,
+                    workgroup: self.workgroup_size,
+                })
+            }
+            Some(FragmentHolder::Core | FragmentHolder::Subgroup) => Ok(()),
         }
     }
 
@@ -1264,19 +1301,20 @@ impl FlowState {
     }
 }
 
-/// A statement that every lane of a collective subgroup must execute together (a `Wmma*` op or a
-/// subgroup shuffle).
-fn is_collective_op(stmt: &Statement) -> bool {
-    matches!(
-        stmt,
-        Statement::WmmaLoad { .. }
-            | Statement::WmmaMma { .. }
-            | Statement::WmmaStore { .. }
-            | Statement::WmmaZero { .. }
-            | Statement::WmmaLoadLds { .. }
-            | Statement::WmmaStoreLds { .. }
-            | Statement::Assign(_, Rvalue::SubgroupShuffleXor { .. })
-    )
+/// A statement that every lane of a collective subgroup must execute together: a subgroup shuffle, or a
+/// `Wmma*` op over a fragment a subgroup holds. An op over a one-core fragment
+/// ([`FragmentHolder::Core`]) has no participants: its body is one thread.
+pub(crate) fn is_collective_op(stmt: &Statement) -> bool {
+    match stmt {
+        Statement::Assign(_, Rvalue::SubgroupShuffleXor { .. }) => true,
+        Statement::WmmaLoad { shape, .. }
+        | Statement::WmmaMma { shape, .. }
+        | Statement::WmmaStore { shape, .. }
+        | Statement::WmmaZero { shape, .. }
+        | Statement::WmmaLoadLds { shape, .. }
+        | Statement::WmmaStoreLds { shape, .. } => shape.holder() == Some(FragmentHolder::Subgroup),
+        _ => false,
+    }
 }
 
 /// The immediate post-dominator of every block: the nearest block every path from it - through the

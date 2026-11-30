@@ -923,7 +923,11 @@ fn second_amd_target_follows_mach() {
 fn amd_wmma_bf16_tile_lowers_to_the_bf16_intrinsic() {
     use poot_target::AmdArch;
     let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
-    let body = poot_kernel_ir::test_support::wmma_tile_of("k", poot_kernel_ir::WmmaDtype::Bf16);
+    let body = poot_kernel_ir::test_support::wmma_tile_of(
+        "k",
+        poot_kernel_ir::WmmaDtype::Bf16,
+        poot_kernel_ir::WmmaShape::M16N16K16,
+    );
     let ir = emit_llvm_ir(&body, target).expect("emit AMD WMMA IR");
     // The RDNA3 WMMA 16x16x16 bf16-in/f32-accumulate intrinsic (emit.rs `emit_wmma_mma_amdgcn`).
     assert!(

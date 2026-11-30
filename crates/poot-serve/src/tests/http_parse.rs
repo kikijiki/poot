@@ -1,60 +1,55 @@
 use super::*;
 
-// `stream_options.include_usage` is OpenAI's opt-in for the streamed usage chunk. With no `stream_options` poot still emits it (backward compat); only an explicit `include_usage: false` suppresses it.
+// `stream_options.include_usage` is OpenAI's opt-in for the streamed usage chunk.
 
 #[test]
 fn completion_req_parses_stream_options_include_usage_false() {
     let req: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"hi","stream_options":{"include_usage":false}}"#)
-            .unwrap();
+        request_of(r#"{"prompt":"hi","stream_options":{"include_usage":false}}"#);
     assert_eq!(req.stream_options.unwrap().include_usage, Some(false));
 }
 
 #[test]
 fn completion_req_defaults_stream_options_to_none() {
-    // no `stream_options` at all -> None (not Some(default)); also proves unknown/omitted fields
-    // are still tolerated (no `deny_unknown_fields`).
-    let req: CompletionReq = serde_json::from_str(r#"{"prompt":"hi"}"#).unwrap();
+    // no `stream_options` at all -> None (not Some(default)).
+    let req: CompletionReq = request_of(r#"{"prompt":"hi"}"#);
     assert!(req.stream_options.is_none());
 }
 
 #[test]
 fn completion_req_parses_empty_stream_options_object() {
     // `{"stream_options":{}}` -> Some(StreamOptions{include_usage: None}), distinct from absent.
-    let req: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"hi","stream_options":{}}"#).unwrap();
+    let req: CompletionReq = request_of(r#"{"prompt":"hi","stream_options":{}}"#);
     let so = req.stream_options.unwrap();
     assert_eq!(so.include_usage, None);
 }
 
 #[test]
 fn chat_req_parses_stream_options_include_usage_false() {
-    let req: ChatReq =
-        serde_json::from_str(r#"{"messages":[],"stream_options":{"include_usage":false}}"#)
-            .unwrap();
+    let req: ChatReq = request_of(r#"{"messages":[],"stream_options":{"include_usage":false}}"#);
     assert_eq!(req.stream_options.unwrap().include_usage, Some(false));
 }
 
 #[test]
 fn chat_req_defaults_stream_options_to_none() {
-    let req: ChatReq = serde_json::from_str(r#"{"messages":[]}"#).unwrap();
+    let req: ChatReq = request_of(r#"{"messages":[]}"#);
     assert!(req.stream_options.is_none());
 }
 
 #[test]
 fn chat_req_parses_empty_stream_options_object() {
-    let req: ChatReq = serde_json::from_str(r#"{"messages":[],"stream_options":{}}"#).unwrap();
+    let req: ChatReq = request_of(r#"{"messages":[],"stream_options":{}}"#);
     assert_eq!(req.stream_options.unwrap().include_usage, None);
 }
 
 #[test]
 fn request_parses_richer_sampling_params() {
-    // spec 037: the flattened SamplingParams accept the OpenAI knobs and configure the sampler. A
-    // logit_bias (string token-id keys) is enough to force the host-side readback path (non-greedy).
+    // spec 037: SamplingParams accept the OpenAI knobs and configure the sampler. A logit_bias (string
+    // token-id keys) is enough to force the host-side readback path (non-greedy).
     let body = r#"{"prompt":"hi","max_tokens":8,"temperature":0,
             "repetition_penalty":1.3,"presence_penalty":0.5,"frequency_penalty":0.2,
             "min_p":0.05,"logit_bias":{"42":-5.0}}"#;
-    let req: CompletionReq = serde_json::from_str(body).unwrap();
+    let req: CompletionReq = request_of(body);
     assert_eq!(req.sampling.repetition_penalty, 1.3);
     assert_eq!(req.sampling.presence_penalty, 0.5);
     assert_eq!(req.sampling.logit_bias.get("42"), Some(&-5.0));
@@ -68,68 +63,70 @@ fn request_parses_richer_sampling_params() {
 #[test]
 fn request_parses_guided_choice() {
     // spec 040: the vLLM `guided_choice` extension parses on both endpoints.
-    let c: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"x","guided_choice":["yes","no"]}"#).unwrap();
+    let c: CompletionReq = request_of(r#"{"prompt":"x","guided_choice":["yes","no"]}"#);
     assert_eq!(
-        c.guided_choice.as_deref(),
+        c.constraints.guided_choice.as_deref(),
         Some(&["yes".to_string(), "no".to_string()][..])
     );
-    let ch: ChatReq = serde_json::from_str(
+    let ch: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":"hi"}],"guided_choice":["a","b","c"]}"#,
-    )
-    .unwrap();
-    assert_eq!(ch.guided_choice.map(|v| v.len()), Some(3));
+    );
+    assert_eq!(ch.constraints.guided_choice.map(|v| v.len()), Some(3));
     // absent -> None (unconstrained).
-    let plain: CompletionReq = serde_json::from_str(r#"{"prompt":"x"}"#).unwrap();
-    assert!(plain.guided_choice.is_none());
+    let plain: CompletionReq = request_of(r#"{"prompt":"x"}"#);
+    assert!(plain.constraints.guided_choice.is_none());
 }
 
 #[test]
 fn request_parses_guided_grammar() {
     // the vLLM `guided_grammar` extension parses a GBNF string on both endpoints.
     let c: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"x","guided_grammar":"root ::= \"yes\" | \"no\""}"#)
-            .unwrap();
+        request_of(r#"{"prompt":"x","guided_grammar":"root ::= \"yes\" | \"no\""}"#);
     assert_eq!(
-        c.guided_grammar.as_deref(),
+        c.constraints.guided_grammar.as_deref(),
         Some("root ::= \"yes\" | \"no\"")
     );
-    let ch: ChatReq = serde_json::from_str(
+    let ch: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":"hi"}],"guided_grammar":"root ::= [0-9]+"}"#,
-    )
-    .unwrap();
-    assert_eq!(ch.guided_grammar.as_deref(), Some("root ::= [0-9]+"));
-    let plain: CompletionReq = serde_json::from_str(r#"{"prompt":"x"}"#).unwrap();
-    assert!(plain.guided_grammar.is_none());
+    );
+    assert_eq!(
+        ch.constraints.guided_grammar.as_deref(),
+        Some("root ::= [0-9]+")
+    );
+    let plain: CompletionReq = request_of(r#"{"prompt":"x"}"#);
+    assert!(plain.constraints.guided_grammar.is_none());
 }
 
 #[test]
 fn request_parses_guided_json() {
     // spec 044: the vLLM `guided_json` extension parses a JSON Schema object on both endpoints.
-    let c: CompletionReq = serde_json::from_str(
+    let c: CompletionReq = request_of(
         r#"{"prompt":"x","guided_json":{"type":"object","properties":{"a":{"type":"integer"}}}}"#,
-    )
-    .unwrap();
-    assert_eq!(c.guided_json.as_ref().unwrap()["type"], "object");
-    let plain: CompletionReq = serde_json::from_str(r#"{"prompt":"x"}"#).unwrap();
-    assert!(plain.guided_json.is_none());
+    );
+    assert_eq!(
+        c.constraints.guided_json.as_ref().unwrap()["type"],
+        "object"
+    );
+    let plain: CompletionReq = request_of(r#"{"prompt":"x"}"#);
+    assert!(plain.constraints.guided_json.is_none());
 }
 
 #[test]
 fn request_parses_response_format() {
     // OpenAI structured outputs: `response_format` parses on both endpoints.
-    let c: CompletionReq = serde_json::from_str(
-            r#"{"prompt":"x","response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"integer"}}}}"#,
-        )
-        .unwrap();
-    assert_eq!(c.response_format.as_ref().unwrap()["type"], "json_schema");
-    let ch: ChatReq = serde_json::from_str(
+    let c: CompletionReq = request_of(
+        r#"{"prompt":"x","response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"integer"}}}}"#,
+    );
+    let format_type = |constraints: &crate::api::Constraints| {
+        constraints.response_format.as_ref().unwrap()["type"].clone()
+    };
+    assert_eq!(format_type(&c.constraints), "json_schema");
+    let ch: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"text"}}"#,
-    )
-    .unwrap();
-    assert_eq!(ch.response_format.as_ref().unwrap()["type"], "text");
-    let plain: CompletionReq = serde_json::from_str(r#"{"prompt":"x"}"#).unwrap();
-    assert!(plain.response_format.is_none());
+    );
+    assert_eq!(format_type(&ch.constraints), "text");
+    let plain: CompletionReq = request_of(r#"{"prompt":"x"}"#);
+    assert!(plain.constraints.response_format.is_none());
 }
 
 #[test]
@@ -177,17 +174,15 @@ fn response_format_json_object_resolves_and_garbage_rejected() {
 #[test]
 fn request_parses_tools() {
     // spec 046 FR-001: the OpenAI `tools` array parses on the chat endpoint.
-    let ch: ChatReq = serde_json::from_str(
-            r#"{"messages":[{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":"auto"}"#,
-        )
-        .unwrap();
+    let ch: ChatReq = request_of(
+        r#"{"messages":[{"role":"user","content":"weather?"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],"tool_choice":"auto"}"#,
+    );
     assert_eq!(
         ch.tools.as_ref().unwrap()[0]["function"]["name"],
         "get_weather"
     );
     // absent -> None (a plain chat request, no tool branch).
-    let plain: ChatReq =
-        serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    let plain: ChatReq = request_of(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
     assert!(plain.tools.is_none());
 }
 
@@ -196,31 +191,31 @@ fn request_parses_content_array() {
     // card 032/054: OpenAI clients increasingly send `content` as a PART ARRAY (the default for image
     // inputs, and for some text-only SDKs). The chat endpoint accepts it and flattens text parts; a
     // plain string and `null` (tool-call turn) still work.
-    let arr: ChatReq = serde_json::from_str(
-            r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}]}]}"#,
-        )
-        .expect("content array parses");
+    let arr: ChatReq = request_of(
+        r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Hello "},{"type":"text","text":"world"}]}]}"#,
+    );
     assert_eq!(arr.messages[0].content.as_deref(), Some("Hello world"));
     // an image_url part parses and is recorded (text parts still flatten); a text-only model refuses it
     // at the handler (`text_only_model_refuses_an_image_audio_video_or_unknown_part_with_a_typed_error`).
-    let img: ChatReq = serde_json::from_str(
-            r#"{"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#,
-        )
-        .expect("image part parses");
+    let img: ChatReq = request_of(
+        r#"{"messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#,
+    );
     assert_eq!(img.messages[0].content.as_deref(), Some("describe"));
     assert_eq!(
         img.messages[0].non_text_parts,
         vec!["image_url".to_string()]
     );
     // plain string and absent/null still work.
-    let s: ChatReq =
-        serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    let s: ChatReq = request_of(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
     assert_eq!(s.messages[0].content.as_deref(), Some("hi"));
-    let n: ChatReq = serde_json::from_str(
-        r#"{"messages":[{"role":"assistant","content":null,"tool_calls":[]}]}"#,
-    )
-    .unwrap();
+    let n: ChatReq =
+        request_of(r#"{"messages":[{"role":"assistant","content":null,"tool_calls":[]}]}"#);
     assert!(n.messages[0].content.is_none());
+    // A reply's own fields echoed back in a message are no part of it.
+    let echoed: ChatReq = request_of(
+        r#"{"messages":[{"role":"assistant","content":"x","refusal":null,"annotations":[]}]}"#,
+    );
+    assert_eq!(echoed.messages[0].content.as_deref(), Some("x"));
 }
 
 /// A `content` that is present but not a string, an array of parts or null is a parse refusal, not a blank
@@ -235,7 +230,7 @@ fn a_malformed_chat_content_is_refused_not_blanked() {
         ("text part with a number", r#"[{"type":"text","text":3}]"#),
     ] {
         let body = format!(r#"{{"messages":[{{"role":"user","content":{content}}}]}}"#);
-        assert!(serde_json::from_str::<ChatReq>(&body).is_err(), "{case}");
+        assert!(parse_request::<ChatReq>(&body).is_err(), "{case}");
     }
 }
 
@@ -285,32 +280,29 @@ fn tool_call_stream_deltas_carry_index_and_function() {
 #[test]
 fn request_parses_guided_regex() {
     // spec 043: the vLLM `guided_regex` extension parses on both endpoints.
-    let c: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"x","guided_regex":"[0-9]+"}"#).unwrap();
-    assert_eq!(c.guided_regex.as_deref(), Some("[0-9]+"));
-    let ch: ChatReq = serde_json::from_str(
+    let c: CompletionReq = request_of(r#"{"prompt":"x","guided_regex":"[0-9]+"}"#);
+    assert_eq!(c.constraints.guided_regex.as_deref(), Some("[0-9]+"));
+    let ch: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":"hi"}],"guided_regex":"\\d{3}-\\d{4}"}"#,
-    )
-    .unwrap();
-    assert_eq!(ch.guided_regex.as_deref(), Some(r"\d{3}-\d{4}"));
+    );
+    assert_eq!(ch.constraints.guided_regex.as_deref(), Some(r"\d{3}-\d{4}"));
 }
 
 #[test]
 fn request_parses_n_choices() {
     // OpenAI `n` parses and defaults to 1.
-    let c: CompletionReq = serde_json::from_str(r#"{"prompt":"x","n":3}"#).unwrap();
+    let c: CompletionReq = request_of(r#"{"prompt":"x","n":3}"#);
     assert_eq!(c.n, 3);
-    let plain: CompletionReq = serde_json::from_str(r#"{"prompt":"x"}"#).unwrap();
+    let plain: CompletionReq = request_of(r#"{"prompt":"x"}"#);
     assert_eq!(plain.n, 1, "n defaults to 1");
-    let ch: ChatReq =
-        serde_json::from_str(r#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#).unwrap();
+    let ch: ChatReq = request_of(r#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#);
     assert_eq!(ch.n, 2);
 }
 
 #[test]
 fn request_defaults_stay_greedy() {
     // With no sampling fields the request defaults to a plain greedy sampler (no regression).
-    let req: CompletionReq = serde_json::from_str(r#"{"prompt":"hi"}"#).unwrap();
+    let req: CompletionReq = request_of(r#"{"prompt":"hi"}"#);
     assert_eq!(req.sampling.repetition_penalty, 1.0);
     assert!(sampler_of(&req.sampling).is_greedy());
 }

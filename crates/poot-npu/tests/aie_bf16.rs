@@ -12,26 +12,20 @@
 
 mod common;
 
-use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
-use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind, write_slice};
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_kernel_ir::serialize::{Grid, serialize_grid};
 use poot_kernel_ir::{
     BasicBlock, BlockId, Body, IndexAxis, Local, LocalDecl, Operand, Place, ProjectionElem, Rvalue,
     Statement, Terminator, Ty,
 };
-use poot_npu::{
-    AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd, XdnaBuffer, XdnaConfig, XdnaDevice,
-    aie_kernel_handle, compile_aie,
-};
-use poot_npu_artifacts::{AieBinding, AieInvocation, AieShapeAbi};
+use poot_npu::XdnaConfig;
 use poot_quant::weights::WeightStore;
-use poot_runtime_common::BufferRole;
-use poot_target::{AieElement, AieTargetId, ArgAccess};
+use poot_target::AieElement;
 use poot_tensor::{DType, HostTensor};
 
+use common::linked::{Loaded, Tile};
 use common::{device, slot_key};
 
 /// `out[i] = input[i]` (`convert` is `None`) or `out[i] = input[i] as convert`, over `n` elements, as the AIE
@@ -101,161 +95,6 @@ fn elementwise(n: usize, input: Ty, out: Ty, convert: Option<Ty>) -> Body {
     .expect("a per-element body serializes")
 }
 
-/// One tile of a region: its body, and the element and dimensions of its one input and one output.
-struct Tile {
-    body: Body,
-    input: (AieElement, Vec<u64>),
-    out: (AieElement, Vec<u64>),
-}
-
-/// The region of `tiles`, each between two host tensors: bindings are every tile's input and then every
-/// tile's output, so the tensors of one element and access share an arena at different offsets.
-fn region(tiles: &[Tile]) -> (AieShapeAbi, AieLinkRecipe) {
-    let n = tiles.len();
-    let declared = tiles
-        .iter()
-        .map(|tile| (&tile.input, ArgAccess::Read))
-        .chain(tiles.iter().map(|tile| (&tile.out, ArgAccess::Write)));
-    let bindings = declared
-        .enumerate()
-        .map(|(index, ((element, dims), access))| {
-            let elements = dims.iter().product();
-            AieBinding::new(index, element.storage(), access, dims, elements).unwrap()
-        })
-        .collect();
-    let abi = AieShapeAbi::new(bindings).unwrap();
-    let fifos = abi
-        .bindings()
-        .iter()
-        .enumerate()
-        .map(|(binding, b)| {
-            let host = FifoEnd::Host {
-                binding,
-                window: DmaWindow::whole(b.elements()),
-            };
-            let tile = FifoEnd::Tile {
-                tile: binding % n,
-                port: binding / n,
-            };
-            let (producer, consumer) = match b.access() {
-                ArgAccess::Read => (host, tile),
-                ArgAccess::Write => (tile, host),
-            };
-            AieFifo {
-                producer,
-                consumers: vec![consumer],
-                depth: AieLinkRecipe::FIFO_DEPTH,
-                elements: b.elements(),
-                per_run: 1,
-                element: b.element(),
-            }
-        })
-        .collect();
-    let placed = (0..n)
-        .map(|tile| AieTile {
-            ports: vec![tile, n + tile],
-            steps: 1,
-        })
-        .collect();
-    let recipe = AieLinkRecipe::new(AieTargetId::Xdna2, abi.clone(), placed, fifos).unwrap();
-    (abi, recipe)
-}
-
-/// A region linked by the real toolchain and loaded on `device` (one new hardware context), with a buffer of
-/// each binding's own storage.
-struct Loaded {
-    kernel: <XdnaDevice as Device>::Kernel,
-    invocation: AieInvocation,
-    buffers: Vec<(XdnaBuffer, usize, usize)>,
-    reads: usize,
-}
-
-impl Loaded {
-    fn new(device: &mut XdnaDevice, tiles: &[Tile]) -> Self {
-        let (abi, recipe) = region(tiles);
-        let dir = poot_test_util::unique_temp_path("npu-bf16");
-        std::fs::create_dir_all(&*dir).unwrap();
-        let programs: Vec<_> = tiles.iter().map(|tile| (&tile.body).into()).collect();
-        let compiled = compile_aie(
-            &programs,
-            &recipe,
-            &Toolchain::from_env(),
-            &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
-            std::num::NonZeroU64::new(1 << 26).unwrap(),
-        )
-        .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the region: {e}"));
-        let words = u32::try_from(compiled.artifact.instructions().len() / 4).unwrap();
-        let invocation = AieInvocation::new(
-            AieTargetId::Xdna2,
-            std::num::NonZeroU32::new(words).unwrap(),
-        );
-        let kernel = device
-            .load_kernel("bf16", aie_kernel_handle(compiled.artifact))
-            .expect("the kernel loads");
-        let buffers = abi
-            .bindings()
-            .iter()
-            .map(|b| {
-                let elements = usize::try_from(b.elements()).unwrap();
-                let buffer = device
-                    .allocate(BufferRole::Activation, b.storage(), elements)
-                    .expect("allocate");
-                (buffer, elements, elements * b.element().byte_width())
-            })
-            .collect();
-        let reads = tiles.len();
-        Loaded {
-            kernel,
-            invocation,
-            buffers,
-            reads,
-        }
-    }
-
-    /// One run over `inputs` (one per read binding, as stored bytes); the bytes of every written binding.
-    fn run(&self, device: &mut XdnaDevice, inputs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-        assert_eq!(inputs.len(), self.reads);
-        for ((buffer, _, len), bytes) in self.buffers.iter().zip(inputs) {
-            assert_eq!(bytes.len(), *len);
-            write_slice(device, buffer, 0, bytes).unwrap();
-        }
-        let args: Vec<Arg<'_, XdnaDevice>> = self
-            .buffers
-            .iter()
-            .map(|(buffer, elems, _)| Arg {
-                buffer,
-                offset: 0,
-                elems: *elems,
-            })
-            .collect();
-        let mut args = args.into_iter();
-        let all: Vec<_> = args.by_ref().take(self.buffers.len() - 1).collect();
-        let output = args.next().expect("a region writes its last binding");
-        device.begin().unwrap();
-        device
-            .dispatch(DeviceDispatch {
-                kernel: &self.kernel,
-                inputs: &all,
-                output,
-                launch: LaunchKind::Aie(self.invocation),
-                work: 0,
-            })
-            .expect("the dispatch is the kernel's ABI");
-        let recording = device.finish().unwrap();
-        device.begin_step().unwrap();
-        device.replay(&recording).expect("the recording runs");
-        device.synchronize().unwrap();
-        self.buffers[self.reads..]
-            .iter()
-            .map(|(buffer, _, len)| {
-                let mut bytes = vec![0u8; *len];
-                device.read(buffer, &mut bytes).unwrap();
-                bytes
-            })
-            .collect()
-    }
-}
-
 fn halves(bytes: &[u8]) -> Vec<u16> {
     bytes
         .as_chunks::<2>()
@@ -265,8 +104,9 @@ fn halves(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-/// F32 bit patterns whose BF16 rounding tells the modes apart, then a deterministic sweep of every exponent
-/// and sign. A BF16 keeps the top 16 bits, so the low 16 bits decide the rounding: `0x8000` is a tie.
+/// F32 bit patterns whose BF16 rounding tells the modes apart, then a deterministic sample of other patterns,
+/// 2048 cases in all: a sample of the 2^32, not every exponent or sign by construction. A BF16 keeps the top
+/// 16 bits, so the low 16 bits decide the rounding: `0x8000` is a tie.
 fn conversion_cases() -> Vec<u32> {
     let mut cases = vec![
         // Ties, the kept bits even then odd, of both signs: nearest-even goes down, then up.
@@ -300,7 +140,7 @@ fn conversion_cases() -> Vec<u32> {
         0x8000_0001,
         0x007F_FFFF,
     ];
-    // A linear congruential sweep: every bit pattern that is not a NaN.
+    // A linear congruential sample, skipping NaNs.
     let mut state = 0x1663_u32;
     while cases.len() < 2048 {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -311,7 +151,7 @@ fn conversion_cases() -> Vec<u32> {
     cases
 }
 
-/// SC-001: a `Cast F32 -> BF16` over ties, negatives, overflow, subnormals and a sweep of every exponent, run
+/// SC-001: a `Cast F32 -> BF16` over ties, negatives, overflow, subnormals and a sample of other patterns, run
 /// on XDNA2 in a fresh hardware context, equals the CPU oracle (round to nearest, ties to even) bit for bit.
 /// A fresh context's core rounds toward minus infinity until a body says otherwise.
 ///
@@ -345,7 +185,7 @@ fn a_cast_to_bf16_rounds_to_nearest_even_on_the_npu() {
         &mut device,
         &[Tile {
             body: elementwise(n, Ty::F32, Ty::BF16, Some(Ty::BF16)),
-            input: (AieElement::F32, dims.clone()),
+            inputs: vec![(AieElement::F32, dims.clone())],
             out: (AieElement::Bf16, dims),
         }],
     );
@@ -393,7 +233,7 @@ fn bf16_bindings_move_as_stored_on_the_npu() {
     let copy = |n| elementwise(n, Ty::BF16, Ty::BF16, None);
     let tile = |n: usize, dims: Vec<u64>| Tile {
         body: copy(n),
-        input: (AieElement::Bf16, dims.clone()),
+        inputs: vec![(AieElement::Bf16, dims.clone())],
         out: (AieElement::Bf16, dims),
     };
     let tiles = [tile(CHUNK, vec![64, 64]), tile(SMALL, vec![3, 4])];

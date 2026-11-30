@@ -233,8 +233,11 @@ impl Device for FixtureDevice {
     type Recording = ();
     type Error = FixtureError;
 
+    /// A `Host` device, which states the size of the host's memory as a runtime does: far more than these
+    /// models hold, so the rows' device budgets are what bind.
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+            .on_host_of(poot_target::Queried::Known(1 << 40))
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
@@ -852,6 +855,9 @@ fn every_candidates_planned_bytes_equal_a_real_preparation_without_reading_weigh
 /// per-entry read maps leave). The gated delta-net decode is the length-1 scan, whose operands are dense: its q/k/v
 /// slices are planned in the arena where the decode composition read them as views, so `Activation` 937428 ->
 /// 972180, 468868 -> 486244 and 234960 -> 243648.
+/// POOT-1257 splits the sampler history's counts into a prompt channel and a generated channel (the presence and
+/// frequency penalties read generated tokens only): `[sequences, 3, vocabulary]`, so `State` grew by 64, 32 and 16
+/// bytes at four, two and one rows.
 ///
 /// Mutation: size a dense weight from `shape[..1]` in `WeightResidency::upload`'s size-only path; `Weight`
 /// is no longer 5216 and this row goes red.
@@ -870,17 +876,17 @@ fn the_planned_footprints_match_the_numbers_the_full_load_pass_produced() {
         (
             4,
             64,
-            "Activation=972180 Input=156060 Meta=16884 State=12480 Weight=5216",
+            "Activation=972180 Input=156060 Meta=16884 State=12544 Weight=5216",
         ),
         (
             2,
             64,
-            "Activation=486244 Input=102348 Meta=16884 State=6240 Weight=5216",
+            "Activation=486244 Input=102348 Meta=16884 State=6272 Weight=5216",
         ),
         (
             1,
             64,
-            "Activation=243648 Input=75492 Meta=15564 State=3120 Weight=5216",
+            "Activation=243648 Input=75492 Meta=15564 State=3136 Weight=5216",
         ),
     ];
     let domain = candidates(&handle, &args);

@@ -76,6 +76,7 @@ struct Emitter<'a> {
     /// then defines (the body's generator owns its unrolling, [`poot_kernel_ir::Unrolling::Generator`]).
     loops_not_unrolled: bool,
 }
+mod aie_fragments;
 mod core;
 mod memory;
 mod subgroup;
@@ -89,7 +90,9 @@ mod wmma;
 /// means nearest even. The register is not the body's to rely on: it is `floor` on a fresh hardware context
 /// and keeps what the previous body on the core left (measured on XDNA2, POOT-1656). So every body sets it,
 /// whether or not it converts, and none restores it: only poot's bodies run on a poot core. Scalar F32 add
-/// and multiply do not read it, and Peano's integer-float conversions are integer-only library routines.
+/// and multiply do not read it, and Peano's integer-float conversions are integer-only library routines. So
+/// rounding once to nearest even holds for a float source of a BF16 conversion alone: an integer converts
+/// through F32 first, and one above 2^24 rounds twice.
 /// Part of an AIE core object's identity (`poot-npu`).
 pub const AIE_CORE_PROLOGUE: &str = "call void @llvm.aie2p.set.ctrl.reg(i32 1, i32 12)";
 

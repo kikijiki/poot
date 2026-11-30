@@ -12,7 +12,7 @@ The completion and chat endpoints can constrain the output so it is guaranteed w
 
 Four fields, checked in this order:
 
-- `guided_choice: ["yes", "no", "maybe"]`: the output is exactly one of the strings.
+- `guided_choice: ["yes", "no", "maybe"]`: the output is exactly one of the strings, byte for byte, streamed or not. It starts with a space only if the string does. A choice with a byte that no single token of the model spells is a `400`.
 - `guided_regex: "[0-9]{4}-[0-9]{2}-[0-9]{2}"`: the output matches the regex.
 - `guided_grammar: "root ::= ..."`: the output is a sentence of a context-free grammar in GBNF (the llama.cpp grammar syntax). It can be recursive. Rules use `::=`, `|`, `[...]`, `.`, `"..."`, `()` groups and `* + ? {m} {m,} {m,n}`; the entry rule is `root`.
 - `guided_json: <JSON Schema>`: the output is JSON conforming to the schema.
@@ -84,7 +84,7 @@ The constraint applies to the bytes each token adds to the output.
 
 - A word-initial token of a SentencePiece model counts as its leading space plus the word. A pattern that starts with a space, such as `" the [a-z]+"`, constrains the tokens the model emits.
 - The `bytes` of a logprob entry include that space.
-- A whole (non-streamed) reply is decoded as one sequence, which drops the single leading space a SentencePiece model adds to the start of text.
+- A reply keeps that space, streamed or not: a reply whose first token is word-initial starts with a space.
 
 ## Forcing a tool call
 

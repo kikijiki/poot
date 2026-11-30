@@ -31,14 +31,14 @@ pub enum TextError {
         #[source]
         source: tokenizers::Error,
     },
-    /// A `guided_choice` entry did not tokenize.
-    #[error("encode choice {choice:?}: {source}")]
-    EncodeChoice {
-        /// The choice.
+    /// A `guided_choice` entry holds a byte the vocabulary has no token for on its own, so decoding
+    /// could not be sure of finishing it.
+    #[error("guided_choice {choice:?}: no token of this model spells the byte 0x{byte:02x} alone")]
+    ChoiceNotSpellable {
+        /// The choice, cut to its first characters.
         choice: String,
-        /// The library's error.
-        #[source]
-        source: tokenizers::Error,
+        /// The byte no token spells.
+        byte: u8,
     },
     /// The anchored DFA of a guided regex could not be built: the pattern does not parse, or its
     /// automaton passes the size limits.

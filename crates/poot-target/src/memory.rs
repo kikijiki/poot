@@ -4,7 +4,10 @@
 //! residency planner reads it as data to decide which devices share bytes and which need a staging copy.
 //!
 //! Share mechanisms and measured link costs are not implemented yet (POOT-1279, POOT-1280): every device
-//! declares [`ShareMechanisms::NONE`] and a [`Queried::Unknown`] staging cost until they are.
+//! declares [`ShareMechanisms::NONE`] and a [`Queried::Unknown`] staging cost until they are. Every runtime
+//! states the size of the host's memory, which admission holds the `Host` domain against.
+
+use std::num::NonZeroU64;
 
 use crate::Queried;
 
@@ -52,11 +55,9 @@ impl ShareMechanisms {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LinkCost {
     /// Time to start one transfer, in nanoseconds.
-    // dead-pub: awaits POOT-1274: RouteCost::seconds adds it per hop of a staged handoff
     pub latency_ns: u64,
-    /// Sustained transfer rate, in bytes per second.
-    // dead-pub: awaits POOT-1274: RouteCost::seconds divides a hop's bytes by it
-    pub bytes_per_second: u64,
+    /// Sustained transfer rate, in bytes per second. A link that moves nothing has no cost, so it is never zero.
+    pub bytes_per_second: NonZeroU64,
 }
 
 /// A device's memory topology: the domain it allocates from, how it shares memory and what staging costs.
@@ -66,21 +67,33 @@ pub struct MemoryTopology {
     /// Where the device's memory lives.
     pub domain: MemoryDomain,
     /// How the device shares its memory without a copy.
-    // dead-pub: awaits POOT-1274: state_exchange intersects the two devices' export and import mechanisms
     pub share: ShareMechanisms,
     /// What staging a copy through host memory costs; [`Queried::Unknown`] until measured (POOT-1280).
     pub staging: Queried<LinkCost>,
+    /// The size in bytes of the memory of the host the device is attached to, as the host reports it. It is the
+    /// capacity of the one memory every [`MemoryDomain::Host`] device allocates from, and the memory a `Local`
+    /// device's staging buffers live in. It is a size, not a limit on what any one device may allocate: that is
+    /// the device's own memory budget. [`Queried::Unknown`] is never an unlimited memory.
+    pub host_memory_bytes: Queried<u64>,
 }
 
 impl MemoryTopology {
-    /// A device in `domain` that shares no memory and whose staging cost nobody measured: what every runtime
-    /// reports until POOT-1279 and POOT-1280 land.
+    /// A device in `domain` that shares no memory and of whose memory nothing was measured: no staging cost
+    /// and no host memory size. A runtime states what it measured over it.
     pub const fn unmeasured(domain: MemoryDomain) -> Self {
         Self {
             domain,
             share: ShareMechanisms::NONE,
             staging: Queried::Unknown,
+            host_memory_bytes: Queried::Unknown,
         }
+    }
+
+    /// This topology on a host of `bytes` of memory.
+    #[must_use]
+    pub const fn on_host_of(mut self, bytes: Queried<u64>) -> Self {
+        self.host_memory_bytes = bytes;
+        self
     }
 }
 
@@ -94,5 +107,6 @@ mod tests {
         assert_eq!(topology.domain, MemoryDomain::Local);
         assert_eq!(topology.share, ShareMechanisms::NONE);
         assert_eq!(topology.staging, Queried::Unknown);
+        assert_eq!(topology.host_memory_bytes, Queried::Unknown);
     }
 }

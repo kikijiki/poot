@@ -127,7 +127,7 @@ fn poot_models_test_support_reaches_no_executor_parity_or_profile_crate() {
 /// Every file whose code names `compile_staged`, sorted. A file belongs here when it defines the function,
 /// holds the one single-device helper, is the production driver, or places a graph on several stages or devices,
 /// which that helper does not do. A test of a single-device program calls
-/// `poot_graph_plan::test_support::{compile_single, compile_placed, compile_on}` and needs no row.
+/// `poot_graph_plan::test_support::{compile_single, compile_placed, compile_on, compile_homed}` and needs no row.
 const COMPILE_STAGED_CALLERS: &[&str] = &[
     // a two-stage pipeline over two devices
     "crates/poot-executor-parity/src/attention.rs",
@@ -135,6 +135,8 @@ const COMPILE_STAGED_CALLERS: &[&str] = &[
     "crates/poot-executor/tests/buffer_plan_arena.rs",
     "crates/poot-executor/tests/coordinator.rs",
     "crates/poot-executor/tests/staged_pipeline.rs",
+    // a planned residency refused on a pipeline over two devices
+    "crates/poot-graph-plan/src/multi_device/tests/residency.rs",
     // the function and its own rows
     "crates/poot-graph-plan/src/staged.rs",
     "crates/poot-graph-plan/src/staged/devices/tests.rs",

@@ -336,6 +336,7 @@ fn compile(g: &poot_graph_ir::Graph, device: DeviceId, devices: DevicePlacement)
         &Partition {
             experts: ExpertPlacement::AllResident,
             devices,
+            residency: None,
         },
         &OPTIONS,
     )

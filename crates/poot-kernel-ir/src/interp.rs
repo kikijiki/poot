@@ -8,9 +8,10 @@
 //! to every lane's read after it. A lane that returns while another waits at a barrier, or lanes that park at
 //! different barriers, is an error: the interpreter refuses it as a possible deadlock.
 //!
-//! A [`Rvalue::SubgroupShuffleXor`] is a lockstep point of its own: each lane runs to its next shuffle or
-//! barrier, the lanes parked at one shuffle exchange their values within their aligned run of
-//! [`COLLECTIVE_LANES`] `LocalX`, and each then runs on. A run whose lanes park at different shuffles, at a
+//! A collective op is a lockstep point of its own: a [`Rvalue::SubgroupShuffleXor`], or a `Wmma*` statement
+//! over a subgroup-held fragment. Each lane runs to its next collective op or barrier, the lanes of one aligned
+//! run of [`COLLECTIVE_LANES`] `LocalX` parked at one op run it together (a shuffle exchanges their values; a
+//! fragment op's lanes name one tile), and each then runs on. A run whose lanes park at different ops, at a
 //! barrier, or after a return, is [`Fault::DivergentCollective`].
 //!
 //! Semantics, chosen to match what the codegen backends emit:
@@ -23,14 +24,19 @@
 //!   error, so a kernel that relies on uninitialised memory fails here instead of on a device.
 //! - Atomics and compare-exchange are sequentially consistent and return the old value. Workgroups run one at a
 //!   time, so a kernel that waits on another workgroup does not terminate: it hits the step limit.
-//! - Warp-collective `Wmma*` statements are refused by name: their fragment layout is per target, not part of the
+//! - A matrix fragment is its whole logical tile, and `WmmaZero`, `WmmaLoad`, `WmmaMma` and `WmmaStore` are the
+//!   serial matmul over it (see the `fragment` submodule). The statements that expose a fragment's layout, the
+//!   element access and the LDS forms, are refused by name: a layout is per target, not part of the
 //!   backend-neutral IR.
+
+mod fragment;
 
 use poot_tensor::float::{f16_to_f32, f32_to_e4m3fn, round_to_bf16, round_to_f16};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod buffer_access;
 
+use crate::verify::is_collective_op;
 use crate::{
     AtomicOp, BinOp, Body, COLLECTIVE_LANES, Constant, Fp8Format, IndexAxis, Local, MathOp,
     Operand, Place, ProjectionElem, Rvalue, Site, Statement, Terminator, Ty, UnOp, VerifyError,
@@ -90,11 +96,12 @@ impl Scalar {
     }
 }
 
-/// A register value: a scalar, or the lanes of a `Ty::Vec`.
+/// A register value: a scalar, the lanes of a `Ty::Vec`, or the tile of a matrix fragment.
 #[derive(Clone, Debug)]
 enum Value {
     Scalar(Scalar),
     Vector(Vec<Scalar>),
+    Fragment(fragment::Tile),
 }
 
 impl Value {
@@ -102,6 +109,7 @@ impl Value {
         match self {
             Value::Scalar(s) => Ok(s),
             Value::Vector(_) => Err(Fault::IllTyped("expected a scalar, found a vector")),
+            Value::Fragment(_) => Err(Fault::IllTyped("expected a scalar, found a fragment")),
         }
     }
 
@@ -113,6 +121,7 @@ impl Value {
                 .map(f)
                 .collect::<Result<_, _>>()
                 .map(Value::Vector),
+            Value::Fragment(_) => Err(Fault::IllTyped("a lanewise op takes no fragment")),
         }
     }
 
@@ -233,11 +242,12 @@ pub enum Fault {
         /// The f32 operand.
         value: f32,
     },
-    /// The lanes of one aligned run of [`COLLECTIVE_LANES`] `LocalX` did not reach one
-    /// [`Rvalue::SubgroupShuffleXor`] together. Like [`Fault::DivergentBarrier`], [`Body::verify`]'s
-    /// divergence analysis rejects the bodies that produce it, so it fires only if that analysis is unsound
-    /// (or the shuffle names a partner outside the workgroup).
-    #[error("lanes of one subgroup run did not reach the same shuffle together: {0}")]
+    /// The lanes of one aligned run of [`COLLECTIVE_LANES`] `LocalX` did not take part in one collective op
+    /// together. Like [`Fault::DivergentBarrier`], [`Body::verify`]'s divergence analysis rejects the bodies
+    /// whose lanes can split, so those fire only if that analysis is unsound; a shuffle partner outside the
+    /// workgroup, a workgroup too small for a collective and lanes naming different fragment tiles are found
+    /// here alone.
+    #[error("lanes of one subgroup run did not take part in one collective op together: {0}")]
     DivergentCollective(&'static str),
     #[error("kernel trap: a failed Assert or a reached Unreachable terminator ran (code {0})")]
     /// A lane reached a [`Terminator::Trap`] with this code.
@@ -360,20 +370,25 @@ struct Lane {
 enum Stop {
     /// Waiting at a barrier whose successor is this block.
     Barrier(usize),
-    /// Waiting at the shuffle statement `lane.statement` of `lane.block`, contributing `value` and exchanging
-    /// with the lane `LocalX ^ mask`.
-    Shuffle {
-        value: Scalar,
-        mask: u32,
-    },
+    /// Waiting at the collective statement `lane.statement` of `lane.block`.
+    Collective(Pending),
     Return,
+}
+
+/// What a lane parked at a collective statement brings to it.
+#[derive(Clone, Copy)]
+enum Pending {
+    /// A shuffle: the lane contributes `value` and exchanges with the lane `LocalX ^ mask`.
+    Shuffle { value: Scalar, mask: u32 },
+    /// A subgroup-held fragment op, which reads the lane's own registers when the collective runs it.
+    Fragment,
 }
 
 /// What a lane of a workgroup is doing between two rounds.
 enum LaneState {
     Running,
     Barrier(usize),
-    Shuffle { value: Scalar, mask: u32 },
+    Collective(Pending),
     Returned,
 }
 
@@ -385,6 +400,25 @@ enum Cell {
 }
 
 type Located<T> = Result<T, (Site, Fault)>;
+
+/// The site of the statement `lane` is parked at.
+fn statement_site(lane: &Lane) -> Site {
+    Site::Statement {
+        block: crate::BlockId {
+            index: lane.block as u32,
+        },
+        index: lane.statement,
+    }
+}
+
+/// The fault of a collective op lane `id` cannot take part in, at the statement it is parked at.
+fn divergent(id: usize, lane: &Lane, why: &'static str) -> (u32, Site, Fault) {
+    (
+        id as u32,
+        statement_site(lane),
+        Fault::DivergentCollective(why),
+    )
+}
 
 struct Workgroup<'a> {
     body: &'a Body,
@@ -418,7 +452,7 @@ impl Workgroup<'_> {
         }
     }
 
-    /// Run every lane to completion, in lockstep between shuffles and barriers.
+    /// Run every lane to completion, in lockstep between collective ops and barriers.
     fn run(&mut self) -> Result<(), (u32, Site, Fault)> {
         let count = self.lane_count();
         let mut lanes: Vec<Lane> = (0..count).map(|id| self.new_lane(id)).collect();
@@ -433,14 +467,11 @@ impl Workgroup<'_> {
                     .map_err(|(site, f)| (id as u32, site, f))?
                 {
                     Stop::Barrier(target) => LaneState::Barrier(target),
-                    Stop::Shuffle { value, mask } => LaneState::Shuffle { value, mask },
+                    Stop::Collective(pending) => LaneState::Collective(pending),
                     Stop::Return => LaneState::Returned,
                 };
             }
-            if states
-                .iter()
-                .any(|s| matches!(s, LaneState::Shuffle { .. }))
-            {
+            if states.iter().any(|s| matches!(s, LaneState::Collective(_))) {
                 self.exchange(&mut lanes, &mut states)?;
                 continue;
             }
@@ -487,9 +518,10 @@ impl Workgroup<'_> {
         }
     }
 
-    /// Resolve every shuffle some lane waits at: each aligned run of [`COLLECTIVE_LANES`] `LocalX` (within one
-    /// `LocalY`/`LocalZ` row) that has a lane at a shuffle must have all of its lanes at that same shuffle,
-    /// and each lane then takes the value its `LocalX ^ mask` partner contributed and runs on.
+    /// Run every collective op some lane waits at: each aligned run of [`COLLECTIVE_LANES`] `LocalX` (within one
+    /// `LocalY`/`LocalZ` row) that has a lane at one must have all of its lanes at that same statement. A
+    /// shuffle then gives each lane the value its `LocalX ^ mask` partner contributed, a fragment op runs on the
+    /// tile the lanes name together, and each lane runs on.
     fn exchange(
         &mut self,
         lanes: &mut [Lane],
@@ -504,69 +536,32 @@ impl Workgroup<'_> {
         };
         let mut resolved = vec![false; states.len()];
         for first in 0..states.len() {
-            if resolved[first] || !matches!(states[first], LaneState::Shuffle { .. }) {
+            if resolved[first] {
                 continue;
             }
+            let LaneState::Collective(pending) = states[first] else {
+                continue;
+            };
             let at = |lane: &Lane| (lane.block, lane.statement);
-            let site = |lane: &Lane| Site::Statement {
-                block: crate::BlockId {
-                    index: lane.block as u32,
-                },
-                index: lane.statement,
-            };
-            let fault = |id: usize, lane: &Lane, why| {
-                (id as u32, site(lane), Fault::DivergentCollective(why))
-            };
             let run: Vec<usize> = (0..states.len())
                 .filter(|&id| run_of(id) == run_of(first))
                 .collect();
-            let mask = match states[first] {
-                LaneState::Shuffle { mask, .. } => mask,
-                _ => unreachable!("the run was selected at a shuffle"),
-            };
-            let mut contributed = vec![None; COLLECTIVE_LANES as usize];
             for &id in &run {
-                match states[id] {
-                    LaneState::Shuffle { value, mask: m }
-                        if m == mask && at(&lanes[id]) == at(&lanes[first]) =>
-                    {
-                        contributed[(id % wx as usize) % COLLECTIVE_LANES as usize] = Some(value);
-                    }
-                    LaneState::Shuffle { .. } => {
-                        return Err(fault(
-                            id,
-                            &lanes[id],
-                            "the lanes wait at different shuffles",
-                        ));
-                    }
-                    LaneState::Barrier(_) => {
-                        return Err(fault(id, &lanes[id], "a lane waits at a barrier"));
-                    }
-                    LaneState::Returned => {
-                        return Err(fault(id, &lanes[id], "a lane has returned"));
-                    }
+                let why = match states[id] {
+                    LaneState::Collective(_) if at(&lanes[id]) == at(&lanes[first]) => continue,
+                    LaneState::Collective(_) => "the lanes wait at different collective ops",
+                    LaneState::Barrier(_) => "a lane waits at a barrier",
+                    LaneState::Returned => "a lane has returned",
                     LaneState::Running => unreachable!("every running lane has stopped"),
-                }
+                };
+                return Err(divergent(id, &lanes[id], why));
+            }
+            // One statement, so one kind of op, and for a shuffle one mask.
+            match pending {
+                Pending::Shuffle { mask, .. } => self.shuffle_run(lanes, states, &run, mask)?,
+                Pending::Fragment => self.fragment_run(lanes, &run)?,
             }
             for &id in &run {
-                let own = (id % wx as usize) % COLLECTIVE_LANES as usize;
-                let received = contributed
-                    .get(own ^ mask as usize)
-                    .copied()
-                    .flatten()
-                    .ok_or_else(|| {
-                        fault(id, &lanes[id], "the partner lane is outside the workgroup")
-                    })?;
-                let block = &self.body.blocks[lanes[id].block];
-                let Statement::Assign(place, _) = &block.statements[lanes[id].statement] else {
-                    unreachable!("a lane parks only at a shuffle assignment");
-                };
-                let place = place.clone();
-                let here = site(&lanes[id]);
-                let lane = &mut lanes[id];
-                self.cell(lane, &place)
-                    .and_then(|cell| self.store(lane, &cell, Value::Scalar(received)))
-                    .map_err(|f| (id as u32, here, f))?;
                 lanes[id].statement += 1;
                 states[id] = LaneState::Running;
                 resolved[id] = true;
@@ -575,7 +570,82 @@ impl Workgroup<'_> {
         Ok(())
     }
 
-    /// Execute one lane until it parks at a barrier or returns.
+    /// The shuffle `run`'s lanes wait at: each takes the value its `LocalX ^ mask` partner contributed.
+    fn shuffle_run(
+        &mut self,
+        lanes: &mut [Lane],
+        states: &[LaneState],
+        run: &[usize],
+        mask: u32,
+    ) -> Result<(), (u32, Site, Fault)> {
+        let [wx, ..] = self.body.workgroup_size;
+        let own = |id: usize| (id % wx as usize) % COLLECTIVE_LANES as usize;
+        let mut contributed = vec![None; COLLECTIVE_LANES as usize];
+        for &id in run {
+            if let LaneState::Collective(Pending::Shuffle { value, .. }) = states[id] {
+                contributed[own(id)] = Some(value);
+            }
+        }
+        for &id in run {
+            let received = contributed
+                .get(own(id) ^ mask as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| {
+                    divergent(id, &lanes[id], "the partner lane is outside the workgroup")
+                })?;
+            let block = &self.body.blocks[lanes[id].block];
+            let Statement::Assign(place, _) = &block.statements[lanes[id].statement] else {
+                unreachable!("a lane parks at a shuffle only on a shuffle assignment");
+            };
+            let here = statement_site(&lanes[id]);
+            let lane = &mut lanes[id];
+            self.cell(lane, place)
+                .and_then(|cell| self.store(lane, &cell, Value::Scalar(received)))
+                .map_err(|f| (id as u32, here, f))?;
+        }
+        Ok(())
+    }
+
+    /// The subgroup-held fragment op `run`'s lanes wait at. Every lane of the collective takes part, and a load
+    /// or a store names one tile. Each lane holds the same tile of every fragment, so each runs the op on its
+    /// own copy; the stores of one tile write one value.
+    fn fragment_run(
+        &mut self,
+        lanes: &mut [Lane],
+        run: &[usize],
+    ) -> Result<(), (u32, Site, Fault)> {
+        let first = run[0];
+        if run.len() != COLLECTIVE_LANES as usize {
+            return Err(divergent(
+                first,
+                &lanes[first],
+                "the workgroup does not hold the whole collective",
+            ));
+        }
+        let body = self.body;
+        let statement = &body.blocks[lanes[first].block].statements[lanes[first].statement];
+        if let Statement::WmmaLoad { tile, .. } | Statement::WmmaStore { tile, .. } = statement {
+            let mut named = None;
+            for &id in run {
+                let here = statement_site(&lanes[id]);
+                let start = self
+                    .tile_start(&lanes[id], tile)
+                    .map_err(|f| (id as u32, here, f))?;
+                if *named.get_or_insert(start) != start {
+                    return Err(divergent(id, &lanes[id], "the lanes name different tiles"));
+                }
+            }
+        }
+        for &id in run {
+            let here = statement_site(&lanes[id]);
+            self.statement(&mut lanes[id], statement)
+                .map_err(|f| (id as u32, here, f))?;
+        }
+        Ok(())
+    }
+
+    /// Execute one lane until it parks at a barrier or a collective op, or returns.
     fn step_lane(&mut self, lane: &mut Lane) -> Located<Stop> {
         let body = self.body;
         loop {
@@ -592,11 +662,18 @@ impl Workgroup<'_> {
                     block: block_id,
                     index,
                 };
-                if let Statement::Assign(_, Rvalue::SubgroupShuffleXor { value, mask }) = statement
-                {
-                    let value = self.scalar_operand(lane, value).map_err(|f| (site, f))?;
+                if is_collective_op(statement) {
+                    let pending = match statement {
+                        Statement::Assign(_, Rvalue::SubgroupShuffleXor { value, mask }) => {
+                            Pending::Shuffle {
+                                value: self.scalar_operand(lane, value).map_err(|f| (site, f))?,
+                                mask: *mask,
+                            }
+                        }
+                        _ => Pending::Fragment,
+                    };
                     lane.statement = index;
-                    return Ok(Stop::Shuffle { value, mask: *mask });
+                    return Ok(Stop::Collective(pending));
                 }
                 self.statement(lane, statement)
                     .map_err(|fault| (site, fault))?;
@@ -617,7 +694,9 @@ impl Workgroup<'_> {
         let index_of = |local: Local| -> Result<usize, Fault> {
             match &lane.locals[local.index as usize] {
                 Some(Value::Scalar(s)) => s.index(),
-                Some(Value::Vector(_)) => Err(Fault::IllTyped("an index must be a scalar")),
+                Some(Value::Vector(_) | Value::Fragment(_)) => {
+                    Err(Fault::IllTyped("an index must be a scalar"))
+                }
                 None => Err(Fault::Uninitialized {
                     what: "index local",
                     index: local.index as usize,
@@ -747,10 +826,15 @@ impl Workgroup<'_> {
                 target.copy_from_slice(&lanes);
                 Ok(())
             }
-            Statement::WmmaLoad { .. } => Err(Fault::Unsupported("WmmaLoad")),
-            Statement::WmmaMma { .. } => Err(Fault::Unsupported("WmmaMma")),
-            Statement::WmmaStore { .. } => Err(Fault::Unsupported("WmmaStore")),
-            Statement::WmmaZero { .. } => Err(Fault::Unsupported("WmmaZero")),
+            Statement::WmmaLoad {
+                tile, stride, dst, ..
+            } => self.wmma_load(lane, tile, *stride, *dst),
+            Statement::WmmaMma { a, b, c, dst, .. } => self.wmma_mma(lane, [*a, *b, *c], *dst),
+            Statement::WmmaStore {
+                tile, stride, src, ..
+            } => self.wmma_store(lane, tile, *stride, *src),
+            Statement::WmmaZero { dst, .. } => self.wmma_zero(lane, *dst),
+            // These expose a fragment's layout, which is per target.
             Statement::WmmaLoadLds { .. } => Err(Fault::Unsupported("WmmaLoadLds")),
             Statement::WmmaStoreLds { .. } => Err(Fault::Unsupported("WmmaStoreLds")),
             Statement::WmmaElemRead { .. } => Err(Fault::Unsupported("WmmaElemRead")),
@@ -2282,35 +2366,6 @@ mod tests {
         invalid.blocks.clear();
         let err = run(&invalid, [1, 1, 1], &mut []).unwrap_err();
         assert!(matches!(err, InterpError::Invalid(_)), "{err}");
-    }
-
-    #[test]
-    fn wmma_is_refused_by_name() {
-        let mut body = atomic_counter_body(1, AtomicOp::Add);
-        body.locals.push(crate::LocalDecl {
-            ty: Ty::Fragment(crate::FragmentTy::accumulator(
-                crate::WmmaDtype::F16,
-                crate::WmmaShape::M16N16K16,
-            )),
-            mutable: true,
-        });
-        body.blocks[1].statements.push(Statement::WmmaZero {
-            dtype: crate::WmmaDtype::F16,
-            shape: crate::WmmaShape::M16N16K16,
-            dst: l(6),
-        });
-        let mut buffers = [Buffer::from_u32s(&[0]), Buffer::from_u32s(&[0])];
-        let err = run(&body, [1, 1, 1], &mut buffers).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                InterpError::Fault {
-                    fault: Fault::Unsupported("WmmaZero"),
-                    ..
-                }
-            ),
-            "{err}"
-        );
     }
 
     fn shuffle(local: u32, value: u32, mask: u32) -> Statement {

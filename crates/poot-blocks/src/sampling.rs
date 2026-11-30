@@ -96,11 +96,36 @@ impl SampleSpec {
     }
 }
 
-/// The name of the carried per-sequence history state an adjusted head declares: `[pool_rows, 2, vocab]`
-/// F32, channel 0 the token counts (prompt and generated) the penalties read, channel 1 the additive logit
-/// bias. Every entry that declares it shares one buffer, because the executor shares carried state by
-/// name and aval.
+/// The name of the carried per-sequence history state an adjusted head declares: `[pool_rows,
+/// HISTORY_CHANNELS, vocab]` F32, one channel per [`HistoryChannel`]. Every entry that declares it shares
+/// one buffer, because the executor shares carried state by name and aval.
 pub const HISTORY_STATE: &str = "sampler.history";
+
+/// One per-token channel of a sequence's history row, in the row's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryChannel {
+    /// Non-zero for a token of the prompt. The repetition penalty reads it beside the generated counts;
+    /// the presence and frequency penalties do not (OpenAI penalizes generated tokens).
+    Prompt,
+    /// How many times the token was generated.
+    Generated,
+    /// The additive logit bias.
+    Bias,
+}
+
+/// The channels of a history row.
+pub const HISTORY_CHANNELS: usize = 3;
+
+impl HistoryChannel {
+    /// The channel's position in a history row.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Prompt => 0,
+            Self::Generated => 1,
+            Self::Bias => 2,
+        }
+    }
+}
 
 /// The sampler suffix's per-step slot role: the inputs [`sample_head`] declares and the driver binds, told
 /// apart by [`SamplerInput`]. The suffix is the only code that declares them, so the role is defined here
@@ -249,12 +274,13 @@ pub struct SampleHead {
 /// (deval.md section 8.1).
 ///
 /// An adjusted head (`spec.adjust`) first turns the raw logits into the adjusted ones the host sampler
-/// draws from, in the host's order: the bias, the repetition, presence and frequency penalties of the
-/// tokens the history has seen, then the guided-decoding mask when the head has one. A NaN or infinity in the raw row survives
-/// every step (the mask is added, never selected), so the draw's non-finite flag still names it. The
-/// history pool `[pool_rows, 2, V]` supplies the counts and the bias, and the head writes the counts back
-/// with the drawn token added to the rows its write map names. `pool_rows` is required exactly when the
-/// spec adjusts.
+/// draws from, in the host's order: the bias, the repetition penalty of the prompt's and the generated
+/// tokens, the presence and frequency penalties of the generated ones, then the guided-decoding mask when
+/// the head has one. A NaN or infinity in the raw row survives every step (the mask is added, never
+/// selected), so the draw's non-finite flag still names it. The history pool `[pool_rows,
+/// HISTORY_CHANNELS, V]` supplies the counts and the bias, and the head writes it back with the drawn
+/// token added to the generated counts of the rows its write map names. `pool_rows` is required exactly
+/// when the spec adjusts.
 ///
 /// One call declares at most one occurrence of each tag, so a graph with more than one sampler suffix
 /// (none does today) would need distinct tags - out of scope here.
@@ -353,16 +379,17 @@ pub fn sample_head(
 struct Adjusted {
     logits: Traced,
     pool: Traced,
-    counts: Traced,
+    prompt: Traced,
+    generated: Traced,
     bias: Traced,
     write: Traced,
 }
 
 /// The adjusted logits of an adjusted head, in the host sampler's order (`Sampler::adjust`, then the
-/// guided mask): `x = raw + bias`; for a token with a positive count, `x` divided by the repetition
-/// penalty when positive and multiplied when not, then minus the presence penalty, then minus the
-/// frequency penalty times the count; finally plus the mask. A row with neutral inputs (`(1, 0, 0)`, a zero
-/// bias row, a zero mask) is its raw logits exactly.
+/// guided mask): `x = raw + bias`; for a token of the prompt or one generated, `x` divided by the
+/// repetition penalty when positive and multiplied when not; then minus the presence penalty for a
+/// generated token and the frequency penalty times its generated count; finally plus the mask. A row with
+/// neutral inputs (`(1, 0, 0)`, a zero bias row, a zero mask) is its raw logits exactly.
 fn adjust_logits(
     b: &Builder,
     raw: Traced,
@@ -373,7 +400,7 @@ fn adjust_logits(
     let (rows, vocab) = (shape[0], shape[1]);
     let pool = b.state_input(
         HISTORY_STATE,
-        TensorType::new(vec![pool_rows, 2, vocab], DType::F32),
+        TensorType::new(vec![pool_rows, HISTORY_CHANNELS, vocab], DType::F32),
         StateRole::Sampler,
     )?;
     let read = b.slot_named_ranged(
@@ -390,19 +417,24 @@ fn adjust_logits(
         None
     };
 
-    let history = b.gather(pool, 0, read)?; // [rows, 2, vocab]
-    let channel = |index: usize| -> Result<Traced, BuilderError> {
+    let history = b.gather(pool, 0, read)?; // [rows, HISTORY_CHANNELS, vocab]
+    let channel = |channel: HistoryChannel| -> Result<Traced, BuilderError> {
+        let index = channel.index();
         b.reshape(b.slice(history, 1, index, index + 1)?, vec![rows, vocab])
     };
-    let counts = channel(0)?;
-    let bias = channel(1)?;
+    let prompt = channel(HistoryChannel::Prompt)?;
+    let generated = channel(HistoryChannel::Generated)?;
+    let bias = channel(HistoryChannel::Bias)?;
     let column = |index: usize| -> Result<Traced, BuilderError> {
         b.broadcast(b.slice(penalty, 1, index, index + 1)?, vec![rows, vocab])
     };
     let (repetition, presence, frequency) = (column(0)?, column(1)?, column(2)?);
 
     let biased = b.binary(ElementwiseBinOp::Add, raw, bias)?;
-    let seen = b.binary_scalar(ElementwiseBinOp::Ge, counts, Scalar::F32(1.0))?; // 1.0 / 0.0
+    // 1.0 / 0.0: in the prompt or generated, and generated.
+    let occurrences = b.binary(ElementwiseBinOp::Add, prompt, generated)?;
+    let seen = b.binary_scalar(ElementwiseBinOp::Ge, occurrences, Scalar::F32(1.0))?;
+    let produced = b.binary_scalar(ElementwiseBinOp::Ge, generated, Scalar::F32(1.0))?;
     let positive = b.binary_scalar(ElementwiseBinOp::Ge, biased, Scalar::F32(0.0))?;
     let penalized = blend(
         b,
@@ -414,12 +446,12 @@ fn adjust_logits(
     let presented = b.binary(
         ElementwiseBinOp::Sub,
         repeated,
-        b.binary(ElementwiseBinOp::Mul, presence, seen)?,
+        b.binary(ElementwiseBinOp::Mul, presence, produced)?,
     )?;
     let counted = b.binary(
         ElementwiseBinOp::Sub,
         presented,
-        b.binary(ElementwiseBinOp::Mul, frequency, counts)?,
+        b.binary(ElementwiseBinOp::Mul, frequency, generated)?,
     )?;
     let logits = match mask {
         Some(mask) => b.binary(ElementwiseBinOp::Add, counted, mask)?,
@@ -428,26 +460,35 @@ fn adjust_logits(
     Ok(Adjusted {
         logits,
         pool,
-        counts,
+        prompt,
+        generated,
         bias,
         write,
     })
 }
 
 impl Adjusted {
-    /// Add the drawn token (`token_pair[.., 0]`) to the counts of the rows the write map names and carry
-    /// the pool: the bias channel passes through, every other pool row is untouched.
+    /// Add the drawn token (`token_pair[.., 0]`) to the generated counts of the rows the write map names
+    /// and carry the pool: the prompt and bias channels pass through, every other pool row is untouched.
     fn carry(self, b: &Builder, token_pair: Traced) -> Result<(Traced, Traced), BuilderError> {
-        let shape = b.aval(self.counts)?.shape;
+        let shape = b.aval(self.generated)?.shape;
         let (rows, vocab) = (shape[0], shape[1]);
         let token = b.cast(
             b.reshape(b.slice(token_pair, 1, 0, 1)?, vec![rows, 1])?,
             DType::F32,
         )?;
         let hit = one_hot(b, token, vocab)?;
-        let counts = b.binary(ElementwiseBinOp::Add, self.counts, hit)?;
+        let generated = b.binary(ElementwiseBinOp::Add, self.generated, hit)?;
         let as_channel = |value: Traced| b.reshape(value, vec![rows, 1, vocab]);
-        let next = b.concat(1, &[as_channel(counts)?, as_channel(self.bias)?])?;
+        // In `HistoryChannel` order.
+        let next = b.concat(
+            1,
+            &[
+                as_channel(self.prompt)?,
+                as_channel(generated)?,
+                as_channel(self.bias)?,
+            ],
+        )?;
         let updated = b.scatter_update(self.pool, next, self.write)?;
         Ok((self.pool, updated))
     }

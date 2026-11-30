@@ -6,7 +6,7 @@ use poot_kernel_ir::{
 
 use super::{
     AieCoreGap, CodegenTarget, EmitError, EmitRefusal, Emitter, Local, Place, PlaceAccess,
-    ProjectionElem,
+    ProjectionElem, aie_fragments::aie_fragment_llty,
 };
 
 /// The fragment locals of one `dst = a * b + accumulator` matrix multiply.
@@ -24,45 +24,47 @@ impl<'a> Emitter<'a> {
     // any other local at the physical type `fragment_llty` picks (see `emit_entry`); the load/store
     // intrinsics handle the fragment<->lane layout via (ptr, stride). See the llc-22 feasibility probe in
     // specs/025. Card 110 adds AMDGPU WMMA via `llvm.amdgcn.wmma.*` intrinsics; card 530 makes F16 the
-    // dtype every target shares (NVPTX/AMDGCN also keep Bf16 for the production tiled dequant/matmul path;
-    // SPIR-V/RADV has no BF16 coopmat).
+    // dtype every GPU target shares (NVPTX/AMDGCN also keep Bf16 for the production tiled dequant/matmul
+    // path; SPIR-V/RADV has no BF16 coopmat). The AIE core's m4n8k8 lowering is in `aie_fragments`.
 
-    /// Gate a WMMA/coopmat statement on (target, operand dtype) (card 154, extended target-neutral by card
-    /// 530). `F16` lowers on every target implemented today; `Bf16` lowers only on NVPTX/AMDGCN (RADV has no
-    /// `VK_KHR_shader_bfloat16`). Every other combination is a typed "unsupported" error instead of the
-    /// wrong fragment layout or intrinsic.
+    /// The support matrix of the matrix-fragment ops: which (target, operand dtype, tile shape) lower (cards
+    /// 154, 530). Each target lowers the one tile of its matrix unit, since a lowering hard-codes it
+    /// (register counts, intrinsic names, per-lane offset arithmetic): m16n16k16 on the GPU targets, where
+    /// `F16` lowers everywhere and `Bf16` on NVPTX and AMDGCN only (RADV has no
+    /// `VK_KHR_shader_bfloat16`), and the one-core m4n8k8 in `Bf16` on the AIE core. Every other combination
+    /// is a typed refusal before any tool runs, never another unit's fragment layout or intrinsic.
     pub(super) fn wmma_check_target(
         &self,
         dtype: poot_kernel_ir::WmmaDtype,
+        shape: WmmaShape,
     ) -> Result<(), EmitError> {
         use poot_kernel_ir::WmmaDtype;
+        let unit = match self.target {
+            CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::SpirvVulkan => {
+                WmmaShape::M16N16K16
+            }
+            CodegenTarget::AieCore => WmmaShape::M4N8K8,
+        };
+        if shape != unit {
+            return Err(EmitRefusal::WmmaShape {
+                shape,
+                target: self.target,
+            }
+            .into());
+        }
         match (self.target, dtype) {
             (
                 CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::SpirvVulkan,
                 WmmaDtype::F16,
             ) => Ok(()),
-            (CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_), WmmaDtype::Bf16) => Ok(()),
+            (
+                CodegenTarget::Nvptx | CodegenTarget::AmdGcn(_) | CodegenTarget::AieCore,
+                WmmaDtype::Bf16,
+            ) => Ok(()),
             (CodegenTarget::SpirvVulkan, WmmaDtype::Bf16) => {
                 Err(EmitRefusal::Bf16FragmentOnSpirv.into())
             }
-            (CodegenTarget::AieCore, _) => Err(AieCoreGap::MatrixFragments.into()),
-        }
-    }
-
-    /// Gate a WMMA/coopmat statement on `shape` (card 530). Every lowering in this file
-    /// hard-codes m16n16k16 (register counts, intrinsic names, per-lane offset arithmetic); a `WmmaShape`
-    /// this codegen does not implement must be a typed refusal, not a silent m16n16k16 lowering of the
-    /// wrong tile size - the same "no silently wrong fragment layout" contract `wmma_check_target` gives
-    /// `dtype`. Call this before any shape-dependent codegen; when a second shape exists, this is where its
-    /// per-target support matrix goes.
-    pub(super) fn wmma_check_shape(
-        &self,
-        shape: poot_kernel_ir::WmmaShape,
-    ) -> Result<(), EmitError> {
-        if shape == poot_kernel_ir::WmmaShape::M16N16K16 {
-            Ok(())
-        } else {
-            Err(EmitRefusal::WmmaShape { shape }.into())
+            (CodegenTarget::AieCore, WmmaDtype::F16) => Err(AieCoreGap::F16Fragments.into()),
         }
     }
 
@@ -175,9 +177,10 @@ impl<'a> Emitter<'a> {
     ///   return/accept; the accumulator is eight floats.
     /// - SPIR-V's is the opaque `OpTypeCooperativeMatrixKHR` of the fragment's `Use`, held in a `Function`
     ///   variable.
+    /// - The AIE core holds the whole tile: `<m*k x bfloat>` for `A`, `<k*n x bfloat>` for `B` and
+    ///   `<m*n x float>` for the accumulator, each row-major.
     pub(super) fn fragment_llty(&self, fragment: FragmentTy) -> Result<String, EmitError> {
-        self.wmma_check_target(fragment.dtype)?;
-        self.wmma_check_shape(fragment.shape)?;
+        self.wmma_check_target(fragment.dtype, fragment.shape)?;
         let is_acc = fragment.role == FragmentRole::Accumulator;
         match self.target {
             CodegenTarget::AmdGcn(_) => Ok(if is_acc {
@@ -195,7 +198,7 @@ impl<'a> Emitter<'a> {
                 FragmentRole::Matrix(WmmaMat::B) => self.coopmat_ty("half", 1),
                 FragmentRole::Accumulator => self.coopmat_ty("float", 2),
             }),
-            CodegenTarget::AieCore => Err(AieCoreGap::MatrixFragments.into()),
+            CodegenTarget::AieCore => Ok(aie_fragment_llty(fragment)),
         }
     }
 
@@ -482,19 +485,29 @@ impl<'a> Emitter<'a> {
         dst: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        self.wmma_check_target(dtype)?;
-        self.wmma_check_shape(shape)?;
+        self.wmma_check_target(dtype, shape)?;
         self.check_wmma_load_dtype(tile, dtype)?;
-        if self.target == CodegenTarget::SpirvVulkan {
-            return self.emit_wmma_load_coopmat(which, tile, stride, dst, w);
+        match self.target {
+            CodegenTarget::SpirvVulkan => self.emit_wmma_load_coopmat(which, tile, stride, dst, w),
+            CodegenTarget::AmdGcn(_) => {
+                self.require_amd_wmma()?;
+                self.emit_wmma_load_amdgcn(which, tile, stride, dst, w)
+            }
+            CodegenTarget::Nvptx => {
+                let (ptr, _, addr) = self.element_ptr(tile, w)?;
+                let gptr = self.wmma_generic_ptr(&ptr, addr, w);
+                self.emit_wmma_load_from_nvptx(
+                    which,
+                    dtype,
+                    FragmentMajor::Row,
+                    &gptr,
+                    stride,
+                    dst,
+                    w,
+                )
+            }
+            CodegenTarget::AieCore => self.emit_wmma_load_aie(tile, stride, dst, w),
         }
-        if self.amd_arch().is_some() {
-            self.require_amd_wmma()?;
-            return self.emit_wmma_load_amdgcn(which, tile, stride, dst, w);
-        }
-        let (ptr, _, addr) = self.element_ptr(tile, w)?;
-        let gptr = self.wmma_generic_ptr(&ptr, addr, w);
-        self.emit_wmma_load_from_nvptx(which, dtype, FragmentMajor::Row, &gptr, stride, dst, w)
     }
 
     /// The element pointer of workgroup-local array `array` at index `base`, and the array's element LLVM type.
@@ -538,8 +551,10 @@ impl<'a> Emitter<'a> {
         dst: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        self.wmma_check_target(dtype)?;
-        self.wmma_check_shape(shape)?;
+        self.wmma_check_target(dtype, shape)?;
+        if self.target == CodegenTarget::AieCore {
+            return Err(AieCoreGap::WorkgroupMemory.into());
+        }
         self.check_wmma_load_lds_dtype(array, role, dtype)?;
         if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_load_lds_coopmat(role, array, base, major, stride, dst, w);
@@ -895,16 +910,16 @@ impl<'a> Emitter<'a> {
         operands: MmaOperands,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        self.wmma_check_target(dtype)?;
-        self.wmma_check_shape(shape)?;
-        if self.target == CodegenTarget::SpirvVulkan {
-            return self.emit_wmma_mma_coopmat(operands, w);
+        self.wmma_check_target(dtype, shape)?;
+        match self.target {
+            CodegenTarget::SpirvVulkan => self.emit_wmma_mma_coopmat(operands, w),
+            CodegenTarget::AmdGcn(_) => {
+                self.require_amd_wmma()?;
+                self.emit_wmma_mma_amdgcn(dtype, operands, w)
+            }
+            CodegenTarget::Nvptx => self.emit_wmma_mma_nvptx(dtype, operands, w),
+            CodegenTarget::AieCore => self.emit_wmma_mma_aie(operands, w),
         }
-        if self.amd_arch().is_some() {
-            self.require_amd_wmma()?;
-            return self.emit_wmma_mma_amdgcn(dtype, operands, w);
-        }
-        self.emit_wmma_mma_nvptx(dtype, operands, w)
     }
 
     /// NVPTX WMMA MMA: `dtype` inputs / f32 accumulate, row-major. Loads `a`/`b`/`c` from their allocas,
@@ -1047,16 +1062,16 @@ impl<'a> Emitter<'a> {
         src: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        self.wmma_check_target(dtype)?;
-        self.wmma_check_shape(shape)?;
-        if self.target == CodegenTarget::SpirvVulkan {
-            return self.emit_wmma_store_coopmat(tile, stride, src, w);
+        self.wmma_check_target(dtype, shape)?;
+        match self.target {
+            CodegenTarget::SpirvVulkan => self.emit_wmma_store_coopmat(tile, stride, src, w),
+            CodegenTarget::AmdGcn(_) => {
+                self.require_amd_wmma()?;
+                self.emit_wmma_store_amdgcn(tile, stride, src, w)
+            }
+            CodegenTarget::Nvptx => self.emit_wmma_store_nvptx(tile, stride, src, w),
+            CodegenTarget::AieCore => self.emit_wmma_store_aie(tile, stride, src, w),
         }
-        if self.amd_arch().is_some() {
-            self.require_amd_wmma()?;
-            return self.emit_wmma_store_amdgcn(tile, stride, src, w);
-        }
-        self.emit_wmma_store_nvptx(tile, stride, src, w)
     }
 
     /// NVPTX WMMA store: `store.d.row.stride.f32.p0` intrinsic. Dtype-independent (the D fragment is always
@@ -1178,8 +1193,10 @@ impl<'a> Emitter<'a> {
         src: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        self.wmma_check_target(dtype)?;
-        self.wmma_check_shape(shape)?;
+        self.wmma_check_target(dtype, shape)?;
+        if self.target == CodegenTarget::AieCore {
+            return Err(AieCoreGap::WorkgroupMemory.into());
+        }
         self.check_wmma_lds_accumulator_array(array)?;
         if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_store_lds_coopmat(array, base, major, stride, src, w);
@@ -1210,16 +1227,11 @@ impl<'a> Emitter<'a> {
         dst: Local,
         w: &mut String,
     ) -> Result<(), EmitError> {
-        self.wmma_check_target(dtype)?;
-        self.wmma_check_shape(shape)?;
+        self.wmma_check_target(dtype, shape)?;
         if self.target == CodegenTarget::SpirvVulkan {
             return self.emit_wmma_zero_coopmat(dst, w);
         }
-        let llty = if self.amd_arch().is_some() {
-            "<8 x float>".to_string()
-        } else {
-            Self::NVPTX_ACC_STRUCT_TY.to_string()
-        };
+        let llty = self.local_llty(dst)?;
         self.store_place(&Place::local(dst), "zeroinitializer", &llty, w)
     }
 

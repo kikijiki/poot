@@ -1,8 +1,8 @@
 //! Sampler: temperature/top-k/top-p/min-p/penalties sampling and logprobs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use poot_blocks::sampling::Adjust;
+use poot_blocks::sampling::{Adjust, HISTORY_CHANNELS, HistoryChannel};
 use poot_graph_ir::op::MASKED_LOGIT;
 use poot_graph_ir::op::{SampleRule, gumbel_noise, random_uniform_at};
 use poot_text::Constraint;
@@ -86,8 +86,11 @@ pub struct Sampler {
     /// additive per-token logit bias (OpenAI `logit_bias`): a large negative value forbids a token, a
     /// large positive forces it.
     pub logit_bias: HashMap<u32, f32>,
-    /// observed token counts (prompt + generated so far); the penalties read this history.
-    counts: HashMap<u32, u32>,
+    /// The tokens of the prompt. Only the repetition penalty reads them (HF/CTRL).
+    prompt: HashSet<u32>,
+    /// How many times each token was generated: what the presence and frequency penalties read (OpenAI),
+    /// and the repetition penalty beside `prompt`.
+    generated: HashMap<u32, u32>,
     /// when `Some(n)`, record each chosen token's log-probability plus the `n` highest-probability
     /// alternatives (the OpenAI `logprobs` / `top_logprobs` response fields). None = off.
     top_logprobs: Option<usize>,
@@ -124,7 +127,8 @@ impl Sampler {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             logit_bias: HashMap::new(),
-            counts: HashMap::new(),
+            prompt: HashSet::new(),
+            generated: HashMap::new(),
             top_logprobs: None,
             recorded: Vec::new(),
             constraint: None,
@@ -179,23 +183,25 @@ impl Sampler {
         ]
     }
 
-    /// The row's device-resident history over a `vocab`-token vocabulary: `[counts, bias]`, each `vocab`
-    /// long. The counts are the prompt and the tokens observed so far; the bias is the logit bias. A token
-    /// id past the vocabulary is dropped, as the host adjustment does.
+    /// The row's device-resident history over a `vocab`-token vocabulary: one channel of `vocab` words per
+    /// [`HistoryChannel`], in its order. A token id past the vocabulary is dropped, as the host adjustment
+    /// does.
     pub(crate) fn history_row(&self, vocab: usize) -> Vec<f32> {
-        let mut row = vec![0.0f32; 2 * vocab];
-        for (&token, &count) in &self.counts {
-            if let Some(slot) = row
-                .get_mut(token as usize)
-                .filter(|_| (token as usize) < vocab)
-            {
-                *slot = count as f32;
+        let mut row = vec![0.0f32; HISTORY_CHANNELS * vocab];
+        let mut put = |channel: HistoryChannel, token: u32, value: f32| {
+            let token = token as usize;
+            if token < vocab {
+                row[channel.index() * vocab + token] = value;
             }
+        };
+        for &token in &self.prompt {
+            put(HistoryChannel::Prompt, token, 1.0);
+        }
+        for (&token, &count) in &self.generated {
+            put(HistoryChannel::Generated, token, count as f32);
         }
         for (&token, &bias) in &self.logit_bias {
-            if (token as usize) < vocab {
-                row[vocab + token as usize] = bias;
-            }
+            put(HistoryChannel::Bias, token, bias);
         }
         row
     }
@@ -251,8 +257,9 @@ impl Sampler {
         if z == 0 { 0x9E37_79B9_7F4A_7C15 } else { z }
     }
 
-    /// Set the OpenAI-style penalties (builder style). `repetition` is the HF/CTRL multiplicative penalty
-    /// (1.0 = off); `presence`/`frequency` are the additive OpenAI penalties (0.0 = off).
+    /// Set the penalties (builder style). `repetition` is the HF/CTRL multiplicative penalty over the
+    /// prompt's and the generated tokens (1.0 = off); `presence`/`frequency` are the additive OpenAI
+    /// penalties over the generated tokens only (0.0 = off).
     pub fn with_penalties(mut self, repetition: f32, presence: f32, frequency: f32) -> Self {
         self.repetition_penalty = if repetition > 0.0 { repetition } else { 1.0 };
         self.presence_penalty = presence;
@@ -298,21 +305,20 @@ impl Sampler {
         self
     }
 
-    /// Records a generated token: bumps the penalty history and advances the guided-decoding constraint.
-    /// Called by the decode loops for each emitted token (not prompt context; see `seed_context`).
+    /// Records a generated token: counts it and advances the guided-decoding constraint. Called by the
+    /// decode loops for each emitted token (not prompt context; see `seed_context`).
     pub fn observe(&mut self, token: u32) {
-        *self.counts.entry(token).or_insert(0) += 1;
+        *self.generated.entry(token).or_insert(0) += 1;
         if let Some(c) = self.constraint.as_mut() {
             c.advance(token);
         }
     }
 
-    /// Seed the penalty history with the prompt context before decoding. The prompt does NOT advance the
-    /// guided-decoding constraint (which tracks only generated tokens), so this bumps counts directly.
+    /// Record the prompt's tokens before decoding: the repetition penalty reads them. They are not
+    /// generated tokens, so the presence and frequency penalties and the guided-decoding constraint do
+    /// not see them.
     pub fn seed_context(&mut self, tokens: &[u32]) {
-        for &t in tokens {
-            *self.counts.entry(t).or_insert(0) += 1;
-        }
+        self.prompt.extend(tokens);
     }
 
     /// One step of the sampler's xorshift64 stream, advancing `self.rng` and returning the raw
@@ -351,23 +357,30 @@ impl Sampler {
                 *l += bias;
             }
         }
-        if self.repetition_penalty == 1.0
-            && self.presence_penalty == 0.0
-            && self.frequency_penalty == 0.0
-        {
-            return;
-        }
-        for (&tok, &count) in &self.counts {
-            let Some(l) = logits.get_mut(tok as usize) else {
-                continue;
-            };
-            if self.repetition_penalty != 1.0 {
+        if self.repetition_penalty != 1.0 {
+            // Each token of the prompt or the output once, however often either holds it.
+            let output_only = self
+                .generated
+                .keys()
+                .filter(|token| !self.prompt.contains(token));
+            for &tok in self.prompt.iter().chain(output_only) {
+                let Some(l) = logits.get_mut(tok as usize) else {
+                    continue;
+                };
                 *l = if *l > 0.0 {
                     *l / self.repetition_penalty
                 } else {
                     *l * self.repetition_penalty
                 };
             }
+        }
+        if self.presence_penalty == 0.0 && self.frequency_penalty == 0.0 {
+            return;
+        }
+        for (&tok, &count) in &self.generated {
+            let Some(l) = logits.get_mut(tok as usize) else {
+                continue;
+            };
             *l -= self.presence_penalty;
             *l -= self.frequency_penalty * count as f32;
         }
@@ -620,6 +633,7 @@ mod sampler_tests {
     use poot_graph_ir::op::SampleRule;
 
     use super::argmax;
+    use super::test_only::id_choices;
     use super::{Constraint, Sampler, SamplerFault};
 
     /// `result` is the NaN fault at `index`.
@@ -703,8 +717,7 @@ mod sampler_tests {
     #[test]
     fn a_nan_under_a_constraint_mask_or_penalty_is_still_a_sampler_fault() {
         let logits = [0.1, 3.0, 0.5, f32::NAN];
-        let mut constrained =
-            Sampler::greedy().with_constraint(Constraint::choices(vec![vec![1u32]], 2));
+        let mut constrained = Sampler::greedy().with_constraint(id_choices(&[vec![1]], 4, 2));
         assert_nan_at(constrained.pick(&logits), 3);
         let mut penalized = Sampler::greedy().with_penalties(1.0, 0.5, 0.0);
         assert_nan_at(penalized.pick(&logits), 3);
@@ -897,24 +910,26 @@ mod sampler_tests {
             "a bias reshapes the argmax: the adjusted head applies it"
         );
         assert_eq!(
-            ask(&Sampler::greedy().with_constraint(Constraint::choices(vec![vec![1u32]], 2))),
+            ask(&Sampler::greedy().with_constraint(id_choices(&[vec![1]], 4, 2))),
             (SampleRule::Greedy, Adjust::Guided, None),
             "a guided row masks the logits on the device"
         );
     }
 
-    /// The device history row is the host sampler's own: the counts it observed (the prompt and the
-    /// committed tokens) and its logit bias, over the vocabulary, dropping an id past it.
+    /// The device history row is the host sampler's own: the tokens of its prompt, the counts of the
+    /// committed tokens and its logit bias, a channel each over the vocabulary, dropping an id past it.
     #[test]
-    fn the_history_row_is_the_counts_and_the_bias() {
+    fn the_history_row_is_the_prompt_the_generated_counts_and_the_bias() {
         let mut s = Sampler::greedy().with_logit_bias(HashMap::from([(1u32, 0.5f32), (9, 2.0)]));
         s.seed_context(&[3, 3, 7]);
         s.observe(3);
+        s.observe(3);
         s.observe(9);
         let row = s.history_row(8);
-        assert_eq!(row.len(), 16);
-        assert_eq!(&row[..8], &[0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(&row[8..], &[0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(row.len(), 24);
+        assert_eq!(&row[..8], &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(&row[8..16], &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&row[16..], &[0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     /// `top_p = 0.0` must mean "the minimal nucleus" (top-1), not "disabled": `pick_from`'s `top_p < 1.0`
@@ -980,7 +995,7 @@ mod sampler_tests {
         // would pick a disallowed token: a constrained row MUST force the host readback path.
         assert!(
             !Sampler::greedy()
-                .with_constraint(Constraint::choices(vec![vec![1u32]], 2))
+                .with_constraint(id_choices(&[vec![1]], 4, 2))
                 .is_greedy()
         );
     }
@@ -1026,19 +1041,37 @@ mod sampler_tests {
             "-presence(0.5) - frequency(0.1)*3 = -0.8"
         );
         assert_eq!(l[1], 10.0, "unseen token unchanged");
+    }
 
-        // Prompt tokens seeded via `seed_context` are penalized by presence/frequency (llama.cpp-style
-        // penalty over prompt+generated). This diverges from vLLM/OpenAI (output-only) intentionally; pinned
-        // so it cannot change silently.
-        let mut s = Sampler::greedy().with_penalties(1.0, 1.0, 0.0);
-        s.seed_context(&[0]); // token 0 appears ONLY in the prompt
-        let mut l = vec![5.0f32, 5.0];
-        s.adjust(&mut l);
-        assert!(
-            (l[0] - 4.0).abs() < 1e-6,
-            "prompt-only token is presence-penalized (llama.cpp semantics)"
+    /// POOT-1257 SC-002: the presence and frequency penalties read the generated tokens only (OpenAI and
+    /// vLLM), the repetition penalty the prompt and the generated tokens (HF). A prompt token repeated
+    /// three times is no occurrence to the first two and is seen once by the third.
+    /// Mutation: count prompt tokens (`seed_context` bumps `generated` as `observe` does).
+    #[test]
+    fn presence_and_frequency_ignore_prompt_tokens() {
+        let adjusted = |mut s: Sampler| {
+            s.seed_context(&[0, 0, 0, 1]);
+            s.observe(1);
+            s.observe(2);
+            let mut l = vec![5.0f32; 4];
+            s.adjust(&mut l);
+            l
+        };
+        assert_eq!(
+            adjusted(Sampler::greedy().with_penalties(1.0, 1.0, 0.0)),
+            [5.0, 4.0, 4.0, 5.0],
+            "presence: token 0 is in the prompt only; 1 and 2 were generated"
         );
-        assert_eq!(l[1], 5.0);
+        assert_eq!(
+            adjusted(Sampler::greedy().with_penalties(1.0, 0.0, 1.0)),
+            [5.0, 4.0, 4.0, 5.0],
+            "frequency: token 1 was generated once, however often the prompt holds it"
+        );
+        assert_eq!(
+            adjusted(Sampler::greedy().with_penalties(2.0, 0.0, 0.0)),
+            [2.5, 2.5, 2.5, 5.0],
+            "repetition: every token of the prompt or the output, once"
+        );
     }
 
     #[test]
@@ -1081,9 +1114,8 @@ mod sampler_tests {
 
     #[test]
     fn constraint_allowed_next_prefix_and_completion() {
-        use super::Constraint;
         // two choices sharing a first token: [1,2,3] and [1,4]. The constraint is stateful (advance()).
-        let mut c = Constraint::choices(vec![vec![1, 2, 3], vec![1, 4]], 0);
+        let mut c = id_choices(&[vec![1, 2, 3], vec![1, 4]], 5, 0);
         let (a, eos) = c.allowed_next();
         assert_eq!(a, std::collections::HashSet::from([1]));
         assert!(!eos);
@@ -1095,7 +1127,7 @@ mod sampler_tests {
         let (a, eos) = c.allowed_next();
         assert!(a.is_empty() && eos, "complete choice -> EOS allowed");
         // a prefix that is also a full choice: [1] complete AND [1,2] continues.
-        let mut c2 = Constraint::choices(vec![vec![1], vec![1, 2]], 0);
+        let mut c2 = id_choices(&[vec![1], vec![1, 2]], 3, 0);
         c2.advance(1);
         let (a, eos) = c2.allowed_next();
         assert_eq!(a, std::collections::HashSet::from([2]));
@@ -1157,9 +1189,8 @@ mod sampler_tests {
 
     #[test]
     fn constraint_masks_sampling_to_choice_tokens() {
-        use super::Constraint;
         // choice = tokens [1, 3], eos id 0. Logits favor token 2 (argmax), but the constraint forces 1 then 3.
-        let c = Constraint::choices(vec![vec![1, 3]], 0);
+        let c = id_choices(&[vec![1, 3]], 4, 0);
         let mut s = Sampler::greedy().with_constraint(c);
         assert!(
             !s.is_greedy(),
@@ -1732,7 +1763,8 @@ mod sampler_tests {
         let logits: Vec<f32> = (0..200u32)
             .map(|i| ((i * 37) % 200) as f32 * 0.07)
             .collect();
-        let constraint = Constraint::choices(allowed.iter().map(|&id| vec![id]).collect(), 199);
+        let choices: Vec<Vec<u32>> = allowed.iter().map(|&id| vec![id]).collect();
+        let constraint = super::test_only::id_choices(&choices, 200, 199);
         (logits, allowed, constraint)
     }
 
@@ -1790,10 +1822,28 @@ mod sampler_tests {
 pub(crate) mod test_only {
     use super::*;
 
+    /// A choice constraint over token ids: token `id` of the `vocab` adds the four bytes of its id, so
+    /// each of `sequences` is a choice that exactly those ids spell.
+    pub(crate) fn id_choices(sequences: &[Vec<u32>], vocab: u32, eos: u32) -> Constraint {
+        let bytes = (0..vocab).map(|id| id.to_be_bytes().to_vec()).collect();
+        Constraint::choices(
+            sequences
+                .iter()
+                .map(|ids| ids.iter().flat_map(|id| id.to_be_bytes()).collect()),
+            std::sync::Arc::new(bytes),
+            eos,
+        )
+    }
+
     impl Sampler {
-        /// How many times `token` is in the penalty history (prompt context and observed tokens).
-        pub(crate) fn seen(&self, token: u32) -> u32 {
-            self.counts.get(&token).copied().unwrap_or(0)
+        /// Whether the penalty history holds `token` as a prompt token.
+        pub(crate) fn in_prompt(&self, token: u32) -> bool {
+            self.prompt.contains(&token)
+        }
+
+        /// How many times `token` is in the penalty history as a generated token.
+        pub(crate) fn generated_count(&self, token: u32) -> u32 {
+            self.generated.get(&token).copied().unwrap_or(0)
         }
     }
 }

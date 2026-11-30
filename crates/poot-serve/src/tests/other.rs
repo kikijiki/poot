@@ -51,11 +51,7 @@ fn error_body_is_openai_shaped() {
 
 #[test]
 fn chat_max_completion_tokens_supersedes_max_tokens() {
-    let eff = |body: &str| {
-        serde_json::from_str::<ChatReq>(body)
-            .unwrap()
-            .effective_max_tokens()
-    };
+    let eff = |body: &str| request_of::<ChatReq>(body).effective_max_tokens();
     // OpenAI precedence: max_completion_tokens wins when both are sent.
     assert_eq!(
         eff(r#"{"messages":[],"max_tokens":10,"max_completion_tokens":99}"#),
@@ -70,11 +66,7 @@ fn chat_max_completion_tokens_supersedes_max_tokens() {
 
 #[test]
 fn effective_max_tokens_is_clamped() {
-    let eff = |body: &str| {
-        serde_json::from_str::<ChatReq>(body)
-            .unwrap()
-            .effective_max_tokens()
-    };
+    let eff = |body: &str| request_of::<ChatReq>(body).effective_max_tokens();
     // A normal small value passes through untouched.
     assert_eq!(eff(r#"{"messages":[],"max_tokens":128}"#), 128);
     // An absurd value is clamped to the cap, not passed through to size a KV allocation.
@@ -103,11 +95,8 @@ fn effective_max_tokens_is_clamped() {
 #[test]
 fn completions_effective_max_tokens_is_clamped() {
     let eff = |max_tokens: &str| {
-        serde_json::from_str::<CompletionReq>(&format!(
-            r#"{{"prompt":"a","max_tokens":{max_tokens}}}"#
-        ))
-        .unwrap()
-        .effective_max_tokens()
+        request_of::<CompletionReq>(format!(r#"{{"prompt":"a","max_tokens":{max_tokens}}}"#))
+            .effective_max_tokens()
     };
     // A normal small value passes through untouched.
     assert_eq!(eff("128"), 128);
@@ -116,7 +105,7 @@ fn completions_effective_max_tokens_is_clamped() {
     // usize::MAX would overflow the engine's `prompt_len + max_new + 1` arithmetic.
     assert_eq!(eff(&usize::MAX.to_string()), MAX_NEW_TOKENS_CAP);
     // The default (no `max_tokens`) is below the cap and survives.
-    let default: CompletionReq = serde_json::from_str(r#"{"prompt":"a"}"#).unwrap();
+    let default: CompletionReq = request_of(r#"{"prompt":"a"}"#);
     assert_eq!(default.effective_max_tokens(), default_max());
 }
 
@@ -136,7 +125,7 @@ fn completions_handlers_submit_bounded_max_new() {
         for (max_tokens, want) in &cases {
             let body =
                 format!(r#"{{"prompt":"a","max_tokens":{max_tokens},"stream":{streaming}}}"#);
-            let req: CompletionReq = serde_json::from_str(&body).unwrap();
+            let req: CompletionReq = request_of(&body);
             let (served, engine_rx) = served_over(Arc::clone(&runner), 1);
             let metrics = test_metrics("completions-bound");
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -284,7 +273,7 @@ fn deeply_nested_guided_json_is_rejected_at_the_door() {
     let deep = format!("{}{}", "[".repeat(400), "]".repeat(400));
     let body = format!(r#"{{"prompt":"x","guided_json":{deep}}}"#);
     assert!(
-        serde_json::from_str::<CompletionReq>(&body).is_err(),
+        parse_request::<CompletionReq>(&body).is_err(),
         "a 400-deep guided_json must be rejected during request deserialization"
     );
 }
@@ -343,21 +332,13 @@ fn clamp_logprobs_boundaries() {
 #[test]
 fn a_constraint_that_does_not_compile_is_a_400_and_a_server_text_failure_a_500() {
     let model = tiny_model();
-    let refused = apply_guided(
-        Sampler::greedy(),
-        model.text(),
-        GuidedFields {
-            guided_choice: &None,
-            guided_regex: &None,
-            guided_grammar: &Some("root ::= (".to_string()),
-            guided_json: &None,
-            response_format: &None,
-            tools: &None,
-            tool_choice: &None,
-        },
-    )
-    .map(drop)
-    .expect_err("the grammar does not parse");
+    let unparsed = Constraints {
+        guided_grammar: Some("root ::= (".to_string()),
+        ..Constraints::default()
+    };
+    let refused = apply_guided(Sampler::greedy(), model.text(), &unparsed, None)
+        .map(drop)
+        .expect_err("the grammar does not parse");
     assert_eq!(refused.kind, RefusalKind::InvalidRequest);
     assert!(refused.reason.contains("guided_grammar"), "{refused}");
     assert_eq!(
@@ -374,7 +355,7 @@ fn a_constraint_that_does_not_compile_is_a_400_and_a_server_text_failure_a_500()
 
 /// A SentencePiece vocabulary with `add_space_prefix`: the word-initial piece `\u{2581}the` decodes to
 /// `the` alone (the isolated decode strips its space), but its logprob `bytes` are the vocabulary's.
-/// Mutation: decode the token id alone in `logprobs_json`; the first byte is 0x74, not 0x20.
+/// Mutation: decode the token id alone in `chat_logprobs_json`; the first byte is 0x74, not 0x20.
 #[test]
 fn logprob_bytes_of_a_word_initial_spm_token_start_with_a_space() {
     let tokens: Vec<String> = ["<unk>", "<s>", "</s>", "\u{2581}the", "a"]
@@ -398,7 +379,7 @@ fn logprob_bytes_of_a_word_initial_spm_token_start_with_a_space() {
         logprob: -0.5,
         top: vec![(4, -1.0)],
     }];
-    let json = crate::api::logprobs_json(&codec, &records, 1);
+    let json = crate::api::chat_logprobs_json(&codec, &records, 1);
     let entry = &json["content"][0];
     assert_eq!(
         entry["bytes"],
@@ -410,10 +391,9 @@ fn logprob_bytes_of_a_word_initial_spm_token_start_with_a_space() {
 }
 
 fn chat_req_with_part(part: &str) -> ChatReq {
-    serde_json::from_str(&format!(
+    request_of(format!(
         r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"describe"}},{part}]}}]}}"#
     ))
-    .expect("chat request with a content part parses")
 }
 
 /// Card 573: a request part whose modality the driver has no input for is refused with a typed error
@@ -462,10 +442,9 @@ fn a_driver_with_only_token_inputs_refuses_an_image_audio_video_or_unknown_part_
 
 #[test]
 fn a_text_only_part_array_is_accepted() {
-    let req: ChatReq = serde_json::from_str(
+    let req: ChatReq = request_of(
         r#"{"messages":[{"role":"user","content":[{"type":"text","text":"describe"}]}]}"#,
-    )
-    .expect("text part array parses");
+    );
     reject_unsupported_modality(false, &req).expect("text parts are accepted");
 }
 

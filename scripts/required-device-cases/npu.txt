@@ -13,6 +13,7 @@
 # The XDNA device reports the Host memory domain and keys with a Host GPU (POOT-1273).
 # Every row reduction and norm is run against its contract, and a gather returns its rows bit for bit (POOT-1174).
 # A core rounds a cast to BF16 to nearest even from a fresh context, and BF16 bindings move as stored (POOT-1663).
+# A bf16 matrix fragment tile program compiles to vmac.f and equals the oracle bit for bit on integer data (POOT-1664).
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu
 poot-npu::aie_bf16	bf16_bindings_move_as_stored_on_the_npu
 poot-npu::aie_contraction	a_contraction_longer_than_a_run_may_be_is_refused_or_split_further
@@ -21,6 +22,7 @@ poot-npu::aie_contraction	a_contraction_with_long_shim_transfers_meets_the_same_
 poot-npu::aie_contraction	a_contraction_within_one_tile_runs_on_one_core_and_meets_its_contract
 poot-npu::aie_contraction	a_one_tile_contraction_chains_and_a_tiled_one_is_a_region_of_its_own
 poot-npu::aie_contraction	a_streamed_and_a_multi_tile_contraction_meet_the_same_contract
+poot-npu::aie_fragments	bf16_fragment_tile_programs_equal_the_oracle_on_the_npu
 poot-npu::aie_pointwise	every_pointwise_op_meets_its_numerical_contract_on_the_npu
 poot-npu::aie_pointwise	executables_over_one_graph_and_different_data_each_compute_their_own_on_the_npu
 poot-npu::aie_rows	a_gather_returns_its_rows_bit_for_bit_on_the_npu

@@ -104,9 +104,11 @@ One manifest lists every asset, its source and its destination. A test regenerat
 
 ## Verification
 
-Before codegen, `Body::verify` checks every matrix-fragment operation against its locals' `Ty::Fragment` type. Role (A, B or accumulator), operand dtype and tile shape must match at every producer and consumer, and a mismatch is a typed error with the statement location.
+Before codegen, `Body::verify` checks every matrix-fragment operation against its locals' `Ty::Fragment` type. Role (A, B or accumulator), operand dtype and tile shape must match at every producer and consumer, and a mismatch is a typed error with the statement location. A fragment store writes `f32`.
 
-Matrix operations and the subgroup xor-shuffle are collective over one aligned run of 32 lanes, so the verifier rejects one reachable under a branch that can split a run (`DivergentCollectiveParticipation`). Selecting a whole subgroup, such as warp 0, is accepted. A shuffle mask of 32 or more is a typed error (`ShuffleMaskOutOfRange`), and the CPU interpreter runs the lanes of a run in lockstep at the shuffle, so a body that shuffles is testable without a device. The accumulator is an ordinary variable and carries across a K loop.
+The GPUs' 16x16x16 matrix operations and the subgroup xor-shuffle are collective over one aligned run of 32 lanes, so the verifier rejects one reachable under a branch that can split a run (`DivergentCollectiveParticipation`). Selecting a whole subgroup, such as warp 0, is accepted. The [AIE core's 4x8x8 fragment](./npu.mdx#matrix-fragments) is held by one core with no lanes: its body is one thread, and a body of more is refused. A shuffle mask of 32 or more is a typed error (`ShuffleMaskOutOfRange`). The accumulator is an ordinary variable and carries across a K loop.
+
+The CPU interpreter runs a fragment's zero, load, multiply and store as the serial matmul over the tile, and the lanes of a run in lockstep at a collective op, so a body that uses fragments or shuffles is testable without a device. It refuses the fragment statements that expose a target's layout: element access and the forms that stage a tile in workgroup memory.
 
 Executor tests dispatch the kernels on each device backend and compare against the CPU oracle ([Execution](./execution#verification)); PTX tests run on rented NVIDIA pods.
 

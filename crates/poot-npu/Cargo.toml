@@ -40,6 +40,8 @@ poot-npu = { path = ".", features = ["test-support"] }
 poot-runtime-common = { workspace = true, features = ["test-support"] }
 poot-eval = { workspace = true, features = ["test-support"] }
 poot-codegen = { workspace = true, features = ["test-support"] }
+# The fragment tile fixture and the interpreter's buffers the fragment rows run it with.
+poot-kernel-ir = { workspace = true, features = ["test-support"] }
 poot-executor-parity.workspace = true
 # `Program::kernel_choice`: the rows read the numerical contract the planner attached to the equation.
 poot-graph-plan = { workspace = true, features = ["test-support"] }

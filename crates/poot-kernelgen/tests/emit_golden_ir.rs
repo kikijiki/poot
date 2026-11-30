@@ -705,6 +705,7 @@ fn wmma_dtype_target_mismatch_is_typed_error() {
     let bf16_body = poot_kernel_ir::test_support::wmma_tile_of(
         "wmma_bf16_wrong_target",
         poot_kernel_ir::WmmaDtype::Bf16,
+        poot_kernel_ir::WmmaShape::M16N16K16,
     );
     let err = emit_llvm_ir(&bf16_body, CodegenTarget::SpirvVulkan)
         .expect_err("Bf16 fragments on SpirvVulkan must be a typed error");

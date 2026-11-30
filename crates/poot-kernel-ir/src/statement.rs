@@ -34,8 +34,9 @@ ir_node! {
             /// The `Ty::Vec` value stored.
             value: Operand,
         },
-        /// Warp/subgroup-collective matrix-fragment load (spec 025/154, card 530): one target-neutral op,
-        /// lowered per target by `poot_codegen::emit` (AMDGCN/NVPTX WMMA, SPIR-V cooperative matrix). `dst`
+        /// Matrix-fragment load (spec 025/154, card 530), executed by the fragment's holder
+        /// ([`crate::FragmentHolder`]): one target-neutral op, lowered per target by `poot_codegen::emit`
+        /// (AMDGCN/NVPTX WMMA, SPIR-V cooperative matrix, the AIE2p vector registers). `dst`
         /// is a fragment local declared `Ty::Fragment(FragmentTy::matrix(which, dtype, shape))`; the
         /// verifier rejects any other declaration. `tile` is the address of the tile's first element (a
         /// slice element place); `stride` the row stride in elements.
@@ -142,7 +143,8 @@ ir_node! {
         },
         /// `dst = accumulator element `idx` of this lane` under the declared [`accumulator_map`](crate::accumulator_map): a per-lane
         /// register read, so it is not collective. Only targets that publish the map lower it (AMDGCN gfx11);
-        /// the others refuse it with a typed error.
+        /// the others refuse it with a typed error, and the verifier refuses it on a shape the map does not
+        /// describe (a one-core fragment's registers have no per-lane address).
         WmmaElemRead {
             /// The accumulator fragment read.
             src: Local,

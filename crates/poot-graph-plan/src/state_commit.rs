@@ -8,8 +8,78 @@
 use std::collections::{HashMap, HashSet};
 
 use poot_graph_ir::{Atom, Graph, OpKind, ValueId, ValueTable};
+use poot_target::TargetId;
 
-use crate::{PlanError, value_ids};
+use crate::multi_device::DeviceId;
+use crate::multi_device::residency::StageHomes;
+use crate::predicates::GraphTables;
+use crate::refusal::refusal_at;
+use crate::{Capability, PlanError, value_ids};
+
+/// Check that the planned `graph` stores every carried state it reads and commits in its home's form: the
+/// dtype and shape of the state input, which its next value shares ([`check_state_shapes`]). The buffer
+/// storage follows from them: a state holds no weight bytes, so every target stores it densely in its dtype.
+pub(crate) fn check_state_homes(
+    g: &Graph,
+    target: TargetId,
+    homes: &StageHomes,
+) -> Result<(), PlanError> {
+    for pair in g.state_pairs() {
+        let name = g.meta(pair.input).name().unwrap_or_default();
+        if homes.states.get(name.as_ref()) != Some(g.aval(pair.input)) {
+            return Err(state_storage_refusal(
+                g,
+                pair.input,
+                None,
+                target,
+                &name,
+                homes.device,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `target` cannot store the carried state of input `state` in its home on `device`: the refusal of the
+/// equation at `blocker` where the caller knows which one stands in the way, else of the first equation that
+/// reads the state or computes its next value. A state no equation touches has none to name.
+pub(crate) fn state_storage_refusal(
+    g: &Graph,
+    state: ValueId,
+    blocker: Option<usize>,
+    target: TargetId,
+    name: &str,
+    device: DeviceId,
+) -> PlanError {
+    let next = g
+        .state()
+        .find(|&(input, _)| input == state)
+        .map(|pair| pair.1);
+    let reads = |eqn: &&poot_graph_ir::Eqn| {
+        eqn.inputs
+            .iter()
+            .any(|operand| matches!(operand, Atom::Value(value) if *value == state))
+    };
+    let eqn = blocker
+        .map(|index| &g.eqns()[index])
+        .or_else(|| g.eqns().iter().find(reads))
+        .or_else(|| g.eqns().iter().find(|eqn| Some(eqn.out) == next));
+    match eqn {
+        Some(eqn) => refusal_at(
+            GraphTables::from(g),
+            eqn,
+            target,
+            Capability::StateStorage {
+                state: name.to_string(),
+                device,
+            },
+        ),
+        None => PlanError::UntouchedStateStorage {
+            state: name.to_string(),
+            device,
+        },
+    }
+}
 
 /// One explicit state assignment that the backend must commit after graph equations finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

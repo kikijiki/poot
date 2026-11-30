@@ -17,7 +17,7 @@ curl -i http://localhost:8080/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"prompt": "The capital of France is", "max_tokens": 16}'
 # HTTP/1.1 200 OK
-# {"id":"cmpl-poot","object":"text_completion",
+# {"id":"cmpl-9f2c...","object":"text_completion","created":1790000000,"model":"...",
 #  "choices":[{"index":0,"text":" Paris. ...","finish_reason":"length"}],
 #  "usage":{...}}
 ```
@@ -44,11 +44,42 @@ curl -i http://localhost:8080/v1/completions \
 
 A request that is invalid on its face is a `400` before the engine is asked. Errors are OpenAI-shaped: `{"error": {"message", "type", "code"}}`. Over-limit requests get `429` with `Retry-After` when `--rate-limit-rpm` is set.
 
+### Request fields
+
+On the four model routes, a field of the request body or of `stream_options` set to `null` is the same as an absent one. A top-level field the route does not support is a `400` naming it, for example `suffix`, `tools` on `/v1/completions`, or `dimensions` on `/v1/embeddings`; so is an unsupported field of `stream_options`, which takes `include_usage` and the `include_obfuscation` value below. Unknown keys inside a message or a content part are ignored, so a client can send a reply's message back as it came.
+
+A key named twice in one JSON object, at any depth, is a `400`. A value of the wrong type is a `400` naming its field. The errors for an unsupported field, a duplicate key and a wrong type repeat only the start of a long name or value, and name at most 8 unsupported fields.
+
+Two string fields are accepted and change nothing: `model` (the server serves one model, whatever name is asked for) and `user`.
+
+Some fields of OpenAI's API are accepted with one value only, the one that asks for what the server does anyway. Any other value is a `400` naming the field and the accepted value.
+
+| Field | Route | Accepted value | What the server does |
+| --- | --- | --- | --- |
+| `parallel_tool_calls` | chat completions | `true` | Returns every tool call parsed from a reply, streamed or not |
+| `store` | chat completions | `false` | Keeps no completion to read back |
+| `echo` | completions | `false` | Returns the generated text without the prompt |
+| `best_of` | completions | the request's `n` after clamping (`1` by default) | Returns every candidate it generates |
+| `stream_options.include_obfuscation` | completions and chat completions | `false` | Adds no padding field to stream chunks |
+| `return_documents` | rerank | `false` | Returns each result's index and score without the document |
+
+`prompt` is one string; an array of strings or of token ids is a `400`.
+
+### Replies
+
+Every completion and chat reply has its own `id` and a `created` time in Unix seconds. All chunks of a stream carry the same `id`, `created` and `model`.
+
+The text is what the model generated, up to the stop marker: nothing is trimmed, so leading and trailing whitespace stays. A streamed reply's pieces join to exactly the text of the same reply not streamed.
+
+A stream ends with a usage chunk (`usage`, plus a `timing` extension, with empty `choices`) only when the request sets `stream_options: {"include_usage": true}`.
+
+`logprobs` has the chat shape (`content`) on `/v1/chat/completions` and OpenAI's legacy completions shape on `/v1/completions`: `tokens`, `token_logprobs`, `top_logprobs` and `text_offset`.
+
 ### Refused and clamped
 
 A request invalid on its face is a `400` before the engine is asked:
 
-- malformed JSON, a `max_tokens` that is not an integer, an unknown `lora_adapter`;
+- malformed JSON, a duplicate key, a value of the wrong type, an unsupported field or value, an unknown `lora_adapter`;
 - an invalid guided-decoding constraint, or image input the served model cannot take;
 - `n` above the engine's rows, or `logprobs` on a stream;
 - more than 10,000 `logit_bias` entries;
@@ -62,6 +93,8 @@ A request invalid on its face is a `400` before the engine is asked:
 ### Sampling
 
 Sampling runs on the device: temperature, top-k, top-p, min-p, the repetition, presence and frequency penalties, `logit_bias`, a guided-decoding constraint and the top-n `logprobs`. Only token ids (and the logprob values asked for) come back. A request without `seed` draws one from the operating system; a request with a `seed` is reproducible.
+
+`presence_penalty` and `frequency_penalty` count generated tokens only, as in OpenAI's API. `repetition_penalty` also counts the prompt's tokens, as in Hugging Face's.
 
 ### Control tokens
 
@@ -79,7 +112,7 @@ A control token spelled in a message (contents, system prompts, tool definitions
 | This prepared engine cannot serve it (a shape or retention limit) | `503` |
 | A fault of the device or the driver | `500` |
 
-On a stream the `200` is already sent, so the class is the `code` of the closing error event, which carries no finish reason, usage receipt or `[DONE]`.
+On a stream the `200` is already sent, so the class is the `code` of the closing error event, which carries no finish reason, usage chunk or `[DONE]`.
 
 ## Checkpoints
 

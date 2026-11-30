@@ -170,14 +170,16 @@ pub enum EmitRefusal {
          VK_KHR_shader_bfloat16 - config 13 is f16xf16->f32); use F16 operands"
     )]
     Bf16FragmentOnSpirv,
-    /// A matrix tile shape no lowering implements.
+    /// A matrix tile shape the target's matrix unit does not have.
     #[error(
-        "WMMA/cooperative-matrix shape {shape:?} is not implemented (every target's lowering in this \
-         codegen hard-codes m16n16k16); only WmmaShape::M16N16K16 lowers today"
+        "matrix-fragment shape {shape:?} does not lower on {target:?}: the GPU targets lower \
+         WmmaShape::M16N16K16 and the AIE core WmmaShape::M4N8K8"
     )]
     WmmaShape {
         /// The shape asked for.
         shape: WmmaShape,
+        /// The target asked to emit it.
+        target: CodegenTarget,
     },
     /// A fragment load whose dtype is not the element type of what it loads from.
     #[error(
@@ -277,12 +279,16 @@ pub enum AieCoreGap {
     /// A fused multiply-add.
     #[error("MulAdd on AieCore: the fused multiply-add is lowered for the GPU targets only")]
     MulAdd,
-    /// Matrix tensor-core operations and their fragments.
+    /// An f16 matrix fragment.
+    #[error("an f16 matrix fragment on AIE-core: the AIE2p matrix multiply takes bf16 operands")]
+    F16Fragments,
+    /// An operator that computes with a bf16 value.
     #[error(
-        "WMMA/cooperative-matrix tensor-core ops require NVPTX, AMDGPU, or SpirvVulkan (no AIE-core \
-         equivalent)"
+        "an operator on a bf16 value on AIE-core: no numerical contract covers scalar bf16 on the core, \
+         which loads, stores and converts bf16 and multiplies it in a matrix fragment; convert the operand \
+         to f32"
     )]
-    MatrixFragments,
+    Bf16Operator,
 }
 
 /// An access that lowers only some place projections.

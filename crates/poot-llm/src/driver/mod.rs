@@ -1388,6 +1388,20 @@ impl<S: State> Driver<S> {
         }
         Ok(reserved)
     }
+
+    /// The tokens a generation entry may generate: `request` checked as [`Self::check_admission`] checks
+    /// it, `None` when it asks for none. Every entry takes it before it prepares, opens or resumes
+    /// anything, and the one loop ([`Self::decode_sequence`]) runs only on a nonzero budget: it hands the
+    /// prefill's pick to the sink before it can count it. A request of no token therefore compiles and
+    /// runs nothing and leaves a conversation as it was; opening its sequence without prefilling it would
+    /// leave one that [`Driver::resume`] takes for resident.
+    fn token_budget(
+        &self,
+        request: &GenerateRequest,
+    ) -> Result<Option<NonZeroUsize>, InvalidRequest> {
+        self.check_admission(&request.prompt, request.max_new)?;
+        Ok(NonZeroUsize::new(request.max_new))
+    }
 }
 
 impl Driver<Serving> {
@@ -1421,6 +1435,9 @@ impl Driver<Serving> {
         request: GenerateRequest,
         sink: &mut dyn TokenSink,
     ) -> Result<Generation, DriverError> {
+        let Some(budget) = self.token_budget(&request)? else {
+            return Ok(Generation::none_asked());
+        };
         let heads = [EntrySuffix::serving(&request.sampler)];
         let shapes = ServingShapes::turn(self.state.layout(), &heads);
         capacity::log_device_memory(&*self.runtime.executor, "turn start");
@@ -1450,7 +1467,7 @@ impl Driver<Serving> {
             }
         };
         conversation.seq = Some(seq);
-        let generation = self.decode_sequence(seq, request, sink);
+        let generation = self.decode_sequence(seq, request, budget, sink);
         capacity::log_device_memory(&*self.runtime.executor, "turn done");
         match generation {
             Err(error) => {
@@ -1480,23 +1497,11 @@ impl Driver<Serving> {
         inputs: RequestInputs,
         sink: &mut dyn TokenSink,
     ) -> Result<Generation, DriverError> {
-        let GenerateRequest {
-            prompt,
-            max_new,
-            sampler,
-            ..
-        } = &request;
-        let max_new = *max_new;
-        if max_new == 0 {
-            return Ok(Generation {
-                tokens: Vec::new(),
-                finish: FinishReason::MaxTokens,
-                logprobs: Vec::new(),
-                timing: None,
-            });
-        }
-        self.check_admission(prompt, max_new)?;
-        let head = EntrySuffix::serving(sampler);
+        let Some(budget) = self.token_budget(&request)? else {
+            return Ok(Generation::none_asked());
+        };
+        let prompt = &request.prompt;
+        let head = EntrySuffix::serving(&request.sampler);
         let shapes = ServingShapes {
             layout: self.state.layout(),
             rows: &[NonZeroUsize::MIN],
@@ -1513,7 +1518,7 @@ impl Driver<Serving> {
         }
         let admission = self.open(SeqRequest {
             prompt,
-            max_new,
+            max_new: budget.get(),
             adapter: AdapterRef::Base,
             inputs,
         })?;
@@ -1526,7 +1531,7 @@ impl Driver<Serving> {
                 return Err(InvalidRequest::NoRoom { needed_blocks }.into());
             }
         };
-        match self.decode_sequence(seq, request, sink) {
+        match self.decode_sequence(seq, request, budget, sink) {
             Ok(generation) => {
                 self.release(seq, Release::Finished)?;
                 Ok(generation)
@@ -1552,16 +1557,18 @@ impl Driver<Serving> {
         Ok(results.pop().expect("one row in, one result out"))
     }
 
-    /// Run `seq` from its first prefill step to the end of its generation.
+    /// Run `seq` from its first prefill step to the end of its generation, at most `budget` tokens
+    /// ([`Self::token_budget`] of `request`).
     fn decode_sequence(
         &mut self,
         seq: SeqId,
         request: GenerateRequest,
+        budget: NonZeroUsize,
         sink: &mut dyn TokenSink,
     ) -> Result<Generation, DriverError> {
         let GenerateRequest {
             prompt,
-            max_new,
+            max_new: _,
             mut sampler,
             stops,
             ignore_eos,
@@ -1590,7 +1597,7 @@ impl Driver<Serving> {
         let no_eos = BTreeSet::new();
         let mut stop_rule = stops::Stops::new(
             if ignore_eos { &no_eos } else { &config.eos },
-            max_new,
+            budget.get(),
             &stops,
         );
         let mut context = prompt;

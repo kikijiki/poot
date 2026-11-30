@@ -225,19 +225,12 @@ impl std::fmt::Debug for TextCodec {
     }
 }
 
-/// UTF-8-boundary-safe streaming diff: the stable new content of `full` beyond `prev`, holding back an
-/// in-progress multi-byte codepoint. Shared by every `stream_piece`. The `tokenizers` decode is lossy UTF-8,
-/// so a token that only partly completes a codepoint decodes its tail as U+FFFD of a different byte length than the final char, and slicing at
-/// the raw `prev.len()` can land off a char boundary. Trimming any trailing U+FFFD run from both `prev`
-/// and `full` keeps `stable_prev` a byte-prefix of `stable_full`, so the slice is char-boundary-safe.
-pub(crate) fn stream_piece_delta(prev: &str, full: &str) -> String {
-    let stable_prev = prev.trim_end_matches('\u{FFFD}');
-    let stable_full = full.trim_end_matches('\u{FFFD}');
-    stable_full
-        .get(stable_prev.len()..)
-        .unwrap_or("")
-        .to_string()
-}
+/// The most tokens one character is spelled over: a character is at most four UTF-8 bytes and a token
+/// holds at least one. It bounds how far the detokenizer looks back for a whole character.
+const MAX_SPLIT_TOKENS: usize = 4;
+
+/// What a decode ends in when its last character is not complete.
+const REPLACEMENT: char = '\u{FFFD}';
 
 #[cfg(feature = "test-support")]
 impl TextCodec {
@@ -410,18 +403,82 @@ impl TextCodec {
     /// Incremental detokenization for streaming: the text contributed by the last token of `tokens`, with
     /// leading spaces preserved. Per-token `decode(&[t])` loses leading spaces on SentencePiece/Metaspace
     /// tokenizers (an isolated token decodes as the first piece, stripping its space marker). Decoding the
-    /// running sequence and taking the suffix keeps them. One token of left context (the token before
-    /// `gen_start`, if any) anchors the decode so the first generated token keeps its leading space.
-    ///
-    /// UTF-8 boundary safety: see [`stream_piece_delta`]. Trailing U+FFFD runs are stripped from `prev` and
-    /// `full` before diffing, so an in-progress multi-byte codepoint is held back (nothing emitted) until a
-    /// later token completes it, then emitted whole; a replacement char never leaks. Stateless. Call after
-    /// pushing the new token, once per token.
+    /// running sequence behind some of the prompt and taking the suffix keeps them: the left context is the
+    /// fewest tokens before `gen_start` whose text ends in a whole character, so a character the prompt
+    /// spells over several tokens adds nothing to the reply. A character the reply is still spelling is
+    /// held back until a later token completes it, then emitted whole. Stateless. Call after pushing the
+    /// new token, once per token.
     pub fn stream_piece(&self, tokens: &[u32], gen_start: usize) -> Result<String> {
-        let anchor = gen_start.saturating_sub(1); // one left-context token (none if the prompt is empty)
-        let prev = self.decode(&tokens[anchor..tokens.len() - 1])?; // context + all but the new token
-        let full = self.decode(&tokens[anchor..])?; // context + the new token
-        Ok(stream_piece_delta(&prev, &full))
+        self.text_added(tokens, gen_start, tokens.len() - 1)
+    }
+
+    /// The text of the generated tokens `tokens[gen_start..]` whole: byte for byte the pieces
+    /// [`Self::stream_piece`] returned for them, in order. Decoding them alone would not be: it drops the
+    /// leading space of a first SentencePiece token.
+    pub fn generated_text(&self, tokens: &[u32], gen_start: usize) -> Result<String> {
+        self.text_added(tokens, gen_start, gen_start)
+    }
+
+    /// The text `tokens[from..]` add to the generated text before them.
+    fn text_added(&self, tokens: &[u32], gen_start: usize, from: usize) -> Result<String> {
+        let (anchor, context) = self.left_context(tokens, gen_start)?;
+        let window = &tokens[anchor..];
+        let prompt = gen_start - anchor;
+        let before = self.released(&window[..from - anchor], prompt)?;
+        let after = self.released(window, prompt)?;
+        // The reply begins where the context's own text ends. A context that ends mid-character (no
+        // prompt a string encodes to does) is completed by the reply, which then holds that character.
+        let reply = if after.starts_with(&context) {
+            context.len()
+        } else {
+            context.trim_end_matches(REPLACEMENT).len()
+        };
+        Ok(after
+            .get(before.len().max(reply)..)
+            .unwrap_or("")
+            .to_string())
+    }
+
+    /// Where the decode window of a reply starting at `gen_start` begins, and the text of the prompt tokens
+    /// it takes: the fewest, at most [`MAX_SPLIT_TOKENS`], whose text ends in a whole character. When
+    /// none does, the widest: its text then ends in U+FFFD itself.
+    fn left_context(&self, tokens: &[u32], gen_start: usize) -> Result<(usize, String)> {
+        let widest = gen_start.saturating_sub(MAX_SPLIT_TOKENS);
+        for anchor in (widest..gen_start).rev() {
+            let text = self.decode(&tokens[anchor..gen_start])?;
+            if !text.ends_with(REPLACEMENT) {
+                return Ok((anchor, text));
+            }
+        }
+        Ok((widest, self.decode(&tokens[widest..gen_start])?))
+    }
+
+    /// The text of `window` that is settled: its decode, or, when that ends inside a character, the
+    /// longer of the decode without the trailing U+FFFD and the decode of the last prefix that ends in a
+    /// whole character. The second is what a decoder that reads a run of byte tokens strictly needs
+    /// (SentencePiece's byte fallback): there a run that ends mid-character decodes as U+FFFD per byte,
+    /// the characters it had completed included. A prefix keeps the first `prompt` tokens.
+    fn released(&self, window: &[u32], prompt: usize) -> Result<String> {
+        let mut text = self.decode(window)?;
+        if !text.ends_with(REPLACEMENT) {
+            return Ok(text);
+        }
+        text.truncate(text.trim_end_matches(REPLACEMENT).len());
+        let earliest = window
+            .len()
+            .saturating_sub(MAX_SPLIT_TOKENS - 1)
+            .max(prompt);
+        for end in (earliest..window.len()).rev() {
+            let earlier = self.decode(&window[..end])?;
+            if !earlier.ends_with(REPLACEMENT) {
+                return Ok(if earlier.len() > text.len() {
+                    earlier
+                } else {
+                    text
+                });
+            }
+        }
+        Ok(text)
     }
 }
 
@@ -987,64 +1044,6 @@ fn gguf_tokenizer_spm_decoder(g: &GgufVocab) -> Result<Tokenizer> {
     Ok(tok)
 }
 
-/// Unit tests of the shared `stream_piece_delta` diff primitive, the one place the U+FFFD-trim logic
-/// lives (called by `TextCodec::stream_piece`). They call the pure function
-/// directly, simulating `tokenizers`' lossy-UTF-8 decode (`String::from_utf8_lossy`) over a byte buffer growing one byte at a time.
-#[cfg(test)]
-mod stream_piece_delta_tests {
-    use super::stream_piece_delta;
-
-    /// A 4-byte codepoint (U+1F600: F0 9F 98 80) fed one byte at a time must be held back while incomplete
-    /// (each intermediate `full` ends in a U+FFFD of a different byte length than the final char) and then
-    /// emitted whole, exactly once, when the last byte completes it.
-    ///
-    /// Without the U+FFFD trim (`full.get(prev.len()..).unwrap_or("")`) it fails: after byte 1 the raw
-    /// replacement char leaks, and at the final byte `prev.len()` (3) is off the emoji's char boundary, so
-    /// `full.get(3..)` returns `None` and the emoji is dropped.
-    #[test]
-    fn split_codepoint_holds_back_then_emits_whole_char() {
-        let bytes: [u8; 4] = [0xF0, 0x9F, 0x98, 0x80]; // U+1F600
-        let mut buf: Vec<u8> = Vec::new();
-        let mut prev = String::new();
-        let mut emitted = String::new();
-        for &b in &bytes {
-            buf.push(b);
-            let full = String::from_utf8_lossy(&buf).to_string();
-            let delta = stream_piece_delta(&prev, &full);
-            if buf.len() < bytes.len() {
-                assert_eq!(
-                    delta, "",
-                    "an incomplete codepoint must emit nothing prematurely (buf={buf:?})"
-                );
-            }
-            emitted.push_str(&delta);
-            prev = full;
-        }
-        assert_eq!(
-            emitted, "\u{1F600}",
-            "the whole emoji must be emitted exactly once, only once fully formed"
-        );
-    }
-
-    /// Plain ASCII (no codepoint is ever incomplete, so the U+FFFD trim is a no-op) streams every character
-    /// immediately with no holdback.
-    #[test]
-    fn ascii_streams_immediately_no_holdback() {
-        let full_text = "hello world";
-        let mut prev = String::new();
-        let mut emitted = String::new();
-        for ch in full_text.chars() {
-            let mut full = prev.clone();
-            full.push(ch);
-            let delta = stream_piece_delta(&prev, &full);
-            assert_eq!(delta, ch.to_string(), "ascii must never be held back");
-            emitted.push_str(&delta);
-            prev = full;
-        }
-        assert_eq!(emitted, full_text);
-    }
-}
-
 #[cfg(test)]
 mod stream_piece_tests {
     use super::{ChatTemplate, GgufVocab, TextCodec};
@@ -1100,9 +1099,9 @@ mod stream_piece_tests {
 
     /// An emoji's multi-byte UTF-8 encoding split across the last two generated tokens must still stream
     /// out complete: the streamed concatenation equals the non-streaming `decode(&tokens[gen_start..])`
-    /// byte for byte, even though the codepoint is incomplete for intermediate steps. Without the trim,
-    /// `prev`'s trailing U+FFFD (3 bytes) has a different length than the completed char, so the slice
-    /// lands off a char boundary and either drops the char or leaks the raw U+FFFD.
+    /// byte for byte, even though the codepoint is incomplete for intermediate steps. Slicing at the raw
+    /// length of the text before (its trailing U+FFFD is 3 bytes, unlike the completed char) lands off a
+    /// char boundary and either drops the char or leaks the raw U+FFFD.
     #[test]
     fn stream_piece_reassembles_emoji_split_across_tokens() {
         let runner = byte_level_codec();
@@ -1135,6 +1134,122 @@ mod stream_piece_tests {
         );
     }
 
+    /// A SentencePiece codec with byte fallback: token 3 is a word-initial `ok`, token `4 + b` the byte
+    /// `b`. Its decoder reads each run of byte tokens strictly: a run that ends inside a character decodes
+    /// as one U+FFFD per byte, the complete characters before it included.
+    fn byte_fallback_codec() -> TextCodec {
+        let tokens: Vec<String> = ["<unk>", "<s>", "</s>", "\u{2581}ok"]
+            .map(String::from)
+            .into_iter()
+            .chain((0..=255u8).map(|byte| format!("<0x{byte:02X}>")))
+            .collect();
+        let token_types = (0..tokens.len())
+            .map(|id| match id {
+                0 => 2,
+                1 | 2 => 3,
+                3 => 1,
+                _ => 6,
+            })
+            .collect();
+        let vocab = GgufVocab {
+            model: Some("llama".into()),
+            scores: Some(vec![0.0; tokens.len()]),
+            token_types: Some(token_types),
+            tokens: Some(tokens),
+            unknown_token_id: Some(0),
+            ..GgufVocab::default()
+        };
+        TextCodec::from_gguf(&vocab, 2, ChatFormat::ChatML).expect("build the SPM codec")
+    }
+
+    const OK: u32 = 3;
+
+    fn bytes(text: &[u8]) -> Vec<u32> {
+        text.iter().map(|&byte| 4 + u32::from(byte)).collect()
+    }
+
+    /// The reply of `generated` after `prompt`, which must be `want` streamed piece by piece and whole.
+    fn assert_reply(runner: &TextCodec, prompt: &[u32], generated: &[u32], want: &str, case: &str) {
+        let all = [prompt, generated].concat();
+        assert_eq!(
+            simulate_stream(runner, &all, prompt.len()),
+            want,
+            "{case}: the streamed pieces"
+        );
+        assert_eq!(
+            runner.generated_text(&all, prompt.len()).unwrap(),
+            want,
+            "{case}: the whole reply"
+        );
+    }
+
+    /// POOT-1257 F2: a prompt that ends in a character split over several tokens gives the reply no
+    /// character of its own. The one token of left context the function used to take decodes as U+FFFD
+    /// there. Mutations: take one token of left context (`widest = gen_start.saturating_sub(1)` in
+    /// `left_context`), and the reply that extends the prompt's byte run starts with U+FFFD; or let a
+    /// reply start before the context's own text ends (drop `.max(reply)` in `text_added`), and the
+    /// literal U+FFFD of a prompt is replied.
+    #[test]
+    fn a_prompt_that_ends_in_a_split_character_adds_nothing_to_the_reply() {
+        let spm = byte_fallback_codec();
+        let flamingo = bytes("\u{1F9A9}".as_bytes());
+        let prompt = [vec![OK], flamingo.clone()].concat();
+        assert_reply(
+            &spm,
+            &prompt,
+            &[OK, OK],
+            " ok ok",
+            "a 4-token last character",
+        );
+        let accent = bytes("\u{E9}".as_bytes());
+        assert_reply(
+            &spm,
+            &[prompt.clone(), accent.clone()].concat(),
+            &[OK],
+            " ok",
+            "two split characters end the prompt",
+        );
+        assert_reply(
+            &spm,
+            &prompt,
+            &[accent, vec![OK]].concat(),
+            "\u{E9} ok",
+            "the reply begins in byte tokens that extend the prompt's run",
+        );
+        assert_reply(
+            &spm,
+            &[vec![OK], bytes("\u{FFFD}".as_bytes())].concat(),
+            &[OK],
+            " ok",
+            "a prompt that ends in a literal U+FFFD",
+        );
+        let level = byte_level_codec();
+        let prompt: Vec<u32> = "Hi \u{1F9A9}".bytes().map(u32::from).collect();
+        let reply: Vec<u32> = " ok".bytes().map(u32::from).collect();
+        assert_reply(&level, &prompt, &reply, " ok", "byte-level BPE");
+    }
+
+    /// POOT-1257 F2: characters the model spells byte by byte arrive once each, however many follow one
+    /// another, and a reply cut inside a character keeps the complete ones. The pieces already streamed
+    /// are what the text before a piece is, not a decode that ends inside a character. Mutation: take
+    /// `decode(&tokens[anchor..upto])` as it is for the released text (drop the step back in
+    /// `released`); the second flamingo streams twice.
+    #[test]
+    fn consecutive_byte_spelled_characters_are_released_once() {
+        let spm = byte_fallback_codec();
+        let flamingo = bytes("\u{1F9A9}".as_bytes());
+        let two = [flamingo.clone(), flamingo.clone()].concat();
+        assert_reply(&spm, &[OK], &two, "\u{1F9A9}\u{1F9A9}", "two in a row");
+        assert_reply(&spm, &[OK], &two[..6], "\u{1F9A9}", "cut inside the second");
+        assert_reply(
+            &spm,
+            &[OK],
+            &[two.clone(), vec![OK]].concat(),
+            "\u{1F9A9}\u{1F9A9} ok",
+            "a word after them",
+        );
+    }
+
     /// A 3-byte CJK codepoint split across tokens (a different byte count than the 4-byte emoji above).
     #[test]
     fn stream_piece_reassembles_cjk_split_across_tokens() {
@@ -1152,8 +1267,7 @@ mod stream_piece_tests {
         assert_eq!(streamed, generated);
     }
 
-    /// A plain-ASCII generation streams identically to the non-streaming decode; the U+FFFD trim is a
-    /// no-op on ASCII.
+    /// A plain-ASCII generation streams identically to the non-streaming decode: nothing is held back.
     #[test]
     fn stream_piece_ascii_regression() {
         let runner = byte_level_codec();
@@ -1178,15 +1292,26 @@ mod stream_piece_tests {
     /// no GGUF fixture path in `gguf_tokenizer`. Only `tokenizer` matters for `decode`/`stream_piece`; every
     /// other field is an inert default.
     fn metaspace_codec() -> TextCodec {
+        metaspace_codec_over(&[
+            "\u{2581}The",
+            "\u{2581}capital",
+            "\u{2581}of",
+            "\u{2581}France",
+            "\u{2581}is",
+            "\u{2581}Paris",
+        ])
+    }
+
+    /// A Metaspace codec over `<unk>` (id 0) and then `tokens`.
+    fn metaspace_codec_over(tokens: &[&str]) -> TextCodec {
         use tokenizers::Tokenizer;
         use tokenizers::models::wordlevel::WordLevel;
         use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
 
-        let words = ["The", "capital", "of", "France", "is", "Paris"];
         let mut vocab = std::collections::HashMap::new();
         vocab.insert("<unk>".to_string(), 0u32);
-        for (i, w) in words.iter().enumerate() {
-            vocab.insert(format!("\u{2581}{w}"), (i + 1) as u32);
+        for (i, token) in tokens.iter().enumerate() {
+            vocab.insert(token.to_string(), (i + 1) as u32);
         }
         let model = WordLevel::builder()
             .vocab(vocab)
@@ -1213,6 +1338,80 @@ mod stream_piece_tests {
             ChatFormat::ChatML,
             ChatTemplate::default(),
         )
+    }
+
+    /// A Metaspace codec whose words come before their bare spellings: `\u{2581}Paris` is token 6, and the
+    /// pieces and single characters that spell a choice without its space follow.
+    fn spelling_metaspace_codec() -> TextCodec {
+        metaspace_codec_over(&[
+            "\u{2581}The",
+            "\u{2581}capital",
+            "\u{2581}of",
+            "\u{2581}France",
+            "\u{2581}is",
+            "\u{2581}Paris",
+            "\u{2581}yes",
+            "\u{2581}",
+            "Par",
+            "is",
+            "yes",
+            "P",
+            "a",
+            "r",
+            "i",
+            "s",
+            "y",
+            "e",
+        ])
+    }
+
+    /// What a model that always likes the lowest id best replies under `constraint`: the lowest permitted
+    /// token at each step, until the constraint permits none.
+    fn constrained_reply(constraint: &mut crate::Constraint) -> Vec<u32> {
+        let mut reply = Vec::new();
+        loop {
+            let (allowed, complete) = constraint.allowed_next();
+            let Some(next) = allowed.into_iter().min() else {
+                assert!(complete, "a dead end after {reply:?}");
+                return reply;
+            };
+            constraint.advance(next);
+            reply.push(next);
+            assert!(reply.len() <= 64, "the constraint never ends: {reply:?}");
+        }
+    }
+
+    /// POOT-1257 F1: a `guided_choice` reply is exactly one of the choices, streamed and not, on a
+    /// Metaspace codec whose model likes the word-initial token best. Choices are matched against the
+    /// bytes each token adds to the reply, so `\u{2581}Paris`, whose text is ` Paris`, spells no choice
+    /// `Paris`, and does spell ` Paris`. Mutation: match each choice as the bytes of the ids the
+    /// tokenizer encodes it to (the word-initial `\u{2581}Paris`); the reply is ` Paris`.
+    #[test]
+    fn a_guided_choice_reply_is_exactly_one_of_the_choices() {
+        let codec = spelling_metaspace_codec();
+        let prompt: Vec<u32> = vec![1, 2, 3, 4, 5];
+        for (choices, want) in [
+            (vec!["Paris"], "Paris"),
+            (vec!["yes", "Paris"], "Paris"),
+            (vec!["yes"], "yes"),
+            (vec![" Paris"], " Paris"),
+            (vec!["is Paris"], "is Paris"),
+        ] {
+            let choices: Vec<String> = choices.into_iter().map(str::to_string).collect();
+            let mut constraint = codec.build_choice_constraint(&choices).unwrap();
+            let reply = constrained_reply(&mut constraint);
+            let all = [prompt.clone(), reply.clone()].concat();
+            assert_eq!(
+                simulate_stream(&codec, &all, prompt.len()),
+                want,
+                "{choices:?}: streamed, tokens {reply:?}"
+            );
+            assert_eq!(
+                codec.generated_text(&all, prompt.len()).unwrap(),
+                want,
+                "{choices:?}: whole, tokens {reply:?}"
+            );
+        }
     }
 
     /// Leading spaces stay preserved on a SentencePiece/Metaspace tokenizer (the original reason

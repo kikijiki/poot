@@ -12,11 +12,11 @@ fn eos_on_the_third() -> RecordingEngine {
 }
 
 fn completion(body: serde_json::Value) -> CompletionReq {
-    serde_json::from_value(body).expect("a completion request")
+    request_of(body)
 }
 
 fn chat(body: serde_json::Value) -> ChatReq {
-    serde_json::from_value(body).expect("a chat request")
+    request_of(body)
 }
 
 /// What a non-streaming reply reports: its `usage.completion_tokens` and the first choice's finish reason.

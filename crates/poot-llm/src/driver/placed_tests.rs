@@ -692,8 +692,11 @@ impl Device for Interp {
         Some(GroupSupport::collectives(open_interp))
     }
 
+    /// A `Host` device, which states the size of the host's memory as a runtime does: far more than these
+    /// models hold, so the rows' device budgets are what bind.
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+            .on_host_of(poot_target::Queried::Known(1 << 40))
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {

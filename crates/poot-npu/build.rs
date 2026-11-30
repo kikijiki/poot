@@ -2,6 +2,11 @@
 //! `$XILINX_XRT` and the `uuid/uuid.h` that XRT's `xclbin.h` includes is in `$POOT_LIBUUID_INCLUDE` (both
 //! exported by `nix develop .#npu`); without the feature this build script does nothing.
 
+// The shim's source is an input of this build script's own compilation, so cargo judges it by content. Without this,
+// only `rerun-if-changed` covers it, which compares file times: in a target directory that several checkouts share, a
+// checkout whose shim file is older than another's compiled shim linked that other one (POOT-1686).
+const _: &str = include_str!("src/xrt_shim.cpp");
+
 fn main() {
     #[cfg(feature = "xdna")]
     link_xrt();

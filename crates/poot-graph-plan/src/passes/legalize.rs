@@ -16,7 +16,8 @@
 //! actually produced (card 523a: a bare call outside `compile` is a second entry point). A table only a
 //! gather reads is not decided here: `hosted_gather` hosts it whatever its size (POOT-1423), before `compile`.
 //!
-//! Three rewrites, tried in order, before anything still over the limit is refused:
+//! Three rewrites, in order; [`legalize`] is the two splits, which fit constants under the limit or refuse them,
+//! and `compile` follows it with the stored KV extent in the same pass:
 //! - [`split_oversized_matmul_weights`]: an oversized 2D weight splits into row chunks that each fit, each chunk
 //!   computed separately and joined by a `Concat` (Card 453 D1's lm_head precedent, generalized to any matmul -
 //!   restoring the "split" capability card 523a's first landing dropped). The weight is read either as the
@@ -30,12 +31,13 @@
 //!   contiguous cache's head stride camps, the cache stores one position past its logical capacity and each
 //!   attention over it gets a mask column that hides it. Tracers declare the logical capacity only, and a target
 //!   with no channel data keeps every cache exact. `storage_analysis`'s `check_kv_head_strides` refuses a plan that
-//!   still camps without a typed [`KvExemption`].
+//!   still camps without a typed [`KvExemption`]. Under a planned residency (POOT-1274) the extent is the home's,
+//!   on any target that can store it; [`kv_storage`] says which extents each target can.
 
 use std::collections::{HashMap, HashSet};
 
 use poot_target::dram_channels::DramChannels;
-use poot_target::{Backend, DeviceCaps};
+use poot_target::{Backend, DeviceCaps, TargetId};
 
 use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, LayerIndex, Storage, ValueId, ValueMeta};
 use poot_graph_ir::op::OpKind;
@@ -49,7 +51,9 @@ use poot_quant::PackedWeight;
 use poot_tensor::DType;
 
 use super::GraphBudget;
-use crate::{CompileLimits, ExpansionError};
+use crate::multi_device::residency::StageHomes;
+use crate::state_commit::state_storage_refusal;
+use crate::{CompileError, CompileLimits, ExpansionError, PlanError};
 use poot_graph_ir::ValueTable;
 
 /// The stage name an expansion refusal reports.
@@ -94,7 +98,8 @@ impl From<poot_graph_ir::EditError> for LegalizeError {
 /// [`DeviceCaps`], decides whether a constant fits as one device buffer: [`split_oversized_matmul_weights`] (an
 /// oversized 2D weight read by a `DenseContraction`, or through a transpose into a `MatMul`, splits into row
 /// chunks that each fit, joined by a `Concat`) and the expert-stack split. Anything still over the limit after
-/// the rewrites is a typed refusal, before any device allocation (SC-002).
+/// the rewrites is a typed refusal, before any device allocation (SC-002). `compile` runs the stored KV extent
+/// (`pad_kv_extents`) in the same pass, on this function's output.
 #[cfg_attr(
     not(any(test, feature = "test-support")),
     expect(
@@ -111,7 +116,6 @@ pub fn legalize(
     let limit = caps.max_buffer_bytes;
     let g = split_oversized_matmul_weights(g, limit, GraphBudget::of(limits))?;
     let g = split_oversized_expert_stacks(&g, backend, limit, GraphBudget::of(limits))?;
-    let g = pad_kv_extents(&g, caps, GraphBudget::of(limits))?;
     refuse_oversized_constants(&g, limit)?;
     Ok(g)
 }
@@ -781,22 +785,65 @@ pub(crate) enum KvExtent {
     Exempt(KvExemption),
 }
 
-/// One contiguous `[rows, kv_heads, positions, head_dim]` cache state and the equations that carry and read it.
+/// One KV cache state, contiguous `[rows, kv_heads, positions, head_dim]` or a paged pool
+/// `[slots, kv_heads, head_dim]`, and the equations that carry and read it.
 struct KvCache {
     state: ValueId,
+    /// The `positions` and the bytes per position of a contiguous cache's head, and `None` for a paged pool,
+    /// which stores no position axis to extend.
+    positions: Option<(usize, usize)>,
     /// The state input and every value of the write chain (per-row slice, update, join): the values that grow
     /// when the cache stores one position more.
     chain: HashSet<ValueId>,
     /// Indices of the attention equations that read the chain.
     readers: Vec<usize>,
+    /// The first equation that cannot take the extra position, if one stops the cache from storing it.
+    blocker: Option<usize>,
     extent: KvExtent,
+    /// The first cache of the group an attention couples this one to: they store one extent.
+    group: usize,
+    /// Whether every cache of the group can store one position past its declared extent.
+    admitted: bool,
     /// Whether the planner pads this cache: it or a cache it shares an attention with camps and the pad fixes it.
     padded: bool,
 }
 
-/// The bytes of one stored head: `positions * head_dim` elements of the cache's `dtype`.
-fn head_stride_bytes(positions: usize, head_dim: usize, dtype: DType) -> usize {
-    positions * head_dim * dtype.byte_size()
+/// What a stored head stride of `positions` positions of `position_bytes` bytes is on a device with
+/// `channels`: whether it camps, and whether one position more would fix that.
+fn extent_of(channels: DramChannels, positions: usize, position_bytes: usize) -> KvExtent {
+    if !channels.camps(positions * position_bytes) {
+        KvExtent::Clear
+    } else if channels.camps((positions + 1) * position_bytes) {
+        KvExtent::Exempt(KvExemption::WholePeriodRow)
+    } else {
+        KvExtent::Camps
+    }
+}
+
+/// Whether a device with `channels` can store the group of cache `member` with `extra` positions past the
+/// declared extent: the group admits them, and no member then camps in a way the planner would refuse
+/// (`storage_analysis`'s `check_kv_head_strides`, which asks this question of the finished graph). A paged
+/// pool stores its declared form only.
+fn group_stores(
+    caches: &[KvCache],
+    member: usize,
+    extra: usize,
+    channels: Option<DramChannels>,
+) -> bool {
+    let group = caches[member].group;
+    let admitted = caches[member].admitted;
+    (extra == 0 || (extra == 1 && admitted))
+        && caches
+            .iter()
+            .filter(|cache| cache.group == group)
+            .all(|cache| match (channels, cache.positions) {
+                (Some(channels), Some((positions, position_bytes))) => {
+                    !(admitted
+                        && extent_of(channels, positions + extra, position_bytes)
+                            == KvExtent::Camps)
+                }
+                _ => true,
+            })
 }
 
 /// Whether a KV cache stores `dtype`: f32, or a two-byte float a narrow cache stores (POOT-1395).
@@ -820,11 +867,9 @@ fn group_root(group: &[usize], mut i: usize) -> usize {
 /// attention over dense keys whose key and value are both such chains (the attention's mask gains a hidden
 /// column; a block-selecting attention never names the extra position). Caches an attention reads together pad
 /// together, since the key and value extents must agree.
-fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
+fn kv_caches(g: &Graph, channels: Option<DramChannels>) -> Vec<KvCache> {
     let eqns = g.eqns();
     let mut caches: Vec<KvCache> = Vec::new();
-    // Per cache: whether its write chain and readers admit the pad.
-    let mut admits: Vec<bool> = Vec::new();
     for pair in g.state_pairs() {
         let aval = g.aval(pair.input);
         let dtype = aval.dtype;
@@ -834,7 +879,7 @@ fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
             {
                 let mut chain = HashSet::from([pair.input]);
                 let mut readers = Vec::new();
-                let mut admit = true;
+                let mut blocker = None;
                 for (index, eqn) in eqns.iter().enumerate() {
                     let touched: Vec<usize> = eqn
                         .inputs
@@ -865,40 +910,43 @@ fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
                             readers.push(index);
                         }
                         OpKind::SelectedAttention(_) if keys_or_values => readers.push(index),
-                        _ => admit = false,
+                        _ => blocker = blocker.or(Some(index)),
                     }
                 }
-                admit &= chain.contains(&pair.output);
-                let extent = if !channels.camps(head_stride_bytes(positions, head_dim, dtype)) {
-                    KvExtent::Clear
-                } else if channels.camps(head_stride_bytes(positions + 1, head_dim, dtype)) {
-                    KvExtent::Exempt(KvExemption::WholePeriodRow)
-                } else {
-                    KvExtent::Camps
-                };
+                let position_bytes = head_dim * dtype.byte_size();
                 caches.push(KvCache {
                     state: pair.input,
+                    positions: Some((positions, position_bytes)),
+                    admitted: blocker.is_none() && chain.contains(&pair.output),
                     chain,
                     readers,
-                    extent,
+                    blocker,
+                    extent: channels.map_or(KvExtent::Clear, |channels| {
+                        extent_of(channels, positions, position_bytes)
+                    }),
+                    group: 0,
                     padded: false,
                 });
-                admits.push(admit);
             }
             (StateRole::Positional { axis: 0 }, &[_, kv_heads, head_dim]) if is_kv_dtype(dtype) => {
-                let extent = if channels.camps(head_stride_bytes(kv_heads, head_dim, dtype)) {
-                    KvExtent::Exempt(KvExemption::PagedView)
-                } else {
-                    KvExtent::Clear
-                };
+                let camps = channels.is_some_and(|channels| {
+                    channels.camps(kv_heads * head_dim * dtype.byte_size())
+                });
                 caches.push(KvCache {
                     state: pair.input,
+                    positions: None,
                     chain: HashSet::new(),
                     readers: Vec::new(),
-                    extent,
+                    blocker: None,
+                    extent: if camps {
+                        KvExtent::Exempt(KvExemption::PagedView)
+                    } else {
+                        KvExtent::Clear
+                    },
+                    group: 0,
+                    admitted: false,
                     padded: false,
                 });
-                admits.push(false);
             }
             _ => {}
         }
@@ -910,37 +958,40 @@ fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
         Atom::Lit(_) => None,
     };
     let mut group: Vec<usize> = (0..caches.len()).collect();
-    for cache in 0..caches.len() {
-        for &reader in &caches[cache].readers {
+    let mut unowned = Vec::new();
+    for (cache, held) in caches.iter().enumerate() {
+        for &reader in &held.readers {
             let inputs = &eqns[reader].inputs;
             match (owner(&inputs[1]), owner(&inputs[2])) {
                 (Some(k), Some(v)) => {
                     let (a, b) = (group_root(&group, k), group_root(&group, v));
-                    group[a] = b;
+                    group[a.max(b)] = a.min(b);
                 }
-                _ => admits[cache] = false,
+                _ => unowned.push((cache, reader)),
             }
         }
     }
-    let roots: Vec<usize> = (0..caches.len()).map(|i| group_root(&group, i)).collect();
-    let together = |i: usize| {
-        (0..roots.len())
-            .filter(|&j| roots[j] == roots[i])
-            .collect::<Vec<_>>()
-    };
-    let admitted: Vec<bool> = (0..caches.len())
-        .map(|i| together(i).into_iter().all(|j| admits[j]))
-        .collect();
-    let camps: Vec<bool> = (0..caches.len())
-        .map(|i| {
-            together(i)
-                .into_iter()
-                .any(|j| caches[j].extent == KvExtent::Camps)
+    for (cache, reader) in unowned {
+        caches[cache].blocker = caches[cache].blocker.or(Some(reader));
+        caches[cache].admitted = false;
+    }
+    for (i, cache) in caches.iter_mut().enumerate() {
+        cache.group = group_root(&group, i);
+    }
+    let own: Vec<(bool, bool)> = caches
+        .iter()
+        .map(|cache| {
+            let together = || caches.iter().filter(|other| other.group == cache.group);
+            (
+                together().all(|other| other.admitted),
+                together().any(|other| other.extent == KvExtent::Camps),
+            )
         })
         .collect();
-    for (i, cache) in caches.iter_mut().enumerate() {
-        cache.padded = admitted[i] && camps[i];
-        if cache.extent == KvExtent::Camps && !admitted[i] {
+    for (cache, (admitted, camps)) in caches.iter_mut().zip(own) {
+        cache.admitted = admitted;
+        cache.padded = admitted && camps;
+        if cache.extent == KvExtent::Camps && !admitted {
             cache.extent = KvExtent::Exempt(KvExemption::LogicalExtent);
         }
     }
@@ -950,9 +1001,84 @@ fn kv_caches(g: &Graph, channels: DramChannels) -> Vec<KvCache> {
 /// The stored extent of each KV cache state of `g` on a device with `channels`, as the plan has it: a cache the
 /// planner could still pad is [`KvExtent::Camps`] (the plan left a layout it can fix).
 pub(crate) fn kv_extents(g: &Graph, channels: DramChannels) -> Vec<(ValueId, KvExtent)> {
-    kv_caches(g, channels)
+    kv_caches(g, Some(channels))
         .into_iter()
         .map(|cache| (cache.state, cache.extent))
+        .collect()
+}
+
+/// The stored extents one KV cache state of a graph can have on a device.
+pub(crate) struct KvStorage {
+    /// The state input.
+    pub(crate) state: ValueId,
+    /// The positions past the declared extent the device can store, ascending. The first is the device's own
+    /// choice: where it pads a group it cannot store the group as declared, and elsewhere it stores it as
+    /// declared.
+    pub(crate) extras: Vec<usize>,
+}
+
+/// What a device with `channels` can store each KV cache of `g` as, on the graph legalization receives. Caches
+/// one attention reads together get the same extents on every device: where the attention is still one they are
+/// one group, and where it is taken apart or cannot take the extra position, none of them can store it.
+pub(crate) fn kv_storage(g: &Graph, channels: Option<DramChannels>) -> Vec<KvStorage> {
+    let caches = kv_caches(g, channels);
+    caches
+        .iter()
+        .enumerate()
+        .map(|(i, cache)| KvStorage {
+            state: cache.state,
+            extras: (0..=1)
+                .filter(|&extra| group_stores(&caches, i, extra, channels))
+                .collect(),
+        })
+        .collect()
+}
+
+/// Which of `caches` store one position more when a stage compile conforms to `homes`: each cache takes its
+/// home's extent, provided this device and this graph can store it.
+///
+/// A cache whose home it cannot take, or whose group's homes differ, is the typed
+/// [`Capability::StateStorage`] refusal naming the equation that stands in the way.
+fn homed_pads(
+    g: &Graph,
+    caches: &[KvCache],
+    target: TargetId,
+    channels: Option<DramChannels>,
+    homes: &StageHomes,
+) -> Result<Vec<bool>, PlanError> {
+    let name = |cache: &KvCache| g.meta(cache.state).name().unwrap_or_default().into_owned();
+    let extra = |cache: &KvCache| {
+        let declared = g.aval(cache.state);
+        let home = homes.states.get(&name(cache))?;
+        if home == declared {
+            return Some(0);
+        }
+        let mut longer = declared.clone();
+        *longer.shape.get_mut(2)? += 1;
+        (cache.positions.is_some() && *home == longer).then_some(1)
+    };
+    caches
+        .iter()
+        .enumerate()
+        .map(|(i, cache)| {
+            let asked = extra(cache);
+            match asked {
+                Some(asked)
+                    if extra(&caches[cache.group]) == Some(asked)
+                        && group_stores(caches, i, asked, channels) =>
+                {
+                    Ok(asked == 1)
+                }
+                _ => Err(state_storage_refusal(
+                    g,
+                    cache.state,
+                    cache.blocker.or(cache.readers.first().copied()),
+                    target,
+                    &name(cache),
+                    homes.device,
+                )),
+            }
+        })
         .collect()
 }
 
@@ -960,17 +1086,30 @@ pub(crate) fn kv_extents(g: &Graph, channels: DramChannels) -> Vec<(ValueId, KvE
 /// every such cache stores one position past its logical capacity, so the heads of one position no longer sit a
 /// whole channel period apart. Tracers declare the logical capacity only. The extra position is never written;
 /// each attention over the cache gets a mask column that hides it, so the logits are those of the logical extent.
-/// A device with no channel data keeps every cache at its capacity.
-fn pad_kv_extents(
+/// A device with no channel data keeps every cache at its capacity. A stage compile with planned `homes` stores
+/// each cache in its home's extent instead ([`homed_pads`]), on any device that can.
+pub(crate) fn pad_kv_extents(
     g: &Graph,
+    backend: Backend,
     caps: &DeviceCaps,
-    budget: GraphBudget,
-) -> Result<Graph, LegalizeError> {
-    let Some(channels) = caps.dram_channels else {
+    limits: &CompileLimits,
+    homes: Option<&StageHomes>,
+) -> Result<Graph, CompileError> {
+    let budget = GraphBudget::of(limits);
+    let channels = caps.dram_channels;
+    if channels.is_none() && homes.is_none() {
         return Ok(g.clone());
-    };
+    }
     let caches = kv_caches(g, channels);
-    let padded: Vec<&KvCache> = caches.iter().filter(|cache| cache.padded).collect();
+    let pads: Vec<bool> = match homes {
+        Some(homes) => homed_pads(g, &caches, TargetId::Gpu(backend), channels, homes)?,
+        None => caches.iter().map(|cache| cache.padded).collect(),
+    };
+    let padded: Vec<&KvCache> = caches
+        .iter()
+        .zip(pads)
+        .filter_map(|(cache, pad)| pad.then_some(cache))
+        .collect();
     if padded.is_empty() {
         return Ok(g.clone());
     }
@@ -1022,7 +1161,7 @@ fn pad_kv_extents(
     *edit.eqns_mut() = eqns;
     edit.inputs_mut().extend_from_slice(&new_consts);
     edit.consts_mut().extend_from_slice(&new_consts);
-    Ok(edit.commit()?)
+    Ok(edit.commit().map_err(LegalizeError::from)?)
 }
 
 /// `mask` (`[rows, heads | 1, queries, positions]`, additive) with one fully hidden column appended, as a new value:

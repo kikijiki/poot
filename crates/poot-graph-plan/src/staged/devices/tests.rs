@@ -10,10 +10,10 @@ use poot_target::{AmdArch, Backend, TargetId};
 use poot_tensor::DType;
 use poot_test_util::device_caps::default_caps_for;
 
-use crate::multi_device::AccountingError;
+use crate::multi_device::{AccountingError, DomainKey};
 use crate::planner::test_only::per_eqn_plans_inside_compile;
 use crate::staged::{
-    DeviceId, DevicePlacement, DomainKey, ExpertPlacement, Partition, StageId, StagedCompileError,
+    DeviceId, DevicePlacement, ExpertPlacement, Partition, StageId, StagedCompileError,
     StagedProgram, TargetSet, compile_staged,
 };
 use crate::test_support::gpu_caps;
@@ -40,6 +40,7 @@ fn pipeline(stages: usize) -> Partition {
             after_layers: (0..stages - 1).collect(),
             devices: (0..stages as u32).map(DeviceId).collect(),
         },
+        residency: None,
     }
 }
 
@@ -208,6 +209,7 @@ fn the_same_cut_on_one_wgpu_device_compiles() {
             after_layers: vec![0],
             devices: vec![DeviceId(0), DeviceId(0)],
         },
+        residency: None,
     };
     let program = compile_on(&graph, &targets(Backend::SpirvVulkan, &[GIB]), &partition)
         .expect("one device carries its own boundary");
@@ -270,23 +272,117 @@ fn a_multi_consumer_boundary_has_a_complete_map_and_an_exact_per_device_footprin
     let bytes: Vec<u64> = transfers.iter().map(|t| t.bytes).collect();
     assert_eq!(bytes, [16, 16, 128]);
 
-    // Footprints: weights are 16 / 512 / 128 bytes; arenas come from the programs themselves.
-    let footprint: HashMap<DeviceId, _> = program.footprints().iter().copied().collect();
+    // Footprints: weights are 16 / 512 / 128 bytes; arenas come from the programs themselves. Each Local
+    // device is its own domain.
+    let footprint: HashMap<DomainKey, _> = program.footprints().iter().copied().collect();
     assert_eq!(footprint.len(), 3);
     let arena =
         |stage: usize| crate::EntryArena::plan([stages[stage].2.buffer_plan()]).bytes() as u64;
-    assert_eq!(footprint[&DeviceId(0)].dense_constants, 16);
-    assert_eq!(footprint[&DeviceId(1)].dense_constants, 512);
-    assert_eq!(footprint[&DeviceId(2)].dense_constants, 128);
+    let of = |device: u32| footprint[&DomainKey::Device(DeviceId(device))];
+    assert_eq!(of(0).dense_constants, 16);
+    assert_eq!(of(1).dense_constants, 512);
+    assert_eq!(of(2).dense_constants, 128);
     // Stage 0 also holds the activation slot x (16 bytes); only the consumers receive boundaries.
-    assert_eq!(footprint[&DeviceId(0)].activations, 16 + arena(0));
-    assert_eq!(footprint[&DeviceId(1)].activations, arena(1));
-    assert_eq!(footprint[&DeviceId(2)].activations, arena(2));
-    assert_eq!(footprint[&DeviceId(0)].communication, 0);
-    assert_eq!(footprint[&DeviceId(1)].communication, 16);
-    assert_eq!(footprint[&DeviceId(2)].communication, 16 + 128);
-    for (device, categories) in &footprint {
-        assert_eq!(categories.state, 0, "{device:?}");
+    assert_eq!(of(0).activations, 16 + arena(0));
+    assert_eq!(of(1).activations, arena(1));
+    assert_eq!(of(2).activations, arena(2));
+    assert_eq!(of(0).communication, 0);
+    assert_eq!(of(1).communication, 16);
+    assert_eq!(of(2).communication, 16 + 128);
+    for (domain, categories) in &footprint {
+        assert_eq!(categories.state, 0, "{domain:?}");
+    }
+}
+
+/// Three devices of one host memory of `memory` bytes that copy values to one another, device `i` budgeted at
+/// `budgets[i]`.
+fn host_devices(memory: u64, budgets: [u64; 3]) -> TargetSet {
+    use poot_target::{MemoryDomain, MemoryTopology, Queried};
+
+    let host = MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(memory));
+    TargetSet::new(
+        budgets
+            .iter()
+            .zip(0..)
+            .map(|(&budget, id)| (DeviceId(id), target(Backend::Nvptx, budget), host))
+            .collect(),
+    )
+    .expect("distinct devices")
+    .with_peer_copies()
+}
+
+/// What each device of the three-device fixture allocates, in device order.
+fn shares_of(graph: &Graph) -> [u64; 3] {
+    let local = compile_on(
+        graph,
+        &targets(Backend::Nvptx, &[GIB, GIB, GIB]),
+        &pipeline(3),
+    )
+    .expect("roomy devices admit the fixture");
+    let each: Vec<u64> = local
+        .footprints()
+        .iter()
+        .map(|(_, categories)| categories.checked_total().unwrap())
+        .collect();
+    each.try_into().expect("one domain per Local device")
+}
+
+/// POOT-1274: a pipeline over devices of one memory is admitted as one domain: its footprint is the sum of what
+/// the devices allocate, held against the host's memory though each device's own share fits its budget.
+///
+/// Mutation: key `domain_footprints` by device; there are three footprints, none in a memory a `Host` device
+/// has, and the first compile is refused.
+#[test]
+fn a_pipeline_over_one_host_memory_is_admitted_as_one_domain() {
+    let graph = three_device_fixture();
+    let sum: u64 = shares_of(&graph).iter().sum();
+    let set = |memory| host_devices(memory, [GIB; 3]);
+    let program =
+        compile_on(&graph, &set(sum), &pipeline(3)).expect("the memory holds exactly this");
+    let held: Vec<_> = program
+        .footprints()
+        .iter()
+        .map(|(domain, categories)| (*domain, categories.checked_total().unwrap()))
+        .collect();
+    assert_eq!(held, [(DomainKey::Host, sum)]);
+    match compile_on(&graph, &set(sum - 1), &pipeline(3)) {
+        Err(StagedCompileError::Capacity(AccountingError::CapacityExceeded {
+            domain,
+            required,
+            capacity,
+        })) => assert_eq!(
+            (domain, required, capacity),
+            (DomainKey::Host, sum, sum - 1)
+        ),
+        other => panic!("expected CapacityExceeded, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// POOT-1274: in a shared memory that holds the whole pipeline, each device's budget still bounds what that
+/// device itself allocates: one byte short of its share is refused naming the device.
+///
+/// Mutation: pass `admit_domains` no per-device footprints from `compile_staged`; the placement is admitted.
+#[test]
+fn a_pipeline_over_one_host_memory_holds_each_device_to_its_own_budget() {
+    let graph = three_device_fixture();
+    let shares = shares_of(&graph);
+    compile_on(&graph, &host_devices(GIB, shares), &pipeline(3))
+        .expect("each budget is exactly its device's share");
+    let mut budgets = shares;
+    budgets[1] -= 1;
+    match compile_on(&graph, &host_devices(GIB, budgets), &pipeline(3)) {
+        Err(StagedCompileError::Capacity(AccountingError::DeviceCapacityExceeded {
+            device,
+            required,
+            usable,
+        })) => assert_eq!(
+            (device, required, usable),
+            (DeviceId(1), shares[1], shares[1] - 1)
+        ),
+        other => panic!(
+            "expected DeviceCapacityExceeded, got {:?}",
+            other.map(|_| ())
+        ),
     }
 }
 
@@ -334,10 +430,10 @@ fn an_i32_boundary_read_only_as_an_index_crosses_devices() {
     assert!(per_eqn_plans_inside_compile() > before);
 }
 
-/// SC-003: a device whose footprint exceeds its budget refuses the placement, naming the device, the
+/// SC-003: a device whose footprint exceeds its budget refuses the placement, naming its memory domain, the
 /// bytes it needs and the bytes it has. The budget is the heaviest device's exact footprint minus one.
 ///
-/// Mutation: drop the `admit_capacity` call in `compile_staged`; the placement is admitted and this
+/// Mutation: drop the `admit_domains` call in `compile_staged`; the placement is admitted and this
 /// goes red.
 #[test]
 fn a_device_over_its_budget_refuses_the_placement() {
@@ -366,13 +462,13 @@ fn a_device_over_its_budget_refuses_the_placement() {
     budgets[heaviest] = needed - 1;
     match compile_on(&graph, &targets(Backend::Nvptx, &budgets), &pipeline(3)) {
         Err(StagedCompileError::Capacity(AccountingError::CapacityExceeded {
-            device,
+            domain,
             required,
-            usable,
+            capacity,
         })) => {
-            assert_eq!(device, DeviceId(heaviest as u32));
+            assert_eq!(domain, DomainKey::Device(DeviceId(heaviest as u32)));
             assert_eq!(required, needed);
-            assert_eq!(usable, needed - 1);
+            assert_eq!(capacity, needed - 1);
         }
         other => panic!("expected CapacityExceeded, got {:?}", other.map(|_| ())),
     }
@@ -442,9 +538,15 @@ fn one_store_key_naming_two_different_tensors_is_refused() {
     let tied =
         compile_on(&build(vec![4]), &devices, &pipeline(2)).expect("a tied weight is shared");
     // One weight, replicated on both devices: both account its 16 bytes.
-    let footprint: HashMap<DeviceId, _> = tied.footprints().iter().copied().collect();
-    assert_eq!(footprint[&DeviceId(0)].dense_constants, 16);
-    assert_eq!(footprint[&DeviceId(1)].dense_constants, 16);
+    let footprint: HashMap<DomainKey, _> = tied.footprints().iter().copied().collect();
+    assert_eq!(
+        footprint[&DomainKey::Device(DeviceId(0))].dense_constants,
+        16
+    );
+    assert_eq!(
+        footprint[&DomainKey::Device(DeviceId(1))].dense_constants,
+        16
+    );
 
     match compile_on(&build(vec![1]), &devices, &pipeline(2)) {
         Err(StagedCompileError::WeightTypeConflict { key, first, second }) => {
@@ -508,6 +610,7 @@ fn crossings(graph: &Graph, after_layers: &[usize], devices: &[u32]) -> Vec<(u32
             after_layers: after_layers.to_vec(),
             devices: devices.iter().copied().map(DeviceId).collect(),
         },
+        residency: None,
     };
     let program = compile_on(graph, &set, &partition).expect("the layer cuts are legal");
     let device_of: Vec<DeviceId> = program.stages().map(|(_, device, _)| device).collect();
@@ -571,11 +674,11 @@ fn a_layered_decode_accounts_every_devices_own_weights() {
         &pipeline(3),
     )
     .expect("every weight is placed on a stage that reads it");
-    for (device, categories) in program.footprints() {
+    for (domain, categories) in program.footprints() {
         let stage = program
             .stages()
-            .find(|(_, stage_device, _)| stage_device == device)
-            .expect("each device runs a stage");
+            .find(|(_, device, _)| *domain == DomainKey::Device(*device))
+            .expect("each device's domain runs a stage");
         let weights: u64 = stage
             .2
             .graph()
@@ -586,7 +689,7 @@ fn a_layered_decode_accounts_every_devices_own_weights() {
                     && stage.2.graph().meta(value).name().is_some()
             })
             .map(|&value| {
-                crate::staged::devices::value_bytes(
+                crate::multi_device::accounting::value_bytes(
                     &stage.2.graph().aval(value).clone(),
                     stage.2.storage().storage(value).buffer_storage(),
                 )
@@ -595,14 +698,15 @@ fn a_layered_decode_accounts_every_devices_own_weights() {
         // The footprint also holds the computed tables (rope), so it is at least the named weights.
         assert!(
             categories.dense_constants >= weights,
-            "{device:?} holds the weights its stage reads"
+            "{domain:?} holds the weights its stage reads"
         );
     }
 }
 
 /// POOT-1273 SC-003: every `Host` device is one memory and each `Local` device its own. Two `Local` devices
 /// of one backend get distinct keys (a key by runtime would merge them), a `Host` device never shares a key
-/// with a `Local` one, and a device the set does not hold, or the lone device of `TargetSet::single`, has none.
+/// with a `Local` one, and a device the set does not hold has none. The lone device of `TargetSet::single`
+/// shares its memory with no other, so its key is its own.
 /// Mutation: key a `Local` device by its target's id instead of its device id: the two `Local` rows share a
 /// key and the distinctness assertion fails.
 #[test]
@@ -635,7 +739,7 @@ fn host_devices_share_one_domain_key_and_each_local_device_has_its_own() {
     let single = TargetSet::single(DeviceId(0), target(Backend::Nvptx, 1 << 30));
     assert_eq!(
         single.domain_key(DeviceId(0)),
-        None,
+        Some(DomainKey::Device(DeviceId(0))),
         "one device is its own home"
     );
 }

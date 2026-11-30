@@ -39,7 +39,7 @@ curl http://localhost:8080/health
 curl http://localhost:8080/v1/completions \
   -H 'Content-Type: application/json' \
   -d '{"prompt": "The capital of France is", "max_tokens": 8}'
-# 200: {"id":"cmpl-poot","object":"text_completion",
+# 200: {"id":"cmpl-9f2c...","object":"text_completion",...,
 #  "choices":[{"index":0,"text":" Paris. ..."}],...}
 ```
 

@@ -1323,6 +1323,109 @@ mod tests {
         assert_eq!(ir.weights, blob);
     }
 
+    /// POOT-1274: an Intel NPU lowers no stored extent, so it keeps a cache as declared. Under a residency
+    /// planned over two GPUs, one of which pads the cache, the NPU's compile is refused, naming the state, the
+    /// device and the equation that writes the cache; without the residency the same graph compiles and stores
+    /// the declared extent.
+    /// Mutation: drop the `check_state_homes` call in `compile_in_homes`; the NPU compile succeeds storing 512
+    /// positions under a home of 513.
+    #[test]
+    fn an_intel_npu_refuses_a_residency_home_that_pads_its_cache() {
+        use std::sync::Arc;
+
+        use poot_graph_ir::{Outputs, StateRole};
+        use poot_graph_plan::multi_device::{DeviceId, plan_residency};
+        use poot_graph_plan::staged::{StagedCompileError, TargetSet};
+        use poot_graph_plan::test_support::compile_homed;
+        use poot_target::{
+            Backend, DeviceCaps, MemoryDomain, MemoryTopology, ShareMechanism, ShareMechanisms,
+        };
+
+        let b = Builder::for_tests();
+        let shape = vec![1, 2, 512, 128];
+        let cache = b
+            .state_input(
+                "kv.k",
+                f(DType::F16, &shape),
+                StateRole::Positional { axis: 2 },
+            )
+            .unwrap();
+        let row = b.constant("row", f(DType::F16, &[1, 2, 1, 128])).unwrap();
+        let written = b.dynamic_update_slice(cache, row, 0, 2).unwrap();
+        let graph = b
+            .finish(Outputs::new(written).with_state(&[(cache, written)]))
+            .unwrap();
+
+        const SHARE: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
+        let memory = |export, import| MemoryTopology {
+            domain: MemoryDomain::Host,
+            share: ShareMechanisms { export, import },
+            staging: Queried::Unknown,
+            host_memory_bytes: Queried::Known(64 << 30),
+        };
+        let gpu = |dram_channels| Target::Gpu {
+            backend: Backend::Nvptx,
+            caps: DeviceCaps {
+                dram_channels,
+                memory_budget_bytes: Some(1 << 30),
+                ..DeviceCaps::ptx_default()
+            },
+        };
+        let set = |first: Target| {
+            TargetSet::new(vec![
+                (DeviceId(0), first, memory(SHARE, &[])),
+                (
+                    DeviceId(1),
+                    gpu(poot_target::dram_channels::DramChannels::of_device_name(
+                        "gfx1151",
+                    )),
+                    memory(&[], SHARE),
+                ),
+            ])
+            .unwrap()
+        };
+        let options = CompileOptions {
+            npu: Some(npu_lowering()),
+            ..CompileOptions::new(CompileLimits::STANDARD)
+        };
+        let devices = [DeviceId(0), DeviceId(1)];
+        let planned = plan_residency(&graph, &set(gpu(None)), &devices, &options)
+            .expect("the two GPUs share a home");
+        let home = planned.home_on("kv.k", DeviceId(0)).expect("a home");
+        assert_eq!(home.stored.aval.shape, [1, 2, 513, 128]);
+
+        let with_npu = set(Target::Npu(NpuTarget::Vpu {
+            target: VpuTargetId::Npu4,
+            caps: narrowing_caps(),
+        }));
+        let compiled =
+            |residency| compile_homed(&graph, &with_npu, DeviceId(0), residency, &options);
+        let own = compiled(None).expect("the NPU compiles the entry on its own");
+        let (_, _, stage) = own.stages().next().unwrap();
+        let pair = stage.graph().state_pairs().next().unwrap();
+        assert_eq!(stage.graph().aval(pair.input).shape, shape);
+
+        let error = compiled(Some(Arc::new(planned))).map(|_| ()).unwrap_err();
+        let StagedCompileError::Compile(CompileError::Plan(error)) = error else {
+            panic!("expected a planner refusal, got {error}");
+        };
+        let PlanError::Refused(refusal) = *error else {
+            panic!("expected a typed refusal, got {error:?}");
+        };
+        assert_eq!(
+            refusal.missing,
+            Capability::StateStorage {
+                state: "kv.k".to_string(),
+                device: DeviceId(0),
+            }
+        );
+        assert_eq!(refusal.eqn, written.id());
+        assert_eq!(
+            refusal.target,
+            poot_target::TargetId::Vpu(VpuTargetId::Npu4)
+        );
+    }
+
     /// An Intel NPU's artifact is the whole graph: its vendor compiler takes every equation at once, so
     /// `package` groups nothing and the granularity names no region limits.
     /// Mutation: map `Target::Vpu` to `ArtifactGranularity::Kernel` in `Target::granularity`; this row fails.

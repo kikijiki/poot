@@ -96,6 +96,7 @@ poot-llm	driver::device_tests::packed_q5_0_gguf_generates_like_its_dense_twin_wg
 poot-llm	driver::device_tests::packed_q8_0_gguf_generates_like_its_dense_twin_wgpu
 poot-llm	driver::device_tests::paged_embeds_prompts_neither_reuse_nor_register_prefix_blocks_wgpu
 poot-llm	driver::device_tests::paged_four_rows_equal_the_recorded_literals_wgpu
+poot-llm	driver::device_tests::penalties_match_the_host_sampler_wgpu
 poot-llm	driver::device_tests::pooled_mixtral_decodes_the_recorded_tokens_with_evictions_wgpu
 poot-llm	driver::device_tests::pooled_mixtral_interleaves_chunks_prompts_and_resets_wgpu
 poot-llm	driver::device_tests::prefix_reuse_hits_and_matches_the_unshared_run_wgpu

@@ -79,10 +79,10 @@ impl WgpuContext {
     }
 
     /// The memory topology of the adapter this context opened (POOT-1273): its domain, read from the adapter's
-    /// memory heaps and device type; no share mechanism and an unmeasured staging cost until POOT-1279 and
-    /// POOT-1280.
+    /// memory heaps and device type, on a host of this machine's memory; no share mechanism and an unmeasured
+    /// staging cost until POOT-1279 and POOT-1280.
     pub fn memory_topology(&self) -> poot_target::MemoryTopology {
-        poot_target::MemoryTopology::unmeasured(adapter_memory_domain(&self._adapter))
+        poot_runtime_common::host_memory::memory_topology(adapter_memory_domain(&self._adapter))
     }
 
     /// The device-capability descriptor the planner reads (card 522): the buffer, LDS and grid limits, the

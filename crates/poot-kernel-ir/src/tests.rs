@@ -292,10 +292,136 @@ fn well_formed_bodies_verify() {
         .unwrap_or_else(|e| panic!("fixture {} rejected: {e}", body.name));
 }
 
-/// Card 530: a matrix-fragment op's `shape` must be `M16N16K16` - the only shape
-/// any target's codegen implements - or `verify()` rejects it before any codegen sees it.
+/// POOT-1664: a one-core fragment belongs to the one thread of a core with no lanes. A body of more threads is
+/// refused at the first op over it, and a one-thread body's op is not collective: it has no participants, so a
+/// branch before it on the thread index (whose only value is 0) splits nothing.
+///
+/// Mutation: drop the `OneCoreFragmentLanes` arm of `check_wmma_shape`; or make `is_collective_op` count every
+/// `Wmma*` statement, which refuses the branch as `DivergentCollectiveParticipation`.
 #[test]
-fn wmma_shape_other_than_m16n16k16_is_rejected() {
+fn a_one_core_fragment_belongs_to_a_body_with_no_lanes() {
+    let tile = crate::test_support::wmma_tile_of("core", WmmaDtype::Bf16, WmmaShape::M4N8K8);
+    assert_eq!(tile.workgroup_size, [1, 1, 1]);
+    tile.verify().unwrap();
+
+    for workgroup in [[32, 1, 1], [1, 2, 1], [1, 1, 4]] {
+        let mut lanes = tile.clone();
+        lanes.workgroup_size = workgroup;
+        // Statement 1 is the first fragment op: the accumulator's zero.
+        assert_eq!(
+            rejection(&lanes),
+            (
+                at_statement(0, 1),
+                VerifyErrorKind::OneCoreFragmentLanes {
+                    shape: WmmaShape::M4N8K8,
+                    workgroup,
+                }
+            ),
+            "{workgroup:?}"
+        );
+    }
+
+    // 8: the thread index; 9: whether it is 0. The tile's statements run under the branch on it.
+    let mut branched = tile.clone();
+    for ty in [Ty::Usize, Ty::Bool] {
+        branched.locals.push(LocalDecl { ty, mutable: true });
+    }
+    let work = std::mem::take(&mut branched.blocks[0].statements);
+    let zero = Operand::Const(Constant::Usize(0));
+    branched.blocks = vec![
+        block(
+            vec![],
+            Terminator::ThreadIndexCall {
+                destination: Place::local(l(8)),
+                dim: IndexAxis::LocalX,
+                target: BlockId { index: 1 },
+            },
+        ),
+        block(
+            vec![Statement::Assign(
+                Place::local(l(9)),
+                Rvalue::BinaryOp(BinOp::Eq, Operand::Copy(Place::local(l(8))), zero),
+            )],
+            Terminator::SwitchInt {
+                discr: Operand::Copy(Place::local(l(9))),
+                targets: SwitchTargets {
+                    branches: vec![(0, BlockId { index: 3 })],
+                    otherwise: BlockId { index: 2 },
+                },
+            },
+        ),
+        block(
+            work,
+            Terminator::Goto {
+                target: BlockId { index: 3 },
+            },
+        ),
+        block(vec![], Terminator::Return),
+    ];
+    branched.verify().unwrap();
+}
+
+/// POOT-1664: only the 16x16 accumulator has a per-lane element map. An element access on the one-core
+/// fragment's accumulator, whose registers have no lanes to name, is a typed refusal.
+///
+/// Mutation: drop the shape check in `check_accumulator_element`; both bodies verify.
+#[test]
+fn a_one_core_fragments_elements_cannot_be_addressed() {
+    let mut tile = crate::test_support::wmma_tile_of("core", WmmaDtype::Bf16, WmmaShape::M4N8K8);
+    tile.locals.push(LocalDecl {
+        ty: Ty::F32,
+        mutable: true,
+    });
+    let at = tile.blocks[0].statements.len();
+    for access in [
+        Statement::WmmaElemRead {
+            src: l(7),
+            idx: 0,
+            dst: l(8),
+        },
+        Statement::WmmaElemWrite {
+            dst: l(7),
+            idx: 0,
+            value: Operand::Const(Constant::F32(1.0)),
+        },
+    ] {
+        let mut body = tile.clone();
+        body.blocks[0].statements.push(access.clone());
+        assert_eq!(
+            rejection(&body),
+            (
+                at_statement(0, at),
+                VerifyErrorKind::OpaqueFragmentElement {
+                    shape: WmmaShape::M4N8K8
+                }
+            ),
+            "{access:?}"
+        );
+    }
+}
+
+/// POOT-1664: the accumulator is f32 on every matrix unit, so a fragment store to a two-byte buffer is
+/// malformed, never a reinterpreting store.
+///
+/// Mutation: drop the `fragment store tile` type check of `WmmaStore`.
+#[test]
+fn a_fragment_store_to_a_buffer_that_is_not_f32_is_rejected() {
+    let mut body = crate::test_support::wmma_tile_of("store", WmmaDtype::Bf16, WmmaShape::M4N8K8);
+    body.locals[3].ty = buffer(Ty::BF16, true);
+    assert_eq!(
+        rejection(&body).1,
+        VerifyErrorKind::TypeMismatch {
+            what: "fragment store tile",
+            expected: Ty::F32,
+            found: Ty::BF16,
+        }
+    );
+}
+
+/// Card 530: a matrix-fragment op's `shape` must be one a matrix unit has, or `verify()` rejects it before
+/// any codegen sees it.
+#[test]
+fn wmma_shape_no_matrix_unit_has_is_rejected() {
     let bad_shape = WmmaShape {
         m: 32,
         n: 16,

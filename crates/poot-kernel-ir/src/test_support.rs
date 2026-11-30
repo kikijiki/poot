@@ -12,9 +12,10 @@
 //! this crate, duplicated here rather than widened to `pub` crate-wide for a handful of dead fixtures.
 
 use crate::{
-    BasicBlock, BinOp, BlockId, Body, Constant, Fp8Format, FragmentMajor, FragmentRole, FragmentTy,
-    IndexAxis, Local, LocalDecl, Operand, Place, ProjectionElem, Rvalue, Statement, SwitchTargets,
-    Terminator, Ty, WmmaDtype, WmmaMat, WmmaShape, WorkgroupLocalDecl, accumulator_map,
+    BasicBlock, BinOp, BlockId, Body, COLLECTIVE_LANES, Constant, Fp8Format, FragmentHolder,
+    FragmentMajor, FragmentRole, FragmentTy, IndexAxis, Local, LocalDecl, Operand, Place,
+    ProjectionElem, Rvalue, Statement, SwitchTargets, Terminator, Ty, WmmaDtype, WmmaMat,
+    WmmaShape, WorkgroupLocalDecl, accumulator_map,
 };
 
 mod fragment_probe;
@@ -1191,37 +1192,42 @@ pub fn workgroup_fence_spin_wait(name: &str, threads: u32) -> Body {
 /// subgroup's) WMMA/cooperative-matrix `m16n16k16` load/mma/store. A/B are row-major F16 slices (stride 16);
 /// C a row-major f32 slice. Launched with one warp/subgroup (workgroup_size [32,1,1]).
 pub fn wmma_tile(name: &str) -> Body {
-    wmma_tile_of(name, WmmaDtype::F16)
+    wmma_tile_of(name, WmmaDtype::F16, WmmaShape::M16N16K16)
 }
 
-/// [`wmma_tile`] over `dtype` operand fragments (F16 or Bf16), the A/B slices typed to match.
-pub fn wmma_tile_of(name: &str, dtype: WmmaDtype) -> Body {
+/// One fragment tile `C[m, n] = A[m, k] @ B[k, n]` of `shape` over `dtype` operand fragments, the A/B slices
+/// typed to match and each tile dense row-major: zero the accumulator, load A and B, multiply, store. The body
+/// is the workgroup its shape's holder needs: one subgroup, or the one thread of a core with no lanes.
+///
+/// # Panics
+///
+/// For a shape no matrix unit has.
+pub fn wmma_tile_of(name: &str, dtype: WmmaDtype, shape: WmmaShape) -> Body {
+    let holder = shape.holder().expect("a matrix unit's shape");
     let operand = match dtype {
         WmmaDtype::F16 => Ty::F16,
         WmmaDtype::Bf16 => Ty::BF16,
     };
     let locals = vec![
         ld(Ty::Unit, false),
-        ld(slice_dtype(operand.clone(), false), false), // 1 a (row-major 16x16)
-        ld(slice_dtype(operand, false), false),         // 2 b
-        ld(slice_f32(true), true),                      // 3 c (f32 out)
+        ld(slice_dtype(operand.clone(), false), false), // 1 a (row-major [m, k])
+        ld(slice_dtype(operand, false), false),         // 2 b (row-major [k, n])
+        ld(slice_f32(true), true),                      // 3 c (f32 out [m, n])
         ld(Ty::Usize, false),                           // 4 idx0
         ld(
-            Ty::Fragment(FragmentTy::matrix(WmmaMat::A, dtype, WmmaShape::M16N16K16)),
+            Ty::Fragment(FragmentTy::matrix(WmmaMat::A, dtype, shape)),
             false,
         ), // 5 af
         ld(
-            Ty::Fragment(FragmentTy::matrix(WmmaMat::B, dtype, WmmaShape::M16N16K16)),
+            Ty::Fragment(FragmentTy::matrix(WmmaMat::B, dtype, shape)),
             false,
         ), // 6 bf
-        ld(
-            Ty::Fragment(FragmentTy::accumulator(dtype, WmmaShape::M16N16K16)),
-            false,
-        ), // 7 acc
+        ld(Ty::Fragment(FragmentTy::accumulator(dtype, shape)), false), // 7 acc
     ];
     let (a, b, c) = (local(1), local(2), local(3));
     let (idx0, af, bf, acc) = (local(4), local(5), local(6), local(7));
     let tile = |s: Local| elem(s, idx0);
+    let (n, k) = (u32::from(shape.n), u32::from(shape.k));
 
     let stmts = vec![
         Statement::Assign(
@@ -1230,28 +1236,28 @@ pub fn wmma_tile_of(name: &str, dtype: WmmaDtype) -> Body {
         ),
         Statement::WmmaZero {
             dtype,
-            shape: WmmaShape::M16N16K16,
+            shape,
             dst: acc,
         },
         Statement::WmmaLoad {
             dtype,
-            shape: WmmaShape::M16N16K16,
+            shape,
             which: WmmaMat::A,
             tile: tile(a),
-            stride: 16,
+            stride: k,
             dst: af,
         },
         Statement::WmmaLoad {
             dtype,
-            shape: WmmaShape::M16N16K16,
+            shape,
             which: WmmaMat::B,
             tile: tile(b),
-            stride: 16,
+            stride: n,
             dst: bf,
         },
         Statement::WmmaMma {
             dtype,
-            shape: WmmaShape::M16N16K16,
+            shape,
             a: af,
             b: bf,
             c: acc,
@@ -1259,9 +1265,9 @@ pub fn wmma_tile_of(name: &str, dtype: WmmaDtype) -> Body {
         },
         Statement::WmmaStore {
             dtype,
-            shape: WmmaShape::M16N16K16,
+            shape,
             tile: tile(c),
-            stride: 16,
+            stride: n,
             src: acc,
         },
     ];
@@ -1270,7 +1276,10 @@ pub fn wmma_tile_of(name: &str, dtype: WmmaDtype) -> Body {
         terminator: Terminator::Return,
     };
     let mut body = Body::new(name, 3, locals, vec![bb0]);
-    body.workgroup_size = [32, 1, 1];
+    body.workgroup_size = match holder {
+        FragmentHolder::Subgroup => [COLLECTIVE_LANES, 1, 1],
+        FragmentHolder::Core => [1, 1, 1],
+    };
     body
 }
 

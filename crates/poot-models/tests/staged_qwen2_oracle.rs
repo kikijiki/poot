@@ -67,6 +67,7 @@ fn partition(devices: DevicePlacement) -> Partition {
     Partition {
         experts: ExpertPlacement::AllResident,
         devices,
+        residency: None,
     }
 }
 

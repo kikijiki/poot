@@ -19,6 +19,7 @@ poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_dense_vulkan
 poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_moe_vulkan
 poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_recurrent_vulkan
 poot-llm	driver::device_tests::chunked_prefill_matches_one_shot_sliding_window_vulkan
+poot-llm	driver::device_tests::penalties_match_the_host_sampler_vulkan
 poot-llm	driver::device_tests::recorded_bloom_tokens_vulkan
 poot-llm	driver::device_tests::recorded_deepseek2_tokens_vulkan
 poot-llm	driver::device_tests::recorded_deepseek32_tokens_vulkan
@@ -80,6 +81,7 @@ poot-vulkan-device::executor_contract	lp3_vulkan_write_with_is_exact_into_the_ma
 poot-vulkan-device::executor_contract	the_vulkan_device_names_its_adapter_and_driver
 poot-vulkan-device::executor_contract	the_vulkan_device_reports_live_free_memory_within_its_open_time_ceiling
 poot-vulkan-device::large_grid	flash_prefill_over_65535_workgroups_is_one_wide_dispatch_and_matches_the_oracle_on_vulkan
+poot-vulkan-device::memory_topology	the_unified_memory_adapter_reports_the_host_domain_on_vulkan
 poot-vulkan-device::parity	a_fused_row_scale_is_bitwise_the_unfused_block_on_vulkan
 poot-vulkan-device::parity	a_narrowed_bf16_weight_matches_the_declared_oracle_on_vulkan
 poot-vulkan-device::parity	a_one_dispatch_grid_past_255_workgroups_matches_the_oracle_on_vulkan

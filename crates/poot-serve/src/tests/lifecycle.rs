@@ -382,7 +382,7 @@ fn a_chat_template_that_raises_is_a_400_naming_its_error_and_reaches_no_engine()
 }
 
 /// The JSON of every `data:` frame of a streamed response, `[DONE]` excluded.
-fn sse_frames(response: &str) -> Vec<serde_json::Value> {
+pub(super) fn sse_frames(response: &str) -> Vec<serde_json::Value> {
     let body = response.split_once("\r\n\r\n").map_or("", |(_, body)| body);
     body.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -410,7 +410,10 @@ fn a_streamed_request_with_n_choices_runs_n_jobs_and_reports_every_choice() {
     for (path, fields) in N_ROUTES {
         let metrics = Arc::new(test_metrics("streamed-n"));
         let (served, engine) = serve_with_fake(counting_engine(2), Arc::clone(&model), &metrics);
-        let body = format!("{{{fields},\"max_tokens\":2,\"n\":2,\"stream\":true}}");
+        let body = format!(
+            "{{{fields},\"max_tokens\":2,\"n\":2,\"stream\":true,\
+             \"stream_options\":{{\"include_usage\":true}}}}"
+        );
         let response = roundtrip(&served, &metrics, "POST", path, &body);
         let events = engine.finish(served).events();
         assert!(
@@ -466,7 +469,13 @@ fn a_request_reports_the_same_usage_streamed_and_not() {
             let metrics = Arc::new(test_metrics("usage-equality"));
             let (served, engine) =
                 serve_with_fake(counting_engine(2), Arc::clone(&model), &metrics);
-            let body = format!("{{{fields},\"max_tokens\":3,\"n\":{n},\"stream\":{stream}}}");
+            let options = if stream {
+                ",\"stream_options\":{\"include_usage\":true}"
+            } else {
+                ""
+            };
+            let body =
+                format!("{{{fields},\"max_tokens\":3,\"n\":{n},\"stream\":{stream}{options}}}");
             let response = roundtrip(&served, &metrics, "POST", path, &body);
             engine.finish(served);
             assert_eq!(

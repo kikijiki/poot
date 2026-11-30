@@ -51,6 +51,16 @@ pub enum Capability {
     /// between stage programs: `compile_staged` places the transfer between them, so no stage program
     /// holds one.
     CollectiveInStage,
+    /// The equation's target cannot store a carried state the equation reads or commits in the form of the
+    /// home a planned residency gives it on `device` ([`crate::multi_device::ResidencyPlan`]): it cannot
+    /// store the home's shape and dtype (the device's channel data refuses the extent, an equation reading
+    /// the cache cannot take the extra position, or the state is declared another way).
+    StateStorage {
+        /// The state's name.
+        state: String,
+        /// The device whose home it is.
+        device: crate::multi_device::DeviceId,
+    },
     /// The devices copy no values to one another. A stage cut between them needs it: the refused equation
     /// produces a value that crosses devices ([`crate::staged::TargetSet::with_peer_copies`]), raised
     /// before any stage compile or device call. Opening a multi-device group over a backend whose devices
@@ -568,6 +578,10 @@ impl fmt::Display for Capability {
         match self {
             Capability::CollectiveInStage => f.write_str(
                 "a collective is a cut between stage programs, never an equation inside one",
+            ),
+            Capability::StateStorage { state, device } => write!(
+                f,
+                "state {state} cannot be stored in the form of its home on device {device:?}"
             ),
             Capability::PeerCopy => f.write_str(
                 "the devices copy no values to one another, so none can cross between them",

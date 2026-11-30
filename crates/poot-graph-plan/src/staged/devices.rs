@@ -9,12 +9,12 @@ use crate::refusal::RefusalDtypes;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use poot_graph_ir::{Atom, ComputedConst, Graph, Storage, TensorType, ValueId};
-use poot_target::BufferStorage;
 
 use super::{
     DeviceId, DevicePlacement, Partition, StageId, StagedCompileError, TargetSet, Transfer,
 };
-use crate::multi_device::{AccountingError, ByteCategories, DeviceSpec, admit_per_device_capacity};
+use crate::multi_device::accounting::value_bytes;
+use crate::multi_device::{AdmittedDevice, ByteCategories, DomainKey, admit_capacity};
 use crate::passes::BoundaryDescriptor;
 use crate::predicates::GraphTables;
 use crate::{Capability, Program, Refusal, Target};
@@ -28,6 +28,10 @@ pub enum UnsupportedPartition {
     /// A hosted gather whose ids the device computes on stages that sit on distinct devices, or on a
     /// tensor-parallel group: the sync reads one device's ids and writes that device's rows.
     HostedIndexAcrossDevices,
+    /// A planned residency on a pipeline or a tensor-parallel placement, whose stages each hold only their
+    /// own layers' states or their own rank's share of them: the plan gives each device the whole of every
+    /// state.
+    PlannedResidencyOverDividedState,
 }
 
 /// The device and target one stage runs on.
@@ -150,20 +154,6 @@ pub(super) fn admit_peer_copies(
     })))
 }
 
-/// The bytes a value occupies on a device in `storage`: native elements at the element width, or the
-/// logical size for a lane no executor device-encodes.
-pub(super) fn value_bytes(aval: &TensorType, storage: BufferStorage) -> u64 {
-    let bytes = match storage.device_elems(&aval.shape) {
-        Some(elems) => elems.saturating_mul(storage.element().byte_width()),
-        None => aval
-            .shape
-            .iter()
-            .fold(1usize, |count, &extent| count.saturating_mul(extent))
-            .saturating_mul(aval.dtype.byte_size()),
-    };
-    u64::try_from(bytes).unwrap_or(u64::MAX)
-}
-
 /// The named constants `g`'s equations read, with their types, in first-read order.
 fn read_weights(g: &Graph) -> Vec<(String, TensorType)> {
     let read: HashSet<ValueId> = g
@@ -229,11 +219,11 @@ enum SharedBuffer {
 /// computed constants (a store key a device's stages share is one buffer), carried state, every stage's
 /// retained arena, the stage inputs that are not boundary values, and the boundary buffers a transfer
 /// delivers.
-pub(super) fn footprints(
+pub(super) fn device_footprints(
     stages: &[(StageId, DeviceId, Program)],
     transfers: &[Transfer],
     links: &[super::Link],
-) -> Vec<(DeviceId, ByteCategories)> {
+) -> BTreeMap<DeviceId, ByteCategories> {
     let mut usage: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
     let mut shared: HashSet<(DeviceId, SharedBuffer)> = HashSet::new();
     for (stage, device, program) in stages {
@@ -298,32 +288,50 @@ pub(super) fn footprints(
         let categories = usage.entry(*device).or_default();
         categories.communication = categories.communication.saturating_add(transfer.bytes);
     }
-    usage.into_iter().collect()
+    usage
 }
 
-/// Admit each device's footprint against its own measured budget. A device with no known budget is
-/// refused: an unknown budget is never an unlimited one.
-pub(super) fn admit_capacity(
+/// The memory domain of a device of a program that spans several.
+fn domain_of(targets: &TargetSet, device: DeviceId) -> DomainKey {
+    targets
+        .domain_key(device)
+        .expect("a placement names devices of the target set")
+}
+
+/// What each memory domain holds of `per_device`: the sum over its devices, each of which allocates its own
+/// buffers, the weights two devices of one memory both read included.
+pub(super) fn domain_footprints(
+    targets: &TargetSet,
+    per_device: &BTreeMap<DeviceId, ByteCategories>,
+) -> BTreeMap<DomainKey, ByteCategories> {
+    let mut domains: BTreeMap<DomainKey, ByteCategories> = BTreeMap::new();
+    for (device, categories) in per_device {
+        domains
+            .entry(domain_of(targets, *device))
+            .or_default()
+            .absorb(categories);
+    }
+    domains
+}
+
+/// Admit each memory domain's footprint against its capacity, and each device's own against its budget
+/// ([`admit_capacity`]). A device with no known budget is refused: an unknown budget is never an unlimited one.
+pub(super) fn admit_domains(
+    targets: &TargetSet,
     placement: &Placement,
-    usage: &[(DeviceId, ByteCategories)],
+    domains: &BTreeMap<DomainKey, ByteCategories>,
+    per_device: &BTreeMap<DeviceId, ByteCategories>,
 ) -> Result<(), StagedCompileError> {
-    let devices: Vec<DeviceSpec> = placement
+    let admitted: BTreeMap<DeviceId, AdmittedDevice> = placement
         .distinct_devices()
         .into_iter()
         .map(|stage| {
-            stage
-                .target
-                .memory_budget_bytes()
-                .map(|usable_bytes| DeviceSpec {
-                    id: stage.device,
-                    target: stage.target.id(),
-                    usable_bytes,
-                })
+            AdmittedDevice::of(targets, stage.device, &stage.target)
+                .map(|admitted| (stage.device, admitted))
                 .ok_or(StagedCompileError::UnknownBudget(stage.device))
         })
         .collect::<Result<_, _>>()?;
-    admit_per_device_capacity(&devices, &usage.iter().copied().collect())
-        .map_err(|error: AccountingError| StagedCompileError::Capacity(error))
+    admit_capacity(&admitted, domains, per_device).map_err(StagedCompileError::Capacity)
 }
 
 #[cfg(test)]

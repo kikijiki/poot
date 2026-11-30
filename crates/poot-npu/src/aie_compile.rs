@@ -107,8 +107,10 @@ fn body_fingerprint(body: &Body) -> u64 {
 /// The kernel name inside every xclbin the IRON harness builds (`NPUKernel(..., kernel_name="MLIR_AIE")`).
 const IRON_KERNEL_NAME: &str = "MLIR_AIE";
 /// What the core computes: scalar F32 with the AIE2p unit's own rounding (not IEEE-RNE for add; see the
-/// NPU notes), no fused contraction; every conversion to BF16 rounds to nearest, ties to even. Part of the
-/// core identity.
+/// NPU notes), no fused contraction; every conversion of a float to BF16 rounds to nearest, ties to even
+/// (an integer converts through F32 first, so one above 2^24 rounds twice). A matrix fragment's multiply is
+/// the unit's own: bf16 products into f32 accumulators in `k` order, each add faithful and a subnormal result
+/// flushed to zero. No scalar BF16 operator lowers. Part of the core identity.
 const NUMERICAL_CONTRACT: &str = "f32-scalar-aie2p-v2";
 /// The core object's ABI: interleaved `(ptr, u32 len)` pairs in binding order, each length in elements of a
 /// buffer of F32, I32 or BF16 as stored ([`poot_target::AieElement`]), and [`AIE_CORE_PROLOGUE`] run on entry.

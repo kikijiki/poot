@@ -56,7 +56,11 @@ to a core.
 - **Host buffers.** Tensors share one host buffer per direction and element type. The device binds at most five. A region
   that needs more is refused by that limit.
 - **Rounding.** Every core sets its rounding mode to nearest, ties to even, as its first instruction. On a new hardware
-  context the mode is toward minus infinity, and a mode one run sets is still there at the next.
+  context the mode is toward minus infinity, and a mode one run sets is still there at the next. A float converted to
+  `BF16` rounds once in that mode. An integer converts through `F32` first, so one above 2^24 rounds twice.
+- **No scalar `BF16` arithmetic.** A core loads, stores, selects and converts `BF16` values, and multiplies them in a
+  [matrix fragment](#matrix-fragments). Every operator on a `BF16` value is a typed refusal, because no numerical contract
+  covers one.
 
 Verified on hardware, in a core handed to the compiler as a kernel body:
 
@@ -65,6 +69,26 @@ Verified on hardware, in a core handed to the compiler as a kernel body:
 - A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
 
 This is the compiler's ABI, not model support: the planner still admits no `BF16` equation for XDNA2.
+
+### Matrix fragments
+
+An XDNA2 core has a matrix unit for one tile, `C[4, 8] += A[4, 8] x B[8, 8]`, with `BF16` operands and `F32` accumulators.
+The compiler lowers it to eight multiply-accumulates, one for each step of the contracted extent, in order.
+
+- A kernel body states it with the kernel IR's fragment statements, the ones the GPU matrix units use. The reference CPU
+  interpreter runs them too.
+- The device reports the unit as one 4x8x8 `BF16` config whose elements cannot be addressed one at a time. Element access
+  is refused by the kernel verifier.
+- Typed refusals: other tile shapes, `F16` operands, and fragments staged in workgroup memory. Every GPU target refuses the
+  4x8x8 tile before any compiler tool runs.
+- The unit's adds are not rounded to nearest: each is within one unit in the last place, and a subnormal result becomes
+  zero. No numerical contract is stated for it.
+
+Verified on hardware, in a core handed to the compiler as a kernel body: on small integer data, where every partial sum is
+exact, one tile equals the CPU oracle bit for bit. So do three tiles loaded out of wider operands and added into one
+accumulator. Data whose sums round was not compared.
+
+No planned equation uses the unit: the [matmul](#verified-matmul) below is scalar.
 
 ### Verified: pointwise F32 ops
 
@@ -148,7 +172,7 @@ The loaded rate is the worst of two measurements: it came from 15 tiles streamin
 the same kind did not slow those shapes. Other power modes, GPU memory traffic and a second process using the NPU were
 not measured.
 
-The core is scalar and slow. There is no vector kernel.
+The planned core is scalar and slow. No schedule uses the vector or matrix unit.
 
 ### Not verified
 

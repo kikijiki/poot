@@ -68,6 +68,17 @@ pub(crate) fn admit_value_dtypes(g: &Graph, target: TargetId) -> Result<(), Plan
         .try_for_each(|id| device_dtype(g, id, target).map(drop))
 }
 
+/// The storage of the carried state `input` on `target`: its declared dtype, densely stored (a state holds no
+/// weight bytes, so none of the packed lanes [`value_storage_kind`] chooses is one of its forms).
+pub(crate) fn state_buffer_storage(
+    g: &Graph,
+    input: ValueId,
+    target: TargetId,
+) -> Result<poot_target::BufferStorage, PlanError> {
+    let kind = StorageKind::Dense(device_dtype(g, input, target)?);
+    Ok(ValueStorage::new(kind).buffer_storage())
+}
+
 /// The device dtype of value `id`, or the refusal naming it.
 fn device_dtype(g: &Graph, id: ValueId, target: TargetId) -> Result<DeviceDType, PlanError> {
     let dtype = g.aval(id).dtype;

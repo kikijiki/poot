@@ -646,6 +646,7 @@ fn pipeline(g: &Graph, devices: &[u32]) -> StagedProgram {
                 after_layers: vec![0, 1],
                 devices: devices.iter().map(|&d| DeviceId(d)).collect(),
             },
+            residency: None,
         },
         &CompileOptions::new(CompileLimits::STANDARD),
     )
@@ -1302,6 +1303,7 @@ fn tensor_program(g: &Graph, map: &Arc<WeightMap>) -> StagedProgram {
                 devices: vec![DeviceId(0), DeviceId(1)],
                 weights: Arc::clone(map),
             },
+            residency: None,
         },
         &CompileOptions::new(CompileLimits::STANDARD),
     )

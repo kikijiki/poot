@@ -7,6 +7,7 @@
 @enum	Capability	crates/poot-graph-plan/src/refusal.rs
 Capability	CollectiveInStage	covered	crates/poot-npu/src/xdna_lowering/tests.rs	plan_eqn_refuses_for_aie_what_has_no_serialized_schedule
 Capability	PeerCopy	covered	crates/poot-graph-plan/src/staged/devices/tests.rs	a_two_device_pipeline_without_peer_copies_is_refused_before_any_stage_is_compiled
+Capability	StateStorage	covered	crates/poot-graph-plan/src/multi_device/tests/residency.rs	a_target_that_cannot_take_a_home_refuses_naming_the_state_and_device
 Capability	ImportedKernelPlanning	covered	crates/poot-graph-plan/tests/refusal_coverage.rs	a_standalone_packed_dequant_is_an_imported_kernel_planning_refusal
 Capability	DtypeLowering	covered	crates/poot-graph-plan/src/compile.rs	compile_refuses_an_equation_the_traced_graph_cannot_run
 Capability	E4m3Storage	covered	crates/poot-graph-plan/src/tests.rs	e4m3fn_scatter_update_materializes_exact_packed_output_and_keys_all_shapes

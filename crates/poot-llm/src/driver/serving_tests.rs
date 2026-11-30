@@ -1243,24 +1243,32 @@ fn only_committed_tokens_enter_the_sampler() {
     };
     // The fake picks token 1 every time.
     assert_eq!(step(&mut rig, PREFILL1, &mut sampler), [1]);
-    assert_eq!(sampler.seen(3), 1, "the prompt seeds the context");
-    assert_eq!(sampler.seen(1), 0, "a pick is not history until committed");
+    assert!(sampler.in_prompt(3), "the prompt seeds the context");
+    assert_eq!(sampler.generated_count(3), 0, "and generates nothing");
+    assert_eq!(
+        sampler.generated_count(1),
+        0,
+        "a pick is not history until committed"
+    );
     rig.driver.commit(seq, 1, &mut sampler).unwrap();
-    assert_eq!(sampler.seen(1), 1, "the kept token is");
+    assert_eq!(sampler.generated_count(1), 1, "the kept token is");
     // A window of two picks, one kept: one observation, and the draft (7) never.
     let picks = step(&mut rig, RowWork::Decode { ahead: &[7] }, &mut sampler);
     assert_eq!(picks, [1, 1]);
     assert_eq!(
-        sampler.seen(1),
+        sampler.generated_count(1),
         1,
         "an uncommitted window pick is not history"
     );
     rig.driver.commit(seq, 1, &mut sampler).unwrap();
-    assert_eq!((sampler.seen(1), sampler.seen(7)), (2, 0));
+    assert_eq!(
+        (sampler.generated_count(1), sampler.generated_count(7)),
+        (2, 0)
+    );
     // A result dropped with `kept = 0` leaves the sampler as the sequence is.
     assert_eq!(step(&mut rig, DECODE, &mut sampler), [1]);
     rig.driver.commit(seq, 0, &mut sampler).unwrap();
-    assert_eq!(sampler.seen(1), 2);
+    assert_eq!(sampler.generated_count(1), 2);
 }
 
 /// Unloading an adapter generation is retryable and leaves nothing behind: a failing `remove_entry`
@@ -2030,7 +2038,7 @@ fn a_dropped_draw_makes_the_next_adjusted_step_seed_the_history_row_again() {
             .borrow()
             .state_bytes
             .iter()
-            .filter(|bytes| bytes.len() == 2 * VOCAB * 4)
+            .filter(|bytes| bytes.len() == poot_blocks::sampling::HISTORY_CHANNELS * VOCAB * 4)
             .count()
     };
     let step = |rig: &mut Rig<Serving>, sampler: &mut Sampler, work| {

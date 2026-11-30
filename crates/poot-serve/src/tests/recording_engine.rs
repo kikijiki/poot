@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 
 use poot_executor::ExecError;
+use poot_llm::TokenLogprob;
 use poot_llm::driver::error::{DriverError, FailureClass, InvalidRequest};
 use poot_llm::driver::{Encoded, PrefixOutcome, PrefixSkip, Release, RowSpeculation};
 use poot_models::io::RequestInputs;
@@ -116,6 +117,8 @@ pub(crate) struct RecordingEngine {
     pub(crate) release_error: Option<String>,
     /// A token the detokenizer fails on.
     pub(crate) undetokenizable: Option<u32>,
+    /// The text services that spell the tokens, as the driver's engine does; without one a token is `<id>`.
+    pub(crate) codec: Option<poot_text::TextCodec>,
     /// Answers each `Encode` step.
     pub(crate) on_encode: EncodeHook,
     /// Sees each row's sampler once per step, as the driver's pick would.
@@ -148,6 +151,7 @@ impl RecordingEngine {
             speculation: None,
             release_error: None,
             undetokenizable: None,
+            codec: None,
             on_encode: Box::new(|rows| Ok(default_encoded(rows))),
             probe: Box::new(|_, _| {}),
             adapters: Vec::new(),
@@ -233,17 +237,24 @@ impl ServeEngine for RecordingEngine {
         &self.eos
     }
 
-    /// One `<id>` per token.
-    fn decode(&self, tokens: &[u32]) -> Result<String, TextError> {
-        self.check_detokenizable(tokens)?;
-        Ok(tokens.iter().map(|token| format!("<{token}>")).collect())
+    /// One `<id>` per generated token, or the codec's text.
+    fn generated_text(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError> {
+        let generated = &tokens[gen_start..];
+        self.check_detokenizable(generated)?;
+        match &self.codec {
+            Some(codec) => codec.generated_text(tokens, gen_start),
+            None => Ok(generated.iter().map(|token| format!("<{token}>")).collect()),
+        }
     }
 
-    /// `<id>` for the newest token, so a stop string names tokens.
-    fn piece(&self, tokens: &[u32], _gen_start: usize) -> Result<String, TextError> {
+    /// `<id>` for the newest token, so a stop string names tokens, or the codec's piece.
+    fn piece(&self, tokens: &[u32], gen_start: usize) -> Result<String, TextError> {
         let newest = *tokens.last().expect("a token");
         self.check_detokenizable(&[newest])?;
-        Ok(format!("<{newest}>"))
+        match &self.codec {
+            Some(codec) => codec.stream_piece(tokens, gen_start),
+            None => Ok(format!("<{newest}>")),
+        }
     }
 
     fn open(&mut self, request: OpenRequest<'_>) -> Result<Opening<FakeSeq>, EngineError> {
@@ -324,11 +335,23 @@ impl ServeEngine for RecordingEngine {
                 Vec::new()
             };
             state.pending = tokens.len();
+            // A sampler that records logprobs gets one record per pick: the pick, then token 3.
+            let logprobs = match row.sampler.logprob_count() {
+                Some(count) => tokens
+                    .iter()
+                    .map(|&token| TokenLogprob {
+                        token,
+                        logprob: -0.5,
+                        top: [(token, -0.5), (3, -1.5)].into_iter().take(count).collect(),
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
             results.push(RowResult {
                 seq: row.seq,
                 consumed,
                 tokens,
-                logprobs: Vec::new(),
+                logprobs,
                 speculation: match (row.work, self.speculation) {
                     (Work::Decode, Some(speculation)) => speculation,
                     _ => RowSpeculation::NotApplicable,

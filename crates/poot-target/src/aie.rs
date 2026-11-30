@@ -6,7 +6,7 @@
 //! has its own descriptor instead of borrowing the GPU-shaped [`crate::DeviceCaps`] fields, and a limit
 //! nobody measured is [`Queried::Unknown`], never a plausible number.
 
-use crate::{BufferStorage, ElementKind, Queried};
+use crate::{BufferStorage, ElementKind, MatrixUnits, Queried};
 
 /// The AIE core instruction set a core object is compiled for (`llc --march=`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -128,6 +128,11 @@ impl AieTargetId {
         }
     }
 
+    /// The matrix units of this target's cores ([`MatrixUnits::aie`]).
+    pub fn matrix_units(self) -> MatrixUnits {
+        MatrixUnits::aie(self.isa())
+    }
+
     /// Revision of the host/core binding and link-recipe ABI poot lowers to for this target. A loader
     /// refuses an artifact whose revision it does not implement.
     pub const fn abi_revision(self) -> u32 {
@@ -167,6 +172,10 @@ pub struct AieCaps {
     /// The widths of a model step the device prepares region artifacts for. The AMD device states its own
     /// when it can run a wide step (POOT-1282); until then it is the empty set.
     pub step_widths: crate::StepWidths,
+    /// The matrix units of the target's cores ([`AieTargetId::matrix_units`]): what a schedule that
+    /// multiplies in fragments reads, as it reads [`crate::DeviceCaps::matrix_units`] on a GPU. It is the
+    /// core ISA's, so nothing is queried; no planner path schedules fragments on an AIE core yet.
+    pub matrix_units: MatrixUnits,
 }
 
 /// The bounds of one region artifact: how many planned equations a partition can run at once and how many

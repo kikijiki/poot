@@ -12,9 +12,12 @@
 //! through that feature, not through a forwarder here (a forwarder whose only purpose is to be a non-test
 //! reference is laundering, ADR-0113's Context).
 
+use std::sync::Arc;
+
 use poot_graph_ir::{Eqn, Graph, MatmulPrecision};
 use poot_target::{Backend, DeviceCaps};
 
+use crate::multi_device::ResidencyPlan;
 use crate::multi_device::topology::DeviceId;
 use crate::staged::{
     DevicePlacement, ExpertPlacement, Partition, StagedCompileError, StagedProgram, TargetSet,
@@ -112,9 +115,35 @@ pub fn compile_on(
     experts: ExpertPlacement,
     options: &CompileOptions,
 ) -> Result<StagedProgram, StagedCompileError> {
+    compile_one_device(g, targets, device, experts, None, options)
+}
+
+/// `g` through the staged pipeline on the one device `device` of `targets`, every expert table resident, under
+/// the planned `residency` of the devices that each hold its states; `None` is the device's own choice.
+pub fn compile_homed(
+    g: &Graph,
+    targets: &TargetSet,
+    device: DeviceId,
+    residency: Option<Arc<ResidencyPlan>>,
+    options: &CompileOptions,
+) -> Result<StagedProgram, StagedCompileError> {
+    let experts = ExpertPlacement::AllResident;
+    compile_one_device(g, targets, device, experts, residency, options)
+}
+
+/// The one partition a single-device helper states.
+fn compile_one_device(
+    g: &Graph,
+    targets: &TargetSet,
+    device: DeviceId,
+    experts: ExpertPlacement,
+    residency: Option<Arc<ResidencyPlan>>,
+    options: &CompileOptions,
+) -> Result<StagedProgram, StagedCompileError> {
     let partition = Partition {
         experts,
         devices: DevicePlacement::Single(device),
+        residency,
     };
     compile_staged(g, targets, &partition, options)
 }

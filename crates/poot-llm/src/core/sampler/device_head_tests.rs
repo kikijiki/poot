@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use poot_blocks::sampling::{
-    Adjust, HISTORY_WRITE_TAG, LogprobRecord, SampleSpec, SamplerInput, sample_head,
+    Adjust, HISTORY_CHANNELS, HISTORY_WRITE_TAG, HistoryChannel, LogprobRecord, SampleSpec,
+    SamplerInput, sample_head,
 };
 use poot_eval::{EvalOptions, Value, eval};
 use poot_graph_ir::op::MASKED_LOGIT;
@@ -47,7 +48,7 @@ struct Row {
 /// What a step produced.
 struct Run {
     record: HostTensor,
-    /// The carried history pool after the step, `[pool_rows, 2, vocab]` flattened.
+    /// The carried history pool after the step, `[pool_rows, HISTORY_CHANNELS, vocab]` flattened.
     pool: Option<Vec<f32>>,
 }
 
@@ -128,7 +129,10 @@ impl Head {
         if self.spec.adjust != Adjust::None {
             put(
                 self.state.expect("an adjusted head carries the history"),
-                HostTensor::f32(vec![self.pool_rows, 2, self.vocab], pool.to_vec()),
+                HostTensor::f32(
+                    vec![self.pool_rows, HISTORY_CHANNELS, self.vocab],
+                    pool.to_vec(),
+                ),
             );
             put(
                 self.slot(&SamplerInput::Penalty.key().to_string()),
@@ -204,16 +208,13 @@ impl Row {
     }
 }
 
-/// The history pool with `sampler`'s counts and bias in pool row `row`.
+/// The history pool with `sampler`'s history row ([`Sampler::history_row`], what the driver seeds the
+/// device with) in pool row `row`.
 fn pool_with(pool_rows: usize, vocab: usize, entries: &[(usize, &Sampler)]) -> Vec<f32> {
-    let mut pool = vec![0.0f32; pool_rows * 2 * vocab];
+    let width = HISTORY_CHANNELS * vocab;
+    let mut pool = vec![0.0f32; pool_rows * width];
     for &(row, sampler) in entries {
-        for (&token, &count) in &sampler.counts {
-            pool[(row * 2) * vocab + token as usize] = count as f32;
-        }
-        for (&token, &bias) in &sampler.logit_bias {
-            pool[(row * 2 + 1) * vocab + token as usize] = bias;
-        }
+        pool[row * width..(row + 1) * width].copy_from_slice(&sampler.history_row(vocab));
     }
     pool
 }
@@ -252,11 +253,13 @@ fn scrambled(vocab: usize, salt: u32) -> Vec<f32> {
         .collect()
 }
 
-/// A sampler with penalties, a logit bias and an observed history.
+/// A sampler with penalties, a logit bias, a prompt and an observed history. Token 5 is in both; 7 and
+/// 12 are in the prompt only, 7 twice.
 fn history_sampler(temperature: f32, top_p: f32) -> Sampler {
     let mut s = Sampler::new(temperature, 0, top_p, 11)
         .with_penalties(1.3, 0.2, 0.1)
         .with_logit_bias(HashMap::from([(4u32, 0.8f32), (9, -3.0), (21, 2.5)]));
+    s.seed_context(&[5, 7, 7, 12]);
     for (token, times) in [(0u32, 3), (2, 1), (5, 2), (21, 2), (30, 1)] {
         for _ in 0..times {
             s.observe(token);
@@ -276,8 +279,8 @@ fn the_adjusted_head_publishes_the_host_token_and_logprobs() {
     const VOCAB: usize = 96;
     const N: usize = 4;
     let allowed: Vec<u32> = (0..24).map(|i| 5 + 3 * i).collect();
-    let constraint =
-        || poot_text::Constraint::choices(allowed.iter().map(|&id| vec![id]).collect(), 95);
+    let choices: Vec<Vec<u32>> = allowed.iter().map(|&id| vec![id]).collect();
+    let constraint = || super::test_only::id_choices(&choices, VOCAB as u32, 95);
     let samplers = || -> Vec<Sampler> {
         vec![
             history_sampler(0.0, 1.0).with_logprobs(N),
@@ -437,11 +440,12 @@ fn the_draw_under_penalties_bias_and_top_p_stays_in_the_exact_nucleus() {
     }
 }
 
-/// The head adds the drawn token to the counts of the rows its write map names, leaves the bias channel
-/// and every other pool row as they were, and writes nothing for a row whose map entry is `-1`.
+/// The head adds the drawn token to the generated counts of the rows its write map names, leaves the
+/// prompt and bias channels and every other pool row as they were, and writes nothing for a row whose map
+/// entry is `-1`.
 ///
-/// Mutation: in `Adjusted::carry` drop the `hit` term (carry `self.counts` unchanged); the written row's
-/// count stays.
+/// Mutation: in `Adjusted::carry` drop the `hit` term (carry `self.generated` unchanged); the written
+/// row's count stays.
 #[test]
 fn the_head_adds_the_drawn_token_to_the_rows_it_writes() {
     const VOCAB: usize = 40;
@@ -471,33 +475,70 @@ fn the_head_adds_the_drawn_token_to_the_rows_it_writes() {
         .chunks(2)
         .map(|pair| pair[0] as usize)
         .collect();
-    let at = |pool: &[f32], row: usize, channel: usize, token: usize| {
-        pool[(row * 2 + channel) * VOCAB + token]
+    let at = |pool: &[f32], row: usize, channel: HistoryChannel, token: usize| {
+        pool[(row * HISTORY_CHANNELS + channel.index()) * VOCAB + token]
     };
-    // Row 0: the count of its token in pool row 2 grew by one; the bias channel is as before.
+    // Row 0: the generated count of its token in pool row 2 grew by one.
+    let generated = HistoryChannel::Generated;
     assert_eq!(
-        at(&after, 2, 0, tokens[0]),
-        at(&before, 2, 0, tokens[0]) + 1.0
+        at(&after, 2, generated, tokens[0]),
+        at(&before, 2, generated, tokens[0]) + 1.0
     );
     // Row 2 wrote pool row 0: the drawn token's count is one over pool row 3's.
     assert_eq!(
-        at(&after, 0, 0, tokens[2]),
-        at(&before, 3, 0, tokens[2]) + 1.0
+        at(&after, 0, generated, tokens[2]),
+        at(&before, 3, generated, tokens[2]) + 1.0
     );
-    for channel_token in 0..VOCAB {
-        assert_eq!(
-            at(&after, 2, 1, channel_token),
-            at(&before, 2, 1, channel_token)
-        );
-        assert_eq!(
-            at(&after, 0, 1, channel_token),
-            at(&before, 3, 1, channel_token)
-        );
+    // The prompt and bias channels are carried as they were.
+    for channel in [HistoryChannel::Prompt, HistoryChannel::Bias] {
+        for token in 0..VOCAB {
+            assert_eq!(
+                at(&after, 2, channel, token),
+                at(&before, 2, channel, token)
+            );
+            assert_eq!(
+                at(&after, 0, channel, token),
+                at(&before, 3, channel, token)
+            );
+        }
     }
     // Pool rows no write map named are untouched; the dropped write left pool row 1 as it was.
-    let row_of = |pool: &[f32], row: usize| pool[row * 2 * VOCAB..(row + 1) * 2 * VOCAB].to_vec();
+    let width = HISTORY_CHANNELS * VOCAB;
+    let row_of = |pool: &[f32], row: usize| pool[row * width..(row + 1) * width].to_vec();
     assert_eq!(row_of(&after, 1), row_of(&before, 1), "a dropped write");
     assert_eq!(row_of(&after, 3), row_of(&before, 3), "an unnamed pool row");
+}
+
+/// POOT-1257 SC-002 on the suffix every device runs: a token the prompt holds three times is penalized
+/// by neither the presence nor the frequency penalty, and by the repetition penalty once. Token 3 leads
+/// the raw row by one over token 5, and only the repetition penalty moves the pick off it.
+///
+/// Mutation: in `adjust_logits` subtract the presence penalty where `seen` holds (not `produced`); the
+/// presence row picks token 5.
+#[test]
+fn the_head_penalizes_a_prompt_token_by_repetition_only() {
+    const VOCAB: usize = 16;
+    let mut logits = vec![0.0f32; VOCAB];
+    logits[3] = 4.0;
+    logits[5] = 3.0;
+    let head = Head::new(SampleSpec::draw(SampleRule::Greedy).adjusted(), 1, VOCAB, 1);
+    for (name, (repetition, presence, frequency), want) in [
+        ("presence", (1.0, 10.0, 0.0), 3),
+        ("frequency", (1.0, 0.0, 10.0), 3),
+        ("repetition", (2.0, 0.0, 0.0), 5),
+    ] {
+        let mut sampler = Sampler::greedy().with_penalties(repetition, presence, frequency);
+        sampler.seed_context(&[3, 3, 3]);
+        let row = Row::neutral(logits.clone()).adjusted_by(&sampler);
+        let run = head.run(&[row], &pool_with(1, VOCAB, &[(0, &sampler)]));
+        let token = run.record.as_i32().unwrap()[0];
+        assert_eq!(token, want, "{name}");
+        assert_eq!(
+            sampler.pick(&logits).unwrap() as i32,
+            want,
+            "{name}: the host reference"
+        );
+    }
 }
 
 /// A NaN under a guided mask is still the draw's fault: the mask is added to the raw logits, never

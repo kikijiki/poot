@@ -632,6 +632,7 @@ mod tests {
                 core_work_per_run: poot_target::Queried::Unknown,
             },
             step_widths: poot_target::StepWidths::NONE,
+            matrix_units: AieTargetId::Xdna2.matrix_units(),
         };
         match finalize_aie(
             &grid,

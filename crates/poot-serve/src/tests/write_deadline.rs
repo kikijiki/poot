@@ -81,12 +81,11 @@ fn write_deadline_bounds_production_stream_after_a_piece_saturates() {
     configure_response_writes(&server, write_timeout).expect("configure finalization timeout");
 
     let piece = "x".repeat(8 * 1024 * 1024);
-    let req: CompletionReq = serde_json::from_value(serde_json::json!({
+    let req: CompletionReq = request_of(serde_json::json!({
         "prompt": "a",
         "max_tokens": 1,
         "stream": true,
-    }))
-    .expect("finalization request");
+    }));
     let metrics = Arc::new(test_metrics("write-finalization"));
     let live_connections = Arc::new(AtomicUsize::new(1));
     let handler_connections = Arc::clone(&live_connections);

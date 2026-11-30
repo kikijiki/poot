@@ -92,7 +92,8 @@ ir_node! {
 pub const BUFFER_PARAM_ALIGN: u64 = 16;
 
 /// The lane count of a collective scope: one 32-lane subgroup (an NVPTX warp, a gfx11 wave32, a Vulkan
-/// subgroup of size 32), or half of a wider one. Every `Wmma*` statement and every
+/// subgroup of size 32), or half of a wider one. Every `Wmma*` statement over a
+/// [`FragmentHolder::Subgroup`](crate::FragmentHolder::Subgroup) fragment and every
 /// [`Rvalue::SubgroupShuffleXor`](crate::Rvalue::SubgroupShuffleXor) is executed by all of these lanes together or by none; the verifier proves
 /// it (`Body::verify`'s collective-participation check).
 pub const COLLECTIVE_LANES: u32 = 32;

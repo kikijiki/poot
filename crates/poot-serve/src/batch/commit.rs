@@ -125,7 +125,7 @@ fn flush_text<E: ServeEngine>(
     fate: &mut SlotFate,
 ) -> Result<(), TextError> {
     if !slot.tracks_text() {
-        slot.text = engine.decode(&slot.tokens[slot.prompt_len..])?;
+        slot.text = engine.generated_text(&slot.tokens, slot.prompt_len)?;
         return Ok(());
     }
     let tail = slot.stops.finish();

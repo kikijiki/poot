@@ -20,6 +20,7 @@
 
 use crate::buffer_plan::plan_buffers;
 use crate::graph_validation::ValidationPacketPlan;
+use crate::multi_device::residency::StageHomes;
 use crate::npu::{NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget};
 use crate::passes::dtype_widen::{
     fold_dense_bf16_row_gathers, fold_dense_contractions, lower_nonlast_reduces,
@@ -27,7 +28,7 @@ use crate::passes::dtype_widen::{
 use crate::planner::{OutputBuffer, plan_eqn_compiled, plan_graph};
 use crate::predicates::GraphTables;
 use crate::refusal::{Pins, refusal_at};
-use crate::state_commit::StateCommitPlan;
+use crate::state_commit::{StateCommitPlan, check_state_homes};
 use crate::storage_analysis::admit_value_dtypes;
 #[cfg(feature = "test-support")]
 use crate::types::{DispatchPlanError, ScratchDecl};
@@ -60,6 +61,8 @@ use crate::{
 mod package;
 use package::package;
 pub use package::{ArtifactGranularity, Region};
+mod state_forms;
+pub(crate) use state_forms::state_forms;
 
 /// What a graph is compiled for: the target and the device's measured capabilities (card 522). Passes and
 /// the planner read it; tracers never see it.
@@ -1028,6 +1031,24 @@ pub fn compile(
     target: &Target,
     options: &CompileOptions,
 ) -> Result<Program, CompileError> {
+    compile_in_homes(g, target, options, None)
+}
+
+/// The passes `compile` runs before it fits a graph to a GPU's limits, and what they declined on the way.
+struct FrontEnd<'t> {
+    pipeline: PassPipeline<'t>,
+    numerical_declines: Vec<NumericalRewriteDecline>,
+    declines: Vec<FusionDecline>,
+}
+
+/// Admit `g`, apply the LoRA transform, and run [`compile`]'s passes up to and including
+/// `fold_dense_contractions`: every pass before the target's limits and stored extents. [`compile_in_homes`]
+/// goes on from here; [`state_forms`] reads from here which extents each carried state can be stored in.
+fn front_end<'t>(
+    g: &Graph,
+    target: &'t Target,
+    options: &'t CompileOptions,
+) -> Result<FrontEnd<'t>, CompileError> {
     refuse_foreign_feedback(target, options.register_feedback.as_ref())?;
     let budget = GraphBudget::of(&options.limits);
     budget.admit("compile input", g)?;
@@ -1046,26 +1067,6 @@ pub fn compile(
     // rewrites it: a pass preserves the words, so its casts are the traced ones.
     refuse_unproven_i32_casts(g)?;
     refuse_unproven_expert_ids(g)?;
-    // The passes that fit a graph to a GPU's limits read its capabilities; an AIE target has none of them
-    // (no grid, no single-buffer limit, no tensor cores, no contraction lowering), so those passes are
-    // GPU stages and an AIE compile does not run them.
-    #[cfg(any(test, feature = "test-support"))]
-    let capped = match (target, options.buffer_limit) {
-        (Target::Gpu { caps, .. }, Some(limit)) => Some(DeviceCaps {
-            max_buffer_bytes: limit.get().min(caps.max_buffer_bytes),
-            ..*caps
-        }),
-        _ => None,
-    };
-    #[cfg(not(any(test, feature = "test-support")))]
-    let capped: Option<DeviceCaps> = None;
-    // What the target lowers is the target's declaration (`Target::lowers`), one answer per rewrite; the
-    // pipeline below asks it and has no GPU branch of its own.
-    let lowers = |rewrite| {
-        target
-            .lowers(rewrite)
-            .map(|lowering| (lowering.backend, capped.as_ref().unwrap_or(lowering.caps)))
-    };
     let npu = options.npu.as_ref().map(NpuHandle::lowering);
     let mut pipeline = PassPipeline::new(g, target, options.limits, npu);
     // An Intel NPU narrows F32 to its arithmetic width as a graph transform, first, so every later pass and
@@ -1112,9 +1113,52 @@ pub fn compile(
     )?);
     pipeline.reject_escapes(restored)?;
     pipeline.run("fold_dense_contractions", fold_dense_contractions)?;
+    Ok(FrontEnd {
+        pipeline,
+        numerical_declines,
+        declines,
+    })
+}
+
+/// [`compile`], with the carried states of `g` stored in the forms `homes` gives them, which
+/// [`crate::compile_staged`] states under a planned residency. A state the target cannot store in its home's
+/// form is a [`crate::Capability::StateStorage`] refusal; `None` leaves each form to the target.
+pub(crate) fn compile_in_homes(
+    g: &Graph,
+    target: &Target,
+    options: &CompileOptions,
+    homes: Option<&StageHomes>,
+) -> Result<Program, CompileError> {
+    let FrontEnd {
+        mut pipeline,
+        numerical_declines,
+        declines,
+    } = front_end(g, target, options)?;
+    // The passes that fit a graph to a GPU's limits read its capabilities; an AIE target has none of them
+    // (no grid, no single-buffer limit, no tensor cores, no contraction lowering), so those passes are
+    // GPU stages and an AIE compile does not run them.
+    #[cfg(any(test, feature = "test-support"))]
+    let capped = match (target, options.buffer_limit) {
+        (Target::Gpu { caps, .. }, Some(limit)) => Some(DeviceCaps {
+            max_buffer_bytes: limit.get().min(caps.max_buffer_bytes),
+            ..*caps
+        }),
+        _ => None,
+    };
+    #[cfg(not(any(test, feature = "test-support")))]
+    let capped: Option<DeviceCaps> = None;
+    // What the target lowers is the target's declaration (`Target::lowers`), one answer per rewrite; the
+    // pipeline below asks it and has no GPU branch of its own.
+    let lowers = |rewrite| {
+        target
+            .lowers(rewrite)
+            .map(|lowering| (lowering.backend, capped.as_ref().unwrap_or(lowering.caps)))
+    };
+    let npu = options.npu.as_ref().map(NpuHandle::lowering);
     if let Some((backend, caps)) = lowers(Rewrite::FitToLimits) {
-        pipeline.try_run("legalize", |g| {
-            transform::legalize(g, backend, caps, &options.limits)
+        pipeline.try_run("legalize", |g| -> Result<Graph, CompileError> {
+            let split = transform::legalize(g, backend, caps, &options.limits)?;
+            transform::pad_kv_extents(&split, backend, caps, &options.limits, homes)
         })?;
     }
     pipeline.run("fold_dense_bf16_row_gathers", fold_dense_bf16_row_gathers)?;
@@ -1275,6 +1319,11 @@ pub fn compile(
         },
         npu,
     )?;
+    // Whatever the passes did (a target that pads no cache, a legalization a revert took back), a state is
+    // stored in its home's form or the compile is refused.
+    if let Some(homes) = homes {
+        check_state_homes(&graph, target.id(), homes)?;
+    }
     let state_commit = planned.state_commit;
     let validation = device_validation::validation_packet_plan(&graph);
     let regions = package(&graph, &planned.plans, target, npu)?;
@@ -2314,6 +2363,7 @@ mod tests {
                     core_work_per_run: Queried::Unknown,
                 },
                 step_widths: poot_target::StepWidths::NONE,
+                matrix_units: poot_target::AieTargetId::Xdna2.matrix_units(),
             },
         })
     }

@@ -5,11 +5,15 @@
 use poot_executor::Device;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
+use poot_runtime_common::host_memory::meminfo_bytes;
 use poot_target::dram_channels::DramChannels;
-use poot_target::{MemoryDomain, MemoryTopology};
+use poot_target::{MemoryDomain, MemoryTopology, Queried};
 use poot_wgpu_device::device::WgpuDevice;
 
+/// POOT-1274: it also states the size of the host's memory, which admission holds the `Host` domain against.
 /// Mutation: make `WgpuContext::memory_topology` report `MemoryDomain::Local`; this row goes red on the iGPU.
+/// Mutation: build the topology with `MemoryTopology::unmeasured`; the memory's size is unknown and the row goes
+/// red.
 #[test]
 fn the_unified_memory_adapter_reports_the_host_domain_on_wgpu() {
     let Some(device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {
@@ -20,9 +24,12 @@ fn the_unified_memory_adapter_reports_the_host_domain_on_wgpu() {
         eprintln!("POOT-SKIP: {adapter} is not a known unified-memory part (Strix Halo)");
         return;
     }
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("Linux states its memory");
+    let total = meminfo_bytes(&meminfo, "MemTotal").expect("a total");
     assert_eq!(
         device.memory_topology(),
-        MemoryTopology::unmeasured(MemoryDomain::Host),
-        "{adapter}: a unified-memory adapter is Host, shares nothing and has no measured staging cost"
+        MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total)),
+        "{adapter}: a unified-memory adapter is Host on this host's memory, shares nothing and has no measured \
+         staging cost"
     );
 }

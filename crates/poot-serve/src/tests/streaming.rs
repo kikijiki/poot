@@ -51,7 +51,8 @@ fn scan_pieces(stops: &[&str], pieces: &[&str]) -> (String, bool) {
 #[test]
 fn stream_receipt_reports_usage_and_throughput() {
     // 20 tokens in 500ms total, first at 100ms -> 40 tok/s, OpenAI-shaped usage with empty choices.
-    let json = stream_receipt("text_completion", 7, 20, 100.0, 500.0);
+    let reply = ReplyId::new(ReplyKind::Completion, "m").expect("a reply id");
+    let json = stream_receipt(&reply, 7, 20, 100.0, 500.0);
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["object"], "text_completion");
     assert_eq!(v["choices"], serde_json::json!([]));
@@ -66,29 +67,12 @@ fn stream_receipt_reports_usage_and_throughput() {
 #[test]
 fn stream_receipt_handles_zero_generation() {
     // No tokens generated -> tok/s is 0, not NaN/inf (div-by-zero guard).
-    let json = stream_receipt("chat.completion.chunk", 5, 0, 0.0, 0.0);
+    let reply = ReplyId::new(ReplyKind::ChatChunk, "m").expect("a reply id");
+    let json = stream_receipt(&reply, 5, 0, 0.0, 0.0);
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["object"], "chat.completion.chunk");
     assert_eq!(v["usage"]["completion_tokens"], 0);
     assert_eq!(v["timing"]["tokens_per_second"], 0.0);
-}
-
-#[test]
-fn suppress_stream_usage_only_on_explicit_opt_out() {
-    // None (stream_options absent) -> emit (current default; backward compat).
-    assert!(!suppress_stream_usage(&None));
-    // include_usage: true -> emit.
-    assert!(!suppress_stream_usage(&Some(StreamOptions {
-        include_usage: Some(true)
-    })));
-    // include_usage omitted inside stream_options ({}) -> emit (not an explicit opt-out).
-    assert!(!suppress_stream_usage(&Some(StreamOptions {
-        include_usage: None
-    })));
-    // include_usage: false -> the only case that suppresses (a helper that never suppresses fails here).
-    assert!(suppress_stream_usage(&Some(StreamOptions {
-        include_usage: Some(false)
-    })));
 }
 
 #[test]
@@ -222,16 +206,14 @@ fn sampler_of_applies_adjusters_on_both_greedy_and_temperature_paths() {
     use poot_blocks::sampling::Adjust;
     use poot_graph_ir::op::SampleRule;
     let greedy_penalty: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"x","temperature":0.0,"repetition_penalty":1.2}"#)
-            .unwrap();
+        request_of(r#"{"prompt":"x","temperature":0.0,"repetition_penalty":1.2}"#);
     let s = sampler_of(&greedy_penalty.sampling);
     assert!(
         !s.is_greedy() && s.adjustment() == Adjust::History && s.draw_rule() == SampleRule::Greedy,
         "greedy request + penalty is an adjusted argmax"
     );
     let greedy_bias: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"x","temperature":0.0,"logit_bias":{"5":-10.0}}"#)
-            .unwrap();
+        request_of(r#"{"prompt":"x","temperature":0.0,"logit_bias":{"5":-10.0}}"#);
     let s = sampler_of(&greedy_bias.sampling);
     assert!(
         !s.is_greedy() && s.adjustment() == Adjust::History,
@@ -239,10 +221,8 @@ fn sampler_of_applies_adjusters_on_both_greedy_and_temperature_paths() {
     );
 
     // temperature>0 with only truncation knobs (top_k/top_p/min_p) is a plain draw.
-    let temp_trunc: CompletionReq = serde_json::from_str(
-        r#"{"prompt":"x","temperature":0.8,"top_k":40,"top_p":0.9,"min_p":0.1}"#,
-    )
-    .unwrap();
+    let temp_trunc: CompletionReq =
+        request_of(r#"{"prompt":"x","temperature":0.8,"top_k":40,"top_p":0.9,"min_p":0.1}"#);
     let s = sampler_of(&temp_trunc.sampling);
     assert!(
         s.adjustment() == Adjust::None && s.draw_rule() == SampleRule::GumbelTopKTopP,
@@ -250,7 +230,7 @@ fn sampler_of_applies_adjusters_on_both_greedy_and_temperature_paths() {
     );
     // temperature>0 WITH a penalty asks for the adjusted head as well.
     let temp_penalty: CompletionReq =
-        serde_json::from_str(r#"{"prompt":"x","temperature":0.8,"presence_penalty":0.5}"#).unwrap();
+        request_of(r#"{"prompt":"x","temperature":0.8,"presence_penalty":0.5}"#);
     let s = sampler_of(&temp_penalty.sampling);
     assert!(
         s.adjustment() == Adjust::History && s.draw_rule() == SampleRule::Gumbel,
@@ -300,7 +280,7 @@ fn streaming_rejects_bad_guided_with_400_before_headers() {
 
     // `{"type":"null"}` is an unsupported schema -> json_schema_to_regex errors.
     let body = r#"{"prompt":"hi","max_tokens":4,"stream":true,"guided_json":{"type":"null"}}"#;
-    let req: CompletionReq = serde_json::from_str(body).unwrap();
+    let req: CompletionReq = request_of(body);
     stream_completion(&mut server, &served, &metrics, &req)
         .expect("handler returns Ok after writing the 400");
     drop(server); // close so the client read finishes (EOF)

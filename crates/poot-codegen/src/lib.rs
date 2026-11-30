@@ -65,9 +65,9 @@ pub enum CodegenTarget {
     /// PTX for NVIDIA/cudarc (triple `nvptx64-nvidia-cuda`).
     Nvptx,
     /// AIE core machine code for the AMD XDNA2 NPU, via Peano (`llc --march=aie2p`). One AIE core runs a
-    /// scalar loop kernel (no SPMD thread-index, no workgroup barrier, no LDS); the IRON harness tiles the
-    /// data and does host<->tile movement. The IR is plain scalar LLVM IR with flat `ptr` args (card 089 /
-    /// spec 057). The triple/datalayout come from Peano via `--march`, not the IR text. Its identity is
+    /// one-thread loop kernel (no SPMD thread-index, no workgroup barrier, no LDS); the IRON harness tiles
+    /// the data and does host<->tile movement. The IR is plain scalar LLVM IR with flat `ptr` args (card 089 /
+    /// spec 057), plus the aie2p vector intrinsics of its bf16 matrix fragment (POOT-1664). The triple/datalayout come from Peano via `--march`, not the IR text. Its identity is
     /// [`poot_target::AieTargetId::Xdna2`] (`TargetId::Aie`); the loadable artifact is linked by `poot-npu`.
     AieCore,
     /// HSACO for an AMD GPU (e.g. the Radeon 8060S, gfx1151) via the ROCm-flavored clang.
