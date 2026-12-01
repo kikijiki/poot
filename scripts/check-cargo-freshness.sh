@@ -2,7 +2,7 @@
 # Prove that a target directory several checkouts share never hands one checkout what was built for another, under
 # this repository's .cargo/config.toml. Several worktrees share one CARGO_TARGET_DIR (poot-cargo slots), and cargo's
 # unit hash for path packages omits the worktree path, so a unit built from worktree A's source is found again
-# when worktree B builds. Two cases, each with two throwaway workspaces and one target dir, B written before A is
+# when worktree B builds. Three cases, each with two throwaway workspaces and one target dir, B written before A is
 # built (so by file times B looks unchanged).
 #
 # 1. Sources. Only the fingerprint method keeps B from accepting A's unit (POOT-1037: the 2026-10-06 nightly made
@@ -13,6 +13,10 @@
 #    `poot-build-identity`: every build must embed its own checkout's HEAD, also when the cargo that runs it
 #    inherited another checkout's POOT_CHECKOUT_ROOT. A repeated build must be fresh, so that the script running
 #    again is owed to the checkout changing and not to a watched path that is missing.
+# 3. A file compiled in. Content freshness follows an embedded file into the building checkout only when the file is
+#    inside the package: cargo records one outside it by absolute path, and then judges the checkout that built the
+#    unit (POOT-1693). poot-npu embeds its AIE link driver and runs no other revision of it, so the case lays two
+#    checkouts out by the include path in `driver.rs` itself: each must build a binary holding its own driver.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -110,3 +114,56 @@ if ! grep -Eq '^ +Fresh app ' "$work/identity.log"; then
 fi
 identity identity-b POOT_CHECKOUT_ROOT="$work/identity-a"
 echo "cargo freshness: each checkout sharing a target dir embeds its own build identity"
+
+# ---- a file compiled in ---------------------------------------------------------------------------------------
+
+embedder=crates/poot-npu/src/aie_compile/driver.rs
+include=$(sed -n 's/^const SOURCE: &\[u8\] = include_bytes!("\([^"]*\)");$/\1/p' "$root/$embedder")
+if [ -z "$include" ]; then
+  echo "FAIL: $embedder has no \`const SOURCE: &[u8] = include_bytes!(..)\` line for this check to lay out" >&2
+  exit 1
+fi
+embedded=$(realpath -m --relative-to="$root" "$root/$(dirname "$embedder")/$include")
+if [ ! -f "$root/$embedded" ]; then
+  echo "FAIL: $embedder embeds $embedded, which does not exist" >&2
+  exit 1
+fi
+
+make_embedding_checkout() {
+  local dir=$1 package="$1/crates/poot-npu"
+  mkdir -p "$dir/.cargo" "$dir/$(dirname "$embedder")" "$(dirname "$dir/$embedded")"
+  cp "$root/.cargo/config.toml" "$dir/.cargo/config.toml"
+  cp "$root/rust-toolchain.toml" "$dir/rust-toolchain.toml"
+  printf '[workspace]\nmembers = ["crates/poot-npu"]\nresolver = "3"\n' >"$dir/Cargo.toml"
+  printf '[package]\nname = "poot-npu"\nversion = "0.0.0"\nedition = "2024"\n' >"$package/Cargo.toml"
+  printf 'pub const SOURCE: &[u8] = include_bytes!("%s");\n' "$include" >"$dir/$embedder"
+  printf '%s\n' 'mod aie_compile {' '    pub mod driver;' '}' \
+    'fn main() { std::io::Write::write_all(&mut std::io::stdout(), aie_compile::driver::SOURCE).unwrap(); }' \
+    >"$package/src/main.rs"
+  printf 'the driver of %s\n' "${dir##*/}" >"$dir/$embedded"
+}
+
+make_embedding_checkout "$work/embed-b"
+make_embedding_checkout "$work/embed-a"
+
+# embeds <checkout>: build in <checkout> and fail unless the binary holds that checkout's file
+embeds() {
+  local got
+  if ! (cd "$work/$1" && RUSTC_WRAPPER= CARGO_TARGET_DIR="$work/embed-target" \
+    cargo build -q --offline -p poot-npu >"$work/embed.log" 2>&1); then
+    echo "FAIL: the embedding build of $1 failed:" >&2
+    cat "$work/embed.log" >&2
+    exit 1
+  fi
+  got=$("$work/embed-target/debug/poot-npu")
+  if [ "$got" != "the driver of $1" ]; then
+    echo "FAIL: $1, building into the shared target dir, holds \`$got\` for its $embedded." >&2
+    echo "A file compiled in has to be inside the package that embeds it." >&2
+    exit 1
+  fi
+}
+
+embeds embed-a
+embeds embed-b
+embeds embed-a
+echo "cargo freshness: each checkout sharing a target dir embeds its own $embedded"

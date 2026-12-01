@@ -1,12 +1,15 @@
-//! The core identity's ABI fields (POOT-1663). Model-free: identities are pure over their inputs, so no
-//! tool runs.
+//! The core identity's ABI fields (POOT-1663) and the stack check on core objects (POOT-1665). Model-free:
+//! identities are pure over their inputs, and the compiles run a scripted toolchain.
 
+use poot_codegen::{CodegenTarget, KernelCache};
 use poot_kernel_ir::{BasicBlock, Body, LocalDecl, Terminator, Ty};
 use poot_npu_artifacts::{AieBinding, AieShapeAbi};
 use poot_target::{AieTargetId, ArgAccess, BufferStorage};
 
-use super::{AieIdentity, AieToolIdentity, AieTools, CORE_ABI, CoreAbi};
-use crate::test_support::single_tile_recipe;
+use super::{
+    AieCompileError, AieIdentity, AieToolIdentity, AieTools, CORE_ABI, CoreAbi, compile_aie,
+};
+use crate::test_support::{scripted_toolchain_with_stack, single_tile_recipe};
 
 /// A one-block body over one written F32 buffer: the identity fingerprints a body and does not read it.
 fn body() -> Body {
@@ -86,4 +89,74 @@ fn the_core_identity_names_the_abi_revision_and_the_rounding_prologue() {
             current.core
         );
     }
+}
+
+/// POOT-1665: a core object whose frames, with the deepest runtime routine it calls, are over what a core
+/// leaves its kernel (1024 bytes of stack less 128 for the core's `main`) is refused before it is linked, as
+/// is one that calls a routine whose stack nobody measured. At the budget it links. Model-free: the scripted
+/// Peano writes an ELF object with the frame and calls each case names.
+///
+/// Mutation: drop the `check_core_stack` call in `core_object`: every refused case links.
+#[test]
+fn a_core_object_past_its_stack_is_refused_before_linking() {
+    let abi = AieShapeAbi::new(vec![
+        AieBinding::new(0, BufferStorage::f32(), ArgAccess::Write, &[4], 4).unwrap(),
+    ])
+    .unwrap();
+    let recipe = single_tile_recipe(AieTargetId::Xdna2, &abi);
+    let body = body();
+    let compile = |name: &str, frame: u64, calls: &[&str]| {
+        let dir = poot_test_util::unique_temp_path(format!("aie-stack-{name}"));
+        std::fs::create_dir_all(&*dir).unwrap();
+        let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
+        let compiled = compile_aie(
+            &[(&body).into()],
+            &recipe,
+            &scripted_toolchain_with_stack(&dir, true, frame, calls),
+            &cache,
+            std::num::NonZeroU64::new(1 << 20).unwrap(),
+        );
+        let linked = std::fs::read_dir(dir.join("cache"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".aie"))
+            })
+            .unwrap_or(false);
+        (compiled.map(|_| ()), linked)
+    };
+    let symbol = |error: &AieCompileError| match error {
+        AieCompileError::CoreStack {
+            frames, runtime, ..
+        } => (*frames, *runtime),
+        other => panic!("expected a stack refusal, got {other:?}"),
+    };
+    for (name, frame, calls) in [
+        ("at", 896, &[][..]),
+        ("at-with-a-call", 832, &["__mulsf3", "__gtsf2"][..]),
+    ] {
+        let (compiled, linked) = compile(name, frame, calls);
+        assert!(compiled.is_ok() && linked, "{name}: {compiled:?}");
+    }
+    for (name, frame, calls, needs) in [
+        ("past", 897, &[][..], (897, 0)),
+        (
+            "past-with-a-call",
+            833,
+            &["__mulsf3", "__gtsf2"][..],
+            (833, 64),
+        ),
+        ("a-frame-past-a-byte-of-uleb128", 2176, &[][..], (2176, 0)),
+    ] {
+        let (compiled, linked) = compile(name, frame, calls);
+        let error = compiled.expect_err(name);
+        assert_eq!(symbol(&error), needs, "{name}");
+        assert!(!linked, "{name}: a refused core was linked");
+    }
+    let (compiled, linked) = compile("an-unmeasured-routine", 64, &["memcpy"]);
+    assert!(
+        matches!(&compiled, Err(AieCompileError::CoreRoutine { routine, .. }) if routine == "memcpy"),
+        "{compiled:?}"
+    );
+    assert!(!linked);
 }

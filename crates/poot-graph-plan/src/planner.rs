@@ -500,10 +500,11 @@ pub(crate) fn plan_eqn_compiled(
 
 /// Whether `select_operand_precision` narrows `eqn`, an op that reads its operands narrowed or split (POOT-1476): the
 /// planner can run it on a matrix unit (`plan_eqn_compiled` succeeds, and it plans a narrowed op only on one, a
-/// GEMV, a scalar tiling or a streaming attention being a typed refusal) and, for a contraction, the one selection
-/// over its exact and narrowed schedules chooses a fragment tiling (`RegisterTiling::select`, POOT-1505): the
-/// precision is that choice's output, so narrowing happens only where it is the cheapest schedule of the shape the
-/// plan runs, never because the policy permits it.
+/// GEMV, a scalar tiling or a streaming attention being a typed refusal) and, on a GPU, for a contraction the one
+/// selection over its exact and narrowed schedules chooses a fragment tiling (`RegisterTiling::select`, POOT-1505):
+/// the precision is that choice's output, so narrowing happens only where it is the cheapest schedule of the shape
+/// the plan runs, never because the policy permits it. An AIE target has no cost model to ask: its narrowed matmul
+/// is the bf16 matrix unit's schedule wherever it plans.
 ///
 /// A per-row indexed contraction past the Gemv rows is the one op the planner refuses before its rows are grouped by
 /// expert (`group_expert_rows`, which runs after the precision is selected): its grouped shape is asked of the
@@ -517,8 +518,16 @@ pub(crate) fn runs_on_matrix_unit(
     npu: Option<&dyn NpuLowering>,
     feedback: Option<&crate::RegisterFeedback>,
 ) -> bool {
-    let Target::Gpu { backend, caps } = target else {
-        return false;
+    let (backend, caps) = match target {
+        Target::Gpu { backend, caps } => (backend, caps),
+        // An AIE core has one schedule for a narrowed matmul, its matrix unit's, and no cost model to weigh it
+        // against the scalar one (POOT-1665): the narrowed op runs on the unit wherever it plans. That is not
+        // always the faster choice, since each matrix-unit matmul is its own artifact and run (POOT-1696).
+        Target::Npu(NpuTarget::Aie { .. }) => {
+            return plan_eqn_compiled(g, eqn, target, views, limits, npu, OutputBuffer::Fresh)
+                .is_ok();
+        }
+        Target::Npu(NpuTarget::Vpu { .. }) => return false,
     };
     let feasibility = crate::register_feedback::feasibility(feedback);
     let grouped = match &eqn.op {

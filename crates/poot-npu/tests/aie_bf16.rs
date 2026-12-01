@@ -2,9 +2,10 @@
 //! core sets its rounding mode on entry, so a conversion to BF16 rounds to nearest, ties to even, as LLVM's
 //! `fptrunc` means and the CPU oracle computes.
 //!
-//! No planned equation converts to BF16 on an AIE core yet (the planner admits F32 and I32 schedules), so
-//! these rows hand the compiler its bodies: an ordinary one-thread-per-element body, serialized into the
-//! core's loop as every AIE schedule is, then linked by the real Peano and IRON driver and run through XRT.
+//! No planned equation stores BF16 on an AIE core (a matrix-unit matmul rounds its F32 operands in its tile
+//! program, `aie_contraction.rs`), so these rows hand the compiler their bodies: an ordinary
+//! one-thread-per-element body, serialized into the core's loop as every AIE schedule is, then linked by the
+//! real Peano and IRON driver and run through XRT.
 //! Rows take `/tmp/poot-npu.lock`; a box without the NPU or the toolchain fails them under
 //! `POOT_REQUIRE_NPU=1`.
 
@@ -221,7 +222,7 @@ fn a_cast_to_bf16_rounds_to_nearest_even_on_the_npu() {
 /// one of the 65536 patterns (NaN payloads and subnormals included), with a second tile copying a smaller
 /// `[3, 4]` tensor, so each BF16 arena holds two tensors and the second sits at a BF16 element offset.
 ///
-/// Mutation: map `Bf16` to `("float32", 4)` in `ELEMENTS` of `scripts/poot-aie-link.py`; the link moves four
+/// Mutation: map `Bf16` to `("float32", 4)` in `ELEMENTS` of `aie-link/poot-aie-link.py`; the link moves four
 /// bytes per element, so the copy is not the input (or `aiecc` refuses the doubled buffers).
 #[test]
 fn bf16_bindings_move_as_stored_on_the_npu() {

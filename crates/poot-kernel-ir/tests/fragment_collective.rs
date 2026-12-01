@@ -2,9 +2,9 @@
 //! does. These Bodies drive the verifier's collective-participation check with independent control flow; no
 //! generator or device is involved.
 use poot_kernel_ir::{
-    BasicBlock, BinOp, BlockId, Body, Constant, FragmentTy, IndexAxis, Local, LocalDecl, Operand,
-    Place, ProjectionElem, Rvalue, Statement, SwitchTargets, Terminator, Ty, VerifyErrorKind,
-    WmmaDtype, WmmaMat, WmmaShape,
+    BasicBlock, BinOp, BlockId, Body, Constant, FragmentRole, FragmentTy, IndexAxis, Local,
+    LocalDecl, Operand, Place, ProjectionElem, Rvalue, Statement, SwitchTargets, Terminator, Ty,
+    VerifyErrorKind, WmmaDtype, WmmaMat, WmmaShape,
 };
 
 fn l(index: u32) -> Local {
@@ -76,7 +76,7 @@ fn locals() -> Vec<LocalDecl> {
 /// One complete matrix tile: load A and B, seed the accumulator, multiply, store.
 fn matrix_work() -> Vec<Statement> {
     let load = |which, param, dst| Statement::WmmaLoad {
-        which,
+        role: FragmentRole::Matrix(which),
         dtype: DTYPE,
         shape: SHAPE,
         tile: element(param),

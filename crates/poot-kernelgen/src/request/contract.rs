@@ -18,6 +18,14 @@ pub enum ErrorBound {
     /// magnitudes, so `n` additions err by at most `2 * n` such units; the error is a bound on the
     /// magnitudes, not on the result, because a sum that cancels has no relative bound.
     TermsUlps(u32),
+    /// [`ErrorBound::TermsUlps`] for a unit that also flushes a result below `f32::MIN_POSITIVE` to zero: at
+    /// most `ulps * f32::EPSILON * sum(|term|) + flushes * f32::MIN_POSITIVE`.
+    FlushedTermsUlps {
+        /// The multiple of `f32::EPSILON` of the sum of the term magnitudes.
+        ulps: u32,
+        /// The most results the sum may flush.
+        flushes: u32,
+    },
     /// `|got - exact| <= abs + rel * |exact|`.
     Result {
         /// The absolute part of the bound.
@@ -49,6 +57,10 @@ impl std::hash::Hash for ErrorBound {
         match self {
             Self::Exact => {}
             Self::OperandUlps(n) | Self::TermsUlps(n) => n.hash(state),
+            Self::FlushedTermsUlps { ulps, flushes } => {
+                ulps.hash(state);
+                flushes.hash(state);
+            }
             Self::Result { abs, rel } => {
                 abs.to_bits().hash(state);
                 rel.to_bits().hash(state);

@@ -22,9 +22,10 @@ fingerprint = "content"
 # Content freshness does not reach a build script's `rerun-if-changed`: cargo still compares file times there, in a
 # target directory where the other time can come from another checkout (POOT-1686). So a build script may not rely
 # on it alone. Make what its output is computed from a compile-time input of the code that computes it
-# (`include_bytes!` / `include_str!`, judged by content), or, where that cannot be (the git state a build identity
-# states), make the checkout an input: `rerun-if-env-changed=POOT_CHECKOUT_ROOT`, the root of the checkout cargo
-# runs in (`poot-build-identity`). `force` because a cargo started by another checkout's `cargo run` or test
-# inherits that checkout's value. `just cargo-freshness` builds two checkouts into one target directory.
+# (`include_bytes!` / `include_str!` of a file inside that package, judged by content: cargo records a file outside
+# the package by absolute path and judges the other checkout's, POOT-1693), or, where that cannot be (the git state
+# a build identity states), make the checkout an input: `rerun-if-env-changed=POOT_CHECKOUT_ROOT`, the root of the
+# checkout cargo runs in (`poot-build-identity`). `force` because a cargo started by another checkout's `cargo run`
+# or test inherits that checkout's value. `just cargo-freshness` builds two checkouts into one target directory.
 [env]
 POOT_CHECKOUT_ROOT = { value = "", relative = true, force = true }

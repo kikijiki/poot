@@ -289,7 +289,8 @@ fn the_narrowed_program_evaluates_bit_for_bit_as_the_declared_one() {
         let program = compiled(&g, &target, MatmulPrecision::Narrow);
         assert!(!narrow_values(&program).is_empty(), "the program narrows");
         let declared =
-            poot_graph_plan::with_operand_precision(&g, &target, MatmulPrecision::Narrow).unwrap();
+            poot_graph_plan::with_operand_precision(&g, &target, MatmulPrecision::Narrow, None)
+                .unwrap();
         assert_eq!(
             output_bits(program.graph(), &inputs),
             output_bits(&declared, &inputs)

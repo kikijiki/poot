@@ -140,6 +140,7 @@ One driver-wide policy, `--matmul-precision exact|split|narrow`, is a permission
 - Where a matrix unit wins, a contraction or attention takes f16 on a target with f16 fragments and bf16 otherwise.
 - Where it does not, the op stays `exact`: a decode row is a GEMV, a one-wave workgroup (wgpu) costs more than the exact tiles, and a target with no matrix unit has none.
 - The criterion is a property of the schedule, the device and the cost model, never of a shape, a model or a benchmark.
+- An [XDNA2 NPU](./npu.mdx#verified-matmul) core is the exception. It has no cost model, so its bf16 matrix unit takes a matmul wherever that unit's schedule plans, even where the exact schedule would be faster.
 - The planner holds to the decision: an op that declares a narrowed precision and has no matrix-unit schedule is refused by name, never run exactly in silence.
 
 The default is `narrow`; `exact` stays selectable and is the reproducible policy. Because the decision follows the schedule, the rounding a token sees depends on the batch it is run in: a decode step is exact, a prefill chunk large enough for a matrix unit is narrowed, so greedy outputs can differ with batch occupancy and chunking. `exact` does not.

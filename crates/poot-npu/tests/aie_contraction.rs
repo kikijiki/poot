@@ -1,7 +1,9 @@
-//! POOT-1283: contraction on the XDNA2 NPU, against the numerical contract the planner attached to it.
+//! POOT-1283, POOT-1665: contraction on the XDNA2 NPU, against the numerical contract the planner attached to it.
 //!
-//! A dense `[M, K] x [K, N]` F32 matmul is cut by the NPU's lowering as far as the tile memory requires: one
-//! tile in one run, `K` streamed through the object FIFOs, and `N` split over several tiles. Each row drives the
+//! A dense `[M, K] x [K, N]` matmul to F32 is cut by the NPU's lowering as far as the tile memory requires: one
+//! tile in one run, `K` streamed through the object FIFOs, and `N` split over several tiles. Under the `exact`
+//! operand-precision policy an F32 matmul runs the scalar F32 schedule; under the default policy a matmul that
+//! cuts into whole fragments is narrowed to bf16 and runs on the core's matrix unit. Each row drives the
 //! production route: `poot_graph_plan::compile` plans the contraction and its tiling, the real Peano and IRON
 //! driver link it, the engine loads it and XRT runs it, and the result is compared with the CPU oracle's under
 //! the contract read back from the compiled program. Each row also checks the tiling it claims to cover, and
@@ -22,16 +24,19 @@ use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
 use poot_executor_parity::Fixture;
 use poot_graph_ir::op::OpKind;
-use poot_graph_ir::{Builder, TensorType};
+use poot_graph_ir::{Builder, FragmentDtype, MatmulPrecision, OperandPrecision, TensorType};
 use poot_graph_plan::{
     Capability, CompileLimits, CompileOptions, KernelChoice, Program, Target, compile,
 };
-use poot_kernelgen::NumericalContract;
+use poot_kernelgen::{AieMultiply, FragmentOperand, NumericalContract};
 use poot_npu::XdnaConfig;
 use poot_npu_artifacts::AieLimitRefusal;
 use poot_target::Queried;
+use poot_tensor::DType;
+use poot_tensor::float::{bf16_to_f32, f32_to_bf16};
 
-use common::{Const, Stream, constant, npu, refusal_of, store, worst_against};
+use common::{Const, Stream, constant, constant_bf16, npu, refusal_of, store};
+use poot_npu::test_support::worst_against;
 
 /// A matmul of constants `a [m, k]` and `b [k, n]`, with the magnitude sum `|a| |b|` of every output, which
 /// the contract's bound is relative to.
@@ -103,14 +108,16 @@ fn square(name: &'static str, n: usize, tiling: (usize, usize)) -> Case {
     }
 }
 
-fn compiled(fixture: &Fixture, target: &Target) -> Program {
+/// `fixture` compiled for `target` under the operand-precision policy `policy`.
+fn compiled(fixture: &Fixture, target: &Target, policy: MatmulPrecision) -> Program {
     compile(
         &fixture.graph,
         target,
         &CompileOptions {
             npu: Some(poot_npu::npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)
-        },
+        }
+        .with_matmul_precision(policy),
     )
     .unwrap_or_else(|e| {
         panic!(
@@ -120,8 +127,17 @@ fn compiled(fixture: &Fixture, target: &Target) -> Program {
     })
 }
 
-/// The contract and the tiling, as (tiles, runs), the planner gave the program's one matmul.
-fn planned(program: &Program, name: &str) -> (NumericalContract, (usize, usize)) {
+/// The contract, multiply and tiling the planner gave the program's one matmul, and the precision it reads its
+/// operands at.
+struct Planned {
+    contract: NumericalContract,
+    multiply: AieMultiply,
+    /// (tiles, runs)
+    tiling: (usize, usize),
+    precision: OperandPrecision,
+}
+
+fn planned(program: &Program, name: &str) -> Planned {
     let matmuls: Vec<_> = program
         .graph()
         .eqns()
@@ -136,10 +152,12 @@ fn planned(program: &Program, name: &str) -> (NumericalContract, (usize, usize))
             contract,
             contraction: Some(contraction),
             ..
-        } => (
-            *contract,
-            (contraction.tiling.tiles(), contraction.tiling.steps()),
-        ),
+        } => Planned {
+            contract: *contract,
+            multiply: contraction.multiply,
+            tiling: (contraction.tiling.tiles(), contraction.tiling.steps()),
+            precision: eqn.op.operand_precision().unwrap_or_default(),
+        },
         other => panic!("{name}: the matmul is planned as {other:?}"),
     }
 }
@@ -150,8 +168,19 @@ fn check(cases: Vec<Case>) {
     for case in cases {
         let Some(mut npu) = npu() else { return };
         let target = npu.engine.device().target();
-        let program = compiled(&case.fixture, &target);
-        let (contract, tiling) = planned(&program, case.name);
+        let program = compiled(&case.fixture, &target, MatmulPrecision::Exact);
+        let Planned {
+            contract,
+            multiply,
+            tiling,
+            ..
+        } = planned(&program, case.name);
+        assert_eq!(
+            multiply,
+            AieMultiply::ScalarF32,
+            "{}: the scalar schedule",
+            case.name
+        );
         assert_eq!(
             tiling, case.tiling,
             "{}: the tiling the row covers (tiles, runs)",
@@ -177,7 +206,7 @@ fn check(cases: Vec<Case>) {
             "{}: {} tiles x {} runs, {} worst error/allowed {worst:.4}",
             case.name, tiling.0, tiling.1, contract.id
         );
-        if worst.is_nan() || worst > 1.0 {
+        if worst > 1.0 {
             failures.push(format!(
                 "{} ({}): element {at} (row {}, column {}) of {}: the NPU computed {}, the oracle {}, \
                  the contract allows {:?} of the magnitude sum {}",
@@ -231,7 +260,7 @@ fn a_contraction_within_one_tile_runs_on_one_core_and_meets_its_contract() {
 /// of `B` and draining its own columns of the result; and both at once. Every element meets the same contract
 /// as the uncut contraction.
 ///
-/// Mutation: drop one tile's share of `N`: in `scripts/poot-aie-link.py`, skip the last host drain of the
+/// Mutation: drop one tile's share of `N`: in `aie-link/poot-aie-link.py`, skip the last host drain of the
 /// runtime sequence (`transfers[:-1]`); the last tile's columns are never written and every multi-tile row
 /// fails on them (or the run times out waiting for the undrained stream).
 /// Mutation: start the carried program's accumulator at zero (the `AccumulatorStart::Carried` arm of
@@ -340,9 +369,9 @@ fn a_one_tile_contraction_chains_and_a_tiled_one_is_a_region_of_its_own() {
             ]),
             steps: vec![Vec::new()],
         };
-        let program = compiled(&fixture, &target);
+        let program = compiled(&fixture, &target, MatmulPrecision::Exact);
         assert_eq!(program.regions().len(), regions, "[{m}, {k}] x [{k}, {n}]");
-        let (contract, _) = planned(&program, fixture.name);
+        let contract = planned(&program, fixture.name).contract;
         let mut oracle = oracle_for(&fixture.graph, &fixture.store);
         let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
             .expect("the program runs on the NPU");
@@ -491,4 +520,473 @@ fn a_contraction_longer_than_a_run_may_be_is_refused_or_split_further() {
             0xA54F_F53A_5F1D_36F1,
         ),
     ]);
+}
+
+/// A narrowed matmul of constants: an F32 `A [m, k]` and a `B [k, n]` bound as `weight`, compiled under the
+/// default operand-precision policy.
+struct Narrowed {
+    name: &'static str,
+    extents: [usize; 3],
+    weight: FragmentOperand,
+    /// The tiling the row covers, as (tiles, runs of `K`).
+    tiling: (usize, usize),
+    a: Vec<f32>,
+    b: Vec<f32>,
+}
+
+fn narrowed(
+    name: &'static str,
+    extents: [usize; 3],
+    weight: FragmentOperand,
+    tiling: (usize, usize),
+    seed: u64,
+) -> Narrowed {
+    let [m, k, n] = extents;
+    let mut s = Stream(seed);
+    let a = s.heavy_tailed(m * k);
+    let b = s.heavy_tailed(k * n);
+    Narrowed {
+        name,
+        extents,
+        weight,
+        tiling,
+        a,
+        b,
+    }
+}
+
+impl Narrowed {
+    fn fixture(&self) -> Fixture {
+        let [m, k, n] = self.extents;
+        let builder = Builder::for_tests();
+        let x = builder.constant("a", TensorType::f32(vec![m, k])).unwrap();
+        let dtype = match self.weight {
+            FragmentOperand::F32 => DType::F32,
+            FragmentOperand::Bf16 => DType::BF16,
+        };
+        let w = builder
+            .constant("b", TensorType::new(vec![k, n], dtype))
+            .unwrap();
+        let out = builder.matmul(x, w).unwrap();
+        let (a, b) = (&self.a, &self.b);
+        let weight = match self.weight {
+            FragmentOperand::F32 => constant("b", &[k, n], |i| b[i]),
+            FragmentOperand::Bf16 => constant_bf16("b", &[k, n], |i| b[i]),
+        };
+        Fixture {
+            name: self.name,
+            graph: builder.finish(out).unwrap(),
+            store: store(&[constant("a", &[m, k], |i| a[i]), weight]),
+            steps: vec![Vec::new()],
+        }
+    }
+
+    /// The magnitude sums of the products the narrowed contraction adds: both operands rounded to bf16.
+    fn terms(&self) -> Vec<f32> {
+        let rounded = |values: &[f32]| -> Vec<f32> {
+            values
+                .iter()
+                .map(|&v| bf16_to_f32(f32_to_bf16(v)))
+                .collect()
+        };
+        magnitude_sums(&rounded(&self.a), &rounded(&self.b), self.extents)
+    }
+}
+
+/// One narrowed case run on the NPU through the production route.
+struct NarrowRun {
+    contract: NumericalContract,
+    got: Vec<f32>,
+    /// The CPU oracle of the program's declared semantics, the contraction narrowed to bf16.
+    want: Vec<f32>,
+    terms: Vec<f32>,
+}
+
+/// Compile `case` for the NPU under the default policy, check that the precision pass narrowed it and the
+/// planner put it on the matrix unit under the tiling the row covers, run it, and evaluate the oracle of the
+/// declared semantics; `None` when the box has no NPU.
+fn run_narrowed(case: &Narrowed) -> Option<NarrowRun> {
+    let mut npu = npu()?;
+    let target = npu.engine.device().target();
+    let fixture = case.fixture();
+    let program = compiled(&fixture, &target, MatmulPrecision::DEFAULT);
+    let plan = planned(&program, case.name);
+    assert_eq!(
+        plan.precision,
+        OperandPrecision::Narrow(FragmentDtype::Bf16),
+        "{}: the precision pass narrows the contraction onto the matrix unit",
+        case.name
+    );
+    assert_eq!(
+        plan.multiply,
+        AieMultiply::Bf16Fragments {
+            a: FragmentOperand::F32,
+            b: case.weight,
+        },
+        "{}: the matrix unit's schedule",
+        case.name
+    );
+    assert_eq!(
+        plan.tiling, case.tiling,
+        "{}: the tiling the row covers (tiles, runs)",
+        case.name
+    );
+    assert_eq!(program.regions().len(), 1, "{}: one artifact", case.name);
+    let declared = poot_graph_plan::with_operand_precision(
+        &fixture.graph,
+        &target,
+        MatmulPrecision::DEFAULT,
+        Some(&poot_npu::npu_lowering()),
+    )
+    .unwrap();
+    let outputs = poot_executor_parity::run_outputs_under(
+        &mut npu.engine,
+        target,
+        &fixture,
+        MatmulPrecision::DEFAULT,
+    )
+    .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+    assert_eq!(
+        npu.engine.device().kernel_runs(),
+        1,
+        "{}: the whole contraction is one invocation",
+        case.name
+    );
+    let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+    let [m, _, n] = case.extents;
+    assert_eq!(outputs[0].shape(), [m, n], "{}: shape", case.name);
+    Some(NarrowRun {
+        contract: plan.contract,
+        got: outputs[0].to_f32().unwrap().to_vec(),
+        want: want.to_f32().unwrap().to_vec(),
+        terms: case.terms(),
+    })
+}
+
+/// Run every case and hold every element to the contract the planner attached; a failure names the case and
+/// the worst element. The returned figure is the largest coefficient any case measured: the error over
+/// `k * 2^-23` of the magnitude sum.
+fn check_narrowed(cases: Vec<Narrowed>) -> Option<f32> {
+    let mut failures = Vec::new();
+    let mut measured = 0.0f32;
+    for case in cases {
+        let run = run_narrowed(&case)?;
+        let [_, k, n] = case.extents;
+        assert_eq!(run.contract.id, "bf16-contraction-aie2p-mmul-v1");
+        let (worst, at) = worst_against(&run.contract, &[], &run.terms, &run.got, &run.want);
+        // Against a bound of one unit per term, error over allowed is the coefficient itself.
+        let per_term = NumericalContract {
+            bound: poot_kernelgen::ErrorBound::TermsUlps(u32::try_from(k).unwrap()),
+            ..run.contract
+        };
+        let (coefficient, _) = worst_against(&per_term, &[], &run.terms, &run.got, &run.want);
+        measured = measured.max(coefficient);
+        eprintln!(
+            "{}: {} tiles x {} runs, worst error/allowed {worst:.4}, error / (k 2^-23 sum) \
+             {coefficient:.4}",
+            case.name, case.tiling.0, case.tiling.1
+        );
+        if worst > 1.0 {
+            failures.push(format!(
+                "{} ({}): element {at} (row {}, column {}): the NPU computed {}, the oracle {}, the \
+                 contract allows {:?} of the magnitude sum {}",
+                case.name,
+                run.contract.id,
+                at / n,
+                at % n,
+                run.got[at],
+                run.want[at],
+                run.contract.bound,
+                run.terms[at]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Some(measured)
+}
+
+/// POOT-1665 SC-001: a `MatMul(F32, BF16)` and a `MatMul(F32, F32)` the precision pass narrows to bf16 are
+/// planned on the AIE core's matrix unit, on one tile, on several, with `K` streamed and both at once, run on
+/// XDNA2 in one invocation, and meet the matrix unit's contract over every element against the CPU oracle of
+/// the narrowed contraction. The F32 `A` and `B` are rounded to bf16 by the core.
+///
+/// Mutation: swap the K-loop operand index in the tile program (in `tile_program`, find `A`'s fragment with
+/// `B`'s blocks and `B`'s with `A`'s): the core reads fragments at each other's places and every case is
+/// outside its contract.
+#[test]
+fn a_narrowed_contraction_runs_on_the_matrix_unit_and_meets_its_contract() {
+    use FragmentOperand::{Bf16, F32};
+    check_narrowed(vec![
+        narrowed("one tile 16x64x32", [16, 64, 32], Bf16, (1, 1), 0x9E37_79B9),
+        narrowed(
+            "streamed 8x2048x64",
+            [8, 2048, 64],
+            Bf16,
+            (1, 16),
+            0xBF58_476D,
+        ),
+        narrowed(
+            "multi-tile 64x16x512",
+            [64, 16, 512],
+            Bf16,
+            (8, 1),
+            0x94D0_49BB,
+        ),
+        narrowed(
+            "multi-tile streamed 64x256x512",
+            [64, 256, 512],
+            Bf16,
+            (8, 8),
+            0xD6E8_FEB8,
+        ),
+        narrowed(
+            "one tile F32 32x64x32",
+            [32, 64, 32],
+            F32,
+            (1, 1),
+            0xA076_1D64,
+        ),
+        narrowed(
+            "streamed F32 8x512x64",
+            [8, 512, 64],
+            F32,
+            (1, 8),
+            0xE703_7ED1,
+        ),
+    ]);
+}
+
+/// POOT-1665 SC-002: the shim lays out `B` in the unit's `8 x 8` blocks, which takes four loops where a tile
+/// has several column blocks and several runs of `K`, the outermost the runs. The shim repeats the inner three
+/// at most 64 times: past that it delivers wrong elements without a fault. So a contraction whose one tile would
+/// need 128 runs is split over two tiles of one column block, whose `B` takes three loops. Four loops at 4 and at
+/// 64 repeats, and three loops at 128 runs, all run on XDNA2 and meet the contract.
+///
+/// Mutation: drop the four-loop repeat bound in `validate_shim_transfer`: the planner puts the last shape on
+/// one tile in 128 runs of four loops, and the row fails on its tiling. Mutation: give `A` the unblocked layout
+/// (the scalar program's `A` window under the matrix unit in `operand_windows`): the core reads `A` row-major
+/// as blocks and every case is outside its contract.
+#[test]
+fn a_matrix_unit_contraction_keeps_its_four_loop_transfers_within_the_shims_repeats() {
+    use FragmentOperand::Bf16;
+    check_narrowed(vec![
+        narrowed(
+            "four loops 4x2048x16",
+            [4, 2048, 16],
+            Bf16,
+            (1, 4),
+            0x8EBC_6AF0,
+        ),
+        narrowed(
+            "four loops at 64 repeats 4x32768x16",
+            [4, 32768, 16],
+            Bf16,
+            (1, 64),
+            0x4CF5_AD43,
+        ),
+        narrowed(
+            "past 64 runs 4x65536x16",
+            [4, 65536, 16],
+            Bf16,
+            (2, 128),
+            0x1B87_3593,
+        ),
+    ]);
+}
+
+/// POOT-1665: the contract's flush term is for results alone. The unit reads a subnormal bf16 operand exactly,
+/// whether the core rounded it from F32 or the weight was bound as stored, so those sums equal the oracle bit
+/// for bit; a product below `2^-126` is flushed to zero, which the contract's flush term covers.
+///
+/// Mutation: give `fragment_contraction_contract` no flushes (`flushes: 0`): the flushed-product case is
+/// outside its contract.
+#[test]
+fn the_matrix_unit_reads_subnormal_operands_exactly() {
+    use FragmentOperand::{Bf16, F32};
+    let [m, k, n] = [4usize, 8, 8];
+    // 2^-130 is a subnormal of F32 and of bf16 alike; 0x007f0000 is bf16's largest subnormal.
+    let (subnormal, largest_subnormal) = (f32::from_bits(0x0008_0000), f32::from_bits(0x007f_0000));
+    let constants = |name, a: f32, b: f32, weight| Narrowed {
+        name,
+        extents: [m, k, n],
+        weight,
+        tiling: (1, 1),
+        a: vec![a; m * k],
+        b: vec![b; k * n],
+    };
+    let operands = [
+        constants(
+            "subnormal A, rounded by the core",
+            subnormal,
+            2f32.powi(100),
+            Bf16,
+        ),
+        constants(
+            "subnormal B, bound as stored",
+            2f32.powi(20),
+            largest_subnormal,
+            Bf16,
+        ),
+        constants(
+            "subnormal A and large B, both rounded",
+            subnormal,
+            2f32.powi(100),
+            F32,
+        ),
+    ];
+    for case in &operands {
+        let Some(run) = run_narrowed(case) else {
+            return;
+        };
+        assert!(run.want.iter().all(|&w| w != 0.0), "{}", case.name);
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&run.got), bits(&run.want), "{}", case.name);
+    }
+    // Each product is 2^-140, below the unit's smallest normal result, and the oracle's sum of the eight is
+    // 2^-137, a subnormal (spelled by its bits: `2f32.powi(-137)` overflows on the way to 0).
+    let flushed = constants("subnormal products", 2f32.powi(-70), 2f32.powi(-70), Bf16);
+    let Some(run) = run_narrowed(&flushed) else {
+        return;
+    };
+    let sum = f32::from_bits(0x0000_1000);
+    assert!(run.want.iter().all(|&w| w == sum), "{:?}", run.want);
+    assert!(run.got.iter().all(|&g| g == 0.0), "{:?}", run.got);
+    let (worst, at) = worst_against(&run.contract, &[], &run.terms, &run.got, &run.want);
+    assert!(
+        worst <= 1.0,
+        "{}: element {at}: {} is {worst} times the allowed {:?} from the oracle's {}",
+        flushed.name,
+        run.got[at],
+        run.contract.bound,
+        run.want[at]
+    );
+}
+
+/// POOT-1665 review F2: the edge of the matrix unit's contract. The oracle's product of two finite bf16
+/// operands is an infinity from `2^128` up. The unit adds a product to its accumulator before it rounds, so such
+/// a product need not reach the result as an infinity. Each output row is the sum of up to three products in
+/// `k` order. Where one of them leaves the f32 range, the unit gives a finite value or another non-finite class
+/// than the oracle, and the contract promises nothing; the judge reports each such element as a failure. A
+/// partial sum that overflows out of finite products stays an infinity on the unit too, and the rows in range
+/// meet the contract.
+///
+/// Mutation: let the judge (`worst_against`) rate a non-finite oracle by `error / allowed`: the NaN ratio is
+/// dropped and a finite device value against `+inf` passes.
+#[test]
+fn past_the_f32_range_the_matrix_unit_need_not_match_the_oracle() {
+    const INF: f32 = f32::INFINITY;
+    const NAN: f32 = f32::NAN;
+    let two = |exponent: i32| 2f32.powi(exponent);
+    // `B` is `2^64` in each of its first three rows, so `A[row, k]` is the `k`th term over `2^64`.
+    let b_term = two(64);
+    // (the `k`-ordered terms over `2^64`, the oracle's sum, the unit's)
+    let rows: [([f32; 3], f32, f32); 8] = [
+        // -1.5 * 2^127, then +2^128.
+        ([-1.5 * two(63), two(64), 0.0], INF, two(126)),
+        // -2^127, then +2^128.
+        ([-two(63), two(64), 0.0], INF, two(127)),
+        // +2^191, then -2^191.
+        ([two(127), -two(127), 0.0], NAN, INF),
+        // +2^128, then -2^128.
+        ([two(64), -two(64), 0.0], NAN, INF),
+        // +2^140, then -2^140.
+        ([two(76), -two(76), 0.0], NAN, INF),
+        // Finite products whose second partial sum is 2^128: an infinity on both.
+        ([two(63), two(63), -two(63)], INF, INF),
+        // In range.
+        ([1.0, 1.0, 0.0], two(65), two(65)),
+        ([-two(62), two(63), -two(61)], two(125), two(125)),
+    ];
+    let [m, k, n] = [8, 8, 8];
+    let case = Narrowed {
+        name: "past the f32 range",
+        extents: [m, k, n],
+        weight: FragmentOperand::Bf16,
+        tiling: (1, 1),
+        a: (0..m * k)
+            .map(|i| rows[i / k].0.get(i % k).copied().unwrap_or(0.0))
+            .collect(),
+        b: (0..k * n)
+            .map(|i| if i / n < 3 { b_term } else { 0.0 })
+            .collect(),
+    };
+    assert!(
+        case.a.iter().chain(&case.b).all(|v| v.is_finite()),
+        "every operand is finite"
+    );
+    let Some(run) = run_narrowed(&case) else {
+        return;
+    };
+    let same =
+        |got: f32, want: f32| got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+    for (element, (&got, &want)) in run.got.iter().zip(&run.want).enumerate() {
+        let row = element / n;
+        let (_, oracle, unit) = rows[row];
+        assert!(
+            same(want, oracle),
+            "row {row}: the oracle computed {want}, expected {oracle}"
+        );
+        assert!(
+            same(got, unit),
+            "row {row}: the NPU computed {got:e}, expected {unit:e} against the oracle's {want}"
+        );
+        // The judge fails exactly the elements the unit and the oracle disagree on.
+        let (ratio, _) = worst_against(
+            &run.contract,
+            &[],
+            &run.terms[element..=element],
+            &run.got[element..=element],
+            &run.want[element..=element],
+        );
+        let agrees = same(oracle, unit);
+        assert_eq!(
+            ratio <= 1.0,
+            agrees,
+            "row {row}: {got:e} against the oracle's {want} is judged {ratio}"
+        );
+    }
+}
+
+/// POOT-1665 SC-003: the matrix unit's contract over a heavy-tailed bank, and the coefficient the bank measures:
+/// the error of each element over `k * 2^-23` of the sum of its product magnitudes, against the CPU oracle of
+/// the narrowed contraction. The contract allows `1.5 k * 2^-23` of that sum, which the faithful adds of the
+/// unit and the rounding ones of the oracle give; the bank's worst figure is printed. The F32 operands are rounded
+/// by the core, so a core whose conversion rounds toward minus infinity (the mode of a fresh context) computes
+/// with other operands than the oracle and is far outside the bound.
+///
+/// Mutation: write `rnd_floor` in the core's prologue (`AIE_CORE_PROLOGUE` in `poot-codegen`): every case is
+/// outside its contract by a factor the failure names.
+#[test]
+fn the_matrix_unit_contract_holds_on_a_heavy_tailed_bank() {
+    use FragmentOperand::{Bf16, F32};
+    let mut cases = Vec::new();
+    for seed in 1..=6u64 {
+        let seed = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        cases.push(narrowed("bank 4x8x8", [4, 8, 8], Bf16, (1, 1), seed));
+        cases.push(narrowed(
+            "bank 16x64x32",
+            [16, 64, 32],
+            Bf16,
+            (1, 1),
+            seed ^ 1,
+        ));
+        cases.push(narrowed(
+            "bank 8x512x64",
+            [8, 512, 64],
+            F32,
+            (1, 8),
+            seed ^ 2,
+        ));
+        cases.push(narrowed(
+            "bank 4x2048x16",
+            [4, 2048, 16],
+            Bf16,
+            (1, 4),
+            seed ^ 3,
+        ));
+    }
+    let Some(measured) = check_narrowed(cases) else {
+        return;
+    };
+    eprintln!("bank: the largest error / (k 2^-23 sum) over every element is {measured:.4}");
 }

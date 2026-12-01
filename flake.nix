@@ -74,13 +74,15 @@
           ln -sf ${xrtPluginAmdxdna}/opt/xilinx/xrt/lib/libxrt_driver_xdna* $out/lib/
         '';
 
-        # The IRON link driver `$POOT_AIE_IRON` names (scripts/poot-aie-link.py): pinned interpreter,
-        # PYTHONPATH and Peano, so the wrapper's bytes change with the toolchain (poot-npu hashes them).
+        # The IRON link driver `$POOT_AIE_IRON` names (crates/poot-npu/aie-link/poot-aie-link.py): pinned
+        # interpreter, PYTHONPATH and Peano, so the wrapper's bytes change with the toolchain (poot-npu hashes
+        # them). The shell keeps this checkout's driver as it was when entered, and a poot-npu built from another
+        # revision of the script refuses it.
         pootAieLink = pkgs.writeShellScriptBin "poot-aie-link" ''
           export PYTHONPATH=${mlirAie.passthru.pythonPath}
           export PEANO_INSTALL_DIR=${peano}
           export PATH=${mlirAie}/bin:$PATH
-          exec ${mlirAie.passthru.python.interpreter} ${./scripts/poot-aie-link.py} "$@"
+          exec ${mlirAie.passthru.python.interpreter} ${./crates/poot-npu/aie-link/poot-aie-link.py} "$@"
         '';
 
         # Intel's prebuilt NPU user-mode stack (POOT-1164): the Level Zero NPU driver and the vendor graph

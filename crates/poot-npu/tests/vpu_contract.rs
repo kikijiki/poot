@@ -16,7 +16,7 @@ use std::time::Duration;
 use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind};
 use poot_l0_runtime::L0Error;
 use poot_npu::vpu_kernel_handle;
-use poot_npu::{VpuConfig, VpuDevice, VpuError};
+use poot_npu::{VpuBuffer, VpuConfig, VpuDevice, VpuError, VpuRecording};
 use poot_npu::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuTensor, VpuValue, emit_vpu};
 use poot_npu_artifacts::{AieInvocation, VpuInvocation};
 use poot_npu_artifacts::{VpuBinding, VpuGraphArtifact, VpuLayer};
@@ -508,6 +508,158 @@ fn doubling_f32_artifact() -> VpuGraphArtifact {
         vec![VpuLayer::new("v2", 2)],
     )
     .unwrap()
+}
+
+/// A region with two results over an F32 `[1, 16]` argument, narrowed at the boundary: `sqrt(a)`, which it
+/// writes first, and `a - a`. The engine binds such a region's dispatch as the argument it reads, then every
+/// argument it writes, the last of them as the dispatch's `output`.
+///
+/// The first result leaves the contract's range as a NaN, from a negative `a`, and not by overflowing: on the
+/// NPU4 an FP16 overflow comes back as a value past the range at some shapes and saturated to 65504 at others
+/// (`[1, 16]` among them), while the square root of a negative number was a NaN at every shape tried: the row
+/// does not depend on the shape.
+fn two_results_f32_artifact() -> VpuGraphArtifact {
+    let tensor = |elem| VpuTensor {
+        elem,
+        shape: vec![1, N],
+    };
+    let node = |origin, op, inputs: &[u32], elem| VpuNode {
+        origin,
+        op,
+        inputs: inputs.iter().map(|&value| VpuValue(value)).collect(),
+        out: tensor(elem),
+    };
+    let region = VpuRegion {
+        name: "two".into(),
+        inputs: vec![VpuInput {
+            name: "a".into(),
+            tensor: tensor(VpuElem::F32),
+        }],
+        nodes: vec![
+            node(1, VpuOp::Convert, &[0], VpuElem::F16),
+            node(2, VpuOp::Sqrt, &[1], VpuElem::F16),
+            node(3, VpuOp::Convert, &[2], VpuElem::F32),
+            node(4, VpuOp::Subtract, &[1, 1], VpuElem::F16),
+            node(5, VpuOp::Convert, &[4], VpuElem::F32),
+        ],
+        outputs: vec![VpuValue(3), VpuValue(5)],
+    };
+    let ir = emit_vpu(&region).unwrap();
+    let binding = |name: &str| VpuBinding::new(name, BufferStorage::f32(), vec![1, N]);
+    VpuGraphArtifact::new(
+        VpuTargetId::Npu4,
+        ir.xml.into_bytes(),
+        ir.weights,
+        vec![binding("a")],
+        vec![binding("v3"), binding("v5")],
+        vec![VpuLayer::new("v2", 2), VpuLayer::new("v4", 4)],
+    )
+    .unwrap()
+}
+
+/// One recording of [`two_results_f32_artifact`] reading `a`, writing the square root to `root` and the
+/// difference to `difference`.
+fn record_two_results(
+    device: &mut VpuDevice,
+    a: &VpuBuffer,
+    root: &VpuBuffer,
+    difference: &VpuBuffer,
+) -> VpuRecording {
+    let artifact = two_results_f32_artifact();
+    let digest = artifact.digest();
+    let kernel = device
+        .load_kernel("two", vpu_kernel_handle(artifact))
+        .expect("the graph of two results loads");
+    let arg = |buffer| Arg {
+        buffer,
+        offset: 0,
+        elems: N,
+    };
+    device.begin().unwrap();
+    device
+        .dispatch(DeviceDispatch {
+            kernel: &kernel,
+            inputs: &[arg(a), arg(root)],
+            output: arg(difference),
+            launch: LaunchKind::VpuGraph(VpuInvocation::new(VpuTargetId::Npu4, digest)),
+            work: 1,
+        })
+        .unwrap();
+    device.finish().unwrap()
+}
+
+/// An F32 buffer of `N` elements, each `value`.
+fn f32_buffer(device: &mut VpuDevice, value: f32) -> VpuBuffer {
+    let buffer = device
+        .allocate(BufferRole::Staging, BufferStorage::f32(), N)
+        .unwrap();
+    device
+        .write_with(&buffer, 0, 4 * N, &mut |_, bytes| {
+            for word in bytes.as_chunks_mut::<4>().0 {
+                *word = value.to_le_bytes();
+            }
+        })
+        .unwrap();
+    buffer
+}
+
+fn first_f32(device: &mut VpuDevice, buffer: &VpuBuffer) -> f32 {
+    let mut bytes = [0u8; 4 * N];
+    device.read(buffer, &mut bytes).unwrap();
+    f32::from_le_bytes(bytes[..4].try_into().unwrap())
+}
+
+/// Every result a graph computes is range-checked, not only the one the dispatch names as its `output`: here the
+/// first result, written in place over the argument it was computed from, which no commit copy follows. From
+/// `a = -1`, which is in range, the square root is a NaN while the other result, 0, is not: the replay is refused
+/// naming argument 1 as a result. (The engine does not record this shape for F32 today: a computed F32 value is
+/// published through a conversion back to F32, which is never written over a state. It is the `Device` contract.)
+///
+/// Mutation: in `VpuDevice::dispatch`, split the arguments before the last one instead of at the kernel's read
+/// count; the first result is taken for an input and the replay is accepted.
+#[test]
+fn a_result_written_in_place_before_the_last_one_is_range_checked() {
+    let Some((_lock, mut device)) = device(VpuConfig::default()) else {
+        return;
+    };
+    let a = f32_buffer(&mut device, -1.0);
+    let difference = f32_buffer(&mut device, 0.0);
+    let recording = record_two_results(&mut device, &a, &a, &difference);
+    let replayed = device.replay(&recording);
+    let Err(VpuError::NarrowingRange {
+        role,
+        binding,
+        value,
+        ..
+    }) = replayed
+    else {
+        panic!(
+            "the result past the range is refused, got {replayed:?} and {}",
+            first_f32(&mut device, &a)
+        );
+    };
+    assert_eq!((role, binding), ("result", 1));
+    assert!(value.is_nan(), "{value}");
+}
+
+/// A result's buffer is never read before the replay: it holds whatever was last there, here a NaN, and the
+/// replay overwrites it.
+///
+/// Mutation: the same split before the last argument; the NaN is refused as an input.
+#[test]
+fn what_a_result_buffer_held_before_the_replay_is_never_refused() {
+    let Some((_lock, mut device)) = device(VpuConfig::default()) else {
+        return;
+    };
+    let a = f32_buffer(&mut device, 4.0);
+    let root = f32_buffer(&mut device, f32::NAN);
+    let difference = f32_buffer(&mut device, f32::NAN);
+    let recording = record_two_results(&mut device, &a, &root, &difference);
+    device
+        .replay(&recording)
+        .expect("a result's stale contents are not an input");
+    assert_eq!(first_f32(&mut device, &root), 2.0);
+    assert_eq!(first_f32(&mut device, &difference), 0.0);
 }
 
 /// The narrowing contract's range binds an argument at the point the host can see it. A recording of two graph

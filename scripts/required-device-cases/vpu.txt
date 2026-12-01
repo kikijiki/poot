@@ -12,7 +12,8 @@
 # cache: a second device loading the cached blob without the compiler, a damaged or foreign entry recompiled,
 # a blob the driver rejects recompiled. The device's own contract: the compiled graph against the region's
 # ABI (name, count, direction, extents, precision), the rank bound, the vendor compiler's log, dispatch
-# refusals, and the failed replay's poison. The Qwen2.5-0.5B-dimension block (POOT-1175): its
+# refusals, and the failed replay's poison. The prefill handoff's two stages on the NPU, bit for bit, and a
+# split planned against the budget the driver states. The Qwen2.5-0.5B-dimension block (POOT-1175): its
 # attention core and MLP in F16 against the oracle (its refusal table is a model-free row in poot-models).
 # Hardware-free unit rows ride along (the layer rejection, the
 # padded dimensions, the cache key, the cache write, the precision refusal).
@@ -31,9 +32,11 @@ poot-npu::vpu_contract	a_region_past_five_dimensions_is_refused_at_load
 poot-npu::vpu_contract	a_region_whose_extents_differ_from_the_compiled_graphs_is_refused_for_its_dimensions
 poot-npu::vpu_contract	a_region_whose_precision_differs_from_the_compiled_graphs_is_refused_for_its_precision
 poot-npu::vpu_contract	a_replay_that_misses_its_deadline_poisons_the_device
+poot-npu::vpu_contract	a_result_written_in_place_before_the_last_one_is_range_checked
 poot-npu::vpu_contract	a_vendor_compile_failure_is_a_typed_error_with_the_compilers_log
 poot-npu::vpu_contract	an_argument_a_recorded_execution_writes_is_range_checked_as_its_result
 poot-npu::vpu_contract	an_argument_read_by_the_graph_but_declared_an_output_is_refused_for_its_direction
+poot-npu::vpu_contract	what_a_result_buffer_held_before_the_replay_is_never_refused
 poot-npu::vpu_device	a_cache_entry_that_is_not_this_regions_blob_is_recompiled_and_replaced
 poot-npu::vpu_device	a_cached_blob_the_driver_rejects_is_recompiled_and_replaced
 poot-npu::vpu_device	a_gather_by_i32_indices_returns_its_rows_on_the_npu
@@ -45,7 +48,17 @@ poot-npu::vpu_device	every_buffer_is_released_when_the_executable_is_unloaded
 poot-npu::vpu_device	replaying_a_recording_over_reset_state_is_bit_identical
 poot-npu::vpu_device	the_fixture_bank_matches_the_oracle_on_the_npu
 poot-npu::vpu_device	vpu_replays_report_their_host_cost_without_their_executions
+poot-npu::vpu_handoff	a_handoff_into_the_npu_writes_the_source_rows_bit_for_bit
+poot-npu::vpu_handoff	a_handoff_out_of_the_npu_returns_the_source_rows_bit_for_bit
+poot-npu::vpu_handoff	an_intel_npu_and_gpu_split_is_planned_against_the_measured_budget
+poot-npu::vpu_handoff	every_f32_move_returns_its_source_bits_on_the_npu
+poot-npu::vpu_narrowing	a_committed_state_the_device_saturates_to_65504_is_refused_as_a_result
+poot-npu::vpu_narrowing	a_product_the_device_saturates_to_65504_is_refused
 poot-npu::vpu_narrowing	an_f32_value_outside_the_narrowing_range_is_a_typed_error
+poot-npu::vpu_narrowing	an_input_of_65504_the_graph_returns_unchanged_is_refused_as_a_result
+poot-npu::vpu_narrowing	an_overflow_in_a_state_the_step_commits_is_refused_as_a_result
+poot-npu::vpu_narrowing	results_inside_the_range_stay_accepted_and_an_overflow_returned_past_it_stays_refused
 poot-npu::vpu_narrowing	the_f32_fragments_stay_within_the_recorded_narrowing_contract
+poot-npu::vpu_narrowing	the_other_saturating_operations_and_shapes_are_refused_too
 poot-npu::vpu_qwen	the_attention_core_of_the_block_matches_the_oracle_on_the_npu
 poot-npu::vpu_qwen	the_mlp_of_the_block_matches_the_oracle_on_the_npu

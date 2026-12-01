@@ -70,11 +70,12 @@ pub(crate) fn npu() -> Option<Npu> {
     })
 }
 
-/// A named dense F32 constant of the fixture's weight store.
+/// A named dense constant of the fixture's weight store, F32 or BF16 as stored.
 pub(crate) struct Const {
     name: &'static str,
     shape: Vec<usize>,
-    values: Vec<f32>,
+    dtype: DType,
+    bytes: Vec<u8>,
 }
 
 pub(crate) fn constant(name: &'static str, shape: &[usize], f: impl Fn(usize) -> f32) -> Const {
@@ -82,16 +83,34 @@ pub(crate) fn constant(name: &'static str, shape: &[usize], f: impl Fn(usize) ->
     Const {
         name,
         shape: shape.to_vec(),
-        values: (0..numel).map(f).collect(),
+        dtype: DType::F32,
+        bytes: (0..numel).flat_map(|i| f(i).to_le_bytes()).collect(),
+    }
+}
+
+/// A BF16 constant: `f`'s values rounded to bf16 to nearest even, stored as BF16 words.
+pub(crate) fn constant_bf16(
+    name: &'static str,
+    shape: &[usize],
+    f: impl Fn(usize) -> f32,
+) -> Const {
+    let numel = shape.iter().product();
+    Const {
+        name,
+        shape: shape.to_vec(),
+        dtype: DType::BF16,
+        bytes: (0..numel)
+            .flat_map(|i| poot_tensor::float::f32_to_bf16(f(i)).to_le_bytes())
+            .collect(),
     }
 }
 
 pub(crate) fn store(consts: &[Const]) -> WeightStore {
     let mut builder = WeightStore::builder();
     for c in consts {
-        let bytes: Vec<u8> = c.values.iter().flat_map(|v| v.to_le_bytes()).collect();
         let dense =
-            DenseWeight::try_new(DType::F32, c.shape.clone(), StoredBytes::from(bytes)).unwrap();
+            DenseWeight::try_new(c.dtype, c.shape.clone(), StoredBytes::from(c.bytes.clone()))
+                .unwrap();
         builder.insert(c.name, WeightEntry::Dense(dense)).unwrap();
     }
     builder.build()
@@ -126,14 +145,14 @@ pub(crate) fn assert_matches(
     assert_eq!(got.dtype(), want.dtype(), "{name} step {step}: dtype");
     assert_eq!(got.shape(), want.shape(), "{name} step {step}: shape");
     let (got, want) = (got.to_f32().unwrap(), want.to_f32().unwrap());
+    if !exact {
+        poot_test_util::check_close_unit_floor(&got, &want, 1e-5)
+            .unwrap_or_else(|worst| panic!("{name} step {step}: {worst}"));
+        return;
+    }
     for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-        let ok = if exact {
-            g.to_bits() == w.to_bits()
-        } else {
-            (g - w).abs() <= 1e-5 * w.abs().max(1.0)
-        };
         assert!(
-            ok && !g.is_nan(),
+            g.to_bits() == w.to_bits() && !g.is_nan(),
             "{name} step {step} element {i}: the NPU computed {g}, the oracle {w}"
         );
     }
@@ -181,59 +200,23 @@ impl Stream {
         (0..n).map(|_| lo + (hi - lo) * self.next()).collect()
     }
 
+    /// `n` values of both signs spread over 25 binades around 1, with mantissas uniform in `[1, 2)`: their
+    /// f32 sums round, and their rounding to bf16 moves each of them.
+    pub(crate) fn heavy_tailed(&mut self, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                let mantissa = 1.0 + self.next();
+                let exponent = (self.next() * 25.0) as i32 - 12;
+                let sign = if self.next() < 0.5 { -1.0 } else { 1.0 };
+                sign * mantissa * 2f32.powi(exponent)
+            })
+            .collect()
+    }
+
     /// `n` values whose logarithm is uniform in `[ln lo, ln hi)`.
     pub(crate) fn logarithmic(&mut self, n: usize, lo: f32, hi: f32) -> Vec<f32> {
         (0..n)
             .map(|_| (lo.ln() + (hi.ln() - lo.ln()) * self.next()).exp())
             .collect()
     }
-}
-
-/// The worst `error / allowed` over a result's elements, with the element that attains it. A ratio above 1
-/// is outside the contract; an `Exact` contract allows no error, so any difference is infinite. `operands`
-/// are the pointwise operands an `OperandUlps` bound is relative to; `terms[i]` is the sum of the magnitudes
-/// the `i`th result adds, which a `TermsUlps` bound is relative to.
-pub(crate) fn worst_against(
-    contract: &poot_kernelgen::NumericalContract,
-    operands: &[&[f32]],
-    terms: &[f32],
-    got: &[f32],
-    want: &[f32],
-) -> (f32, usize) {
-    use poot_kernelgen::ErrorBound;
-    let ratio = |i: usize| -> f32 {
-        let (g, w) = (got[i], want[i]);
-        if !g.is_finite() {
-            return f32::INFINITY;
-        }
-        let error = (g - w).abs();
-        let allowed = match contract.bound {
-            ErrorBound::Exact => {
-                return if g.to_bits() == w.to_bits() {
-                    0.0
-                } else {
-                    f32::INFINITY
-                };
-            }
-            ErrorBound::OperandUlps(ulps) => {
-                let larger = operands
-                    .iter()
-                    .map(|op| op[i].abs())
-                    .max_by(f32::total_cmp)
-                    .unwrap_or(0.0);
-                ulps as f32 * larger * f32::EPSILON
-            }
-            ErrorBound::TermsUlps(ulps) => ulps as f32 * terms[i] * f32::EPSILON,
-            ErrorBound::Result { abs, rel } => abs + rel * w.abs(),
-        };
-        if error == 0.0 { 0.0 } else { error / allowed }
-    };
-    (0..got.len())
-        .map(|i| (ratio(i), i))
-        .fold(
-            (0.0, 0),
-            |worst, next| {
-                if next.0 > worst.0 { next } else { worst }
-            },
-        )
 }

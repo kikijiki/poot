@@ -5,7 +5,7 @@ use poot_graph_ir::{EditError, Eqn, Graph};
 use poot_graph_plan::{
     Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal, Plan, Region,
 };
-use poot_kernelgen::ContractionTiling;
+use poot_kernelgen::{AieMultiply, ContractionTiling};
 use poot_target::{AieCaps, AieTargetId, VpuCaps};
 
 use crate::vpu_lowering::{lower_eqn, narrow_to_device_precision, plan_vpu_region};
@@ -32,10 +32,11 @@ impl NpuLowering for Lowering {
     fn tile_contraction(
         &self,
         extents: [usize; 3],
+        multiply: AieMultiply,
         target: AieTargetId,
         caps: &AieCaps,
     ) -> Result<ContractionTiling, Capability> {
-        choose_tiling(extents, target, caps)
+        choose_tiling(extents, multiply, target, caps)
     }
 
     fn region_fits(

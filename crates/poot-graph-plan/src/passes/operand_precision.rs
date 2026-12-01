@@ -20,41 +20,57 @@
 use poot_graph_ir::graph::{Atom, EditError, Eqn, Graph, Storage, ValueId};
 use poot_graph_ir::op::{ContractionHead, OpKind};
 use poot_graph_ir::{FragmentDtype, KeyLayout, MatmulPrecision, OperandPrecision, ValueBound};
-use poot_target::{DeviceCaps, FragmentShape, MatrixUnits};
+use poot_target::{AieCaps, DeviceCaps, FragmentShape, MatrixUnits};
 
-#[cfg(any(test, feature = "test-support"))]
-use crate::Target;
 #[cfg(any(test, feature = "test-support"))]
 use crate::compile::CompileLimits;
 #[cfg(any(test, feature = "test-support"))]
 use crate::passes::dtype_widen::{fold_dense_bf16_row_gathers, fold_dense_contractions};
 #[cfg(any(test, feature = "test-support"))]
 use crate::predicates::compute_views;
+#[cfg(any(test, feature = "test-support"))]
+use crate::{NpuHandle, NpuTarget, Target};
 use poot_tensor::DType;
 
-/// The matrix units a target reports (`DeviceCaps::matrix_units`), as the pass reads them: it takes a fragment
-/// dtype when the device has a 16x16x16 config for it, the one shape the kernels lower. A device that cannot say
-/// what it has (`Queried::Unknown`) has no unit the pass will narrow for.
+/// The matrix units a target reports, as the pass reads them: it takes a fragment dtype when the target has a
+/// config of it in the one shape the target's kernels lower (a GPU's 16x16x16, the AIE core's 4x8x8). A GPU
+/// that cannot say what it has (`Queried::Unknown`) has no unit the pass will narrow for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct FragmentUnits(MatrixUnits);
+pub(crate) struct FragmentUnits {
+    units: MatrixUnits,
+    lowered: FragmentShape,
+}
 
 impl FragmentUnits {
-    /// The units `caps` reports. This is the one place the planner reads the device's matrix hardware for
-    /// operand precision.
-    pub(crate) fn of(caps: &DeviceCaps) -> Self {
-        Self(caps.matrix_units.known().unwrap_or(MatrixUnits::NONE))
+    /// The units a GPU's `caps` report.
+    pub(crate) fn of_gpu(caps: &DeviceCaps) -> Self {
+        Self {
+            units: caps.matrix_units.known().unwrap_or(MatrixUnits::NONE),
+            lowered: FragmentShape::M16N16K16,
+        }
     }
 
-    /// These units cut down to the `dtype` config alone, or to none when the device has no such config.
+    /// The units an AIE target's cores have.
+    pub(crate) fn of_aie(caps: &AieCaps) -> Self {
+        Self {
+            units: caps.matrix_units,
+            lowered: FragmentShape::M4N8K8,
+        }
+    }
+
+    /// These units cut down to the `dtype` config alone, or to none when the target has no such config.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn only(self, dtype: FragmentDtype) -> Self {
-        Self(MatrixUnits::of(self.0.config(dtype).cloned()))
+        Self {
+            units: MatrixUnits::of(self.units.config(dtype).cloned()),
+            ..self
+        }
     }
 
     pub(super) fn takes(self, dtype: FragmentDtype) -> bool {
-        self.0
+        self.units
             .config(dtype)
-            .is_some_and(|config| config.shape == FragmentShape::M16N16K16)
+            .is_some_and(|config| config.shape == self.lowered)
     }
 }
 
@@ -62,27 +78,31 @@ impl FragmentUnits {
 /// graph `compile` hands the planner with the precision selected, before the passes that fuse it. It is the
 /// graph a CPU oracle evaluates to hold a device that compiled `g` under `policy` to the declared semantics (a
 /// program narrowed by the planner is compared with the oracle of the narrowed ops, not of the exact ones). A
-/// target with no matrix unit, or the policy `Exact`, returns `g` unchanged.
+/// target with no matrix unit, or the policy `Exact`, returns `g` unchanged. `npu` is the lowering an NPU
+/// target's planner answers with (`CompileOptions::npu`); a GPU target takes none.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_operand_precision(
     g: &Graph,
     target: &Target,
     policy: MatmulPrecision,
+    npu: Option<&NpuHandle>,
 ) -> Result<Graph, EditError> {
-    match target {
-        Target::Gpu { caps, .. } => {
-            let units = FragmentUnits::of(caps);
-            // The planner's answer is a property of the folded graph (`compile` selects the precision after the
-            // folds expose the dense readers), so the oracle's graph folds them the same way first.
-            let graph = exposed_readers(g)?;
-            let limits = CompileLimits::STANDARD.body();
-            let views = compute_views(&graph, target);
-            select_operand_precision(&graph, policy, units, |graph, eqn| {
-                crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, None, None)
-            })
-        }
-        Target::Npu(_) => Ok(g.clone()),
-    }
+    let Some(units) = target.fragment_units() else {
+        return Ok(g.clone());
+    };
+    // The planner's answer is a property of the folded graph (`compile` selects the precision after the
+    // folds expose the dense readers), so a GPU's oracle graph folds them the same way first. An AIE target
+    // plans none of the folded forms, so `compile` keeps its graph as traced.
+    let graph = match target {
+        Target::Gpu { .. } => exposed_readers(g)?,
+        Target::Npu(_) => g.clone(),
+    };
+    let limits = CompileLimits::STANDARD.body();
+    let views = compute_views(&graph, target);
+    let npu = npu.map(NpuHandle::lowering);
+    select_operand_precision(&graph, policy, units, |graph, eqn| {
+        crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
+    })
 }
 
 /// `g` with the readers `compile` exposes before it selects a precision: the packed contractions and row gathers its
@@ -106,15 +126,16 @@ pub fn declare_operand_precision(
     target: &Target,
     policy: MatmulPrecision,
 ) -> Result<Graph, EditError> {
-    match target {
-        Target::Gpu { caps, .. } => {
-            // The folds that expose the dense readers run first, as in `compile`: a declared precision on a raw
-            // matmul over a transposed checkpoint weight would keep the fold from forming the dense contraction.
-            let folded = exposed_readers(g)?;
-            select_operand_precision(&folded, policy, FragmentUnits::of(caps), |_, _| true)
-        }
-        Target::Npu(_) => Ok(g.clone()),
-    }
+    let Some(units) = target.fragment_units() else {
+        return Ok(g.clone());
+    };
+    // The folds that expose the dense readers run first, as in `compile`: a declared precision on a raw
+    // matmul over a transposed checkpoint weight would keep the fold from forming the dense contraction.
+    let graph = match target {
+        Target::Gpu { .. } => exposed_readers(g)?,
+        Target::Npu(NpuTarget::Aie { .. } | NpuTarget::Vpu { .. }) => g.clone(),
+    };
+    select_operand_precision(&graph, policy, units, |_, _| true)
 }
 
 /// `g` with every contraction and attention equation reading its operands as `policy` says, where `units` admit it

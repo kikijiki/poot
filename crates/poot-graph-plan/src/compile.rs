@@ -159,8 +159,6 @@ impl Target {
 pub(crate) enum Rewrite {
     /// `legalize`: split or hoist what exceeds the device's grid, workgroup and buffer limits.
     FitToLimits,
-    /// `select_operand_precision` (and the range detector): narrow operands into the device's matrix units.
-    SelectOperandPrecision,
     /// `group_expert_rows`: block-align an indexed contraction's rows by expert for a tiling target.
     GroupExpertRows,
     /// `fuse_contraction_epilogues`: fold a pointwise tail into the contraction head the generator carries.
@@ -189,7 +187,6 @@ impl Target {
             (
                 Target::Gpu { backend, caps },
                 Rewrite::FitToLimits
-                | Rewrite::SelectOperandPrecision
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseIndexCasts
@@ -199,19 +196,29 @@ impl Target {
                 backend: *backend,
                 caps,
             }),
-            // An NPU plans no kernel: it has no grid, single-buffer limit, matrix unit or contraction
-            // lowering, and a rewrite into a kernel-only form commits a graph its planner would then refuse
-            // (POOT-1176).
+            // An NPU plans no kernel launch: it has no grid, single-buffer limit or contraction lowering of a
+            // GPU's, and a rewrite into a kernel-only form commits a graph its planner would then refuse
+            // (POOT-1176). Its matrix units are asked apart ([`Target::fragment_units`]).
             (
                 Target::Npu(_),
                 Rewrite::FitToLimits
-                | Rewrite::SelectOperandPrecision
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseIndexCasts
                 | Rewrite::StoreNarrowedActivations
                 | Rewrite::RecheckConstants,
             ) => None,
+        }
+    }
+
+    /// The matrix units `select_operand_precision` may narrow into: a GPU's and an AIE target's cores'. An
+    /// Intel NPU's vendor compiler chooses its own arithmetic, so the pass does not run for it. Exhaustive in
+    /// the target, so a new one decides.
+    pub(crate) fn fragment_units(&self) -> Option<FragmentUnits> {
+        match self {
+            Target::Gpu { caps, .. } => Some(FragmentUnits::of_gpu(caps)),
+            Target::Npu(NpuTarget::Aie { caps, .. }) => Some(FragmentUnits::of_aie(caps)),
+            Target::Npu(NpuTarget::Vpu { .. }) => None,
         }
     }
 
@@ -1177,8 +1184,7 @@ pub(crate) fn compile_in_homes(
     // contraction's precision into its head. It is required, not an optimization: a narrowed op the planner
     // cannot lower is the planner's typed refusal, never a silent revert to the exact op, so the numerics a
     // program publishes are the policy's, whichever schedule the planner picks.
-    if let Some((_, caps)) = lowers(Rewrite::SelectOperandPrecision) {
-        let units = FragmentUnits::of(caps);
+    if let Some(units) = target.fragment_units() {
         #[cfg(any(test, feature = "test-support"))]
         let units = match options.fragment_only {
             Some(dtype) => units.only(dtype),
@@ -2358,6 +2364,7 @@ mod tests {
                     host_input_streams: Queried::Unknown,
                     host_output_streams: Queried::Unknown,
                     shim_transfer_loops: Queried::Unknown,
+                    shim_four_loop_repeats: Queried::Unknown,
                     shim_loop_elements: Queried::Unknown,
                     shim_stride_elements: Queried::Unknown,
                     core_work_per_run: Queried::Unknown,
@@ -2369,10 +2376,9 @@ mod tests {
     }
 
     /// Every [`Rewrite`]. The exhaustive `match` fails to compile when a rewrite is added without a row here.
-    fn every_rewrite() -> [Rewrite; 7] {
+    fn every_rewrite() -> [Rewrite; 6] {
         let all = [
             Rewrite::FitToLimits,
-            Rewrite::SelectOperandPrecision,
             Rewrite::GroupExpertRows,
             Rewrite::FuseContractionEpilogues,
             Rewrite::FuseIndexCasts,
@@ -2382,7 +2388,6 @@ mod tests {
         for rewrite in all {
             match rewrite {
                 Rewrite::FitToLimits
-                | Rewrite::SelectOperandPrecision
                 | Rewrite::GroupExpertRows
                 | Rewrite::FuseContractionEpilogues
                 | Rewrite::FuseIndexCasts

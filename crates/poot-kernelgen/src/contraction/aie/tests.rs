@@ -3,7 +3,11 @@
 
 use std::num::NonZeroUsize;
 
+use poot_eval::{EvalOptions, Value};
+use poot_graph_ir::{Builder, FragmentDtype, OperandPrecision, Slot, TensorType};
 use poot_kernel_ir::interp::{Buffer, run};
+use poot_tensor::float::{bf16_to_f32, f32_to_bf16};
+use poot_tensor::{DType, HostTensor};
 
 use super::*;
 
@@ -45,7 +49,7 @@ fn sequential(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 /// `tiling` as its cores run it: each tile takes its columns of `B`, then runs the first program over the first
 /// run of `K` and the carried program over every later run, into the tile's own output.
 fn tiled(tiling: ContractionTiling, a: &[f32], b: &[f32]) -> Vec<f32> {
-    let schedule = aie_contraction_schedule(tiling, &roomy()).unwrap();
+    let schedule = aie_contraction_schedule(tiling, AieMultiply::ScalarF32, &roomy()).unwrap();
     let (m, k, n) = (tiling.m(), tiling.k(), tiling.n());
     let (run_k, tile_n) = (tiling.run_k(), tiling.tile_n());
     assert_eq!(schedule.carried.is_some(), tiling.steps() > 1);
@@ -101,6 +105,238 @@ fn every_tiling_assembles_the_sequential_contraction() {
                 "{tiles} tiles x {steps} runs (integers: {integers})"
             );
         }
+    }
+}
+
+/// `n` values spread over 24 binades, of both signs, with random mantissas: their f32 sums round, so any other
+/// order of the adds, or any other rounding of an operand, computes different bits.
+fn heavy_tailed(n: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed | 1;
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mantissa = 1.0 + (state & 0x7f_ffff) as f32 / (1u64 << 23) as f32;
+            let exponent = ((state >> 24) % 25) as i32 - 12;
+            let sign = if state >> 63 == 0 { 1.0 } else { -1.0 };
+            sign * mantissa * 2f32.powi(exponent)
+        })
+        .collect()
+}
+
+/// The CPU oracle of `[m, k] x [k, n]` read as bf16: `poot-eval`'s evaluation of the narrowed `MatMul`, over
+/// the operands as bound.
+fn narrowed_oracle(
+    [m, k, n]: [usize; 3],
+    (a_operand, a): (FragmentOperand, &[f32]),
+    (b_operand, b): (FragmentOperand, &[f32]),
+) -> Vec<f32> {
+    let builder = Builder::for_tests();
+    let dtype = |operand| match operand {
+        FragmentOperand::F32 => DType::F32,
+        FragmentOperand::Bf16 => DType::BF16,
+    };
+    let slot = |name, shape: Vec<usize>, operand| {
+        builder
+            .slot_named(
+                Slot::Activation,
+                name,
+                TensorType::new(shape, dtype(operand)),
+            )
+            .unwrap()
+    };
+    let (x, y) = (
+        slot("a", vec![m, k], a_operand),
+        slot("b", vec![k, n], b_operand),
+    );
+    // A `MatMul` stores its first operand's dtype, so a BF16 `A` is compared on the F32 sums before its
+    // store, which the F32 spelling of the same words has.
+    let x = if a_operand == FragmentOperand::Bf16 {
+        builder.cast(x, DType::F32).unwrap()
+    } else {
+        x
+    };
+    let out = builder
+        .matmul_as(x, y, OperandPrecision::Narrow(FragmentDtype::Bf16))
+        .unwrap();
+    let graph = builder.finish(out).unwrap();
+    let host = |shape: Vec<usize>, operand, values: &[f32]| match operand {
+        FragmentOperand::F32 => HostTensor::f32(shape, values.to_vec()),
+        FragmentOperand::Bf16 => {
+            HostTensor::bf16(shape, values.iter().map(|&v| f32_to_bf16(v)).collect())
+        }
+    };
+    let inputs = graph
+        .inputs()
+        .iter()
+        .map(|&id| {
+            let value = match graph.meta(id).name().as_deref() {
+                Some("activation.a") => host(vec![m, k], a_operand, a),
+                Some("activation.b") => host(vec![k, n], b_operand, b),
+                other => panic!("an unexpected input {other:?}"),
+            };
+            (id, Value::Host(value))
+        })
+        .collect();
+    let evaluation = poot_eval::eval(&graph, &inputs, EvalOptions::default()).unwrap();
+    let Value::Host(output) = evaluation.output else {
+        panic!("a host result");
+    };
+    output.to_f32().unwrap().to_vec()
+}
+
+fn operand_buffer(operand: FragmentOperand, values: &[f32]) -> Buffer {
+    match operand {
+        FragmentOperand::F32 => Buffer::from_f32s(values),
+        FragmentOperand::Bf16 => Buffer::from_halves(poot_kernel_ir::Ty::BF16, values),
+    }
+}
+
+/// `tiling` over the matrix unit as its cores run it: each run of each tile laid out in the order of its
+/// [`FragmentBlocks`] (which `A` and `B` fragment each element of a run is in), the first program over the first run and the carried program over every later one, into
+/// the tile's own output.
+fn tiled_fragments(
+    tiling: ContractionTiling,
+    operands: [FragmentOperand; 2],
+    a: &[f32],
+    b: &[f32],
+) -> Vec<f32> {
+    let [a_operand, b_operand] = operands;
+    let schedule = aie_contraction_schedule(
+        tiling,
+        AieMultiply::Bf16Fragments {
+            a: a_operand,
+            b: b_operand,
+        },
+        &roomy(),
+    )
+    .unwrap();
+    let (m, k, n) = (tiling.m(), tiling.k(), tiling.n());
+    let (run_k, tile_n) = (tiling.run_k(), tiling.tile_n());
+    let blocks = tiling.fragment_blocks().unwrap();
+    let (a_fragment, b_fragment) = FragmentBlocks::fragment_elements();
+    assert_eq!(schedule.carried.is_some(), tiling.steps() > 1);
+    let mut out = vec![f32::NAN; m * n];
+    for tile in 0..tiling.tiles() {
+        let mut c = Buffer::from_f32s(&vec![f32::NAN; m * tile_n]);
+        for step in 0..tiling.steps() {
+            let k0 = step * run_k;
+            let mut a_run = vec![f32::NAN; m * run_k];
+            let mut b_run = vec![f32::NAN; run_k * tile_n];
+            for kb in 0..blocks.k_blocks {
+                for mb in 0..blocks.row_blocks {
+                    let at = blocks.a_fragment(mb, kb);
+                    for i in 0..a_fragment {
+                        let (row, column) = (mb * 4 + i / 8, k0 + kb * 8 + i % 8);
+                        a_run[at + i] = a[row * k + column];
+                    }
+                }
+                for nb in 0..blocks.column_blocks {
+                    let at = blocks.b_fragment(kb, nb);
+                    for i in 0..b_fragment {
+                        let (row, column) = (k0 + kb * 8 + i / 8, tile * tile_n + nb * 8 + i % 8);
+                        b_run[at + i] = b[row * n + column];
+                    }
+                }
+            }
+            let body = match (step, &schedule.carried) {
+                (0, _) => &schedule.first.body,
+                (_, Some(carried)) => carried,
+                (_, None) => unreachable!("one run has no later run"),
+            };
+            let mut buffers = [
+                operand_buffer(a_operand, &a_run),
+                operand_buffer(b_operand, &b_run),
+                c,
+            ];
+            run(body, [1, 1, 1], &mut buffers).unwrap();
+            let [_, _, produced] = buffers;
+            c = produced;
+        }
+        for (i, value) in c.to_f32s().unwrap().into_iter().enumerate() {
+            out[(i / tile_n) * n + tile * tile_n + i % tile_n] = value;
+        }
+    }
+    out
+}
+
+/// POOT-1665: every tiling of a contraction over the matrix unit assembles the CPU oracle's narrowed `MatMul`
+/// bit for bit on the interpreter, over heavy-tailed operands bound as BF16 or as F32 (which the program rounds
+/// to nearest even): the operands are read in the unit's blocks, every element accumulated in `k` order across
+/// blocks and runs. This also pins the interpreter against `poot-eval` on rounding data (POOT-1664 review),
+/// which is what makes it the unit's oracle: the data is asserted to tell a reversed `k` order apart.
+///
+/// Mutation: swap the K-loop operand index in `tile_program` (find `A`'s fragment with `B`'s blocks and
+/// `B`'s with `A`'s); every case goes red. Mutation: start the carried program's accumulator at zero
+/// (`WmmaZero` in `start_accumulator` whatever `carried`); every streamed case goes red. Mutation: reverse the
+/// interpreter's `k` loop in `wmma_mma`; every case goes red.
+#[test]
+fn every_fragment_tiling_assembles_the_narrowed_oracle_bit_for_bit() {
+    use FragmentOperand::{Bf16, F32};
+    let [m, k, n] = [8, 32, 24];
+    let (a, b) = (
+        heavy_tailed(m * k, 0x9E37_79B9),
+        heavy_tailed(k * n, 0x517C_C1B7),
+    );
+    for operands in [[F32, Bf16], [F32, F32], [Bf16, Bf16]] {
+        let want = narrowed_oracle([m, k, n], (operands[0], &a), (operands[1], &b));
+        for (tiles, steps) in [(1, 1), (1, 2), (1, 4), (3, 1), (3, 4)] {
+            let tiling = ContractionTiling::new(m, k, n, tiles, steps).unwrap();
+            let got = tiled_fragments(tiling, operands, &a, &b);
+            let differing: Vec<usize> = (0..m * n)
+                .filter(|&i| got[i].to_bits() != want[i].to_bits())
+                .collect();
+            assert!(
+                differing.is_empty(),
+                "{operands:?} {tiles} tiles x {steps} runs: {} of {} elements differ, first {}: {} where the \
+                 oracle has {}",
+                differing.len(),
+                m * n,
+                differing[0],
+                got[differing[0]],
+                want[differing[0]]
+            );
+        }
+        // The data tells the order of the adds apart: the same products added from the last `k` to the first
+        // round to other bits.
+        let rounded = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        let reversed: Vec<f32> = (0..m * n)
+            .map(|i| {
+                (0..k).rev().fold(0.0f32, |sum, kk| {
+                    sum + rounded(a[(i / n) * k + kk]) * rounded(b[kk * n + i % n])
+                })
+            })
+            .collect();
+        assert!(
+            reversed
+                .iter()
+                .zip(&want)
+                .any(|(r, w)| r.to_bits() != w.to_bits()),
+            "{operands:?}: the data does not tell a reversed k order apart"
+        );
+    }
+}
+
+/// A matrix-unit schedule cuts into whole fragments or is refused: rows, a run of `K` and a tile's columns are
+/// multiples of the 4 x 8 x 8 fragment.
+///
+/// Mutation: round an extent up to a whole fragment in `FragmentBlocks::new`.
+#[test]
+fn a_fragment_schedule_that_does_not_cut_into_whole_fragments_is_refused() {
+    let multiply = AieMultiply::Bf16Fragments {
+        a: FragmentOperand::F32,
+        b: FragmentOperand::Bf16,
+    };
+    // Rows 6, a run of K of 12, and a tile of 4 columns.
+    for (m, k, n, tiles, steps) in [(6, 16, 8, 1, 1), (4, 24, 8, 1, 2), (4, 16, 8, 2, 1)] {
+        let tiling = ContractionTiling::new(m, k, n, tiles, steps).unwrap();
+        assert_eq!(tiling.fragment_blocks(), None);
+        let error = aie_contraction_schedule(tiling, multiply, &roomy()).unwrap_err();
+        assert!(
+            matches!(error, KernelGenError::Unsupported { .. }),
+            "{error}"
+        );
     }
 }
 

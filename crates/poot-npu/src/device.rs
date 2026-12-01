@@ -40,6 +40,7 @@ use poot_target::ArgAccess;
 use poot_target::aie::RegionLimits;
 use poot_target::{AieCaps, AieElement, AieTargetId, BufferStorage, Queried, TargetId};
 
+use crate::aie_compile::CORE_STACK_BYTES;
 use crate::region_loader::AieRegionLoader;
 use crate::xrt::{XrtBo, XrtDevice, XrtError, XrtKernel, XrtRun};
 
@@ -71,7 +72,7 @@ impl Default for XdnaConfig {
 
 /// Bytes of data memory one AIE2p compute tile has for the FIFO buffers and scratch of its core. See
 /// [`XdnaDevice::open`] for how this figure is pinned.
-const TILE_LOCAL_BYTES: u32 = 64 * 1024 - 1024;
+const TILE_LOCAL_BYTES: u32 = 64 * 1024 - CORE_STACK_BYTES;
 
 /// The largest instruction stream the device accepts, in bytes. See [`XdnaDevice::open`].
 const INSTRUCTION_BYTES: u64 = 1 << 20;
@@ -88,17 +89,21 @@ const INSTRUCTION_BYTES: u64 = 1 << 20;
 /// the outermost loop links at 65536 and at 2^20. Of two loops the outer links at 2^17; the inner links up to
 /// 2047 and not at 2048, because `aiecc` splits some longer ones, which `validate_shim_transfer` does not
 /// rely on. One run of consecutive elements links whatever its loops are. A stride of 2^20 links and a larger
-/// one is refused ("exceeds the [1:1048576] range"). No transfer with four loops of more than one element was
-/// measured, so none is admitted. The row
-/// `a_contraction_no_tiling_fits_is_refused_before_linking` pins both bounds on the device.
-/// `core_work_per_run` depends on the deadline the device is opened with: see [`region_limits`].
+/// one is refused ("exceeds the [1:1048576] range"). Four loops were measured on 2026-12-01 over blocked
+/// windows, comparing what the core received: with the outermost loop run up to 64 times every element
+/// arrives; run 65 times the transfer links, runs and delivers wrong elements with no fault; run 257 times it
+/// is refused ("Repeat count exceeds the [0:255] range"), and longer still too. The inner loops of four ran at
+/// 1023 elements and strides of 2^20. The rows `a_contraction_no_tiling_fits_is_refused_before_linking` and
+/// `a_matrix_unit_contraction_keeps_its_four_loop_transfers_within_the_shims_repeats` pin the bounds on the
+/// device. `core_work_per_run` depends on the deadline the device is opened with: see [`region_limits`].
 const REGION_LIMITS: RegionLimits = RegionLimits {
     compute_tiles: Queried::Known(32),
     tile_input_channels: Queried::Known(2),
     tile_output_channels: Queried::Known(2),
     host_input_streams: Queried::Known(16),
     host_output_streams: Queried::Known(16),
-    shim_transfer_loops: Queried::Known(3),
+    shim_transfer_loops: Queried::Known(4),
+    shim_four_loop_repeats: Queried::Known(64),
     shim_loop_elements: Queried::Known(1023),
     shim_stride_elements: Queried::Known(1 << 20),
     core_work_per_run: Queried::Unknown,

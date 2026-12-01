@@ -393,6 +393,7 @@ enum LaneState {
 }
 
 /// The storage a place addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Cell {
     Local(usize),
     Private { local: usize, index: usize },
@@ -609,7 +610,8 @@ impl Workgroup<'_> {
 
     /// The subgroup-held fragment op `run`'s lanes wait at. Every lane of the collective takes part, and a load
     /// or a store names one tile. Each lane holds the same tile of every fragment, so each runs the op on its
-    /// own copy; the stores of one tile write one value.
+    /// own copy; a load reads its tile once, for the whole collective, and the stores of one tile write one
+    /// value.
     fn fragment_run(
         &mut self,
         lanes: &mut [Lane],
@@ -636,6 +638,17 @@ impl Workgroup<'_> {
                     return Err(divergent(id, &lanes[id], "the lanes name different tiles"));
                 }
             }
+        }
+        if let Statement::WmmaLoad { dst, .. } = statement {
+            // One load fills the whole fragment, so the memory sees each element read once.
+            let here = statement_site(&lanes[first]);
+            self.statement(&mut lanes[first], statement)
+                .map_err(|f| (first as u32, here, f))?;
+            let loaded = lanes[first].locals[dst.index as usize].clone();
+            for &id in &run[1..] {
+                lanes[id].locals[dst.index as usize] = loaded.clone();
+            }
+            return Ok(());
         }
         for &id in run {
             let here = statement_site(&lanes[id]);
@@ -827,8 +840,12 @@ impl Workgroup<'_> {
                 Ok(())
             }
             Statement::WmmaLoad {
-                tile, stride, dst, ..
-            } => self.wmma_load(lane, tile, *stride, *dst),
+                role,
+                tile,
+                stride,
+                dst,
+                ..
+            } => self.wmma_load(lane, *role, tile, *stride, *dst),
             Statement::WmmaMma { a, b, c, dst, .. } => self.wmma_mma(lane, [*a, *b, *c], *dst),
             Statement::WmmaStore {
                 tile, stride, src, ..

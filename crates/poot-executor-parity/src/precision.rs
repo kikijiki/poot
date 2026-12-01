@@ -178,6 +178,9 @@ fn run_against_declared(
             &fixture.graph,
             &policy.declaring_target(target),
             policy.precision,
+            exec.compile_options(poot_graph_plan::CompileLimits::STANDARD)
+                .npu
+                .as_ref(),
         )
     }
     .at(|| format!("{}: declare the precision", fixture.name))?;

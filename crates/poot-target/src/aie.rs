@@ -172,9 +172,9 @@ pub struct AieCaps {
     /// The widths of a model step the device prepares region artifacts for. The AMD device states its own
     /// when it can run a wide step (POOT-1282); until then it is the empty set.
     pub step_widths: crate::StepWidths,
-    /// The matrix units of the target's cores ([`AieTargetId::matrix_units`]): what a schedule that
-    /// multiplies in fragments reads, as it reads [`crate::DeviceCaps::matrix_units`] on a GPU. It is the
-    /// core ISA's, so nothing is queried; no planner path schedules fragments on an AIE core yet.
+    /// The matrix units of the target's cores ([`AieTargetId::matrix_units`]): what the planner's operand
+    /// precision pass narrows a matmul into, as it reads [`crate::DeviceCaps::matrix_units`] on a GPU. It is
+    /// the core ISA's, so nothing is queried.
     pub matrix_units: MatrixUnits,
 }
 
@@ -197,6 +197,9 @@ pub struct RegionLimits {
     pub host_output_streams: Queried<u32>,
     /// The most loops of more than one element a shim transfer may have.
     pub shim_transfer_loops: Queried<u32>,
+    /// The most times the outermost loop of a four-loop shim transfer may run. The shim repeats the three
+    /// loops inside it, and past this many repeats a transfer can deliver wrong elements without a fault.
+    pub shim_four_loop_repeats: Queried<u32>,
     /// The longest a loop inside the outermost one of a shim transfer may be, and a single strided loop, when
     /// the transfer is not one run of consecutive elements (one that is may be any length). The loops are the
     /// ones the toolchain is given, whether or not two of them continue one another.

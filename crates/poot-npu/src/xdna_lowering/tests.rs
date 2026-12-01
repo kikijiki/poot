@@ -40,7 +40,8 @@ fn aie_caps() -> AieCaps {
             tile_output_channels: Queried::Known(2),
             host_input_streams: Queried::Known(16),
             host_output_streams: Queried::Known(16),
-            shim_transfer_loops: Queried::Known(3),
+            shim_transfer_loops: Queried::Known(4),
+            shim_four_loop_repeats: Queried::Known(64),
             shim_loop_elements: Queried::Known(1023),
             shim_stride_elements: Queried::Known(1 << 20),
             core_work_per_run: Queried::Known(12_000_000),
@@ -64,6 +65,7 @@ fn unmeasured_caps() -> AieCaps {
             host_input_streams: Queried::Unknown,
             host_output_streams: Queried::Unknown,
             shim_transfer_loops: Queried::Unknown,
+            shim_four_loop_repeats: Queried::Unknown,
             shim_loop_elements: Queried::Unknown,
             shim_stride_elements: Queried::Unknown,
             core_work_per_run: Queried::Unknown,
@@ -509,14 +511,312 @@ fn a_shim_transfer_is_bounded_by_the_loops_it_has() {
     assert_eq!(verdict([1, 1, 1, 1023], [0, 0, 0, 3]), Ok(()));
     assert_eq!(verdict([1, 1, 1, 1024], [0, 0, 0, 3]), too_long);
     assert_eq!(verdict([1, 3, 3, 2000], [0, 6000, 2000, 1]), Ok(()));
-    // Four loops were not measured, whatever their lengths and even as one run.
-    let four = Err(AieLimitRefusal::Exceeded {
-        resource: "shim transfer loops",
-        needed: 4,
-        available: 3,
+    // Four loops: the outermost runs at most 64 times, even as one run of consecutive elements, and the
+    // three inside it keep the inner bound. A loop of one element is none, so three may run any number.
+    let repeats = |needed| {
+        Err(AieLimitRefusal::Exceeded {
+            resource: "shim four-loop repeats",
+            needed,
+            available: 64,
+        })
+    };
+    assert_eq!(verdict([64, 2, 512, 8], [8192, 8, 16, 1]), Ok(()));
+    assert_eq!(verdict([65, 2, 512, 8], [8192, 8, 16, 1]), repeats(65));
+    assert_eq!(verdict([65, 2, 2, 4], [16, 8, 4, 1]), repeats(65));
+    assert_eq!(verdict([2, 1024, 8, 8], [1 << 16, 8, 64, 1]), too_long);
+    assert_eq!(verdict([128, 1, 512, 8], [8192, 0, 16, 1]), Ok(()));
+    let unmeasured = crate::DmaWindow {
+        offset: 0,
+        sizes: [2, 2, 2, 4],
+        strides: [64, 24, 8, 1],
+    };
+    let mut caps = xdna_like_caps();
+    caps.region.shim_four_loop_repeats = Queried::Unknown;
+    assert_eq!(
+        super::validate_shim_transfer(unmeasured, &caps),
+        Err(AieLimitRefusal::Unknown {
+            limit: "shim four-loop repeats"
+        })
+    );
+    caps = xdna_like_caps();
+    caps.region.shim_transfer_loops = Queried::Known(3);
+    assert_eq!(
+        super::validate_shim_transfer(unmeasured, &caps),
+        Err(AieLimitRefusal::Exceeded {
+            resource: "shim transfer loops",
+            needed: 4,
+            available: 3,
+        })
+    );
+}
+
+/// A matmul `[m, k] x [k, n]` of an F32 `A` and a `B` stored as `weight`, compiled for the XDNA2-like target
+/// under `policy`.
+fn compiled_matmul(
+    [m, k, n]: [usize; 3],
+    weight: DType,
+    policy: poot_graph_ir::MatmulPrecision,
+) -> Result<poot_graph_plan::Program, poot_graph_plan::CompileError> {
+    let g = graph_of(|b| {
+        let x = b.constant("a", TensorType::f32(vec![m, k])).unwrap();
+        let w = b
+            .constant("b", TensorType::new(vec![k, n], weight))
+            .unwrap();
+        b.matmul(x, w).unwrap()
     });
-    assert_eq!(verdict([2, 2, 2, 4], [64, 24, 8, 1]), four);
-    assert_eq!(verdict([2, 2, 2, 4], [16, 8, 4, 1]), four);
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: xdna_like_caps(),
+    });
+    poot_graph_plan::compile(
+        &g,
+        &target,
+        &poot_graph_plan::CompileOptions {
+            npu: Some(npu_lowering()),
+            ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        }
+        .with_matmul_precision(policy),
+    )
+}
+
+/// The precision, multiply and (tiles, runs) of the one matmul of `program`.
+fn contraction_of(
+    program: &poot_graph_plan::Program,
+) -> (
+    poot_graph_ir::OperandPrecision,
+    poot_kernelgen::AieMultiply,
+    (usize, usize),
+) {
+    let [eqn] = program.graph().eqns() else {
+        panic!("one matmul: {:?}", program.graph().eqns());
+    };
+    let KernelChoice::Serialized {
+        contraction: Some(contraction),
+        ..
+    } = program.kernel_choice(eqn)
+    else {
+        panic!("a contraction: {:?}", program.kernel_choice(eqn));
+    };
+    (
+        eqn.op.operand_precision().unwrap_or_default(),
+        contraction.multiply,
+        (contraction.tiling.tiles(), contraction.tiling.steps()),
+    )
+}
+
+/// The refusal `compile` answers with.
+fn compile_refusal(
+    compiled: Result<poot_graph_plan::Program, poot_graph_plan::CompileError>,
+) -> Capability {
+    match compiled {
+        Err(poot_graph_plan::CompileError::Plan(plan)) => match *plan {
+            PlanError::Refused(refusal) => refusal.missing,
+            other => panic!("expected a typed refusal, got {other:?}"),
+        },
+        other => panic!("expected a planner refusal, got {:?}", other.map(|_| ())),
+    }
+}
+
+/// POOT-1665: under the default operand-precision policy the precision pass narrows an AIE matmul to bf16
+/// wherever the matrix unit's schedule plans it (an F32 `A` over a BF16 or an F32 `B`), and the planner puts it
+/// on the unit; under `Exact`, or where no tiling cuts into whole fragments, an F32 matmul keeps the scalar
+/// schedule, and a BF16 operand read exactly has none. A BF16 result has no AIE schedule.
+///
+/// Mutation: answer `None` for an AIE target in `Target::fragment_units`: the BF16 weight is refused as
+/// `DtypeLowering` where the first case expects the matrix unit's schedule.
+#[test]
+fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
+    use poot_graph_ir::{FragmentDtype, MatmulPrecision, OperandPrecision};
+    use poot_kernelgen::{AieMultiply, FragmentOperand};
+    let fragments = |b| AieMultiply::Bf16Fragments {
+        a: FragmentOperand::F32,
+        b,
+    };
+    let narrow = OperandPrecision::Narrow(FragmentDtype::Bf16);
+    for (weight, operand) in [
+        (DType::BF16, FragmentOperand::Bf16),
+        (DType::F32, FragmentOperand::F32),
+    ] {
+        let program = compiled_matmul([16, 64, 32], weight, MatmulPrecision::DEFAULT).unwrap();
+        assert_eq!(
+            contraction_of(&program),
+            (narrow, fragments(operand), (1, 1)),
+            "{weight:?}"
+        );
+    }
+    let exact = compiled_matmul([16, 64, 32], DType::F32, MatmulPrecision::Exact).unwrap();
+    assert_eq!(
+        contraction_of(&exact),
+        (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1))
+    );
+    // Rows, `K` and columns that are not whole 4 x 8 x 8 fragments: the pass leaves each exact.
+    for extents in [[6, 16, 8], [4, 12, 8], [4, 16, 12]] {
+        let program = compiled_matmul(extents, DType::F32, MatmulPrecision::DEFAULT).unwrap();
+        assert_eq!(
+            contraction_of(&program),
+            (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1)),
+            "{extents:?}"
+        );
+        assert_eq!(
+            compile_refusal(compiled_matmul(
+                extents,
+                DType::BF16,
+                MatmulPrecision::DEFAULT
+            )),
+            Capability::DtypeLowering,
+            "{extents:?}"
+        );
+    }
+    assert_eq!(
+        compile_refusal(compiled_matmul(
+            [16, 64, 32],
+            DType::BF16,
+            MatmulPrecision::Exact
+        )),
+        Capability::DtypeLowering
+    );
+    let bf16 = matmul_graph(vec![16, 64], vec![64, 32], DType::BF16);
+    assert_eq!(aie_refusal(&bf16), Capability::DtypeLowering);
+}
+
+/// POOT-1665: the matrix unit's tiling is chosen like the scalar one's, over its smaller BF16 weight, cutting
+/// into whole fragments, and keeping every four-loop `B` transfer within the shim's repeats: `[4, 32768, 16]`
+/// is one tile in 64 runs of four loops, and `[4, 65536, 16]`, whose one tile would need 128, is two tiles of
+/// one column block, whose `B` takes three loops.
+///
+/// Mutation: drop the four-loop repeat bound in `validate_shim_transfer`: the third shape plans on one tile.
+/// Mutation: drop the whole-fragment filter in `choose_tiling`: `[8, 2056, 64]` plans runs of `K` the unit
+/// cannot cut, and generating them fails.
+#[test]
+fn the_matrix_units_tiling_stays_within_its_fragments_and_the_shims_repeats() {
+    use poot_graph_ir::MatmulPrecision;
+    let tiling = |extents| {
+        let program = compiled_matmul(extents, DType::BF16, MatmulPrecision::DEFAULT).unwrap();
+        contraction_of(&program).2
+    };
+    assert_eq!(tiling([4, 2048, 16]), (1, 4));
+    assert_eq!(tiling([4, 32768, 16]), (1, 64));
+    assert_eq!(tiling([4, 65536, 16]), (2, 128));
+    // 2056 is 8 x 257: the only runs of `K` of whole fragments are all of it and 8. All of it fits no tile, and
+    // 257 runs take four loops past the shim's repeats unless each tile has one column block, which takes 8
+    // tiles. Runs of 514, which would fit sooner, cut fragments.
+    assert_eq!(tiling([8, 2056, 64]), (8, 257));
+}
+
+/// POOT-1665 SC-002: the windows the shim fills the matrix unit's FIFOs with deliver each run in the blocks the
+/// tile program reads, [`poot_kernelgen::FragmentBlocks`]: every element of every run's buffer is the element
+/// of `A` or `B` the program's fragment there multiplies. `A` is three loops over blocks of 8 of `K`, running
+/// on across the runs; `B` is four, the runs outermost, over blocks of 8 columns.
+///
+/// Mutation: give `A` the unblocked layout's rows in `operand_windows` (the scalar program's window
+/// `[steps, m, run_k]` striding by the row stride `k`): the window pin fails, and so does the first element
+/// that lands in another fragment. Mutation: stride `B`'s column blocks by the unblocked row stride `n`; the
+/// recipe refuses the window as past its binding.
+#[test]
+fn the_matrix_units_windows_deliver_its_fragment_blocks() {
+    use poot_kernelgen::{AieMultiply, ContractionTiling, FragmentOperand};
+    let (m, k, n, tiles, steps) = (8usize, 64, 48, 3, 2);
+    let tiling = ContractionTiling::new(m, k, n, tiles, steps).unwrap();
+    let multiply = AieMultiply::Bf16Fragments {
+        a: FragmentOperand::F32,
+        b: FragmentOperand::Bf16,
+    };
+    let abi = super::contraction_abi(tiling, multiply).unwrap();
+    let recipe =
+        super::contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2).unwrap();
+    let host = |fifo: usize| match recipe.fifos()[fifo].producer {
+        FifoEnd::Host { binding, window } => (binding, window),
+        FifoEnd::Tile { .. } => panic!("FIFO {fifo} is not the host's to fill"),
+    };
+    let shape = |window: crate::DmaWindow| (window.offset, window.sizes, window.strides);
+    assert_eq!(shape(host(0).1), (0, [1, 8, 8, 8], [0, 8, 64, 1]));
+    for tile in 0..tiles {
+        assert_eq!(
+            shape(host(1 + tile).1),
+            (16 * tile as u64, [2, 2, 32, 8], [32 * 48, 8, 48, 1]),
+            "tile {tile}"
+        );
+    }
+
+    // The elements a window moves, in order: what the shim streams into the FIFO's buffers, one after the
+    // other.
+    let streamed = |window: crate::DmaWindow| -> Vec<usize> {
+        let [s3, s2, s1, s0] = window.sizes;
+        let [t3, t2, t1, t0] = window.strides;
+        (0..s3)
+            .flat_map(|a| (0..s2).map(move |b| (a, b)))
+            .flat_map(|(a, b)| (0..s1).map(move |c| (a, b, c)))
+            .flat_map(|(a, b, c)| (0..s0).map(move |d| (a, b, c, d)))
+            .map(|(a, b, c, d)| (window.offset + a * t3 + b * t2 + c * t1 + d * t0) as usize)
+            .collect()
+    };
+    let blocks = tiling.fragment_blocks().unwrap();
+    let (run_k, tile_n) = (tiling.run_k(), tiling.tile_n());
+    let a_runs = streamed(host(0).1);
+    for tile in 0..tiles {
+        let b_runs = streamed(host(1 + tile).1);
+        for step in 0..steps {
+            let a_run = &a_runs[step * m * run_k..][..m * run_k];
+            let b_run = &b_runs[step * run_k * tile_n..][..run_k * tile_n];
+            let k0 = step * run_k;
+            for kb in 0..blocks.k_blocks {
+                for mb in 0..blocks.row_blocks {
+                    for i in 0..32 {
+                        let (row, column) = (mb * 4 + i / 8, k0 + kb * 8 + i % 8);
+                        assert_eq!(
+                            a_run[blocks.a_fragment(mb, kb) + i],
+                            row * k + column,
+                            "A run {step}, fragment ({mb}, {kb}), element {i}"
+                        );
+                    }
+                }
+                for nb in 0..blocks.column_blocks {
+                    for i in 0..64 {
+                        let (row, column) = (k0 + kb * 8 + i / 8, tile * tile_n + nb * 8 + i % 8);
+                        assert_eq!(
+                            b_run[blocks.b_fragment(kb, nb) + i],
+                            row * n + column,
+                            "B of tile {tile} run {step}, fragment ({kb}, {nb}), element {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// POOT-1665: the matrix unit's operands arrive in blocks only the shim lays out, so a matrix-unit contraction
+/// is a region of its own even on one tile in one run: the equation that reads its result is a second
+/// artifact.
+///
+/// Mutation: keep only `tiles > 1 || steps > 1` in the filter `aie_region_recipe` makes a contraction a region
+/// of its own with: one region of two equations, whose recipe feeds the unit through a core's row-major FIFO.
+#[test]
+fn a_one_tile_matrix_unit_contraction_is_a_region_of_its_own() {
+    let g = graph_of(|b| {
+        let x = b.constant("a", TensorType::f32(vec![16, 64])).unwrap();
+        let w = b
+            .constant("b", TensorType::new(vec![64, 32], DType::BF16))
+            .unwrap();
+        let bias = b.constant("c", TensorType::f32(vec![16, 32])).unwrap();
+        let product = b.matmul(x, w).unwrap();
+        b.binary(poot_graph_ir::ElementwiseBinOp::Add, product, bias)
+            .unwrap()
+    });
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: xdna_like_caps(),
+    });
+    let program = poot_graph_plan::compile(
+        &g,
+        &target,
+        &poot_graph_plan::CompileOptions {
+            npu: Some(npu_lowering()),
+            ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        },
+    )
+    .unwrap();
+    assert_eq!(program.regions().len(), 2, "{:?}", program.regions());
 }
 
 /// POOT-1283: a tiling with more runs than a FIFO can move buffers in one invocation has no recipe, and the
@@ -527,9 +827,10 @@ fn a_shim_transfer_is_bounded_by_the_loops_it_has() {
 fn a_run_count_past_the_recipes_range_is_refused_by_name() {
     let steps = 1usize << 32;
     let tiling = poot_kernelgen::ContractionTiling::new(1, steps, 1, 1, steps).unwrap();
-    let abi = super::contraction_abi(tiling).unwrap();
+    let multiply = poot_kernelgen::AieMultiply::ScalarF32;
+    let abi = super::contraction_abi(tiling, multiply).unwrap();
     assert_eq!(
-        super::contraction_recipe(tiling, abi, [0, 1, 2], AieTargetId::Xdna2),
+        super::contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2),
         Err(AieAbiRefusal::Recipe(AieAbiMismatch::RunCount {
             steps: 1 << 32
         }))
@@ -654,7 +955,8 @@ fn a_tiled_contraction_links_one_slice_of_n_per_tile() {
         &poot_graph_plan::CompileOptions {
             npu: Some(npu_lowering()),
             ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
-        },
+        }
+        .with_matmul_precision(poot_graph_ir::MatmulPrecision::Exact),
     )
     .unwrap();
     let [region] = program.regions() else {

@@ -2,10 +2,10 @@
 //! one-thread body of `Wmma*` statements over the 4x8x8 tile; the real Peano compiles it to the core's
 //! `vmac.f`, the IRON driver links it and XRT runs it.
 //!
-//! No planned equation schedules fragments on an AIE core yet, so these rows hand the compiler their bodies.
-//! The data is integer-valued and small, so every partial sum is exact and the unit's faithful adds must
-//! give the serial matmul's bits. Rows take `/tmp/poot-npu.lock`; a box without the NPU or the toolchain
-//! fails them under `POOT_REQUIRE_NPU=1`.
+//! These rows hand the compiler their own bodies (the matmul the planner puts on the unit is in
+//! `aie_contraction.rs`). The data is integer-valued and small, so every partial sum is exact and the unit's
+//! faithful adds must give the serial matmul's bits. Rows take `/tmp/poot-npu.lock`; a box without the NPU or
+//! the toolchain fails them under `POOT_REQUIRE_NPU=1`.
 
 #![cfg(feature = "xdna")]
 
@@ -182,6 +182,96 @@ fn vmacs_in_the_core_object(body: &Body) -> usize {
     String::from_utf8_lossy(&output.stdout)
         .matches("vmac.f")
         .count()
+}
+
+/// The fragment tile with `accumulators` accumulators, every one multiplied before any is stored, so all of
+/// them are live at once: each is stored in its own `[4, 8]` block of the output.
+fn live_accumulators(accumulators: usize) -> Tile {
+    let mut body = wmma_tile_of("poot_aie_kernel", WmmaDtype::Bf16, WmmaShape::M4N8K8);
+    let template = body.blocks[0].statements.clone();
+    // [idx0 = 0, zero, load a, load b, mma, store] over accumulator local 7 and the index local 4.
+    let (zero, mma, store) = (
+        template[1].clone(),
+        template[4].clone(),
+        template[5].clone(),
+    );
+    let mut statements = vec![
+        template[0].clone(),
+        template[2].clone(),
+        template[3].clone(),
+    ];
+    let mut more = Vec::new();
+    for i in 0..accumulators {
+        let accumulator = body.locals[7].clone();
+        let at = LocalDecl {
+            ty: Ty::Usize,
+            mutable: true,
+        };
+        body.locals.extend([accumulator, at]);
+        let (accumulator, at) = (
+            Local {
+                index: (body.locals.len() - 2) as u32,
+            },
+            Local {
+                index: (body.locals.len() - 1) as u32,
+            },
+        );
+        let mut zero = zero.clone();
+        let Statement::WmmaZero { dst, .. } = &mut zero else {
+            panic!("not the zero: {zero:?}");
+        };
+        *dst = accumulator;
+        let mut mma = mma.clone();
+        let Statement::WmmaMma { c, dst, .. } = &mut mma else {
+            panic!("not the multiply: {mma:?}");
+        };
+        (*c, *dst) = (accumulator, accumulator);
+        let mut store = store.clone();
+        let Statement::WmmaStore { tile, src, .. } = &mut store else {
+            panic!("not the store: {store:?}");
+        };
+        *src = accumulator;
+        tile.projection = vec![ProjectionElem::Deref, ProjectionElem::Index(at)];
+        statements.extend([zero, mma]);
+        more.extend([
+            Statement::Assign(
+                Place::local(at),
+                Rvalue::Use(Operand::Const(Constant::Usize((i * M * N) as u64))),
+            ),
+            store,
+        ]);
+    }
+    statements.extend(more);
+    body.blocks[0].statements = statements;
+    let dims = |rows: usize, cols: usize| vec![rows as u64, cols as u64];
+    Tile {
+        body,
+        inputs: vec![
+            (AieElement::Bf16, dims(M, K)),
+            (AieElement::Bf16, dims(K, N)),
+        ],
+        out: (AieElement::F32, dims(M * accumulators, N)),
+    }
+}
+
+/// POOT-1665: the real Peano's frame of a core body with eight live accumulators is past what the core leaves
+/// its kernel, and the compile refuses it before the link, as a core past its stack would overwrite its FIFO
+/// buffers without a fault; one live accumulator links (the fragment tile row below runs it).
+///
+/// Mutation: drop the `check_core_stack` call in `core_object`: the eight-accumulator body links.
+#[test]
+fn a_fragment_body_past_the_cores_stack_is_refused_before_linking() {
+    let Some((_lock, _device)) = device(XdnaConfig::default()) else {
+        return;
+    };
+    common::linked::compile(&[live_accumulators(1)]).expect("one live accumulator links");
+    let error = common::linked::compile(&[live_accumulators(8)])
+        .expect_err("eight live accumulators are past the stack");
+    let poot_npu::AieCompileError::CoreStack { frames, budget, .. } = error else {
+        panic!("expected the stack refusal, got {error}");
+    };
+    eprintln!("eight live accumulators: {frames} bytes of frame against {budget}");
+    assert!(frames > budget);
 }
 
 /// POOT-1664 SC-002: a `[4, 8] x [8, 8]` bf16 fragment tile program compiles for the AIE core to one

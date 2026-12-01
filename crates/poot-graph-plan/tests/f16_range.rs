@@ -260,6 +260,7 @@ fn the_oracle_graph_and_the_program_narrow_the_same_contractions() {
                 &g,
                 &oracle_target,
                 MatmulPrecision::Narrow,
+                None,
             )
             .unwrap();
             assert_eq!(

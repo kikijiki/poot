@@ -5,8 +5,8 @@ use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_executor::{Arg, Device, DeviceDispatch, LaunchKind, write_slice};
 use poot_kernel_ir::Body;
 use poot_npu::{
-    AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd, XdnaBuffer, XdnaDevice, aie_kernel_handle,
-    compile_aie,
+    AieCompileError, AieCompiled, AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd, XdnaBuffer,
+    XdnaDevice, aie_kernel_handle, compile_aie,
 };
 use poot_npu_artifacts::{AieBinding, AieInvocation, AieShapeAbi};
 use poot_runtime_common::BufferRole;
@@ -99,20 +99,26 @@ pub(crate) struct Loaded {
     reads: usize,
 }
 
+/// The region of `tiles` compiled and linked by the real toolchain, into a kernel cache of its own.
+pub(crate) fn compile(tiles: &[Tile]) -> Result<AieCompiled, AieCompileError> {
+    let (_, recipe) = region(tiles);
+    let dir = poot_test_util::unique_temp_path("npu-region");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let programs: Vec<_> = tiles.iter().map(|tile| (&tile.body).into()).collect();
+    compile_aie(
+        &programs,
+        &recipe,
+        &Toolchain::from_env(),
+        &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
+        std::num::NonZeroU64::new(1 << 26).unwrap(),
+    )
+}
+
 impl Loaded {
     pub(crate) fn new(device: &mut XdnaDevice, tiles: &[Tile]) -> Self {
-        let (abi, recipe) = region(tiles);
-        let dir = poot_test_util::unique_temp_path("npu-region");
-        std::fs::create_dir_all(&*dir).unwrap();
-        let programs: Vec<_> = tiles.iter().map(|tile| (&tile.body).into()).collect();
-        let compiled = compile_aie(
-            &programs,
-            &recipe,
-            &Toolchain::from_env(),
-            &KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
-            std::num::NonZeroU64::new(1 << 26).unwrap(),
-        )
-        .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the region: {e}"));
+        let (abi, _) = region(tiles);
+        let compiled = compile(tiles)
+            .unwrap_or_else(|e| panic!("the real Peano and IRON toolchain links the region: {e}"));
         let words = u32::try_from(compiled.artifact.instructions().len() / 4).unwrap();
         let invocation = AieInvocation::new(
             AieTargetId::Xdna2,

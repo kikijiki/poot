@@ -3,8 +3,9 @@
 use crate::interp::{Buffer, Fault, InterpError, run};
 use crate::test_support::wmma_tile_of;
 use crate::{
-    BasicBlock, BinOp, BlockId, Body, Constant, IndexAxis, Local, LocalDecl, Operand, Place,
-    ProjectionElem, Rvalue, Statement, Terminator, Ty, WmmaDtype, WmmaShape,
+    BasicBlock, BinOp, BlockId, Body, Constant, FragmentRole, IndexAxis, Local, LocalDecl, Operand,
+    Place, ProjectionElem, Rvalue, Statement, Terminator, Ty, VerifyErrorKind, WmmaDtype, WmmaMat,
+    WmmaShape,
 };
 
 /// `len` distinct-looking integers in `-128 ..= 127`, so every one is exact in bf16 and f16, every product is
@@ -254,6 +255,185 @@ fn each_subgroup_of_a_workgroup_computes_its_own_tile() {
         let want = serial_matmul(16, 16, 16, &a[tile.clone()], &b[tile.clone()]);
         assert_eq!(bits(&got[tile]), bits(&want), "wave {wave}");
     }
+}
+
+/// A subgroup's fragment load is one load: the collective reads each element of the tile once, not once per
+/// lane.
+///
+/// Mutation: run the load statement on every lane in `fragment_run` (delete its `WmmaLoad` arm): each element
+/// of `A` and `B` is read 32 times.
+#[test]
+fn a_collective_fragment_load_reads_each_element_once() {
+    let body = wmma_tile_of("once", WmmaDtype::F16, WmmaShape::M16N16K16);
+    let mut buffers = [
+        Buffer::from_halves(Ty::F16, &integers(256, 9)),
+        Buffer::from_halves(Ty::F16, &integers(256, 10)),
+        Buffer::from_f32s(&[0.0; 256]),
+    ];
+    run(&body, [1, 1, 1], &mut buffers).unwrap();
+    for operand in &buffers[..2] {
+        assert_eq!(operand.read_counts(), vec![1; 256]);
+    }
+}
+
+/// A one-core fragment may be loaded from a private array, where a core stages the operands it rounds, and an
+/// accumulator from an `f32` tile in memory, where a running sum continues: both equal the same sums over
+/// buffers.
+///
+/// Mutation: read the private tile's element at `row * cols + col` in place of `row * stride + col` in
+/// `tile_cell` (the stride of the staged tile is its width, so use `col` alone); or start a loaded
+/// accumulator at zero.
+#[test]
+fn a_one_core_fragment_loads_from_a_private_tile_and_continues_an_accumulator() {
+    let (m, n, k) = dimensions(WmmaShape::M4N8K8);
+    let mut body = wmma_tile_of("staged", WmmaDtype::Bf16, WmmaShape::M4N8K8);
+    // 8: a private copy of `A`; 9: its element index; 10: the value copied.
+    body.locals.extend(
+        [
+            Ty::Array {
+                elem: Box::new(Ty::BF16),
+                len: (m * k) as u32,
+            },
+            Ty::Usize,
+            Ty::BF16,
+        ]
+        .map(|ty| LocalDecl { ty, mutable: true }),
+    );
+    let template = body.blocks[0].statements.clone();
+    let mut statements = vec![template[0].clone()];
+    for element in 0..m * k {
+        statements.extend([
+            index(9, element as u64),
+            assign(
+                10,
+                Rvalue::Use(Operand::Copy(Place {
+                    local: local(1),
+                    projection: vec![ProjectionElem::Deref, ProjectionElem::Index(local(9))],
+                })),
+            ),
+            Statement::Assign(
+                Place {
+                    local: local(8),
+                    projection: vec![ProjectionElem::Index(local(9))],
+                },
+                Rvalue::Use(Operand::Copy(Place::local(local(10)))),
+            ),
+        ]);
+    }
+    let Statement::WmmaLoad {
+        dtype,
+        shape,
+        stride,
+        dst,
+        ..
+    } = template[2]
+    else {
+        panic!("not the A load");
+    };
+    // The accumulator starts at the sums the output tile holds, then adds the product.
+    statements.extend([
+        Statement::WmmaLoad {
+            role: FragmentRole::Accumulator,
+            dtype,
+            shape,
+            tile: Place {
+                local: local(3),
+                projection: vec![ProjectionElem::Deref, ProjectionElem::Index(local(4))],
+            },
+            stride: n as u32,
+            dst: local(7),
+        },
+        index(9, 0),
+        Statement::WmmaLoad {
+            role: FragmentRole::Matrix(WmmaMat::A),
+            dtype,
+            shape,
+            tile: Place {
+                local: local(8),
+                projection: vec![ProjectionElem::Index(local(9))],
+            },
+            stride,
+            dst,
+        },
+        template[3].clone(),
+        template[4].clone(),
+        template[5].clone(),
+    ]);
+    body.blocks[0].statements = statements;
+    let (a, b) = (integers(m * k, 11), integers(k * n, 12));
+    let held = integers(m * n, 13);
+    let mut buffers = [
+        Buffer::from_halves(Ty::BF16, &a),
+        Buffer::from_halves(Ty::BF16, &b),
+        Buffer::from_f32s(&held),
+    ];
+    run(&body, [1, 1, 1], &mut buffers).unwrap();
+    let want: Vec<f32> = serial_matmul(m, n, k, &a, &b)
+        .iter()
+        .zip(&held)
+        .map(|(product, held)| held + product)
+        .collect();
+    assert_eq!(bits(&buffers[2].to_f32s().unwrap()), bits(&want));
+}
+
+/// A subgroup's matrix unit loads from buffers: a private tile is refused when the body is verified, and an
+/// accumulator tile that is not f32 is refused for every shape.
+///
+/// Mutation: drop the private-tile refusal in `fragment_tile`, or the f32 check on an accumulator load.
+#[test]
+fn a_fragment_load_the_unit_cannot_make_is_refused_by_the_verifier() {
+    let mut private = wmma_tile_of("private", WmmaDtype::F16, WmmaShape::M16N16K16);
+    private.locals.push(LocalDecl {
+        ty: Ty::Array {
+            elem: Box::new(Ty::F16),
+            len: 256,
+        },
+        mutable: true,
+    });
+    let Statement::WmmaLoad { tile, .. } = &mut private.blocks[0].statements[2] else {
+        panic!("not the A load");
+    };
+    *tile = Place {
+        local: local(8),
+        projection: vec![ProjectionElem::Index(local(4))],
+    };
+    let error = private.verify().unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            VerifyErrorKind::MalformedPlace {
+                reason: "a subgroup's fragment tile is a buffer element",
+                ..
+            }
+        ),
+        "{error}"
+    );
+
+    let mut narrow = wmma_tile_of("narrow", WmmaDtype::Bf16, WmmaShape::M4N8K8);
+    // In place of the accumulator's zero, so the body is well formed but for the tile's element.
+    narrow.blocks[0].statements[1] = Statement::WmmaLoad {
+        role: FragmentRole::Accumulator,
+        dtype: WmmaDtype::Bf16,
+        shape: WmmaShape::M4N8K8,
+        tile: Place {
+            local: local(1),
+            projection: vec![ProjectionElem::Deref, ProjectionElem::Index(local(4))],
+        },
+        stride: 8,
+        dst: local(7),
+    };
+    let error = narrow.verify().unwrap_err();
+    assert!(
+        matches!(
+            &error.kind,
+            VerifyErrorKind::TypeMismatch {
+                what: "fragment accumulator tile",
+                expected: Ty::F32,
+                found: Ty::BF16,
+            }
+        ),
+        "{error}"
+    );
 }
 
 /// A subgroup-held fragment op is the collective's: lanes that name different tiles, and a workgroup that does

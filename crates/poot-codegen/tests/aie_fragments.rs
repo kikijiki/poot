@@ -72,6 +72,48 @@ fn every_gpu_target_refuses_the_aie_tile_by_shape_before_any_tool_runs() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// POOT-1665: a fragment load of the accumulator, which continues a running sum held in memory, lowers on the
+/// AIE core to 32 f32 element loads; every GPU target refuses it by name, over its own tile.
+///
+/// Mutation: lower the GPU targets' accumulator load through their operand load (drop the
+/// `FragmentRole::Accumulator` arm in `emit_wmma_load`); they emit an operand fragment from the f32 tile.
+#[test]
+fn an_accumulator_load_lowers_on_the_aie_core_and_is_refused_by_name_on_every_gpu() {
+    let load_accumulator = |dtype, shape: WmmaShape| {
+        let mut body = wmma_tile_of("carried", dtype, shape);
+        // [idx0 = 0, zero, load a, load b, mma, store]: load the accumulator from the output tile instead.
+        body.blocks[0].statements[1] = Statement::WmmaLoad {
+            role: FragmentRole::Accumulator,
+            dtype,
+            shape,
+            tile: Place {
+                local: Local { index: 3 },
+                projection: vec![
+                    ProjectionElem::Deref,
+                    ProjectionElem::Index(Local { index: 4 }),
+                ],
+            },
+            stride: u32::from(shape.n),
+            dst: Local { index: 7 },
+        };
+        body
+    };
+    let aie = emit_llvm_ir(
+        &load_accumulator(WmmaDtype::Bf16, WmmaShape::M4N8K8),
+        CodegenTarget::AieCore,
+    )
+    .unwrap();
+    assert_eq!(aie.matches("load float, ptr").count(), 32, "{aie}");
+    for target in gpu_targets() {
+        let body = load_accumulator(WmmaDtype::F16, WmmaShape::M16N16K16);
+        assert_eq!(
+            refusal(&body, target),
+            EmitRefusal::AccumulatorLoad { target },
+            "{target:?}"
+        );
+    }
+}
+
 /// POOT-1664: the AIE core lowers its one tile as eight `vmac.f` multiply-accumulates over 32 lanes, one per
 /// `k`, and never a GPU intrinsic; `poot-npu`'s device rows run what this emits.
 ///

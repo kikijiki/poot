@@ -31,7 +31,8 @@ use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::DType;
 
-use common::{Stream, worst_against};
+use common::Stream;
+use poot_npu::test_support::worst_against;
 
 /// The tensor every case runs over: 2048 elements, laid out `[32, 64]`, so the schedule's loop is checked
 /// against a shape the ordinary generator knows nothing of. Three four-byte FIFOs of it fit one tile.

@@ -238,7 +238,7 @@ fn rocm_caps_give_f16_contractions_and_f16_attention() {
 /// planner never sees a bf16 fragment request. A contraction does not narrow on RADV at all: the cost model finds the
 /// exact register tiling cheaper than the cooperative-matrix one, whose operands are rounded in integer arithmetic
 /// (POOT-1474 measured narrowed wgpu prefill slower than exact). Mutation: report bf16 fragments on the
-/// cooperative-matrix lowering (`FragmentUnits::of`); the attention row picks bf16 and goes red.
+/// cooperative-matrix lowering (`FragmentUnits::of_gpu`); the attention row picks bf16 and goes red.
 #[test]
 fn radv_caps_give_f16_attention_and_exact_contractions() {
     let dense = compiled(&projection(), &radv(), MatmulPrecision::Narrow);
@@ -296,7 +296,7 @@ fn a_decode_attention_stays_exact_under_the_narrow_policy() {
 }
 
 /// A target without a matrix unit compiles `Exact` under any policy: narrowing there would lose accuracy for no
-/// speed. Mutation: let `FragmentUnits::of` admit f16 for `MatrixUnits::NONE`; this row goes red.
+/// speed. Mutation: let `FragmentUnits::of_gpu` admit f16 for `MatrixUnits::NONE`; this row goes red.
 #[test]
 fn caps_without_a_matrix_unit_give_exact() {
     for policy in [MatmulPrecision::Narrow, MatmulPrecision::Split] {

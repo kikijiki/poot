@@ -13,7 +13,8 @@
 //!   [`L0Graph::native_binary`] returns the compiled blob and [`L0Context::load_native_graph`] loads one
 //!   without compiling again (`unsafe`: the driver does not validate a blob). [`L0Graph::arguments`] is what
 //!   the compiler produced, for a caller to check.
-//! - [`L0Context::alloc_host`] allocates host memory the NPU addresses ([`L0HostBuffer`]).
+//! - [`L0Context::alloc_host`] allocates host memory the NPU addresses ([`L0HostBuffer`]);
+//!   [`L0Context::memory_total_bytes`] is the driver's total for the memory it comes from.
 //! - [`L0Context::begin_recording`] opens a command list of graph executions and copies; the closed
 //!   [`L0Recording`] replays through [`L0Context::execute`] with a timeout.
 //!

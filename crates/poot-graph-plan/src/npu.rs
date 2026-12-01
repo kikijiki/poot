@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use poot_graph_ir::{EditError, Eqn, Graph, ValueId};
-use poot_kernelgen::ContractionTiling;
+use poot_kernelgen::{AieMultiply, ContractionTiling};
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError};
 use poot_target::{AieCaps, AieTargetId, TargetId, VpuCaps, VpuTargetId};
 use poot_tensor::DType;
@@ -61,9 +61,10 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
     /// The [`Capability`] the target lacks.
     fn finalize_serialized(&self, choice: &KernelChoice, caps: &AieCaps) -> Result<(), Capability>;
 
-    /// AMD: how to cut the dense F32 contraction `[m, k] x [k, n]` (`extents`) over the part's tiles and runs
-    /// of `k`, so that its link recipe fits `caps`: the fewest tiles, then the fewest runs. The same fit
-    /// [`NpuLowering::region_fits`] asks of a region.
+    /// AMD: how to cut the dense contraction `[m, k] x [k, n]` (`extents`) to F32, multiplied with
+    /// `multiply`, over the part's tiles and runs of `k`, so that its link recipe fits `caps`: the fewest
+    /// tiles, then the fewest runs. The same fit [`NpuLowering::region_fits`] asks of a region. A tiling of
+    /// the matrix unit cuts into whole fragments.
     ///
     /// # Errors
     ///
@@ -71,6 +72,7 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
     fn tile_contraction(
         &self,
         extents: [usize; 3],
+        multiply: AieMultiply,
         target: AieTargetId,
         caps: &AieCaps,
     ) -> Result<ContractionTiling, Capability>;

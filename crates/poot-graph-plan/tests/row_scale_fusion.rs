@@ -242,7 +242,8 @@ fn the_fused_row_scale_evaluates_bit_for_bit_as_the_declared_block() {
             "the program has a side output"
         );
         let declared =
-            poot_graph_plan::with_operand_precision(&g, &radv(), MatmulPrecision::Narrow).unwrap();
+            poot_graph_plan::with_operand_precision(&g, &radv(), MatmulPrecision::Narrow, None)
+                .unwrap();
         assert_eq!(
             output_bits(program.graph(), &inputs),
             output_bits(&declared, &inputs),

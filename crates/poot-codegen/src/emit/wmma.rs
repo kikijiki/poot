@@ -477,7 +477,7 @@ impl<'a> Emitter<'a> {
     )]
     pub(super) fn emit_wmma_load(
         &mut self,
-        which: poot_kernel_ir::WmmaMat,
+        role: FragmentRole,
         dtype: poot_kernel_ir::WmmaDtype,
         shape: WmmaShape,
         tile: &Place,
@@ -486,7 +486,24 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype, shape)?;
-        self.check_wmma_load_dtype(tile, dtype)?;
+        let which = match role {
+            FragmentRole::Matrix(which) => {
+                self.check_wmma_load_dtype(tile, dtype)?;
+                which
+            }
+            // The verifier holds an accumulator's tile to f32.
+            FragmentRole::Accumulator => {
+                return match self.target {
+                    CodegenTarget::AieCore => self.emit_wmma_load_aie(tile, stride, dst, w),
+                    CodegenTarget::Nvptx
+                    | CodegenTarget::AmdGcn(_)
+                    | CodegenTarget::SpirvVulkan => Err(EmitRefusal::AccumulatorLoad {
+                        target: self.target,
+                    }
+                    .into()),
+                };
+            }
+        };
         match self.target {
             CodegenTarget::SpirvVulkan => self.emit_wmma_load_coopmat(which, tile, stride, dst, w),
             CodegenTarget::AmdGcn(_) => {
@@ -552,41 +569,44 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype, shape)?;
-        if self.target == CodegenTarget::AieCore {
-            return Err(AieCoreGap::WorkgroupMemory.into());
-        }
         self.check_wmma_load_lds_dtype(array, role, dtype)?;
-        if self.target == CodegenTarget::SpirvVulkan {
-            return self.emit_wmma_load_lds_coopmat(role, array, base, major, stride, dst, w);
-        }
-        let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
-        if self.amd_arch().is_some() {
-            self.require_amd_wmma()?;
-            return match role {
-                FragmentRole::Matrix(which) => self.emit_wmma_load_ab_amdgcn(
-                    which,
-                    major,
-                    stride,
-                    AmdTilePtr::lds(&ptr, &elem),
-                    dst,
-                    w,
-                ),
-                FragmentRole::Accumulator => self.emit_wmma_load_acc_amdgcn(
-                    major,
-                    stride,
-                    AmdTilePtr::lds(&ptr, &elem),
-                    dst,
-                    w,
-                ),
-            };
-        }
-        let gptr = self.wmma_generic_ptr(&ptr, 3, w);
-        match role {
-            FragmentRole::Matrix(which) => {
-                self.emit_wmma_load_from_nvptx(which, dtype, major, &gptr, stride, dst, w)
+        match self.target {
+            CodegenTarget::AieCore => Err(AieCoreGap::WorkgroupMemory.into()),
+            CodegenTarget::SpirvVulkan => {
+                self.emit_wmma_load_lds_coopmat(role, array, base, major, stride, dst, w)
             }
-            FragmentRole::Accumulator => {
-                self.emit_wmma_load_acc_nvptx(major, &gptr, stride, dst, w)
+            CodegenTarget::AmdGcn(_) => {
+                let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
+                self.require_amd_wmma()?;
+                match role {
+                    FragmentRole::Matrix(which) => self.emit_wmma_load_ab_amdgcn(
+                        which,
+                        major,
+                        stride,
+                        AmdTilePtr::lds(&ptr, &elem),
+                        dst,
+                        w,
+                    ),
+                    FragmentRole::Accumulator => self.emit_wmma_load_acc_amdgcn(
+                        major,
+                        stride,
+                        AmdTilePtr::lds(&ptr, &elem),
+                        dst,
+                        w,
+                    ),
+                }
+            }
+            CodegenTarget::Nvptx => {
+                let (ptr, _) = self.lds_tile_ptr(array, base, w)?;
+                let gptr = self.wmma_generic_ptr(&ptr, 3, w);
+                match role {
+                    FragmentRole::Matrix(which) => {
+                        self.emit_wmma_load_from_nvptx(which, dtype, major, &gptr, stride, dst, w)
+                    }
+                    FragmentRole::Accumulator => {
+                        self.emit_wmma_load_acc_nvptx(major, &gptr, stride, dst, w)
+                    }
+                }
             }
         }
     }
@@ -1194,26 +1214,23 @@ impl<'a> Emitter<'a> {
         w: &mut String,
     ) -> Result<(), EmitError> {
         self.wmma_check_target(dtype, shape)?;
-        if self.target == CodegenTarget::AieCore {
-            return Err(AieCoreGap::WorkgroupMemory.into());
-        }
         self.check_wmma_lds_accumulator_array(array)?;
-        if self.target == CodegenTarget::SpirvVulkan {
-            return self.emit_wmma_store_lds_coopmat(array, base, major, stride, src, w);
+        match self.target {
+            CodegenTarget::AieCore => Err(AieCoreGap::WorkgroupMemory.into()),
+            CodegenTarget::SpirvVulkan => {
+                self.emit_wmma_store_lds_coopmat(array, base, major, stride, src, w)
+            }
+            CodegenTarget::AmdGcn(_) => {
+                let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
+                self.require_amd_wmma()?;
+                self.emit_wmma_store_acc_amdgcn(major, stride, AmdTilePtr::lds(&ptr, &elem), src, w)
+            }
+            CodegenTarget::Nvptx => {
+                let (ptr, _) = self.lds_tile_ptr(array, base, w)?;
+                let gptr = self.wmma_generic_ptr(&ptr, 3, w);
+                self.emit_wmma_store_to_nvptx(major, &gptr, stride, src, w)
+            }
         }
-        let (ptr, elem) = self.lds_tile_ptr(array, base, w)?;
-        if self.amd_arch().is_some() {
-            self.require_amd_wmma()?;
-            return self.emit_wmma_store_acc_amdgcn(
-                major,
-                stride,
-                AmdTilePtr::lds(&ptr, &elem),
-                src,
-                w,
-            );
-        }
-        let gptr = self.wmma_generic_ptr(&ptr, 3, w);
-        self.emit_wmma_store_to_nvptx(major, &gptr, stride, src, w)
     }
 
     /// Seed a zero-valued f32 accumulator fragment (card 154; every target, card 530). SPIR-V builds it

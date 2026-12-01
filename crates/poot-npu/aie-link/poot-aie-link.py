@@ -8,7 +8,7 @@ object FIFO per value or per tile's part of one, and links it with `aiecc` (mlir
 re-implementation of it, and it never fabricates an output: any failure is a non-zero exit with the tool's
 message on stderr.
 
-    poot-aie-link --version     first stdout line: the driver and toolchain identity
+    poot-aie-link --version     first stdout line: `poot-aie-link <revision>; <toolchain identity>`
     poot-aie-link --platforms   the platform names it can link for, one per line
     poot-aie-link --self-test   exercise every recipe refusal (stdlib only; `just aie-link-driver`)
     poot-aie-link link --platform <name> --objects <dir> --recipe <recipe.txt> --xclbin <out> --insts <out>
@@ -61,6 +61,10 @@ ELEMENTS = {"F32": ("float32", 4), "I32": ("int32", 4), "Bf16": ("bfloat16", 2)}
 # consecutive elements a shim transfer moves, is a whole number of them.
 TRANSFER_BYTES = 4
 
+# The bytes of stack each core is given (poot-npu CORE_STACK_BYTES, which every core object is held to before
+# it is linked). IRON's default, passed to every worker so that the two cannot drift.
+CORE_STACK_BYTES = 1024
+
 # The kernel name aiecc gives the one kernel of the xclbin; poot-npu's IRON_KERNEL_NAME pins the same.
 XCLBIN_KERNEL_NAME = "MLIR_AIE"
 
@@ -79,11 +83,23 @@ def peano_dir():
     return path
 
 
+def revision():
+    """This driver's revision: FNV-1a (64 bit) of its own source, as poot-npu's `fnv1a_bytes` computes it.
+    poot-npu is built with the source of the one driver it runs and refuses a driver that states another
+    revision (its aie_compile/driver.rs): nobody bumps a number, and any change to this file is another driver."""
+    with open(__file__, "rb") as handle:
+        source = handle.read()
+    digest = 0xCBF29CE484222325
+    for byte in source:
+        digest = (digest ^ byte) * 0x100000001B3 % (1 << 64)
+    return f"{digest:016x}"
+
+
 def version_line():
     mlir_aie = importlib.metadata.version("mlir-aie")
     clang = os.path.join(peano_dir(), "bin", "clang")
     first = subprocess.run([clang, "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
-    return f"poot-aie-link 4; mlir-aie {mlir_aie}; peano {first}"
+    return f"poot-aie-link {revision()}; mlir-aie {mlir_aie}; peano {first}"
 
 
 def parse_recipe(text):
@@ -195,6 +211,17 @@ def dtype(element):
     import numpy as np
 
     return getattr(np, name)
+
+
+def shim_loops(sizes, strides):
+    """The (sizes, strides) the shim transfer is given: the window's loops of more than one element, outermost
+    first (poot-npu's DmaWindow::loops, which its limits count), after as many loops of one as make four.
+    aiecc counts a loop of one element left between two others as a loop of its own: a three-loop transfer
+    then repeats as a four-loop one, whose outermost loop past 64 delivers wrong elements without a fault
+    (measured on XDNA2, POOT-1665). Loops of one in front change nothing."""
+    loops = [(size, stride) for size, stride in zip(sizes, strides) if size != 1]
+    padded = [(1, 0)] * (len(sizes) - len(loops)) + loops
+    return [size for size, _ in padded], [stride for _, stride in padded]
 
 
 def parse_loops(raw, what, minimum):
@@ -592,7 +619,7 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                     if not streamed[port]:
                         handle.release(1)
 
-            workers.append(Worker(core_body, fn_args=[*handles, *programs]))
+            workers.append(Worker(core_body, fn_args=[*handles, *programs], stack_size=CORE_STACK_BYTES))
 
         # The host side: one shim transfer per host end, a window of its binding at the arena offset.
         arena_types = [np.ndarray[(a["elements"],), np.dtype[dtype(a["element"])]] for a in arenas]
@@ -614,8 +641,7 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                 tap = TensorAccessPattern(
                     (1, arenas[binding["arena"]]["elements"]),
                     binding["offset"] + offset,
-                    list(sizes),
-                    list(strides),
+                    *shim_loops(sizes, strides),
                 )
                 if fills:
                     handle.fill(buffers[binding["arena"]], tap=tap)
@@ -719,6 +745,12 @@ def self_test():
     assert fifos[2]["producer"] == ("tile", 0, 2) and fifos[2]["consumers"] == [("tile", 1, 0)]
     assert fifos[4]["consumers"] == [("host", 3, (0, (1, 1, 1, 6), (0, 0, 0, 1)))]
     assert objects[1]["first"]["file"] == "core-b.o" and objects[1]["carried"] is None
+
+    # A loop of one between two others goes to the front, where it is no loop; one already there stays.
+    assert shim_loops((128, 1, 512, 8), (8192, 8, 16, 1)) == ([1, 128, 512, 8], [0, 8192, 16, 1])
+    assert shim_loops((1, 4, 64, 16), (0, 16, 64, 1)) == ([1, 4, 64, 16], [0, 16, 64, 1])
+    assert shim_loops((4, 2, 512, 8), (8192, 8, 16, 1)) == ([4, 2, 512, 8], [8192, 8, 16, 1])
+    assert shim_loops((1, 1, 1, 1), (0, 0, 0, 1)) == ([1, 1, 1, 1], [0, 0, 0, 0])
 
     good = recipe().split("\n")
     refused(recipe(header="poot-aie-recipe-v3\n"), needle="recipe header")

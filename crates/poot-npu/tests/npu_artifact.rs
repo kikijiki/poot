@@ -4,7 +4,7 @@
 //! scratch, process, validation, publication). They prove the compiler's protocol handling and typed
 //! failures. They are not machine code and not hardware. The one test that claims a Peano/IRON positive
 //! compile, `a_real_peano_and_iron_toolchain_links_a_loadable_artifact`, is `#[ignore]`d and runs the pinned
-//! Peano `llc` and the real `scripts/poot-aie-link.py` driver under `nix develop .#npu` (POOT-1118); it is
+//! Peano `llc` and the real `aie-link/poot-aie-link.py` driver under `nix develop .#npu` (POOT-1118); it is
 //! compile-only, no hardware executes. The "fake loader" is a host-side stand-in for the XDNA runtime's
 //! pre-XRT checks.
 
@@ -16,7 +16,7 @@ use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_codegen::{KernelCode, check_element_schema};
 use poot_npu::AieLinkRecipe;
 use poot_npu::aie_kernel_handle;
-use poot_npu::test_support::single_tile_recipe;
+use poot_npu::test_support::{scripted_iron_version, single_tile_recipe};
 use poot_npu::{
     AieCompileError, AieIdentity, AieStage, AieTileProgram, AieToolIdentity, AieTools, compile_aie,
     decode_bundle, encode_bundle,
@@ -55,17 +55,19 @@ fn script(dir: &Path, name: &str, body: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// A Peano stand-in: lists `aie2p` in `--version`, and "compiles" by writing an ELF header and the
-/// emitted IR (which names the kernel's symbol) to the `-o` path.
+/// A Peano stand-in: lists `aie2p` in `--version`, and "compiles" by writing an ELF object of a small frame
+/// and the emitted IR (which names the kernel's symbol) to the `-o` path.
 fn peano(dir: &Path, targets: &str) -> String {
+    let object = dir.join("core.elf");
+    std::fs::write(&object, poot_npu::test_support::stack_object(64, &[])).unwrap();
     script(
         dir,
         "peano-llc",
         &format!(
             r#"case "$1" in --version) echo "fake-peano 1 ({targets})"; exit 0;; esac
 for arg; do case "$prev" in -o) out="$arg";; esac; case "$arg" in *.ll) ll="$arg";; esac; prev="$arg"; done
-printf '\177ELF' > "$out"
-cat "$ll" >> "$out""#
+cat '{}' "$ll" > "$out""#,
+            object.display()
         ),
     )
 }
@@ -88,11 +90,12 @@ fn iron(dir: &Path, platforms: &str, mode: Iron) -> String {
         Iron::WritesNoInstructions => r#"printf 'xclbin2\0payload' > "$x""#,
         Iron::WritesGarbage => r#"printf 'not an xclbin' > "$x"; printf 'IIII' > "$i""#,
     };
+    let version = scripted_iron_version("fake-iron 7");
     script(
         dir,
         "iron-link",
         &format!(
-            r#"case "$1" in --version) echo "fake-iron 7"; exit 0;; --platforms) echo "{platforms}"; exit 0;; esac
+            r#"case "$1" in --version) echo "{version}"; exit 0;; --platforms) echo "{platforms}"; exit 0;; esac
 while [ $# -gt 0 ]; do case "$1" in --xclbin) x="$2";; --insts) i="$2";; esac; shift; done
 {link}"#
         ),
@@ -1197,6 +1200,191 @@ fn an_unavailable_toolchain_is_a_typed_stage_cause_and_publishes_nothing() {
             ..
         }
     ));
+}
+
+/// A stand-in for the devshell's `poot-aie-link` wrapper over the driver script `driver`: `--version` and
+/// `--platforms` are the script's own, run over a stand-in mlir-aie distribution and Peano clang (all of the
+/// toolchain they read). A link appends a line to `ran` and writes the two outputs.
+fn wrapped_driver(dir: &Path, driver: &Path, ran: &Path) -> String {
+    let site = dir.join("site");
+    let dist = site.join("mlir_aie-0.0.0.dist-info");
+    std::fs::create_dir_all(&dist).unwrap();
+    std::fs::write(
+        dist.join("METADATA"),
+        "Metadata-Version: 2.1\nName: mlir-aie\nVersion: 0.0.0\n",
+    )
+    .unwrap();
+    let peano_dir = dir.join("peano-dir");
+    std::fs::create_dir_all(peano_dir.join("bin")).unwrap();
+    let clang = peano_dir.join("bin/clang");
+    std::fs::write(&clang, "#!/bin/sh\necho 'stand-in clang'\n").unwrap();
+    std::fs::set_permissions(&clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script(
+        dir,
+        "poot-aie-link",
+        &format!(
+            r#"case "$1" in --version|--platforms) PYTHONPATH='{}' PEANO_INSTALL_DIR='{}' exec python3 '{}' "$1";; esac
+echo link >> '{}'
+while [ $# -gt 0 ]; do case "$1" in --xclbin) x="$2";; --insts) i="$2";; esac; shift; done
+printf 'xclbin2\0payload' > "$x"; printf 'IIII' > "$i""#,
+            site.display(),
+            peano_dir.display(),
+            driver.display(),
+            ran.display()
+        ),
+    )
+}
+
+/// POOT-1693: the compiler runs only the link driver it was built with. Three drivers: this checkout's
+/// `aie-link/poot-aie-link.py`, answering `--version` itself; that script with one comment line more, as another
+/// checkout may hold it; and one that states a number, as the driver did before it stated its content. The
+/// first links. Each of the others is a typed refusal naming the binary's revision and the driver's, before
+/// Peano compiles a core or the driver links: into an empty cache, and into one that already holds the entry a
+/// binary with no check would have published under that driver's own key (the key names the driver, so the
+/// entry this checkout's driver cached is never served to another).
+///
+/// Mutations: drop the `driver::check_revision` call in `resolve_aie_tools`: the other checkout's driver links
+/// and the row fails on its `Ok`. Move the call into `compile_aie`'s build closure, after the cache read: the
+/// entry already under the driver's key is served and the row fails on `Ok(false)`.
+#[test]
+fn a_link_driver_of_another_revision_is_refused_before_anything_is_built_or_served() {
+    let dir = scratch("driver-revision");
+    let (body, abi) = generated(6, &[2, 3]);
+    let recipe = single_tile_recipe(AieTargetId::Xdna2, &abi);
+    // Every core compile and every link appends a line here.
+    let ran = dir.join("ran");
+    let runs = || std::fs::read_to_string(&ran).unwrap_or_default();
+    let logged_peano = script(
+        &dir,
+        "logged-peano",
+        &format!(
+            r#"case "$1" in --version) ;; *) echo compile >> '{}';; esac
+exec '{}' "$@""#,
+            ran.display(),
+            peano(&dir, "aie2p")
+        ),
+    );
+    let compile = |iron: String, cache: &str| {
+        let cache = KernelCache::at(dir.join(cache), CodegenTarget::AieCore);
+        let compiled = compile_aie(
+            &[(&body).into()],
+            &recipe,
+            &toolchain(Some(logged_peano.clone()), Some(iron)),
+            &cache,
+            LIMIT,
+        );
+        (compiled, cache)
+    };
+
+    let own = poot_test_util::manifest_dir().join("aie-link/poot-aie-link.py");
+    let own_source = std::fs::read(&own).unwrap();
+    let mut other_source = own_source.clone();
+    other_source.extend_from_slice(b"# another checkout's driver\n");
+    let other = dir.join("poot-aie-link.py");
+    std::fs::write(&other, &other_source).unwrap();
+    let revision = |source: &[u8]| format!("{:016x}", poot_runtime_common::fnv1a_bytes(source));
+    let (built_for, other_revision) = (revision(&own_source), revision(&other_source));
+    assert_ne!(built_for, other_revision);
+
+    let (linked, _) = compile(wrapped_driver(&dir, &own, &ran), "cache-own");
+    let linked = linked.expect("this checkout's own driver links");
+    assert!(linked.built, "an empty cache builds");
+    assert_eq!(runs(), "compile\nlink\n");
+
+    // What a binary with no check leaves behind after linking through `driver`: an artifact under the key that
+    // names that driver, recording it as its toolchain.
+    let seed_unchecked_entry = |driver: &str, cache: &str| {
+        let tool = |path: &str| {
+            let output = std::process::Command::new(path)
+                .arg("--version")
+                .output()
+                .unwrap();
+            AieToolIdentity {
+                path: path.to_owned(),
+                version: String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+                content: poot_runtime_common::fnv1a_bytes(&std::fs::read(path).unwrap()),
+            }
+        };
+        let tools = AieTools {
+            peano: tool(&logged_peano),
+            iron: tool(driver),
+        };
+        let recorded = format!(
+            "peano={}@{:016x};iron={}@{:016x}",
+            tools.peano.version, tools.peano.content, tools.iron.version, tools.iron.content
+        );
+        let artifact = AieLinkedArtifact::new(
+            linked.artifact.xclbin().to_vec(),
+            linked.artifact.instructions().to_vec(),
+            linked.artifact.entry(),
+            linked.artifact.abi().clone(),
+            AieTargetId::Xdna2,
+            &recorded,
+            linked.artifact.tile_local_bytes(),
+        )
+        .unwrap();
+        let key = AieIdentity::new(&[(&body).into()], &recipe, &tools).cache_key();
+        KernelCache::at(dir.join(cache), CodegenTarget::AieCore)
+            .load_or_build(&key, LIMIT, || {
+                Ok::<_, AieCompileError>(encode_bundle(&artifact))
+            })
+            .unwrap();
+    };
+
+    let numbered = script(
+        &dir,
+        "numbered-driver",
+        r#"case "$1" in --version) echo "poot-aie-link 4; mlir-aie 1.4.2; peano clang version 21.0.0"; exit 0;; --platforms) echo npu2; exit 0;; esac
+exit 1"#,
+    );
+    for (name, driver, stated) in [
+        (
+            "other-checkout",
+            wrapped_driver(&dir, &other, &ran),
+            other_revision.as_str(),
+        ),
+        ("numbered", numbered, "4"),
+    ] {
+        for seeded in [false, true] {
+            let cache_name = format!("cache-{name}-{seeded}");
+            if seeded {
+                seed_unchecked_entry(&driver, &cache_name);
+            }
+            let (compiled, cache) = compile(driver.clone(), &cache_name);
+            let error = compiled.map(|c| c.built).expect_err(name);
+            let AieCompileError::LinkDriverRevision {
+                driver: named,
+                built_with,
+                version_line,
+            } = &error
+            else {
+                panic!("{name}: expected the driver-revision refusal, got {error:?}");
+            };
+            assert_eq!(
+                (named, built_with),
+                (&driver, &built_for),
+                "{name}: the refusal names the driver and the binary's revision"
+            );
+            assert!(
+                version_line.starts_with(&format!("poot-aie-link {stated}; ")),
+                "{name}: {version_line}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&built_for) && message.contains(version_line.as_str()),
+                "{name}: the message names both revisions: {message}"
+            );
+            assert_eq!(runs(), "compile\nlink\n", "{name}: nothing ran");
+            if !seeded {
+                assert_nothing_published(&cache);
+            }
+        }
+    }
 }
 
 /// A link that fails after its first output (or writes garbage, or no second output) leaves no cache entry,

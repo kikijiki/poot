@@ -1,11 +1,12 @@
 //! The serialized (single-core) schedules of a request.
 
 use super::{
-    AIE_ENTRY, AieOp, BinOp, Body, BodyBudget, BodyLimits, BodySize, BodyStage, BufferStorage,
-    ContractionSpec, ENTRY, ElementKind, ErrorBound, FusedInput, FusedScalarOp, Generated, Grid,
-    KernelGenError, KernelLaunch, KernelRequest, LaneStorage, Layout, LeafTy, MovementOp,
-    MovementSpec, NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions, RowGrid,
-    RowSpec, Ty, fused_row_parallel_views, fused_views, leaf_layouts, leaf_shapes,
+    AIE_ENTRY, AieFragmentContraction, AieOp, BinOp, Body, BodyBudget, BodyLimits, BodySize,
+    BodyStage, BufferStorage, ContractionSpec, ENTRY, ElementKind, ErrorBound, FragmentBlocks,
+    FusedInput, FusedScalarOp, Generated, Grid, KernelGenError, KernelLaunch, KernelRequest,
+    LaneStorage, Layout, LeafTy, MatmulShapes, MovementOp, MovementSpec, NumericalContract,
+    PointwiseForm, PointwiseSpec, RoundingConversions, RowGrid, RowSpec, Ty, fragment_tile_program,
+    fused_row_parallel_views, fused_views, leaf_layouts, leaf_shapes,
     matmul_batched_accumulate_grid, matmul_batched_dt_grid, movement_body, product, reduce_last_dt,
     row_contract, serialize_grid, unsupported, with,
 };
@@ -27,6 +28,10 @@ pub fn serialized_schedule(
     limits: &BodyLimits,
 ) -> Result<SerializedGenerated, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
+    // The matrix unit's program is already one thread's loop nest: it has no grid to serialize.
+    if let KernelRequest::Contraction(ContractionSpec::AieFragment(spec)) = req {
+        return aie_fragment_schedule(spec, limits);
+    }
     let scheduled = match req {
         KernelRequest::Pointwise(spec) => serialized_pointwise(spec)?,
         KernelRequest::Row(spec) => serialized_row(spec)?,
@@ -314,6 +319,66 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
     }
 }
 
+/// The `[m, k, n]` of one tile's run, `[m, k] x [k, n] -> [m, n]`.
+fn tile_extents(shapes: &MatmulShapes) -> Result<[usize; 3], KernelGenError> {
+    const GENERATOR: &str = "serialized_schedule";
+    let (&[m, n], &[am, k], &[bk, bn]) = (
+        shapes.out_shape.as_slice(),
+        shapes.a_shape.as_slice(),
+        shapes.b_shape.as_slice(),
+    ) else {
+        return Err(unsupported(
+            GENERATOR,
+            "an AIE contraction is [M, K] x [K, N]: batch dimensions have no tile schedule",
+        ));
+    };
+    if am != m || bk != k || bn != n {
+        return Err(unsupported(
+            GENERATOR,
+            "the contraction's shapes are not [M, K] x [K, N] -> [M, N]",
+        ));
+    }
+    Ok([m, k, n])
+}
+
+/// One run's program of a contraction over the AIE core's matrix unit ([`ContractionSpec::AieFragment`]):
+/// the operands in the unit's blocks, F32 sums in the output tile.
+fn aie_fragment_schedule(
+    spec: &AieFragmentContraction,
+    limits: &BodyLimits,
+) -> Result<SerializedGenerated, KernelGenError> {
+    const GENERATOR: &str = "serialized_schedule";
+    let [m, k, n] = tile_extents(&spec.shapes)?;
+    let layout = FragmentBlocks::new(m, k, n).ok_or_else(|| {
+        unsupported(
+            GENERATOR,
+            "a fragment run's rows, K and columns are whole 4 x 8 x 8 fragments",
+        )
+    })?;
+    let body = fragment_tile_program(AIE_ENTRY, spec.a, spec.b, layout, n, spec.carried);
+    BodyBudget::new(*limits).reserve(GENERATOR, BodyStage::Finished, BodySize::of(&body))?;
+    let read = |element, accessed| SerializedAccess {
+        element,
+        writes: false,
+        accessed,
+    };
+    let (m, k, n) = (m as u64, k as u64, n as u64);
+    Ok(SerializedGenerated {
+        body,
+        contract: crate::fragment_contraction_contract(k as usize),
+        accesses: vec![
+            read(spec.a.element(), m * k),
+            read(spec.b.element(), k * n),
+            SerializedAccess {
+                element: ElementKind::F32,
+                writes: true,
+                accessed: m * n,
+            },
+        ]
+        .into(),
+    })
+}
+
 /// One tile of a dense rank-2 F32 contraction: `C = A @ B`, or `C += A @ B` for a later run along `K`
 /// ([`ContractionSpec::Accumulate`]). One thread per output element, serial along `K`.
 pub(super) fn serialized_contraction(spec: &ContractionSpec) -> Result<Scheduled, KernelGenError> {
@@ -333,22 +398,7 @@ pub(super) fn serialized_contraction(spec: &ContractionSpec) -> Result<Scheduled
             ));
         }
     };
-    let (&[m, n], &[am, k], &[bk, bn]) = (
-        shapes.out_shape.as_slice(),
-        shapes.a_shape.as_slice(),
-        shapes.b_shape.as_slice(),
-    ) else {
-        return Err(unsupported(
-            GENERATOR,
-            "an AIE contraction is [M, K] x [K, N]: batch dimensions have no tile schedule",
-        ));
-    };
-    if am != m || bk != k || bn != n {
-        return Err(unsupported(
-            GENERATOR,
-            "the contraction's shapes are not [M, K] x [K, N] -> [M, N]",
-        ));
-    }
+    let [m, k, n] = tile_extents(shapes)?;
     if fold.two_d || m.checked_mul(n) != Some(fold.numel) {
         return Err(unsupported(
             GENERATOR,

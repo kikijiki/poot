@@ -538,7 +538,7 @@ impl Body {
                 }
             }
             Statement::WmmaLoad {
-                which,
+                role,
                 dtype,
                 shape,
                 tile,
@@ -546,8 +546,16 @@ impl Body {
                 ..
             } => {
                 self.check_wmma_shape(*shape)?;
-                self.element(tile)?;
-                self.expect_fragment(*dst, FragmentTy::matrix(*which, *dtype, *shape))
+                let element = self.fragment_tile(*shape, tile)?;
+                let expected = match role {
+                    FragmentRole::Matrix(which) => FragmentTy::matrix(*which, *dtype, *shape),
+                    FragmentRole::Accumulator => {
+                        // The accumulator is f32 on every matrix unit: another element would be reinterpreted.
+                        expect_ty("fragment accumulator tile", &Ty::F32, &element.ty)?;
+                        FragmentTy::accumulator(*dtype, *shape)
+                    }
+                };
+                self.expect_fragment(*dst, expected)
             }
             Statement::WmmaMma {
                 dtype,
@@ -689,6 +697,23 @@ impl Body {
         } else {
             Err(VerifyErrorKind::FragmentElementOutOfRange { idx })
         }
+    }
+
+    /// The element a fragment load's `tile` names: a buffer element, or, for a one-core fragment, an element
+    /// of a private array (where a core stages operands it converts). A subgroup's matrix unit loads from
+    /// buffers, and from workgroup memory through [`Statement::WmmaLoadLds`].
+    fn fragment_tile(&self, shape: WmmaShape, tile: &Place) -> Check<Element> {
+        let malformed = |reason| VerifyErrorKind::MalformedPlace {
+            place: tile.clone(),
+            reason,
+        };
+        let element = self
+            .element(tile)?
+            .ok_or_else(|| malformed("expected a buffer or array element"))?;
+        if element.binding.is_none() && shape.holder() != Some(FragmentHolder::Core) {
+            return Err(malformed("a subgroup's fragment tile is a buffer element"));
+        }
+        Ok(element)
     }
 
     /// A shape no matrix unit has is malformed at the IR level, the same way an out-of-range local or a

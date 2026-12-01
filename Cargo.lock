@@ -1985,6 +1985,7 @@ dependencies = [
 name = "poot-l0-runtime"
 version = "0.0.0"
 dependencies = [
+ "poot-l0-runtime",
  "poot-quant",
  "poot-runtime-common",
  "poot-tensor",
@@ -2112,6 +2113,7 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "cc",
+ "object",
  "poot-codegen",
  "poot-eval",
  "poot-executor",

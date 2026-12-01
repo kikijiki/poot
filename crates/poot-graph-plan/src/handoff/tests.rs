@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use poot_eval::{EvalOptions, Value, eval};
+use poot_graph_ir::analysis::NumericsProperty;
 use poot_graph_ir::ops::{AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos};
 use poot_graph_ir::{
     Atom, Builder, EditError, ElementwiseBinOp, Eqn, Graph, IndexRange, OpKind, Outputs, Scalar,
-    Slot, SlotKey, StateRole, Storage, TensorType, ValueMeta,
+    Slot, SlotKey, StateRole, Storage, TensorType, ValueId, ValueMeta,
 };
 use poot_target::{
     AieCaps, AieTargetId, MemoryDomain, MemoryTopology, Queried, VpuCaps, VpuTargetId,
@@ -574,15 +575,15 @@ fn homes_with_different_extents_are_converted_by_equations_of_the_reading_stage(
     }
 }
 
-/// An Intel NPU lowering that stores the recurrent state `mix` as f16: the front-end rewrite that gives two
-/// devices homes of one state in different dtypes. It lowers every equation, and counts the graphs it is asked
-/// to rewrite, which every compile for its device does first.
+/// An Intel NPU lowering with one front-end rewrite, for what no shipped lowering does: it lowers every
+/// equation, and counts the graphs it is asked to rewrite, which every compile for its device does first.
 #[derive(Debug)]
-struct NarrowsMix {
+struct Rewriting {
+    rewrite: fn(&Graph) -> Result<Graph, EditError>,
     rewrites: Arc<AtomicUsize>,
 }
 
-impl NpuLowering for NarrowsMix {
+impl NpuLowering for Rewriting {
     fn finalize_serialized(&self, _: &KernelChoice, _: &AieCaps) -> Result<(), Capability> {
         unreachable!("an Intel NPU serializes nothing")
     }
@@ -590,6 +591,7 @@ impl NpuLowering for NarrowsMix {
     fn tile_contraction(
         &self,
         _: [usize; 3],
+        _: poot_kernelgen::AieMultiply,
         _: AieTargetId,
         _: &AieCaps,
     ) -> Result<poot_kernelgen::ContractionTiling, Capability> {
@@ -609,46 +611,7 @@ impl NpuLowering for NarrowsMix {
 
     fn narrow(&self, graph: &Graph, _: &VpuCaps) -> Result<Graph, EditError> {
         self.rewrites.fetch_add(1, AtomicOrdering::Relaxed);
-        let Some(pair) = graph.state_pairs().find(|pair| {
-            graph.meta(pair.input).name().as_deref() == Some("mix")
-                && graph.aval(pair.input).dtype == DType::F32
-        }) else {
-            return Ok(graph.clone());
-        };
-        let shape = graph.aval(pair.input).shape.clone();
-        let mut edit = graph.edit();
-        let mut value = |dtype| {
-            edit.values_mut().push(ValueMeta::new(
-                TensorType::new(shape.clone(), dtype),
-                Storage::Device,
-                None,
-            ))
-        };
-        let (widened, narrowed) = (value(DType::F32), value(DType::F16));
-        edit.values_mut()[pair.input].aval.dtype = DType::F16;
-        let cast = |to, from, out| Eqn {
-            op: OpKind::Cast { to },
-            inputs: vec![Atom::Value(from)],
-            out,
-            layer: None,
-        };
-        let mut eqns = vec![cast(DType::F32, pair.input, widened)];
-        for eqn in graph.eqns() {
-            let mut eqn = eqn.clone();
-            for operand in &mut eqn.inputs {
-                if *operand == Atom::Value(pair.input) {
-                    *operand = Atom::Value(widened);
-                }
-            }
-            let writes = eqn.out == pair.output;
-            eqns.push(eqn);
-            if writes {
-                eqns.push(cast(DType::F16, pair.output, narrowed));
-            }
-        }
-        *edit.eqns_mut() = eqns;
-        edit.remap_results(|id| if id == pair.output { narrowed } else { id });
-        edit.commit()
+        (self.rewrite)(graph)
     }
 
     fn supports_eqn(&self, _: &Graph, _: &Eqn, _: &VpuCaps) -> Result<(), Capability> {
@@ -660,8 +623,88 @@ impl NpuLowering for NarrowsMix {
     }
 }
 
-/// Device A an Intel NPU that stores `mix` as f16, device B a GPU that stores it as f32.
-fn narrowed_mix() -> (TargetSet, CompileOptions, Arc<AtomicUsize>) {
+/// The cast of `from` into `out`, an equation a rewrite adds.
+fn cast(to: DType, from: ValueId, out: ValueId) -> Eqn {
+    Eqn {
+        op: OpKind::Cast { to },
+        inputs: vec![Atom::Value(from)],
+        out,
+        layer: None,
+    }
+}
+
+/// Stores the recurrent state `mix` as f16: the front-end rewrite that gives two devices homes of one state in
+/// different dtypes.
+fn stores_mix_as_f16(graph: &Graph) -> Result<Graph, EditError> {
+    let Some(pair) = graph.state_pairs().find(|pair| {
+        graph.meta(pair.input).name().as_deref() == Some("mix")
+            && graph.aval(pair.input).dtype == DType::F32
+    }) else {
+        return Ok(graph.clone());
+    };
+    let shape = graph.aval(pair.input).shape.clone();
+    let mut edit = graph.edit();
+    let mut value = |dtype| {
+        edit.values_mut().push(ValueMeta::new(
+            TensorType::new(shape.clone(), dtype),
+            Storage::Device,
+            None,
+        ))
+    };
+    let (widened, narrowed) = (value(DType::F32), value(DType::F16));
+    edit.values_mut()[pair.input].aval.dtype = DType::F16;
+    let mut eqns = vec![cast(DType::F32, pair.input, widened)];
+    for eqn in graph.eqns() {
+        let mut eqn = eqn.clone();
+        for operand in &mut eqn.inputs {
+            if *operand == Atom::Value(pair.input) {
+                *operand = Atom::Value(widened);
+            }
+        }
+        let writes = eqn.out == pair.output;
+        eqns.push(eqn);
+        if writes {
+            eqns.push(cast(DType::F16, pair.output, narrowed));
+        }
+    }
+    *edit.eqns_mut() = eqns;
+    edit.remap_results(|id| if id == pair.output { narrowed } else { id });
+    edit.commit()
+}
+
+/// Rounds every f32 row a gather reads to f16 and widens it back before anything sees it: a device that does
+/// not move rows as they are.
+fn rounds_gathered_rows(graph: &Graph) -> Result<Graph, EditError> {
+    let mut edit = graph.edit();
+    let mut eqns = Vec::new();
+    let mut rounded = HashMap::new();
+    for eqn in graph.eqns() {
+        eqns.push(eqn.clone());
+        let aval = graph.aval(eqn.out);
+        if !matches!(eqn.op, OpKind::Gather { .. }) || aval.dtype != DType::F32 {
+            continue;
+        }
+        let mut value = |dtype| {
+            edit.values_mut().push(ValueMeta::new(
+                TensorType::new(aval.shape.clone(), dtype),
+                Storage::Device,
+                None,
+            ))
+        };
+        let (narrow, wide) = (value(DType::F16), value(DType::F32));
+        eqns.push(cast(DType::F16, eqn.out, narrow));
+        eqns.push(cast(DType::F32, narrow, wide));
+        rounded.insert(eqn.out, wide);
+    }
+    *edit.eqns_mut() = eqns;
+    edit.remap_results(|id| rounded.get(&id).copied().unwrap_or(id));
+    edit.commit()
+}
+
+/// Device A an Intel NPU whose lowering rewrites a graph with `rewrite`, device B a GPU.
+fn rewriting(
+    rewrite: fn(&Graph) -> Result<Graph, EditError>,
+) -> (TargetSet, CompileOptions, Arc<AtomicUsize>) {
     let npu = Target::Npu(NpuTarget::Vpu {
         target: VpuTargetId::Npu4,
         caps: VpuCaps {
@@ -673,7 +716,8 @@ fn narrowed_mix() -> (TargetSet, CompileOptions, Arc<AtomicUsize>) {
         },
     });
     let rewrites = Arc::new(AtomicUsize::new(0));
-    let lowering = NarrowsMix {
+    let lowering = Rewriting {
+        rewrite,
         rewrites: Arc::clone(&rewrites),
     };
     let options = CompileOptions {
@@ -689,7 +733,7 @@ fn narrowed_mix() -> (TargetSet, CompileOptions, Arc<AtomicUsize>) {
 /// Mutation: make `converts_exactly` admit every pair; the f32 to f16 handoff returns a program.
 #[test]
 fn a_widening_conversion_is_a_cast_and_a_narrowing_one_is_refused_before_any_compile() {
-    let (targets, options, rewrites) = narrowed_mix();
+    let (targets, options, rewrites) = rewriting(stores_mix_as_f16);
     let plan = planned(&step_graph(DType::F32), &targets, 2, &options);
     let dtype = |device| plan.home_on("mix", device).unwrap().stored.aval.dtype;
     assert_eq!((dtype(A), dtype(B)), (DType::F16, DType::F32));
@@ -720,6 +764,23 @@ fn a_widening_conversion_is_a_cast_and_a_narrowing_one_is_refused_before_any_com
         rewrites.load(AtomicOrdering::Relaxed),
         asked,
         "no stage was compiled for the NPU"
+    );
+}
+
+/// A stage whose compile rounds the rows it moves is refused, naming the device, whatever its lowering is: the
+/// program is not returned.
+/// Mutation: drop the `InexactStage` check in `compile_handoff`; the rounding device returns a program.
+#[test]
+fn a_stage_whose_compile_rounds_the_moved_rows_is_refused() {
+    let (targets, options, _) = rewriting(rounds_gathered_rows);
+    let plan = planned(&step_graph(DType::F32), &targets, 2, &options);
+    let refused = refusal(compile_handoff(&plan, A, B, capacity(), &targets, &options));
+    assert!(
+        matches!(
+            refused,
+            HandoffError::InexactStage { device, produced: NumericsProperty::Narrowing } if device == A
+        ),
+        "{refused:?}"
     );
 }
 

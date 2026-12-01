@@ -9,23 +9,28 @@
 //! semantic definition of the op.
 //!
 //! Numerics (POOT-1178, POOT-ADR-0103). An Intel NPU computes in FP16, and a vendor compiler handed an F32
-//! graph narrows it silently. Poot makes that step its own: when the target records a
-//! [`NarrowingContract`](poot_target::NarrowingContract), [`narrow_to_device_precision`] rewrites the graph over F16
-//! values with a `Cast` to F16 at each F32 region input and one back to F32 at each F32 result, and the
-//! contract bounds the error of the region as a whole against its F32 evaluation (interior values are not
-//! converted op by op: the graph's F16 types describe the region's interface, and the interior precision is the
-//! vendor compiler's at the pinned version, see `NarrowingContract`). The
-//! casts are graph equations, so the program's published numerics class carries the narrowing. With no contract an F32 equation is refused
-//! with [`Capability::NarrowingContract`], and BF16 or F64 arithmetic, which no contract covers, with
-//! [`Capability::Arithmetic`]. Data movement is bit exact in any width the device carries.
+//! graph narrows what it computes silently. Poot makes that step its own: when the target records a
+//! [`NarrowingContract`](poot_target::NarrowingContract), [`narrow_to_device_precision`] rewrites what the
+//! graph computes over F16 values, with a `Cast` to F16 at each F32 region input the arithmetic reads and one
+//! back to F32 at each computed F32 result, and the contract bounds the error of the region as a whole against
+//! its F32 evaluation (interior values are not converted op by op: the graph's F16 types describe the region's
+//! interface, and the interior precision is the vendor compiler's at the pinned version, see
+//! `NarrowingContract`). The casts are graph equations, so the program's published numerics class carries the
+//! narrowing. With no contract an F32 equation that computes is refused with
+//! [`Capability::NarrowingContract`], and BF16 or F64 arithmetic, which no contract covers, with
+//! [`Capability::Arithmetic`].
+//!
+//! Data movement is bit exact (POOT-1694): a value the graph only moves is never narrowed, contract or not. For
+//! F32 that takes more than leaving its dtype alone, because the vendor compiler converts FP32 tensors it only
+//! moves too, so such a value crosses the device as I32 words ([`plan_vpu_region`]).
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuScalar, VpuTensor, VpuValue};
 use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
 use poot_graph_ir::{
-    Atom, EditError, Eqn, Graph, IndexRange, OpKind, Scalar, Slot, Storage, TensorType, ValueId,
-    ValueMeta,
+    Atom, EditError, Eqn, ForwardSlotMap, Graph, IndexRange, OpKind, Scalar, Slot, Storage,
+    TensorType, ValueId, ValueMeta,
 };
 use poot_graph_plan::{Capability, NpuRegionRefusal, Region, StorageGap};
 use poot_target::{VpuCaps, VpuTargetId};
@@ -100,8 +105,9 @@ const fn elem_of(dtype: DType) -> Option<VpuElem> {
 }
 
 /// Whether the target computes `dtype` values. An F32 value is not computed: [`narrow_to_device_precision`]
-/// has already made every F32 value of a contract-carrying target an F16 one, so an F32 equation that
-/// reaches the planner has no contract.
+/// has already made every F32 value a contract-carrying target computes, or computes on, an F16 one (an F32
+/// value the graph only moves keeps its dtype, and no arithmetic reads it), so F32 arithmetic that reaches the
+/// planner has no contract.
 fn computes(caps: &VpuCaps, dtype: DType) -> Result<(), Capability> {
     match (arithmetic(caps.target), dtype) {
         (VpuArithmetic::F16, DType::F16) => Ok(()),
@@ -230,7 +236,8 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             out: tensor(out_elem)?,
         })
     };
-    // Data movement: bit exact, in any width the device carries; a literal keeps its own value and dtype.
+    // Data movement: in any width the device carries; a literal keeps its own value and dtype. What keeps an F32
+    // move bit exact is how `plan_vpu_region` carries its values.
     let movement = |op: VpuOp| -> Result<Lowered, Capability> {
         for operand in &eqn.inputs {
             if elem_of(operand_dtype(operand)).is_none() {
@@ -257,6 +264,16 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
     match class {
         OpClass::Arithmetic => arithmetic(op),
         OpClass::Movement => movement(op),
+        OpClass::Write => {
+            // The update is stored as it is: a write that narrows on the store is not a movement.
+            if operand_dtype(&eqn.inputs[0]) != operand_dtype(&eqn.inputs[1]) {
+                return Err(Capability::DtypeLowering);
+            }
+            if op == VpuOp::ScatterUpdate {
+                declared_slots(g, eqn)?;
+            }
+            movement(op)
+        }
         OpClass::Convert => {
             // F16 <-> F32 only: a conversion through an integer or BF16 changes the value. Inside a narrowed
             // region both sides are F16 and the conversion is the identity the contract already covers. An
@@ -289,12 +306,32 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
     }
 }
 
+/// A row write's slot map is declared inside `[-1, pool)`, where `pool` is the leading extent of the tensor
+/// written: the lowered graph writes row `slot` of it for every slot but `-1` and checks no index itself, so
+/// the lowering takes only a map whose words the host has already held to that range.
+fn declared_slots(g: &Graph, eqn: &Eqn) -> Result<(), Capability> {
+    let pool_slots = g.aval(eqn.out).shape.first().copied().unwrap_or(0);
+    let written = i64::try_from(pool_slots)
+        .ok()
+        .and_then(|end| IndexRange::new(i64::from(ForwardSlotMap::PADDING), end));
+    let declared = match eqn.inputs.get(2) {
+        Some(Atom::Value(slots)) => g.meta(*slots).range(),
+        _ => None,
+    };
+    match (declared, written) {
+        (Some(declared), Some(written)) if declared.within(&written) => Ok(()),
+        _ => Err(Capability::ScatterSlotRange { pool_slots }),
+    }
+}
+
 /// How an opset op's dtypes are checked.
 enum OpClass {
     /// Computes in the device's arithmetic width: the output and every operand must be native.
     Arithmetic,
     /// Moves bits: any width the device carries.
     Movement,
+    /// A write of an update into a copy of a tensor: moves bits, and the update has the tensor's dtype.
+    Write,
     /// A `Convert`: between F16 and F32.
     Convert,
 }
@@ -337,8 +374,9 @@ fn opset_op(op: &OpKind) -> Option<(VpuOp, OpClass)> {
         OpKind::MatMul { .. } => (VpuOp::MatMul, OpClass::Arithmetic),
         OpKind::Gather { axis } => (VpuOp::Gather { axis: *axis }, OpClass::Movement),
         OpKind::DynamicUpdateSlice { axis } => {
-            (VpuOp::DynamicUpdateSlice { axis: *axis }, OpClass::Movement)
+            (VpuOp::DynamicUpdateSlice { axis: *axis }, OpClass::Write)
         }
+        OpKind::ScatterUpdate => (VpuOp::ScatterUpdate, OpClass::Write),
         OpKind::Iota { len, .. } => (VpuOp::Iota { len: *len }, OpClass::Movement),
         OpKind::Reshape { .. } => (VpuOp::Reshape, OpClass::Movement),
         OpKind::Transpose { perm } => (VpuOp::Transpose { perm: perm.clone() }, OpClass::Movement),
@@ -409,6 +447,15 @@ fn unsupported(op: &OpKind) -> Capability {
 /// lists are the program's one [`Region`]'s, so the artifact's ABI and the engine's bindings
 /// are the same lists by construction.
 ///
+/// An F32 value the graph only moves ([`moved_values`]) is in the region as I32 words. The vendor compiler
+/// converts every FP32 tensor of a graph to FP16, one the graph only moves included, and moves 32-bit integer
+/// words bit for bit (measured on NPU4, driver compiler 8.3). So an F32 value an equation moves or an argument
+/// carries is FP32 in the region only where a `Convert` reads or writes it. The exception is an F32 `Iota`,
+/// which lowers as an FP32 constant: a `Convert` reads it wherever the graph reads it, but one the graph
+/// publishes is an FP32 result no `Convert` touches. A move of F32 values the graph also computes on cannot be
+/// carried either way: [`narrow_to_device_precision`] narrows it under a contract, and with none it is refused
+/// here.
+///
 /// # Errors
 ///
 /// [`NpuRegionRefusal::StepWidth`] for a step of a width the device is not configured for,
@@ -433,14 +480,24 @@ pub(crate) fn plan_vpu_region(
             });
         }
     }
+    let words = moved_values(g);
     let lowered = graph
         .eqns()
         .iter()
         .map(|eqn| {
-            lower_eqn(g, eqn, caps).map_err(|missing| NpuRegionRefusal::Eqn {
+            let mut lowered = lower_eqn(g, eqn, caps).map_err(|missing| NpuRegionRefusal::Eqn {
                 eqn: eqn.out,
                 missing,
-            })
+            })?;
+            if words.contains(&eqn.out) {
+                lowered.out.elem = VpuElem::I32;
+            } else if g.aval(eqn.out).dtype == DType::F32 && moves(g, eqn) {
+                return Err(NpuRegionRefusal::Eqn {
+                    eqn: eqn.out,
+                    missing: Capability::NarrowingContract { dtype: DType::F32 },
+                });
+            }
+            Ok(lowered)
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Values are numbered inputs first, then each node's output, in order.
@@ -448,7 +505,11 @@ pub(crate) fn plan_vpu_region(
     let mut inputs: Vec<VpuInput> = Vec::with_capacity(region.reads().len());
     for &id in region.reads() {
         numbering.insert(id, VpuValue(inputs.len() as u32));
-        inputs.push(input_of(g, id)?);
+        let mut input = input_of(g, id)?;
+        if words.contains(&id) {
+            input.tensor.elem = VpuElem::I32;
+        }
+        inputs.push(input);
     }
     let mut nodes = Vec::with_capacity(lowered.len());
     for (eqn, lowered) in graph.eqns().iter().zip(lowered) {
@@ -491,14 +552,78 @@ pub(crate) fn plan_vpu_region(
     })
 }
 
+/// Whether `eqn` only moves elements: every element of its output is an element of an operand, unchanged. A
+/// row write does when it stores its update in the update's own dtype (an f32 update stored into a two-byte
+/// tensor is rounded by the store). No conversion does, a widening one included: the words an F32 value is
+/// carried as ([`moved_values`]) are not a value a graph can convert into.
+fn moves(graph: &Graph, eqn: &Eqn) -> bool {
+    let dtype = |operand: Option<&Atom>| match operand {
+        Some(Atom::Value(id)) => Some(graph.aval(*id).dtype),
+        Some(Atom::Lit(scalar)) => Some(scalar.dtype()),
+        None => None,
+    };
+    match opset_op(&eqn.op) {
+        // A constant range is made, not moved.
+        Some((VpuOp::Iota { .. }, _)) => false,
+        Some((_, OpClass::Movement)) => true,
+        Some((_, OpClass::Write)) => dtype(eqn.inputs.first()) == dtype(eqn.inputs.get(1)),
+        Some((_, OpClass::Convert | OpClass::Arithmetic)) | None => false,
+    }
+}
+
+/// The F32 values of `graph`, inputs and results, that the program only moves. Moves link F32 values into
+/// groups (a move's result with each F32 value it reads), and a group is only moved when no value of it is made
+/// or read by an equation that is not a move. A group is judged whole because its values cross the device one
+/// way: as F32 the graph converts, or as words it moves. So a value the program computes on anywhere is not
+/// only moved, and neither is any other move of it.
+fn moved_values(graph: &Graph) -> HashSet<ValueId> {
+    let mut linked: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut computed: Vec<ValueId> = Vec::new();
+    for eqn in graph.eqns() {
+        let operands: Vec<ValueId> = eqn
+            .inputs
+            .iter()
+            .filter_map(|operand| match operand {
+                Atom::Value(id) => Some(*id),
+                Atom::Lit(_) => None,
+            })
+            .chain([eqn.out])
+            .filter(|&id| graph.aval(id).dtype == DType::F32)
+            .collect();
+        seen.extend(&operands);
+        if !moves(graph, eqn) {
+            computed.extend(operands);
+        } else if graph.aval(eqn.out).dtype == DType::F32 {
+            for operand in operands {
+                linked.entry(operand).or_default().push(eqn.out);
+                linked.entry(eqn.out).or_default().push(operand);
+            }
+        }
+    }
+    // What a computation touches takes its whole group with it.
+    let mut touched: HashSet<ValueId> = HashSet::new();
+    while let Some(value) = computed.pop() {
+        if touched.insert(value) {
+            computed.extend(linked.get(&value).into_iter().flatten());
+        }
+    }
+    seen.retain(|value| !touched.contains(value));
+    seen
+}
+
 /// The graph transform that makes the narrowing of F32 values to the device's arithmetic width explicit
-/// (POOT-1178, POOT-1215). Every F32 value the graph computes becomes an F16 one, each F32 value the region
-/// reads from outside (a weight, a slot, carried state) is converted once by a `Cast` placed before its first
-/// reader, and each narrowed value the graph publishes (the result, a witness, an export, a carried-state
-/// next value) is converted back by a `Cast` and published as the F32 value it was. Nothing in between is
-/// converted: the contract bounds the region's error as a whole, so an interior reduction runs in the
-/// device's width once. The casts are ordinary equations, so [`implied_numerics`] sees the narrowing a
-/// program carries.
+/// (POOT-1178, POOT-1215). Every F32 value the graph computes, or computes on, becomes an F16 one; each F32
+/// value such an equation reads from outside (a weight, a slot, carried state) is converted once by a `Cast`
+/// placed before its first reader, and each narrowed value the graph publishes (the result, a witness, an
+/// export, a carried-state next value) is converted back by a `Cast` and published as the F32 value it was.
+/// Nothing in between is converted: the contract bounds the region's error as a whole, so an interior
+/// reduction runs in the device's width once. The casts are ordinary equations, so [`implied_numerics`] sees
+/// the narrowing a program carries.
+///
+/// A value the program only moves ([`moved_values`]: the rows a handoff gathers and writes) is not narrowed. It
+/// keeps its declared dtype and every bit of what it was read from: [`plan_vpu_region`] carries it through the
+/// device as words.
 ///
 /// A graph for a target with no contract is returned as it is: its F32 arithmetic is refused by the planner.
 ///
@@ -513,12 +638,13 @@ pub(crate) fn narrow_to_device_precision(
     let narrower = match arithmetic(caps.target) {
         VpuArithmetic::F16 => DType::F16,
     };
-    // The F32 values the region computes. An F32 `Iota` is not one: its range is its dtype's, so it is
-    // read through an entry conversion like a value from outside.
+    let moved = moved_values(graph);
+    // The F32 values the region narrows. An F32 `Iota` is not one: its range is its dtype's, so a reader that
+    // computes on it takes it through an entry conversion like a value from outside.
     let narrowed: HashSet<ValueId> = graph
         .eqns()
         .iter()
-        .filter(|eqn| graph.aval(eqn.out).dtype == DType::F32)
+        .filter(|eqn| graph.aval(eqn.out).dtype == DType::F32 && !moved.contains(&eqn.out))
         .filter(|eqn| !matches!(eqn.op, OpKind::Iota { .. }))
         .map(|eqn| eqn.out)
         .collect();
@@ -537,11 +663,13 @@ pub(crate) fn narrow_to_device_precision(
     let mut exits: HashMap<ValueId, ValueId> = HashMap::new();
     for eqn in graph.eqns() {
         let mut eqn = eqn.clone();
+        // A move of moved values reads its operands as they are.
+        let converts_operands = !moved.contains(&eqn.out);
         for operand in &mut eqn.inputs {
             let Atom::Value(id) = operand else {
                 continue;
             };
-            if !is_f32(*id) || narrowed.contains(id) {
+            if !converts_operands || !is_f32(*id) || narrowed.contains(id) {
                 continue;
             }
             let entry = *entries.entry(*id).or_insert_with(|| {
@@ -1426,30 +1554,22 @@ mod tests {
         );
     }
 
-    /// POOT-1275: a handoff copies rows exactly or not at all. Under its narrowing contract an Intel NPU rounds
-    /// every f32 value it computes to f16, a gathered row included, so a handoff that reads an f32 home there is
-    /// refused naming the device. With no contract recorded the NPU moves the f32 rows as they are, and the same
-    /// handoff compiles.
-    /// Mutation: drop the `InexactStage` check in `compile_handoff`; the narrowing NPU returns a program.
+    /// POOT-1694: a handoff only moves rows, so an Intel NPU narrows none of it. Under its narrowing contract the
+    /// f32 homes hand off both ways: the NPU's stage compiles bit exact, its region holds no conversion, and no
+    /// argument of it is under the contract's range. (The decode step that writes these states computes on them,
+    /// and is narrowed as any arithmetic is.)
+    /// Mutation: make `moved_values` return the empty set; the handoff out of the NPU is refused as
+    /// `InexactStage`. Mutation: remove the `ScatterUpdate` arm of `opset_op`; the handoff into the NPU is
+    /// refused as `VpuOpset`.
     #[test]
-    fn a_handoff_an_intel_npu_would_round_is_refused() {
-        use poot_graph_ir::analysis::NumericsProperty;
-        use poot_graph_ir::{Outputs, StateRole};
-        use poot_graph_plan::handoff::{HandoffCapacity, HandoffError, compile_handoff};
+    fn a_handoff_out_of_and_into_a_narrowing_intel_npu_converts_nothing() {
+        use poot_graph_ir::analysis::Tier2Class;
+        use poot_graph_plan::handoff::{HandoffCapacity, compile_handoff};
         use poot_graph_plan::multi_device::{DeviceId, plan_residency};
-        use poot_graph_plan::staged::{StagedCompileError, TargetSet};
+        use poot_graph_plan::staged::TargetSet;
         use poot_target::{Backend, DeviceCaps, MemoryDomain, MemoryTopology, ShareMechanisms};
 
-        let b = Builder::for_tests();
-        let carried = b
-            .state_input("mix", f(DType::F32, &[4, 8]), StateRole::Recurrent)
-            .unwrap();
-        let drive = b.constant("drive", f(DType::F32, &[4, 8])).unwrap();
-        let next = b.binary(ElementwiseBinOp::Add, carried, drive).unwrap();
-        let graph = b
-            .finish(Outputs::new(next).with_state(&[(carried, next)]))
-            .unwrap();
-
+        let graph = f32_state_step();
         let memory = MemoryTopology {
             domain: MemoryDomain::Host,
             share: ShareMechanisms {
@@ -1466,47 +1586,322 @@ mod tests {
                 ..DeviceCaps::ptx_default()
             },
         };
+        let caps = VpuCaps {
+            memory_budget_bytes: Queried::Known(1 << 30),
+            ..narrowing_caps()
+        };
+        let target = Target::Npu(NpuTarget::Vpu {
+            target: VpuTargetId::Npu4,
+            caps,
+        });
+        let (npu, other) = (DeviceId(0), DeviceId(1));
+        let targets = TargetSet::new(vec![(npu, target, memory), (other, gpu, memory)]).unwrap();
         let options = CompileOptions {
             npu: Some(npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)
         };
-        let (npu, other) = (DeviceId(0), DeviceId(1));
-        let handoff = |caps: VpuCaps| {
-            let target = Target::Npu(NpuTarget::Vpu {
-                target: VpuTargetId::Npu4,
-                caps: VpuCaps {
-                    memory_budget_bytes: Queried::Known(1 << 30),
-                    ..caps
-                },
-            });
-            let targets =
-                TargetSet::new(vec![(npu, target, memory), (other, gpu, memory)]).unwrap();
-            let plan = plan_residency(&graph, &targets, &[npu, other], &options)
-                .expect("each device homes the state");
-            // The narrowing casts around a carried state and leaves its stored dtype alone.
-            let home = plan.home_on("mix", npu).expect("a home on the NPU");
-            assert_eq!(home.stored.aval.dtype, DType::F32);
-            let capacity = HandoffCapacity {
-                rows: std::num::NonZeroUsize::MIN,
-                pool_slots: None,
-            };
-            compile_handoff(&plan, npu, other, capacity, &targets, &options)
+        let plan = plan_residency(&graph, &targets, &[npu, other], &options)
+            .expect("each device homes the states");
+        for state in ["mix", "kv.k"] {
+            let home = plan.home_on(state, npu).expect("a home on the NPU");
+            assert_eq!(home.stored.aval.dtype, DType::F32, "{state}");
+        }
+        let capacity = HandoffCapacity {
+            rows: std::num::NonZeroUsize::new(3).unwrap(),
+            pool_slots: None,
         };
+        for (from, to, stage) in [(npu, other, 0), (other, npu, 1)] {
+            let program = compile_handoff(&plan, from, to, capacity, &targets, &options)
+                .unwrap_or_else(|error| panic!("{from:?} to {to:?}: {error}"));
+            let (_, device, compiled) = program.stages().nth(stage).unwrap();
+            assert_eq!(device, npu);
+            assert_eq!(compiled.numerics_class(), Tier2Class::BitExact);
+            let region =
+                super::plan_vpu_region(compiled.graph(), &compiled.regions()[0], &caps).unwrap();
+            let converts: Vec<_> = region
+                .nodes
+                .iter()
+                .filter(|node| node.op == VpuOp::Convert)
+                .collect();
+            assert!(converts.is_empty(), "{from:?} to {to:?}: {converts:?}");
+            // No tensor of the graph is FP32: every f32 argument is taken as its words.
+            let ir = emit_vpu(&region).unwrap();
+            assert!(!ir.xml.contains("FP32"), "{from:?} to {to:?}: {}", ir.xml);
+            let artifact = artifact_of(compiled);
+            let f32_arguments: Vec<_> = artifact
+                .inputs()
+                .iter()
+                .chain(artifact.outputs())
+                .filter(|binding| binding.storage() == poot_target::BufferStorage::f32())
+                .collect();
+            assert!(!f32_arguments.is_empty());
+            assert!(
+                f32_arguments.iter().all(|binding| binding.carries_words()),
+                "{from:?} to {to:?}: {f32_arguments:?}"
+            );
+        }
+    }
 
-        handoff(caps()).expect("with no contract the NPU moves the f32 rows as they are");
-        let error = handoff(narrowing_caps()).map(|_| ()).unwrap_err();
-        let StagedCompileError::Handoff(error) = error else {
-            panic!("expected a handoff refusal, got {error}");
+    /// One step over two f32 states of four sequences: a recurrent matrix that adds a weight, and a KV cache of
+    /// eight positions whose first is written with a weight's rows.
+    fn f32_state_step() -> Graph {
+        use poot_graph_ir::{Outputs, StateRole};
+        let b = Builder::for_tests();
+        let mix = b
+            .state_input("mix", f(DType::F32, &[4, 8]), StateRole::Recurrent)
+            .unwrap();
+        let drive = b.constant("drive", f(DType::F32, &[4, 8])).unwrap();
+        let next = b.binary(ElementwiseBinOp::Add, mix, drive).unwrap();
+        let cache = b
+            .state_input(
+                "kv.k",
+                f(DType::F32, &[4, 2, 8, 4]),
+                StateRole::Positional { axis: 2 },
+            )
+            .unwrap();
+        let row = b.constant("row", f(DType::F32, &[4, 2, 1, 4])).unwrap();
+        let written = b.dynamic_update_slice(cache, row, 0, 2).unwrap();
+        b.finish(Outputs::new(next).with_state(&[(mix, next), (cache, written)]))
+            .unwrap()
+    }
+
+    /// The artifact the NPU's region loader builds for `program`, without a device.
+    fn artifact_of(program: &poot_graph_plan::Program) -> poot_npu_artifacts::VpuGraphArtifact {
+        use poot_executor::RegionLoader;
+        let compiled = crate::region_loader::VpuRegionLoader::new(VpuTargetId::Npu4)
+            .compile_region(program, &program.regions()[0], std::num::NonZeroU64::MAX)
+            .expect("the region loads");
+        let poot_codegen::KernelCode::Vpu(artifact) = compiled.kernel.code() else {
+            panic!("an Intel NPU region is a graph");
         };
+        artifact.clone()
+    }
+
+    /// The equations of `graph` after the narrowing, each as its op and the dtype it produces.
+    fn narrowed_eqns(graph: &Graph) -> Vec<(OpKind, DType)> {
+        let narrowed = narrow_to_device_precision(graph, &narrowing_caps()).unwrap();
+        narrowed
+            .eqns()
+            .iter()
+            .map(|eqn| (eqn.op.clone(), narrowed.aval(eqn.out).dtype))
+            .collect()
+    }
+
+    /// A value the program only moves keeps its dtype, and nothing converts it: here f32 rows gathered from an
+    /// f32 table and transposed into the result. The vendor compiler would round an FP32 tensor, so the region
+    /// holds those values, the table argument included, as I32 words.
+    /// Mutation: make `moved_values` return the empty set; the chain gains its casts. Mutation: leave the elem
+    /// overrides out of `plan_vpu_region`; the region declares the table and the rows FP32.
+    #[test]
+    fn a_value_the_graph_only_moves_is_not_narrowed() {
+        let gathered = graph_of(|b| {
+            let table = b.constant("table", f(DType::F32, &[6, 4])).unwrap();
+            let ids = b.constant("ids", f(DType::I32, &[2])).unwrap();
+            let rows = b.gather(table, 0, ids).unwrap();
+            b.transpose(rows, vec![1, 0]).unwrap()
+        });
+        assert_eq!(
+            narrowed_eqns(&gathered),
+            [
+                (OpKind::Gather { axis: 0 }, DType::F32),
+                (OpKind::Transpose { perm: vec![1, 0] }, DType::F32),
+            ]
+        );
+        let region = narrowed_region(&gathered, &narrowing_caps()).unwrap();
+        assert_eq!(
+            region
+                .inputs
+                .iter()
+                .map(|i| i.tensor.elem)
+                .collect::<Vec<_>>(),
+            [VpuElem::I32, VpuElem::I32]
+        );
         assert!(
-            matches!(
-                *error,
-                HandoffError::InexactStage {
-                    device,
-                    produced: NumericsProperty::Narrowing,
-                } if device == npu
-            ),
-            "{error:?}"
+            region
+                .nodes
+                .iter()
+                .all(|node| node.out.elem == VpuElem::I32),
+            "{region:?}"
+        );
+    }
+
+    /// What the program computes on is narrowed as before, however it is moved: a move that arithmetic reads
+    /// (here also a published carried value), another move of a value arithmetic reads, a move of a computed
+    /// value, a row write whose update is computed, and a move of a widened f16 value (a conversion is a
+    /// computation). Each is converted on entry and computes in f16.
+    /// Mutation: in `moved_values`, drop the loop that spreads `touched` along `linked` (take only the values
+    /// the computing equations name); the second move of `s` stays f32 over an operand read as f32 words.
+    #[test]
+    fn a_value_the_graph_computes_on_is_narrowed_however_it_is_moved() {
+        use poot_graph_ir::{Outputs, StateRole};
+        let transposed = OpKind::Transpose { perm: vec![1, 0] };
+        let add = OpKind::Binary(ElementwiseBinOp::Add);
+        let to = |to| OpKind::Cast { to };
+
+        // `moved` is published as it is moved, and the add computes on it.
+        let b = Builder::for_tests();
+        let carried = b
+            .state_input("s", f(DType::F32, &[2, 2]), StateRole::Recurrent)
+            .unwrap();
+        let moved = b.transpose(carried, vec![1, 0]).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, moved, moved).unwrap();
+        let shared = b
+            .finish(Outputs::new(sum).with_state(&[(carried, moved)]))
+            .unwrap();
+        assert_eq!(
+            narrowed_eqns(&shared),
+            [
+                (to(DType::F16), DType::F16),
+                (transposed.clone(), DType::F16),
+                (to(DType::F32), DType::F32),
+                (add.clone(), DType::F16),
+                (to(DType::F32), DType::F32),
+            ]
+        );
+
+        // The add computes on `s`, so the transpose of `s` the program only publishes is narrowed with it.
+        let b = Builder::for_tests();
+        let carried = b
+            .state_input("s", f(DType::F32, &[2, 2]), StateRole::Recurrent)
+            .unwrap();
+        let moved = b.transpose(carried, vec![1, 0]).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, carried, carried).unwrap();
+        let apart = b
+            .finish(Outputs::new(sum).with_state(&[(carried, moved)]))
+            .unwrap();
+        assert_eq!(
+            narrowed_eqns(&apart),
+            [
+                (to(DType::F16), DType::F16),
+                (transposed.clone(), DType::F16),
+                (to(DType::F32), DType::F32),
+                (add.clone(), DType::F16),
+                (to(DType::F32), DType::F32),
+            ]
+        );
+
+        // A widening is a conversion, so what moves a widened value computes it.
+        let widened = graph_of(|b| {
+            let table = b.constant("table", f(DType::F16, &[2, 2])).unwrap();
+            let wide = b.cast(table, DType::F32).unwrap();
+            b.transpose(wide, vec![1, 0]).unwrap()
+        });
+        assert_eq!(
+            narrowed_eqns(&widened),
+            [
+                (to(DType::F16), DType::F16),
+                (transposed.clone(), DType::F16),
+                (to(DType::F32), DType::F32),
+            ]
+        );
+
+        // The move of a computed value is a computed value.
+        let computed = graph_of(|b| {
+            let x = b.constant("x", f(DType::F32, &[2, 2])).unwrap();
+            let sum = b.binary(ElementwiseBinOp::Add, x, x).unwrap();
+            b.transpose(sum, vec![1, 0]).unwrap()
+        });
+        assert_eq!(
+            narrowed_eqns(&computed),
+            [
+                (to(DType::F16), DType::F16),
+                (add, DType::F16),
+                (transposed, DType::F16),
+                (to(DType::F32), DType::F32),
+            ]
+        );
+
+        // A write of computed rows into a stored f32 tensor computes the whole tensor in f16.
+        let written = graph_of(|b| {
+            let cache = b.constant("cache", f(DType::F32, &[4, 2])).unwrap();
+            let row = b.constant("row", f(DType::F32, &[1, 2])).unwrap();
+            let row = b.binary(ElementwiseBinOp::Add, row, row).unwrap();
+            b.dynamic_update_slice(cache, row, 1, 0).unwrap()
+        });
+        let eqns = narrowed_eqns(&written);
+        assert_eq!(
+            eqns.iter()
+                .filter(|(op, _)| matches!(op, OpKind::DynamicUpdateSlice { .. }))
+                .map(|(_, dtype)| *dtype)
+                .collect::<Vec<_>>(),
+            [DType::F16],
+            "{eqns:?}"
+        );
+    }
+
+    /// With no contract nothing narrows a move the program also computes on, and the device cannot carry it: an
+    /// FP32 tensor of the graph is rounded by the vendor compiler, and words cannot be converted. It is refused
+    /// naming the missing contract, where the same move alone lowers as words.
+    /// Mutation: drop the `moves` refusal in `plan_vpu_region`; the transpose lowers as an FP32 tensor.
+    #[test]
+    fn without_a_contract_a_move_the_program_computes_on_is_refused() {
+        use poot_graph_ir::{Outputs, StateRole};
+        let step = |converted: bool| {
+            let b = Builder::for_tests();
+            let carried = b
+                .state_input("s", f(DType::F32, &[2, 2]), StateRole::Recurrent)
+                .unwrap();
+            let moved = b.transpose(carried, vec![1, 0]).unwrap();
+            let result = if converted {
+                b.cast(moved, DType::F16).unwrap()
+            } else {
+                moved
+            };
+            b.finish(Outputs::new(result).with_state(&[(carried, moved)]))
+                .unwrap()
+        };
+        let alone = plan_vpu_region(&step(false), &caps()).expect("a move alone lowers");
+        assert_eq!(alone.nodes[0].out.elem, VpuElem::I32);
+        let mixed = step(true);
+        let refused = refusal(plan_vpu_region(&mixed, &caps()));
+        assert_eq!(
+            (refused.eqn, refused.missing),
+            (
+                mixed.eqns()[0].out,
+                Capability::NarrowingContract { dtype: DType::F32 }
+            )
+        );
+    }
+
+    /// A row write lowers to one node. Its slot map must be declared inside `[-1, rows)`: the graph checks no
+    /// index. A write that would round its update on the store is not a movement, and is refused.
+    /// Mutation: leave `declared_slots` out of the `Write` arm of `lower_eqn`; the undeclared and the too-wide
+    /// maps lower. Mutation: leave the dtype comparison out of that arm; the f32 update into f16 rows lowers.
+    #[test]
+    fn a_row_write_needs_a_declared_slot_map_and_an_update_of_its_own_dtype() {
+        let write = |base: DType, update: DType, declared: Option<usize>| {
+            let g = graph_of(|b| {
+                let pool = b.constant("pool", f(base, &[4, 2])).unwrap();
+                let rows = b.constant("rows", f(update, &[3, 2])).unwrap();
+                let slots = match declared {
+                    Some(pool_slots) => b.write_map("w", 3, pool_slots).unwrap(),
+                    None => b
+                        .slot_named(Slot::Activation, "w", f(DType::I32, &[3]))
+                        .unwrap(),
+                };
+                b.scatter_update(pool, rows, slots).unwrap()
+            });
+            plan_vpu_region(&g, &caps())
+        };
+        let region = write(DType::F32, DType::F32, Some(4)).expect("a declared map lowers");
+        assert_eq!(
+            region
+                .nodes
+                .iter()
+                .map(|n| n.op.clone())
+                .collect::<Vec<_>>(),
+            [VpuOp::ScatterUpdate]
+        );
+        for undeclared in [None, Some(5)] {
+            assert_eq!(
+                refusal(write(DType::F16, DType::F16, undeclared)).missing,
+                Capability::ScatterSlotRange { pool_slots: 4 },
+                "{undeclared:?}"
+            );
+        }
+        assert_eq!(
+            refusal(write(DType::F16, DType::F32, Some(4))).missing,
+            Capability::DtypeLowering
         );
     }
 

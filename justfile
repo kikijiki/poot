@@ -229,7 +229,7 @@ dead-pub:
 
 # the AIE link driver's recipe refusals (POOT-1118); stdlib only, so it needs no NPU toolchain
 aie-link-driver:
-    python3 scripts/poot-aie-link.py --self-test
+    python3 crates/poot-npu/aie-link/poot-aie-link.py --self-test
 
 # Build and lint poot-npu with its `xdna` feature (XRT shim, device, device rows) against the current workspace APIs.
 # The default build compiles the crate to its documentation only, so without this recipe the device code can rot

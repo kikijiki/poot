@@ -15,13 +15,11 @@ use poot_graph_plan::{
     AieAbiRefusal, Capability, Dispatch, KernelChoice, NpuTarget, Plan, Program, Region, Sink,
     Source, Target, value_ids,
 };
-use poot_kernelgen::{self as kg, ContractionTiling};
+use poot_kernelgen::{self as kg, AieMultiply, ContractionTiling, FragmentOperand};
 use poot_npu_artifacts::{
     AieAbiMismatch, AieArtifactError, AieBinding, AieLimitRefusal, AieLinkedArtifact, AieShapeAbi,
 };
-use poot_target::{
-    AieCaps, AieElement, AieTargetId, ArgAccess, BufferStorage, ElementKind, Queried,
-};
+use poot_target::{AieCaps, AieElement, AieTargetId, ArgAccess, ElementKind, Queried};
 
 fn within<T: Into<u64> + Copy>(
     limit: Queried<T>,
@@ -100,8 +98,10 @@ pub(crate) fn validate_region_recipe(
 }
 
 /// One shim transfer against the shim DMA's bounds, on the loops the link driver passes to `aiecc`
-/// ([`DmaWindow::loops`]). No transfer has more of them than were measured. Past that, nothing bounds a transfer
-/// that is one run of consecutive elements. In any other,
+/// ([`DmaWindow::loops`]). No transfer has more of them than were measured, and the outermost of four runs no
+/// more times than the shim repeats the three inside it: past that a transfer can deliver wrong elements
+/// without a fault, so it is bounded even for one run of consecutive elements. Past that, nothing bounds a
+/// transfer that is one run of consecutive elements. In any other,
 /// every loop inside the outermost one is bounded (the DMA descriptor holds its length in a field of its own;
 /// the outermost loop's follows from the transfer's length), a single strided loop is held to the same bound,
 /// and so is every stride. That holds even for two inner loops that continue one another: `aiecc` is handed
@@ -116,6 +116,14 @@ fn validate_shim_transfer(window: DmaWindow, caps: &AieCaps) -> Result<(), AieLi
         "shim transfer loops",
         loops.len() as u64,
     )?;
+    // `loops` is innermost first, so the fourth is the outermost.
+    if let [_, _, _, (repeats, _)] = loops.as_slice() {
+        within(
+            caps.region.shim_four_loop_repeats,
+            "shim four-loop repeats",
+            *repeats,
+        )?;
+    }
     if window.is_one_run() {
         return Ok(());
     }
@@ -232,66 +240,130 @@ fn note_dims<'a>(
     Ok(())
 }
 
-/// The element counts of a contraction's operands and result, as its tiles' FIFOs and host windows move them
-/// (every count divides a binding's element count, which building the shape ABI checks against `u64`).
+/// The elements `A`, `B` and the result of a contraction that multiplies with `multiply` are bound in.
+fn contraction_elements(multiply: AieMultiply) -> [AieElement; 3] {
+    let bound = |operand| match operand {
+        FragmentOperand::F32 => AieElement::F32,
+        FragmentOperand::Bf16 => AieElement::Bf16,
+    };
+    match multiply {
+        AieMultiply::ScalarF32 => [AieElement::F32; 3],
+        AieMultiply::Bf16Fragments { a, b } => [bound(a), bound(b), AieElement::F32],
+    }
+}
+
+/// The window of host `A` and the window of tile `tile`'s columns of host `B`, each moving `steps` runs of `K`
+/// in the order the tile program reads a run.
+///
+/// The scalar program reads row-major runs: `A`'s is `[m, run_k]` and `B`'s `[run_k, tile_n]`. The matrix
+/// unit's reads its fragments' blocks ([`kg::FragmentBlocks`]), which the shim's address generator lays out:
+/// `A` one block of 8 of `K` after the other, each every row's 8 columns, so a `4 x 8` fragment is 32
+/// consecutive elements; `B` run by run, each run one block of 8 columns after the other, each the run's rows of
+/// those columns, so an `8 x 8` fragment is 64 consecutive elements. `A`'s blocks of `K` run on across the runs,
+/// so one loop spans them all and `A` takes three loops; `B` takes four where a tile has several column blocks
+/// and several runs, and its outermost is then the runs, which the shim bounds
+/// (`RegionLimits::shim_four_loop_repeats`).
+fn operand_windows(
+    tiling: ContractionTiling,
+    multiply: AieMultiply,
+    tile: usize,
+) -> [DmaWindow; 2] {
+    let [m, k, n, run_k, tile_n, steps] = [
+        tiling.m(),
+        tiling.k(),
+        tiling.n(),
+        tiling.run_k(),
+        tiling.tile_n(),
+        tiling.steps(),
+    ]
+    .map(|extent| extent as u64);
+    let b_offset = tile as u64 * tile_n;
+    match multiply {
+        // [steps, M, K'] of [M, K] and [steps, K', N'] of [K, N].
+        AieMultiply::ScalarF32 => [
+            DmaWindow {
+                offset: 0,
+                sizes: [1, steps, m, run_k],
+                strides: [0, run_k, k, 1],
+            },
+            DmaWindow {
+                offset: b_offset,
+                sizes: [1, steps, run_k, tile_n],
+                strides: [0, run_k * n, n, 1],
+            },
+        ],
+        // [K / 8, M, 8] of [M, K] and [steps, N' / 8, K', 8] of [K, N].
+        AieMultiply::Bf16Fragments { .. } => {
+            let [block_n, block_k] = [kg::FRAGMENT.n, kg::FRAGMENT.k].map(u64::from);
+            [
+                DmaWindow {
+                    offset: 0,
+                    sizes: [1, k / block_k, m, block_k],
+                    strides: [0, block_k, k, 1],
+                },
+                DmaWindow {
+                    offset: b_offset,
+                    sizes: [steps, tile_n / block_n, run_k, block_n],
+                    strides: [run_k * n, block_n, n, 1],
+                },
+            ]
+        }
+    }
+}
+
+/// The tiles and FIFOs of a contraction under `tiling` that multiplies with `multiply`, whose host bindings
+/// `hosts` names for `A`, `B` and `C` (every element count divides a binding's element count, which building
+/// the shape ABI checks against `u64`).
 ///
 /// # Errors
 ///
 /// [`AieAbiMismatch::RunCount`] for more runs than a FIFO moves buffers.
 fn contraction_fifos(
     tiling: ContractionTiling,
+    multiply: AieMultiply,
     [a, b, c]: [usize; 3],
 ) -> Result<(Vec<AieTile>, Vec<AieFifo>), AieAbiMismatch> {
-    let [m, k, n, run_k, tile_n] = [
-        tiling.m(),
-        tiling.k(),
-        tiling.n(),
-        tiling.run_k(),
-        tiling.tile_n(),
-    ]
-    .map(|extent| extent as u64);
+    let [m, n, run_k, tile_n] =
+        [tiling.m(), tiling.n(), tiling.run_k(), tiling.tile_n()].map(|extent| extent as u64);
     let tiles = tiling.tiles();
     let steps = u32::try_from(tiling.steps()).map_err(|_| AieAbiMismatch::RunCount {
         steps: tiling.steps() as u64,
     })?;
-    let fifo = |producer, consumers, elements, per_run| AieFifo {
+    let [a_element, b_element, c_element] = contraction_elements(multiply);
+    let fifo = |producer, consumers, elements, per_run, element| AieFifo {
         producer,
         consumers,
         depth: AieLinkRecipe::FIFO_DEPTH,
         elements,
         per_run,
-        element: AieElement::F32,
+        element,
     };
-    // FIFO 0 is `A`, broadcast to every tile one run of `K` at a time: [steps, M, K'] of [M, K].
+    // FIFO 0 is `A`, broadcast to every tile one run of `K` at a time.
+    let [a_window, _] = operand_windows(tiling, multiply, 0);
     let mut fifos = vec![fifo(
         FifoEnd::Host {
             binding: a,
-            window: DmaWindow {
-                offset: 0,
-                sizes: [1, u64::from(steps), m, run_k],
-                strides: [0, run_k, k, 1],
-            },
+            window: a_window,
         },
         (0..tiles)
             .map(|tile| FifoEnd::Tile { tile, port: 0 })
             .collect(),
         m * run_k,
         steps,
+        a_element,
     )];
-    // FIFOs 1..=T are each tile's columns of `B`: [steps, K', N'] of [K, N].
+    // FIFOs 1..=T are each tile's columns of `B`, one run of `K` at a time.
     for tile in 0..tiles {
+        let [_, b_window] = operand_windows(tiling, multiply, tile);
         fifos.push(fifo(
             FifoEnd::Host {
                 binding: b,
-                window: DmaWindow {
-                    offset: tile as u64 * tile_n,
-                    sizes: [1, u64::from(steps), run_k, tile_n],
-                    strides: [0, run_k * n, n, 1],
-                },
+                window: b_window,
             },
             vec![FifoEnd::Tile { tile, port: 1 }],
             run_k * tile_n,
             steps,
+            b_element,
         ));
     }
     // FIFOs T+1..=2T are each tile's output columns, held for every run and drained once: [M, N'] of [M, N].
@@ -308,6 +380,7 @@ fn contraction_fifos(
             }],
             m * tile_n,
             1,
+            c_element,
         ));
     }
     let placed = (0..tiles)
@@ -319,9 +392,12 @@ fn contraction_fifos(
     Ok((placed, fifos))
 }
 
-/// The shape ABI of a contraction `[m, k] x [k, n]` whose operands are two values: `A`, `B`, then the result. The
-/// host side a tiling is chosen against.
-fn contraction_abi(tiling: ContractionTiling) -> Result<AieShapeAbi, AieAbiRefusal> {
+/// The shape ABI of a contraction `[m, k] x [k, n]` that multiplies with `multiply`, whose operands are two
+/// values: `A`, `B`, then the result. The host side a tiling is chosen against.
+fn contraction_abi(
+    tiling: ContractionTiling,
+    multiply: AieMultiply,
+) -> Result<AieShapeAbi, AieAbiRefusal> {
     let [m, k, n] = [tiling.m(), tiling.k(), tiling.n()].map(|extent| extent as u64);
     let bindings = [
         (ArgAccess::Read, [m, k]),
@@ -329,11 +405,12 @@ fn contraction_abi(tiling: ContractionTiling) -> Result<AieShapeAbi, AieAbiRefus
         (ArgAccess::Write, [m, n]),
     ]
     .into_iter()
+    .zip(contraction_elements(multiply))
     .enumerate()
-    .map(|(index, (access, dims))| {
+    .map(|(index, ((access, dims), element))| {
         AieBinding::new(
             index,
-            BufferStorage::f32(),
+            element.storage(),
             access,
             &dims,
             dims[0].saturating_mul(dims[1]),
@@ -343,14 +420,16 @@ fn contraction_abi(tiling: ContractionTiling) -> Result<AieShapeAbi, AieAbiRefus
     Ok(AieShapeAbi::new(bindings)?)
 }
 
-/// The link recipe of `tiling` over the host side `abi`, whose bindings `hosts` names for `A`, `B` and `C`.
+/// The link recipe of `tiling`, multiplying with `multiply`, over the host side `abi`, whose bindings `hosts`
+/// names for `A`, `B` and `C`.
 fn contraction_recipe(
     tiling: ContractionTiling,
+    multiply: AieMultiply,
     abi: AieShapeAbi,
     hosts: [usize; 3],
     target: AieTargetId,
 ) -> Result<AieLinkRecipe, AieAbiRefusal> {
-    let (tiles, fifos) = contraction_fifos(tiling, hosts)?;
+    let (tiles, fifos) = contraction_fifos(tiling, multiply, hosts)?;
     Ok(AieLinkRecipe::new(target, abi, tiles, fifos)?)
 }
 
@@ -379,16 +458,19 @@ fn core_work(tiling: ContractionTiling) -> u64 {
         .saturating_mul(k.saturating_add(steps.saturating_mul(2)))
 }
 
-/// The tiling of the contraction `[m, k] x [k, n]` for `caps`: the fewest tiles, and among those the fewest
-/// runs of `k` (the largest run), whose link recipe fits and whose tiles each do no more work than one run may
-/// take. "Fits" is [`validate_region_recipe`] on the recipe the tiling would be linked with, the one
-/// definition packaging and the loader use; its tile-memory bound is asked first, of the FIFOs alone. The work bound is applied here alone: only a contraction streamed
-/// in runs grows past it, every other tile program being no larger than the tile memory that holds its
-/// operands. All of it is decided before anything is generated or linked: a shape no tiling fits is
-/// [`Capability::AieSchedule`]; one whose fitting tilings all run too long is [`Capability::AieLimit`] with
-/// the least work among them; and an unmeasured limit is named.
+/// The tiling of the contraction `[m, k] x [k, n]`, multiplying with `multiply`, for `caps`: the fewest
+/// tiles, and among those the fewest runs of `k` (the largest run), whose link recipe fits and whose tiles each
+/// do no more work than one run may take. A matrix-unit tiling also cuts into whole fragments. "Fits" is
+/// [`validate_region_recipe`] on the recipe the tiling would be linked with, the one definition packaging and
+/// the loader use; its tile-memory bound is asked first, of the FIFOs alone. The work bound is applied here
+/// alone: only a contraction streamed in runs grows past it, every other tile program being no larger than the
+/// tile memory that holds its operands. The bound is measured on the scalar core, which takes longer for each
+/// multiply-add than the matrix unit does. All of it is decided before anything is generated or linked: a shape
+/// no tiling fits is [`Capability::AieSchedule`]; one whose fitting tilings all run too long is
+/// [`Capability::AieLimit`] with the least work among them; and an unmeasured limit is named.
 pub(crate) fn choose_tiling(
     [m, k, n]: [usize; 3],
+    multiply: AieMultiply,
     target: AieTargetId,
     caps: &AieCaps,
 ) -> Result<ContractionTiling, Capability> {
@@ -409,9 +491,16 @@ pub(crate) fn choose_tiling(
             let Some(tiling) = ContractionTiling::new(m, k, n, tiles, steps) else {
                 continue;
             };
+            let whole_fragments = match multiply {
+                AieMultiply::ScalarF32 => true,
+                AieMultiply::Bf16Fragments { .. } => tiling.fragment_blocks().is_some(),
+            };
+            if !whole_fragments {
+                continue;
+            }
             // A fault in a recipe this module built wrong is reported as what it is.
             let fault = |fault| Capability::AieAbi(AieAbiRefusal::Recipe(fault));
-            let (tiles, fifos) = match contraction_fifos(tiling, [0, 1, 2]) {
+            let (tiles, fifos) = match contraction_fifos(tiling, multiply, [0, 1, 2]) {
                 Ok(wiring) => wiring,
                 // A recipe cannot say this many runs, so this tiling does not fit.
                 Err(AieAbiMismatch::RunCount { .. }) => continue,
@@ -427,7 +516,7 @@ pub(crate) fn choose_tiling(
                 }
                 Err(_) => continue,
             }
-            let abi = contraction_abi(tiling).map_err(Capability::AieAbi)?;
+            let abi = contraction_abi(tiling, multiply).map_err(Capability::AieAbi)?;
             let recipe = AieLinkRecipe::new(target, abi, tiles, fifos).map_err(fault)?;
             match validate_region_recipe(&recipe, caps) {
                 Ok(()) => {}
@@ -478,8 +567,9 @@ pub(crate) fn aie_region_recipe(
         out: ValueId,
         reads: Vec<ValueId>,
         bindings: &'a [kg::SerializedBinding],
-        /// The tiling of a contraction that runs on several tiles or in several runs.
-        tiled: Option<ContractionTiling>,
+        /// The tiling and multiply of a contraction that is a region of its own: one that runs on several
+        /// tiles or in several runs, or whose operands the host lays out in the matrix unit's blocks.
+        tiled: Option<(ContractionTiling, AieMultiply)>,
     }
     let members = region
         .members()
@@ -518,10 +608,16 @@ pub(crate) fn aie_region_recipe(
             if !ordered {
                 return Err(AieAbiRefusal::Bindings { eqn: eqn.out });
             }
+            // The matrix unit's operands arrive in its blocks, which only the shim lays out: no equation of
+            // the region could feed them from a core's row-major output.
             let tiled = contraction
                 .as_ref()
-                .map(|contraction| contraction.tiling)
-                .filter(|tiling| tiling.tiles() > 1 || tiling.steps() > 1);
+                .map(|contraction| (contraction.tiling, contraction.multiply))
+                .filter(|&(tiling, multiply)| {
+                    tiling.tiles() > 1
+                        || tiling.steps() > 1
+                        || matches!(multiply, AieMultiply::Bf16Fragments { .. })
+                });
             Ok(Member {
                 out: eqn.out,
                 reads,
@@ -560,7 +656,7 @@ pub(crate) fn aie_region_recipe(
     let abi = AieShapeAbi::new(host)?;
 
     if let Some(tiled) = members.iter().find(|member| member.tiled.is_some()) {
-        let ([member], Some(tiling)) = (members.as_slice(), tiled.tiled) else {
+        let ([member], Some((tiling, multiply))) = (members.as_slice(), tiled.tiled) else {
             return Err(AieAbiRefusal::TiledNotAlone { eqn: tiled.out });
         };
         let host_of = |value: ValueId| region.reads().iter().position(|&read| read == value);
@@ -570,7 +666,7 @@ pub(crate) fn aie_region_recipe(
         let (Some(a), Some(b)) = (host_of(a), host_of(b)) else {
             return Err(AieAbiRefusal::Bindings { eqn: member.out });
         };
-        return contraction_recipe(tiling, abi, [a, b, region.reads().len()], target);
+        return contraction_recipe(tiling, multiply, abi, [a, b, region.reads().len()], target);
     }
 
     // One FIFO per value: the region's reads first, then each equation's output.

@@ -195,6 +195,15 @@ pub enum EmitRefusal {
         /// The element type the dtype reads.
         expected: Ty,
     },
+    /// A `WmmaLoad` of the accumulator on a GPU target.
+    #[error(
+        "WmmaLoad of an accumulator is lowered for the AIE core only: on {target:?} reload an accumulator \
+         from workgroup memory (WmmaLoadLds)"
+    )]
+    AccumulatorLoad {
+        /// The target asked to emit it.
+        target: CodegenTarget,
+    },
     /// An accumulator tile staged in an LDS array that is not f32.
     #[error("an accumulator fragment tile in LDS must be f32, array {array} holds {element:?}")]
     AccumulatorArray {

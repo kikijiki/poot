@@ -47,11 +47,11 @@ pub use attention::{
 pub use block_top_k::{BlockTopKSpec, LANES as BLOCK_TOP_K_LANES};
 pub use error::{BodyResource, BodyStage, KernelGenError};
 pub use request::{
-    AieOp, BodyUse, CastSpec, ContractionSpec, DenseTiledContraction, ErrorBound, ExpertGroupSpec,
-    Fold, FragmentUse, Generated, IndexedContraction, KernelLaunch, KernelRequest,
-    KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction,
-    PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec,
-    SerializedAccess, SerializedBinding, SerializedGenerated, TopKSpec, UnmeasurableLds,
+    AieFragmentContraction, AieOp, BodyUse, CastSpec, ContractionSpec, DenseTiledContraction,
+    ErrorBound, ExpertGroupSpec, Fold, FragmentUse, Generated, IndexedContraction, KernelLaunch,
+    KernelRequest, KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract,
+    PackedContraction, PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec,
+    RowSpec, SerializedAccess, SerializedBinding, SerializedGenerated, TopKSpec, UnmeasurableLds,
     ViewOperand, Workgroup, fold_groups, generate, index_bound, packed_threads,
     serialized_schedule,
 };
@@ -85,7 +85,8 @@ pub use precision::{StagedTerms, activation_bits, dense_value_bits, stored_fragm
 //   tests; this crate's own `tests/`: they build one generator's body directly to compile, run or compare
 //   it, which is the generator under test rather than planning. None is a dispatch path.
 pub use contraction::{
-    AieContractionSchedule, ContractionTiling, aie_contraction_schedule, contraction_contract,
+    AieContractionSchedule, AieMultiply, ContractionTiling, FRAGMENT, FragmentBlocks,
+    FragmentOperand, aie_contraction_schedule, contraction_contract, fragment_contraction_contract,
 };
 pub use data_movement::{
     LaneStorage, MovementOp, MovementRead, MovementSpec, UnitWindow, UpdateIndex, arg_top_k_dt,

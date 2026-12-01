@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 
 use poot_kernel_ir::{FragmentRole, FragmentTy};
 
-use super::{EmitError, Emitter, Local, Place, wmma::MmaOperands};
+use super::{EmitError, Emitter, Local, Place, align_of, wmma::MmaOperands};
 
 /// `vshuffle` mode `T16_4x8`: transposes the sixteen-bit elements of a 4 x 8 tile, so that four adjacent
 /// elements of the result are one column of the tile.
@@ -95,7 +95,7 @@ impl Emitter<'_> {
     }
 
     /// `WmmaLoad`: lane `r * cols + c` of `dst` is element `(r, c)` of the row-major tile whose first element
-    /// `tile` names, its rows `stride` elements apart.
+    /// `tile` names, its rows `stride` elements apart: a bf16 operand tile or an f32 accumulator tile.
     pub(super) fn emit_wmma_load_aie(
         &mut self,
         tile: &Place,
@@ -112,7 +112,11 @@ impl Emitter<'_> {
                 let offset = u64::from(row) * u64::from(stride) + u64::from(col);
                 let pointer = self.aie_tile_element(&element, &first, offset, w);
                 let value = self.fresh();
-                let _ = writeln!(w, "  {value} = load {element}, ptr {pointer}, align 2");
+                let align = align_of(&element);
+                let _ = writeln!(
+                    w,
+                    "  {value} = load {element}, ptr {pointer}, align {align}"
+                );
                 let next = self.fresh();
                 let _ = writeln!(
                     w,

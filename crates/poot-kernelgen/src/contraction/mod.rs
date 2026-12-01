@@ -19,8 +19,10 @@ mod invariant;
 mod probe;
 mod tiled;
 
+pub(crate) use aie::fragment_tile_program;
 pub use aie::{
-    AieContractionSchedule, ContractionTiling, aie_contraction_schedule, contraction_contract,
+    AieContractionSchedule, AieMultiply, ContractionTiling, FRAGMENT, FragmentBlocks,
+    FragmentOperand, aie_contraction_schedule, contraction_contract, fragment_contraction_contract,
 };
 use cost::ContractionCost;
 pub use cost::CostTerms;

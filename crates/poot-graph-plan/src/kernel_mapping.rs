@@ -540,6 +540,7 @@ mod tests {
         fn tile_contraction(
             &self,
             _extents: [usize; 3],
+            _multiply: poot_kernelgen::AieMultiply,
             _target: AieTargetId,
             _caps: &AieCaps,
         ) -> Result<poot_kernelgen::ContractionTiling, Capability> {
@@ -627,6 +628,7 @@ mod tests {
                 host_input_streams: poot_target::Queried::Unknown,
                 host_output_streams: poot_target::Queried::Unknown,
                 shim_transfer_loops: poot_target::Queried::Unknown,
+                shim_four_loop_repeats: poot_target::Queried::Unknown,
                 shim_loop_elements: poot_target::Queried::Unknown,
                 shim_stride_elements: poot_target::Queried::Unknown,
                 core_work_per_run: poot_target::Queried::Unknown,

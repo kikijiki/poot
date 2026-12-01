@@ -598,13 +598,13 @@ impl<'a> Emitter<'a> {
                 Ok(())
             }
             Statement::WmmaLoad {
-                which,
+                role,
                 dtype,
                 shape,
                 tile,
                 stride,
                 dst,
-            } => self.emit_wmma_load(*which, *dtype, *shape, tile, *stride, *dst, w),
+            } => self.emit_wmma_load(*role, *dtype, *shape, tile, *stride, *dst, w),
             Statement::WmmaMma {
                 dtype,
                 shape,

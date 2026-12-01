@@ -16,9 +16,10 @@ use crate::buffer::{HostLease, L0HostBuffer};
 use crate::context::L0Context;
 use crate::error::{L0Error, check};
 use crate::ffi::{
-    CommandListDesc, DeviceGraphProperties2, GraphArgumentProperties, GraphDesc2, GraphProperties2,
-    Handle, ZE_GRAPH_FLAG_DISABLE_CACHING, ZE_GRAPH_FORMAT_NATIVE, ZE_GRAPH_FORMAT_NGRAPH_LITE,
-    ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE, ZE_GRAPH_STAGE_INITIALIZE, ZE_RESULT_NOT_READY,
+    CommandListDesc, DeviceGraphProperties2, GraphArgumentProperties, GraphDesc2, GraphMemoryQuery,
+    GraphProperties2, Handle, ZE_GRAPH_FLAG_DISABLE_CACHING, ZE_GRAPH_FORMAT_NATIVE,
+    ZE_GRAPH_FORMAT_NGRAPH_LITE, ZE_GRAPH_QUERY_MEMORY_DDR, ZE_GRAPH_STAGE_COMMAND_LIST_INITIALIZE,
+    ZE_GRAPH_STAGE_INITIALIZE, ZE_RESULT_NOT_READY,
 };
 
 /// OpenVINO IR: the model XML and the weights its constants point into.
@@ -151,6 +152,41 @@ impl L0Context {
         Ok(GraphDeviceProperties {
             compiler_version: (properties.compiler_major, properties.compiler_minor),
         })
+    }
+
+    /// The total memory the driver allows one process in the DDR this context's allocations come from, in bytes
+    /// (`ze_graph_memory_query_t::total` of `ZE_GRAPH_QUERY_MEMORY_DDR`). It is not what is free: other
+    /// contexts, processes and the OS use the same memory. The Linux NPU driver (1.38.0) states the system's RAM
+    /// here (`sysinfo`'s `totalram`), because the NPU's buffers are pages of system memory. `None` where the
+    /// driver states no figure: it has no memory query, or it answers it without a total (the Linux driver leaves
+    /// the total alone when it cannot read the system's memory).
+    ///
+    /// # Errors
+    ///
+    /// [`L0Error::Driver`] when the query itself fails.
+    pub fn memory_total_bytes(&self) -> Result<Option<u64>, L0Error> {
+        let total = self.memory_query()?.map(|answer| answer.total);
+        Ok(total.filter(|&total| total != 0))
+    }
+
+    /// What this context holds of that DDR, in bytes, as the same query counts it: its host allocations and the
+    /// driver's own buffers for it. `None` where the driver has no memory query. The device row that shows
+    /// [`L0Context::memory_total_bytes`] is about the memory the context allocates from reads it.
+    #[cfg(feature = "test-support")]
+    pub fn memory_allocated_bytes(&self) -> Result<Option<u64>, L0Error> {
+        Ok(self.memory_query()?.map(|answer| answer.allocated))
+    }
+
+    fn memory_query(&self) -> Result<Option<GraphMemoryQuery>, L0Error> {
+        let Some(query) = self.graph_table().query_context_memory else {
+            return Ok(None);
+        };
+        let mut answer = GraphMemoryQuery::default();
+        // SAFETY: the context is live and `answer` is the structure the query writes.
+        check("zeGraphQueryContextMemory", unsafe {
+            query(self.handle(), ZE_GRAPH_QUERY_MEMORY_DDR, &mut answer)
+        })?;
+        Ok(Some(answer))
     }
 
     /// Compile `ir` with the driver's graph compiler under `build_flags` (the compiler's option string) and

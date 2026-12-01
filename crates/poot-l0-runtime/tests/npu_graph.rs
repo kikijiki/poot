@@ -225,6 +225,45 @@ fn a_recording_replays_over_new_inputs_and_refuses_what_is_not_its_own() {
     }
 }
 
+/// The driver's memory query is about the DDR this context's allocations come from: a host allocation shows
+/// in the context's allocated bytes by at least its size, and leaves it when it drops. The total is the system's
+/// RAM, which the host reads as `MemTotal` (the pinned driver's figure, `npu-stack.pin`).
+///
+/// Mutation: query `ZE_GRAPH_QUERY_MEMORY_DRIVER_CACHE` (`0x2`) in place of the DDR one; the allocation does
+/// not show.
+#[test]
+#[ignore = "needs the Intel NPU with its Level Zero driver and graph compiler (the Lunar Lake laptop)"]
+fn the_memory_query_counts_this_contexts_allocations_against_the_systems_ram() {
+    const BYTES: usize = 64 << 20;
+    let context = npu();
+    let allocated = || {
+        context
+            .memory_allocated_bytes()
+            .expect("the query runs")
+            .expect("the driver has the query")
+    };
+    let before = allocated();
+    let buffer = context.alloc_host(BYTES).unwrap();
+    let during = allocated();
+    drop(buffer);
+    let after = allocated();
+    let total = context
+        .memory_total_bytes()
+        .expect("the query runs")
+        .expect("the driver states a total");
+    eprintln!("NPU memory: {total} total; allocated {before}, with {BYTES} more {during}");
+    assert!(
+        during >= before + BYTES as u64,
+        "{before} then {during} of {total}"
+    );
+    assert_eq!(after, before, "{during} of {total}");
+
+    let meminfo = std::fs::read_to_string("/proc/meminfo").expect("a Linux host");
+    let ram = poot_runtime_common::host_memory::meminfo_bytes(&meminfo, "MemTotal")
+        .expect("Linux reports MemTotal");
+    assert_eq!(total, ram);
+}
+
 /// The compiler lists the layers it takes, and a graph it cannot parse fails with its own log naming the layer.
 #[test]
 #[ignore = "needs the Intel NPU with its Level Zero driver and graph compiler (the Lunar Lake laptop)"]

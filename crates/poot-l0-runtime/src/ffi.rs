@@ -252,6 +252,17 @@ impl GraphProperties2 {
     }
 }
 
+/// `ZE_GRAPH_QUERY_MEMORY_DDR`: the memory query about the DDR a context's allocations come from.
+pub(crate) const ZE_GRAPH_QUERY_MEMORY_DDR: u32 = 0x1;
+
+/// `ze_graph_memory_query_t` (`ze_graph_ext.h`), in bytes.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct GraphMemoryQuery {
+    pub total: u64,
+    pub allocated: u64,
+}
+
 /// `ze_graph_argument_properties_t`.
 #[repr(C)]
 pub(crate) struct GraphArgumentProperties {
@@ -312,7 +323,8 @@ pub(crate) struct GraphTable {
         Option<unsafe extern "C" fn(Handle, Handle, *const GraphDesc2, *mut Handle) -> ZeResult>,
     pub query_network_create_2:
         Option<unsafe extern "C" fn(Handle, Handle, *const GraphDesc2, *mut Handle) -> ZeResult>,
-    _query_context_memory: *const c_void,
+    pub query_context_memory:
+        Option<unsafe extern "C" fn(Handle, u32, *mut GraphMemoryQuery) -> ZeResult>,
     pub device_get_graph_properties_2:
         Option<unsafe extern "C" fn(Handle, *mut DeviceGraphProperties2) -> ZeResult>,
     _get_native_binary_2: *const c_void,
@@ -448,6 +460,12 @@ mod tests {
             std::mem::offset_of!(GraphTable, query_network_create_2),
             17 * 8
         );
+        assert_eq!(
+            std::mem::offset_of!(GraphTable, query_context_memory),
+            18 * 8
+        );
+        assert_eq!(size_of::<GraphMemoryQuery>(), 16);
+        assert_eq!(std::mem::offset_of!(GraphMemoryQuery, allocated), 8);
         assert_eq!(std::mem::offset_of!(GraphTable, graph_initialize), 22 * 8);
     }
 

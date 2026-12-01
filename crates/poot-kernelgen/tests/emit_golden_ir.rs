@@ -764,7 +764,7 @@ fn wmma_dtype_tile_mismatch_is_typed_error() {
                 Rvalue::Use(Operand::Const(Constant::Usize(0))),
             ),
             Statement::WmmaLoad {
-                which: poot_kernel_ir::WmmaMat::A,
+                role: poot_kernel_ir::FragmentRole::Matrix(poot_kernel_ir::WmmaMat::A),
                 dtype: WmmaDtype::F16, // the tile is BF16: a deliberate mismatch
                 shape: WmmaShape::M16N16K16,
                 tile: Place {

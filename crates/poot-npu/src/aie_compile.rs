@@ -3,7 +3,8 @@
 //! POOT-1160).
 //!
 //! ```text
-//! Bodies + AieLinkRecipe --check_tile--> Peano (one object per distinct Body) --IRON--> AieLinkedArtifact
+//! Bodies + AieLinkRecipe --check_tile--> Peano (one object per distinct Body) --stack check--> IRON
+//!     --> AieLinkedArtifact
 //! ```
 //!
 //! A region is a set of planned equations that run in one hardware context. Each equation's `Body` is a
@@ -36,7 +37,7 @@
 //! `$POOT_AIE_IRON` names an executable (the compiler does not embed Python):
 //!
 //! ```text
-//! POOT_AIE_IRON --version     first stdout line: the driver and IRON build identity
+//! POOT_AIE_IRON --version     first stdout line: `poot-aie-link <driver revision>; <IRON build identity>`
 //! POOT_AIE_IRON --platforms   the platform names it can link for, one per line
 //! POOT_AIE_IRON link --platform <name> --objects <dir> --recipe <recipe.txt> \
 //!                    --xclbin <out> --insts <out>
@@ -47,7 +48,11 @@
 //! the later steps for a tile of several. Success is exit status 0 with both outputs
 //! written.
 //!
-//! The one implementation is `scripts/poot-aie-link.py` (POOT-1118, POOT-1160): it builds the IRON program
+//! The compiler runs one driver, the one whose source it was built with: a driver whose version line states
+//! another revision, or none, is [`AieCompileError::LinkDriverRevision`] before anything is compiled, linked
+//! or served from the cache (`driver`, POOT-1693).
+//!
+//! The one implementation is `aie-link/poot-aie-link.py` (POOT-1118, POOT-1160): it builds the IRON program
 //! the recipe describes, one worker per tile and one object FIFO per value, and links it with mlir-aie's
 //! `aiecc`. The flake's `npu` devshell (`nix develop .#npu`) exports `POOT_AIE_IRON` as the wrapper of it
 //! and `POOT_AIE_LLC` as the pinned Peano `llc`; anywhere else the variables are unset and the compile is
@@ -70,6 +75,13 @@ use poot_codegen::{
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError, AieLinkedArtifact};
 use poot_target::AieTargetId;
+
+mod driver;
+mod stack;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use driver::revision_built_with;
+pub(crate) use stack::CORE_STACK_BYTES;
+use stack::check_core_stack;
 
 /// What one tile of a region runs: its body, and for a tile of several steps the body of every later step.
 /// The two take the same parameters.
@@ -132,8 +144,9 @@ const CORE_ABI: CoreAbi = CoreAbi {
 };
 /// The instruction stream format the driver emits.
 const INSTRUCTION_FORMAT: &str = "npu-insts-v1";
-/// Revision of what finalization (limits, resource accounting) requires of an artifact.
-const FINALIZATION_POLICY_REVISION: u32 = 1;
+/// Revision of what finalization (limits, resource accounting) requires of an artifact: 2 holds every core
+/// object to its stack ([`stack`]).
+const FINALIZATION_POLICY_REVISION: u32 = 2;
 /// The driver's link flags that change its output.
 const LINK_FLAGS: &str = "peano-no-xchesscc";
 
@@ -173,6 +186,22 @@ pub enum AieCompileError {
         /// Name of the environment variable that should name the tool.
         variable: &'static str,
     },
+    /// The configured IRON link driver is not the one this binary was built with: it can build another program
+    /// than the recipe describes, which the NPU would run without a fault.
+    #[error(
+        "the IRON link driver {driver} is not the one this binary was built with: the binary was built with \
+         driver revision {built_with}, and the driver's version line is `{version_line}`. $POOT_AIE_IRON comes \
+         from the checkout the devshell was entered in: re-enter `nix develop .#npu` in the checkout that built \
+         this binary, or rebuild the binary there"
+    )]
+    LinkDriverRevision {
+        /// The driver `$POOT_AIE_IRON` names.
+        driver: String,
+        /// The revision of the driver this binary was built with.
+        built_with: String,
+        /// The first line of the driver's `--version`, which states the driver's revision.
+        version_line: String,
+    },
     /// The tool runs but does not support `target` (no `aie2p` backend, or no such platform).
     #[error("the {stage} toolchain does not support {target:?}")]
     ToolchainUnsupportedTarget {
@@ -191,11 +220,35 @@ pub enum AieCompileError {
         /// The tool's captured standard error.
         stderr: String,
     },
-    /// The Peano output is not an ELF object defining the kernel symbol.
-    #[error("the core object is not an ELF carrying the symbol `{symbol}`")]
+    /// The Peano output is not an ELF object defining the kernel symbol, with its frame sizes.
+    #[error("the core object is not an ELF carrying the symbol `{symbol}` and its stack sizes")]
     CoreObject {
         /// The symbol the recipe names and the object was expected to define.
         symbol: String,
+    },
+    /// A core object's kernel needs more stack than the core leaves it: its frames and the deepest runtime
+    /// routine it calls. A core past its stack overwrites a FIFO buffer without a fault.
+    #[error(
+        "the core object `{symbol}` needs {frames} bytes of stack and {runtime} more for the runtime routines \
+         it calls, over the {budget} bytes a core leaves its kernel"
+    )]
+    CoreStack {
+        /// The core object's entry symbol.
+        symbol: String,
+        /// The frames of the object's own functions.
+        frames: u64,
+        /// The deepest runtime routine it calls.
+        runtime: u64,
+        /// What a core leaves its kernel.
+        budget: u64,
+    },
+    /// A core object calls a routine whose stack use nobody measured, so its stack cannot be bounded.
+    #[error("the core object `{symbol}` calls `{routine}`, whose stack use is not measured")]
+    CoreRoutine {
+        /// The core object's entry symbol.
+        symbol: String,
+        /// The routine it calls.
+        routine: String,
     },
     /// The IRON driver exited 0 but left one of its two output files unwritten.
     #[error("the IRON driver reported success but wrote no {output}")]
@@ -299,11 +352,13 @@ fn resolve_stage(
     variable: &'static str,
     target: AieTargetId,
     configured: Option<&str>,
-    supports: impl Fn(&Path) -> Result<bool, AieCompileError>,
+    supports: impl Fn(&Path, &str) -> Result<bool, AieCompileError>,
 ) -> Result<AieToolIdentity, AieCompileError> {
     let missing = || AieCompileError::ToolchainMissing { stage, variable };
-    // A configured tool is the path the toolchain exports (`$POOT_AIE_LLC`, `$POOT_AIE_IRON`); a name that is
-    // not a file is a missing toolchain, never a search of `PATH`.
+    // A configured tool is the path the toolchain exports (`$POOT_AIE_LLC`, `$POOT_AIE_IRON`); a value that names
+    // no file is a missing toolchain. A bare name that is also a file in the working directory passes this, and
+    // `Command` then searches `PATH` for it: the checks below judge the program that runs, and only the content
+    // hash would describe the other file.
     let path = configured
         .map(PathBuf::from)
         .filter(|path| path.is_file())
@@ -313,7 +368,7 @@ fn resolve_stage(
         .next()
         .map(str::to_owned)
         .unwrap_or_default();
-    if !supports(&path)? {
+    if !supports(&path, &version)? {
         return Err(AieCompileError::ToolchainUnsupportedTarget { stage, target });
     }
     let content = content_hash(&path).map_err(|_| missing())?;
@@ -325,7 +380,8 @@ fn resolve_stage(
 }
 
 /// Resolve and check both tools `target` needs, before any scratch is written or entry published.
-/// Peano must list `target`'s ISA among its backends; the IRON driver must list its platform.
+/// Peano must list `target`'s ISA among its backends; the IRON driver must be of the revision this binary was
+/// built with and list `target`'s platform.
 pub(crate) fn resolve_aie_tools(
     toolchain: &Toolchain,
     target: AieTargetId,
@@ -335,7 +391,7 @@ pub(crate) fn resolve_aie_tools(
         "POOT_AIE_LLC",
         target,
         toolchain.aie_llc(),
-        |path| {
+        |path, _| {
             Ok(
                 query(AieStage::Peano, "POOT_AIE_LLC", path, &["--version"])?
                     .contains(target.isa().march()),
@@ -347,7 +403,9 @@ pub(crate) fn resolve_aie_tools(
         "POOT_AIE_IRON",
         target,
         toolchain.aie_iron(),
-        |path| {
+        |path, version| {
+            // Before anything else is asked of it: another revision's answers say nothing about this one.
+            driver::check_revision(path, version)?;
             Ok(
                 query(AieStage::Iron, "POOT_AIE_IRON", path, &["--platforms"])?
                     .lines()
@@ -433,6 +491,7 @@ impl AieIdentity {
         canonical_field(&mut link, "iron", &tools.iron.canonical());
         canonical_field(&mut link, "flags", LINK_FLAGS);
         canonical_field(&mut link, "insts", INSTRUCTION_FORMAT);
+        canonical_field(&mut link, "stack", &CORE_STACK_BYTES.to_string());
         canonical_field(
             &mut link,
             "finalization",
@@ -567,6 +626,7 @@ fn core_object(
     {
         return Err(AieCompileError::CoreObject { symbol });
     }
+    check_core_stack(&symbol, &bytes)?;
     objects.push(AieObject {
         file,
         symbol,

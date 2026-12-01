@@ -98,7 +98,7 @@ impl VpuOp {
             | VpuOp::GreaterEqual
             | VpuOp::MatMul
             | VpuOp::Gather { .. } => Some(2),
-            VpuOp::DynamicUpdateSlice { .. } => Some(3),
+            VpuOp::DynamicUpdateSlice { .. } | VpuOp::ScatterUpdate => Some(3),
             VpuOp::Concat { .. } => None,
         }
     }
@@ -172,6 +172,13 @@ impl VpuRegion {
     fn output_node(&self, value: VpuValue) -> Option<&VpuNode> {
         self.nodes
             .get((value.0 as usize).checked_sub(self.inputs.len())?)
+    }
+
+    /// The element type of each result, in result order; `None` for one the region does not define.
+    pub fn output_elems(&self) -> impl Iterator<Item = Option<VpuElem>> + '_ {
+        self.outputs
+            .iter()
+            .map(|&value| self.output_node(value).map(|node| node.out.elem))
     }
 
     /// The IR layer name of each result, in result order: the name of the layer that defines it, which is
@@ -674,6 +681,23 @@ fn lower_node(e: &mut Emitter, node: &VpuNode) -> Result<(), VpuEmitError> {
             }
             lower_update_slice(e, node, &name, &operands, &shapes, *axis)
         }
+        VpuOp::ScatterUpdate => {
+            let (data, updates, slots) = (&shapes[0], &shapes[1], &shapes[2]);
+            // The scratch row's slot is the one past the tensor's rows.
+            let scratch_slot = data.first().and_then(|&rows| i32::try_from(rows).ok());
+            let (Some(scratch_slot), [written]) = (scratch_slot, slots.as_slice()) else {
+                return Err(out_of_range());
+            };
+            let fits = updates.len() == data.len()
+                && updates[0] == *written
+                && updates[1..] == data[1..]
+                && elems[0] == elems[1]
+                && elems[2] == VpuElem::I32;
+            if !fits {
+                return Err(out_of_range());
+            }
+            lower_scatter_update(e, node, &name, &operands, &shapes, scratch_slot)
+        }
         VpuOp::Gather { axis } => {
             if *axis >= shapes[0].len() {
                 return Err(out_of_range());
@@ -797,6 +821,98 @@ fn lower_update_slice(
         ],
         &node.out,
     )
+}
+
+/// A row write. OpenVINO's `ScatterUpdate` writes every index it is given and has no index that writes
+/// nothing, so the tensor is extended by one scratch row (a copy of its first, which costs no constant), a
+/// `Select` sends a padding slot (a negative word) there and keeps every row slot, and the scratch row is sliced
+/// off again. Several padding rows write the scratch row; which of them wins does not matter, because it is
+/// dropped. The remap is a `Select` and not an arithmetic one: on NPU4 (driver compiler 8.3) the same graph
+/// remapping with `FloorMod(slots, rows + 1)` ran bit exact when every slot named a row and lost the device
+/// when one was `-1`, so that remap evidently did not send `-1` to the scratch row.
+fn lower_scatter_update(
+    e: &mut Emitter,
+    node: &VpuNode,
+    name: &str,
+    operands: &[Port],
+    shapes: &[Vec<usize>],
+    scratch_slot: i32,
+) -> Port {
+    let (data, updates, slots) = (&operands[0], &operands[1], &operands[2]);
+    let rows = shapes[0][0];
+    let of_rows = |rows: usize| {
+        let mut shape = shapes[0].clone();
+        shape[0] = rows;
+        VpuTensor {
+            elem: node.out.elem,
+            shape,
+        }
+    };
+    // `Slice` of `0..end` along the leading axis.
+    let leading = |e: &mut Emitter, name: &str, from: &Port, end: usize, out: &VpuTensor| {
+        let mut ins = vec![(from.clone(), from.precision)];
+        for aux in [0, end, 1, 0] {
+            ins.push((e.i64_vec(&[aux]), "I64"));
+        }
+        e.op_layer(name, "Slice", "opset8", "", &ins, out)
+    };
+    let scratch = leading(e, &format!("{name}_scratch"), data, 1, &of_rows(1));
+    let extended_ty = of_rows(rows + 1);
+    let extended = e.op_layer(
+        &format!("{name}_extended"),
+        "Concat",
+        "opset1",
+        r#"<data axis="0"/>"#,
+        &[
+            (data.clone(), data.precision),
+            (scratch, node.out.elem.precision()),
+        ],
+        &extended_ty,
+    );
+    let indices_ty = VpuTensor {
+        elem: VpuElem::I32,
+        shape: shapes[2].clone(),
+    };
+    let zero = e.const_layer("i32", "I32", &[], &0i32.to_le_bytes());
+    let is_row = e.op_layer_as(
+        &format!("{name}_is_row"),
+        "GreaterEqual",
+        "opset1",
+        r#"<data auto_broadcast="numpy"/>"#,
+        &[(slots.clone(), slots.precision), (zero, "I32")],
+        &Output {
+            precision: "BOOL",
+            tensor: &indices_ty,
+        },
+    );
+    let spare = e.const_layer("i32", "I32", &[], &scratch_slot.to_le_bytes());
+    let indices = e.op_layer(
+        &format!("{name}_indices"),
+        "Select",
+        "opset1",
+        r#"<data auto_broadcast="numpy"/>"#,
+        &[
+            (is_row, "BOOL"),
+            (slots.clone(), slots.precision),
+            (spare, "I32"),
+        ],
+        &indices_ty,
+    );
+    let axis = e.i64_const(&[0], true);
+    let written = e.op_layer(
+        &format!("{name}_written"),
+        "ScatterUpdate",
+        "opset3",
+        "",
+        &[
+            (extended, node.out.elem.precision()),
+            (indices, "I32"),
+            (updates.clone(), updates.precision),
+            (axis, "I64"),
+        ],
+        &extended_ty,
+    );
+    leading(e, name, &written, rows, &node.out)
 }
 
 #[cfg(test)]
@@ -964,6 +1080,8 @@ mod tests {
                 keepdim: true,
             },
             VpuOp::DynamicUpdateSlice { axis: 2 },
+            // The slot map of these operands is not rank one.
+            VpuOp::ScatterUpdate,
         ] {
             let operands = vec![0; op.arity().unwrap_or(2)];
             let error = emit_vpu(&region(
@@ -1003,6 +1121,71 @@ mod tests {
                 "{name} in {xml}"
             );
         }
+    }
+
+    /// A row write extends the tensor by one scratch row, copied from the tensor itself, selects that row for
+    /// every negative slot, scatters, and slices the scratch row off. The blob holds the slice bounds, the zero
+    /// a slot is compared with, the scratch row's slot (4 for four rows) and the scatter's axis, and no row of
+    /// constants. The tensors are the words an F32 write crosses the device as.
+    /// Mutation: pass `rows - 1` as the scratch slot in `lower_scatter_update`; the constant is 3, and a
+    /// padding row would land on the tensor's last row.
+    #[test]
+    fn a_row_write_sends_padding_to_a_scratch_row_and_drops_it() {
+        let input = |name: &str, elem, shape: &[usize]| VpuInput {
+            name: name.into(),
+            tensor: tensor(elem, shape),
+        };
+        let r = VpuRegion {
+            name: "write".into(),
+            inputs: vec![
+                input("a", VpuElem::I32, &[4, 2]),
+                input("b", VpuElem::I32, &[3, 2]),
+                input("c", VpuElem::I32, &[3]),
+            ],
+            nodes: vec![node(
+                VpuOp::ScatterUpdate,
+                &[0, 1, 2],
+                tensor(VpuElem::I32, &[4, 2]),
+            )],
+            outputs: vec![VpuValue(3)],
+        };
+        let ir = emit_vpu(&r).unwrap();
+        let layers: Vec<_> = ir
+            .xml
+            .split("<layer ")
+            .skip(1)
+            .map(|layer| {
+                let attribute = |name: &str| {
+                    let from = layer.split_once(&format!("{name}=\"")).unwrap().1;
+                    from.split_once('"').unwrap().0.to_owned()
+                };
+                (attribute("type"), attribute("name"))
+            })
+            .filter(|(kind, _)| !["Parameter", "Const", "Result"].contains(&kind.as_str()))
+            .collect();
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|(kind, name)| (kind.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            layers,
+            [
+                ("Slice", "v9_scratch"),
+                ("Concat", "v9_extended"),
+                ("GreaterEqual", "v9_is_row"),
+                ("Select", "v9_indices"),
+                ("ScatterUpdate", "v9_written"),
+                ("Slice", "v9"),
+            ]
+        );
+        let i64s =
+            |values: &[i64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        // Each slice's start, end, step and axis; between them the zero, the scratch slot and the scatter's axis.
+        let mut blob = i64s(&[0, 1, 1, 0]);
+        blob.extend_from_slice(&0i32.to_le_bytes());
+        blob.extend_from_slice(&4i32.to_le_bytes());
+        blob.extend(i64s(&[0, 0, 4, 1, 0]));
+        assert_eq!(ir.weights, blob);
     }
 
     /// The same region always yields the same text and blob: the vendor blob is cached under it.

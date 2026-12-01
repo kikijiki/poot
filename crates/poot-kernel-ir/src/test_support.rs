@@ -1242,7 +1242,7 @@ pub fn wmma_tile_of(name: &str, dtype: WmmaDtype, shape: WmmaShape) -> Body {
         Statement::WmmaLoad {
             dtype,
             shape,
-            which: WmmaMat::A,
+            role: FragmentRole::Matrix(WmmaMat::A),
             tile: tile(a),
             stride: k,
             dst: af,
@@ -1250,7 +1250,7 @@ pub fn wmma_tile_of(name: &str, dtype: WmmaDtype, shape: WmmaShape) -> Body {
         Statement::WmmaLoad {
             dtype,
             shape,
-            which: WmmaMat::B,
+            role: FragmentRole::Matrix(WmmaMat::B),
             tile: tile(b),
             stride: n,
             dst: bf,

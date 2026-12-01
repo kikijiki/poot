@@ -372,6 +372,13 @@ pub enum Capability {
     },
     /// The Intel lowering table has no OpenVINO opset op with this op's semantics (POOT-1159).
     VpuOpset,
+    /// An in-place row write (`ScatterUpdate`) on an Intel NPU whose slot map the graph does not declare inside
+    /// `[-1, pool_slots)`. The vendor graph checks no index, so the lowering stands on the declared range, which
+    /// the host holds a bound write map to ([`poot_graph_ir::Builder::write_map`]).
+    ScatterSlotRange {
+        /// The rows of the pool being written.
+        pool_slots: usize,
+    },
 }
 
 /// What a fused region step cannot be lowered to, by the region's arithmetic.
@@ -792,6 +799,10 @@ impl fmt::Display for Capability {
             Capability::VpuOpset => {
                 f.write_str("no OpenVINO opset op has this op's semantics")
             }
+            Capability::ScatterSlotRange { pool_slots } => write!(
+                f,
+                "the slot map of a row write into {pool_slots} rows is not declared inside [-1, {pool_slots}), and the target checks no index"
+            ),
         }
     }
 }

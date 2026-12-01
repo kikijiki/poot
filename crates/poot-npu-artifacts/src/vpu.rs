@@ -6,7 +6,7 @@
 //! checks the compiled graph's own argument list against this ABI before it runs anything, so a vendor
 //! compiler that reordered, retyped or reshaped an argument is a typed refusal and never a wrong answer.
 
-use poot_target::{BufferStorage, VpuTargetId};
+use poot_target::{BufferStorage, ElementKind, VpuTargetId};
 
 /// One argument of a region: the tensor the graph reads or writes there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,10 +14,12 @@ pub struct VpuBinding {
     name: Box<str>,
     storage: BufferStorage,
     shape: Box<[usize]>,
+    words: bool,
 }
 
 impl VpuBinding {
-    /// A binding named `name` (the IR layer's name) holding a dense tensor of `storage` and `shape`.
+    /// A binding named `name` (the IR layer's name) holding a dense tensor of `storage` and `shape`, which the
+    /// graph declares in that element type.
     pub fn new(
         name: impl Into<Box<str>>,
         storage: BufferStorage,
@@ -27,6 +29,32 @@ impl VpuBinding {
             name: name.into(),
             storage,
             shape: shape.into(),
+            words: false,
+        }
+    }
+
+    /// A binding of an F32 tensor the graph only moves, which it declares as I32: it takes the buffer's 32-bit
+    /// words as they are ([`VpuBinding::carries_words`]).
+    pub fn f32_words(name: impl Into<Box<str>>, shape: impl Into<Box<[usize]>>) -> Self {
+        Self {
+            words: true,
+            ..Self::new(name, BufferStorage::f32(), shape)
+        }
+    }
+
+    /// Whether this is F32 data the graph moves as its words. The vendor compiler converts a tensor the graph
+    /// declares FP32 to FP16, so only such a binding keeps every bit, and the range of a
+    /// [`poot_target::NarrowingContract`] does not bind it. Any other F32 argument is one the graph converts.
+    pub fn carries_words(&self) -> bool {
+        self.words
+    }
+
+    /// The element type the graph declares the argument as.
+    pub fn graph_element(&self) -> ElementKind {
+        if self.words {
+            ElementKind::I32
+        } else {
+            self.storage.element()
         }
     }
 
@@ -222,6 +250,7 @@ impl VpuGraphArtifact {
         feed(&self.weights);
         for binding in self.inputs.iter().chain(&self.outputs) {
             feed(binding.name.as_bytes());
+            feed(&[u8::from(binding.carries_words())]);
         }
         hash
     }

@@ -275,9 +275,35 @@ pub(super) fn matmul_cost_shape(g: &Graph, eqn: &Eqn, caps: &DeviceCaps) -> Opti
     }
 }
 
-/// An AIE target's plan of a matmul (POOT-1283): a dense `[M, K] x [K, N]` product of exact F32 operands, cut as
-/// the NPU's lowering says fits the part. Every other contraction is refused: a batched, broadcast, narrow or
-/// epilogue-carrying one has no AIE schedule.
+/// What an AIE core multiplies a matmul with, read as `precision` says, over operands stored `a` and `b` with an
+/// F32 result: the scalar F32 core for exact F32 operands, the bf16 matrix unit for a contraction narrowed to
+/// bf16, each operand as bound (an F32 one is rounded in the core). `None` when no AIE schedule reads the
+/// operands that way.
+fn aie_multiply(precision: OperandPrecision, [a, b, out]: [DType; 3]) -> Option<kg::AieMultiply> {
+    let bound = |dtype| match dtype {
+        DType::F32 => Some(kg::FragmentOperand::F32),
+        DType::BF16 => Some(kg::FragmentOperand::Bf16),
+        _ => None,
+    };
+    if out != DType::F32 {
+        return None;
+    }
+    match precision {
+        OperandPrecision::Exact => {
+            (a == DType::F32 && b == DType::F32).then_some(kg::AieMultiply::ScalarF32)
+        }
+        OperandPrecision::Narrow(FragmentDtype::Bf16) => Some(kg::AieMultiply::Bf16Fragments {
+            a: bound(a)?,
+            b: bound(b)?,
+        }),
+        OperandPrecision::Narrow(FragmentDtype::F16) | OperandPrecision::Split(_) => None,
+    }
+}
+
+/// An AIE target's plan of a matmul (POOT-1283, POOT-1665): a dense `[M, K] x [K, N]` product to F32, over exact
+/// F32 operands or operands narrowed to bf16, cut as the NPU's lowering says fits the part. Every other
+/// contraction is refused: a batched, broadcast, split, f16 or epilogue-carrying one, or one whose result is not
+/// F32, has no AIE schedule.
 pub(super) fn plan_aie(
     ctx: &PlanCtx<'_>,
     target: AieTargetId,
@@ -290,12 +316,11 @@ pub(super) fn plan_aie(
         return Err(site.refuse(Capability::GpuOnly));
     };
     let ids = value_ids(eqn);
-    if *precision != OperandPrecision::Exact
-        || odt != DType::F32
-        || ids.iter().any(|&id| g.aval(id).dtype != DType::F32)
-    {
+    let (Some(&a), Some(&b)) = (ids.first(), ids.get(1)) else {
         return Err(site.refuse(Capability::DtypeLowering));
-    }
+    };
+    let multiply = aie_multiply(*precision, [g.aval(a).dtype, g.aval(b).dtype, odt])
+        .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
     let shape = |position: usize| ids.get(position).map(|&id| g.aval(id).shape.as_slice());
     let (Some(&[m, k]), Some(&[bk, n])) = (shape(0), shape(1)) else {
         return Err(site.refuse(Capability::AieSchedule));
@@ -304,9 +329,9 @@ pub(super) fn plan_aie(
         return Err(site.refuse(Capability::AieSchedule));
     }
     let tiling = npu
-        .tile_contraction([m, k, n], target, caps)
+        .tile_contraction([m, k, n], multiply, target, caps)
         .map_err(|missing| site.refuse(missing))?;
-    Planned::aie_contraction(site, tiling, target)
+    Planned::aie_contraction(site, tiling, multiply, target)
 }
 
 /// Plan one matmul-family equation (`MatMul`, or a `ContractionEpilogue` over a `MatMul` head).

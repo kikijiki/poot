@@ -66,7 +66,7 @@ fn tile(dtype: WmmaDtype, lds: bool) -> Body {
             }
         } else {
             Statement::WmmaLoad {
-                which,
+                role: FragmentRole::Matrix(which),
                 dtype,
                 shape,
                 tile: element(param),

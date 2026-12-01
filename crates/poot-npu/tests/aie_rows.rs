@@ -27,7 +27,8 @@ use poot_graph_plan::{CompileLimits, CompileOptions, KernelChoice, Target, compi
 use poot_kernelgen::{ErrorBound, NumericalContract};
 use poot_tensor::{DType, HostTensor};
 
-use common::{Stream, constant, npu, slot_key, store, worst_against};
+use common::{Stream, constant, npu, slot_key, store};
+use poot_npu::test_support::worst_against;
 
 const ROWS: usize = 32;
 const COLS: usize = 64;

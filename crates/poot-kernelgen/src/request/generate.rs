@@ -335,6 +335,10 @@ pub(super) fn contraction(
             ),
             caps,
         ),
+        ContractionSpec::AieFragment(_) => Err(unsupported(
+            "contraction",
+            "an AIE core's fragment program has no thread-grid schedule: serialized_schedule builds it",
+        )),
         ContractionSpec::DenseGemv {
             weight,
             schedule,

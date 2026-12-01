@@ -18,8 +18,10 @@
 //! The vendor compile, the blob cache and the Level Zero device are the NPU runtime's; nothing here needs
 //! hardware.
 
-/// The element types a VPU region carries. The device computes in `F16`; `F32` and `I32` appear only as
-/// data that moves or converts (an I/O boundary, an index).
+/// The element types a VPU region carries. The device computes in `F16`. The vendor compiler converts an FP32
+/// tensor to FP16, so `F32` is where a `Convert` reads or writes it (an I/O boundary), and the constant range of
+/// an F32 `Iota`, which no `Convert` stands between and a result that publishes it. `I32` is an index, or the
+/// words of F32 data the region only moves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum VpuElem {
     /// IEEE binary16.
@@ -133,6 +135,11 @@ pub enum VpuOp {
         /// The axis the update is written along.
         axis: usize,
     },
+    /// A copy of the first operand with row `t` of the second written at row `slots[t]`, `slots` being the third
+    /// operand (`I32`, rank one, one word per row of the second): poot's `ScatterUpdate`. A slot of `-1` writes
+    /// nothing. The other slots must be distinct rows of the first operand: the device checks none of them, and
+    /// its result for any other word is undefined.
+    ScatterUpdate,
     /// A rank-0 `Const`. No operands.
     Scalar(VpuScalar),
 }

@@ -15,6 +15,8 @@ product = true
 
 [dependencies]
 blake3 = { workspace = true, optional = true }
+# The core objects' frames and calls, read off the ELF Peano writes (`aie_compile::stack`).
+object.workspace = true
 poot-codegen.workspace = true
 poot-executor.workspace = true
 poot-graph-ir.workspace = true
@@ -61,7 +63,7 @@ vpu = ["dep:blake3", "dep:poot-l0-runtime"]
 # crate to its documentation. The device lane builds it with `--features xdna` (spec 1002, POOT-1118).
 xdna = ["dep:cc"]
 # The device's run and load counters (see the dev-dependency self edge above).
-test-support = ["poot-graph-plan/test-support", "poot-target/test-support"]
+test-support = ["poot-graph-plan/test-support", "poot-target/test-support", "object/write_std"]
 
 [lints]
 workspace = true

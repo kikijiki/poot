@@ -5,6 +5,10 @@
 //! box, and a script is not a driver. A test that needs numerical execution or hardware is a device row, not
 //! one that uses this.
 
+mod judge;
+
+pub use judge::worst_against;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -21,23 +25,91 @@ fn script(dir: &Path, name: &str, body: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// An ELF object whose `.stack_sizes` section gives one function of `frame` bytes, and which calls `calls`:
+/// what a scripted Peano writes as the head of its core object.
+pub fn stack_object(frame: u64, calls: &[&str]) -> Vec<u8> {
+    let mut elf = object::write::Object::new(
+        object::BinaryFormat::Elf,
+        object::Architecture::I386,
+        object::Endianness::Little,
+    );
+    let section = elf.add_section(
+        Vec::new(),
+        b".stack_sizes".to_vec(),
+        object::SectionKind::Other,
+    );
+    // The function's address, four bytes in an ELF32 object, then its frame in ULEB128.
+    let mut entry = vec![0u8; 4];
+    let mut rest = frame;
+    loop {
+        let low = (rest & 0x7f) as u8;
+        rest >>= 7;
+        entry.push(if rest == 0 { low } else { low | 0x80 });
+        if rest == 0 {
+            break;
+        }
+    }
+    elf.append_section_data(section, &entry, 1);
+    for call in calls {
+        elf.add_symbol(object::write::Symbol {
+            name: call.as_bytes().to_vec(),
+            value: 0,
+            size: 0,
+            kind: object::SymbolKind::Text,
+            scope: object::SymbolScope::Dynamic,
+            weak: false,
+            section: object::write::SymbolSection::Undefined,
+            flags: object::SymbolFlags::None,
+        });
+    }
+    elf.write().expect("a minimal ELF object writes")
+}
+
+/// The version line a scripted IRON driver states for the compiler to take it as its own: the revision of the
+/// link driver the compiler was built with, then `identity`.
+pub fn scripted_iron_version(identity: &str) -> String {
+    format!(
+        "poot-aie-link {}; {identity}",
+        crate::aie_compile::revision_built_with()
+    )
+}
+
 /// A [`Toolchain`] whose Peano (`POOT_AIE_LLC`) and, when `with_iron`, IRON (`POOT_AIE_IRON`) drivers are
 /// scripts under `dir` that follow the documented driver protocol and write plausible outputs (the "object"
-/// is an ELF header followed by the IR it was compiled from, so it names its kernel symbol).
+/// is an ELF object of one 64-byte frame that calls nothing, followed by the IR it was compiled from, so it
+/// names its kernel symbol).
 pub fn scripted_toolchain(dir: &Path, with_iron: bool) -> Toolchain {
+    scripted_toolchain_with_stack(dir, with_iron, 64, &[])
+}
+
+/// [`scripted_toolchain`] whose core objects have a `frame`-byte frame and call the routines `calls`.
+pub fn scripted_toolchain_with_stack(
+    dir: &Path,
+    with_iron: bool,
+    frame: u64,
+    calls: &[&str],
+) -> Toolchain {
+    let object = dir.join("core.elf");
+    std::fs::write(&object, stack_object(frame, calls)).expect("write the scripted core object");
     let peano = script(
         dir,
         "peano",
-        r#"case "$1" in --version) echo "fake-peano (aie2p)"; exit 0;; esac
+        &format!(
+            r#"case "$1" in --version) echo "fake-peano (aie2p)"; exit 0;; esac
 for arg; do case "$prev" in -o) out="$arg";; esac; case "$arg" in *.ll) ll="$arg";; esac; prev="$arg"; done
-printf '\177ELF' > "$out"; cat "$ll" >> "$out""#,
+cat '{}' "$ll" > "$out""#,
+            object.display()
+        ),
     );
+    let version = scripted_iron_version("fake-iron");
     let iron = script(
         dir,
         "iron",
-        r#"case "$1" in --version) echo "fake-iron"; exit 0;; --platforms) echo npu2; exit 0;; esac
+        &format!(
+            r#"case "$1" in --version) echo "{version}"; exit 0;; --platforms) echo npu2; exit 0;; esac
 while [ $# -gt 0 ]; do case "$1" in --xclbin) x="$2";; --insts) i="$2";; esac; shift; done
-printf 'xclbin2\0payload' > "$x"; printf 'IIII' > "$i""#,
+printf 'xclbin2\0payload' > "$x"; printf 'IIII' > "$i""#
+        ),
     );
     Toolchain::from_env_with(move |name| match name {
         "POOT_AIE_LLC" => Some(peano.clone()),

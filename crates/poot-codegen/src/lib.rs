@@ -182,6 +182,8 @@ impl CodegenTarget {
                 "--march=aie2p".into(),
                 "-O1".into(),
                 "--filetype=obj".into(),
+                // The frames of the object's functions, which poot-npu holds to the core's stack.
+                "--stack-size-section".into(),
             ],
             // AMDGPU: the AMD-flavored clang (`rocmPackages.rocm-toolchain`) with `-target
             // amdgcn-amd-amdhsa` and `-mcpu=<gfx>`; `-x ir` takes the textual IR from `emit_llvm_ir`. `-shared`

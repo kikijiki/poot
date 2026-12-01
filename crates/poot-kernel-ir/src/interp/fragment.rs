@@ -15,7 +15,7 @@
 //! [`FragmentHolder::Subgroup`]: crate::FragmentHolder::Subgroup
 
 use super::{Cell, Fault, Lane, Scalar, Value, Workgroup};
-use crate::{FragmentTy, Local, Place, Ty, WmmaDtype};
+use crate::{FragmentRole, FragmentTy, Local, Place, Ty, WmmaDtype};
 
 /// One fragment's logical tile.
 #[derive(Clone, Debug)]
@@ -66,31 +66,32 @@ impl Workgroup<'_> {
     }
 
     /// `WmmaLoad`: `dst` is the row-major tile whose first element `tile` names, its rows `stride` elements
-    /// apart.
+    /// apart: an operand tile of the operand dtype, or an `f32` accumulator tile.
     pub(super) fn wmma_load(
         &self,
         lane: &mut Lane,
+        role: FragmentRole,
         tile: &Place,
         stride: u32,
         dst: Local,
     ) -> Result<(), Fault> {
         let (fragment, rows, cols) = extents(self.body.local_ty(dst))?;
-        let (param, first) = self.tile_start(lane, tile)?;
+        let start = self.tile_start(lane, tile)?;
         let mut elements = Vec::with_capacity(rows * cols);
         for row in 0..rows {
             for col in 0..cols {
-                let cell = Cell::Buffer {
-                    param,
-                    index: tile_index(first, row, col, stride)?,
-                };
+                let cell = tile_cell(start, row, col, stride)?;
                 let element = self.load(lane, &cell)?.scalar()?;
-                let reads_dtype = matches!(
-                    (fragment.dtype, element),
-                    (WmmaDtype::Bf16, Scalar::BF16(_)) | (WmmaDtype::F16, Scalar::F16(_))
-                );
-                if !reads_dtype {
+                let reads_role = match role {
+                    FragmentRole::Matrix(_) => matches!(
+                        (fragment.dtype, element),
+                        (WmmaDtype::Bf16, Scalar::BF16(_)) | (WmmaDtype::F16, Scalar::F16(_))
+                    ),
+                    FragmentRole::Accumulator => matches!(element, Scalar::F32(_)),
+                };
+                if !reads_role {
                     return Err(Fault::IllTyped(
-                        "a fragment load reads elements of its operand dtype",
+                        "a fragment load reads elements of its operand dtype, an accumulator load f32",
                     ));
                 }
                 elements.push(element);
@@ -144,35 +145,42 @@ impl Workgroup<'_> {
         stride: u32,
         src: Local,
     ) -> Result<(), Fault> {
-        let (param, first) = self.tile_start(lane, tile)?;
+        let start = self.tile_start(lane, tile)?;
         let source = fragment_of(lane, src)?.clone();
         for row in 0..source.rows {
             for col in 0..source.cols {
-                let cell = Cell::Buffer {
-                    param,
-                    index: tile_index(first, row, col, stride)?,
-                };
+                let cell = tile_cell(start, row, col, stride)?;
                 self.store(lane, &cell, Value::Scalar(source.at(row, col)?))?;
             }
         }
         Ok(())
     }
 
-    /// The buffer param and element index a fragment op's `tile` place names.
-    pub(super) fn tile_start(&self, lane: &Lane, tile: &Place) -> Result<(usize, usize), Fault> {
+    /// The element a fragment op's `tile` place names, of a buffer or of a private array.
+    pub(super) fn tile_start(&self, lane: &Lane, tile: &Place) -> Result<Cell, Fault> {
         match self.cell(lane, tile)? {
-            Cell::Buffer { param, index } => Ok((param, index)),
-            _ => Err(Fault::IllTyped("a fragment tile is a buffer element")),
+            Cell::Local(_) => Err(Fault::IllTyped("a fragment tile is an element")),
+            start => Ok(start),
         }
     }
 }
 
-/// The element index of `(row, col)` of the tile starting at `first`.
-fn tile_index(first: usize, row: usize, col: usize, stride: u32) -> Result<usize, Fault> {
-    row.checked_mul(stride as usize)
+/// The element `(row, col)` of the tile starting at `start`.
+fn tile_cell(start: Cell, row: usize, col: usize, stride: u32) -> Result<Cell, Fault> {
+    let first = match start {
+        Cell::Private { index, .. } | Cell::Buffer { index, .. } => index,
+        Cell::Local(_) => return Err(Fault::IllTyped("a fragment tile is an element")),
+    };
+    let index = row
+        .checked_mul(stride as usize)
         .and_then(|offset| offset.checked_add(col))
         .and_then(|offset| offset.checked_add(first))
-        .ok_or(Fault::IllTyped("a fragment tile's index overflows"))
+        .ok_or(Fault::IllTyped("a fragment tile's index overflows"))?;
+    Ok(match start {
+        Cell::Private { local, .. } => Cell::Private { local, index },
+        Cell::Buffer { param, .. } => Cell::Buffer { param, index },
+        Cell::Local(local) => Cell::Local(local),
+    })
 }
 
 /// The tile fragment local `local` of `lane` holds.

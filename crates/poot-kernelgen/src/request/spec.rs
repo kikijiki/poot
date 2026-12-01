@@ -3,9 +3,9 @@
 use super::{
     AttentionCombineSpec, AttentionRows, AttentionSpec, BinOp, BlockTopKSpec, Body, BufferStorage,
     DenseTiledWeight, DeviceCaps, ELEMENTWISE_2D_WORKGROUP_SIZE, Epilogue, FragmentDtype,
-    FusedInput, FusedKernel, GemvActivation, KernelGenError, LaneStorage, Layout, MovementSpec,
-    OperandPrecision, PackedKernelSpec, RowKernel, Rvalue, ScanSpec, Schedule, StableRankSpec,
-    Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
+    FragmentOperand, FusedInput, FusedKernel, GemvActivation, KernelGenError, LaneStorage, Layout,
+    MovementSpec, OperandPrecision, PackedKernelSpec, RowKernel, Rvalue, ScanSpec, Schedule,
+    StableRankSpec, Statement, Ty, WeightFormat, WeightLayout, WmmaDtype, WmmaShape, with,
 };
 
 /// A launch: the total thread grid `[x, y, z]` and the optional read-only `u32` metadata buffer a body
@@ -781,6 +781,23 @@ pub enum ContractionSpec {
         /// How the launch folds past the device's x-grid cap.
         fold: Fold,
     },
+    /// One run's program of a contraction over an AIE core's bf16 matrix unit, to F32 sums
+    /// ([`crate::aie_contraction_schedule`]). Only [`crate::serialized_schedule`] builds it: it is one thread's
+    /// loop nest over operands that arrive in the unit's blocks, with no launch of a thread grid.
+    AieFragment(AieFragmentContraction),
+}
+
+/// One run's program of an AIE core's matrix-unit contraction: its operands as bound and the run's shapes.
+#[derive(Clone, Debug, Hash)]
+pub struct AieFragmentContraction {
+    /// How the left operand's run is bound.
+    pub a: FragmentOperand,
+    /// How the right operand's run is bound.
+    pub b: FragmentOperand,
+    /// This run's operands and the whole output tile.
+    pub shapes: MatmulShapes,
+    /// Whether the program adds to the partial sums the output tile holds (every run after the first).
+    pub carried: bool,
 }
 
 impl ContractionSpec {
@@ -795,7 +812,7 @@ impl ContractionSpec {
             | Self::DenseTiled(_)
             | Self::Packed(_)
             | Self::Indexed(_) => true,
-            Self::AttnScoresVGemv { .. } | Self::Accumulate { .. } => false,
+            Self::AttnScoresVGemv { .. } | Self::Accumulate { .. } | Self::AieFragment(_) => false,
         }
     }
 
@@ -809,6 +826,7 @@ impl ContractionSpec {
             Self::Packed(_) => "packed",
             Self::Indexed(_) => "indexed",
             Self::Accumulate { .. } => "accumulate",
+            Self::AieFragment(_) => "aie_fragment",
         }
     }
 }

@@ -8,7 +8,7 @@
 
 use std::num::{NonZeroU32, NonZeroU64};
 
-use crate::{VpuEmitError, emit_vpu};
+use crate::{VpuElem, VpuEmitError, emit_vpu};
 use crate::{aie_kernel_handle, vpu_kernel_handle};
 use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_executor::{CompiledRegion, LaunchKind, RegionLoadError, RegionLoader};
@@ -19,7 +19,7 @@ use poot_npu_artifacts::{
     AieInvocation, AieLimitRefusal, VpuArtifactError, VpuBinding, VpuGraphArtifact, VpuInvocation,
     VpuLayer,
 };
-use poot_target::{AieCaps, AieTargetId, VpuTargetId};
+use poot_target::{AieCaps, AieTargetId, BufferStorage, VpuTargetId};
 
 use crate::aie_compile::{AieCompileError, compile_aie};
 use crate::lowering::npu_lowering;
@@ -177,26 +177,32 @@ impl VpuRegionLoader {
         };
         let graph = plan_vpu_region(program.graph(), region, caps)?;
         let ir = emit_vpu(&graph)?;
-        let binding = |name: String, value, shape: Vec<usize>| {
-            VpuBinding::new(
-                name,
-                program.storage().storage(value).buffer_storage(),
-                shape,
-            )
+        // An F32 buffer the region holds as I32 is one whose words it moves.
+        let binding = |name: String, value, shape: Vec<usize>, elem: Option<VpuElem>| {
+            let storage = program.storage().storage(value).buffer_storage();
+            if storage == BufferStorage::f32() && elem == Some(VpuElem::I32) {
+                VpuBinding::f32_words(name, shape)
+            } else {
+                VpuBinding::new(name, storage, shape)
+            }
         };
         let inputs = region
             .reads()
             .iter()
             .zip(graph.input_names())
             .zip(graph.input_shapes())
-            .map(|((&value, name), shape)| binding(name, value, shape))
+            .zip(&graph.inputs)
+            .map(|(((&value, name), shape), input)| {
+                binding(name, value, shape, Some(input.tensor.elem))
+            })
             .collect();
         let outputs = region
             .writes()
             .iter()
             .zip(graph.output_names())
             .zip(graph.output_shapes())
-            .map(|((&value, name), shape)| binding(name, value, shape))
+            .zip(graph.output_elems())
+            .map(|(((&value, name), shape), elem)| binding(name, value, shape, elem))
             .collect();
         let layers = graph
             .layers()

@@ -43,15 +43,18 @@ pub enum NoDispatch {
 pub struct AieContraction {
     /// How the contraction is cut over cores and runs of `K`.
     pub tiling: poot_kernelgen::ContractionTiling,
+    /// What each tile multiplies with, and so how its operands are laid out.
+    pub multiply: poot_kernelgen::AieMultiply,
     /// `C += A @ B` over one tile's run; `Some` exactly when the tiling streams more than one run.
     pub carried: Option<Body>,
 }
 
-/// The carried body is generated from the tiling (and the shapes the request holds), so the tiling alone is
-/// the identity.
+/// The carried body is generated from the tiling and the multiply (and the shapes the request holds), so the
+/// two are the identity.
 impl Hash for AieContraction {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.tiling.hash(state);
+        self.multiply.hash(state);
     }
 }
 
@@ -408,9 +411,10 @@ fn build_serialized(
 fn build_aie_contraction(
     site: Site<'_>,
     tiling: poot_kernelgen::ContractionTiling,
+    multiply: poot_kernelgen::AieMultiply,
     target: AieTargetId,
 ) -> Result<Built, PlanError> {
-    let schedule = poot_kernelgen::aie_contraction_schedule(tiling, site.limits())
+    let schedule = poot_kernelgen::aie_contraction_schedule(tiling, multiply, site.limits())
         .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
     let dims = site.dims();
     if dims.len() != schedule.first.accesses.len() {
@@ -443,6 +447,7 @@ fn build_aie_contraction(
         bindings,
         contraction: Some(Box::new(AieContraction {
             tiling,
+            multiply,
             carried: schedule.carried,
         })),
     };
@@ -462,10 +467,11 @@ impl Planned {
     pub(crate) fn aie_contraction(
         site: Site<'_>,
         tiling: poot_kernelgen::ContractionTiling,
+        multiply: poot_kernelgen::AieMultiply,
         target: AieTargetId,
     ) -> Result<Self, PlanError> {
         let PlannedDispatch { dispatch } =
-            build_aie_contraction(site, tiling, target)?.into_dispatch();
+            build_aie_contraction(site, tiling, multiply, target)?.into_dispatch();
         let choice = dispatch.choice().clone();
         Ok(Self {
             plan: single_plan(dispatch)?,

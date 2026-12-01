@@ -215,10 +215,12 @@ pub enum VpuError {
         /// The element width, in bytes.
         width: usize,
     },
-    /// An F32 argument holds a value outside the range the device's narrowing contract holds for: it would
-    /// narrow to infinity (an input, caught before the replay) or did (a result, caught after it).
+    /// An F32 argument the graph converts holds a value outside the range the device's narrowing contract holds
+    /// for: an input the graph would narrow, which may be up to `max_magnitude` (caught before the replay), or a
+    /// result it computed, which must be below it (caught after the replay: the device saturates some overflows
+    /// to exactly `max_magnitude`).
     #[error(
-        "kernel `{key}`: {role} argument {binding} element {index} is {value}, outside the narrowing contract's range of +-{max_magnitude}"
+        "kernel `{key}`: {role} argument {binding} element {index} is {value}, outside the narrowing contract's range of +-{max_magnitude} (an input may reach it, a result must stay below it)"
     )]
     NarrowingRange {
         /// The kernel's key.
@@ -231,7 +233,7 @@ pub enum VpuError {
         index: usize,
         /// Its value.
         value: f32,
-        /// The largest magnitude the contract admits.
+        /// The largest magnitude the contract admits of an input, constant or literal; a result stays below it.
         max_magnitude: u32,
     },
     /// A weight uploaded with an F32 element outside the narrowing contract's range.
@@ -369,12 +371,17 @@ struct LoadedKernel {
     digest: u64,
     /// The region's inputs, then its outputs: the graph's arguments in order.
     bindings: Vec<Binding>,
+    /// How many of `bindings`, from the first, the graph reads; it writes every one after them.
+    reads: usize,
 }
 
 /// One argument of a loaded graph.
 struct Binding {
     storage: BufferStorage,
     elements: u64,
+    /// Whether the graph converts what an F32 argument holds, so the narrowing contract's range binds it: it
+    /// does unless it takes the argument's words ([`poot_npu_artifacts::VpuBinding::carries_words`]).
+    converts: bool,
 }
 
 /// A closed recording: the command list one replay executes, and the F32 arguments whose range the device's
@@ -423,8 +430,16 @@ impl VpuDevice {
     /// [`VpuDevice::open`] with `config`.
     ///
     /// The capability descriptor a plan is admitted against is this device's own: the part is Lunar Lake's
-    /// NPU4 (the only part this crate knows), the compiler version is read from the driver, and the memory
-    /// budget is unknown (the driver reports no figure poot trusts).
+    /// NPU4 (the only part this crate knows), and the compiler version and the memory budget are read from the
+    /// driver.
+    ///
+    /// The budget is the total the driver's memory query states for the DDR this device's buffers come from
+    /// ([`L0Context::memory_total_bytes`]). The Level Zero core API gives no such figure here:
+    /// the driver leaves `zeDeviceGetMemoryProperties`' total at 0, and `maxMemAllocSize` bounds one
+    /// allocation. The NPU's buffers are pages of system memory, so on the pinned driver the figure is the
+    /// system's RAM. It bounds what this device addresses and is no promise of fit: the CPU, the GPU and every
+    /// process share that memory, and admission bounds the `Host` memory as a whole beside it (ADR-0118
+    /// decision 5). Where the driver states no total the budget stays unknown, and admission refuses the device.
     pub fn open_with(config: VpuConfig) -> Result<Self, VpuError> {
         let context = L0Context::open().map_err(l0("device open"))?;
         if context.vendor_id() != INTEL_VENDOR_ID {
@@ -439,10 +454,14 @@ impl VpuDevice {
             major: u32::from(properties.compiler_version.0),
             minor: u32::from(properties.compiler_version.1),
         };
+        let memory_budget_bytes = context
+            .memory_total_bytes()
+            .map_err(l0("memory query"))?
+            .map_or(Queried::Unknown, Queried::Known);
         let caps = VpuCaps {
             target: VpuTargetId::Npu4,
             compiler: Queried::Known(compiler),
-            memory_budget_bytes: Queried::Unknown,
+            memory_budget_bytes,
             narrowing: Some(NPU4_F32_NARROWING),
             step_widths: config.step_widths,
         };
@@ -596,7 +615,7 @@ fn build_flags(key: &str, artifact: &VpuGraphArtifact) -> Result<String, VpuErro
         let named = bindings
             .iter()
             .map(|b| {
-                let (name, _) = graph_precision(key, b.name(), b.storage().element())?;
+                let (name, _) = graph_precision(key, b.name(), b.graph_element())?;
                 Ok(format!("{}:{name}", b.name()))
             })
             .collect::<Result<Vec<_>, VpuError>>()?;
@@ -730,6 +749,7 @@ impl Device for VpuDevice {
             .map(|b| Binding {
                 storage: b.storage(),
                 elements: b.elements().expect("the artifact validated every shape"),
+                converts: !b.carries_words(),
             })
             .collect();
         tracing::debug!(
@@ -743,6 +763,7 @@ impl Device for VpuDevice {
             target: artifact.target(),
             digest: artifact.digest(),
             bindings,
+            reads: artifact.inputs().len(),
         })))
     }
 
@@ -788,18 +809,20 @@ impl Device for VpuDevice {
                         role: arg.buffer.0.role,
                         elements: usize::try_from(bound.elements)
                             .expect("check_bindings matched the argument to a u32 element count"),
+                        converts: bound.converts,
                     },
                     bound.storage.element(),
                 )
             };
-            let (output, inputs) = args.split_last().expect("a dispatch has an output");
-            let inputs: Vec<_> = inputs
+            // The dispatch's `output` is only the last of the graph's results: the others ride in its `inputs`
+            // after the reads, so the kernel's own count says which arguments are results.
+            let bound: Vec<_> = args
                 .iter()
                 .zip(&kernel.bindings)
                 .map(|(arg, bound)| guard_arg(arg, bound))
                 .collect();
-            let output = guard_arg(output, &kernel.bindings[inputs.len()]);
-            guard.executed(&kernel.key, &inputs, output);
+            let (reads, writes) = bound.split_at(kernel.reads);
+            guard.executed(&kernel.key, reads, writes);
         }
         Ok(())
     }
@@ -819,7 +842,12 @@ impl Device for VpuDevice {
             .copy(&dst.0.host.borrow(), &src.0.host.borrow())
             .map_err(l0("append copy"))?;
         if let Some(guard) = &mut self.guard {
-            guard.copied(dst, dst.1.element(), dst.bytes() / size_of::<f32>());
+            guard.copied(
+                dst,
+                dst.0.role,
+                dst.1.element(),
+                dst.bytes() / size_of::<f32>(),
+            );
         }
         Ok(())
     }
@@ -995,7 +1023,7 @@ fn check_abi(key: &str, artifact: &VpuGraphArtifact, graph: &L0Graph) -> Result<
                 binding.shape()
             )));
         }
-        let (_, want) = graph_precision(key, binding.name(), binding.storage().element())?;
+        let (_, want) = graph_precision(key, binding.name(), binding.graph_element())?;
         if argument.precision != want {
             return Err(refuse(format!(
                 "argument {index} (`{}`) is {:?} in the compiled graph, {want:?} in the region: the \

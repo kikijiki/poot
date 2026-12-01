@@ -63,6 +63,7 @@ Capability	ElementCountOverflow	covered	crates/poot-graph-plan/src/tests.rs	exac
 Capability	OpLayout	gap	-	-
 Capability	OperandRank	gap	-	-
 Capability	MaskHeadAxis	gap	-	-
+Capability	ScatterSlotRange	covered	crates/poot-npu/src/vpu_lowering.rs	a_row_write_needs_a_declared_slot_map_and_an_update_of_its_own_dtype
 @enum	BindError	crates/poot-executor/src/error.rs	crates/poot-executor,crates/poot-llm
 BindError	Missing	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed
 BindError	Unknown	covered	crates/poot-llm/tests/wgpu_executor_contract.rs	binder_and_target_refusals_are_typed

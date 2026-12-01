@@ -36,14 +36,28 @@ planned equations into **regions**, each one artifact and one run per step.
 | Compute tiles | 32 |
 | Host streams | 16 in, 16 out, 2 per tile |
 | Tile-local bytes | 64512 |
-| Host transfer loops | At most 3. Unless the transfer is one contiguous run: 1023 elements in each loop but the outermost (and in a lone strided loop), strides of 2^20 |
+| Core stack | 1024 per tile, 896 of them for a kernel |
+| Host transfer loops | At most 4, and the outermost of 4 at most 64 times. Unless the transfer is one contiguous run: 1023 elements in each loop but the outermost (and in a lone strided loop), strides of 2^20 |
 
-An artifact at a bound links and runs; one past it is refused by the toolchain. The compiler splits a program there, or refuses
-an equation that fits no region with a typed limit. Twenty equations with twenty distinct shapes run in three contexts.
+An artifact at a bound links and runs. The compiler splits a program there, or refuses an equation that fits no region with
+a typed limit. Past most bounds the toolchain refuses the artifact itself, but not past two of them, which only poot's own
+checks hold:
+
+- A four-loop transfer whose outermost loop runs 65 times links, runs and delivers wrong elements with no error
+  (measured).
+- A kernel past its stack would overwrite the FIFO buffers above it.
+
+Twenty equations with twenty distinct shapes run in three contexts.
 
 `poot-codegen` compiles each core with Peano, `poot-npu` links a region with IRON into an xclbin and instruction stream, the
 shared `Engine` loads it, and `XdnaDevice` runs it through XRT. There is no second executor and no graph matcher.
 `poot-npu-artifacts` holds the host side of a compiled artifact (XDNA2 and Intel); the planner and engine know no vendor.
+
+The IRON link driver is part of the compiler, but `nix develop .#npu` supplies it from the checkout the shell was entered
+in. The compiler runs only the driver whose source it was built with, and compares their content, not a version number. A
+driver from another checkout, or from a shell entered before the driver changed, is a typed refusal that names both
+revisions, before anything is compiled, linked or served from the cache. To clear it, enter the shell again in the
+checkout that built the program, or rebuild there.
 
 ### Core ABI: element types and rounding
 
@@ -61,6 +75,9 @@ to a core.
 - **No scalar `BF16` arithmetic.** A core loads, stores, selects and converts `BF16` values, and multiplies them in a
   [matrix fragment](#matrix-fragments). Every operator on a `BF16` value is a typed refusal, because no numerical contract
   covers one.
+- **Stack.** Before linking, the compiler reads the frame size of every core object. It refuses an object whose frames,
+  plus the deepest compiler runtime routine it calls, are over 896 bytes (128 bytes are kept for the core's own `main`).
+  It also refuses an object that calls a routine whose stack was not measured.
 
 Verified on hardware, in a core handed to the compiler as a kernel body:
 
@@ -68,7 +85,8 @@ Verified on hardware, in a core handed to the compiler as a kernel body:
   infinity, subnormals (kept, not flushed), infinities and a sweep of other values. `NaN` inputs were not tested.
 - A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
 
-This is the compiler's ABI, not model support: the planner still admits no `BF16` equation for XDNA2.
+This is the compiler's ABI, not model support. The one `BF16` operand the planner admits for XDNA2 is the weight of a
+[matrix-unit matmul](#verified-matmul).
 
 ### Matrix fragments
 
@@ -76,19 +94,20 @@ An XDNA2 core has a matrix unit for one tile, `C[4, 8] += A[4, 8] x B[8, 8]`, wi
 The compiler lowers it to eight multiply-accumulates, one for each step of the contracted extent, in order.
 
 - A kernel body states it with the kernel IR's fragment statements, the ones the GPU matrix units use. The reference CPU
-  interpreter runs them too.
+  interpreter runs them too, and equals the CPU oracle bit for bit on data whose sums round.
+- An accumulator can be loaded from an `F32` tile, which is how a running sum held in memory continues. GPU targets
+  refuse that load; they reload an accumulator from workgroup memory.
+- An `A` or `B` fragment can load from a private array of the core, where the core rounds an `F32` operand to `BF16` first.
 - The device reports the unit as one 4x8x8 `BF16` config whose elements cannot be addressed one at a time. Element access
   is refused by the kernel verifier.
 - Typed refusals: other tile shapes, `F16` operands, and fragments staged in workgroup memory. Every GPU target refuses the
   4x8x8 tile before any compiler tool runs.
 - The unit's adds are not rounded to nearest: each is within one unit in the last place, and a subnormal result becomes
-  zero. No numerical contract is stated for it.
+  zero. The [matmul](#verified-matmul) contract below states what this costs.
 
 Verified on hardware, in a core handed to the compiler as a kernel body: on small integer data, where every partial sum is
 exact, one tile equals the CPU oracle bit for bit. So do three tiles loaded out of wider operands and added into one
-accumulator. Data whose sums round was not compared.
-
-No planned equation uses the unit: the [matmul](#verified-matmul) below is scalar.
+accumulator. The [matmul](#verified-matmul) the planner puts on the unit is compared on data whose sums round.
 
 ### Verified: pointwise F32 ops
 
@@ -130,32 +149,75 @@ so LayerNorm and softmax are refused.
 
 ### Verified: matmul
 
-A dense `F32` matmul `[M, K] x [K, N]` runs as a scalar tiled schedule. The compiler cuts it no further than the tile memory
-requires: the fewest tiles first, then the fewest runs.
+A dense matmul `[M, K] x [K, N]` with an `F32` result runs on one of two schedules:
+
+| Schedule | Operands | When |
+| --- | --- | --- |
+| Scalar | `F32` and `F32`, read exactly | `--matmul-precision exact`, or a shape the matrix unit cannot cut |
+| [Matrix unit](#matrix-fragments) | `F32` `A`; `F32` or `BF16` `B`; both read as `BF16` | The default `narrow` policy, when `M` is a multiple of 4 and `K` and `N` multiples of 8, in a cut that fits |
+
+The [operand precision](./graph-ir.mdx#operand-precision) policy decides whether a matmul may use the matrix unit. Unlike
+a GPU, the core has no cost model: under `narrow`, every matmul that plans on the unit is narrowed to `BF16` and runs
+there. The core rounds an `F32` operand to `BF16`, to nearest with ties to even. A `BF16` weight is bound as stored. A
+`BF16` operand read exactly has no schedule, so with `exact`, or with a shape the unit cannot cut, a `BF16` weight is
+refused.
+
+**Cost.** Each matrix-unit matmul is its own artifact and its own run, while a scalar matmul that fits one tile can share
+one with the equations around it. So the unit is not always the faster choice: one very small matmul, or a chain of small
+ones, can run several times slower under `narrow` than under `exact`, and less accurately. `--matmul-precision exact`
+keeps `F32` matmuls on the scalar schedule.
+
+The compiler cuts a matmul no further than the tile memory and the transfer bounds require: the fewest tiles first, then
+the fewest runs.
 
 - **One tile:** the whole contraction in one run, when both operands and the result fit the tile twice over (each stream is
-  double buffered) and the transfers and the run are within their bounds. Such a matmul can share a region with other
-  equations.
+  double buffered) and the transfers and the run are within their bounds. A scalar matmul cut this way can share a region
+  with other equations. A matrix-unit matmul never does, because only the host's DMA lays out the operands the unit reads.
 - **Along `K`:** the operands stream through the tile's object FIFOs in equal runs. The tile holds its output and every later
-  run adds to it.
+  run adds to it. The matrix unit loads the held sums back into its accumulator.
 - **Along `N`:** the output columns are split over compute tiles. Every tile reads all of `A` and streams its own columns of
   `B`. Each tile writes its own columns of the result straight to host memory.
 
 `M` is not cut. `K` is cut only by its divisors, and `N` only by its divisors up to the number of tiles the host can feed (15,
-because `A` takes one of the 16 input streams). A shape that no cut fits is refused at planning, before anything is linked.
-That includes many prompt-step shapes: `[32, 2048] x [2048, 2048]` does not fit the tile memory.
+because `A` takes one of the 16 input streams). The matrix unit's cuts also keep whole 4x8x8 tiles. A shape that no cut fits
+is refused at planning, before anything is linked. That includes many prompt-step shapes: `[32, 2048] x [2048, 2048]` does
+not fit the tile memory with `F32` operands.
+
+**Operand layout.** The scalar schedule reads each run row by row. For the matrix unit, the host's DMA sends the operands as
+contiguous tiles: `A` as 4x8 tiles, one block of 8 along `K` after another, and `B` as 8x8 tiles, one block of 8 columns
+after another within each run. `A` takes three DMA loops. `B` takes four when a tile has several column blocks and several
+runs, with the runs as the outermost loop. So a four-loop cut has at most 64 runs. Past that, the compiler uses more tiles,
+each with one block of columns.
 
 The transfer bounds apply to each loop the host's DMA is given, so a long `K` streams as long as the rows per run and the
-number of runs are each within them: `[8, 2048] x [2048, 2048]` runs on 8 tiles in 128 runs.
+number of runs are each within them: `[8, 2048] x [2048, 2048]` runs on 8 tiles in 128 runs on the scalar schedule.
 
-Every cut adds the products in the same order, so all cuts compute the same bits and share one contract: each output is within
-`(3K + 1) x 2^-23` of the sum of its product magnitudes, for finite operands.
+**Scalar contract.** Every scalar cut adds the products in the same order, so all cuts compute the same bits and share one
+contract: each output is within `(3K + 1) x 2^-23` of the sum of its product magnitudes, for finite operands.
+
+**Matrix-unit contract** (`bf16-contraction-aie2p-mmul-v1`), against the CPU oracle of the same matmul narrowed to `BF16`
+(both operands rounded, sums accumulated in `F32` in order):
+
+- Each output is within `1.5 K x 2^-23` of the sum of its product magnitudes, plus `K x 2^-126`. The unit's adds are
+  within one unit in the last place where the oracle's round to nearest, and it flushes results below `2^-126` to zero.
+  It reads subnormal `BF16` operands exactly (verified on hardware).
+- The bound holds only while every product and every partial sum of the oracle is finite in `F32`. A product of `2^128`
+  or more need not become an infinity on the unit before it is added. So past that range, the unit may give a finite value
+  where the oracle gives an infinity, or an infinity where the oracle gives NaN (verified on hardware). An overflow
+  therefore need not show as a non-finite result.
+- What narrowing costs against the exact `F32` matmul is the policy's [operand precision](./graph-ir.mdx#operand-precision)
+  cost, not part of this contract.
+- Verified on hardware on data of both signs spread over 25 binades, on one tile and several, with `K` streamed up to 128
+  runs, with `F32` and `BF16` weights: the largest error measured was 0.124 of `K x 2^-23` of that sum.
+- A core that rounded its `F32` operands toward minus infinity (the mode of a new hardware context) would be far outside
+  this bound: that mutation fails the same row.
 
 **Run length is bounded.** The `amdxdna` driver's timeout detection ends a command after about 2 seconds (measured on
 this part), and an ended run poisons the device.
 
 - The work of one tile is `M x N' x (K + 2 x runs)`, for its `N'` columns. The limit is 12 million: three quarters of
-  what a tile gets through in 2 seconds at 8 million a second.
+  what a tile gets through in 2 seconds at 8 million a second. Both schedules are held to it. It was measured on the
+  scalar core, which takes longer for each multiply-add than the matrix unit does.
 - A device opened with a deadline under 2 seconds gets proportionally less. A longer deadline adds nothing.
 - The compiler splits `N` over more tiles to get under the limit. Otherwise it refuses the matmul at planning, with the
   work it needs and the limit. A matmul is not divided into several invocations.
@@ -172,13 +234,13 @@ The loaded rate is the worst of two measurements: it came from 15 tiles streamin
 the same kind did not slow those shapes. Other power modes, GPU memory traffic and a second process using the NPU were
 not measured.
 
-The planned core is scalar and slow. No schedule uses the vector or matrix unit.
+The scalar core is slow. Only the matrix unit's matmul schedule uses the vector hardware.
 
 ### Not verified
 
 Every other equation is refused with a typed capability: other unary ops, other-axis reductions, data movement other than
-gather, batched, narrow-float (`BF16`, `F16`) or quantized matmuls, attention, collectives. No model runs on the NPU, and
-performance is not a goal.
+gather, batched matmuls, matmuls with a `BF16` or `F16` result or left operand, quantized matmuls, attention,
+collectives. No model runs on the NPU, and performance is not a goal.
 
 ## Intel NPU
 
@@ -191,8 +253,19 @@ Intel NPUs have no public core ISA, so a program's artifact is one **graph** bui
    are configured when it is opened; a step of another width is a typed refusal before the vendor compiler runs.
 
 Lowered ops: `add`, `subtract`, `multiply`, `divide`, `maximum`, `greater-equal`, `exp`, `negative`, `sqrt`, `reduce-sum`,
-`reduce-max`, `matmul`, `gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`, `iota` (a constant range)
-and `dynamic_update_slice` (a scatter). A scalar literal becomes a constant.
+`reduce-max`, `matmul`, `gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`, `iota` (a constant range),
+`dynamic_update_slice` and `scatter_update` (both row writes). A scalar literal becomes a constant.
+
+A `scatter_update` takes a slot map the graph declares inside the rows it writes, because the vendor graph checks no index.
+The vendor's scatter has no index that writes nothing, so padding rows go to a scratch row that is then dropped.
+
+### Memory budget
+
+The NPU's buffers are pages of system memory. The device reports as its memory budget the total the driver's graph memory
+query states for them, which on the verified driver is the system's RAM. It is a limit on what the NPU addresses, not the
+memory that is free: the CPU, the GPU and other processes use the same RAM. If the driver states no total, the budget is
+unknown, and planning a split across the NPU and another device refuses the NPU. If the query itself fails, the device
+does not open.
 
 ### FP16 narrowing
 
@@ -200,9 +273,14 @@ The NPU computes in FP16, and a vendor compiler narrows an F32 graph silently. p
 device records a numerical contract (a normwise error bound measured against the F32 CPU oracle), `compile` runs
 `narrow_to_device_precision`, the first pass for this target:
 
-1. Each F32 argument gets a `Cast` to FP16 on entry.
-2. The whole graph computes in FP16.
-3. Each F32 result gets a `Cast` back on exit.
+1. Each F32 argument the graph computes on gets a `Cast` to FP16 on entry.
+2. All arithmetic runs in FP16.
+3. Each computed F32 result gets a `Cast` back on exit.
+
+A value the graph only moves is not narrowed. The vendor compiler also converts F32 tensors that a graph only moves, so poot
+passes such a tensor through the NPU as 32-bit integer words, which it moves unchanged. This covers a set of F32 values
+linked by moves (gathers, row writes, layout ops) where nothing computes any of them. If the graph computes on one, all
+of them are narrowed, so a copy it also publishes is the rounded one.
 
 The contract bounds the graph as a whole against its F32 evaluation, and the program's numerics class is `NarrowStorage`, the
 loosest tolerance. The FP16 types of the narrowed graph describe the region's interface, not every interior value: the interior
@@ -214,25 +292,45 @@ those tests to be re-validated rather than silently moving the reference. Two me
 | Case | Outcome |
 | --- | --- |
 | F32 arithmetic, no recorded contract | Typed capability error naming the missing contract |
+| An F32 value moved and also computed on, no recorded contract | The same error |
 | BF16 arithmetic | Refused; no contract covers it |
-| Data movement | Bit exact in any width the device carries |
+| Data movement of F16, I32, or F32 the graph only moves | Bit exact |
 
 ### Range checks
 
-The contract holds only for values FP16 can hold, so F32 magnitudes are limited to 65504.
+The contract holds only for values FP16 can hold, so F32 weights and the F32 values the graph computes on are limited to
+65504, and an F32 value the graph computes must stay below it.
 
 | Value | Checked | On failure |
 | --- | --- | --- |
 | Literal | At planning | `NarrowingRange`, except additive literals (below) |
-| Weight | Once, at upload | `NarrowingRangeUpload`, naming the element |
-| Other F32 inputs | Before each replay | Typed error naming argument and element; nothing runs |
-| F32 results | After each replay | Typed error |
+| Every F32 weight, even one the graph only moves | Once, at upload | `NarrowingRangeUpload`, naming the element |
+| Other F32 inputs the graph converts | Before each replay | Typed error naming argument and element; nothing runs |
+| Every F32 result the graph computes, which must be below 65504 | After each replay | Typed error naming argument and element |
+| Other F32 inputs, and F32 results, the graph only moves | Not checked | They keep any bit pattern |
 
-NaN weights and inputs are refused. An input of 65504 runs; 65520 (which rounds to infinity) is refused; a sum of in-range
-inputs that exceeds the range is refused as a result. An additive literal (an add or subtract operand) with a recorded contract
-saturates to +-65504, a mask sentinel acting as infinity. Multiplicative use stays refused, except the scale of an attention
-mask (a factor that comparisons alone fix to -1, 0 or 1, whose product is 0 or the sentinel). Infinite literals stay infinite,
-and NaN literals are refused.
+A computed value is checked as the graph's result, also when the step only copies it into a carried state afterwards.
+
+A NaN is refused in a weight and in any other input the graph converts. An input of 65504 runs; 65520 (which rounds to
+infinity) is refused.
+
+**A computed result of 65504 or more is refused.** The verified NPU saturates some FP16 overflows to exactly 65504,
+depending on the operation and the tensor shape, and a result of that magnitude cannot be told from one. The refusal also
+covers a true result in (65488, 65520), which FP16 rounds to 65504; a true result of 65488 or less is returned. An
+overflow the NPU returns past the range is refused, and so is the square root of a negative number, which came back as NaN
+at each shape measured.
+
+The check cannot tell a value the graph computed from one it passes through a converting operation, so an input, constant
+or weight of exactly 65504 that the graph returns (`a + 0`, a row written into a carried state, `w * 1`) is refused too.
+
+**An overflow inside the graph is not detected.** The checks see only what crosses the region's boundary. An intermediate
+value that overflows can saturate, and the result then lands anywhere in the range: `(40000 + 40000) - 40000` returned
+25504 on the verified NPU. A divide by zero, or by a divisor of very small magnitude, returns a wrong finite value, which
+no range check refuses.
+
+An additive literal (an add or subtract operand) with a recorded contract saturates to +-65504, a mask sentinel acting as
+infinity. Multiplicative use stays refused, except the scale of an attention mask (a factor that comparisons alone fix to
+-1, 0 or 1, whose product is 0 or the sentinel). Infinite literals stay infinite, and NaN literals are refused.
 
 ### Blob cache
 
@@ -247,6 +345,9 @@ Verified on an Intel Core Ultra (Lunar Lake) NPU, driver and compiler 1.38.0:
   tensors, an `F32` boundary around FP16 arithmetic, activation slots, carried state, replay over changing inputs) match the
   CPU oracle bit for bit on integer-valued inputs and within FP16 tolerance for `exp`, `div` and `sqrt`. The sign of a zero is
   not promised (`neg` of `+0` is `+0`).
+- **Moves are bit exact.** Random F32 bit patterns, NaN, infinity and subnormals among them, come back unchanged through
+  gather, `dynamic_update_slice`, transpose, reshape, slice, concat and broadcast. Reading rows out of an F32 or F16 state
+  and writing rows into one with `scatter_update`, padding included, is bit exact too.
 - **One compiled graph and one replay per step**, however many equations.
 - **A model's prompt step runs.** Qwen2.5-0.5B (its F16 GGUF, 24 layers) takes two consecutive 128-token chunks of one prompt,
   the second writing its KV at positions 128 to 255 over what the first wrote. Against the F32 CPU oracle the worst KV state
@@ -258,6 +359,8 @@ Refused with a typed capability (performance is not a goal):
 
 - `log`, `recip` and other unary ops.
 - BF16 arithmetic, and F32 arithmetic with no recorded contract.
+- A `scatter_update` whose slot map is not declared inside the rows it writes, and a row write that rounds its values as it
+  stores them (F32 into F16) with no recorded contract.
 - Converts through BF16 or an integer; integer to float is `IntegerToFloat`, since FP16 holds integers exactly only to 2048,
   unless the graph declares the integer inside that range (a position declared below a short cache is).
 - Softmax, attention and collectives.

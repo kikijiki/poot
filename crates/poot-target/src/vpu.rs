@@ -49,8 +49,9 @@ impl VendorCompilerId {
 }
 
 /// The numerical contract a region admits F32 values under on a device that computes in F16 (POOT-1178,
-/// POOT-ADR-0103): the planner converts the region's F32 inputs to F16 on entry and its F32 results back on
-/// exit, the region's graph is typed over F16, and the contract bounds what that costs.
+/// POOT-ADR-0103): the planner converts the F32 inputs a region computes on to F16 on entry and its computed F32
+/// results back on exit, those values are typed F16 in the region's graph, and the contract bounds what that
+/// costs. F32 values the region only moves are not converted and keep their bits.
 ///
 /// The reference is the F32 evaluation of the region (tier 2 of ADR-0101), and the bound is normwise: for every F32
 /// result of a region, `max |narrowed - reference| / max |reference|`. The F16 types of the narrowed graph describe
@@ -78,17 +79,33 @@ impl VendorCompilerId {
 /// one. An integer converts to FP16 only when the graph declares it inside FP16's exact integers (`[-2048, 2048]`,
 /// as a position declared below a short cache is): otherwise the conversion is refused.
 ///
-/// The bound holds only for finite values the narrowed width can hold: an F32 value beyond
-/// [`NarrowingContract::max_magnitude`] narrows to infinity and the error is unbounded. That range is a
-/// precondition of the contract, checked where the host can: literals when the region is planned, a constant once, as it is
-/// uploaded, the region's F32 inputs before each replay and its F32 results after it.
+/// The bound holds only for finite values the narrowed width can hold: past
+/// [`NarrowingContract::max_magnitude`] the error is unbounded. That range is a precondition of the contract,
+/// checked where the host can: literals when the region is planned, a constant once, as it is uploaded, the other
+/// F32 inputs the region converts before each replay, and the F32 results it computed after it. An F32 argument
+/// the region only moves is not narrowed, so the range does not bind it.
+///
+/// Results are held to a stricter comparison than inputs ([`NarrowingContract::admits_result`]). The NPU4 saturates
+/// some FP16 overflows to exactly `max_magnitude` (the vendor compiler turns the clamp on in the DPU's FP16
+/// output), so a computed result of that magnitude cannot be told from an overflow, and a result of
+/// `max_magnitude` or more is refused. That also refuses a true result in (65488, 65520), which FP16 rounds to
+/// 65504; a true result of 65488 or less rounds to 65472 or below and is returned. Inputs, constants and literals
+/// are admitted up to `max_magnitude`, but the check cannot tell a value the graph computed from one it passes
+/// through a converting operation: an input, constant or weight of exactly 65504 that the graph returns (`a + 0`,
+/// a row written into a state, `w * 1`) is a computed result and is refused.
+///
+/// What the checks do not see: they read only what crosses the region's boundary. An overflow inside the region can
+/// still saturate, and the result then lands anywhere (`(40000 + 40000) - 40000` returns 25504), so it is not
+/// detected (POOT-1703). Divide by a zero or very small divisor returns a wrong finite value, which no range
+/// check refuses (POOT-1704).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NarrowingContract {
     /// The bound in parts per million of the reference result's largest magnitude. No production code reads the
     /// number; the derived equality and hash do, so two contracts that differ in it are two device descriptions.
     max_relative_error_ppm: u32,
-    /// The largest magnitude an F32 input, literal or result may have for the bound to hold: the largest
-    /// finite value of the narrower width (65504 for FP16).
+    /// The largest magnitude an F32 literal, constant or converted input may have for the bound to hold: the
+    /// largest finite value of the narrower width (65504 for FP16). A computed result must stay below it
+    /// ([`NarrowingContract::admits_result`]).
     pub max_magnitude: u32,
 }
 
@@ -107,9 +124,18 @@ impl NarrowingContract {
         self.max_relative_error_ppm
     }
 
-    /// Whether `value` is inside the range the bound holds for. NaN and infinity are not.
+    /// Whether `value`, a literal, a constant or an input the region converts, is inside the range the bound holds
+    /// for: up to `max_magnitude` itself. NaN and infinity are not.
     pub fn admits(&self, value: f32) -> bool {
         value.abs() <= self.max_magnitude as f32
+    }
+
+    /// Whether `value`, an F32 result the region computed, is admitted: strictly below `max_magnitude`. The device
+    /// saturates some overflows to `max_magnitude`, so a result of that magnitude may be one, and it is refused
+    /// (which also refuses a true result in (65488, 65520) for FP16, and an input or constant of 65504 the graph
+    /// returns unchanged). NaN and infinity are not admitted either.
+    pub fn admits_result(&self, value: f32) -> bool {
+        value.abs() < self.max_magnitude as f32
     }
 }
 
@@ -121,7 +147,8 @@ pub struct VpuCaps {
     pub target: VpuTargetId,
     /// The driver compiler that compiles regions for this device.
     pub compiler: Queried<VendorCompilerId>,
-    /// Bytes of device-visible host memory the program's arenas may total.
+    /// What the driver says one process may allocate of the memory the NPU's buffers come from, in bytes: the
+    /// bound admission holds what this device addresses to. It is not what is free.
     pub memory_budget_bytes: Queried<u64>,
     /// The contract F32 values are narrowed to the part's native float width under; `None` when none is recorded,
     /// which makes every F32 arithmetic equation a typed refusal naming the missing contract.
@@ -155,5 +182,30 @@ mod tests {
         ] {
             assert!(!FP16.admits(refused), "{refused}");
         }
+    }
+
+    /// A computed result is admitted only strictly inside the range, because the device saturates some overflows to
+    /// exactly 65504: 65504 itself, the next F32 above it (and every larger one), the negative twins, NaN and both
+    /// infinities are refused, the F32 just below 65504 is admitted, and an input of 65504 is still admitted.
+    ///
+    /// Mutation: change `admits_result` to `<=`; the 65504 rows go red.
+    #[test]
+    fn a_computed_result_is_admitted_only_strictly_inside_the_range() {
+        let below = f32::from_bits(65_504.0f32.to_bits() - 1);
+        for admitted in [0.0, -0.0, 1.0, below, -below] {
+            assert!(FP16.admits_result(admitted), "{admitted}");
+        }
+        for refused in [
+            65_504.0,
+            -65_504.0,
+            65_504.5,
+            -65_504.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert!(!FP16.admits_result(refused), "{refused}");
+        }
+        assert!(FP16.admits(65_504.0), "an input of 65504 is admitted");
     }
 }

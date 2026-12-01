@@ -2,7 +2,7 @@
 
 use super::{
     FragmentMajor, FragmentRole, Local, MemoryOrdering, MemoryScope, Operand, Place, Rvalue,
-    WmmaDtype, WmmaMat, WmmaShape, verify,
+    WmmaDtype, WmmaShape, verify,
 };
 
 ir_node! {
@@ -37,17 +37,21 @@ ir_node! {
         /// Matrix-fragment load (spec 025/154, card 530), executed by the fragment's holder
         /// ([`crate::FragmentHolder`]): one target-neutral op, lowered per target by `poot_codegen::emit`
         /// (AMDGCN/NVPTX WMMA, SPIR-V cooperative matrix, the AIE2p vector registers). `dst`
-        /// is a fragment local declared `Ty::Fragment(FragmentTy::matrix(which, dtype, shape))`; the
-        /// verifier rejects any other declaration. `tile` is the address of the tile's first element (a
-        /// slice element place); `stride` the row stride in elements.
+        /// is a fragment local declared with `role` over `dtype` and `shape` (an `A`/`B` operand row-major,
+        /// or the accumulator); the verifier rejects any other declaration. An operand tile holds `dtype`
+        /// elements, an accumulator tile f32, which is how a running sum kept in memory continues (the AIE
+        /// core's carried contraction run; GPU targets reload an accumulator from workgroup memory with
+        /// [`Statement::WmmaLoadLds`] and refuse this role). `tile` is the address of the tile's first element,
+        /// a slice element or, for a one-core fragment, a private array element; `stride` the row stride in
+        /// elements.
         WmmaLoad {
-            /// Whether `dst` is the `A` or `B` fragment.
-            which: WmmaMat,
+            /// Which fragment `dst` is.
+            role: FragmentRole,
             /// The operand element dtype.
             dtype: WmmaDtype,
             /// The tile shape.
             shape: WmmaShape,
-            /// The slice element place of the tile's first element.
+            /// The place of the tile's first element.
             tile: Place,
             /// The row stride, in elements.
             stride: u32,
