@@ -111,7 +111,7 @@ fn a_cancel_during_a_step_releases_after_that_step_commits_and_before_the_next()
     drop(tx);
     let metrics = test_metrics("cancel-order");
     assert!(matches!(
-        run_engine(&mut engine, &rx, &metrics),
+        run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting()),
         Exit::Shutdown
     ));
     let events = engine.events();
@@ -396,7 +396,7 @@ fn a_refused_step_fails_its_requests_and_the_engine_keeps_serving() {
         submitted
     });
     drop(tx);
-    let exit = run_engine(&mut engine, &thread_rx, &metrics);
+    let exit = run_engine(&mut engine, &thread_rx, &metrics, &EngineHealth::starting());
     let late = sender.join().unwrap();
     assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
     for request in &first_wave {
@@ -552,7 +552,7 @@ fn a_step_whose_results_do_not_match_its_rows_is_a_fault_and_commits_nothing() {
     tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
     drop(tx);
     let metrics = test_metrics("mismatch");
-    let exit = run_engine(&mut engine, &rx, &metrics);
+    let exit = run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
     assert!(
         matches!(&exit, Exit::Fault(fault) if matches!(fault.cause, EngineError::StepMismatch)),
         "{exit:?}"
@@ -665,4 +665,287 @@ fn an_encode_step_failing_with_the_engine_intact_fails_only_its_request() {
     assert!(status.contains("200"), "{status} {body}");
     assert_eq!(body["status"], "serving", "{body}");
     drop(engine);
+}
+
+/// POOT-1259: the stall wait starts when the loop takes work on and only progress restarts it: a loop
+/// that comes round again with the same work does not. With no work, progress starts no wait.
+///
+/// Mutations: restart the wait in `work_pending`; start one in `progressed` while there is none.
+#[test]
+fn only_progress_restarts_the_stall_wait() {
+    let health = EngineHealth::starting();
+    health.progressed();
+    assert_eq!(health.waiting_since_for_test(), None, "no work, no wait");
+    health.work_pending();
+    let began = health.waiting_since_for_test().expect("work waits");
+    std::thread::sleep(Duration::from_millis(2));
+    health.work_pending();
+    assert_eq!(health.waiting_since_for_test(), Some(began));
+    health.progressed();
+    assert!(health.waiting_since_for_test() > Some(began));
+    health.idle();
+    assert_eq!(health.waiting_since_for_test(), None);
+}
+
+/// POOT-1259: an encode step and an administration operation each restart the stall wait when they
+/// return. One encode job and two administration jobs are queued; with no sequence open they run one an
+/// iteration, an encode first. Each administration call finds a wait that began after the call before it
+/// ran.
+///
+/// Mutations: drop the `progressed` call after `ServeEngine::encode`, or the one after
+/// `ServeEngine::admin`; the next call's wait began before the call it follows.
+#[test]
+fn an_encode_step_and_an_administration_operation_restart_the_stall_wait() {
+    /// `(call, when the wait it found began, when it ran)`.
+    type Calls = Arc<Mutex<Vec<(&'static str, Instant, Instant)>>>;
+    fn note(health: &EngineHealth, calls: &Calls, call: &'static str) {
+        let since = health.waiting_since_for_test().expect("a queued job waits");
+        calls.lock().unwrap().push((call, since, Instant::now()));
+        // The call takes a while, so a wait from before it is not read as one from after.
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let health = EngineHealth::serving_for_test("fake", 1, 64);
+    let calls = Calls::default();
+    let mut engine = RecordingEngine::new(1);
+    engine.on_encode = {
+        let (health, calls) = (health.clone(), Arc::clone(&calls));
+        Box::new(move |_| {
+            note(&health, &calls, "encode");
+            Err(refused())
+        })
+    };
+    engine.on_admin = {
+        let (health, calls) = (health.clone(), Arc::clone(&calls));
+        Box::new(move || note(&health, &calls, "admin"))
+    };
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let (encode_reply, _encode_answer) = mpsc::channel();
+    tx.send(EngineMsg::Encode(crate::types::EncodeJob {
+        rows: vec![EncodeRow {
+            ids: vec![1],
+            types: Vec::new(),
+        }],
+        reply: encode_reply,
+        cancel: Arc::default(),
+    }))
+    .unwrap();
+    let mut admin_answers = Vec::new();
+    for _ in 0..2 {
+        let (reply, answer) = mpsc::channel();
+        tx.send(EngineMsg::Admin(crate::types::AdminJob {
+            request: crate::types::AdminRequest::List,
+            reply,
+        }))
+        .unwrap();
+        admin_answers.push(answer);
+    }
+    drop(tx);
+    let metrics = test_metrics("progress-after-calls");
+    let exit = run_engine(&mut engine, &rx, &metrics, &health);
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
+    let calls = calls.lock().unwrap().clone();
+    let order: Vec<&str> = calls.iter().map(|&(call, ..)| call).collect();
+    assert_eq!(order, ["encode", "admin", "admin"]);
+    for pair in calls.windows(2) {
+        let [(before, _, ran), (after, since, _)] = pair else {
+            unreachable!("windows of two")
+        };
+        assert!(
+            since >= ran,
+            "the {after} call's wait began before the {before} call before it ran"
+        );
+    }
+}
+
+/// POOT-1259: what the prepared engine already holds is published when the loop starts, before any
+/// request.
+///
+/// Mutation: no `refresh_gauges` at the top of `Scheduler::run`; the device bytes read 0.
+#[test]
+fn the_loop_publishes_what_the_engine_holds_before_any_request() {
+    let mut engine = RecordingEngine::new(1);
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    drop(tx);
+    let metrics = test_metrics("startup-gauges");
+    let exit = run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
+    assert_eq!(
+        metrics.cache.gpu_vram_used_bytes.load(Ordering::Relaxed),
+        1024,
+        "the bytes the fake engine holds"
+    );
+}
+
+/// What the loop publishes with nothing running: no sequence holds a row and no KV block is used.
+fn assert_idle_gauges(metrics: &Metrics) {
+    assert_eq!(
+        (
+            metrics.batch_size.load(Ordering::Relaxed),
+            metrics.cache.kv_used_blocks.load(Ordering::Relaxed),
+        ),
+        (0, 0),
+        "(batch_size, kv_cache_blocks_used) of an idle engine"
+    );
+}
+
+/// POOT-1259: a step refused after one that ran fails its request and releases its sequence with no
+/// later step, and the loop publishes the released row and blocks.
+///
+/// Mutation: publish the gauges only after a completed step (no `refresh_gauges` in `fail_slot`); the
+/// idle engine still reads one sequence and one block.
+#[test]
+fn a_refused_step_leaves_no_sequence_and_no_kv_block_published() {
+    let mut engine = RecordingEngine::new(1).on_step(|step, _| {
+        if step == 2 {
+            return Err(refused());
+        }
+        Ok(())
+    });
+    let (exit, metrics, submitted) = serve(&mut engine, vec![JobSpec::new("ab", 4)]);
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
+    assert!(matches!(outcome(&submitted[0]).1, GenEvent::Failed(_)));
+    assert_idle_gauges(&metrics);
+}
+
+/// POOT-1259: a cancel that leaves no work releases its sequence between steps, and the loop publishes
+/// the released row and blocks though no step follows.
+///
+/// Mutation: no `refresh_gauges` in `finish`; the idle engine still reads one sequence and one block.
+#[test]
+fn a_cancel_that_leaves_no_work_leaves_no_sequence_and_no_kv_block_published() {
+    let (job, submitted) = JobSpec::new("ab", 1000).build();
+    let cancel = Arc::clone(&submitted.cancel);
+    let mut engine = RecordingEngine::new(1).on_step(move |step, _| {
+        if step == 2 {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    });
+    let (tx, rx) = mpsc::channel();
+    tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
+    drop(tx);
+    let metrics = test_metrics("cancel-gauges");
+    let exit = run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
+    assert_eq!(metrics.requests_cancelled.load(Ordering::Relaxed), 1);
+    assert_idle_gauges(&metrics);
+}
+
+/// `GET /health` until its body's `status` is `wanted`, for at most 60 s.
+fn health_reaches(health: &EngineHealth, wanted: &str) -> (String, serde_json::Value) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (status, body) = health_over_http(health);
+        if body["status"] == wanted {
+            return (status, body);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/health never read {wanted}: {status} {body}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// POOT-1259 SC-002: the engine's step stops returning, as a hung device call does, with a second job
+/// queued behind it. The thread is alive, and `/health` still turns 503 `stalled` once the stall
+/// timeout passes with no completed step, with the plan's facts. A reader with a longer timeout still
+/// reads `serving`, so the timeout is what decides. Once the step returns the loop works through both
+/// jobs and `/health` is `serving` again, and an engine with no work stays so however long it idles.
+///
+/// Mutation: report liveness only (answer `serving` whatever `EngineHealth::stalled` says); `/health`
+/// never reads `stalled` and the row goes red.
+#[test]
+fn a_step_that_never_returns_turns_health_stalled_while_a_job_is_queued() {
+    const STALL: Duration = Duration::from_millis(200);
+    let (blocked_tx, blocked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let engine = RecordingEngine::new(1).on_step(move |step, _| {
+        if step == 2 {
+            blocked_tx.send(()).expect("the row waits for the block");
+            let _ = release_rx.recv_timeout(Duration::from_secs(120));
+        }
+        Ok(())
+    });
+    let health = EngineHealth::serving_for_test("fake", 1, 64).with_stall_timeout(STALL);
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let metrics = Arc::new(test_metrics("stalled"));
+    let (running, running_events) = JobSpec::new("ab", 4).build();
+    let (queued, queued_events) = JobSpec::new("cd", 4).build();
+    tx.send(EngineMsg::Generate(Box::new(running))).unwrap();
+    tx.send(EngineMsg::Generate(Box::new(queued))).unwrap();
+    let thread = {
+        let (metrics, health) = (Arc::clone(&metrics), health.clone());
+        std::thread::spawn(move || run_engine_thread(engine, rx, &metrics, &health))
+    };
+    blocked_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the engine reached its second step");
+
+    let (status, body) = health_reaches(&health, "stalled");
+    assert_eq!(status, "HTTP/1.1 503 Service Unavailable", "{body}");
+    assert_eq!(body["engine_loaded"], true, "{body}");
+    assert_eq!(body["backend"], "fake", "{body}");
+    assert_eq!(body["rows"], 1, "{body}");
+    assert!(body["seconds_without_progress"].is_u64(), "{body}");
+    let patient = health.clone().with_stall_timeout(Duration::from_secs(3600));
+    let (status, body) = health_over_http(&patient);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(body["status"], "serving", "{body}");
+
+    release_tx.send(()).expect("the step waits");
+    for request in [&running_events, &queued_events] {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match request.replies.recv_timeout(Duration::from_secs(60)) {
+                Ok(GenEvent::Done(..)) => break,
+                Ok(_) => assert!(Instant::now() < deadline, "the request never finished"),
+                Err(error) => panic!("the request did not finish: {error}"),
+            }
+        }
+    }
+    let (status, body) = health_reaches(&health, "serving");
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    // The loop is alive and has nothing to do: no step is awaited.
+    std::thread::sleep(STALL * 3);
+    assert_eq!(health.stalled(), None, "an idle engine is not stalled");
+    drop(tx);
+    thread.join().expect("the loop ends once the queue closes");
+}
+
+/// POOT-1259: a loop that keeps completing steps is not stalled, however long its work takes in all.
+/// Sixty steps of 25 ms run for several times the 600 ms stall timeout.
+///
+/// Mutation: drop the `progressed` call after `ServeEngine::step`; the wait that began when the job
+/// arrived is never restarted, and the loop reads stalled while it steps.
+#[test]
+fn a_loop_that_completes_steps_is_not_stalled_however_long_its_work_runs() {
+    const STALL: Duration = Duration::from_millis(600);
+    let engine = RecordingEngine::new(1).on_step(|_, _| {
+        std::thread::sleep(Duration::from_millis(25));
+        Ok(())
+    });
+    let health = EngineHealth::serving_for_test("fake", 1, 64).with_stall_timeout(STALL);
+    let (tx, rx) = mpsc::channel::<EngineMsg>();
+    let metrics = Arc::new(test_metrics("progressing"));
+    let (job, submitted) = JobSpec::new("ab", 60).build();
+    tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
+    drop(tx);
+    let started = Instant::now();
+    let thread = {
+        let (metrics, health) = (Arc::clone(&metrics), health.clone());
+        std::thread::spawn(move || run_engine_thread(engine, rx, &metrics, &health))
+    };
+    while !thread.is_finished() {
+        let stalled = health.stalled();
+        assert_eq!(stalled, None, "a stepping loop read as stalled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        started.elapsed() > STALL * 2,
+        "the work outlasted the stall timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(outcome(&submitted).1, GenEvent::Done(..)));
+    thread.join().expect("the loop ends once the work is done");
 }

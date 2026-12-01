@@ -1,4 +1,5 @@
-use crate::aql::{AqlRingWriter, DispatchGeometry, LiveAqlChunkSink};
+use crate::PacketBlock;
+use crate::aql::{AqlRingWriter, LiveAqlChunkSink};
 use crate::context::{
     Abandoned, DevicePoison, DeviceTiming, Held, PendingSubmission, WaitFailure, ticks_to_duration,
 };
@@ -497,7 +498,7 @@ impl RocmContext {
         })
     }
 
-    /// Shared bounded completion wait for `dispatch`, `enqueue_graph_batched` and `dma_copy`. Polls
+    /// Shared bounded completion wait for `dispatch`, an enqueued block and `dma_copy`. Polls
     /// `hsa_signal_wait_scacquire` in short chunks (not one `timeout_hint = u64::MAX` wait) so a lost
     /// completion signal surfaces as `QueueWaitTimeout` instead of an infinite host spin.
     ///
@@ -549,6 +550,7 @@ impl RocmContext {
     /// Wait for `completion` to drop below 1, under the context's bound. The signal is left as it
     /// is: the caller destroys it on success, or abandons it with what it covers.
     fn await_signal(&self, completion: bindings::hsa_signal_t) -> Result<(), WaitFailure> {
+        let started = std::time::Instant::now();
         let awaited = await_below_one(
             self.wait_timeout,
             COMPLETION_SPIN_WINDOW,
@@ -568,6 +570,7 @@ impl RocmContext {
             },
             || self.timeouts.fault().is_some(),
         );
+        self.record_blocked(started.elapsed());
         match awaited {
             Awaited::Completed => Ok(()),
             Awaited::TimedOut => Err(WaitFailure::TimedOut),
@@ -589,10 +592,8 @@ impl RocmContext {
     /// points at and the kernel's code object stay alive whatever the caller does with its own
     /// handles (see [`Self::wait_completion_bounded`]).
     ///
-    /// `elements` is `kernarg`'s packed buffers' native element kinds, in kernarg slot order (card 608,
-    /// SC-002): checked against `kernel.args()` before any submission, since a
-    /// ROCm kernarg is one opaque byte blob by this point - the caller that flattened it into `kernarg`
-    /// (e.g. `poot-rocm-device`'s `build_flat_kernarg`) is the one place that still knows what each slot is.
+    /// `elements` is `kernarg`'s packed buffers' native element kinds, in kernarg slot order, checked with
+    /// the geometry before any submission, as [`Self::prepare_dispatch`] checks them.
     pub fn dispatch(
         &self,
         kernel: &KernelHandle,
@@ -601,92 +602,51 @@ impl RocmContext {
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
     ) -> Result<(), RocmError> {
-        poot_codegen::check_element_schema(kernel.args(), elements)?;
-        self.enqueue(
-            &[(kernel.clone(), kernarg.clone(), grid, block)],
-            "dispatch",
-        )?;
+        let prepared = self.prepare("dispatch", kernel, kernarg, elements, grid, block)?;
+        self.enqueue(&PacketBlock::new([prepared]), "dispatch")?;
         self.complete_pending("dispatch")
     }
 
-    /// Enqueue a batch of kernels with a single doorbell ring per chunk, without waiting for it. All AQL
-    /// packets are written to the ring, then the doorbell rung once; the CP processes them in order
-    /// (BARRIER bit set). Only the last packet has a completion signal (on a context built with
+    /// Enqueue `block` with a single doorbell ring per chunk, without waiting for it. Its packets are copied
+    /// into the ring, then the doorbell rung once; the CP processes them in order (BARRIER bit set). Only the
+    /// last packet has a completion signal (on a context built with
     /// [`RocmContextOptions::device_timing`] every packet has its own); otherwise earlier ones use
     /// `HSA_SIGNAL_INVALID`. The batch is complete only after [`Self::synchronize`] (or any call that
-    /// synchronizes first, like [`Self::read_bytes`]) returns: until then the batch holds each
-    /// dispatch's kernel (and so its code object) and bound kernarg (and so every data buffer it
-    /// binds), whatever the caller does with its own handles, and enqueues of later batches order after
-    /// this one behind the barrier.
-    ///
-    /// Each entry is `(kernel, kernarg, grid, block)`, the kernarg bound to that kernel
-    /// ([`Self::bind_kernarg`]). `elements[i]` is `dispatches[i]`'s
-    /// packed buffers' native element kinds (see [`Self::dispatch`]); checked against `dispatches[i].0`'s
-    /// schema before any submission (card 608, SC-002).
+    /// synchronizes first, like [`Self::read_bytes`]) returns: until then the batch holds the block, and so
+    /// each dispatch's code object, kernarg and every data buffer it binds, whatever the caller does with its
+    /// own handles, and enqueues of later batches order after this one behind the barrier. The block was
+    /// checked when it was prepared ([`Self::prepare_dispatch`]); nothing is checked per dispatch here.
     ///
     /// When the batch exceeds half the queue size it is dispatched in chunks, spinning on `read_index`
     /// until each fits. Returns the number of physical AQL batch submissions (doorbell rings), which
-    /// exceeds one when `dispatches` does not fit in a single chunk.
-    pub fn enqueue_graph_batched(
-        &self,
-        dispatches: &[BatchedDispatch],
-        elements: &[&[poot_target::ElementKind]],
-    ) -> Result<usize, RocmError> {
-        let n = dispatches.len();
-        if n == 0 {
+    /// exceeds one when the block does not fit in a single chunk.
+    pub fn enqueue_block(&self, block: &PacketBlock) -> Result<usize, RocmError> {
+        if block.is_empty() {
             return Ok(0);
         }
-        assert_eq!(
-            elements.len(),
-            n,
-            "enqueue_graph_batched: dispatches and elements must be reported pairwise (caller bug)"
-        );
-        for ((kernel, _, _, _), &elems) in dispatches.iter().zip(elements) {
-            poot_codegen::check_element_schema(kernel.args(), elems)?;
-        }
-        self.enqueue(dispatches, "enqueue_graph_batched")
+        self.enqueue(block, "enqueue_block")
     }
 
-    /// Publish `dispatches` through the queue's publication contract and record the last packet's
-    /// completion signal as pending; [`Self::complete_pending`] waits on it through
+    /// Publish the packets of `block` (not empty) through the queue's publication contract and record the
+    /// last packet's completion signal as pending; [`Self::complete_pending`] waits on it through
     /// `wait_completion_bounded`, so a lost signal surfaces as `QueueWaitTimeout` instead of an
     /// infinite host spin (the card-188 batched-serve hang, likely the card-186 gemma4-MoE hang).
     /// Returns the number of physical submissions.
     ///
-    /// A poisoned context is refused before the queue is touched, and every dispatch's geometry is
-    /// validated before any slot is reserved ([`DispatchGeometry::new`]). Once the publisher has
-    /// reserved ring slots, a failure (the queue-space wait timing out) can leave packets in flight and a slot
-    /// reserved but never published, so it leaks the completion signal like a timed-out completion
-    /// wait and poisons the context.
-    fn enqueue(
-        &self,
-        dispatches: &[BatchedDispatch],
-        tag: &'static str,
-    ) -> Result<usize, RocmError> {
+    /// A poisoned context is refused before the queue is touched. Once the publisher has reserved ring
+    /// slots, a failure (the queue-space wait timing out) can leave packets in flight and a slot reserved but
+    /// never published, so it leaks the completion signal like a timed-out completion wait and poisons the
+    /// context.
+    fn enqueue(&self, block: &PacketBlock, tag: &'static str) -> Result<usize, RocmError> {
         self.ensure_not_poisoned(tag)?;
         // The packets read what upload copies wrote: every copy in flight lands before any is published.
         self.drain_uploads(tag)?;
-        let validated = dispatches
-            .iter()
-            .enumerate()
-            .map(|(dispatch, (kernel, kernarg, grid, block))| {
-                DispatchGeometry::new(*grid, *block)
-                    .map(|geometry| (kernel.clone(), kernarg.clone(), geometry))
-                    .map_err(|violation| RocmError::InvalidDispatchGeometry {
-                        op: tag,
-                        dispatch,
-                        grid: *grid,
-                        block: *block,
-                        violation,
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
 
         // Create a completion signal for the last packet, initialised to 1; the packet decrements it.
         // A timed context also gives every earlier packet its own, so the profiler can report each
         // dispatch's start and end.
         let timed_packets = if self.device_timing.is_some() {
-            validated.len() - 1
+            block.len() - 1
         } else {
             0
         };
@@ -720,26 +680,19 @@ impl RocmContext {
             context: self,
             doorbell: q.doorbell_signal,
             writer: AqlRingWriter {
-                dispatches: &validated,
+                packets: block.packets(),
                 completion,
                 dispatch_signals: &dispatch_signals,
                 ring,
                 header,
             },
         };
-        let published = publication::publish_chunks(dispatches.len(), queue_size, &mut publisher);
+        let published = publication::publish_chunks(block.len(), queue_size, &mut publisher);
         let batch = PendingSubmission {
             signal: completion,
             held: Held {
                 staging: None,
-                kernels: dispatches
-                    .iter()
-                    .map(|(kernel, _, _, _)| kernel.clone())
-                    .collect(),
-                kernargs: dispatches
-                    .iter()
-                    .map(|(_, kernarg, _, _)| kernarg.clone())
-                    .collect(),
+                block: Some(block.clone()),
                 dispatch_signals,
             },
         };
@@ -888,6 +841,29 @@ impl RocmContext {
     pub fn batch_waits(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.batch_waits)
     }
+
+    /// The host time spent blocked in the context's waits since it opened: every wait on a completion or
+    /// copy signal, and every wait for room in the queue. A monotonic total, for a caller that takes the
+    /// difference across a call.
+    pub fn blocked_time(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(
+            self.blocked_nanos
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Count one wait of `elapsed` into [`Self::blocked_time`].
+    pub(crate) fn record_blocked(&self, elapsed: std::time::Duration) {
+        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.blocked_nanos
+            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether replays of this context time their packets: it was opened with
+    /// [`RocmContextOptions::device_timing`].
+    pub fn measures_device_time(&self) -> bool {
+        self.device_timing.is_some()
+    }
 }
 
 /// A kernel of a loaded [`HsacoModule`]: shares the module, so the code object its packets name by
@@ -896,8 +872,8 @@ impl RocmContext {
 /// The only constructor is [`RocmContext::lookup_kernel`], which takes a genuinely loaded module, so
 /// safe code cannot forge a `kernel_object` that points an AQL packet at an arbitrary address. The handle
 /// also carries the argument schema `load_hsaco` copied from the `CompiledKernel` it loaded (card 608),
-/// so `RocmContext::dispatch`/`enqueue_graph_batched` can check a dispatch's bound buffers before
-/// submission even though a ROCm kernarg is one opaque byte blob by then.
+/// so [`RocmContext::prepare_dispatch`] can check a dispatch's bound buffers before it is encoded, even
+/// though a ROCm kernarg is one opaque byte blob by then.
 ///
 /// ```compile_fail,E0451
 /// fn forge(module: std::sync::Arc<poot_rocm_runtime::HsacoModule>) -> poot_rocm_runtime::KernelHandle {
@@ -916,10 +892,6 @@ impl RocmContext {
 pub struct KernelHandle {
     module: Arc<HsacoModule>,
 }
-
-/// One flattened entry of [`crate::RocmContext::enqueue_graph_batched`]'s dispatch list: the kernel, its
-/// bound kernarg, then the workgroup and the grid sizes.
-pub type BatchedDispatch = (KernelHandle, BoundKernarg, (u32, u32, u32), (u32, u32, u32));
 
 impl KernelHandle {
     /// The AQL packet's `kernel_object` field.

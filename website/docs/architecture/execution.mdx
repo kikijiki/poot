@@ -69,9 +69,9 @@ counts every retained arena.
 | Backend | Capture (once) | Per token |
 | --- | --- | --- |
 | PTX | `cuStreamBeginCapture`, launch every plan, instantiate | Write slots, `cuGraphLaunch`, copy logits, sync. |
-| ROCm | Record the AQL packets of every plan. | Write slots, resubmit packets, read back. |
+| ROCm | Check every dispatch and encode its AQL packet into one block. | Write slots, copy the packet block into the queue, read back. |
 | Vulkan | Record command buffers (pipeline bind, descriptor bind, dispatch or copy, full barrier). | Write slots, resubmit verbatim with a fence wait each, raise the staged kernel fault at `synchronize`. |
-| wgpu | Build pipelines and bind groups, cache the dispatch list. | Write slots, encode from cache, submit, map. |
+| wgpu | Build pipelines and bind groups, cache the dispatch list cut into submits. | Write slots, encode from cache, submit, map. |
 
 - **Vulkan:** descriptor sets are baked at record time. A device with a watchdog budget gets several command buffers per replay,
   cut by the planner's per-dispatch work weight.

@@ -260,7 +260,16 @@ pub(crate) struct DriverEngine {
 }
 
 impl DriverEngine {
-    pub(crate) fn new(driver: Driver<Serving>, handle: Arc<ModelHandle>, view: EngineView) -> Self {
+    /// `health` hears from every entry the driver prepares while it serves: one administration call
+    /// compiles many, so the stall timeout bounds each compile and not the call.
+    pub(crate) fn new(
+        mut driver: Driver<Serving>,
+        handle: Arc<ModelHandle>,
+        view: EngineView,
+        health: &EngineHealth,
+    ) -> Self {
+        let progress = health.clone();
+        driver.observe_prepared_entries(move || progress.progressed());
         Self {
             driver,
             handle,
@@ -562,6 +571,9 @@ pub(crate) enum Exit {
 struct Scheduler<'a, E: ServeEngine> {
     engine: &'a mut E,
     metrics: &'a Metrics,
+    /// Told when the loop has work and each time it completes a step, which is how `/health` sees a
+    /// loop that stopped.
+    health: &'a EngineHealth,
     rx: &'a Receiver<EngineMsg>,
     slots: Vec<Slot<E::Seq>>,
     waiting: VecDeque<Job>,
@@ -581,10 +593,12 @@ pub(crate) fn run_engine<E: ServeEngine>(
     engine: &mut E,
     rx: &Receiver<EngineMsg>,
     metrics: &Metrics,
+    health: &EngineHealth,
 ) -> Exit {
     let mut scheduler = Scheduler {
         engine,
         metrics,
+        health,
         rx,
         slots: Vec::new(),
         waiting: VecDeque::new(),
@@ -607,10 +621,18 @@ pub(crate) fn run_engine<E: ServeEngine>(
 
 impl<E: ServeEngine> Scheduler<'_, E> {
     fn run(&mut self) -> Result<(), EngineFault> {
+        // What the prepared engine already holds, before any request.
+        self.refresh_gauges();
         loop {
+            if self.idle() {
+                self.health.idle();
+            }
             self.intake();
             if self.closed && self.idle() {
                 return Ok(());
+            }
+            if !self.idle() {
+                self.health.work_pending();
             }
             self.release_cancelled()?;
             self.run_exclusive()?;
@@ -727,7 +749,11 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             } else if admin_ready {
                 let job = self.admins.pop_front().expect("checked non-empty");
                 self.last_was_encode = false;
-                let _ = job.reply.send(self.engine.admin(job.request));
+                let outcome = self.engine.admin(job.request);
+                self.health.progressed();
+                // A loaded or unloaded adapter changes what the engine holds and has compiled.
+                self.refresh_gauges();
+                let _ = job.reply.send(outcome);
             } else {
                 break;
             }
@@ -741,8 +767,11 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             reply,
             cancel,
         } = job;
-        match self.engine.encode(&rows) {
+        let result = self.engine.encode(&rows);
+        self.health.progressed();
+        match result {
             Ok(encoded) => {
+                self.stepped();
                 deliver_terminal::<EncodeReply>(self.metrics, &reply, Ok(encoded));
                 Ok(())
             }
@@ -871,6 +900,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
                 .collect();
             self.engine.step(&mut rows)
         };
+        self.health.progressed();
         let results = match results {
             Ok(results) => results,
             Err(error) if error.class() != FailureClass::Fault => {
@@ -930,7 +960,7 @@ impl<E: ServeEngine> Scheduler<'_, E> {
                 Err(failure) => self.fail_slot(slot, failure)?,
             }
         }
-        self.refresh_gauges();
+        self.stepped();
         Ok(())
     }
 
@@ -955,6 +985,8 @@ impl<E: ServeEngine> Scheduler<'_, E> {
             }
         };
         record_prefix_outcome(&self.metrics.cache, outcome);
+        // Its row and blocks are back, between steps too: published before the client hears.
+        self.refresh_gauges();
         tracing::debug!(generated = slot.generated, ?fate, ?outcome, "request done");
         match fate {
             SlotFate::Finished { reason } => {
@@ -970,6 +1002,10 @@ impl<E: ServeEngine> Scheduler<'_, E> {
     /// End `slot` with a failure. Its sequence did not run to an end, so it registers no prefix.
     fn fail_slot(&mut self, slot: Slot<E::Seq>, failure: Failure) -> Result<(), EngineFault> {
         let released = self.engine.release(slot.seq, Release::Preempted);
+        // A refused step ends here with no completed step to publish what it gave back.
+        if released.is_ok() {
+            self.refresh_gauges();
+        }
         // The client hears why its request failed even when the release failed too.
         let _ = slot.reply.send(GenEvent::failed(self.metrics, failure));
         released
@@ -993,6 +1029,11 @@ impl<E: ServeEngine> Scheduler<'_, E> {
         self.metrics
             .batch_size
             .store(self.slots.len() as u64, Ordering::Relaxed);
+    }
+
+    /// After a step of either kind: the gauges, and the executor's timing now has more to publish.
+    fn stepped(&mut self) {
+        self.refresh_gauges();
         self.timing_dirty = true;
         self.publish_timing(false);
     }
@@ -1078,7 +1119,9 @@ pub(crate) fn run_engine_thread<E: ServeEngine>(
         health: health.clone(),
         death: None,
     };
-    match catch_unwind(AssertUnwindSafe(|| run_engine(&mut engine, &rx, metrics))) {
+    match catch_unwind(AssertUnwindSafe(|| {
+        run_engine(&mut engine, &rx, metrics, health)
+    })) {
         Ok(Exit::Shutdown) => {}
         Ok(Exit::Fault(fault)) => {
             tracing::error!(%fault, "engine fault");

@@ -5,8 +5,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use poot_llm::driver::RowSpeculation;
-use poot_profile::{HostTiming, Mark, Report, TimingSnapshot};
-use poot_runtime_common::Coverage;
+use poot_profile::{Coverage, HostTiming, Mark, ReplayTiming, Report, TimingSnapshot};
 
 use crate::config::TelemetryConfig;
 
@@ -107,29 +106,13 @@ pub(crate) struct CacheMetrics {
     pub(crate) gpu_weight_bytes: AtomicU64,
     /// KV-pool bytes resident in GPU memory (set once at engine start; the shared paged pool's buffers).
     pub(crate) gpu_kv_bytes: AtomicU64,
-    /// cumulative ns inside the GPU decode step (the `batched_decode_step_paged` call): numerator of the
-    /// GPU-active ratio. Timed by poot itself, no vendor API; low means host/launch-bound, high means GPU-bound.
-    pub(crate) decode_gpu_ns: AtomicU64,
-    /// cumulative ns of the whole decode step (GPU call plus host slot bookkeeping/sampling): the denominator.
-    pub(crate) decode_step_ns: AtomicU64,
     /// device bytes the engine holds (weights, KV pool and workspace, summed over the executor's buffer
-    /// roles), refreshed each step from the driver's live accounting. Engine-produced; it does not see
-    /// other processes on the device.
+    /// roles), read from the driver's live accounting when the loop starts and after every engine call
+    /// that can change it. Engine-produced; it does not see other processes on the device.
     pub(crate) gpu_vram_used_bytes: AtomicU64,
-    /// the device memory the engine plan found available when it started (bytes); 0 if the budget is unknown.
-    pub(crate) gpu_vram_total_bytes: AtomicU64,
-    /// per-token GPU dispatch count of the optimized decode graph (set once at engine start): the graph eqn count
-    /// after cse/flash/fuse, i.e. the kernel launches per token that capture/replay collapses to one host call.
-    /// A qwen2-style estimate (the driver's decode graph cost).
-    pub(crate) decode_dispatch_count: AtomicU64,
-    /// peak transient activation bytes of the optimized decode graph (set once at engine start), by a liveness
-    /// sweep; the per-token working set apart from weights and KV.
-    pub(crate) decode_activation_peak_bytes: AtomicU64,
-    /// GPU dispatch count of the optimized prefill (TTFT) graph at the KV capacity (set once at engine start).
-    pub(crate) prefill_dispatch_count: AtomicU64,
-    /// peak transient activation bytes of the optimized prefill graph at the KV capacity (set once at engine
-    /// start); flash attention keeps this O(L*head_dim), not O(L^2).
-    pub(crate) prefill_activation_peak_bytes: AtomicU64,
+    /// the device memory the engine plan found available when it started (bytes). `None` where a device's
+    /// runtime cannot say: the series is then absent, never `0`.
+    pub(crate) gpu_vram_total_bytes: Option<u64>,
 }
 
 /// Speculative-decoding telemetry: what the driver's draft policy reported for each decode row, counted
@@ -193,6 +176,12 @@ impl TimingExport {
             encode: Duration::ZERO,
             wait: Duration::ZERO,
             wall: Duration::ZERO,
+            replay: ReplayTiming {
+                replays: 0,
+                unseparated: 0,
+                host: Duration::ZERO,
+                blocked: Duration::ZERO,
+            },
         },
         device_sum: None,
         detail: Coverage::Unavailable,
@@ -318,6 +307,7 @@ impl TimingMetrics {
 
 pub(crate) struct Metrics {
     pub(crate) started: Instant,
+    /// model requests a route handler took, whatever their outcome: counted by [`InFlight::enter`].
     pub(crate) requests: AtomicU64,
     pub(crate) completion_tokens: AtomicU64,
     /// prefill tokens processed (the prefill-throughput numerator; decode is `completion_tokens`).
@@ -340,7 +330,7 @@ pub(crate) struct Metrics {
     /// queue-wait distribution (GPU batched path): time enqueued before a decode slot freed. Excludes prefill,
     /// unlike TTFT.
     pub(crate) queue_wait: Histogram,
-    /// the most recent batched-decode width (active slots) on the GPU path; 0 on the CPU fallback.
+    /// the sequences that hold a row, published after each step and each release.
     pub(crate) batch_size: AtomicU64,
     /// the decode rows the engine plan serves (`EnginePlan::rows`); 0 for a workload with no decode slots.
     pub(crate) slot_capacity: u64,
@@ -360,11 +350,12 @@ pub(crate) struct Metrics {
     pub(crate) timing: TimingMetrics,
 }
 
-/// RAII guard for the in-flight gauge: increments on construction, decrements on drop, so early returns and
-/// errors are still uncounted.
+/// What a route handler holds while it runs: [`Self::enter`] counts the request and raises the
+/// in-flight gauge, and the drop lowers it, so early returns and errors leave the gauge.
 pub(crate) struct InFlight<'a>(&'a Metrics);
 impl<'a> InFlight<'a> {
     pub(crate) fn enter(m: &'a Metrics) -> Self {
+        m.requests.fetch_add(1, Ordering::Relaxed);
         m.inflight.fetch_add(1, Ordering::Relaxed);
         InFlight(m)
     }
@@ -440,18 +431,6 @@ impl Metrics {
             .saturating_sub(self.batch_size.load(Ordering::Relaxed))
     }
 
-    /// GPU-active ratio (0..1): cumulative time inside the GPU decode step over cumulative whole-step wall time.
-    /// Low means host/launch-bound, high means GPU-bound. 0 before any step.
-    pub(crate) fn gpu_active_ratio(&self) -> f64 {
-        let gpu = self.cache.decode_gpu_ns.load(Ordering::Relaxed);
-        let total = self.cache.decode_step_ns.load(Ordering::Relaxed);
-        if total == 0 {
-            0.0
-        } else {
-            (gpu as f64 / total as f64).min(1.0)
-        }
-    }
-
     pub(crate) fn json(&self) -> String {
         let mut sys = self.sys.lock().unwrap_or_else(PoisonError::into_inner);
         sys.refresh_memory();
@@ -481,12 +460,8 @@ impl Metrics {
             "gpu_kv_cache_bytes": self.cache.gpu_kv_bytes.load(Ordering::Relaxed),
             "gpu_resident_bytes": self.gpu_resident_bytes(),
             "gpu_vram_used_bytes": self.cache.gpu_vram_used_bytes.load(Ordering::Relaxed),
-            "gpu_vram_total_bytes": self.cache.gpu_vram_total_bytes.load(Ordering::Relaxed),
-            "decode_dispatch_count": self.cache.decode_dispatch_count.load(Ordering::Relaxed),
-            "decode_activation_peak_bytes": self.cache.decode_activation_peak_bytes.load(Ordering::Relaxed),
-            "prefill_dispatch_count": self.cache.prefill_dispatch_count.load(Ordering::Relaxed),
-            "prefill_activation_peak_bytes": self.cache.prefill_activation_peak_bytes.load(Ordering::Relaxed),
-            "gpu_active_ratio": round1(self.gpu_active_ratio() * 100.0) / 100.0,
+            // `null` is Unknown: a device's runtime did not report its memory.
+            "gpu_vram_total_bytes": self.cache.gpu_vram_total_bytes,
             "speculative_rounds": self.speculative.rounds.load(Ordering::Relaxed),
             "speculative_proposed_tokens": self.speculative.proposed.load(Ordering::Relaxed),
             "speculative_accepted_tokens": self.speculative.accepted.load(Ordering::Relaxed),
@@ -517,7 +492,7 @@ impl Metrics {
             "# HELP poot_uptime_seconds Server uptime.\n\
              # TYPE poot_uptime_seconds gauge\n\
              poot_uptime_seconds {}\n\
-             # HELP poot_requests_total Generation requests served.\n\
+             # HELP poot_requests_total Model requests (completions, chat, embeddings, rerank) a route handler took, whatever their outcome.\n\
              # TYPE poot_requests_total counter\n\
              poot_requests_total {}\n\
              # HELP poot_completion_tokens_total Completion (decode) tokens generated.\n\
@@ -541,7 +516,7 @@ impl Metrics {
              # HELP poot_queue_depth Requests waiting for a free decode slot (in-flight minus actively decoding); vLLM num_requests_waiting.\n\
              # TYPE poot_queue_depth gauge\n\
              poot_queue_depth {}\n\
-             # HELP poot_batch_size Active batched-decode slots in the last engine step (GPU path).\n\
+             # HELP poot_batch_size Sequences holding a decode slot, as of the last engine step or release.\n\
              # TYPE poot_batch_size gauge\n\
              poot_batch_size {}\n\
              # HELP poot_slot_capacity Batched-decode slot capacity.\n\
@@ -589,24 +564,6 @@ impl Metrics {
              # HELP poot_gpu_vram_used_bytes Device bytes the engine holds (weights, KV pool and workspace), summed over the executor's live buffer roles; engine-produced, it does not see other processes.\n\
              # TYPE poot_gpu_vram_used_bytes gauge\n\
              poot_gpu_vram_used_bytes {}\n\
-             # HELP poot_gpu_vram_total_bytes Device memory the engine plan found available at start (bytes); 0 if the budget is unknown.\n\
-             # TYPE poot_gpu_vram_total_bytes gauge\n\
-             poot_gpu_vram_total_bytes {}\n\
-             # HELP poot_gpu_active_ratio Engine-produced GPU-active fraction (GPU-step time / total decode-step wall time), 0..1.\n\
-             # TYPE poot_gpu_active_ratio gauge\n\
-             poot_gpu_active_ratio {}\n\
-             # HELP poot_decode_dispatch_count Per-token GPU dispatch count of the optimized decode graph (engine-produced; the launches capture/replay collapses to one host call).\n\
-             # TYPE poot_decode_dispatch_count gauge\n\
-             poot_decode_dispatch_count {}\n\
-             # HELP poot_decode_activation_peak_bytes Peak transient activation bytes of the optimized decode graph (engine-produced liveness analysis).\n\
-             # TYPE poot_decode_activation_peak_bytes gauge\n\
-             poot_decode_activation_peak_bytes {}\n\
-             # HELP poot_prefill_dispatch_count GPU dispatch count of the optimized prefill (TTFT) graph at the KV capacity (engine-produced).\n\
-             # TYPE poot_prefill_dispatch_count gauge\n\
-             poot_prefill_dispatch_count {}\n\
-             # HELP poot_prefill_activation_peak_bytes Peak transient activation bytes of the optimized prefill graph (engine-produced; flash keeps attention O(L*head_dim)).\n\
-             # TYPE poot_prefill_activation_peak_bytes gauge\n\
-             poot_prefill_activation_peak_bytes {}\n\
              # HELP poot_speculative_rounds_total Decode rows whose drafts the driver verified.\n\
              # TYPE poot_speculative_rounds_total counter\n\
              poot_speculative_rounds_total {}\n\
@@ -645,16 +602,6 @@ impl Metrics {
             self.cache.gpu_kv_bytes.load(Ordering::Relaxed),
             self.gpu_resident_bytes(),
             self.cache.gpu_vram_used_bytes.load(Ordering::Relaxed),
-            self.cache.gpu_vram_total_bytes.load(Ordering::Relaxed),
-            (self.gpu_active_ratio() * 1000.0).round() / 1000.0,
-            self.cache.decode_dispatch_count.load(Ordering::Relaxed),
-            self.cache
-                .decode_activation_peak_bytes
-                .load(Ordering::Relaxed),
-            self.cache.prefill_dispatch_count.load(Ordering::Relaxed),
-            self.cache
-                .prefill_activation_peak_bytes
-                .load(Ordering::Relaxed),
             self.speculative.rounds.load(Ordering::Relaxed),
             self.speculative.proposed.load(Ordering::Relaxed),
             self.speculative.accepted.load(Ordering::Relaxed),
@@ -672,6 +619,14 @@ impl Metrics {
                 "Time a request waited enqueued before a decode slot freed (GPU batched path)."
             ),
         );
+        // The budget is exported only when every device reported one: an absent series is Unknown.
+        if let Some(total) = self.cache.gpu_vram_total_bytes {
+            text.push_str(&format!(
+                "# HELP poot_gpu_vram_total_bytes Device memory the engine plan found available at start (bytes).\n\
+                 # TYPE poot_gpu_vram_total_bytes gauge\n\
+                 poot_gpu_vram_total_bytes {total}\n"
+            ));
+        }
         text.push_str(&self.timing.prometheus());
         text
     }

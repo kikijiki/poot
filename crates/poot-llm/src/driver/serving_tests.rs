@@ -17,6 +17,7 @@ use poot_models::components::embed::EMBEDS;
 use poot_models::components::rope::MROPE;
 use poot_models::io::{Fill, InputError, InputValue, RequestInputs, TokenValues};
 use poot_tensor::{DType, HostTensor};
+use poot_test_util::spans::{children, record_spans};
 
 /// The fake device's answer to any step: every row picks token 1, or favors it in the logits.
 fn picks_one() -> Script {
@@ -1504,6 +1505,64 @@ fn embedding_rows_under_an_adapter_are_refused_before_admission() {
     );
 }
 
+/// POOT-1259 SC-003: each step is one `driver.step` span, and under it one `driver.prefill` or
+/// `driver.decode` span per entry it runs, naming the entry. The executor's `engine.replay` span under
+/// that one names the same entry, which an `engine.compile` span named when it was loaded; the entry's
+/// first step records it under an `engine.record` span. Three steps of one prepared entry: a one-token
+/// prompt's prefill, then two decodes.
+///
+/// Mutation: remove the `driver.step` span in `Driver::step`; no span of that name is recorded.
+#[test]
+fn every_step_is_one_driver_step_span_over_the_entry_it_runs() {
+    let ((), spans) = record_spans(|| {
+        let rig = paged_rig(RigOptions::default());
+        let (rows, heads) = ([nz(1)], [EntrySuffix::GREEDY]);
+        let mut rig = rig
+            .prepare(&shapes(pool(8, 2), &rows, &heads, &[]))
+            .unwrap();
+        let seq = open_one(&mut rig, &[5], AdapterRef::Base);
+        for work in [PREFILL1, DECODE, DECODE] {
+            step_rows(&mut rig, &mut [(seq, work, plain())]).unwrap();
+        }
+    });
+    let named = |name: &str| -> Vec<usize> {
+        (0..spans.len())
+            .filter(|&index| spans[index].name == name)
+            .collect()
+    };
+    let steps = named("driver.step");
+    assert_eq!(steps.len(), 3, "one span a step: {spans:#?}");
+    let compiled: Vec<&str> = named("engine.compile")
+        .into_iter()
+        .map(|index| spans[index].field("entry"))
+        .collect();
+    let mut passes = Vec::new();
+    let mut entries = Vec::new();
+    for step in steps {
+        assert_eq!(spans[step].field("rows"), "1");
+        let under = children(&spans, step);
+        let [pass] = under[..] else {
+            panic!("one entry a step: {under:?} in {spans:#?}");
+        };
+        let entry = spans[pass].field("entry");
+        assert!(compiled.contains(&entry), "{entry} in {compiled:?}");
+        let replayed: Vec<&str> = children(&spans, pass)
+            .into_iter()
+            .filter(|&index| spans[index].name == "engine.replay")
+            .map(|index| spans[index].field("entry"))
+            .collect();
+        assert_eq!(replayed, [entry], "the pass replays the entry it names");
+        passes.push(spans[pass].name);
+        entries.push(entry);
+    }
+    assert_eq!(passes, ["driver.prefill", "driver.decode", "driver.decode"]);
+    let recorded: Vec<&str> = named("engine.record")
+        .into_iter()
+        .map(|index| spans[index].field("entry"))
+        .collect();
+    assert_eq!(recorded, entries[..1], "recorded once, on its first step");
+}
+
 /// A request that carries a per-row tensor is served by the entry that traced its extent: a value that fits
 /// the extent opens and steps (its slot binds the value padded to the extent), and a longer one is refused
 /// at admission with the typed support defect, before it holds a slot or a block. Mutation: drop the
@@ -2284,6 +2343,49 @@ fn four_chained_decode_steps_run_with_one_host_wait() {
         step_rows(&mut rig, &mut [(seq, DECODE, plain())]).unwrap();
     }
     assert_eq!(waits(&rig) - before, 4, "four ordinary steps, four waits");
+}
+
+/// POOT-1259: a chain of decode steps is one model pass: one `driver.decode` span under its
+/// `driver.step`, naming the chain's depth and its first entry, with the replay of each step's own entry
+/// under it.
+///
+/// Mutation: remove the span in `Driver::run_chain`; the step has no `driver.decode` under it.
+#[test]
+fn a_chain_is_one_decode_span_naming_its_first_entry() {
+    let depth = nz(4);
+    let (heads, rows) = ([EntrySuffix::GREEDY], [nz(1)]);
+    let shapes = ServingShapes {
+        chain: Some(depth),
+        ..shapes(pool(8, 2), &rows, &heads, &[])
+    };
+    let mut rig = paged_rig(RigOptions::default()).prepare(&shapes).unwrap();
+    let seq = open_one(&mut rig, &[5], AdapterRef::Base);
+    step_rows(&mut rig, &mut [(seq, PREFILL1, plain())]).unwrap();
+    let mut sampler = plain();
+    let mut rows = [StepRow {
+        seq,
+        work: RowWork::Chain { steps: depth },
+        sampler: &mut sampler,
+    }];
+
+    let (results, spans) = record_spans(|| rig.driver.step(&mut rows).unwrap());
+    assert_eq!(results[0].tokens.len(), 4);
+    assert_eq!(spans[0].name, "driver.step", "{spans:#?}");
+    let under = children(&spans, 0);
+    let [pass] = under[..] else {
+        panic!("one pass under the step: {under:?} in {spans:#?}");
+    };
+    assert_eq!(spans[pass].name, "driver.decode");
+    assert_eq!(spans[pass].field("chain"), "4");
+    let replayed: Vec<&str> = children(&spans, pass)
+        .into_iter()
+        .filter(|&index| spans[index].name == "engine.replay")
+        .map(|index| spans[index].field("entry"))
+        .collect();
+    assert_eq!(replayed.len(), 4, "{spans:#?}");
+    assert_eq!(spans[pass].field("entry"), replayed[0]);
+    let distinct: std::collections::BTreeSet<&str> = replayed.iter().copied().collect();
+    assert_eq!(distinct.len(), 4, "each step of a chain has its own entry");
 }
 
 /// The counter a device lane's batched-decode cases report: a step counts when two or more of its rows

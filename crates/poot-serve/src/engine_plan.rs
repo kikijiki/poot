@@ -12,8 +12,8 @@
 //! which [`Placement`] the driver is built with, and over how many devices the footprints are kept.
 
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use poot_blocks::sampling::SampleSpec;
 use poot_executor::{DeviceGroup, Executor, SharedKernelsMismatch};
@@ -41,7 +41,9 @@ use poot_models::model::KvDtype;
 use poot_runtime_common::DeviceIdentity;
 use poot_target::{Backend as TargetBackend, TargetId};
 
-use crate::config::{DEFAULT_ENCODE_ROWS, DEFAULT_MAX_SEQ, DEFAULT_ROWS, PlacementSpec};
+use crate::config::{
+    DEFAULT_ENCODE_ROWS, DEFAULT_MAX_SEQ, DEFAULT_ROWS, DEFAULT_STALL_TIMEOUT_SECS, PlacementSpec,
+};
 
 /// The fewest positions per sequence the fit will offer.
 const MIN_MAX_SEQ: usize = 128;
@@ -323,23 +325,60 @@ pub(crate) enum EngineState {
     Dead(Death),
 }
 
-/// The engine's state, shared between startup, which writes it, and the connection threads, which read
-/// it.
+/// The engine's health, shared between startup and the engine loop, which write it, and the connection
+/// threads, which read it: its lifecycle [`EngineState`], and how long the engine has had work with
+/// nothing completing.
 #[derive(Clone, Debug)]
-pub(crate) struct EngineHealth(Arc<RwLock<EngineState>>);
+pub(crate) struct EngineHealth {
+    shared: Arc<HealthShared>,
+    /// How long the engine may have work with nothing completing before it counts as stalled.
+    stall_timeout: Duration,
+}
+
+#[derive(Debug)]
+struct HealthShared {
+    state: RwLock<EngineState>,
+    /// When the engine last got something done, or took work on after having none; `None` while it has
+    /// no work. A loop blocked in a device call cannot write, so only a reader's clock sees it age.
+    waiting_since: Mutex<Option<Instant>>,
+}
 
 impl EngineHealth {
     pub(crate) fn starting() -> Self {
-        Self(Arc::new(RwLock::new(EngineState::Starting)))
+        Self::in_state(EngineState::Starting)
+    }
+
+    fn in_state(state: EngineState) -> Self {
+        Self {
+            shared: Arc::new(HealthShared {
+                state: RwLock::new(state),
+                waiting_since: Mutex::new(None),
+            }),
+            stall_timeout: Duration::from_secs(DEFAULT_STALL_TIMEOUT_SECS.get() as u64),
+        }
+    }
+
+    /// Count the loop as stalled after `stall_timeout` with work and no completed step.
+    pub(crate) fn with_stall_timeout(mut self, stall_timeout: Duration) -> Self {
+        self.stall_timeout = stall_timeout;
+        self
     }
 
     pub(crate) fn state(&self) -> EngineState {
-        self.0.read().expect("engine health lock").clone()
+        self.shared
+            .state
+            .read()
+            .expect("engine health lock")
+            .clone()
+    }
+
+    fn set(&self, state: EngineState) {
+        *self.shared.state.write().expect("engine health lock") = state;
     }
 
     /// `Serving` becomes `Draining`; a `Dead` or `Starting` engine stays as it is.
     pub(crate) fn begin_draining(&self) {
-        let mut state = self.0.write().expect("engine health lock");
+        let mut state = self.shared.state.write().expect("engine health lock");
         if matches!(*state, EngineState::Serving { .. }) {
             *state = EngineState::Draining;
         }
@@ -347,24 +386,58 @@ impl EngineHealth {
 
     /// The engine thread ended: whatever the state was, the engine is `Dead`.
     pub(crate) fn die(&self, death: Death) {
-        *self.0.write().expect("engine health lock") = EngineState::Dead(death);
+        self.set(EngineState::Dead(death));
     }
 
     /// Whether an engine thread is accepting or finishing work.
     pub(crate) fn engine_loaded(&self) -> bool {
         matches!(
-            *self.0.read().expect("engine health lock"),
+            self.state(),
             EngineState::Serving { .. } | EngineState::Draining
         )
     }
 
+    /// The loop has work. The wait for a step starts now unless it already runs.
+    pub(crate) fn work_pending(&self) {
+        self.waiting_since().get_or_insert_with(Instant::now);
+    }
+
+    /// The engine got something done: a step, an encode step or an administration operation returned,
+    /// whether it succeeded or was refused, or an entry was prepared inside one. A wait that runs starts
+    /// again; with no work there is none to restart.
+    pub(crate) fn progressed(&self) {
+        if let Some(since) = self.waiting_since().as_mut() {
+            *since = Instant::now();
+        }
+    }
+
+    /// The loop has no work, so there is nothing to wait for.
+    pub(crate) fn idle(&self) {
+        *self.waiting_since() = None;
+    }
+
+    /// How long the engine has had work with nothing completing, once that reaches the stall timeout.
+    pub(crate) fn stalled(&self) -> Option<Duration> {
+        self.waiting_since()
+            .map(|since| since.elapsed())
+            .filter(|waited| *waited >= self.stall_timeout)
+    }
+
+    /// The lock holds one `Option<Instant>`, so a panic elsewhere leaves nothing half written.
+    fn waiting_since(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.shared
+            .waiting_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Publish `Serving` for `plan`. Called after `prepare` and the live accounting, never before.
     fn serving(&self, plan: &EnginePlan) {
-        *self.0.write().expect("engine health lock") = EngineState::Serving {
+        self.set(EngineState::Serving {
             backend: plan.backend_label(),
             rows: plan.rows(),
             max_seq: plan.workload.max_seq().get(),
-        };
+        });
     }
 }
 
@@ -871,13 +944,23 @@ pub(crate) mod test_only {
     use super::*;
 
     impl EngineHealth {
+        /// When the wait for a step that runs now began: what a row reads to see it restart.
+        pub(crate) fn waiting_since_for_test(&self) -> Option<Instant> {
+            *self.waiting_since()
+        }
+
+        /// The stall timeout the health was built with.
+        pub(crate) fn stall_timeout_for_test(&self) -> Duration {
+            self.stall_timeout
+        }
+
         /// A health already `Serving`, for the routes that need an engine in the state they run in.
         pub(crate) fn serving_for_test(backend: &str, rows: usize, max_seq: usize) -> Self {
-            Self(Arc::new(RwLock::new(EngineState::Serving {
+            Self::in_state(EngineState::Serving {
                 backend: backend.to_string(),
                 rows,
                 max_seq,
-            })))
+            })
         }
     }
 }

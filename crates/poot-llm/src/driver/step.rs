@@ -246,6 +246,25 @@ impl RowPlan {
     }
 }
 
+/// The span of one run of `entry` over `plans`: a `driver.prefill` when any row feeds a piece of its
+/// prompt (decode rows may ride in the same entry), else a `driver.decode`.
+fn pass_span(entry: &super::Prepared, plans: &[RowPlan], key: EntryKey) -> tracing::Span {
+    let (id, role) = (entry.id.raw(), key.role);
+    let tokens = key.shape.tokens.get();
+    let rows = plans.len();
+    match plans.iter().filter(|plan| plan.prefill).count() {
+        0 => tracing::debug_span!("driver.decode", entry = id, ?role, rows, tokens),
+        prefill_rows => tracing::debug_span!(
+            "driver.prefill",
+            entry = id,
+            ?role,
+            rows,
+            tokens,
+            prefill_rows
+        ),
+    }
+}
+
 /// Whether one device step of a `role` entry over `plans` decodes a batch: the served model's step, with two
 /// or more rows that feed decode tokens and pick. A draft model's or the MTP layer's step only proposes
 /// tokens, so it counts for nothing however many rows it holds. A prefill piece is not a decode, and a row
@@ -639,7 +658,13 @@ impl Driver<Serving> {
     /// Run one step over `rows`. Each row's sampler picks its token: the suffix entry when every
     /// picking row shares a suffix-expressible rule, otherwise the logits entry and the host path.
     /// The picks are not part of any sequence until [`Driver::commit`].
+    ///
+    /// The step is one `driver.step` span, all at `debug`, and each model pass it runs is a
+    /// `driver.prefill` or `driver.decode` span under it that names the pass's entry (a chain is one pass,
+    /// named by its first entry). The state snapshot and restore entries of a recurrent speculative step
+    /// are no model pass: they show as the executor's spans alone.
     pub fn step(&mut self, rows: &mut [StepRow<'_>]) -> Result<Vec<RowResult>, DriverError> {
+        let _span = tracing::debug_span!("driver.step", rows = rows.len()).entered();
         if rows.is_empty() {
             return Err(InvalidRequest::EmptyStep.into());
         }
@@ -986,6 +1011,16 @@ impl Driver<Serving> {
         let picked = entries[0].picked.ok_or(InvalidRequest::ChainHead {
             head: Some(key.head),
         })?;
+        // One span for the chain, naming its first entry: the executor's replay spans name each.
+        let _span = tracing::debug_span!(
+            "driver.decode",
+            entry = entries[0].id.raw(),
+            role = ?key.role,
+            rows = lanes.len(),
+            tokens = width,
+            chain = depth,
+        )
+        .entered();
         let feed = ChainFeed {
             picked,
             slot: StepInput::Tokens.slot_key(),
@@ -1188,6 +1223,7 @@ impl Driver<Serving> {
             ..
         } = key.shape;
         let (entry_rows, width) = (entry_rows.get(), width.get());
+        let _span = pass_span(&entry, plans, key).entered();
         let (columns, owned) = self.step_columns(&entry, lanes, plans, key, 0)?;
         let feeds: Vec<RowFeed<'_>> = owned
             .iter()

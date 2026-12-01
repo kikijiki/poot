@@ -316,6 +316,12 @@ impl Device for PtxDeviceProxy<'_> {
     fn device_time(&self) -> poot_executor::DeviceTime {
         self.0.device_time()
     }
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        self.0.blocked_time()
+    }
+    fn measures_device_time(&self) -> bool {
+        self.0.measures_device_time()
+    }
     fn abort(&mut self) -> Result<(), Self::Error> {
         self.0.abort()
     }

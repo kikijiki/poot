@@ -228,10 +228,21 @@ impl Device for PtxDevice {
         Ok(())
     }
 
+    /// One graph launch, whatever the graph holds: the host cost does not grow with the dispatches. A timed
+    /// device also records an event pair around the launch.
     fn replay(&mut self, recording: &PtxRecording) -> Result<(), PtxGpuError> {
         self.pending_spans
             .extend(self.ctx.launch_timed(&recording.exec)?);
         Ok(())
+    }
+
+    /// A replay launches a graph and returns: it waits on nothing, so the total never moves.
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::ZERO)
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.ctx.measures_device_time()
     }
 
     fn write_with(

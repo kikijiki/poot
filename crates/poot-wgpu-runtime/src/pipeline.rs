@@ -39,7 +39,7 @@ impl CachedPipeline {
 /// pending entry into a small staging buffer as part of the caller's own next submission (no new sync
 /// added: the copy rides whichever submit the executor's step boundary already makes).
 pub(crate) struct PendingFault {
-    pub(crate) label: String,
+    pub(crate) label: std::sync::Arc<str>,
     pub(crate) storage: wgpu::Buffer,
 }
 
@@ -123,7 +123,7 @@ pub struct CachedDispatch {
     pub(crate) pipeline: wgpu::ComputePipeline,
     pub(crate) bind_group: wgpu::BindGroup,
     pub(crate) groups: [u32; 3],
-    pub(crate) label: String,
+    pub(crate) label: std::sync::Arc<str>,
     /// The reserved error-word storage buffer, if this dispatch's `Body` has a trap (card 531c). This same buffer is bound and reused every step, so `WgpuContext::submit_cached`
     /// re-zeroes it and re-registers it as a [`PendingFault`] on every call rather than once at build
     /// time.

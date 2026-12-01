@@ -565,6 +565,27 @@ fn a_program_is_one_compiled_graph_and_one_replay_per_step() {
     assert_eq!(device.replays(), 3, "one replay per step");
 }
 
+/// POOT-1254: the profile of a real Intel NPU states the host cost of every replay call, and the queue wait of
+/// each execution is taken out of it. Mutations: remove `VpuDevice::blocked_time` (the trait's `None`), and no
+/// cost is stated; drop `self.record_blocked(..)` in `L0Context::execute`, and the blocked time below is zero.
+#[test]
+fn vpu_replays_report_their_host_cost_without_their_executions() {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let fixture = add_consts().fixture;
+    let replay = poot_executor_parity::replay_cost::run_replay_host_cost_is_reported(
+        &mut npu.engine,
+        target,
+        &fixture,
+    )
+    .unwrap();
+    assert!(
+        !replay.blocked.is_zero(),
+        "an NPU replay waits for its execution: {replay:?}"
+    );
+    eprintln!("vpu replay cost: {replay:?}");
+}
+
 /// Equations the NPU's lowering cannot take are typed refusals naming the equation and the target, before any
 /// buffer is allocated: a BF16 add is not computed in FP16, an F32 add is refused naming the missing contract
 /// once the target records none, `Log` has no opset op, a literal FP16 cannot hold is not saturated, a

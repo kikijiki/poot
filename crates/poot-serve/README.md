@@ -40,6 +40,7 @@ The list is generated from the flags the server declares (`just serve-readme-reg
 - `--max-pending-requests N` - Most model requests admitted at once, running or waiting for the engine; one more is answered 429 without its body being read. At least 1 (default `256`)
 - `--max-receiving-requests N` - Most admitted requests that may be reading their body at once; a request that would be one more is answered 429 before its body is read. Smaller than `--max-pending-requests` by default, so clients that send slowly cannot hold every slot while no work reaches the engine. At least 1 (default `64`)
 - `--max-queue-wait-secs SECS` - Seconds an admitted generation request may wait for the engine to open it; a request still queued then is answered 503. At least 1 (default `60`)
+- `--stall-timeout-secs SECS` - Seconds the engine may have work with nothing completing before `/health` answers 503 `stalled`; it answers `serving` again once something does. A completed step, encode step or LoRA operation counts, and so does each entry a LoRA load, or an unload that leaves an adapter loaded, prepares: this bounds one step or one compile, not a whole operation. At least 1 (default `60`)
 - `--max-body-mib MIB` - Largest request body, in MiB, of every route but a chat on a server that takes images. A larger `Content-Length` is answered 413 before the body is read (default `4`)
 - `--max-image-body-mib MIB` - Largest request body, in MiB, of a chat on a server that takes images (a vision-language model) (default `64`)
 - `--request-timeout-secs SECS` - Seconds from accept in which the whole request, head and body, must arrive; a client that is still sending then is answered 408 and closed. At least 1 (default `30`)
@@ -57,8 +58,9 @@ The list is generated from the flags the server declares (`just serve-readme-reg
 Every flag is parsed strictly: a value that does not parse, a zero where zero is meaningless, or a value past
 its bound stops startup; nothing falls back to a default. Any other `--` option is refused at startup.
 `GET /health` is `503` (`starting`) until the engine plan is prepared and `200` (`serving`, with `backend`,
-`rows`, `max_seq`) after; `503` `draining` during shutdown and `503` `dead` (with `cause` and `reason`) once the
-engine thread has ended.
+`rows`, `max_seq`) after; `503` `stalled` once the engine has had work for `--stall-timeout-secs` with
+nothing completing (a step, an encode step, a LoRA operation or an entry one prepares); `503` `draining`
+during shutdown and `503` `dead` (with `cause` and `reason`) once the engine thread has ended.
 
 ## Environment
 

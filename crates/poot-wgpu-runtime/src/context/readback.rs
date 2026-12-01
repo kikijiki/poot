@@ -75,7 +75,6 @@ impl WgpuContext {
         // therefore at least 2 real wgpu submits (compute batch + this readback copy), not the 1 the
         // "SC-002" doc comments describe.
         self.native_submits.set(self.native_submits.get() + 1);
-        self.record_submit(poot_runtime_common::CallPurpose::Readback);
         self.queue.submit(Some(enc.finish()));
         let mut maps = MapSet::default();
         maps.read(staging.slice(..));
@@ -83,15 +82,9 @@ impl WgpuContext {
             maps.read(fs.slice(..));
         }
         self.waits.set(self.waits.get() + 1);
-        self.record_wait(poot_runtime_common::CallPurpose::Readback);
         self.wait_idle()?;
         maps.check()?;
         let data = staging.slice(..).get_mapped_range();
-        self.record_transfer(
-            poot_runtime_common::CallPurpose::Readback,
-            poot_runtime_common::TransferDirection::DeviceToHost,
-            size as u64,
-        );
         let result = bytemuck::cast_slice(&data).to_vec();
         self.check_staged_faults(&staged_faults)?;
         Ok(result)
@@ -135,7 +128,6 @@ impl WgpuContext {
         enc.copy_buffer_to_buffer(&b.buf, 0, &staging, 0, size);
         let staged_faults = self.stage_pending_faults(&mut enc);
         self.native_submits.set(self.native_submits.get() + 1);
-        self.record_submit(poot_runtime_common::CallPurpose::Readback);
         self.queue.submit(Some(enc.finish()));
         let mut maps = MapSet::default();
         maps.read(staging.slice(..));
@@ -143,18 +135,12 @@ impl WgpuContext {
             maps.read(fs.slice(..));
         }
         self.waits.set(self.waits.get() + 1);
-        self.record_wait(poot_runtime_common::CallPurpose::Readback);
         self.wait_idle()?;
         maps.check()?;
         {
             let data = staging.slice(..).get_mapped_range();
             out.copy_from_slice(&data[..out.len()]);
         }
-        self.record_transfer(
-            poot_runtime_common::CallPurpose::Readback,
-            poot_runtime_common::TransferDirection::DeviceToHost,
-            out.len() as u64,
-        );
         self.check_staged_faults(&staged_faults)?;
         Ok(())
     }
@@ -168,14 +154,12 @@ impl WgpuContext {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let staged_faults = self.stage_pending_faults(&mut enc);
         self.native_submits.set(self.native_submits.get() + 1);
-        self.record_submit(poot_runtime_common::CallPurpose::Validation);
         self.queue.submit(Some(enc.finish()));
         let mut maps = MapSet::default();
         for (_, fs, _) in &staged_faults {
             maps.read(fs.slice(..));
         }
         self.waits.set(self.waits.get() + 1);
-        self.record_wait(poot_runtime_common::CallPurpose::Validation);
         self.wait_idle()?;
         maps.check()?;
         self.check_staged_faults(&staged_faults)
@@ -299,7 +283,6 @@ pub(crate) mod test_only {
             }
             let staged_faults = self.stage_pending_faults(&mut enc);
             self.native_submits.set(self.native_submits.get() + 1);
-            self.record_submit(poot_runtime_common::CallPurpose::Readback);
             self.queue.submit(Some(enc.finish()));
             let mut maps = MapSet::default();
             maps.read(staging.slice(..));
@@ -307,15 +290,9 @@ pub(crate) mod test_only {
                 maps.read(fs.slice(..));
             }
             self.waits.set(self.waits.get() + 1);
-            self.record_wait(poot_runtime_common::CallPurpose::Readback);
             self.wait_idle()?;
             maps.check()?;
             let data = staging.slice(..).get_mapped_range();
-            self.record_transfer(
-                poot_runtime_common::CallPurpose::Readback,
-                poot_runtime_common::TransferDirection::DeviceToHost,
-                size,
-            );
             let result = bytemuck::cast_slice(&data).to_vec();
             self.check_staged_faults(&staged_faults)?;
             Ok(result)

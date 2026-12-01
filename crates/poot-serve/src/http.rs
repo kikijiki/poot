@@ -490,9 +490,10 @@ pub(crate) fn is_lora_admin_target(target: &str) -> bool {
     path == "/v1/lora_adapters" || path.starts_with("/v1/lora_adapters/")
 }
 
-/// The `/health` answer for the engine's state: 200 `serving` with the backend, rows and positions of the
-/// engine plan once it is `Serving`, else 503 with the state's name. Reads the state the plan publishes;
-/// it never answers from a constant.
+/// The `/health` answer for the engine's health: 200 `serving` with the backend, rows and positions of
+/// the engine plan while a `Serving` engine progresses; 503 `stalled`, with the same facts, once it has
+/// had work for the stall timeout with nothing completing; else 503 with the state's name. Reads what
+/// the plan and the engine publish; it never answers from a constant.
 fn health_response(health: &EngineHealth) -> (u16, String) {
     let engine_loaded = health.engine_loaded();
     match health.state() {
@@ -500,17 +501,23 @@ fn health_response(health: &EngineHealth) -> (u16, String) {
             backend,
             rows,
             max_seq,
-        } => (
-            200,
-            serde_json::json!({
+        } => {
+            let mut body = serde_json::json!({
                 "status": "serving",
                 "backend": backend,
                 "rows": rows,
                 "max_seq": max_seq,
                 "engine_loaded": engine_loaded,
-            })
-            .to_string(),
-        ),
+            });
+            match health.stalled() {
+                None => (200, body.to_string()),
+                Some(waited) => {
+                    body["status"] = "stalled".into();
+                    body["seconds_without_progress"] = waited.as_secs().into();
+                    (503, body.to_string())
+                }
+            }
+        }
         EngineState::Starting => (
             503,
             serde_json::json!({ "status": "starting", "engine_loaded": engine_loaded }).to_string(),

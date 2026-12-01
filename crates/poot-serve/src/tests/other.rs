@@ -178,31 +178,9 @@ fn completions_handlers_submit_bounded_max_new() {
 #[test]
 fn cache_metric_ratios_handle_the_empty_case() {
     // before any paged pool exists / any request arrives, the ratios are a well-defined 0 (no div-by-0).
-    let m = Metrics {
-        started: Instant::now(),
-        requests: AtomicU64::new(0),
-        completion_tokens: AtomicU64::new(0),
-        prompt_tokens: AtomicU64::new(0),
-        requests_completed: AtomicU64::new(0),
-        requests_cancelled: AtomicU64::new(0),
-        requests_errored: AtomicU64::new(0),
-        inflight: AtomicU64::new(0),
-        ttft: Histogram::new(),
-        itl: Histogram::new(),
-        e2e: Histogram::new(),
-        queue_wait: Histogram::new(),
-        batch_size: AtomicU64::new(0),
-        slot_capacity: 1,
-        backend: "spirv-vulkan".to_string(),
-        model: "test-model".into(),
-        sys: Mutex::new(sysinfo::System::new()),
-        cache: CacheMetrics::default(),
-        speculative: SpeculativeMetrics::default(),
-        timing: TimingMetrics::new(TelemetryConfig::CountersOnly),
-    };
+    let m = test_metrics("test-model");
     assert_eq!(m.kv_cache_usage(), 0.0);
     assert_eq!(m.prefix_cache_hit_rate(), 0.0);
-    assert_eq!(m.gpu_active_ratio(), 0.0); // no decode steps timed yet
     // a populated pool: 6/8 blocks, 3/4 prompt tokens cached.
     m.cache.kv_total_blocks.store(8, Ordering::Relaxed);
     m.cache.kv_used_blocks.store(6, Ordering::Relaxed);
@@ -210,12 +188,6 @@ fn cache_metric_ratios_handle_the_empty_case() {
     m.cache.prefix_hit_tokens.store(3, Ordering::Relaxed);
     assert_eq!(m.kv_cache_usage(), 0.75);
     assert_eq!(m.prefix_cache_hit_rate(), 0.75);
-    // GPU-active ratio: 750ns GPU of 1000ns step = 0.75; saturates at 1.0 if timing skews high.
-    m.cache.decode_gpu_ns.store(750, Ordering::Relaxed);
-    m.cache.decode_step_ns.store(1000, Ordering::Relaxed);
-    assert_eq!(m.gpu_active_ratio(), 0.75);
-    m.cache.decode_gpu_ns.store(1200, Ordering::Relaxed);
-    assert_eq!(m.gpu_active_ratio(), 1.0);
 }
 
 #[test]
@@ -418,9 +390,9 @@ fn a_driver_with_only_token_inputs_refuses_an_image_audio_video_or_unknown_part_
     ] {
         let req = chat_req_with_part(part);
         let metrics = Arc::new(test_metrics("modality-refusal"));
-        // No engine listens: a request that got past the refusal fails at the send instead of hanging.
-        let (served, job_rx) = served_over(Arc::clone(&runner), 1);
-        drop(job_rx);
+        // A request that got past the refusal would be served, and the fake would record it.
+        let (served, thread) =
+            serve_with_fake(RecordingEngine::new(1), Arc::clone(&runner), &metrics);
         let error = handle_chat(&served, &metrics, &req, &|| false)
             .expect_err("a part the driver cannot take must be refused, not ignored");
         let ApiError::Refused(refusal) = &error else {
@@ -432,10 +404,16 @@ fn a_driver_with_only_token_inputs_refuses_an_image_audio_video_or_unknown_part_
             "{refusal}"
         );
         assert_eq!(error.status_and_type(), (400, "unsupported_capability"));
+        let engine = thread.finish(served);
+        assert_eq!(
+            engine.events(),
+            [],
+            "{modality}: the refusal happens before any job reaches the engine"
+        );
         assert_eq!(
             metrics.requests.load(Ordering::SeqCst),
-            0,
-            "{modality}: the refusal happens before any job is enqueued"
+            1,
+            "{modality}: a refused request is still one the handler took"
         );
     }
 }
@@ -476,9 +454,8 @@ fn streaming_chat_refuses_an_unsupported_part_before_the_200_headers() {
         .expect("bound the read");
     let (mut server, _) = listener.accept().expect("accept");
     let metrics = Arc::new(test_metrics("modality-refusal-stream"));
-    // No engine listens: a request that got past the refusal fails at the send instead of hanging.
-    let (served, job_rx) = served_over(runner, 1);
-    drop(job_rx);
+    // A request that got past the refusal would be served, and the fake would record it.
+    let (served, thread) = serve_with_fake(RecordingEngine::new(1), runner, &metrics);
     let mut req = chat_req_with_part(
         r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}"#,
     );
@@ -494,5 +471,6 @@ fn streaming_chat_refuses_an_unsupported_part_before_the_200_headers() {
     );
     assert!(response.contains("unsupported_capability"), "{response}");
     assert!(response.contains("image"), "{response}");
-    assert_eq!(metrics.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(thread.finish(served).events(), []);
+    assert_eq!(metrics.requests.load(Ordering::SeqCst), 1);
 }

@@ -20,6 +20,7 @@ pub mod device_caps;
 pub mod lane_evidence;
 pub mod qwen_vl;
 pub mod smolvlm;
+pub mod spans;
 pub mod toolchain;
 
 /// The manifest directory of the package whose test is running, read from `CARGO_MANIFEST_DIR` at run time.

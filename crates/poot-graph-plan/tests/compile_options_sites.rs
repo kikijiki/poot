@@ -17,6 +17,11 @@ use std::path::{Path, PathBuf};
 /// is `(file, the statement's first line, reason)`; an entry that matches no site fails, so the list cannot go stale.
 const DEVICE_FREE: &[(&str, &str, &str)] = &[
     (
+        "crates/poot-graph-plan/src/handoff.rs",
+        "let stage_options = CompileOptions {",
+        "copies the caller's options, the devices' facts included; `for_device` gives each stage its own",
+    ),
+    (
         "crates/poot-graph-plan/src/staged.rs",
         "let stage_options = CompileOptions {",
         "copies the caller's options, the devices' facts included; `for_device` gives each stage its own",

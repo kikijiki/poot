@@ -42,12 +42,38 @@ pub(super) struct StagePlacement {
 }
 
 /// One entry per stage, in stage order, and the layer cuts between them (none for a single stage).
-pub(super) struct Placement {
+pub(crate) struct Placement {
     pub(super) stages: Vec<StagePlacement>,
     pub(super) after_layers: Vec<usize>,
 }
 
 impl Placement {
+    /// Stage `i` on `devices[i]`, each with its target in `targets`.
+    pub(crate) fn on(
+        targets: &TargetSet,
+        devices: Vec<DeviceId>,
+        after_layers: Vec<usize>,
+    ) -> Result<Self, StagedCompileError> {
+        let stages = devices
+            .into_iter()
+            .map(|device| {
+                targets
+                    .devices()
+                    .iter()
+                    .find(|(id, _)| *id == device)
+                    .map(|(_, target)| StagePlacement {
+                        device,
+                        target: *target,
+                    })
+                    .ok_or(StagedCompileError::UnknownDevice(device))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            stages,
+            after_layers,
+        })
+    }
+
     /// Stage a pool's sync cuts add to a single-device program run on that device: pad the placement to
     /// `count` stages with the last one's device and target. A pipeline across devices never pools
     /// (`compile_staged` refuses it), so every stage shares one placement.
@@ -98,24 +124,7 @@ pub(super) fn resolve(
             (devices.clone(), after_layers.clone())
         }
     };
-    let stages = devices
-        .into_iter()
-        .map(|device| {
-            targets
-                .devices()
-                .iter()
-                .find(|(id, _)| *id == device)
-                .map(|(_, target)| StagePlacement {
-                    device,
-                    target: *target,
-                })
-                .ok_or(StagedCompileError::UnknownDevice(device))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(Placement {
-        stages,
-        after_layers,
-    })
+    Placement::on(targets, devices, after_layers)
 }
 
 /// The values that cross devices, refused with [`Capability::PeerCopy`] when the devices of `targets`

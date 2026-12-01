@@ -24,16 +24,16 @@ use crate::multi_device::topology::DeviceId;
 use crate::staged::TargetSet;
 use crate::{CompileLimits, CompileOptions, Target};
 
-pub(super) const GIB: u64 = 1 << 30;
-pub(super) const CAPACITY: usize = 512;
-pub(super) const HEADS: usize = 2;
-pub(super) const HEAD_DIM: usize = 128;
+pub(crate) const GIB: u64 = 1 << 30;
+pub(crate) const CAPACITY: usize = 512;
+pub(crate) const HEADS: usize = 2;
+pub(crate) const HEAD_DIM: usize = 128;
 
 pub(super) const HOST_ALLOCATION: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
 pub(super) const DMA_BUF: &[ShareMechanism] = &[ShareMechanism::DmaBuf];
 
 /// A staging cost of `latency_ns` and `bytes_per_second`.
-pub(super) fn link(latency_ns: u64, bytes_per_second: u64) -> Queried<LinkCost> {
+pub(crate) fn link(latency_ns: u64, bytes_per_second: u64) -> Queried<LinkCost> {
     Queried::Known(LinkCost {
         latency_ns,
         bytes_per_second: NonZeroU64::new(bytes_per_second).expect("a link that moves bytes"),
@@ -45,7 +45,7 @@ pub(super) const HOST_MEMORY: u64 = 64 * GIB;
 
 /// A topology of `domain` that exports through `export` and imports through `import`, on a host of
 /// [`HOST_MEMORY`] bytes.
-pub(super) fn memory(
+pub(crate) fn memory(
     domain: MemoryDomain,
     export: &'static [ShareMechanism],
     import: &'static [ShareMechanism],
@@ -59,17 +59,17 @@ pub(super) fn memory(
 }
 
 /// A `Host` device that exports its host allocation and imports nothing.
-pub(super) fn exporter() -> MemoryTopology {
+pub(crate) fn exporter() -> MemoryTopology {
     memory(MemoryDomain::Host, HOST_ALLOCATION, &[])
 }
 
 /// A `Host` device that imports a host allocation and exports nothing.
-pub(super) fn importer() -> MemoryTopology {
+pub(crate) fn importer() -> MemoryTopology {
     memory(MemoryDomain::Host, &[], HOST_ALLOCATION)
 }
 
 /// A `Host` device that shares nothing.
-pub(super) fn unshared() -> MemoryTopology {
+pub(crate) fn unshared() -> MemoryTopology {
     memory(MemoryDomain::Host, &[], &[])
 }
 
@@ -79,12 +79,12 @@ fn gpu(backend: Backend, mut caps: DeviceCaps) -> Target {
 }
 
 /// A target with no DRAM channel data that plans the fused attention.
-pub(super) fn plain() -> Target {
+pub(crate) fn plain() -> Target {
     gpu(Backend::Nvptx, default_caps_for(Backend::Nvptx))
 }
 
 /// gfx1151 with the Strix Halo channel map, wave32 as its agent reports it.
-pub(super) fn camping() -> Target {
+pub(crate) fn camping() -> Target {
     let arch = AmdArch::gfx1151();
     gpu(
         Backend::AmdGcn(arch),
@@ -101,7 +101,7 @@ pub(super) fn camping() -> Target {
 
 /// A target with no DRAM channel data and no subgroup, which the fused attention needs: it keeps the
 /// attention decomposed.
-pub(super) fn declining() -> Target {
+pub(crate) fn declining() -> Target {
     gpu(
         Backend::AmdGcn(AmdArch::gfx1151()),
         DeviceCaps {
@@ -122,7 +122,7 @@ pub(super) fn with_budget(target: Target, bytes: Option<u64>) -> Target {
 }
 
 /// A set of `devices`, device `i` the `i`-th of them.
-pub(super) fn set(devices: &[(Target, MemoryTopology)]) -> TargetSet {
+pub(crate) fn set(devices: &[(Target, MemoryTopology)]) -> TargetSet {
     TargetSet::new(
         devices
             .iter()
@@ -134,11 +134,11 @@ pub(super) fn set(devices: &[(Target, MemoryTopology)]) -> TargetSet {
 }
 
 /// Devices `0..count`.
-pub(super) fn devices(count: u32) -> Vec<DeviceId> {
+pub(crate) fn devices(count: u32) -> Vec<DeviceId> {
     (0..count).map(DeviceId).collect()
 }
 
-pub(super) fn options() -> CompileOptions {
+pub(crate) fn options() -> CompileOptions {
     CompileOptions::new(CompileLimits::STANDARD)
 }
 

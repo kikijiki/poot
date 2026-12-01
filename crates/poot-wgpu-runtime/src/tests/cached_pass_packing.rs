@@ -386,7 +386,7 @@ fn grouped_cached_profile_empty_and_singleton_contract_gpu() {
         // the successful unprofiled and host-only empty cases still submit without a pass or wait.
         if !timestamps {
             let before = ctx.counters().snapshot();
-            ctx.submit_cached(&[]).unwrap();
+            ctx.submit_cached::<CachedDispatch>(&[]).unwrap();
             let after = ctx.counters().snapshot();
             assert_eq!(after.compute_passes, before.compute_passes);
             assert_eq!(after.dispatches, before.dispatches);

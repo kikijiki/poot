@@ -2088,7 +2088,7 @@ mod tests {
                 sum_of_dispatch_durations: sum,
                 device_span: span,
             },
-            detail: poot_runtime_common::Coverage::Unavailable,
+            detail: poot_profile::Coverage::Unavailable,
             buckets: Default::default(),
             labelled: Default::default(),
             stages: Default::default(),

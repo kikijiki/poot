@@ -605,6 +605,14 @@ impl Device for FailingFinish {
         self.inner.device_time()
     }
 
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        self.inner.blocked_time()
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.inner.measures_device_time()
+    }
+
     fn abort(&mut self) -> Result<(), PtxGpuError> {
         self.inner.abort()
     }

@@ -167,12 +167,37 @@ fn served_model_name(model_dir: &str) -> String {
 /// RUST_LOG controls verbosity (default "info"). ANSI colors only when stdout is a terminal, so piped
 /// logs (supervisors, containers, test harnesses) stay greppable.
 fn init_logging() {
+    use tracing_subscriber::util::SubscriberInitExt;
+    log_subscriber(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        std::io::stdout,
+    )
+    .init();
+}
+
+/// The server's log subscriber over `writer`: the events `filter` enables, and for each span it enables
+/// (the driver's steps and the executor's compiles, recordings and replays are `debug` spans) a line
+/// with its duration when it closes.
+pub(crate) fn log_subscriber<W>(
+    filter: tracing_subscriber::EnvFilter,
+    ansi: bool,
+    writer: W,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
     tracing_subscriber::fmt()
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+        .with_ansi(ansi)
+        .with_writer(writer)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_env_filter(filter)
+        .finish()
+}
+
+/// The health the server starts with, under the stall timeout its flags name.
+pub(crate) fn engine_health(config: &ServeConfig) -> EngineHealth {
+    EngineHealth::starting().with_stall_timeout(config.stall_timeout())
 }
 
 /// SIGINT/SIGTERM set SHUTDOWN so the accept loop exits.
@@ -316,7 +341,7 @@ fn spawn_engine(
                 return;
             }
             let engine = run_engine_thread(
-                DriverEngine::new(driver, model, view),
+                DriverEngine::new(driver, model, view, &health),
                 jobs,
                 &metrics,
                 &health,
@@ -341,7 +366,9 @@ fn retain_dead_engine(engine: DriverEngine, health: &EngineHealth) {
     drop(engine);
 }
 
-fn new_metrics(
+/// The counters a started engine's loop and the connection threads share, with what the plan and the
+/// prepared driver already say.
+pub(crate) fn new_metrics(
     model_name: String,
     plan: &EnginePlan,
     driver_bytes: &[(poot_runtime_common::BufferRole, u64)],
@@ -375,7 +402,7 @@ fn new_metrics(
             gpu_weight_bytes: AtomicU64::new(live(poot_runtime_common::BufferRole::Weight)),
             gpu_kv_bytes: AtomicU64::new(live(poot_runtime_common::BufferRole::State)),
             kv_total_blocks: AtomicU64::new(plan.caps.kv_blocks as u64),
-            gpu_vram_total_bytes: AtomicU64::new(plan.budget.available_bytes().unwrap_or(0)),
+            gpu_vram_total_bytes: plan.budget.available_bytes(),
             ..CacheMetrics::default()
         },
         speculative: SpeculativeMetrics::default(),
@@ -403,7 +430,7 @@ pub(crate) fn run() -> Result<()> {
     // model or an unopenable device is a typed startup error and the listener never binds. The prepared
     // driver moves to the engine thread, which runs the one scheduling loop over it: generation,
     // embeddings, rerank and LoRA administration are messages on its one queue.
-    let health = EngineHealth::starting();
+    let health = engine_health(&config);
     let model = load_served(&model_dir, &load_options)?;
     let mut workers = WorkerRegistry::new();
     let (job_tx, job_rx) = mpsc::channel::<EngineMsg>();

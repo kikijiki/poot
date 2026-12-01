@@ -129,6 +129,8 @@ fn a_layered_pipeline_on_two_ptx_devices_binds_every_boundary_by_a_transfer() {
     assert_eq!(program.transfers().len(), boundaries.len());
     for transfer in program.transfers() {
         assert_eq!((transfer.from, transfer.to), (stages[0].0, stages[1].0));
+        // A stage cut of a model is admitted only over peer copies.
+        assert_eq!(transfer.route, crate::multi_device::Route::Peer);
     }
 
     // Every boundary input of the consuming stage is some transfer's import, and no id is shared.

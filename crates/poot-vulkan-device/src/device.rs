@@ -25,7 +25,7 @@ use poot_graph_plan::Target;
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
 use poot_target::{Backend, BufferStorage, TargetId};
 use poot_vulkan_runtime::{
-    GraphDeviceTime, GraphTiming, KernelFault, Pipeline, RecordingGraph, VulkanBuffer,
+    GraphDeviceTime, GraphTiming, KernelFault, Pipeline, RecordingGraph, Replay, VulkanBuffer,
     VulkanContext, VulkanContextOptions, VulkanError, VulkanGraph, VulkanKernelArg,
 };
 use std::sync::Arc;
@@ -95,10 +95,44 @@ pub struct VulkanDevice {
     timing: GraphTiming,
     /// The open step's recording so far; `Some` between `begin` and `finish`.
     open: Option<OpenStep>,
-    /// The last replay's kernel assert, raised by the next `synchronize`.
+    /// What the replays since [`Device::begin_step`] reported.
+    step: StepReport,
+    /// The time every replay so far spent in its fence waits ([`Device::blocked_time`]).
+    blocked: std::time::Duration,
+}
+
+/// What the replays of one step reported: the kernel assert the next `synchronize` raises, and the step's device
+/// time.
+#[derive(Default)]
+struct StepReport {
+    /// The first trap of the step: later stages ran on state it left.
     fault: Option<KernelFault>,
-    /// The last replay's device time; `Unknown` until a timed replay measured it.
+    /// The sum of the timed replays; `Unknown` until one measured.
     time: DeviceTime,
+    /// A replay of the step ran a dispatch nothing timed, so `time` is not the step's.
+    time_lost: bool,
+}
+
+impl StepReport {
+    fn add(&mut self, replay: Replay) {
+        if self.fault.is_none() {
+            self.fault = replay.fault;
+        }
+        self.time_lost |= replay.time_lost;
+        if let Some(time) = replay.time {
+            accumulate_time(&mut self.time, time);
+        }
+    }
+
+    /// The step's device time: `Unknown` when any of its replays could not time all it ran, never the sum of
+    /// the others.
+    fn device_time(&self) -> DeviceTime {
+        if self.time_lost {
+            DeviceTime::Unknown
+        } else {
+            self.time.clone()
+        }
+    }
 }
 
 impl VulkanDevice {
@@ -133,8 +167,8 @@ impl VulkanDevice {
             flush,
             timing,
             open: None,
-            fault: None,
-            time: DeviceTime::Unknown,
+            step: StepReport::default(),
+            blocked: std::time::Duration::ZERO,
         })
     }
 
@@ -316,21 +350,26 @@ impl Device for VulkanDevice {
 
     fn begin_step(&mut self) -> Result<(), VulkanGpuError> {
         // The previous step's staged fault and timing are stale; the replays of this step accumulate.
-        self.fault = None;
-        self.time = DeviceTime::Unknown;
+        self.step = StepReport::default();
         Ok(())
     }
 
+    /// The recorded command buffers are resubmitted as they are, so the host cost grows with the submissions a
+    /// recording was cut into, not with its dispatches. The call also waits for its submissions
+    /// ([`Self::blocked_time`]).
     fn replay(&mut self, recording: &VulkanGraph) -> Result<(), VulkanGpuError> {
         let replay = recording.replay()?;
-        // The first trap of the step is the one reported: later stages ran on state it left.
-        if self.fault.is_none() {
-            self.fault = replay.fault;
-        }
-        if let Some(time) = replay.time {
-            accumulate_time(&mut self.time, time);
-        }
+        self.blocked += replay.blocked;
+        self.step.add(replay);
         Ok(())
+    }
+
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        Some(self.blocked)
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.timing == GraphTiming::PerDispatch
     }
 
     fn write_with(
@@ -350,14 +389,14 @@ impl Device for VulkanDevice {
     fn synchronize(&mut self) -> Result<(), VulkanGpuError> {
         // `replay` already fence-waited every submission (see the module doc). What is left to raise
         // is the replay's kernel assert, at the point the contract classifies faults.
-        match self.fault.take() {
+        match self.step.fault.take() {
             Some(KernelFault { kernel, code }) => Err(VulkanGpuError::Fault { kernel, code }),
             None => Ok(()),
         }
     }
 
     fn device_time(&self) -> DeviceTime {
-        self.time.clone()
+        self.step.device_time()
     }
 
     fn abort(&mut self) -> Result<(), VulkanGpuError> {
@@ -365,8 +404,7 @@ impl Device for VulkanDevice {
         // cleanup. `self.open` is the only Rust-level state abort must clear, plus whatever the failed step
         // staged.
         self.open = None;
-        self.fault = None;
-        self.time = DeviceTime::Unknown;
+        self.step = StepReport::default();
         // CR30: a lost submission already poisoned the device, and no later submission can run. Reporting
         // that here is what lets `Engine` set its own `poisoned` flag instead of re-attempting (and
         // re-failing) every later call.
@@ -383,5 +421,51 @@ impl Device for VulkanDevice {
             | VulkanGpuError::AlreadyRecording
             | VulkanGpuError::NotRecording { .. } => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poot_vulkan_runtime::DispatchTime;
+    use std::time::Duration;
+
+    fn timed(micros: u64) -> Replay {
+        let duration = Duration::from_micros(micros);
+        Replay {
+            time: Some(GraphDeviceTime {
+                sum_of_dispatch_durations: duration,
+                device_span: duration,
+                dispatches: vec![DispatchTime { index: 0, duration }],
+            }),
+            ..Replay::default()
+        }
+    }
+
+    /// A step with a stage whose dispatches overran the query pool has no device time, whichever stage it was:
+    /// the other stages' sum would read as the whole step. Mutation: drop `self.time_lost |= replay.time_lost`
+    /// in `StepReport::add`; the step reports the 5 us of its other stage as its time.
+    #[test]
+    fn a_stage_the_query_pool_could_not_time_leaves_the_step_unmeasured() {
+        let lost = || Replay {
+            time_lost: true,
+            ..Replay::default()
+        };
+        for replays in [[timed(5), lost()], [lost(), timed(5)]] {
+            let mut step = StepReport::default();
+            replays.into_iter().for_each(|replay| step.add(replay));
+            assert_eq!(step.device_time(), DeviceTime::Unknown);
+        }
+        // A replay that ran no dispatch (a stage of copies) has no time of its own and loses none.
+        let mut step = StepReport::default();
+        step.add(timed(5));
+        step.add(Replay::default());
+        let DeviceTime::Measured(measured) = step.device_time() else {
+            panic!("a timed step with a copy-only stage is measured");
+        };
+        assert_eq!(
+            measured.sum_of_dispatch_durations,
+            Some(Duration::from_micros(5))
+        );
     }
 }

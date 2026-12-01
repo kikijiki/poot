@@ -23,6 +23,24 @@ fn config(flags: &[&str]) -> ServeConfig {
     parse(flags).unwrap_or_else(|error| panic!("{flags:?} must parse: {error}"))
 }
 
+/// POOT-1259: `--stall-timeout-secs` is the stall timeout of the health the server starts with, 60
+/// seconds without the flag, and 0 is refused.
+///
+/// Mutation: build the health with another multiple of the flag's seconds, or leave `with_stall_timeout`
+/// out of `engine_health`; the flag's value is not what the health holds.
+#[test]
+fn the_stall_timeout_flag_reaches_the_engine_health() {
+    let timeout =
+        |flags: &[&str]| crate::startup::engine_health(&config(flags)).stall_timeout_for_test();
+    assert_eq!(timeout(&[]), std::time::Duration::from_secs(60));
+    assert_eq!(
+        timeout(&["--stall-timeout-secs", "7"]),
+        std::time::Duration::from_secs(7)
+    );
+    let refused = parse(&["--stall-timeout-secs", "0"]).expect_err("zero is refused");
+    assert!(refused.contains("the stall timeout"), "{refused}");
+}
+
 /// A scratch file holding `contents`, removed on drop.
 struct TempFile(std::path::PathBuf);
 

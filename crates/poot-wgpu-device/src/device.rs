@@ -2,12 +2,13 @@
 //! 546a, ADR-0003).
 //!
 //! A recording is the ADR-0003 re-encode list: every dispatch's pipeline, length buffer and bind
-//! group are built once while recording, and `replay` re-encodes them into one submit per run of
-//! dispatches. `begin` always opens a recording and never submits (`WgpuDevice` is a general `Device`
-//! impl a caller may drive directly, outside the contract - `poot-llm/tests/wgpu_executor_contract.rs`'s
-//! SC-015 fault-probe row does exactly that); recording never touches the device (wgpu's `build_cached_dispatch` only
-//! resolves metadata), so `begin`/`dispatch`/`copy`/`finish` failing can never have mutated device
-//! state, and `abort` only needs to drop the attempted recording's buffered metadata.
+//! group are built once while recording, the dispatches are cut into runs there, and `replay` re-encodes
+//! them into one submit per run. `begin` always opens a recording and never submits (`WgpuDevice` is a
+//! general `Device` impl a caller may drive directly, outside the contract -
+//! `poot-llm/tests/wgpu_executor_contract.rs`'s SC-015 fault-probe row does exactly that); recording never
+//! touches the device (wgpu's `build_cached_dispatch` only resolves metadata), so
+//! `begin`/`dispatch`/`copy`/`finish` failing can never have mutated device state, and `abort` only needs to
+//! drop the attempted recording's buffered metadata.
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
@@ -35,14 +36,20 @@ pub struct WgpuKernel {
 const IN_FLIGHT_SUBMITS: usize = 2;
 
 enum Recorded {
-    /// Each dispatch with its planner-owned watchdog work weight: on a device with a watchdog budget `submit`
-    /// splits a long run into several `submit_cached` calls once either of its [`FlushPolicy`] bounds is hit.
-    Dispatches(Vec<(CachedDispatch, u64)>),
+    /// Consecutive dispatches, already cut into the runs `replay` submits: one run where the device has no
+    /// watchdog budget, else a new one wherever the next dispatch would pass a [`FlushPolicy`] bound.
+    Dispatches(Vec<Run>),
     Copy {
         src: WgpuBuffer,
         src_offset: u64,
         dst: WgpuBuffer,
     },
+}
+
+/// The dispatches of one `queue.submit`, and the planner-owned watchdog work they sum to.
+struct Run {
+    dispatches: Vec<CachedDispatch>,
+    work: u64,
 }
 
 /// A recorded step.
@@ -115,7 +122,7 @@ impl WgpuDevice {
 
     fn submit(&self, item: &Recorded) -> Result<(), WgpuError> {
         match item {
-            Recorded::Dispatches(dispatches) => self.submit_chunked(dispatches),
+            Recorded::Dispatches(runs) => self.submit_runs(runs),
             Recorded::Copy {
                 src,
                 src_offset,
@@ -124,54 +131,58 @@ impl WgpuDevice {
         }
     }
 
-    /// Submit `dispatches`: one `submit_cached` for the whole run on a device with no watchdog budget; on a
-    /// device with one, split into runs bounded by the [`FlushPolicy`], one `submit_cached` per run, keeping
-    /// at most [`IN_FLIGHT_SUBMITS`] of them in flight so queued work stays bounded (SC-008): before a run
-    /// would exceed the window, the host waits for the oldest. The device always has the next run queued
-    /// while it executes the previous one; draining the queue after every run left it idle for the host's
-    /// whole encode-and-submit turnaround, once per run (POOT-1435). A long prefill's one recorded run still
-    /// issues as several real submits there, never one past-watchdog submission.
+    /// Submit `runs`, one `submit_cached` each. A device with no watchdog budget recorded one run. On a device
+    /// with one, at most [`IN_FLIGHT_SUBMITS`] of the runs are in flight, so queued work stays bounded
+    /// (SC-008): before a run would exceed the window, the host waits for the oldest. The device always has
+    /// the next run queued while it executes the previous one; draining the queue after every run left it idle
+    /// for the host's whole encode-and-submit turnaround, once per run (POOT-1435). A long prefill still issues
+    /// as several real submits there, never one past-watchdog submission.
     ///
     /// Card 552: always the one `submit_cached` method - whether it requests per-dispatch
-    /// timestamps is `WgpuContext::device_timing`'s own decision, and the dispatch-index each chunk's
+    /// timestamps is `WgpuContext::device_timing`'s own decision, and the dispatch-index each run's
     /// records start at is `WgpuContext`'s own running counter (reset once per step by
     /// `WgpuContext::discard_device_timing`, called from `Self::begin_step` below), not a parameter this
     /// loop threads through.
-    fn submit_chunked(&self, dispatches: &[(CachedDispatch, u64)]) -> Result<(), WgpuError> {
-        let Some(policy) = self.flush else {
-            let refs: Vec<&CachedDispatch> = dispatches.iter().map(|(d, _)| d).collect();
-            return self.ctx.submit_cached(&refs).map(drop);
-        };
+    fn submit_runs(&self, runs: &[Run]) -> Result<(), WgpuError> {
+        if self.flush.is_none() {
+            return runs
+                .iter()
+                .try_for_each(|run| self.ctx.submit_cached(&run.dispatches).map(drop));
+        }
         let mut in_flight = std::collections::VecDeque::with_capacity(IN_FLIGHT_SUBMITS);
-        let mut start = 0;
-        while start < dispatches.len() {
-            let mut end = start;
-            let mut work = 0u64;
-            while end < dispatches.len() && !policy.must_cut(end - start, work, dispatches[end].1) {
-                work += dispatches[end].1;
-                end += 1;
-            }
-            let refs: Vec<&CachedDispatch> =
-                dispatches[start..end].iter().map(|(d, _)| d).collect();
+        for run in runs {
             if in_flight.len() == IN_FLIGHT_SUBMITS {
                 let oldest = in_flight.pop_front().expect("a full window has an oldest");
                 self.ctx.wait_submission(&oldest)?;
             }
-            in_flight.push_back(self.ctx.submit_cached(&refs)?);
-            start = end;
+            in_flight.push_back(self.ctx.submit_cached(&run.dispatches)?);
         }
         Ok(())
     }
 
-    fn push(&mut self, item: Recorded) -> Result<(), WgpuError> {
+    /// Record one dispatch of watchdog weight `work` into the open step, in the last run unless adding it
+    /// there would pass a bound of the flush policy.
+    fn push_dispatch(&mut self, dispatch: CachedDispatch, work: u64) {
+        let flush = self.flush;
         let items = self.open.as_mut().expect("dispatch outside begin/finish");
-        match (items.last_mut(), item) {
-            (Some(Recorded::Dispatches(run)), Recorded::Dispatches(mut more)) => {
-                run.append(&mut more)
-            }
-            (_, item) => items.push(item),
+        if !matches!(items.last(), Some(Recorded::Dispatches(_))) {
+            items.push(Recorded::Dispatches(Vec::new()));
         }
-        Ok(())
+        let Some(Recorded::Dispatches(runs)) = items.last_mut() else {
+            unreachable!("the last item is a dispatch list, pushed above if it was not");
+        };
+        let fits = runs.last().is_some_and(|run| {
+            !flush.is_some_and(|policy| policy.must_cut(run.dispatches.len(), run.work, work))
+        });
+        if !fits {
+            runs.push(Run {
+                dispatches: Vec::new(),
+                work: 0,
+            });
+        }
+        let run = runs.last_mut().expect("a run holds this dispatch");
+        run.dispatches.push(dispatch);
+        run.work += work;
     }
 }
 
@@ -279,7 +290,8 @@ impl Device for WgpuDevice {
         let cached = self
             .ctx
             .build_cached_dispatch(request, &inputs, binding(&d.output))?;
-        self.push(Recorded::Dispatches(vec![(cached, d.work)]))
+        self.push_dispatch(cached, d.work);
+        Ok(())
     }
 
     fn copy(
@@ -290,11 +302,15 @@ impl Device for WgpuDevice {
     ) -> Result<(), WgpuError> {
         // Refused at record time, like every device: a copy that does not fit never reaches a replay.
         self.ctx.copy_bytes(dst, src, src_offset)?;
-        self.push(Recorded::Copy {
-            src: src.clone(),
-            src_offset,
-            dst: dst.clone(),
-        })
+        self.open
+            .as_mut()
+            .expect("copy outside begin/finish")
+            .push(Recorded::Copy {
+                src: src.clone(),
+                src_offset,
+                dst: dst.clone(),
+            });
+        Ok(())
     }
 
     fn finish(&mut self) -> Result<WgpuRecording, WgpuError> {
@@ -311,11 +327,21 @@ impl Device for WgpuDevice {
         Ok(())
     }
 
+    /// Every pipeline, binding and run was built while recording. wgpu cannot resubmit a command buffer, so
+    /// this still encodes each dispatch into a new one: its host cost grows with the dispatches.
     fn replay(&mut self, recording: &WgpuRecording) -> Result<(), WgpuError> {
         recording
             .items
             .iter()
             .try_for_each(|item| self.submit(item))
+    }
+
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        Some(self.ctx.blocked_time())
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.ctx.measures_device_time()
     }
 
     fn write_with(

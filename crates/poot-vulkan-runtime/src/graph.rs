@@ -2,7 +2,7 @@ use crate::owner::QueueGuard;
 use crate::{DeviceOwner, Pipeline, VulkanBuffer, VulkanError};
 use ash::vk;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) struct GraphResources {
     pub(crate) command_pool: vk::CommandPool,
@@ -187,8 +187,14 @@ pub struct KernelFault {
 pub struct Replay {
     /// The first kernel (in record order) whose error word was nonzero after the replay.
     pub fault: Option<KernelFault>,
-    /// Present only for a [`GraphTiming::PerDispatch`] graph whose dispatches all fit the query pool.
+    /// Present only for a [`GraphTiming::PerDispatch`] graph that recorded a dispatch and whose dispatches
+    /// all fit the query pool.
     pub time: Option<GraphDeviceTime>,
+    /// A dispatch of a [`GraphTiming::PerDispatch`] graph did not fit the query pool, so this replay ran work
+    /// nothing timed: the times of a step that holds it do not add up to the step's.
+    pub time_lost: bool,
+    /// The time the call spent blocked in its fence waits.
+    pub blocked: Duration,
 }
 
 /// One trapping dispatch's error word: a 4-byte block of a meta chunk the compiled module writes a
@@ -330,13 +336,16 @@ impl VulkanGraph {
         // A refused submit queued nothing, but the earlier ones are still running; the caller may destroy
         // the graph on that error, so they are retired either way.
         let mut submitted = 0;
-        let outcome = core.submit_segments(&queue, &mut submitted);
-        let retired = core.wait_pending(submitted);
+        let mut blocked = Duration::ZERO;
+        let outcome = core.submit_segments(&queue, &mut submitted, &mut blocked);
+        let retired = core.wait_pending(submitted, &mut blocked);
         outcome?;
         retired?;
         Ok(Replay {
             fault: core.read_fault(&queue)?,
             time: core.read_time()?,
+            time_lost: core.timestamps.as_ref().is_some_and(|ts| ts.overflowed),
+            blocked,
         })
     }
 }
@@ -351,13 +360,17 @@ impl GraphCore {
         &self,
         queue: &QueueGuard<'_>,
         submitted: &mut usize,
+        blocked: &mut Duration,
     ) -> Result<(), VulkanError> {
         for (index, &command_buffer) in self.segments.iter().enumerate() {
             let fence = self.fences[index % IN_FLIGHT_SUBMITS];
             if index >= IN_FLIGHT_SUBMITS {
+                let started = Instant::now();
                 // SAFETY: `fence` signals submission `index - IN_FLIGHT_SUBMITS` of this replay, queued
                 // below; the caller holds the device's queue guard.
-                unsafe { self.owner.wait_submission(fence)? };
+                let waited = unsafe { self.owner.wait_submission(fence) };
+                *blocked += started.elapsed();
+                waited?;
             }
             // SAFETY: `fence` is this graph's own, and no submission signalling it is pending: the one
             // that used it last (the previous replay's, or `index - IN_FLIGHT_SUBMITS`'s) was waited just
@@ -385,18 +398,21 @@ impl GraphCore {
     /// last [`IN_FLIGHT_SUBMITS`] of them. Nothing is waited for once the device is poisoned: a lost
     /// submission or a failed wait already reported, and waiting again would only outlast the bound once
     /// more.
-    fn wait_pending(&self, submitted: usize) -> Result<(), VulkanError> {
+    fn wait_pending(&self, submitted: usize, blocked: &mut Duration) -> Result<(), VulkanError> {
         if self.owner.is_poisoned() {
             return Ok(());
         }
         for index in submitted.saturating_sub(IN_FLIGHT_SUBMITS)..submitted {
+            let started = Instant::now();
             // SAFETY: submission `index` of this replay was queued with `fences[index %
             // IN_FLIGHT_SUBMITS]` and has not been waited yet (only earlier ones were); the caller holds
             // the device's queue guard.
-            unsafe {
+            let waited = unsafe {
                 self.owner
-                    .wait_submission(self.fences[index % IN_FLIGHT_SUBMITS])?
+                    .wait_submission(self.fences[index % IN_FLIGHT_SUBMITS])
             };
+            *blocked += started.elapsed();
+            waited?;
         }
         Ok(())
     }

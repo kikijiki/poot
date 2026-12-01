@@ -129,7 +129,7 @@ pub use slice_concat::slice_of_concat;
 pub(crate) use slice_concat::slice_of_concat;
 pub use stage_split::BoundaryDescriptor;
 pub use stage_split::StageSplitError;
-pub(crate) use stage_split::{CutSite, StageAssignment, split_stages};
+pub(crate) use stage_split::{CutSite, StageAssignment, StageSplit, split_stages};
 pub(crate) use widen::{fuse_index_casts, fuse_widening_casts};
 
 #[cfg(test)]

@@ -104,9 +104,8 @@ fn open_failed(
 enum Timing {
     /// Counters only: no device timestamps requested, no per-dispatch detail retained.
     Counters,
-    /// Device timing on a backend that can produce it (wgpu timestamp queries, PTX CUDA events, ROCm
-    /// HSA dispatch timestamps); a backend that cannot (Vulkan) opens as `Counters` and reports
-    /// `DeviceTime::Unknown`.
+    /// Device timing: wgpu and raw Vulkan timestamp queries, PTX CUDA events, ROCm HSA dispatch
+    /// timestamps. The device is opened to measure, and the engine refuses one that cannot.
     Detailed(DetailedTiming),
 }
 
@@ -140,13 +139,17 @@ fn check_bounds(detail: &DetailedTiming) -> Result<(), DriverError> {
     }
 }
 
-fn engine<D: poot_executor::Device + 'static>(device: D, timing: Timing) -> Box<dyn Executor> {
-    match timing {
+fn engine<D: poot_executor::Device + 'static>(
+    device: D,
+    timing: Timing,
+) -> Result<Box<dyn Executor>, DriverError> {
+    Ok(match timing {
         Timing::Counters => Box::new(Engine::new(device)),
-        Timing::Detailed(detail) => {
-            Box::new(Engine::with_timing(device, TimingOptions::Detailed(detail)))
-        }
-    }
+        Timing::Detailed(detail) => Box::new(
+            Engine::with_timing(device, TimingOptions::Detailed(detail))
+                .map_err(InvalidOptions::DeviceTimingUnmeasured)?,
+        ),
+    })
 }
 
 fn wgpu(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
@@ -157,7 +160,7 @@ fn wgpu(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
         }
     }
     .map_err(|e| open_failed("wgpu", e))?;
-    Ok(engine(device, timing))
+    engine(device, timing)
 }
 
 fn ptx(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
@@ -166,12 +169,16 @@ fn ptx(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
         Timing::Detailed(_) => poot_ptx_device::device::PtxDevice::new_with_device_timing(),
     }
     .map_err(|e| open_failed("ptx", e))?;
-    Ok(engine(device, timing))
+    engine(device, timing)
 }
 
-fn vulkan() -> Result<Box<dyn Executor>, DriverError> {
-    let device = poot_vulkan_device::VulkanDevice::new().map_err(|e| open_failed("vulkan", e))?;
-    Ok(Box::new(Engine::new(device)))
+fn vulkan(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
+    let device = match timing {
+        Timing::Counters => VulkanDevice::new(),
+        Timing::Detailed(_) => VulkanDevice::new_with_device_timing(),
+    }
+    .map_err(|e| open_failed("vulkan", e))?;
+    engine(device, timing)
 }
 
 /// How the process was launched, as its edge reported it ([`report_launch_environment`]).
@@ -211,7 +218,7 @@ fn rocm(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
     let device =
         poot_rocm_device::device::RocmDevice::open(matches!(timing, Timing::Detailed(_)), ring)
             .map_err(|e| open_failed("rocm", e))?;
-    Ok(engine(device, timing))
+    engine(device, timing)
 }
 
 fn open(choice: BackendChoice, timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
@@ -219,7 +226,7 @@ fn open(choice: BackendChoice, timing: Timing) -> Result<Box<dyn Executor>, Driv
         BackendChoice::Wgpu => wgpu(timing),
         BackendChoice::Rocm => rocm(timing),
         BackendChoice::Ptx => ptx(timing),
-        BackendChoice::Vulkan => vulkan(),
+        BackendChoice::Vulkan => vulkan(timing),
         BackendChoice::Auto => ptx(timing)
             .or_else(|_| rocm(timing))
             .or_else(|_| wgpu(timing)),
@@ -232,11 +239,12 @@ pub fn open_executor(choice: BackendChoice) -> Result<Box<dyn Executor>, DriverE
     open(choice, Timing::Counters)
 }
 
-/// [`open_executor`] with device timing: the device requests timestamps where it can (wgpu, PTX, ROCm)
-/// and the engine retains per-dispatch detail inside `detail`'s bounds. Timing perturbs submission
-/// grouping, so a timed run is diagnostic, never throughput evidence. A zero bound in `detail` is refused
-/// with [`InvalidOptions::TimingBoundZero`] before any device opens. A backend with no device timing
-/// (Vulkan) opens as [`open_executor`] does and its steps report `DeviceTime::Unknown`.
+/// [`open_executor`] with device timing: the device is opened to request timestamps and the engine retains
+/// per-dispatch detail inside `detail`'s bounds. Timing perturbs submission grouping, so a timed run is
+/// diagnostic, never throughput evidence. A zero bound in `detail` is refused with
+/// [`InvalidOptions::TimingBoundZero`] before any device opens. A device that cannot measure (a wgpu adapter
+/// without `TIMESTAMP_QUERY`) is refused with [`InvalidOptions::DeviceTimingUnmeasured`]; a raw Vulkan
+/// queue without timestamps fails to open.
 pub fn open_timed_executor(
     choice: BackendChoice,
     detail: DetailedTiming,

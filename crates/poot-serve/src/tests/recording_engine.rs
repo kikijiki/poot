@@ -127,6 +127,8 @@ pub(crate) struct RecordingEngine {
     pub(crate) adapters: Vec<String>,
     /// Every `Admin` call fails with this.
     pub(crate) admin_error: Option<AdminError>,
+    /// Runs inside every `Admin` call.
+    pub(crate) on_admin: Box<dyn FnMut() + Send>,
     /// The executor timing the engine reports; `None` is an engine with no executor.
     pub(crate) timing: Option<poot_profile::TimingSnapshot>,
     open: HashMap<u64, Open>,
@@ -156,6 +158,7 @@ impl RecordingEngine {
             probe: Box::new(|_, _| {}),
             adapters: Vec::new(),
             admin_error: None,
+            on_admin: Box::new(|| {}),
             timing: None,
             open: HashMap::new(),
             registered: Vec::new(),
@@ -409,6 +412,7 @@ impl ServeEngine for RecordingEngine {
 
     fn admin(&mut self, request: AdminRequest) -> Result<AdminReply, AdminError> {
         self.record(Event::Admin(request.clone()));
+        (self.on_admin)();
         if let Some(error) = &self.admin_error {
             return Err(error.clone());
         }
@@ -607,7 +611,7 @@ pub(crate) fn serve(
         .collect();
     drop(tx);
     let metrics = Arc::new(test_metrics("recording-engine"));
-    let exit = run_engine(engine, &rx, &metrics);
+    let exit = run_engine(engine, &rx, &metrics, &EngineHealth::starting());
     (exit, metrics, submitted)
 }
 

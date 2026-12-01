@@ -59,8 +59,9 @@ use crate::shared_kernels::{SharedKernels, SharedKernelsMismatch};
 use crate::step::{StepTimer, run_step};
 use crate::timing::TimingOptions;
 use crate::{
-    ChainFeed, ChainOutputs, ChainStep, DeviceMemory, EntryId, ExecutableId, Executor,
-    ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StateScope, StepInputs, StepOutputs,
+    ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
+    ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StateScope,
+    StepInputs, StepOutputs,
 };
 use poot_graph_plan::CompileLimits;
 use poot_graph_plan::multi_device::topology::DeviceId;
@@ -106,13 +107,22 @@ impl<D: Device> Engine<D> {
     /// An engine with the default [`TimingOptions::CountersOnly`] (no behavior change from before
     /// Card 552: cumulative counters are always tracked, no per-dispatch detail is retained).
     pub fn new(device: D) -> Self {
-        Self::with_timing(device, TimingOptions::default())
+        Self::assemble(device, TimingOptions::CountersOnly)
     }
 
-    /// An engine whose bounded timing detail follows `timing`. This governs only how much this
-    /// engine itself retains/reports (Card 552); whether `device` can actually produce per-dispatch
-    /// device durations is a property of how that concrete `Device` was constructed.
-    pub fn with_timing(device: D, timing: TimingOptions) -> Self {
+    /// An engine whose bounded timing detail follows `timing` (Card 552: how much this engine retains and
+    /// reports; the device was opened with or without device timing).
+    ///
+    /// # Errors
+    ///
+    /// [`DeviceTimingUnmeasured`] when `timing` asks for detail and `device` does not measure device time
+    /// ([`Device::measures_device_time`]).
+    pub fn with_timing(device: D, timing: TimingOptions) -> Result<Self, DeviceTimingUnmeasured> {
+        timing.admit(&device)?;
+        Ok(Self::assemble(device, timing))
+    }
+
+    fn assemble(device: D, timing: TimingOptions) -> Self {
         let target = device.target().id();
         Self {
             executables: Executables::new(),

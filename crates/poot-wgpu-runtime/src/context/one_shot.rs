@@ -180,7 +180,6 @@ impl WgpuContext {
                 let mut bytes = host.bytes().to_vec();
                 bytes.resize(bytes.len().next_multiple_of(4), 0);
                 self.queue.write_buffer(&buffer.buf, 0, &bytes);
-                self.record_upload_transfer(host.bytes().len());
                 Ok(buffer)
             })
             .collect::<Result<Vec<_>, WgpuError>>()?;
@@ -301,7 +300,6 @@ impl WgpuContext {
         );
         self.queue
             .write_buffer(&buf.buf, 0, bytemuck::cast_slice(data));
-        self.record_upload_transfer(std::mem::size_of_val(data));
         Ok(())
     }
 }

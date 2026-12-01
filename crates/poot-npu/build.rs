@@ -4,7 +4,9 @@
 
 // The shim's source is an input of this build script's own compilation, so cargo judges it by content. Without this,
 // only `rerun-if-changed` covers it, which compares file times: in a target directory that several checkouts share, a
-// checkout whose shim file is older than another's compiled shim linked that other one (POOT-1686).
+// checkout whose shim file is older than another's compiled shim linked that other one (POOT-1686). With it, a
+// different shim fails the script's own checksum (`build.fingerprint = "content"`, .cargo/config.toml): cargo
+// rebuilds the script and so runs it again, which compiles this shim.
 const _: &str = include_str!("src/xrt_shim.cpp");
 
 fn main() {

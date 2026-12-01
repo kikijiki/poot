@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ use poot_weights::WeightMap;
 
 use super::*;
 use clap::Parser;
+
+mod exported_metrics;
+mod on_the_loop;
 
 use crate::admin::LoraAdminPolicy;
 use crate::config::ServeConfig;
@@ -225,6 +228,9 @@ struct FixtureDevice {
     /// When set, the device holds this many bytes in all and reports the rest as free, so its free
     /// figure falls as the engine allocates, as a real runtime's does.
     capacity_bytes: Option<u64>,
+    /// When set, every readback answers a greedy pick record, `(token 1, no non-finite logit)`, per row:
+    /// what a row that serves requests over this device reads. Off, a readback is left as it was.
+    answers_picks: bool,
 }
 
 impl Device for FixtureDevice {
@@ -317,7 +323,13 @@ impl Device for FixtureDevice {
     ) -> Result<(), FixtureError> {
         Ok(())
     }
-    fn read(&mut self, _src: &(), _out: &mut [u8]) -> Result<(), FixtureError> {
+    fn read(&mut self, _src: &(), out: &mut [u8]) -> Result<(), FixtureError> {
+        if self.answers_picks {
+            for record in out.as_chunks_mut::<8>().0 {
+                record[..4].copy_from_slice(&1i32.to_le_bytes());
+                record[4..].copy_from_slice(&(-1i32).to_le_bytes());
+            }
+        }
         Ok(())
     }
     fn synchronize(&mut self) -> Result<(), FixtureError> {
@@ -331,14 +343,60 @@ impl Device for FixtureDevice {
     }
 }
 
+/// The executor's side of a gate: while the gate is armed, a call that passes it announces itself, then
+/// waits for one release.
+struct Gate {
+    armed: Arc<AtomicBool>,
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl Gate {
+    fn pass(&self) {
+        if self.armed.load(Ordering::SeqCst) {
+            // A keeper that is gone releases this call and every later one.
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+        }
+    }
+}
+
+/// The row's side of a [`Gate`].
+struct GateKeeper {
+    armed: Arc<AtomicBool>,
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+/// A gate, armed or not, and its keeper.
+fn gate(armed: bool) -> (Gate, GateKeeper) {
+    let armed = Arc::new(AtomicBool::new(armed));
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    (
+        Gate {
+            armed: Arc::clone(&armed),
+            entered: entered_tx,
+            release: release_rx,
+        },
+        GateKeeper {
+            armed,
+            entered,
+            release,
+        },
+    )
+}
+
 /// The executor the plan is handed: an `Engine<FixtureDevice>` that counts the entries added and can hold
-/// `add_entry` at a gate.
+/// `add_entry` and a step at a gate.
 struct Probe {
     inner: Engine<FixtureDevice>,
     /// Entries the real executor was asked to add: nonzero means something was published.
     add_entries: Arc<AtomicUsize>,
-    /// `(entered, release)`: `add_entry` announces itself on `entered`, then waits for `release`.
-    gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    /// Passed by every `add_entry`, before the executor loads the entry.
+    add_gate: Option<Gate>,
+    /// Passed by every step, before the executor runs it.
+    step_gate: Option<Gate>,
 }
 
 impl Executor for Probe {
@@ -370,10 +428,8 @@ impl Executor for Probe {
         program: &StagedProgram,
     ) -> Result<EntryId, ExecError> {
         self.add_entries.fetch_add(1, Ordering::SeqCst);
-        if let Some((entered, release)) = &self.gate {
-            entered.send(()).expect("announce the prepare");
-            // A dropped sender releases this entry and every later one.
-            let _ = release.recv();
+        if let Some(gate) = &self.add_gate {
+            gate.pass();
         }
         self.inner.add_entry(exe, program)
     }
@@ -403,6 +459,9 @@ impl Executor for Probe {
         late: &mut dyn poot_executor::LateInputs,
         sync: &mut dyn HostSync,
     ) -> Result<StepOutputs<'_>, ExecError> {
+        if let Some(gate) = &self.step_gate {
+            gate.pass();
+        }
         self.inner.step_late(exe, entry, inputs, late, sync)
     }
     fn reset_state(&mut self, exe: ExecutableId, scope: StateScope) -> Result<(), ExecError> {
@@ -455,9 +514,11 @@ fn probe_reporting(
             loaded_kernels: None,
             free_bytes,
             capacity_bytes: None,
+            answers_picks: false,
         }),
         add_entries: Arc::clone(&add_entries),
-        gate: None,
+        add_gate: None,
+        step_gate: None,
     };
     (executor, add_entries)
 }
@@ -600,13 +661,12 @@ fn get_health(
 fn health_is_503_starting_while_prepare_runs_and_200_serving_after() {
     let handle = fixture_model();
     let health = EngineHealth::starting();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
+    let (add_gate, keeper) = gate(true);
     let builder = {
         let (handle, health) = (Arc::clone(&handle), health.clone());
         std::thread::spawn(move || {
             let (mut executor, _) = probe(spirv_target(), 0);
-            executor.gate = Some((entered_tx, release_rx));
+            executor.add_gate = Some(add_gate);
             let (started, _) = build_with(
                 &args(BackendChoice::Wgpu),
                 &handle,
@@ -618,14 +678,15 @@ fn health_is_503_starting_while_prepare_runs_and_200_serving_after() {
             (started.plan.rows(), started.plan.backend_label())
         })
     };
-    entered_rx
+    keeper
+        .entered
         .recv_timeout(Duration::from_secs(60))
         .expect("prepare reached the real executor");
     let (status, body) = get_health(&health, &handle);
     assert_eq!(status, "HTTP/1.1 503 Service Unavailable", "{body}");
     assert_eq!(body["status"], "starting", "{body}");
     // Release the gate for every entry the prepare adds.
-    drop(release_tx);
+    drop(keeper);
     let (rows, label) = builder.join().expect("build thread");
     let (status, body) = get_health(&health, &handle);
     assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
@@ -982,6 +1043,7 @@ fn loaded_kernels(handle: &Arc<ModelHandle>, candidate: &Candidate) -> HashSet<u
         inflate_state: 0,
         free_bytes: None,
         capacity_bytes: None,
+        answers_picks: false,
         loaded_kernels: Some(Arc::clone(&loaded)),
     });
     let driver = Driver::new(
@@ -1923,6 +1985,7 @@ fn group_of(
                         loaded_kernels: Some(Arc::clone(loaded)),
                         free_bytes: Some(u64::MAX / 2),
                         capacity_bytes: capacity[index as usize],
+                        answers_picks: false,
                     },
                 )
             })

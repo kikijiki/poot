@@ -1,6 +1,6 @@
 use crate::aql::{
     AQL_PACKET_HEADER_INVALID, AqlRingWriter, DispatchAxis, DispatchGeometry,
-    DispatchGeometryViolation, KernargAddress, write_kernel_dispatch_packet_body,
+    DispatchGeometryViolation, kernel_dispatch_packet,
 };
 use crate::bindings::{
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_COARSE_GRAINED,
@@ -1015,6 +1015,28 @@ fn unexecuted_dispatch(ctx: &RocmContext) -> (KernelHandle, BoundKernarg) {
     (kernel, kernarg)
 }
 
+/// `dispatch` checked and encoded as record does it, for a block.
+fn prepared(
+    ctx: &RocmContext,
+    kernel: &KernelHandle,
+    kernarg: &BoundKernarg,
+    elements: &[ElementKind],
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+) -> PreparedDispatch {
+    ctx.prepare_dispatch(kernel, kernarg, elements, grid, block)
+        .expect("prepare_dispatch")
+}
+
+/// The block of one [`unexecuted_dispatch`], a 1x1x1 launch.
+fn one_packet_block(
+    ctx: &RocmContext,
+    kernel: &KernelHandle,
+    kernarg: &BoundKernarg,
+) -> PacketBlock {
+    PacketBlock::new([prepared(ctx, kernel, kernarg, &[], (1, 1, 1), (1, 1, 1))])
+}
+
 /// A poisoned context refuses a submission with the typed error and leaves the queue untouched.
 fn assert_submissions_refused_without_touching_the_queue(ctx: &RocmContext, timed_out_path: &str) {
     assert!(
@@ -1028,12 +1050,12 @@ fn assert_submissions_refused_without_touching_the_queue(ctx: &RocmContext, time
         matches!(dispatch, Err(RocmError::ContextPoisoned { op: "dispatch" })),
         "dispatch after a {timed_out_path} timeout must return ContextPoisoned, got {dispatch:?}"
     );
-    let replay = ctx.enqueue_graph_batched(&[(kernel, kernarg, (1, 1, 1), (1, 1, 1))], &[&[]]);
+    let replay = ctx.enqueue_block(&one_packet_block(ctx, &kernel, &kernarg));
     assert!(
         matches!(
             replay,
             Err(RocmError::ContextPoisoned {
-                op: "enqueue_graph_batched"
+                op: "enqueue_block"
             })
         ),
         "replay after a {timed_out_path} timeout must return ContextPoisoned, got {replay:?}"
@@ -1190,6 +1212,10 @@ fn submissions_after_a_timed_out_synchronize_are_refused() {
 /// The queue-space wait of the packet publisher reads the env-overridable bound, and its timeout
 /// leaks the completion signal and poisons the context: earlier chunks of the batch may already be
 /// in flight. Skipping the poison on this path turns it red.
+///
+/// POOT-1254: the same wait is blocked time, which the engine takes out of a replay's host cost: it is the one
+/// wait on this path, so the context's total advances by the whole bound. Mutation: drop the `record_blocked`
+/// in the publisher's `wait_for_space`; the total does not move.
 #[test]
 fn submissions_after_a_timed_out_back_pressure_wait_are_refused() {
     let Some(ctx) = open_context_with_one_second_wait_bound_or_skip(
@@ -1199,9 +1225,10 @@ fn submissions_after_a_timed_out_back_pressure_wait_are_refused() {
     };
     let (kernel, kernarg) = unexecuted_dispatch(&ctx);
     claim_every_queue_slot(&ctx);
+    let blocked_before = ctx.blocked_time();
 
     let error = ctx
-        .enqueue_graph_batched(&[(kernel, kernarg.clone(), (1, 1, 1), (1, 1, 1))], &[&[]])
+        .enqueue_block(&one_packet_block(&ctx, &kernel, &kernarg))
         .expect_err("the publisher's queue-space wait must time out");
 
     assert!(
@@ -1210,6 +1237,11 @@ fn submissions_after_a_timed_out_back_pressure_wait_are_refused() {
             RocmError::QueueWaitTimeout(1, "upload back-pressure")
         ),
         "got {error:?}"
+    );
+    let blocked = ctx.blocked_time() - blocked_before;
+    assert!(
+        blocked >= std::time::Duration::from_secs(1),
+        "the queue-space wait ran for its whole 1s bound and counts as blocked time, got {blocked:?}"
     );
     assert_eq!(ctx.timeouts.abandoned().len(), 1);
     assert_submissions_refused_without_touching_the_queue(&ctx, "back-pressure");
@@ -1372,7 +1404,7 @@ fn dropping_a_bound_buffer_keeps_its_allocation_until_the_kernarg_drops() {
 /// POOT-1659: an enqueued batch owns what its packets address until the host has proven it complete. The
 /// caller drops the kernarg, which is what an unloaded executable's recording holds, and every data buffer
 /// while the batch is pending: nothing is freed before `synchronize`, whether or not the kernel has run, and
-/// everything is freed by it. Mutation: build the batch's `Held` in `enqueue` with no kernargs; the first
+/// everything is freed by it. Mutation: build the batch's `Held` in `enqueue` with no block; the first
 /// live-bytes check sees the three buffers already freed.
 #[test]
 fn an_enqueued_replay_keeps_its_buffers_until_the_host_completes_it() {
@@ -1405,11 +1437,17 @@ fn an_enqueued_replay_keeps_its_buffers_until_the_host_completes_it() {
             ],
         )
         .expect("bind add");
-    ctx.enqueue_graph_batched(
-        &[(add, kernarg, (4, 1, 1), (4, 1, 1))],
-        &[&[ElementKind::F32; 3]],
-    )
-    .expect("enqueue");
+    let block = PacketBlock::new([prepared(
+        &ctx,
+        &add,
+        &kernarg,
+        &[ElementKind::F32; 3],
+        (4, 1, 1),
+        (4, 1, 1),
+    )]);
+    ctx.enqueue_block(&block).expect("enqueue");
+    // The recording drops its block and kernarg, as an unloaded executable does.
+    drop((block, kernarg));
     drop([a, b, out]);
 
     assert_eq!(
@@ -1886,11 +1924,11 @@ fn completion_wait_policy_stops_at_a_reported_device_fault() {
 }
 
 /// Card 252 round 8: logs this box's `HSA_AGENT_INFO_QUEUE_MAX_SIZE` and whether
-/// `enqueue_graph_batched`'s `chunk_size = queue_size/2` exceeds granitemoe-tiny's 209-AQL-per-step
+/// `enqueue_block`'s chunk of `queue_size/2` packets exceeds granitemoe-tiny's 209-AQL-per-step
 /// batched decode graph. If `queue_size/2 > 209`, a decode step never spans more than one chunk here
 /// (round 8 addendum).
 #[test]
-fn enqueue_graph_batched_chunk_size_vs_granitemoe_step_aql_count() {
+fn enqueue_block_chunk_size_vs_granitemoe_step_aql_count() {
     let ctx = match RocmContext::new() {
         Ok(ctx) => ctx,
         Err(error @ (RocmError::LibraryNotFound(_) | RocmError::NoGpuAgent)) => {
@@ -1901,11 +1939,11 @@ fn enqueue_graph_batched_chunk_size_vs_granitemoe_step_aql_count() {
             return;
         }
         Err(e) => {
-            panic!("enqueue_graph_batched_chunk_size_vs_granitemoe_step_aql_count failed: {e}")
+            panic!("enqueue_block_chunk_size_vs_granitemoe_step_aql_count failed: {e}")
         }
     };
 
-    // SAFETY: same cast `enqueue_graph_batched` uses to read `q.size`, per the HSA spec v1.2 layout
+    // SAFETY: same cast `enqueue_block` uses to read `q.size`, per the HSA spec v1.2 layout
     // `QueueLayout` documents.
     let q = ctx.queue_layout();
     let queue_size = q.size as u64;
@@ -1921,7 +1959,7 @@ fn enqueue_graph_batched_chunk_size_vs_granitemoe_step_aql_count() {
         chunk_size,
         granitemoe_tiny_step_aql_count = GRANITEMOE_TINY_STEP_AQL_COUNT,
         spans_multiple_chunks,
-        "poot-rocm-runtime: enqueue_graph_batched_chunk_size_vs_granitemoe_step_aql_count"
+        "poot-rocm-runtime: enqueue_block_chunk_size_vs_granitemoe_step_aql_count"
     );
     // No fixed assertion: this is a fact-finding probe. Sanity-check the size is plausible (HSA
     // requires a power-of-two queue size > 0).
@@ -1944,70 +1982,49 @@ fn first_diff(a: &[u8], b: &[u8]) -> Option<usize> {
     a.iter().zip(b.iter()).position(|(x, y)| x != y)
 }
 
-#[test]
-fn production_body_writer_leaves_header_invalid_on_synthetic_ring() {
-    let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
-    let mut ring = [bindings::hsa_kernel_dispatch_packet_t {
-        header: 0xFFFF,
-        setup: 0,
-        workgroup_size_x: 0,
-        workgroup_size_y: 0,
-        workgroup_size_z: 0,
-        reserved0: 0,
-        grid_size_x: 0,
-        grid_size_y: 0,
-        grid_size_z: 0,
-        private_segment_size: 0,
-        group_segment_size: 0,
-        kernel_object: 0,
-        kernarg_address: std::ptr::null_mut(),
-        reserved2: 0,
-        completion_signal: bindings::hsa_signal_t { handle: 0 },
-    }; 2];
-    let kernarg = 0x55u8 as *mut c_void;
-    let completion = bindings::hsa_signal_t { handle: 7 };
-
-    // SAFETY: `ring` has two slots, slot 1 is in bounds, and no packet processor reads it.
-    unsafe {
-        write_kernel_dispatch_packet_body(
-            ring.as_mut_ptr(),
-            1,
-            &kernel,
-            kernarg,
-            DispatchGeometry::new((8, 1, 1), (4, 1, 1)).unwrap(),
-            completion,
-        );
-    }
-
-    assert_eq!(
-        ring[1].header, AQL_PACKET_HEADER_INVALID,
-        "body writes must leave the header INVALID until reverse header publication"
-    );
-    assert_ne!(ring[1].header, 0xFFFF);
-    assert_eq!(ring[1].kernel_object, kernel.kernel_object());
-    assert_eq!(ring[1].group_segment_size, kernel.group_segment_size());
-    assert_eq!(ring[1].private_segment_size, 256);
-    assert_eq!(ring[1].workgroup_size_x, 4);
-    assert_eq!(ring[1].grid_size_x, 8);
-    assert_eq!(ring[1].setup, 1);
-    assert_eq!(ring[1].kernarg_address, kernarg);
-    assert_eq!(ring[1].completion_signal.handle, 7);
-    assert_eq!(
-        ring[0].header, 0xFFFF,
-        "unrelated slots must stay untouched"
-    );
+/// A model-free packet of an 8-wide launch in workgroups of 4 over a synthetic kernarg address: what record
+/// encodes. A `RocmBuffer` cannot be built here at all (its `Drop` frees the allocation through a live
+/// `ResourceOwner`), and a packet holds nothing but the address.
+fn synthetic_packet(
+    kernel: &KernelHandle,
+    kernarg: *mut c_void,
+) -> bindings::hsa_kernel_dispatch_packet_t {
+    kernel_dispatch_packet(
+        kernel,
+        kernarg,
+        DispatchGeometry::new((8, 1, 1), (4, 1, 1)).unwrap(),
+    )
 }
 
-/// A model-free kernarg for [`AqlRingWriter`]: a fixed synthetic address, so a test can build
-/// dispatches without HSA memory. A `RocmBuffer` cannot be built here at all (its `Drop` frees the
-/// allocation through a live `ResourceOwner`), and the ring writer needs nothing but the address
-/// (plan 558-648).
-struct SyntheticKernarg(*mut c_void);
+/// The packet record encodes carries the kernel's object and segment sizes, the launch geometry and the
+/// kernarg address, with the header `INVALID` and no completion signal: publication sets both.
+/// Mutation: encode `setup: 0` in `kernel_dispatch_packet`.
+#[test]
+fn a_prepared_packet_carries_its_launch_with_no_header_and_no_signal() {
+    let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
+    let kernarg = 0x55u8 as *mut c_void;
 
-impl KernargAddress for SyntheticKernarg {
-    fn kernarg_address(&self) -> *mut c_void {
-        self.0
-    }
+    let packet = synthetic_packet(&kernel, kernarg);
+
+    assert_eq!(packet.header, AQL_PACKET_HEADER_INVALID);
+    assert_eq!(packet.completion_signal.handle, 0);
+    assert_eq!(packet.kernel_object, kernel.kernel_object());
+    assert_eq!(packet.group_segment_size, kernel.group_segment_size());
+    assert_eq!(packet.private_segment_size, 256);
+    assert_eq!(packet.setup, 1);
+    assert_eq!(
+        (
+            packet.workgroup_size_x,
+            packet.workgroup_size_y,
+            packet.workgroup_size_z
+        ),
+        (4, 1, 1)
+    );
+    assert_eq!(
+        (packet.grid_size_x, packet.grid_size_y, packet.grid_size_z),
+        (8, 1, 1)
+    );
+    assert_eq!(packet.kernarg_address, kernarg);
 }
 
 /// A synthetic ring of `slots` packets with every header poisoned `0xFFFF`, so a test sees exactly
@@ -2035,28 +2052,21 @@ fn synthetic_ring(slots: usize) -> Vec<bindings::hsa_kernel_dispatch_packet_t> {
     ]
 }
 
-/// Card 617 SC-001 (behavior; replaces the source-reading
-/// `structural_live_sink_writes_bodies_through_the_shared_writer`): the ring writer's `write_body`
-/// publishes through the shared `write_kernel_dispatch_packet_body`, so the packet on a synthetic
-/// ring carries that writer's kernel object, segment sizes, dims, kernarg address and completion
-/// signal, with the header left `INVALID`. Mutation observed red: `write_body` builds its own
-/// `hsa_kernel_dispatch_packet_t` (with `setup: 0`).
+/// Card 617 SC-001 (behavior): the ring writer's `write_body` copies the prepared packet into its slot, adds
+/// the completion signal and leaves the header `INVALID`. Mutation: `write_body` writes the slot with the
+/// header it publishes later.
 #[test]
-fn ring_writer_write_body_uses_the_shared_body_writer() {
+fn ring_writer_write_body_copies_the_prepared_packet() {
     let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
     let mut ring = synthetic_ring(2);
     let kernarg_address = 0x55u8 as *mut c_void;
-    let dispatches = [(
-        kernel.clone(),
-        SyntheticKernarg(kernarg_address),
-        DispatchGeometry::new((8, 1, 1), (4, 1, 1)).unwrap(),
-    )];
+    let packets = [synthetic_packet(&kernel, kernarg_address)];
     let mut writer = AqlRingWriter {
-        dispatches: &dispatches,
+        packets: &packets,
         completion: bindings::hsa_signal_t { handle: 7 },
         dispatch_signals: &[],
         ring: ring.as_mut_ptr(),
-        header: 0,
+        header: 0xFFFF,
     };
 
     writer.write_body(0, 1, true);
@@ -2065,17 +2075,8 @@ fn ring_writer_write_body_uses_the_shared_body_writer() {
         ring[1].header, AQL_PACKET_HEADER_INVALID,
         "body writes must leave the header INVALID until reverse header publication"
     );
-    assert_ne!(ring[1].header, 0xFFFF);
     assert_eq!(ring[1].kernel_object, kernel.kernel_object());
-    assert_eq!(ring[1].group_segment_size, kernel.group_segment_size());
-    assert_eq!(ring[1].private_segment_size, 256);
-    assert_eq!(ring[1].setup, 1);
-    assert_eq!(ring[1].workgroup_size_x, 4);
-    assert_eq!(ring[1].workgroup_size_y, 1);
-    assert_eq!(ring[1].workgroup_size_z, 1);
     assert_eq!(ring[1].grid_size_x, 8);
-    assert_eq!(ring[1].grid_size_y, 1);
-    assert_eq!(ring[1].grid_size_z, 1);
     assert_eq!(ring[1].kernarg_address, kernarg_address);
     assert_eq!(ring[1].completion_signal.handle, 7);
     assert_eq!(
@@ -2091,20 +2092,12 @@ fn ring_writer_write_body_uses_the_shared_body_writer() {
 fn ring_writer_completion_signal_rides_only_the_final_packet() {
     let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
     let mut ring = synthetic_ring(2);
-    let dispatches = [
-        (
-            kernel.clone(),
-            SyntheticKernarg(0x55u8 as *mut c_void),
-            DispatchGeometry::new((8, 1, 1), (4, 1, 1)).unwrap(),
-        ),
-        (
-            kernel,
-            SyntheticKernarg(0x66u8 as *mut c_void),
-            DispatchGeometry::new((8, 1, 1), (4, 1, 1)).unwrap(),
-        ),
+    let packets = [
+        synthetic_packet(&kernel, 0x55u8 as *mut c_void),
+        synthetic_packet(&kernel, 0x66u8 as *mut c_void),
     ];
     let mut writer = AqlRingWriter {
-        dispatches: &dispatches,
+        packets: &packets,
         completion: bindings::hsa_signal_t { handle: 7 },
         dispatch_signals: &[],
         ring: ring.as_mut_ptr(),
@@ -2266,7 +2259,7 @@ fn bind_add_kernarg(
 /// real dispatch of the real `add` fixture through `RocmContext::dispatch` rejects a bound-buffer element
 /// list that does not meet the compiled kernel's schema, before any submission - a same-length but
 /// wrong-representation swap this check exists to catch. Mutation (recorded separately, not by this test):
-/// short-circuit `check_element_schema` in `RocmContext::dispatch`/`enqueue_graph_batched` to always `Ok`;
+/// short-circuit `check_element_schema` in `RocmContext::check_dispatch` to always `Ok`;
 /// this row would then observe `Ok(())` from the bad-schema call instead of `Err(KernelArgs(..))`.
 #[test]
 fn dispatch_rejects_buffers_that_do_not_meet_the_compiled_schema() {
@@ -2819,10 +2812,11 @@ fn dispatch_geometry_table_refuses_each_malformed_shape_with_its_own_violation()
     }
 }
 
-/// SC-001 (production entry, live device): `dispatch` and `enqueue_graph_batched` refuse a zero-sized
-/// workgroup with `InvalidDispatchGeometry` naming the offending dispatch, and reserve no ring slot.
-/// Mutation observed red: remove the validation loop in `enqueue`; the call then publishes the
-/// packet and this row sees a queue fault or `Ok` instead of `InvalidDispatchGeometry`.
+/// SC-001 (production entry, live device): `dispatch` and `prepare_dispatch` refuse a zero-sized
+/// workgroup and a zero grid with `InvalidDispatchGeometry` naming the kernel, and reserve no ring slot:
+/// a refused dispatch has no packet to put in a block. Mutation: skip `DispatchGeometry::new`'s refusal in
+/// `RocmContext::check_dispatch`; `dispatch` then publishes the packet and this row sees a queue fault or
+/// `Ok` instead of `InvalidDispatchGeometry`.
 #[test]
 fn dispatch_refuses_malformed_geometry_before_reserving_a_slot() {
     let Some(ctx) =
@@ -2839,7 +2833,6 @@ fn dispatch_refuses_malformed_geometry_before_reserving_a_slot() {
             single,
             Err(RocmError::InvalidDispatchGeometry {
                 op: "dispatch",
-                dispatch: 0,
                 violation: DispatchGeometryViolation::ZeroBlock {
                     axis: DispatchAxis::X
                 },
@@ -2849,24 +2842,21 @@ fn dispatch_refuses_malformed_geometry_before_reserving_a_slot() {
         "got {single:?}"
     );
 
-    let batch = [
-        (kernel.clone(), kernarg.clone(), (1, 1, 1), (1, 1, 1)),
-        (kernel, kernarg, (1, 0, 1), (1, 1, 1)),
-    ];
-    let replay = ctx.enqueue_graph_batched(&batch, &[&[], &[]]);
+    let recorded = ctx
+        .prepare_dispatch(&kernel, &kernarg, &[], (1, 0, 1), (1, 1, 1))
+        .map(drop);
     assert!(
         matches!(
-            replay,
+            recorded,
             Err(RocmError::InvalidDispatchGeometry {
-                op: "enqueue_graph_batched",
-                dispatch: 1,
+                op: "prepare_dispatch",
                 violation: DispatchGeometryViolation::ZeroGrid {
                     axis: DispatchAxis::Y
                 },
                 ..
             })
         ),
-        "got {replay:?}"
+        "got {recorded:?}"
     );
     assert_eq!(
         write_index(&ctx),
@@ -2939,23 +2929,14 @@ fn profiling_ticks_convert_with_the_system_timestamp_frequency() {
 #[test]
 fn ring_writer_gives_each_timed_packet_its_own_completion_signal() {
     let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
-    let geometry = DispatchGeometry::new((8, 1, 1), (4, 1, 1)).unwrap();
-    let dispatches: Vec<_> = (0..3)
-        .map(|_| {
-            (
-                kernel.clone(),
-                SyntheticKernarg(0x55u8 as *mut c_void),
-                geometry,
-            )
-        })
-        .collect();
+    let packets = [synthetic_packet(&kernel, 0x55u8 as *mut c_void); 3];
     let signals = [
         bindings::hsa_signal_t { handle: 11 },
         bindings::hsa_signal_t { handle: 12 },
     ];
     let mut ring = synthetic_ring(3);
     let mut timed = AqlRingWriter {
-        dispatches: &dispatches,
+        packets: &packets,
         completion: bindings::hsa_signal_t { handle: 13 },
         dispatch_signals: &signals,
         ring: ring.as_mut_ptr(),
@@ -2969,7 +2950,7 @@ fn ring_writer_gives_each_timed_packet_its_own_completion_signal() {
 
     let mut ring = synthetic_ring(3);
     let mut untimed = AqlRingWriter {
-        dispatches: &dispatches,
+        packets: &packets,
         completion: bindings::hsa_signal_t { handle: 13 },
         dispatch_signals: &[],
         ring: ring.as_mut_ptr(),
@@ -3106,10 +3087,14 @@ fn a_lost_device_reports_a_kernarg_that_changed_after_it_was_bound() {
         .expect("bind kernarg");
     ctx.write_raw_bytes(kernarg.kernarg(), 0, &0u64.to_le_bytes())
         .expect("overwrite the first pointer");
-    ctx.enqueue_graph_batched(
-        &[(kernel.clone(), kernarg.clone(), (4, 1, 1), (4, 1, 1))],
-        &[&[ElementKind::F32, ElementKind::F32, ElementKind::F32]],
-    )
+    ctx.enqueue_block(&PacketBlock::new([prepared(
+        &ctx,
+        &kernel,
+        &kernarg,
+        &[ElementKind::F32, ElementKind::F32, ElementKind::F32],
+        (4, 1, 1),
+        (4, 1, 1),
+    )]))
     .expect("enqueue");
     // The fault arrives on an HSA thread: the host's next call is made only once it has.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -3259,6 +3244,7 @@ fn a_fault_with_nothing_pending_is_named_by_every_refused_call() {
         return;
     };
     let (kernel, kernarg) = unexecuted_dispatch(&ctx);
+    let block = one_packet_block(&ctx, &kernel, &kernarg);
     report_queue_error(&ctx.timeouts.device_poison());
     let write_index_before = write_index(&ctx);
 
@@ -3266,8 +3252,7 @@ fn a_fault_with_nothing_pending_is_named_by_every_refused_call() {
         ctx.synchronize(),
         ctx.synchronize(),
         ctx.dispatch(&kernel, &kernarg, &[], (1, 1, 1), (1, 1, 1)),
-        ctx.enqueue_graph_batched(&[(kernel, kernarg, (1, 1, 1), (1, 1, 1))], &[&[]])
-            .map(drop),
+        ctx.enqueue_block(&block).map(drop),
     ] {
         let in_flight = queue_loss(refused);
         assert_eq!(in_flight.dispatches, 0, "{in_flight}");
@@ -3297,10 +3282,10 @@ fn a_loss_while_waiting_reports_every_pending_submission() {
     };
     stall_the_queue(&ctx);
     let (kernel, kernarg) = unexecuted_dispatch(&ctx);
-    let packet = (kernel, kernarg, (1, 1, 1), (1, 1, 1));
-    ctx.enqueue_graph_batched(&[packet.clone(), packet.clone()], &[&[], &[]])
+    let packet = prepared(&ctx, &kernel, &kernarg, &[], (1, 1, 1), (1, 1, 1));
+    ctx.enqueue_block(&PacketBlock::new([packet.clone(), packet.clone()]))
         .expect("enqueue the older batch");
-    ctx.enqueue_graph_batched(&[packet], &[&[]])
+    ctx.enqueue_block(&PacketBlock::new([packet]))
         .expect("enqueue the newer batch");
     let waits = ctx.batch_waits();
     let reporter = report_queue_error_when(&ctx, move || waits.load(Ordering::SeqCst) == 1);
@@ -3316,8 +3301,8 @@ fn a_loss_while_waiting_reports_every_pending_submission() {
 /// POOT-1659: a loss that ends the publication of a chunked batch reports the whole batch: its first
 /// chunk is published and may be running. A batch as long as the ring publishes its first half behind a
 /// stalled slot and has no room for the second; the fault is delivered once both halves are reserved.
-/// Mutation: in `enqueue`, abandon a batch that failed to publish without its kernels and kernargs; the
-/// report counts 0 dispatches.
+/// Mutation: in `enqueue`, abandon a batch that failed to publish without its block; the report counts 0
+/// dispatches.
 #[test]
 fn a_loss_while_publishing_in_chunks_reports_every_dispatch() {
     let Some(ctx) = open_context_with_wait_bound_or_skip(
@@ -3329,8 +3314,8 @@ fn a_loss_while_publishing_in_chunks_reports_every_dispatch() {
     let ring = ctx.queue_layout().size as usize;
     stall_the_queue(&ctx);
     let (kernel, kernarg) = unexecuted_dispatch(&ctx);
-    let batch = vec![(kernel, kernarg, (1, 1, 1), (1, 1, 1)); ring];
-    let elements: Vec<&[ElementKind]> = vec![&[]; ring];
+    let packet = prepared(&ctx, &kernel, &kernarg, &[], (1, 1, 1), (1, 1, 1));
+    let batch = PacketBlock::new(vec![packet; ring]);
     let queue = ctx.queue as usize;
     let add_write_index = ctx.hsa.funcs.hsa_queue_add_write_index_relaxed;
     let both_chunks_reserved = write_index(&ctx) + ring as u64;
@@ -3341,7 +3326,7 @@ fn a_loss_while_publishing_in_chunks_reports_every_dispatch() {
         reserved >= both_chunks_reserved
     });
 
-    let lost = ctx.enqueue_graph_batched(&batch, &elements).map(drop);
+    let lost = ctx.enqueue_block(&batch).map(drop);
 
     reporter.join().expect("report the fault");
     let in_flight = queue_loss(lost);
@@ -3371,7 +3356,7 @@ fn a_long_report_lists_each_finding_once_and_counts_the_rest() {
         ctx.upload_f32(&[1.0; 4], BufferRole::Input)
             .expect("upload")
     });
-    let adds: Vec<BatchedDispatch> = (0..9)
+    let kernargs: Vec<BoundKernarg> = (0..9)
         .map(|_| {
             let kernarg = ctx
                 .bind_kernarg(
@@ -3385,21 +3370,29 @@ fn a_long_report_lists_each_finding_once_and_counts_the_rest() {
                 .expect("bind add");
             ctx.write_raw_bytes(kernarg.kernarg(), 0, &0u64.to_le_bytes())
                 .expect("overwrite the first pointer");
-            (add.clone(), kernarg, (4, 1, 1), (4, 1, 1))
+            kernarg
         })
         .collect();
-    let unlisted_segment = adds[8].1.kernarg().device_ptr().to_string();
+    let adds = PacketBlock::new(kernargs.iter().map(|kernarg| {
+        prepared(
+            &ctx,
+            &add,
+            kernarg,
+            &[ElementKind::F32; 3],
+            (4, 1, 1),
+            (4, 1, 1),
+        )
+    }));
+    let unlisted_segment = kernargs[8].kernarg().device_ptr().to_string();
     let wide = KernelHandle::for_test(0, 9 * 16, 0, 0, &[]);
     let wide_kernarg = ctx
         .bind_kernarg(&wide, &[KernargSlot::at_base(&out, 4); 9])
         .expect("bind the nine-slot kernarg");
     stall_the_queue(&ctx);
-    let elements: [&[ElementKind]; 9] = [&[ElementKind::F32; 3]; 9];
     for _ in 0..2 {
-        ctx.enqueue_graph_batched(&adds, &elements)
-            .expect("enqueue the recording");
+        ctx.enqueue_block(&adds).expect("enqueue the recording");
     }
-    ctx.enqueue_graph_batched(&[(wide, wide_kernarg, (1, 1, 1), (1, 1, 1))], &[&[]])
+    ctx.enqueue_block(&one_packet_block(&ctx, &wide, &wide_kernarg))
         .expect("enqueue the nine-slot dispatch");
     ctx.timeouts
         .device_poison()

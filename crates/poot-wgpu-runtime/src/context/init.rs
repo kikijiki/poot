@@ -342,7 +342,7 @@ impl WgpuContext {
             readbacks: Default::default(),
             readback_staging_allocs: Cell::new(0),
             memory: poot_runtime_common::MemoryCounters::new(),
-            exec_counters: RefCell::new(poot_runtime_common::ExecutionCounters::default()),
+            blocked: Cell::new(std::time::Duration::ZERO),
             pending_faults: RefCell::new(Vec::new()),
         };
         context.memory_budget_bytes = context.vram_budget_bytes();

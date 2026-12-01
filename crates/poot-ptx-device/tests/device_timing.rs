@@ -2,15 +2,20 @@
 //! is the public constructor, and `StepOutputs::device_time` reports a nonzero CUDA-event span for a
 //! known kernel (the delta-rule scan); the plain `PtxDevice::new` reports the typed `Unknown`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use poot_executor::{DetailedTiming, Device, DeviceTime, Engine, TimingOptions};
+use poot_executor::{
+    Arg, DetailedTiming, Device, DeviceDispatch, DeviceTime, Engine, LaunchKind, TimingOptions,
+};
 use poot_executor_parity::commit_labels::run_dispatch_labels_survive_the_stage_commit;
+use poot_executor_parity::launch_queue::{ReplayQueue, measure_deep_launch_queue};
+use poot_executor_parity::replay_cost::{run_replay_host_cost_is_reported, two_dispatches};
 use poot_executor_parity::scan::device_time_of_step;
 use poot_graph_ir::test_support::scan::ScanFixture;
 use poot_ptx_device::PtxDevice;
-use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
+use poot_runtime_common::{BufferRole, DeviceBackend};
+use poot_target::BufferStorage;
 
 fn scan() -> ScanFixture {
     ScanFixture {
@@ -94,6 +99,139 @@ fn ptx_dispatch_times_keep_their_plan_labels_across_a_stage_commit() {
     let mut engine = Engine::with_timing(
         device,
         TimingOptions::Detailed(DetailedTiming::every_step(16, 64, 4)),
-    );
+    )
+    .expect("a timed ptx device measures");
     run_dispatch_labels_survive_the_stage_commit(&mut engine, target).unwrap();
+}
+
+/// POOT-1254: the profile of a real PTX device states the host cost of every replay call. Mutation: remove
+/// `PtxDevice::blocked_time` (the trait's `None`); every replay is unseparated and the profile states no cost.
+#[test]
+fn ptx_replays_report_their_host_cost() {
+    let Some(device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
+        return;
+    };
+    let target = device.target();
+    let mut engine = Engine::new(device);
+    let replay =
+        run_replay_host_cost_is_reported(&mut engine, target, &two_dispatches().unwrap()).unwrap();
+    eprintln!("ptx replay cost: {replay:?}");
+}
+
+/// Elements of the one launch a deep-queue row replays: large enough that the GPU takes far longer to run it
+/// than the host takes to launch its graph.
+const DEEP_QUEUE_ELEMS: usize = 1 << 24;
+
+/// One recorded launch on a PTX device, timed on the host's clock.
+struct RecordedLaunch {
+    device: PtxDevice,
+    recording: <PtxDevice as Device>::Recording,
+    origin: Instant,
+}
+
+impl ReplayQueue for RecordedLaunch {
+    type Error = <PtxDevice as Device>::Error;
+
+    fn begin_step(&mut self) -> Result<(), Self::Error> {
+        self.device.begin_step()
+    }
+
+    fn replay(&mut self) -> Result<(), Self::Error> {
+        self.device.replay(&self.recording)
+    }
+
+    fn synchronize(&mut self) -> Result<(), Self::Error> {
+        self.device.synchronize()
+    }
+
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+}
+
+/// POOT-1254: [`PtxDevice::blocked_time`] says a PTX replay waits on nothing, so the engine publishes each
+/// replay call's whole wall as host cost. `cuGraphLaunch` may block when the driver's launch queue is full,
+/// which would be a wait the device does not report. This records one heavy launch and holds the claim to a
+/// queue of 4096 replays of it with no synchronize between them:
+/// [`poot_executor_parity::launch_queue`] has the measurement and the rule, which its own tests run with no
+/// GPU. The figures are printed before they are judged, so a failing run reports them too.
+fn assert_a_deep_launch_queue_never_blocks(mut device: PtxDevice) {
+    let body = poot_kernel_ir::fixtures::add_kernel();
+    let artifact = poot_codegen::KernelCache::open(poot_codegen::CodegenTarget::Nvptx)
+        .load_or_compile(
+            &body,
+            poot_graph_plan::CompileLimits::STANDARD.max_artifact_bytes,
+        )
+        .expect("add must compile to PTX");
+    let kernel = device
+        .load_kernel(
+            "add",
+            poot_codegen::kernel_handle(&body, &artifact).unwrap(),
+        )
+        .unwrap();
+    let mut buffer = |role| {
+        device
+            .allocate(role, BufferStorage::f32(), DEEP_QUEUE_ELEMS)
+            .unwrap()
+    };
+    let (a, b, out) = (
+        buffer(BufferRole::Input),
+        buffer(BufferRole::Input),
+        buffer(BufferRole::Output),
+    );
+    fn whole(buffer: &<PtxDevice as Device>::Buffer) -> Arg<'_, PtxDevice> {
+        Arg {
+            buffer,
+            offset: 0,
+            elems: DEEP_QUEUE_ELEMS,
+        }
+    }
+    device.begin().unwrap();
+    device
+        .dispatch(DeviceDispatch {
+            kernel: &kernel,
+            inputs: &[whole(&a), whole(&b)],
+            output: whole(&out),
+            launch: LaunchKind::Grid {
+                threads: [DEEP_QUEUE_ELEMS as u32, 1, 1],
+                workgroup: [64, 1, 1],
+            },
+            work: DEEP_QUEUE_ELEMS as u64,
+        })
+        .unwrap();
+    let recording = device.finish().unwrap();
+    let mut launch = RecordedLaunch {
+        device,
+        recording,
+        origin: Instant::now(),
+    };
+    let timing = measure_deep_launch_queue(&mut launch).unwrap();
+    eprintln!("ptx deep queue: {timing}");
+    // The refusal's own text says whether it shows a wait or is inconclusive: the row adds no reading of it.
+    if let Err(refusal) = timing.check() {
+        panic!("{refusal}");
+    }
+}
+
+/// [`assert_a_deep_launch_queue_never_blocks`] with no device timing. Mutation: count the replays in a field
+/// of `PtxDevice`, and in `PtxDevice::replay`, once more than 64 have run, call `self.ctx.synchronize()?`
+/// after the launch. The 18 replays before the deep queue are untouched, so the row fails with "they are paced
+/// by the device". A synchronize in every replay is no mutation of this row's pacing rule: it slows the short
+/// queue too and ends in "inconclusive".
+#[test]
+fn ptx_replays_do_not_wait_on_a_deep_launch_queue() {
+    let Some(device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new()) else {
+        return;
+    };
+    assert_a_deep_launch_queue_never_blocks(device);
+}
+
+/// [`assert_a_deep_launch_queue_never_blocks`] with device timing, where every replay also records an event
+/// pair. Mutation: as the untimed row's.
+#[test]
+fn timed_ptx_replays_do_not_wait_on_a_deep_launch_queue() {
+    let Some(device) = open_or_skip(DeviceBackend::Ptx, PtxDevice::new_with_device_timing()) else {
+        return;
+    };
+    assert_a_deep_launch_queue_never_blocks(device);
 }

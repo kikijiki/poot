@@ -188,6 +188,71 @@ fn the_fixture_bank_matches_the_oracle_on_the_npu() {
     }
 }
 
+/// POOT-1254: the profile of a real XDNA device states the host cost of every replay call, and the waits for
+/// the runs each replay executes are taken out of it. Mutations: remove `XdnaDevice::blocked_time` (the
+/// trait's `None`), and no cost is stated; drop the `*blocked +=` in `XrtRun::start_and_wait`, and the
+/// blocked time below is zero.
+#[test]
+fn xdna_replays_report_their_host_cost_without_their_runs() {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let fixture = add_consts().fixture;
+    let replay = poot_executor_parity::replay_cost::run_replay_host_cost_is_reported(
+        &mut npu.engine,
+        target,
+        &fixture,
+    )
+    .unwrap();
+    assert!(
+        !replay.blocked.is_zero(),
+        "an XDNA replay waits for its runs: {replay:?}"
+    );
+    eprintln!("xdna replay cost: {replay:?}");
+}
+
+/// POOT-1254: a replay builds no run object. Record builds one per dispatch, with its arguments set, and every
+/// later step starts those same objects again: 64 steps of one recording, each over an input the step before
+/// did not see, each result bit-exact against the oracle (a restart that reported the previous start's
+/// completion would hand back the previous step's output). Mutation: build the run in `XdnaDevice::replay`
+/// (`XrtRun::new` over the dispatch's arenas) and start that one; the device has built one run object per
+/// start.
+#[test]
+fn xdna_replays_start_the_run_objects_record_built() {
+    const STEPS: usize = 64;
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let mut row = scale_shift_slot();
+    row.fixture.steps = (0..STEPS)
+        .map(|s| {
+            x_step("x", &[4, 8], move |i| {
+                ((i * (s + 2) + s) % 23) as f32 - 11.0
+            })
+        })
+        .collect();
+    let fixture = &row.fixture;
+    let (built, started) = (
+        npu.engine.device().run_objects_built(),
+        npu.engine.device().kernel_runs(),
+    );
+
+    let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+    let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, fixture).unwrap();
+    assert_eq!(outputs.len(), STEPS);
+    for (i, (got, step)) in outputs.iter().zip(&fixture.steps).enumerate() {
+        let want = oracle(step);
+        assert_matches(fixture.name, i, got, &want, row.exact);
+    }
+
+    let built = npu.engine.device().run_objects_built() - built;
+    let started = npu.engine.device().kernel_runs() - started;
+    assert!(built > 0, "record builds the run objects");
+    assert_eq!(
+        started,
+        built * STEPS as u64,
+        "{built} run objects for {STEPS} steps: each is started once per step, and no step builds another"
+    );
+}
+
 /// `a + b` over two `[n]` constants.
 fn add_of(name: &'static str, n: usize) -> Row {
     let b = Builder::for_tests();
@@ -718,7 +783,7 @@ fn an_artifact_whose_last_binding_is_read_only_is_refused_at_load() {
 /// all the same. The run itself completes harmlessly.
 ///
 /// Mutation: in `XdnaDevice::run` drop the `self.poisoned = true` assignment (or the arenas' quarantine). The replay after the timeout
-/// is attempted again instead of returning `Poisoned`. Mutation: in `poot_xrt_kernel_run` return success on
+/// is attempted again instead of returning `Poisoned`. Mutation: in `poot_xrt_run_start_and_wait` return success on
 /// `ERT_CMD_STATE_COMPLETED` before looking at the clock; on a loaded host the replay sometimes succeeds
 /// (repeat the row beside more busy processes than the host has cores).
 #[test]

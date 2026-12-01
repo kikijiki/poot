@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "support/exposition.rs"]
+mod exposition;
 #[path = "support/tiny_gguf.rs"]
 mod tiny_gguf;
 
@@ -315,18 +317,45 @@ fn device_timing_flag_measures_device_time_within_its_bounds(backend: &str) {
     );
 }
 
-/// Raw Vulkan has no device timestamps: `--device-timing` still serves, the mode says `detailed`, the step
-/// count is exact, and the device time is unknown (`null`) with detail that is not `complete`, never a
-/// fabricated figure. Mutation: report a zero device time for an untimed backend; `device_time_ms` becomes
-/// a number and the row goes red.
+/// POOT-1259 SC-001 on a device: after one served request the production binary's exposition counts it
+/// once, and every series reads non-zero or is a named true zero, the startup gauges (weights, KV pool,
+/// memory budget) included. The request streams, so the latency histograms are all observed.
+///
+/// Mutation: stop counting in `InFlight::enter`; `poot_requests_total` reads 0 and the row goes red.
+fn every_exported_metric_is_written_after_one_request(backend: &str) {
+    let server = Server::spawn(backend);
+    let mut body = greedy("a", 6);
+    body["stream"] = true.into();
+    body["ignore_eos"] = true.into();
+    let (status, stream) = server
+        .request("POST", "/v1/completions", &body.to_string())
+        .expect("streamed request");
+    assert_eq!(status, 200, "{stream}");
+    assert!(stream.contains("data: [DONE]"), "{stream}");
+    // The loop publishes the steps' timing after them, at the latest when it goes idle.
+    device_timing_after(&server, 1);
+    // `poot_uptime_seconds` counts whole seconds from the engine's start, which the request followed.
+    std::thread::sleep(Duration::from_secs(1));
+    let (status, text) = server
+        .request("GET", "/metrics/prometheus", "")
+        .expect("the exposition");
+    assert_eq!(status, 200, "{text}");
+    exposition::assert_written_after_one_request(&text);
+}
+
 #[test]
-fn served_device_timing_flag_reports_unknown_device_time_on_raw_vulkan_vulkan() {
-    let server = Server::spawn_with("vulkan", &["--device-timing"]);
-    server.complete(&greedy("a", 8));
-    let timing = device_timing_after(&server, 4);
-    assert_eq!(timing["mode"], "detailed", "{timing}");
-    assert!(timing["device_time_ms"].is_null(), "{timing}");
-    assert_ne!(timing["detail_coverage"]["kind"], "complete", "{timing}");
+fn served_every_exported_metric_is_written_after_one_request_wgpu() {
+    every_exported_metric_is_written_after_one_request("wgpu");
+}
+
+#[test]
+fn served_every_exported_metric_is_written_after_one_request_rocm() {
+    every_exported_metric_is_written_after_one_request("rocm");
+}
+
+#[test]
+fn served_device_timing_flag_measures_device_time_within_its_bounds_vulkan() {
+    device_timing_flag_measures_device_time_within_its_bounds("vulkan");
 }
 
 #[test]

@@ -54,7 +54,7 @@ pub use kernel_registers::{KernelRegisters, KernelRegistersError, device_facts};
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
 use poot_tensor::{HostTensor, HostView};
 pub use shared_kernels::{SharedKernels, SharedKernelsMismatch};
-pub use timing::{DetailedTiming, DrainPolicy, TimingOptions};
+pub use timing::{DetailedTiming, DeviceTimingUnmeasured, TimingOptions};
 
 #[cfg(test)]
 mod tests;

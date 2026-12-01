@@ -368,6 +368,8 @@ struct Settings {
     /// The operand-precision policy every program of the driver compiles under: [`DriverOptions::matmul_precision`]
     /// resolved against the engine default once, at construction.
     matmul_precision: MatmulPrecision,
+    /// Called after each entry the driver adds ([`Driver::observe_prepared_entries`]).
+    entry_observer: Option<Box<dyn FnMut()>>,
 }
 
 impl Settings {
@@ -571,6 +573,7 @@ impl Driver<Unprepared> {
                 hidden: None,
                 kv_dtype,
                 matmul_precision,
+                entry_observer: None,
             },
             ledger: ledger::PreparedLedger::default(),
             speculation,
@@ -837,6 +840,13 @@ impl<S: State> Driver<S> {
         self.runtime.executor.stats()
     }
 
+    /// From now on, call `observer` after every entry the driver compiles and adds, whichever call
+    /// prepares it. One [`Driver::extend`] compiles many entries, so a caller that watches for progress
+    /// hears from each of them and not only from the call's return.
+    pub fn observe_prepared_entries(&mut self, observer: impl FnMut() + 'static) {
+        self.settings.entry_observer = Some(Box::new(observer));
+    }
+
     /// Prepared entries held.
     pub fn prepared_entries(&self) -> usize {
         self.ledger.len()
@@ -1083,6 +1093,9 @@ impl<S: State> Driver<S> {
         );
         self.stats.entries_added += 1;
         self.ledger.hold(&reservation);
+        if let Some(observer) = &mut self.settings.entry_observer {
+            observer();
+        }
         Ok(Prepared {
             id,
             exe,

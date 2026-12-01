@@ -110,7 +110,6 @@ pub struct StateHomes {
     /// The state's name, by which the executable's entries share it.
     pub name: String,
     /// The dtype and shape the graph declares.
-    // dead-pub: awaits POOT-1275: compile_handoff converts between two homes' forms of the declared value
     pub declared: TensorType,
     /// The role the graph traced it with.
     pub role: StateRole,
@@ -133,6 +132,8 @@ pub enum ExchangeReason {
 }
 
 /// The staged copy that brings the rows one home holds to another home of the same state.
+/// [`crate::handoff::compile_handoff`] builds the program that runs it; the program's
+/// [`crate::staged::Transfer`]s state the route and cost between the two devices it runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
     /// The home the rows are read from.
@@ -140,10 +141,10 @@ pub struct Handoff {
     /// The home they are written to.
     pub to: HomeId,
     /// The way the bytes travel.
-    // dead-pub: awaits POOT-1275: the handoff program's communication row takes this route
+    // dead-pub: awaits POOT-1277: the driver reports the plan's staged copies before it compiles them
     pub route: Route,
-    /// What each hop costs.
-    // dead-pub: awaits POOT-1275: the handoff program's communication row is costed with this
+    /// What each hop costs between the first device of each home.
+    // dead-pub: awaits POOT-1277: the driver reports the plan's staged copies before it compiles them
     pub cost: RouteCost,
     /// The bytes one row takes in the storage of `from`, which is what the copy moves per row.
     pub row_bytes: u64,
@@ -165,7 +166,8 @@ impl ResidencyPlan {
         &self.states
     }
 
-    /// Every staged copy between two homes of a state, both directions. A state with one home has none.
+    /// Every staged copy between two homes of a state, both directions. A state with one home has none, and
+    /// neither has a state only the host writes ([`poot_graph_ir::StatePolicy::host_written`]).
     pub fn handoffs(&self) -> &[Handoff] {
         &self.handoffs
     }
@@ -349,8 +351,14 @@ pub fn plan_residency(
         let drafts = draft_homes(targets, &devices, legal);
         let first_home = next_home;
         let home_of = |draft: usize| HomeId(first_home + draft as u32);
-        for (from, source) in drafts.iter().enumerate() {
-            for (to, destination) in drafts.iter().enumerate() {
+        // The host writes every copy of a host-written state itself, so no copy runs between its homes.
+        let staged: &[DraftHome] = if pair.role.policy().host_written {
+            &[]
+        } else {
+            &drafts
+        };
+        for (from, source) in staged.iter().enumerate() {
+            for (to, destination) in staged.iter().enumerate() {
                 if from == to {
                     continue;
                 }

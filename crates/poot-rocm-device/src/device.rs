@@ -1,14 +1,14 @@
 //! `RocmDevice`: the ROCm/HSA implementation of the executor contract's [`poot_executor::Device`]
 //! (Card 548, ADR-0003), over [`poot_rocm_runtime`]'s AQL record/replay primitives.
 //!
-//! A recording is a list of [`CapturedAql`] packets. `begin` opens it; `dispatch`/`copy` each build a
-//! kernarg buffer and append one packet, compiling the kernel on first use and never touching the
-//! device (no HSA dispatch, no wait); `finish` hands the list to the caller as a [`RocmRecording`].
-//! `replay` is the one method that submits to hardware: it batches every packet into one
-//! [`poot_rocm_runtime::RocmContext::enqueue_graph_batched`] call, which rings the doorbell once per
-//! chunk and returns without waiting. A step's stages enqueue back to back (each batch orders after
-//! the last behind the AQL barrier), and `synchronize` is the one host wait, on the newest batch's
-//! completion signal.
+//! A recording is a [`PacketBlock`] of AQL packets. `begin` opens one; `dispatch`/`copy` each build a
+//! kernarg buffer, check the dispatch and encode its packet ([`RocmContext::prepare_dispatch`]), never
+//! touching the queue (no HSA dispatch, no wait); `finish` hands the block to the caller as a
+//! [`RocmRecording`]. `replay` is the one method that submits to hardware: it copies the block into the
+//! queue ([`RocmContext::enqueue_block`]), checking nothing per dispatch, rings the doorbell once per chunk
+//! and returns without waiting. A step's stages enqueue back to back (each batch orders after the last
+//! behind the AQL barrier), and `synchronize` is the one host wait, on the newest batch's completion
+//! signal.
 //!
 //! `Device::copy` has no native ROCm primitive to record into the same AQL stream (HSA's async-copy
 //! engine is a separate queue with its own signal, not an AQL packet this recording's BARRIER-ordered
@@ -26,8 +26,8 @@ use poot_executor::{
 };
 use poot_graph_plan::Target;
 use poot_rocm_runtime::{
-    BatchedDispatch, BoundKernarg, DispatchSpan, KernargSlot, KernelHandle, RocmBuffer,
-    RocmContext, RocmContextOptions, RocmError,
+    BoundKernarg, DispatchSpan, KernargSlot, KernelHandle, PacketBlock, PreparedDispatch,
+    RocmBuffer, RocmContext, RocmContextOptions, RocmError,
 };
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
 use poot_target::{AmdArch, Backend, BufferStorage, ElementKind, TargetId};
@@ -40,24 +40,30 @@ pub struct RocmKernel {
     kernel: KernelHandle,
 }
 
-/// One recorded AQL dispatch. A recording owns what it addresses: the kernel handle keeps the code
-/// object loaded and the bound kernarg keeps the kernarg segment and every data buffer whose device
-/// address it holds, so neither can be freed while the recording (or a batch it enqueued) lives.
-struct CapturedAql {
-    kernel: KernelHandle,
-    kernarg: BoundKernarg,
-    elements: Box<[ElementKind]>,
-    grid: (u32, u32, u32),
-    block: (u32, u32, u32),
-    /// Whether this packet is one of the engine's buffer copies (state commits, output snapshots) rather than a
-    /// dispatch of a plan step: the copy kernel runs on the same queue but is not a step the engine labels.
-    is_copy: bool,
+/// The open recording: each dispatch checked and encoded as it is recorded, with, per packet, whether it is
+/// one of the engine's buffer copies (state commits, output snapshots) rather than a dispatch of a plan step:
+/// the copy kernel runs on the same queue but is not a step the engine labels.
+#[derive(Default)]
+struct OpenRecording {
+    packets: Vec<PreparedDispatch>,
+    copies: Vec<bool>,
 }
 
-/// A recorded step: the AQL packets captured between `begin` and `finish`, which `replay` re-enqueues
-/// on the context's queue.
+impl OpenRecording {
+    fn push(&mut self, packet: PreparedDispatch, is_copy: bool) {
+        self.packets.push(packet);
+        self.copies.push(is_copy);
+    }
+}
+
+/// A recorded step: the packet block built between `begin` and `finish`, which `replay` copies into the
+/// context's queue. A recording owns what it addresses: the block keeps each code object loaded and each
+/// kernarg segment, with every data buffer whose device address it holds, so none can be freed while the
+/// recording (or a batch it enqueued) lives.
 pub struct RocmRecording {
-    aqls: Vec<CapturedAql>,
+    block: PacketBlock,
+    /// `copies[i]` is whether packet `i` is a buffer copy.
+    copies: Box<[bool]>,
 }
 
 /// The ROCm (HSA/AQL) implementation of [`poot_executor::Device`]: owns one [`RocmContext`], records a
@@ -68,7 +74,7 @@ pub struct RocmDevice {
     arch: AmdArch,
     /// The open step's recording so far; `Some` between `begin` and `finish` (mirrors
     /// `poot_wgpu_device::device::WgpuDevice`).
-    open: Option<Vec<CapturedAql>>,
+    open: Option<OpenRecording>,
     /// The engine's copy kernel and its compiled workgroup shape (see the module doc), once
     /// the engine has loaded it ([`Device::copy_mechanism`]): `Device::copy` takes no kernel or launch shape, so this
     /// is the only place either is known.
@@ -159,7 +165,7 @@ impl RocmDevice {
     }
 
     /// The open recording, or [`RocmGpuError::NotRecording`] for `op`.
-    fn recording(&mut self, op: &'static str) -> Result<&mut Vec<CapturedAql>, RocmGpuError> {
+    fn recording(&mut self, op: &'static str) -> Result<&mut OpenRecording, RocmGpuError> {
         self.open.as_mut().ok_or(RocmGpuError::NotRecording { op })
     }
 
@@ -288,7 +294,7 @@ impl Device for RocmDevice {
         if self.open.is_some() {
             return Err(RocmGpuError::AlreadyRecording);
         }
-        self.open = Some(Vec::new());
+        self.open = Some(OpenRecording::default());
         Ok(())
     }
 
@@ -326,14 +332,10 @@ impl Device for RocmDevice {
         let mut elements: Vec<ElementKind> = in_bufs.iter().map(|b| b.element()).collect();
         elements.push(d.output.buffer.element());
         let (grid, block) = padded_launch(threads, workgroup);
-        self.recording("dispatch")?.push(CapturedAql {
-            kernel: d.kernel.kernel.clone(),
-            kernarg,
-            elements: elements.into_boxed_slice(),
-            grid,
-            block,
-            is_copy: false,
-        });
+        let packet =
+            self.ctx
+                .prepare_dispatch(&d.kernel.kernel, &kernarg, &elements, grid, block)?;
+        self.recording("dispatch")?.push(packet, false);
         Ok(())
     }
 
@@ -371,24 +373,26 @@ impl Device for RocmDevice {
             KernargSlot::at_base(dst, words),
         )?;
         let (grid, block) = padded_launch([threads, 1, 1], copy.workgroup);
-        let aql = CapturedAql {
-            kernel: copy.kernel.kernel.clone(),
-            kernarg,
-            elements: Box::new([ElementKind::I32, ElementKind::I32]),
+        let packet = self.ctx.prepare_dispatch(
+            &copy.kernel.kernel,
+            &kernarg,
+            &[ElementKind::I32, ElementKind::I32],
             grid,
             block,
-            is_copy: true,
-        };
-        self.recording("copy")?.push(aql);
+        )?;
+        self.recording("copy")?.push(packet, true);
         Ok(())
     }
 
     fn finish(&mut self) -> Result<RocmRecording, RocmGpuError> {
-        let aqls = self
+        let open = self
             .open
             .take()
             .ok_or(RocmGpuError::NotRecording { op: "finish" })?;
-        Ok(RocmRecording { aqls })
+        Ok(RocmRecording {
+            block: PacketBlock::new(open.packets),
+            copies: open.copies.into_boxed_slice(),
+        })
     }
 
     fn begin_step(&mut self) -> Result<(), RocmGpuError> {
@@ -397,21 +401,20 @@ impl Device for RocmDevice {
         Ok(())
     }
 
+    /// The block's packets are copied into the queue: nothing is checked or built per dispatch, and the host
+    /// cost grows with the dispatches only by that copy.
     fn replay(&mut self, recording: &RocmRecording) -> Result<(), RocmGpuError> {
-        if recording.aqls.is_empty() {
-            return Ok(());
-        }
-        let dispatches: Vec<BatchedDispatch> = recording
-            .aqls
-            .iter()
-            .map(|aql| (aql.kernel.clone(), aql.kernarg.clone(), aql.grid, aql.block))
-            .collect();
-        let elements: Vec<&[ElementKind]> =
-            recording.aqls.iter().map(|aql| &*aql.elements).collect();
-        self.ctx.enqueue_graph_batched(&dispatches, &elements)?;
-        self.replayed_copies
-            .extend(recording.aqls.iter().map(|aql| aql.is_copy));
+        self.ctx.enqueue_block(&recording.block)?;
+        self.replayed_copies.extend_from_slice(&recording.copies);
         Ok(())
+    }
+
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        Some(self.ctx.blocked_time())
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.ctx.measures_device_time()
     }
 
     fn write_with(

@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use poot_executor::{
     BindError, DetailedTiming, Device, DeviceDispatch, DeviceLoadError, DeviceTime,
-    DispatchDeviceTime, DrainPolicy, Engine, ExecError, ExecutableId, Executor, MeasuredDeviceTime,
-    NoSync, PlanInvalid, StateScope, StepInputs, TimingOptions,
+    DispatchDeviceTime, Engine, ExecError, ExecutableId, Executor, MeasuredDeviceTime, NoSync,
+    PlanInvalid, StateScope, StepInputs, TimingOptions,
 };
 use poot_graph_ir::{BoundaryId, Builder, ElementwiseBinOp, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::test_support::compile_on;
@@ -199,6 +199,10 @@ impl Device for FakeDevice {
         Ok(())
     }
 
+    fn measures_device_time(&self) -> bool {
+        true
+    }
+
     fn replay(&mut self, recording: &u32) -> Result<(), Injected> {
         self.control
             .replayed
@@ -269,7 +273,8 @@ fn new_engine_timed(timing: TimingOptions) -> (Engine<FakeDevice>, Control) {
         timed: Vec::new(),
         memory: poot_runtime_common::MemoryCounters::new(),
     };
-    (Engine::with_timing(device, timing), control)
+    let engine = Engine::with_timing(device, timing).expect("the fake measures device time");
+    (engine, control)
 }
 
 /// `LAYERS` blocks in the shape a pipeline partition cuts: one activation slot, one shared
@@ -669,13 +674,9 @@ fn a_failed_abort_poisons_the_engine() {
 /// only the last stage's dispatches are reported and the count falls short of what was replayed.
 #[test]
 fn a_detailed_timing_pipeline_step_reports_every_stage() {
-    let mut rig = rig_timed(TimingOptions::Detailed(DetailedTiming {
-        sample_every: 1,
-        max_retained_steps: 8,
-        max_retained_dispatch_records: 1024,
-        max_in_flight_queries: 4,
-        drain_policy: DrainPolicy::WaitForCapacity,
-    }));
+    let mut rig = rig_timed(TimingOptions::Detailed(DetailedTiming::every_step(
+        8, 1024, 4,
+    )));
     let (exe, entry) = rig.pipeline;
     let mark = rig.engine.stats().timing.mark();
     rig.control.replayed.set(0);

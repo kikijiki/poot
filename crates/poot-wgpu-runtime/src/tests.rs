@@ -248,7 +248,7 @@ mod pending_fault_tests {
             .expect("submit_cached never syncs on its own");
         let pending = ctx.pending_faults.borrow();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].label, "assert_trap_cached");
+        assert_eq!(&*pending[0].label, "assert_trap_cached");
         let fault_storage = pending[0].storage.clone();
         drop(pending);
         ctx.flush_uploads_and_wait().unwrap();
@@ -258,7 +258,7 @@ mod pending_fault_tests {
             1,
             "upload completion must retain the pending fault"
         );
-        assert_eq!(pending[0].label, "assert_trap_cached");
+        assert_eq!(&*pending[0].label, "assert_trap_cached");
         assert_eq!(pending[0].storage, fault_storage);
         drop(pending);
         let err = ctx.download_f32(&out).expect_err(
@@ -494,8 +494,6 @@ mod profiled_dispatch_tests {
 
     #[test]
     fn profiled_dispatch_records_stats() {
-        use poot_runtime_common::{CallPurpose, TransferDirection};
-
         let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new_with_device_timing(64))
         else {
             return;
@@ -525,15 +523,6 @@ mod profiled_dispatch_tests {
             ctx.download_f32(&out).unwrap(),
             [11.0, 22.0, 33.0, 44.0, 55.0]
         );
-
-        let counters = ctx.execution_counters();
-        let h2d = counters.transfer(CallPurpose::Upload, TransferDirection::HostToDevice);
-        let d2h = counters.transfer(CallPurpose::Readback, TransferDirection::DeviceToHost);
-        assert!(
-            h2d.bytes >= 2 * 5 * 4,
-            "the two input buffers were uploaded"
-        );
-        assert!(d2h.bytes >= 5 * 4, "the output buffer was read back");
 
         if ctx.timestamps_available() {
             let timing = ctx
@@ -964,118 +953,6 @@ fn read_bytes_past_the_buffers_end_is_a_typed_refusal_not_a_wgpu_panic_gpu() {
         .expect("an in-bounds read_bytes must still succeed");
 }
 
-/// Card 552 SC-007: the typed, purpose-tagged [`poot_runtime_common::ExecutionCounters`] reconcile
-/// against real runtime-call events - an extra readback submit/wait changes `Readback` counters
-/// without moving `alloc_f32`'s own allocation count, and a known mixed-purpose submission (the one
-/// `queue.submit` of a `WgpuContext::read_bytes`, which also copies a staged kernel-assert error word) counts
-/// once in the physical submit total.
-mod exec_counters_tests {
-    use crate::{KernelBuffer, WgpuContext};
-    use poot_codegen::CompiledKernel;
-    use poot_runtime_common::device_skip::open_or_skip;
-    use poot_runtime_common::{CallPurpose, DeviceBackend, TransferDirection};
-
-    fn spv_for(body: &poot_kernel_ir::Body, name: &str) -> CompiledKernel {
-        let dir = std::env::temp_dir().join("poot-wgpu-runtime-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = poot_codegen::artifact_path(&dir, name, poot_codegen::CodegenTarget::SpirvVulkan);
-        let artifact = poot_codegen::compile_kernel(body, poot_target::Backend::SpirvVulkan, &out)
-            .expect("compile spirv");
-        poot_codegen::kernel_handle(body, &artifact).unwrap()
-    }
-
-    /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in
-    /// `WgpuContext::download_f32` (`context/readback.rs`), change `self.record_submit(CallPurpose::
-    /// Readback)` to `self.record_submit(CallPurpose::Compute)` (omit the dedicated Readback
-    /// purpose, folding it into compute-only submits as the total). Result: RED - this test's
-    /// `assert_eq!(after.calls(CallPurpose::Readback).submits, 1)` fails with `left: 0, right: 1`
-    /// (the readback submit is counted under `Compute` instead). Reverted: GREEN.
-    #[test]
-    fn extra_readback_moves_readback_counters_not_compute_or_allocations_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
-            return;
-        };
-        let spv = spv_for(&poot_kernel_ir::fixtures::add_kernel(), "add_exec_counters");
-        let a = [1.0f32, 2.0, 3.0];
-        let b = [10.0f32, 20.0, 30.0];
-        let mut bufs = [
-            KernelBuffer::read_only_f32(&a),
-            KernelBuffer::read_only_f32(&b),
-            KernelBuffer::write_f32(a.len()),
-        ];
-        ctx.dispatch("add", &spv, [64, 1, 1], [a.len() as u32, 1, 1], &mut bufs)
-            .expect("dispatch");
-
-        let before = ctx.execution_counters();
-        let out = ctx.alloc_f32(a.len());
-        let before_allocs = ctx.buffer_allocs();
-        ctx.download_f32(&out).expect("extra readback");
-        let after = ctx.execution_counters();
-
-        // The extra readback's own submit/wait/transfer moved under `Readback`...
-        assert_eq!(
-            after.calls(CallPurpose::Readback).submits
-                - before.calls(CallPurpose::Readback).submits,
-            1
-        );
-        assert_eq!(
-            after.calls(CallPurpose::Readback).waits - before.calls(CallPurpose::Readback).waits,
-            1
-        );
-        assert_eq!(
-            after
-                .transfer(CallPurpose::Readback, TransferDirection::DeviceToHost)
-                .bytes
-                - before
-                    .transfer(CallPurpose::Readback, TransferDirection::DeviceToHost)
-                    .bytes,
-            (a.len() * 4) as u64
-        );
-        // ...without moving the allocation count `alloc_f32` controls (that one `alloc_f32` call above is
-        // accounted by `buffer_allocs`, not by this readback).
-        assert_eq!(ctx.buffer_allocs(), before_allocs, "no new alloc_f32 here");
-    }
-
-    /// A known mixed-purpose submission (a readback's one `queue.submit` also carries the copy of a staged
-    /// kernel-assert error word) counts once in the physical submit total, never split across `Readback` and
-    /// `Validation`.
-    ///
-    /// MUTATION (recorded here, not left in the tree; Card 552 SC-007): in `WgpuContext::read_bytes`, also call
-    /// `self.record_submit(CallPurpose::Validation)` for the same submission; the submit total is 2.
-    #[test]
-    fn one_mixed_purpose_submission_counts_once_in_the_total_gpu() {
-        let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
-            return;
-        };
-        let body: poot_kernel_ir::Body = serde_json::from_str(include_str!(
-            "../../poot-rocm-device/assets/assert_trap.kir.json"
-        ))
-        .expect("deserialize assert_trap fixture");
-        let kernel = spv_for(&body, "assert_trap_exec_counters_mixed");
-        let idx = ctx.upload_u32(&[1u32, 0]);
-        let data = ctx.upload_f32(&[1.0, 2.0]);
-        let out = ctx.alloc_f32(2);
-        ctx.submit_once(
-            "assert_trap_mixed",
-            &kernel,
-            [64, 1, 1],
-            [2, 1, 1],
-            &[&idx, &data],
-            &out,
-        )
-        .expect("submit");
-        let before = ctx.execution_counters();
-        let mut bytes = [0u8; 8];
-        ctx.read_bytes(&out, &mut bytes).expect("readback");
-        let after = ctx.execution_counters();
-        assert_eq!(
-            after.total_submits() - before.total_submits(),
-            1,
-            "one real queue.submit, however many purposes it served"
-        );
-    }
-}
-
 /// Card 552 review F1/F2/F6: one submit path (`WgpuContext::submit_encoded`) serves both the
 /// counters-only default and the typed detailed-timing path, and `WgpuContext::discard_device_timing`
 /// prevents a failed step's registrations from leaking into the next one's drain.
@@ -1327,10 +1204,10 @@ mod device_timing_tests {
         );
 
         ctx.submit_cached(&[&d1]).unwrap();
-        let waits_before = ctx.execution_counters().total_waits();
+        let waits_before = ctx.counters().snapshot().waits;
         // With the bound at 1, this second registration must drain the first early.
         ctx.submit_cached(&[&d2]).unwrap();
-        let waits_after = ctx.execution_counters().total_waits();
+        let waits_after = ctx.counters().snapshot().waits;
         assert!(
             waits_after > waits_before,
             "a second registration past the bound of 1 must poll/drain the first early"

@@ -142,7 +142,7 @@ fn an_idle_loop_serves_a_late_job_and_ends_when_the_queue_closes() {
     let loop_metrics = Arc::clone(&metrics);
     let thread = std::thread::spawn(move || {
         let mut engine = RecordingEngine::new(1);
-        run_engine(&mut engine, &rx, &loop_metrics)
+        run_engine(&mut engine, &rx, &loop_metrics, &EngineHealth::starting())
     });
     std::thread::sleep(Duration::from_millis(60));
     assert!(
@@ -284,7 +284,8 @@ fn serve_with_admin_jobs(
     }
     drop(tx);
     let metrics = test_metrics("admin-bound");
-    assert!(matches!(run_engine(engine, &rx, &metrics), Exit::Shutdown));
+    let exit = run_engine(engine, &rx, &metrics, &EngineHealth::starting());
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
     replies
 }
 
@@ -416,7 +417,7 @@ fn encode_and_admin_jobs_alternate_when_both_wait() {
     drop(tx);
     let metrics = test_metrics("alternate");
     assert!(matches!(
-        run_engine(&mut engine, &rx, &metrics),
+        run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting()),
         Exit::Shutdown
     ));
     let classes: Vec<bool> = engine

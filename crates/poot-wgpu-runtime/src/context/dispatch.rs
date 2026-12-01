@@ -42,11 +42,10 @@ impl WgpuContext {
     /// for each recorded dispatch that has one; the word is read back and checked at the next call that
     /// already syncs with the device (`Self::stage_pending_faults` / `Self::check_staged_faults`).
     /// `storage` is the `CachedDispatch`'s own, charged for that dispatch's whole lifetime.
-    fn record_pending_fault(&self, label: &str, storage: wgpu::Buffer) {
-        self.pending_faults.borrow_mut().push(PendingFault {
-            label: label.to_string(),
-            storage,
-        });
+    fn record_pending_fault(&self, label: std::sync::Arc<str>, storage: wgpu::Buffer) {
+        self.pending_faults
+            .borrow_mut()
+            .push(PendingFault { label, storage });
     }
 
     /// Drain every staged [`PendingFault`] and copy each one's error word into its own small mappable
@@ -60,7 +59,7 @@ impl WgpuContext {
         &self,
         enc: &mut wgpu::CommandEncoder,
     ) -> Vec<(
-        String,
+        std::sync::Arc<str>,
         wgpu::Buffer,
         std::sync::Arc<poot_runtime_common::AllocGuard>,
     )> {
@@ -87,7 +86,7 @@ impl WgpuContext {
     pub(crate) fn check_staged_faults(
         &self,
         staged: &[(
-            String,
+            std::sync::Arc<str>,
             wgpu::Buffer,
             std::sync::Arc<poot_runtime_common::AllocGuard>,
         )],
@@ -99,7 +98,7 @@ impl WgpuContext {
             };
             if code != 0 {
                 return Err(WgpuError::KernelAssertFailed {
-                    kernel: label.clone(),
+                    kernel: label.to_string(),
                     code,
                 });
             }
@@ -265,7 +264,7 @@ impl WgpuContext {
             pipeline,
             bind_group,
             groups,
-            label: label.to_string(),
+            label: label.into(),
             error_storage,
             _length_buffer_guard: length_buffer_guard,
             _error_storage_guard: error_storage_guard,
@@ -283,24 +282,28 @@ impl WgpuContext {
     /// [`PendingFault`] on every call, not once at build time (card 531c).
     ///
     /// Card 600 (SC-003): hands `submit_encoded` a lazy [`EncodeItem`] iterator directly instead of
-    /// collecting one, so a replayed step makes no host allocation here - `dispatches` is already a
-    /// caller-held `&[&CachedDispatch]`, and `EncodeItem` is only ever a borrowed view over it. This
-    /// does not reach every dispatch, though: a trap-bearing one still costs one `label.to_string()`
-    /// per replayed step, inside `record_pending_fault` above (review F5) - a known remaining
-    /// per-dispatch allocation, out of SC-003's measured surface (its fixture has no trap kernel).
-    pub fn submit_cached(&self, dispatches: &[&CachedDispatch]) -> Result<QueuedWork, WgpuError> {
-        for d in dispatches {
+    /// collecting one, so a replayed step makes no host allocation here - `dispatches` is a run the
+    /// caller already holds, owned or by reference, and `EncodeItem` is only ever a borrowed view over
+    /// it. A trap-bearing dispatch shares its label with its pending fault.
+    pub fn submit_cached<D: std::borrow::Borrow<CachedDispatch>>(
+        &self,
+        dispatches: &[D],
+    ) -> Result<QueuedWork, WgpuError> {
+        for d in dispatches.iter().map(std::borrow::Borrow::borrow) {
             if let Some(err) = &d.error_storage {
                 self.queue
                     .write_buffer(err, 0, bytemuck::cast_slice(&[0u32]));
-                self.record_pending_fault(&d.label, err.clone());
+                self.record_pending_fault(std::sync::Arc::clone(&d.label), err.clone());
             }
         }
-        self.submit_encoded(dispatches.iter().map(|d| EncodeItem {
-            pipeline: &d.pipeline,
-            bind_group: &d.bind_group,
-            groups: d.groups,
-            label: &d.label,
+        self.submit_encoded(dispatches.iter().map(|d| {
+            let d: &CachedDispatch = d.borrow();
+            EncodeItem {
+                pipeline: &d.pipeline,
+                bind_group: &d.bind_group,
+                groups: d.groups,
+                label: &d.label,
+            }
         }))
     }
 
@@ -336,8 +339,8 @@ impl WgpuContext {
 
     /// Card 552: enforce the declared in-flight-query bound before registering one more
     /// pending readback. `0` means unbounded. Past the bound, wait for and fold the oldest pending
-    /// entries first (`DrainPolicy::WaitForCapacity`, the only policy today) - an explicit,
-    /// declared synchronization this configuration asked for, never a silent one.
+    /// entries first - an explicit, declared synchronization this configuration asked for, never a
+    /// silent one.
     fn drain_for_capacity(&self) -> Result<(), WgpuError> {
         let bound = self.max_in_flight_queries.get();
         if bound == 0 {
@@ -349,7 +352,6 @@ impl WgpuContext {
             }
             let oldest = self.pending_device_timing.borrow_mut().remove(0);
             self.waits.set(self.waits.get() + 1);
-            self.record_wait(poot_runtime_common::CallPurpose::Timing);
             self.wait_idle()?;
             let period = self.queue.get_timestamp_period() as f64;
             self.drained_device_timing
@@ -459,7 +461,6 @@ impl WgpuContext {
         };
 
         self.native_submits.set(self.native_submits.get() + 1);
-        self.record_submit(poot_runtime_common::CallPurpose::Compute);
         let submission = QueuedWork::new(self.queue.submit(Some(enc.finish())));
         self.submits.set(self.submits.get() + 1);
 

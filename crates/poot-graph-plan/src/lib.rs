@@ -39,6 +39,10 @@ pub mod state_commit;
 /// The staged program an executor loads: one or more [`Program`]s, each on one device (card 546a).
 pub mod staged;
 
+/// The staged handoff: the two-stage program the planner builds to copy state rows from one device's homes to
+/// another's (POOT-1275).
+pub mod handoff;
+
 /// The one kernel-authoring route and asset manifest (card 559): `ImportedKernel::X.body()` for every
 /// kernel authored in Rust and shipped as a committed asset, plus the row-major/broadcast/index-remap
 /// geometry helpers that build the launch metadata buffers these kernels read their dims from.

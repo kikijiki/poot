@@ -477,7 +477,7 @@ fn a_streamed_piece_with_no_receiver_cancels_and_releases_the_request() {
     tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
     drop(tx);
     let metrics = test_metrics("stream-cancel");
-    run_engine(&mut engine, &rx, &metrics);
+    run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
     assert!(matches!(
         engine.events().last(),
         Some(Event::Release {

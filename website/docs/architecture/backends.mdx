@@ -37,7 +37,8 @@ SPIR-V targets (wgpu and raw Vulkan) have no grid-wide sync or cooperative kerne
 - **Timeouts.** Each fence wait is bounded (600 seconds by default). A timeout or a failed submission poisons the device and refuses every later operation.
 - **Serving** needs `VK_EXT_memory_budget`.
 - **Selection.** `--backend vulkan` asks for it; `--backend auto` never picks it, since it is the same hardware as wgpu's adapter ([Picking a backend](../serve/choosing-a-backend.md#supported-backends)).
-- **Not available:** collectives, multi-GPU, and device time (`--device-timing` reports `null`).
+- **Device time:** `--device-timing` times up to 4096 dispatches in each recorded stage ([Device timing](../serve/configuration.md#device-timing)).
+- **Not available:** collectives and multi-GPU.
 
 Verified on the AMD Strix Halo iGPU under RADV only.
 

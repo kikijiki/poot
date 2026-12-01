@@ -5,8 +5,12 @@
 //!
 //! Depends on `poot-target` for the device identity a snapshot is keyed by.
 
+mod coverage;
+mod replay;
 mod roofline;
 mod timing;
+pub use coverage::Coverage;
+pub use replay::ReplayTiming;
 pub use roofline::{Ceiling, Fit, GB, Roofline};
 pub use timing::{
     DeviceCoverage, DeviceWindow, DispatchTiming, EntryCounters, HostTiming, Mark,

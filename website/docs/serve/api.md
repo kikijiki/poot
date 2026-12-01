@@ -25,6 +25,7 @@ curl -i http://localhost:8080/v1/completions \
 `/health` answers:
 
 - `200` with `"status": "serving"` once the engine plan is prepared, with the backend, decode rows and positions it settled on;
+- `503` with `"status": "stalled"` once the engine has had work for `--stall-timeout-secs` (default 60) with nothing completing, with the same backend, rows and positions and `seconds_without_progress`. A device call that never returns reads this way. A completed step, encode step or LoRA operation counts, and so does each entry a LoRA operation prepares. The answer is `serving` again once something completes;
 - `503` with `"status": "draining"` while a shutdown lets in-flight requests finish;
 - `503` with `"status": "dead"`, a `cause` (`panicked` or `fault`) and a `reason` once the engine thread has ended.
 
@@ -40,7 +41,7 @@ curl -i http://localhost:8080/v1/completions \
 | `GET /v1/models`, `GET /v1/models/{id}` | One served model; an unknown id is 404. |
 | `GET /v1/identity` | What the server runs on: build (`build_sha`, `build_profile`, `build_features`, `rustc_version`), `adapter`, `driver_version`, `checkpoint_digest` and `compute_dtype`. Read once at startup; 404 on a placement over several devices. |
 | `GET`/`POST`/`DELETE /v1/lora_adapters` | See [LoRA adapters](./lora-adapters.md). |
-| `GET /health`, `GET /metrics`, `GET /metrics/prometheus` | Liveness and metrics. |
+| `GET /health`, `GET /metrics`, `GET /metrics/prometheus` | Engine health and metrics. |
 
 A request that is invalid on its face is a `400` before the engine is asked. Errors are OpenAI-shaped: `{"error": {"message", "type", "code"}}`. Over-limit requests get `429` with `Retry-After` when `--rate-limit-rpm` is set.
 

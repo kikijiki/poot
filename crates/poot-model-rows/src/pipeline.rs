@@ -606,6 +606,12 @@ impl<D: Device> Device for Counting<D> {
     fn device_time(&self) -> DeviceTime {
         self.inner.device_time()
     }
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        self.inner.blocked_time()
+    }
+    fn measures_device_time(&self) -> bool {
+        self.inner.measures_device_time()
+    }
     fn abort(&mut self) -> Result<(), Self::Error> {
         self.inner.abort()
     }
@@ -725,7 +731,7 @@ pub fn assert_detailed_timing_reports_every_stage(
     let recorded = counts.dispatches.get() - recorded_before;
     let report = poot_profile::Report::window(&exec.stats().timing, &mark, &[entry.raw()]);
     assert!(
-        matches!(report.detail, poot_runtime_common::Coverage::Complete),
+        matches!(report.detail, poot_profile::Coverage::Complete),
         "the step's per-dispatch detail is retained: {:?}",
         report.detail
     );

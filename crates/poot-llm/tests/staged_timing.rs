@@ -7,7 +7,7 @@
 
 use std::num::NonZeroUsize;
 
-use poot_executor::{DetailedTiming, Device, DrainPolicy, Engine, TimingOptions};
+use poot_executor::{DetailedTiming, Device, Engine, TimingOptions};
 use poot_model_rows::pipeline::{
     Counting, assert_detailed_timing_reports_every_stage,
     assert_pipeline_step_reports_a_device_span,
@@ -36,14 +36,9 @@ fn a_detailed_timing_pipeline_step_reports_every_stage_wgpu() {
     let (device, counts) = Counting::new(device);
     let mut engine = Engine::with_timing(
         device,
-        TimingOptions::Detailed(DetailedTiming {
-            sample_every: 1,
-            max_retained_steps: 8,
-            max_retained_dispatch_records: 4096,
-            max_in_flight_queries: QUERIES,
-            drain_policy: DrainPolicy::WaitForCapacity,
-        }),
-    );
+        TimingOptions::Detailed(DetailedTiming::every_step(8, 4096, QUERIES)),
+    )
+    .expect("a timed wgpu device measures");
     assert_detailed_timing_reports_every_stage(&mut engine, &counts, target);
 }
 

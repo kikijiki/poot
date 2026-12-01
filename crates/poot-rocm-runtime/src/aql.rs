@@ -1,5 +1,5 @@
 use crate::context::WaitFailure;
-use crate::{BoundKernarg, KernelHandle, RocmContext, bindings, publication};
+use crate::{KernelHandle, RocmContext, bindings, publication};
 use std::ffi::c_void;
 
 /// Header value a body write leaves in the slot until the reverse header-publication step
@@ -8,21 +8,13 @@ use std::ffi::c_void;
 /// processor only reads slots up to the doorbell, which follows header publication.
 pub(crate) const AQL_PACKET_HEADER_INVALID: u16 = 0;
 
-/// Write one kernel-dispatch packet body into `ring[slot_index]` while leaving the header
-/// `INVALID`. Shared by the live publisher so model-free tests can exercise the real writer.
-///
-/// # Safety
-///
-/// `ring` must point to at least `slot_index + 1` writable packet slots that no other thread writes
-/// concurrently, and the slot's current packet must not be one the packet processor may still read.
-pub(crate) unsafe fn write_kernel_dispatch_packet_body(
-    ring: *mut bindings::hsa_kernel_dispatch_packet_t,
-    slot_index: u64,
+/// One kernel-dispatch packet as record encodes it: everything a replay copies into the ring, with the
+/// header `INVALID` and no completion signal, both of which publication sets.
+pub(crate) fn kernel_dispatch_packet(
     kernel: &KernelHandle,
     kernarg_address: *mut c_void,
     geometry: DispatchGeometry,
-    completion_signal: bindings::hsa_signal_t,
-) {
+) -> bindings::hsa_kernel_dispatch_packet_t {
     let grid = geometry.grid();
     let block = geometry.block();
     let setup = if block.1 == 1 && block.2 == 1 && grid.1 == 1 && grid.2 == 1 {
@@ -32,7 +24,7 @@ pub(crate) unsafe fn write_kernel_dispatch_packet_body(
     } else {
         3u16
     };
-    let packet = bindings::hsa_kernel_dispatch_packet_t {
+    bindings::hsa_kernel_dispatch_packet_t {
         header: AQL_PACKET_HEADER_INVALID,
         setup,
         workgroup_size_x: block.0,
@@ -47,42 +39,21 @@ pub(crate) unsafe fn write_kernel_dispatch_packet_body(
         kernel_object: kernel.kernel_object(),
         kernarg_address,
         reserved2: 0,
-        completion_signal,
-    };
-    // SAFETY: the caller guarantees `ring[slot_index]` is an in-bounds, writable slot the packet
-    // processor is not reading.
-    unsafe {
-        std::ptr::write(ring.add(slot_index as usize), packet);
+        completion_signal: bindings::hsa_signal_t { handle: 0 },
     }
 }
 
-/// The kernarg address a dispatch entry contributes to its AQL packet. Production dispatches carry a
-/// [`BoundKernarg`], whose allocation only a live [`RocmContext`] can create (its `Drop` frees HSA
-/// memory through the `ResourceOwner` that made it), while the ring writer needs nothing but the
-/// address - so a model-free test supplies a synthetic one instead of a production-shaped buffer
-/// constructor (plan 558-648).
-pub(crate) trait KernargAddress {
-    /// The value the packet's `kernarg_address` field takes for this dispatch.
-    fn kernarg_address(&self) -> *mut c_void;
-}
-
-impl KernargAddress for BoundKernarg {
-    fn kernarg_address(&self) -> *mut c_void {
-        self.kernarg().alloc.as_ptr()
-    }
-}
-
-/// The context-free half of [`LiveAqlChunkSink`]: everything `write_body` and `publish_header` touch - the ring pointer, the dispatches, the completion signal and the
+/// The context-free half of [`LiveAqlChunkSink`]: everything `write_body` and `publish_header` touch - the ring pointer, the encoded packets, the completion signal and the
 /// header value - with no `RocmContext` field, so a model-free test can construct it over a synthetic
-/// ring and assert publication behavior instead of reading source (card 617). `K` is the dispatches'
-/// kernarg source: [`BoundKernarg`] in production, a test newtype in `tests.rs`.
+/// ring and assert publication behavior instead of reading source (card 617).
 ///
 /// `ring` is the live queue's `base_address`, so every slot index passed here (masked by the
 /// validated power-of-two queue size, after the queue half's `wait_for_space` proved the packet
 /// processor has consumed it) addresses a free slot the packet processor is not reading. The writer
 /// shares that ring with the queue half and never touches the queue, the doorbell or the context.
-pub(crate) struct AqlRingWriter<'a, K: KernargAddress> {
-    pub(crate) dispatches: &'a [(KernelHandle, K, DispatchGeometry)],
+pub(crate) struct AqlRingWriter<'a> {
+    /// The packets of one [`crate::PacketBlock`], in submission order.
+    pub(crate) packets: &'a [bindings::hsa_kernel_dispatch_packet_t],
     pub(crate) completion: bindings::hsa_signal_t,
     /// The completion signals of every packet before the final one, in packet order, when the
     /// dispatches are individually timed; empty otherwise, and those packets carry the null signal.
@@ -91,9 +62,8 @@ pub(crate) struct AqlRingWriter<'a, K: KernargAddress> {
     pub(crate) header: u16,
 }
 
-impl<K: KernargAddress> AqlRingWriter<'_, K> {
-    /// Write `dispatches[packet_index]`'s packet body into `ring[slot_index]` through the shared
-    /// [`write_kernel_dispatch_packet_body`], leaving the header `INVALID`. The final packet
+impl AqlRingWriter<'_> {
+    /// Copy `packets[packet_index]` into `ring[slot_index]`, its header left `INVALID`. The final packet
     /// carries the completion signal; an earlier one carries its `dispatch_signals` entry when the
     /// dispatches are timed, else the null signal.
     pub(crate) fn write_body(
@@ -102,25 +72,22 @@ impl<K: KernargAddress> AqlRingWriter<'_, K> {
         slot_index: u64,
         is_final_packet: bool,
     ) {
-        let (kernel, kernarg, geometry) = &self.dispatches[packet_index];
+        let completion_signal = if is_final_packet {
+            self.completion
+        } else {
+            self.dispatch_signals
+                .get(packet_index)
+                .copied()
+                .unwrap_or(bindings::hsa_signal_t { handle: 0 })
+        };
+        let packet = bindings::hsa_kernel_dispatch_packet_t {
+            completion_signal,
+            ..self.packets[packet_index]
+        };
         // SAFETY: `slot_index` addresses a free slot of the ring (see `AqlRingWriter`), and only this
         // thread writes it.
         unsafe {
-            write_kernel_dispatch_packet_body(
-                self.ring,
-                slot_index,
-                kernel,
-                kernarg.kernarg_address(),
-                *geometry,
-                if is_final_packet {
-                    self.completion
-                } else {
-                    self.dispatch_signals
-                        .get(packet_index)
-                        .copied()
-                        .unwrap_or(bindings::hsa_signal_t { handle: 0 })
-                },
-            );
+            std::ptr::write(self.ring.add(slot_index as usize), packet);
         }
     }
 
@@ -146,7 +113,7 @@ impl<K: KernargAddress> AqlRingWriter<'_, K> {
 pub(crate) struct LiveAqlChunkSink<'a> {
     pub(crate) context: &'a RocmContext,
     pub(crate) doorbell: bindings::hsa_signal_t,
-    pub(crate) writer: AqlRingWriter<'a, BoundKernarg>,
+    pub(crate) writer: AqlRingWriter<'a>,
 }
 
 impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
@@ -173,23 +140,29 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
         let timeout = self.context.wait_timeout.as_secs();
         let start = std::time::Instant::now();
         let mut spins: u64 = 0;
-        loop {
+        let mut waited = false;
+        let outcome = loop {
             // SAFETY: `context.queue` is the context's live queue (a `RocmContext` invariant).
             let read_index = unsafe {
                 (self.context.hsa.funcs.hsa_queue_load_read_index_relaxed)(self.context.queue)
             };
             if write_index + packet_count as u64 - read_index <= queue_size {
-                return Ok(());
+                break Ok(());
             }
+            waited = true;
             if let Some(fault) = self.context.timeouts.fault() {
-                return Err(WaitFailure::Lost(fault));
+                break Err(WaitFailure::Lost(fault));
             }
             spins = spins.wrapping_add(1);
             if spins & 0xFFFF == 0 && start.elapsed().as_secs() >= timeout {
-                return Err(WaitFailure::TimedOut);
+                break Err(WaitFailure::TimedOut);
             }
             std::thread::yield_now();
+        };
+        if waited {
+            self.context.record_blocked(start.elapsed());
         }
+        outcome
     }
 
     fn write_body(

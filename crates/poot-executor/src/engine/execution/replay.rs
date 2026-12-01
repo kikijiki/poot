@@ -8,10 +8,12 @@ use crate::engine::execution::Execution;
 use crate::engine::program::{ChainLink, Held, resolve};
 use crate::error::{DeviceLoadError, ExecError};
 use crate::{ChainFeed, EntryId, ExecutableId, HostSync, LateInputs};
+use poot_profile::ReplayTiming;
+use std::time::Instant;
 
 impl<D: Device> Execution<D> {
     /// Record every stage of `entry` that is not recorded yet, then replay every stage in order and count
-    /// the replay.
+    /// the replay. Returns what the replay calls cost the host.
     ///
     /// Recording is all-or-nothing: the stages record into a scratch list and are published
     /// together, so a failure in any stage (after which `Device::abort` ran exactly once) leaves
@@ -30,11 +32,12 @@ impl<D: Device> Execution<D> {
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
         self.record_if_needed(executables, kernels, exe, entry)?;
         self.begin_replays(executables, exe)?;
-        self.replay_entry(executables, exe, entry, sync, late)?;
-        executables.count_replay(exe, entry)
+        let replayed = self.replay_entry(executables, exe, entry, sync, late)?;
+        executables.count_replay(exe, entry)?;
+        Ok(replayed)
     }
 
     /// Enqueue every stage of `entry` in order, with the late inputs and host syncs its program has.
@@ -45,7 +48,7 @@ impl<D: Device> Execution<D> {
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
         let (stage_count, late_after) = {
             let e = executables.entry(exe, entry)?;
             (e.stages.len(), e.late_after)
@@ -54,8 +57,9 @@ impl<D: Device> Execution<D> {
         if late_after.is_none() {
             self.bind_late(executables, exe, entry, late)?;
         }
+        let mut replayed = ReplayTiming::default();
         for stage_idx in 0..stage_count {
-            self.replay_stage(executables, exe, entry, stage_idx)?;
+            replayed.accumulate(self.replay_stage(executables, exe, entry, stage_idx)?);
             if late_after == Some(stage_idx) {
                 // The stages before the late point are on the device: the host builds what the rest
                 // reads. A failure leaves them enqueued, like a failed sync.
@@ -80,7 +84,7 @@ impl<D: Device> Execution<D> {
                 }
             }
         }
-        Ok(())
+        Ok(replayed)
     }
 
     /// Start a step's replays on this device ([`Device::begin_step`]).
@@ -104,22 +108,30 @@ impl<D: Device> Execution<D> {
         exe: ExecutableId,
         entry: EntryId,
         stage_idx: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
+        // Around the submission only: the span adds no device wait, so it times the unperturbed path.
+        let _span = tracing::debug_span!(
+            "engine.replay",
+            ?exe,
+            entry = entry.raw(),
+            stage = stage_idx,
+        )
+        .entered();
         let error = device_error(self.device.backend_name());
         let replayed = {
             let e = executables.entry(exe, entry)?;
-            self.device.replay(
+            timed_replay(
+                &mut self.device,
                 e.stages[stage_idx]
                     .recording
                     .as_ref()
                     .expect("recorded before replay"),
             )
         };
-        if let Err(err) = replayed {
+        replayed.map_err(|err| {
             self.abort_after_failure(executables, exe, true);
-            return Err(error(err));
-        }
-        Ok(())
+            error(err)
+        })
     }
 
     /// Run `op` on the device between replays (an event record or wait): a failure aborts the device
@@ -216,7 +228,7 @@ impl<D: Device> Execution<D> {
         exe: ExecutableId,
         from: EntryId,
         to: EntryId,
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
         let error = device_error(self.device.backend_name());
         let replayed = {
             let loaded = executables.get(exe)?;
@@ -225,12 +237,27 @@ impl<D: Device> Execution<D> {
                 .iter()
                 .find(|link| link.from == from && link.to == to)
                 .expect("recorded before replay");
-            self.device.replay(&link.recording)
+            timed_replay(&mut self.device, &link.recording)
         };
-        if let Err(err) = replayed {
+        replayed.map_err(|err| {
             self.abort_after_failure(executables, exe, true);
-            return Err(error(err));
-        }
-        Ok(())
+            error(err)
+        })
     }
+}
+
+/// The one call of [`Device::replay`]: the recording submitted, with what the call cost the host, its wall
+/// less what the device says it blocked inside it ([`Device::blocked_time`]).
+fn timed_replay<D: Device>(
+    device: &mut D,
+    recording: &D::Recording,
+) -> Result<ReplayTiming, D::Error> {
+    let blocked_before = device.blocked_time();
+    let started = Instant::now();
+    device.replay(recording)?;
+    let wall = started.elapsed();
+    let blocked = blocked_before
+        .zip(device.blocked_time())
+        .map(|(before, after)| after.saturating_sub(before));
+    Ok(ReplayTiming::one(wall, blocked))
 }

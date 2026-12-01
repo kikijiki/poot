@@ -421,6 +421,9 @@ pub enum InvalidOptions {
         /// Name of the zero bound.
         bound: &'static str,
     },
+    /// A detailed run was asked of a device that cannot measure device time.
+    #[error(transparent)]
+    DeviceTimingUnmeasured(poot_executor::DeviceTimingUnmeasured),
 }
 
 /// A new prepared entry the retention budget refuses. The entries already prepared stay usable and

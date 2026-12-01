@@ -31,6 +31,9 @@ Build the whole workspace.
 just build
 ```
 
+Run cargo from inside the checkout you build, so that its `.cargo/config.toml` applies. `poot-serve` and the
+benchmark runner state the commit they were built from, and refuse to build without that config.
+
 Run `just` with no arguments to list the other recipes. These are the everyday ones:
 
 | Recipe | What it does |

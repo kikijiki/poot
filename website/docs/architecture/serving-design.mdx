@@ -20,7 +20,7 @@ import ContinuousBatchingDiagram from "@site/src/components/architecture/Continu
 | `GET /v1/models`, `GET /v1/models/{id}` | The served model(s) |
 | `/v1/lora_adapters` | LoRA administration: list, hot-load, unload |
 | `GET /metrics`, `GET /metrics/prometheus` | Server metrics as JSON, or in Prometheus format |
-| `GET /health` | Liveness probe |
+| `GET /health` | Engine state, and whether the engine is progressing |
 
 ## The scheduling loop
 
@@ -64,16 +64,29 @@ See [Tensor parallelism](../serve/tensor-parallelism.md).
 
 ## Metrics
 
-Every value is produced by poot itself, never read from sysfs or a vendor CLI. They cover latency histograms (TTFT, inter-token, end-to-end, queue wait), request and token counters, batching and KV-pool gauges, prefix-cache hit rate, device-memory gauges from the executor's live accounting, and host CPU and memory.
+Every value is produced by poot itself, never read from sysfs or a vendor CLI. They cover latency histograms (TTFT, inter-token, end-to-end, queue wait), request and token counters, batching and KV-pool gauges, prefix-cache hit rate, device-memory gauges from the executor's live accounting, executor step timing, and host CPU and memory.
+
+Two series are left out when their figure is unknown, instead of being exported as `0`: `poot_gpu_vram_total_bytes`, when a device reported no memory budget, and `poot_executor_device_seconds_total`, when no device time was measured.
+
+Every other series is always exported. It reads `0` when nothing has happened yet or the server has no such thing. Examples are the KV pool series on a server with no pool, such as an encoder's, the prefix hit rate before any lookup, the executor's step count and host wall before the first step, and the speculation counters with no draft policy.
 
 <details>
 <summary>All metrics by type</summary>
 
 - **Histograms:** `poot_ttft_ms`, `poot_itl_ms`, `poot_request_e2e_ms`, `poot_queue_wait_ms`
-- **Counters:** `poot_requests_total`, `poot_requests_completed_total`, `poot_requests_cancelled_total`, `poot_requests_errored_total`, `poot_prompt_tokens_total`, `poot_completion_tokens_total`, `poot_prefix_cache_hit_tokens_total`, `poot_prefix_cache_query_tokens_total`
-- **Gauges:** `poot_inflight_requests`, `poot_queue_depth`, `poot_batch_size`, `poot_slot_capacity`, `poot_kv_cache_usage_ratio`, `poot_kv_cache_blocks_used`, `poot_kv_cache_blocks_total`, `poot_prefix_cache_hit_rate`, `poot_gpu_active_ratio`, `poot_gpu_weight_bytes`, `poot_gpu_kv_cache_bytes`, `poot_gpu_resident_bytes`, `poot_gpu_vram_used_bytes`, `poot_gpu_vram_total_bytes`, `poot_decode_dispatch_count`, `poot_decode_activation_peak_bytes`, `poot_prefill_dispatch_count`, `poot_prefill_activation_peak_bytes`, `poot_cpu_percent`, `poot_mem_used_megabytes`, `poot_mem_total_megabytes`, `poot_uptime_seconds`
+- **Counters:** `poot_requests_total`, `poot_requests_completed_total`, `poot_requests_cancelled_total`, `poot_requests_errored_total`, `poot_prompt_tokens_total`, `poot_completion_tokens_total`, `poot_prefix_cache_hit_tokens_total`, `poot_prefix_cache_query_tokens_total`, `poot_speculative_rounds_total`, `poot_speculative_proposed_tokens_total`, `poot_speculative_accepted_tokens_total`, `poot_speculative_skipped_rows_total`, `poot_executor_steps_total`, `poot_executor_host_wall_seconds_total`, `poot_executor_device_seconds_total` (only with measured device time)
+- **Gauges:** `poot_inflight_requests`, `poot_queue_depth`, `poot_batch_size`, `poot_slot_capacity`, `poot_kv_cache_usage_ratio`, `poot_kv_cache_blocks_used`, `poot_kv_cache_blocks_total`, `poot_prefix_cache_hit_rate`, `poot_gpu_weight_bytes`, `poot_gpu_kv_cache_bytes`, `poot_gpu_resident_bytes`, `poot_gpu_vram_used_bytes`, `poot_gpu_vram_total_bytes` (only when the device reports its memory budget), `poot_cpu_percent`, `poot_mem_used_megabytes`, `poot_mem_total_megabytes`, `poot_uptime_seconds`
+- **Info:** `poot_backend_info`, `poot_timing_info`
+
+`poot_requests_total` counts the model requests a route handler took (completions, chat, embeddings, rerank), whatever their outcome. A request refused before that, for example by the rate limit or the pending-request cap, is not counted.
 
 </details>
+
+## Health and tracing
+
+`GET /health` reports progress, not only that the engine thread is alive. It answers `503` `stalled` once the engine has had work for `--stall-timeout-secs` (default 60) with nothing completing, as it does behind a device call that never returns. A completed step, encode step or LoRA operation counts, and so does each entry a LoRA operation prepares. See [OpenAI-compatible API](../serve/api.md).
+
+The driver and the executor open [`tracing`](https://docs.rs/tracing) spans, all at `debug`: `driver.step`, one `driver.prefill` or `driver.decode` per model pass a step runs, `driver.encode`, and `engine.compile`, `engine.record` and `engine.replay`. The pass and executor spans name their entry (a chain of decode steps is one pass, named by its first entry), so a driver pass can be matched to the entry's compile and replays. The spans add no device wait and do not change how work is submitted. `poot-serve` logs each enabled span's duration when it closes, for example with `RUST_LOG=info,poot_llm=debug,poot_executor=debug`.
 
 ---
 

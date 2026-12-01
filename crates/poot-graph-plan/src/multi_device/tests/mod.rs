@@ -6,5 +6,5 @@ mod accounting;
 mod exchange;
 mod residency;
 
-/// Small shared fixture builders.
-mod fixtures;
+/// Small shared fixture builders, the handoff rows' too.
+pub(crate) mod fixtures;

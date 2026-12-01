@@ -1,8 +1,7 @@
 //! Card 552 acceptance fixtures (SC-001, SC-002, SC-004, SC-005, SC-006): a fake [`Device`] whose
 //! `device_time()` and `synchronize()` wall cost are fully controlled by the test, driven through
 //! the real production `Engine::step()` (never a test-only accessor). SC-003 is
-//! proved at `poot-graph-ir::OpKind::kind_name` and `poot-profile::Report::window`; SC-007 at
-//! `poot-runtime-common::telemetry`.
+//! proved at `poot-graph-ir::OpKind::kind_name` and `poot-profile::Report::window`.
 //!
 //! Model-free: no GPU adapter. Real SPIR-V codegen still runs (`nix develop`'s `llc`) to compile the
 //! fixture graph's kernels, which the fake device never actually executes (same pattern as
@@ -30,6 +29,12 @@ struct ControlInner {
     /// What `device_time()` returns on the next call.
     device_time: DeviceTime,
     synchronize_calls: u32,
+    /// Whether the device says it measures device time.
+    measures: bool,
+    /// How long each `replay()` waits, as a device that blocks on its own work does.
+    replay_wait: Duration,
+    /// What the device has counted of those waits; `None` for a device that cannot tell.
+    blocked: Option<Duration>,
 }
 
 /// A handle the test keeps to program the fake device's timing after it has moved into an `Engine`.
@@ -40,8 +45,19 @@ impl Control {
     fn new() -> Self {
         Self(Rc::new(RefCell::new(ControlInner {
             device_time: DeviceTime::Unknown,
+            measures: true,
+            blocked: Some(Duration::ZERO),
             ..Default::default()
         })))
+    }
+    fn set_measures(&self, measures: bool) {
+        self.0.borrow_mut().measures = measures;
+    }
+    fn set_replay_wait(&self, wait: Duration) {
+        self.0.borrow_mut().replay_wait = wait;
+    }
+    fn cannot_tell_its_waits(&self) {
+        self.0.borrow_mut().blocked = None;
     }
     fn set_sync_delay(&self, d: Duration) {
         self.0.borrow_mut().sync_delay = d;
@@ -140,7 +156,24 @@ impl Device for FakeDevice {
     }
 
     fn replay(&mut self, _recording: &()) -> Result<(), FakeError> {
+        let wait = self.control.0.borrow().replay_wait;
+        if wait > Duration::ZERO {
+            let started = Instant::now();
+            std::thread::sleep(wait);
+            let waited = started.elapsed();
+            if let Some(blocked) = &mut self.control.0.borrow_mut().blocked {
+                *blocked += waited;
+            }
+        }
         Ok(())
+    }
+
+    fn blocked_time(&self) -> Option<Duration> {
+        self.control.0.borrow().blocked
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.control.0.borrow().measures
     }
 
     fn write_with(
@@ -236,7 +269,8 @@ fn new_engine(options: TimingOptions) -> (Engine<FakeDevice>, Control) {
         recording: false,
         memory: poot_runtime_common::MemoryCounters::new(),
     };
-    (Engine::with_timing(device, options), control)
+    let engine = Engine::with_timing(device, options).expect("the fake measures device time");
+    (engine, control)
 }
 
 fn load(engine: &mut Engine<FakeDevice>) -> (crate::ExecutableId, crate::EntryId) {
@@ -485,7 +519,7 @@ fn sc005_detailed_timing_adds_no_extra_synchronization_and_keeps_dispatch_identi
 
     let stats = engine_detailed.stats();
     let report = poot_profile::Report::window(&stats.timing, &mark, &[entry_d.raw()]);
-    assert_eq!(report.detail, poot_runtime_common::Coverage::Complete);
+    assert_eq!(report.detail, poot_profile::Coverage::Complete);
     // The sampled dispatch keeps its real index (1) and the op's own kind_name (`unary`), never
     // renumbered to look like a complete pair.
     let unary = report
@@ -547,10 +581,7 @@ fn sc006_bounded_retention_evicts_oldest_and_reports_truncated_coverage() {
     // Detail itself is honestly reported as incomplete, never silently "Complete" over a partial
     // ring.
     assert!(
-        matches!(
-            report.detail,
-            poot_runtime_common::Coverage::Truncated { .. }
-        ),
+        matches!(report.detail, poot_profile::Coverage::Truncated { .. }),
         "{:?}",
         report.detail
     );
@@ -603,7 +634,6 @@ fn sample_every_skips_detail_on_the_declared_ratio_of_steps() {
         max_retained_steps: 16,
         max_retained_dispatch_records: 64,
         max_in_flight_queries: 4,
-        drain_policy: crate::DrainPolicy::WaitForCapacity,
     }));
     let (exe, entry) = load(&mut engine);
     // The fake device reports Measured on *every* step; sampling must still suppress detail on
@@ -648,7 +678,7 @@ fn sample_every_skips_detail_on_the_declared_ratio_of_steps() {
     );
     assert_eq!(
         report.detail,
-        poot_runtime_common::Coverage::Unsampled {
+        poot_profile::Coverage::Unsampled {
             sampled: 2,
             total: 6
         }
@@ -826,4 +856,134 @@ fn a_chain_labels_each_entrys_dispatches_with_its_own_steps() {
         Some(Duration::from_micros(30)),
         "the chain's dispatches are counted once across its entries"
     );
+}
+
+/// Step the fixture `steps` times on `engine` and report the window those steps make.
+fn step_window(
+    engine: &mut Engine<FakeDevice>,
+    exe: crate::ExecutableId,
+    entry: crate::EntryId,
+    steps: usize,
+) -> poot_profile::WindowReport {
+    let mark = engine.stats().timing.mark();
+    for _ in 0..steps {
+        engine
+            .step(exe, entry, &StepInputs::new(), &mut NoSync)
+            .unwrap();
+    }
+    poot_profile::Report::window(&engine.stats().timing, &mark, &[entry.raw()])
+}
+
+/// The engine measures every replay call and takes what the device says it blocked in out of the call's wall:
+/// the host cost per replay of a device that waits 20 ms inside each replay is far under those 20 ms, counters
+/// only included. Mutation: pass `None` waited-for time as zero in `timed_replay` (`ReplayTiming::one(wall,
+/// Some(Duration::ZERO))`); the cost per replay reads the 20 ms wait.
+#[test]
+fn a_replays_host_cost_leaves_out_what_the_device_blocked_in_it() {
+    let (mut engine, control) = new_engine(TimingOptions::CountersOnly);
+    let (exe, entry) = load(&mut engine);
+    control.set_replay_wait(Duration::from_millis(20));
+
+    let report = step_window(&mut engine, exe, entry, 3);
+
+    let replay = report.host.replay;
+    assert_eq!(replay.replays, 3, "one stage, so one replay call per step");
+    assert!(replay.blocked >= Duration::from_millis(60), "{replay:?}");
+    let per_replay = replay
+        .host_us_per_replay()
+        .expect("the device reports its waits");
+    assert!(
+        per_replay < 10_000.0,
+        "the 20 ms each replay waited is not host cost: {per_replay} us"
+    );
+    assert!(
+        report
+            .render(3, Duration::ZERO)
+            .contains("host per replay: ")
+    );
+}
+
+/// A device that cannot tell its waits from its work has no host cost per replay in the profile, never the wall
+/// of the call. Mutation: `blocked.unwrap_or_default()` in `timed_replay`; the report states a cost.
+#[test]
+fn a_device_that_cannot_tell_its_waits_has_no_host_cost_per_replay() {
+    let (mut engine, control) = new_engine(TimingOptions::CountersOnly);
+    let (exe, entry) = load(&mut engine);
+    control.cannot_tell_its_waits();
+
+    let report = step_window(&mut engine, exe, entry, 2);
+
+    assert_eq!(report.host.replay.host_us_per_replay(), None);
+    assert_eq!(
+        (report.host.replay.replays, report.host.replay.unseparated),
+        (2, 2)
+    );
+    assert!(
+        report
+            .render(2, Duration::ZERO)
+            .contains("host per replay: unknown")
+    );
+}
+
+/// A chain's replay calls are counted where they run: each entry its own stage, and the copy that feeds the next
+/// entry to the entry it follows, so the entries' rows add up to the chain's calls. Mutation: drop the link's
+/// `replayed.accumulate(..)` in `run_chain`; the first entry counts one call, not two.
+#[test]
+fn a_chain_counts_each_replay_call_once_across_its_entries() {
+    let (mut engine, _control) = new_engine(TimingOptions::CountersOnly);
+    let (exe, entries, feed) = chain_fixture(&mut engine);
+    let tokens: Vec<u8> = [4i32, 9].iter().flat_map(|t| t.to_le_bytes()).collect();
+    let mut first = StepInputs::new();
+    first.push(
+        feed.slot.clone(),
+        &[2, 1],
+        poot_tensor::HostView::new(poot_tensor::DType::I32, 2, &tokens).unwrap(),
+    );
+    let second = StepInputs::new();
+    let steps = [
+        crate::ChainStep {
+            entry: entries[0],
+            inputs: &first,
+        },
+        crate::ChainStep {
+            entry: entries[1],
+            inputs: &second,
+        },
+    ];
+    let mark = engine.stats().timing.mark();
+    engine.step_chain(exe, &steps, &feed, &mut NoSync).unwrap();
+    let stats = engine.stats();
+
+    let calls = entries.map(|entry| {
+        poot_profile::Report::window(&stats.timing, &mark, &[entry.raw()])
+            .host
+            .replay
+            .replays
+    });
+    assert_eq!(calls, [2, 1]);
+}
+
+/// Detail is asked of a device that measures it, or the executor is refused at open: a device that does not
+/// measure would profile every step as `Unknown`. Counters only asks nothing of the device. Mutation: drop
+/// `timing.admit(&device)?` in `Engine::with_timing`; the detailed engine is built.
+#[test]
+fn detailed_timing_over_a_device_that_does_not_measure_is_refused() {
+    let unmeasuring = || {
+        let control = Control::new();
+        control.set_measures(false);
+        FakeDevice {
+            control,
+            recording: false,
+            memory: poot_runtime_common::MemoryCounters::new(),
+        }
+    };
+    let detail = TimingOptions::Detailed(DetailedTiming::every_step(4, 64, 4));
+
+    let refused = Engine::with_timing(unmeasuring(), detail).map(drop);
+
+    assert_eq!(
+        refused,
+        Err(crate::DeviceTimingUnmeasured { backend: "fake" })
+    );
+    assert!(Engine::with_timing(unmeasuring(), TimingOptions::CountersOnly).is_ok());
 }

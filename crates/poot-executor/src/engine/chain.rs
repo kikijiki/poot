@@ -89,8 +89,10 @@ impl<D: Device> Engine<D> {
             )?;
         }
         self.execution.begin_replays(&mut self.executables, exe)?;
+        // What each entry's replay calls cost, the copy that feeds the next entry included.
+        let mut replays = Vec::with_capacity(steps.len());
         for (j, step) in steps.iter().enumerate() {
-            self.execution.replay_entry(
+            let mut replayed = self.execution.replay_entry(
                 &mut self.executables,
                 exe,
                 step.entry,
@@ -99,9 +101,14 @@ impl<D: Device> Engine<D> {
             )?;
             self.executables.count_replay(exe, step.entry)?;
             if let Some(next) = steps.get(j + 1) {
-                self.execution
-                    .replay_link(&mut self.executables, exe, step.entry, next.entry)?;
+                replayed.accumulate(self.execution.replay_link(
+                    &mut self.executables,
+                    exe,
+                    step.entry,
+                    next.entry,
+                )?);
             }
+            replays.push(replayed);
         }
         let encode_dur = step_t0.elapsed();
         let last = steps.last().expect("a chain has a step").entry;
@@ -121,7 +128,7 @@ impl<D: Device> Engine<D> {
         let wall_dur = step_t0.elapsed();
         // The device numbers the chain's dispatches across its entries: each entry's profile row takes its own.
         let mut first_dispatch = 0;
-        for step in steps {
+        for (step, replay) in steps.iter().zip(replays) {
             let e = self.executables.entry(exe, step.entry)?;
             let dispatches: usize = e.stages.iter().map(|stage| stage.steps.len()).sum();
             let waited = if step.entry == last {
@@ -133,6 +140,7 @@ impl<D: Device> Engine<D> {
                 encode: encode_dur,
                 wait: waited,
                 wall: wall_dur,
+                replay,
             };
             let measured = StepMeasurement {
                 time: time.window(first_dispatch, dispatches),

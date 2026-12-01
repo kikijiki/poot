@@ -165,6 +165,12 @@ pub enum RowCheck {
     /// The device reports no timestamps.
     #[error("the device reports no timestamps")]
     NoTimestamps,
+    /// The profile states no host cost per replay, or did not count every replay call.
+    #[error("the profile does not report the host cost of every replay: {replay:?}")]
+    NoReplayHostCost {
+        /// What the window's replay counter holds.
+        replay: poot_profile::ReplayTiming,
+    },
     /// The device's measurement has no span.
     #[error("no device span")]
     NoDeviceSpan,

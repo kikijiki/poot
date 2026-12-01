@@ -60,6 +60,9 @@ mod config;
 mod drain;
 pub(crate) mod encoder_routes;
 mod engine_loop;
+mod exported_metrics;
+#[path = "../../tests/support/exposition.rs"]
+pub(crate) mod exposition;
 mod hostile_http;
 mod http_parse;
 mod identity;
@@ -67,6 +70,7 @@ mod ignore_eos;
 mod lifecycle;
 mod openai_surface;
 mod other;
+pub(crate) mod qwen2_fixture;
 mod recording_engine;
 mod request_caps;
 mod scheduling;
@@ -77,6 +81,7 @@ mod tool_codec;
 mod typed_errors;
 mod write_deadline;
 
+use qwen2_fixture::{fill, qwen2, write_adapter};
 use recording_engine::{
     Event, FakeSeq, JobSpec, RecordingEngine, Submitted, embed_inputs, faulted, outcome, refused,
     serve, step_failed, tokens_of,

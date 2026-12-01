@@ -1,8 +1,10 @@
 //! The staged program an executor loads: one or more [`Program`]s, each on one device, joined by
 //! [`Link`]s that carry a boundary value from the stage that exports it to every stage that reads it.
 //!
-//! [`compile_staged`] is the one way to build one, as a fixed step list with one module per step so
-//! the expert-pool and multi-device cards own disjoint files:
+//! [`compile_staged`] builds one from a traced graph, and [`crate::handoff::compile_handoff`] from the graph
+//! the planner builds to move state rows between two homes. Both end in the same steps 4 and 5.
+//! [`compile_staged`] is a fixed step list with one module per step so the expert-pool and multi-device cards
+//! own disjoint files:
 //!
 //! 1. `devices`: the partition names devices the target set contains; each stage has its device and
 //!    target.
@@ -26,7 +28,9 @@
 //!
 //! [`Capability::PeerCopy`]: crate::Capability::PeerCopy
 
-use crate::passes::{CutSite, StageAssignment, split_stages};
+use crate::handoff::HandoffError;
+use crate::multi_device::exchange::staged_route;
+use crate::passes::{CutSite, StageAssignment, StageSplit, split_stages};
 use crate::passes::{HostedGather, HostedSite, IndexSource};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -40,7 +44,7 @@ use crate::compile::compile_in_homes;
 pub use crate::multi_device::DeviceId;
 use crate::multi_device::accounting::value_bytes;
 use crate::multi_device::{
-    AccountingError, ByteCategories, DomainKey, ResidencyPlan, TopologyError,
+    AccountingError, ByteCategories, DomainKey, ResidencyPlan, Route, RouteCost, TopologyError,
 };
 use crate::passes::{GraphBudget, PoolError, PoolSite, ShardError, StageSplitError, expand_ranks};
 use crate::{CompileError, CompileOptions, Program, Refusal, ShardRule, Target, shard};
@@ -58,6 +62,7 @@ mod tests_arena;
 mod tests_hosted;
 mod traffic;
 
+pub(crate) use devices::Placement;
 pub use devices::UnsupportedPartition;
 pub use traffic::ReadTraffic;
 
@@ -284,6 +289,12 @@ pub struct Transfer {
     pub storage: BufferStorage,
     /// The bytes the transfer moves: the exported value's planned storage, not its logical size.
     pub bytes: u64,
+    /// The way the bytes travel from the producer's device to the consumer's.
+    // dead-pub: awaits POOT-1276: the coordinator admits each transfer by its route
+    pub route: Route,
+    /// What each hop of that way costs between those two devices.
+    // dead-pub: awaits POOT-1277: the driver reports what a handoff entry costs
+    pub cost: RouteCost,
 }
 
 /// How a tensor-parallel program divides the weights: rank `r` is `devices[r]` and reads each weight
@@ -569,6 +580,9 @@ pub enum StagedCompileError {
         /// The stage that lost it.
         stage: StageId,
     },
+    /// Why [`crate::handoff::compile_handoff`] refused to build a program.
+    #[error(transparent)]
+    Handoff(Box<HandoffError>),
     /// A boundary is, after planning, a view of a carried-state input the stage commits: a later
     /// stage would read the committed value, not the one the uncut graph reads.
     #[error(
@@ -588,6 +602,12 @@ pub enum StagedCompileError {
 impl From<StageSplitError> for StagedCompileError {
     fn from(error: StageSplitError) -> Self {
         Self::Split(Box::new(error))
+    }
+}
+
+impl From<HandoffError> for StagedCompileError {
+    fn from(error: HandoffError) -> Self {
+        Self::Handoff(Box::new(error))
     }
 }
 
@@ -785,9 +805,68 @@ pub fn compile_staged(
     // A pool's sync cuts add stages on the one device the program runs on.
     placement.extend_to(split.stages.len());
     devices::admit_peer_copies(&adapted, &split.boundaries, &placement, targets)?;
+    let program = compile_split(&split, &placement, targets, residency, &stage_options)?;
+
+    // One sync per pooled selection and per device-indexed gather, after the stage that computes its ids. The
+    // ids must be a value that stage exports, or the host would have nothing to read.
+    let mut sync_points = Vec::with_capacity(placed.sites.len() + gather_cuts.len());
+    for (stage, cut) in cuts.iter().enumerate() {
+        let from = StageId(stage as u32);
+        for sync in &cut.syncs {
+            let (ids, action) = match *sync {
+                cuts::CutSync::Experts(site) => {
+                    let site = placed.sites[site].0.clone();
+                    (site.ids, SyncAction::RefillExperts(site))
+                }
+                cuts::CutSync::Gather(index) => {
+                    let gather = hosted_gathers[gather_cuts[index].0].clone();
+                    let IndexSource::Device(ids) = gather.index else {
+                        unreachable!("a gather cut is a device-computed index")
+                    };
+                    (ids, SyncAction::GatherRows(gather))
+                }
+            };
+            if !program.stages[stage].2.exports().any(|e| e.id == ids) {
+                return Err(StagedCompileError::BoundaryLost {
+                    id: ids,
+                    stage: from,
+                });
+            }
+            sync_points.push(SyncPoint {
+                id: SyncId(sync_points.len() as u32),
+                after: from,
+                reads: vec![ids],
+                action,
+            });
+        }
+    }
+    Ok(StagedProgram {
+        sync_points,
+        hosted: hosted_gathers,
+        late: late_site.map(|_| StageId(0)),
+        tensor,
+        transform,
+        ..program
+    })
+}
+
+/// Step 5 over a graph already cut: compile each stage of `split` on its device of `placement`, each carried
+/// state in its home form where `residency` is planned, join the stages by links and transfers, and across
+/// devices admit each memory domain's footprint. The program has no sync point, hosted gather, late cut or
+/// shard; a caller that has one adds it.
+///
+/// Whether the target set's devices can carry the values that cross them is the caller's check: a staged
+/// handoff may go through host memory, which a stage cut of a model may not.
+pub(crate) fn compile_split(
+    split: &StageSplit,
+    placement: &Placement,
+    targets: &TargetSet,
+    residency: Option<&ResidencyPlan>,
+    options: &CompileOptions,
+) -> Result<StagedProgram, StagedCompileError> {
     let mut stages = Vec::with_capacity(split.stages.len());
     for (index, (stage, placed)) in split.stages.iter().zip(&placement.stages).enumerate() {
-        let program = compile_stage(&stage.graph, placed, residency, &stage_options)?;
+        let program = compile_stage(&stage.graph, placed, residency, options)?;
         stages.push((StageId(index as u32), placed.device, program));
     }
 
@@ -815,7 +894,8 @@ pub fn compile_staged(
                 (from, &stages[boundary.producing_stage].2),
                 (to, &stages[consumer].2),
             )?;
-            if stages[boundary.producing_stage].1 == stages[consumer].1 {
+            let (producer, reader) = (stages[boundary.producing_stage].1, stages[consumer].1);
+            if producer == reader {
                 links.push(Link {
                     id: boundary.id,
                     aval: boundary.aval.clone(),
@@ -824,6 +904,12 @@ pub fn compile_staged(
                 });
                 continue;
             }
+            let (Some(from_memory), Some(to_memory)) =
+                (targets.topology(producer), targets.topology(reader))
+            else {
+                unreachable!("a set of several devices states each topology");
+            };
+            let (route, cost) = staged_route(targets, from_memory, to_memory);
             transfers.push(Transfer {
                 id: boundary.id,
                 aval: boundary.aval.clone(),
@@ -834,6 +920,8 @@ pub fn compile_staged(
                 import: sides.import,
                 storage: sides.storage,
                 bytes: value_bytes(&sides.aval, sides.storage),
+                route,
+                cost,
             });
         }
     }
@@ -844,53 +932,20 @@ pub fn compile_staged(
         devices::check_shared_weights(&stage_graphs)?;
         let per_device = devices::device_footprints(&stages, &transfers, &links);
         let domains = devices::domain_footprints(targets, &per_device);
-        devices::admit_domains(targets, &placement, &domains, &per_device)?;
+        devices::admit_domains(targets, placement, &domains, &per_device)?;
         footprints = domains.into_iter().collect();
     }
 
-    // One sync per pooled selection and per device-indexed gather, after the stage that computes its ids. The
-    // ids must be a value that stage exports, or the host would have nothing to read.
-    let mut sync_points = Vec::with_capacity(placed.sites.len() + gather_cuts.len());
-    for (stage, cut) in cuts.iter().enumerate() {
-        let from = StageId(stage as u32);
-        for sync in &cut.syncs {
-            let (ids, action) = match *sync {
-                cuts::CutSync::Experts(site) => {
-                    let site = placed.sites[site].0.clone();
-                    (site.ids, SyncAction::RefillExperts(site))
-                }
-                cuts::CutSync::Gather(index) => {
-                    let gather = hosted_gathers[gather_cuts[index].0].clone();
-                    let IndexSource::Device(ids) = gather.index else {
-                        unreachable!("a gather cut is a device-computed index")
-                    };
-                    (ids, SyncAction::GatherRows(gather))
-                }
-            };
-            if !stages[stage].2.exports().any(|e| e.id == ids) {
-                return Err(StagedCompileError::BoundaryLost {
-                    id: ids,
-                    stage: from,
-                });
-            }
-            sync_points.push(SyncPoint {
-                id: SyncId(sync_points.len() as u32),
-                after: from,
-                reads: vec![ids],
-                action,
-            });
-        }
-    }
     Ok(StagedProgram {
         stages,
         links,
         transfers,
         footprints,
-        sync_points,
-        hosted: hosted_gathers,
-        late: late_site.map(|_| StageId(0)),
-        tensor,
-        transform,
+        sync_points: Vec::new(),
+        hosted: Vec::new(),
+        late: None,
+        tensor: None,
+        transform: NumericsProperty::Exact,
     })
 }
 

@@ -2181,7 +2181,6 @@ dependencies = [
 name = "poot-profile"
 version = "0.0.0"
 dependencies = [
- "poot-runtime-common",
  "poot-target",
 ]
 
@@ -2345,6 +2344,7 @@ dependencies = [
  "proc-macro2",
  "serde_json",
  "syn",
+ "tracing",
 ]
 
 [[package]]

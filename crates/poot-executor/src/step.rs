@@ -10,8 +10,8 @@
 use std::time::{Duration, Instant};
 
 use poot_profile::{
-    DeviceCoverage, DispatchTiming, HostTiming, MeasuredDeviceCoverage, ProfileBuild, StageTiming,
-    TimingSnapshot,
+    DeviceCoverage, DispatchTiming, HostTiming, MeasuredDeviceCoverage, ProfileBuild, ReplayTiming,
+    StageTiming, TimingSnapshot,
 };
 use poot_target::TargetId;
 
@@ -44,14 +44,14 @@ pub(crate) trait StepLifecycle: OutputSource + Sized {
     ) -> Result<(), ExecError>;
 
     /// Record the entry's stages if they are not recorded, then enqueue every one. Nothing waits for
-    /// the step to finish.
+    /// the step to finish. Returns what the replay calls cost the host.
     fn enqueue_step(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<(), ExecError>;
+    ) -> Result<ReplayTiming, ExecError>;
 
     /// The step's one completion wait, on every device it was enqueued on. Returns the host time spent
     /// waiting.
@@ -89,7 +89,7 @@ pub(crate) fn run_step<'a, E: StepLifecycle>(
 ) -> Result<StepOutputs<'a>, ExecError> {
     let started = Instant::now();
     executor.bind_step(exe, entry, inputs, late.keys())?;
-    executor.enqueue_step(exe, entry, sync, late)?;
+    let replay = executor.enqueue_step(exe, entry, sync, late)?;
     let encode = started.elapsed();
     let wait = executor.complete_step(exe, entry)?;
     let measured = executor.measure_step(exe, entry)?;
@@ -97,6 +97,7 @@ pub(crate) fn run_step<'a, E: StepLifecycle>(
         encode,
         wait,
         wall: started.elapsed(),
+        replay,
     };
     executor.record_step(exe, entry, host, &measured)?;
     Ok(StepOutputs::new(executor, exe, entry, measured.time))

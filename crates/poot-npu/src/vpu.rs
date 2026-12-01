@@ -859,6 +859,11 @@ impl Device for VpuDevice {
         ran
     }
 
+    /// The queue wait of each execution: what a replay costs the host is the submission and the range checks.
+    fn blocked_time(&self) -> Option<Duration> {
+        Some(self.context.blocked_time())
+    }
+
     fn write_with(
         &mut self,
         dst: &VpuBuffer,

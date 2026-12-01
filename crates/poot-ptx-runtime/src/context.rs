@@ -184,6 +184,11 @@ impl PtxContext {
         Ok(ctx)
     }
 
+    /// Whether replays of this context are bracketed by device events: it was opened with device timing.
+    pub fn measures_device_time(&self) -> bool {
+        self.device_timing
+    }
+
     /// A context on GPU `ordinal`. Several contexts, on several devices, may live on one host thread: each
     /// call into a context makes its own primary context current first, so none relies on the
     /// constructing thread's current-context state.

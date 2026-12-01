@@ -18,6 +18,15 @@ impl<D: Device> Engine<D> {
         exe: ExecutableId,
         part: &EntryPart<'_>,
     ) -> Result<EntryId, ExecError> {
+        // Kernel compiles, weight uploads and allocation of one entry. The entry has no id until it
+        // is held, so a refused load closes the span without one.
+        let span = tracing::debug_span!(
+            "engine.compile",
+            device = self.id.0,
+            ?exe,
+            entry = tracing::field::Empty,
+        )
+        .entered();
         self.execution.check_not_poisoned()?;
         let loaded = self.executables.get_mut(exe)?;
         // ADR-0103 amendment, boundary 2: no page of a changed (possibly truncated) checkpoint file is
@@ -55,7 +64,9 @@ impl<D: Device> Engine<D> {
             }
         };
         self.residency.record_uploaded();
-        Ok(loaded.entries.insert(entry))
+        let id = loaded.entries.insert(entry);
+        span.record("entry", id.raw());
+        Ok(id)
     }
 
     /// Whether a step of `entry` takes an input for `key`: one of its slots, or the step input a hosted
@@ -172,7 +183,7 @@ impl<D: Device> Engine<D> {
         exe: ExecutableId,
         entry: EntryId,
         stage_idx: usize,
-    ) -> Result<(), ExecError> {
+    ) -> Result<poot_profile::ReplayTiming, ExecError> {
         self.execution
             .replay_stage(&mut self.executables, exe, entry, stage_idx)
     }

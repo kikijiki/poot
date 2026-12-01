@@ -35,6 +35,7 @@ mod environment;
 mod handle;
 mod kernel;
 mod refusal;
+mod source_hash;
 mod spirv_postprocess;
 mod structurize;
 #[cfg(any(test, feature = "test-support"))]
@@ -44,8 +45,8 @@ use std::path::Path;
 use std::process::Command;
 
 pub use cache::{
-    ArtifactTooLarge, CODEGEN_SRC_HASH, CacheEnv, CachedArtifact, KernelCache, KernelId, KernelKey,
-    WorkDir, epoch as kernel_cache_epoch,
+    ArtifactTooLarge, CacheEnv, CachedArtifact, KernelCache, KernelId, KernelKey, WorkDir,
+    epoch as kernel_cache_epoch,
 };
 pub use emit::{AIE_CORE_PROLOGUE, emit_llvm_ir};
 pub use handle::{
@@ -55,6 +56,7 @@ pub use handle::{
 pub use kernel::{ArgSchema, CompiledKernel, KernelArgError, KernelCode, check_element_schema};
 use poot_target::AmdArch;
 pub use refusal::{AieCoreGap, EmitRefusal, PlaceAccess, StructurizeError};
+pub use source_hash::codegen_source_hash;
 pub use spirv_postprocess::NoContractionError;
 
 /// A codegen backend target.

@@ -6,7 +6,7 @@ use crate::error::ExecError;
 use crate::step::{StepLifecycle, StepMeasurement};
 use crate::{EntryId, ExecutableId, HostSync, LateInputs, StepInputs};
 use poot_graph_ir::SlotKey;
-use poot_profile::HostTiming;
+use poot_profile::{HostTiming, ReplayTiming};
 
 impl<D: Device> StepLifecycle for Engine<D> {
     fn bind_step(
@@ -32,7 +32,7 @@ impl<D: Device> StepLifecycle for Engine<D> {
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
         self.execution.enqueue(
             &mut self.executables,
             self.kernels.loaded(),

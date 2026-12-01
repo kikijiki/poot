@@ -19,7 +19,10 @@ use std::time::{Duration, SystemTime};
 
 use poot_kernel_ir::Body;
 
-use crate::{CodegenError, CodegenTarget, CompiledArtifact, Toolchain, capability, compile};
+use crate::{
+    CodegenError, CodegenTarget, CompiledArtifact, Toolchain, capability, codegen_source_hash,
+    compile,
+};
 use poot_target::Backend;
 
 /// The 128-bit content identity of one compiled kernel: a blake3 hash over the target (its whole `Debug`
@@ -73,13 +76,6 @@ impl std::fmt::Debug for KernelId {
     }
 }
 
-/// The `poot-codegen` source-tree hash, computed at build time by `build.rs` from `src/**/*.rs` and
-/// exported as `POOT_CODEGEN_SRC_HASH`. Folding it into the epoch makes an emitter change (e.g. to
-/// `src/emit.rs`) invalidate the cache; the `Body`+arch half of the key cannot see such a change.
-/// The 16-hex-digit hash of `poot-codegen`'s own source, folded into every cache epoch, and into the identity of
-/// every artifact an external compiler builds from this crate's output (the NPU's core objects).
-pub const CODEGEN_SRC_HASH: &str = env!("POOT_CODEGEN_SRC_HASH");
-
 /// Resolve which compiler binary [`compile`] would invoke for `target`, without running it. `"unset"` when the
 /// target's toolchain is not configured: `compile` fails for it, so the epoch only needs a stable value.
 fn resolve_tool(target: CodegenTarget, toolchain: &Toolchain) -> String {
@@ -125,14 +121,15 @@ fn epoch_canonical(target: CodegenTarget, toolchain: &Toolchain) -> String {
     let flags = target.llc_args().join(" ");
     format!(
         "poot-kernel-cache-v1\ncodegen_src={}\ntool={tool}\ntool_version={tool_version}\ndevice_libs={device_libs}\nflags={flags}",
-        CODEGEN_SRC_HASH
+        codegen_source_hash()
     )
 }
 
 /// The toolchain/codegen epoch for `target`: a 16-hex-digit fingerprint of the compiler binary and
 /// version, linked device libs, codegen flags, and `poot-codegen`'s own source. Artifacts from a
 /// different epoch are never consulted (see `kernel_cache_root`). The tools are the process environment's
-/// ([`Toolchain::from_env`]).
+/// ([`Toolchain::from_env`]). The epoch does not cover code of other crates that emission runs (see
+/// `source_hash.rs`), nor, for a plain `llc`, the LLVM version.
 pub fn epoch(target: CodegenTarget) -> String {
     epoch_with(target, &Toolchain::from_env())
 }
@@ -1123,23 +1120,6 @@ mod tests {
         assert_ne!(
             epoch_1151, epoch_1100,
             "a codegen-flag change (here, -mcpu) must change the epoch"
-        );
-    }
-
-    #[test]
-    fn codegen_src_hash_is_present_and_nonempty() {
-        assert!(
-            !CODEGEN_SRC_HASH.is_empty(),
-            "build.rs must always export a non-empty POOT_CODEGEN_SRC_HASH"
-        );
-        assert_eq!(
-            CODEGEN_SRC_HASH.len(),
-            16,
-            "expected a 16-hex-digit fnv1a fingerprint, got {CODEGEN_SRC_HASH:?}"
-        );
-        assert!(
-            u64::from_str_radix(CODEGEN_SRC_HASH, 16).is_ok(),
-            "POOT_CODEGEN_SRC_HASH must be valid hex: {CODEGEN_SRC_HASH:?}"
         );
     }
 

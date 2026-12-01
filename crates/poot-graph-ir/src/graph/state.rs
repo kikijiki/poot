@@ -81,6 +81,9 @@ pub struct StatePolicy {
     /// reuses the value's row without clearing it: clearing is work proportional to the capacity
     /// where the sequence needs only its own positions.
     pub stale_hidden: bool,
+    /// Whether only the host writes the value, never a program. Where two devices each hold a copy, the host
+    /// writes both, so no program ever moves the value from one to the other.
+    pub host_written: bool,
 }
 
 impl StateRole {
@@ -92,36 +95,42 @@ impl StateRole {
                 rollback: false,
                 handoff: false,
                 stale_hidden: true,
+                host_written: false,
             },
             StateRole::Positional { .. } | StateRole::Blocked { .. } => StatePolicy {
                 rows: StateRows::StepRows,
                 rollback: false,
                 handoff: false,
                 stale_hidden: true,
+                host_written: false,
             },
             StateRole::Recurrent => StatePolicy {
                 rows: StateRows::PoolSeqs,
                 rollback: true,
                 handoff: false,
                 stale_hidden: false,
+                host_written: false,
             },
             StateRole::Handoff => StatePolicy {
                 rows: StateRows::PoolSeqs,
                 rollback: false,
                 handoff: true,
                 stale_hidden: false,
+                host_written: false,
             },
             StateRole::Sampler => StatePolicy {
                 rows: StateRows::PoolSeqs,
                 rollback: false,
                 handoff: false,
                 stale_hidden: false,
+                host_written: false,
             },
             StateRole::BlockTable => StatePolicy {
                 rows: StateRows::PoolSeqs,
                 rollback: false,
                 handoff: false,
                 stale_hidden: true,
+                host_written: true,
             },
         }
     }

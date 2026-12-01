@@ -75,14 +75,16 @@ pub enum RocmError {
         /// The dispatches not proven complete.
         in_flight: Box<crate::InFlightReport>,
     },
-    /// A dispatch whose grid or workgroup size no well-formed AQL packet can carry, refused before any
-    /// ring slot was reserved.
-    #[error("{op} refused dispatch {dispatch} (grid {grid:?}, workgroup {block:?}): {violation}")]
+    /// A dispatch whose grid or workgroup size no well-formed AQL packet can carry, refused while it was
+    /// prepared, before any packet was encoded.
+    #[error(
+        "{op} refused a dispatch of `{kernel}` (grid {grid:?}, workgroup {block:?}): {violation}"
+    )]
     InvalidDispatchGeometry {
         /// The runtime entry point that refused.
         op: &'static str,
-        /// Index of the offending dispatch within the submitted list.
-        dispatch: usize,
+        /// The kernel of the offending dispatch.
+        kernel: String,
         /// Requested grid size in work-items per dimension.
         grid: (u32, u32, u32),
         /// Requested workgroup size per dimension.

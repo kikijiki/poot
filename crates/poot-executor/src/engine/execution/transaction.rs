@@ -133,6 +133,13 @@ impl<D: Device> Execution<D> {
         stage_idx: usize,
         seams: &mut dyn StageSeams<D>,
     ) -> Result<D::Recording, ExecError> {
+        let _span = tracing::debug_span!(
+            "engine.record",
+            ?exe,
+            entry = entry.raw(),
+            stage = stage_idx,
+        )
+        .entered();
         self.check_not_poisoned()?;
         let label = self.device.backend_name();
         let error = device_error(label);

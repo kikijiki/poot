@@ -43,7 +43,7 @@ use poot_graph_plan::{
     multi_device::topology::DeviceId, staged::StageId, staged::StagedProgram, staged::TargetSet,
     staged::TensorParallel, staged::TransferId,
 };
-use poot_profile::{HostTiming, StageTiming};
+use poot_profile::{HostTiming, ReplayTiming, StageTiming};
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
@@ -55,9 +55,9 @@ use crate::error::{BindError, ChainError, DeviceLoadError, ExecError};
 use crate::handle::Table;
 use crate::step::{StepLifecycle, StepMeasurement, StepTimer, coverage_of, run_step};
 use crate::{
-    ChainFeed, ChainOutputs, ChainStep, DeviceMemory, EntryId, ExecutableId, Executor,
-    ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StageStats, StateScope, StepInputs,
-    StepOutputs, TimingOptions,
+    ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
+    ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StageStats,
+    StateScope, StepInputs, StepOutputs, TimingOptions,
 };
 
 pub use group::{DeviceGroup, GroupSupport};
@@ -114,6 +114,9 @@ pub enum CoordinatorError {
         /// The device that cannot report its free memory.
         device: DeviceId,
     },
+    /// The coordinator was asked to retain detail over a device that measures no device time.
+    #[error(transparent)]
+    DeviceTimingUnmeasured(#[from] DeviceTimingUnmeasured),
 }
 
 impl From<CoordinatorError> for ExecError {
@@ -262,13 +265,17 @@ impl<D: Device + Collectives> Coordinator<D> {
     }
 
     /// [`Self::new`] retaining the step timing `timing` asks for ([`Engine::with_timing`] on one
-    /// device). Whether a device measures its own time is a property of how it was opened.
+    /// device): detail needs every device to measure its own time
+    /// ([`CoordinatorError::DeviceTimingUnmeasured`]).
     pub fn with_timing(
         devices: Vec<(DeviceId, D)>,
         timing: TimingOptions,
     ) -> Result<Self, CoordinatorError> {
         if devices.is_empty() {
             return Err(CoordinatorError::NoDevices);
+        }
+        for (_, device) in &devices {
+            timing.admit(device)?;
         }
         TargetSet::new(
             devices
@@ -1066,13 +1073,13 @@ impl<D: Device + Collectives> Coordinator<D> {
         }
     }
 
-    /// Submit every stage's recording, producer first.
+    /// Submit every stage's recording, producer first, and return what the replay calls cost the host.
     fn submit(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
         ranks: &[usize],
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
         let Self {
             executables,
             engines,
@@ -1096,6 +1103,7 @@ impl<D: Device + Collectives> Coordinator<D> {
                 .between_replays(per_rank_exe[rank], |device| device.record_event(&hop.ready))?;
             counters[rank].event_records += 1;
         }
+        let mut replayed = ReplayTiming::default();
         for (global, placed) in entry_data.stages.iter().enumerate() {
             let rank = placed.rank;
             let exe = per_rank_exe[rank];
@@ -1119,7 +1127,7 @@ impl<D: Device + Collectives> Coordinator<D> {
                 engines[rank].between_replays(exe, |device| device.wait_event(event))?;
                 counters[rank].event_waits += 1;
             }
-            engines[rank].replay_stage(exe, local(rank), placed.local)?;
+            replayed.accumulate(engines[rank].replay_stage(exe, local(rank), placed.local)?);
             for hop in entry_data
                 .hops
                 .iter()
@@ -1140,7 +1148,7 @@ impl<D: Device + Collectives> Coordinator<D> {
             engines[rank].count_replay(per_rank_exe[rank], local(rank))?;
         }
         entry_data.replays += 1;
-        Ok(())
+        Ok(replayed)
     }
 }
 
@@ -1201,13 +1209,14 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
         entry: EntryId,
         _sync: &mut dyn HostSync,
         _late: &mut dyn LateInputs,
-    ) -> Result<(), ExecError> {
+    ) -> Result<ReplayTiming, ExecError> {
         if !self.entry(exe, entry)?.recorded {
             self.record(exe, entry)?;
         }
         let ranks = self.participants(exe, entry)?;
-        let Err(error) = self.submit(exe, entry, &ranks) else {
-            return Ok(());
+        let error = match self.submit(exe, entry, &ranks) {
+            Ok(replayed) => return Ok(replayed),
+            Err(error) => error,
         };
         self.require_reset_everywhere(exe, &ranks);
         // The stages already submitted may still be copying into a peer's buffers: no caller may

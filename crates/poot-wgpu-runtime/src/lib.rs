@@ -182,11 +182,8 @@ pub struct WgpuContext {
     /// now keeps (`Engine::stats().memory` reads this through [`WgpuContext::memory`] /
     /// [`WgpuBuffer`]'s own guard, not an engine-side tally).
     pub(crate) memory: poot_runtime_common::MemoryCounters,
-    /// Card 552: typed, purpose-tagged native call/transfer counters (the cross-backend telemetry
-    /// contract, `poot_runtime_common::telemetry`), read through [`WgpuContext::execution_counters`].
-    /// Independent of `pipeline_builds`/`submits`/etc above, which stay as this backend's own
-    /// diagnostic gauges; this is the shape 548/549 match for their own backends.
-    pub(crate) exec_counters: RefCell<poot_runtime_common::ExecutionCounters>,
+    /// The time spent inside the context's waits for the device ([`WgpuContext::blocked_time`]).
+    blocked: Cell<std::time::Duration>,
     /// Card 531c: `submit_cached` makes no
     /// per-dispatch sync, so an asserting dispatch's error word is staged here instead of read back
     /// immediately. `WgpuContext::stage_pending_faults` drains this and copies every entry into a small

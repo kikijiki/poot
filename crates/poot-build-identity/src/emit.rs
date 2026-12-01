@@ -9,13 +9,26 @@
 //! binary. With neither source the build fails: a binary with no known origin must not be benchmarked.
 //! A sha must be 40 lowercase hex digits, optionally followed by `-dirty` (the harness enforces the same in
 //! `result_contract.py`).
-//! `harness/tests/test_build_sha.py` compiles this crate and runs [`emit`] against temporary checkouts.
+//!
+//! Cargo reruns a build script for the inputs it declares, and judges a watched file by its time alone. Both the
+//! watched paths and the sha belong to one checkout, so the checkout is an input too: `POOT_CHECKOUT_ROOT`, which
+//! the repository's `.cargo/config.toml` sets to the checkout cargo runs in. Without it, several checkouts that
+//! share a target directory got the identity of whichever built first (POOT-1686). [`emit`] fails when the variable
+//! does not name the checkout it builds. It can only do so when cargo runs it: cargo started inside checkout A to
+//! build checkout B (`--manifest-path`) reads A's config, and where A's build-script record is already in the target
+//! directory the value is unchanged. Run cargo from inside the checkout being built.
+//!
+//! `harness/tests/test_build_sha.py` compiles this crate and runs [`emit`] against temporary checkouts, and
+//! `scripts/check-cargo-freshness.sh` builds two checkouts into one target directory through cargo.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The root of the checkout cargo runs in (`[env]` of the repository's `.cargo/config.toml`).
+const CHECKOUT_ROOT_VAR: &str = "POOT_CHECKOUT_ROOT";
+
 /// Paths whose contents decide the binary. Also the paths cargo watches, so the `-dirty` suffix is
-/// recomputed exactly when one of them changes.
+/// recomputed when one of them changes.
 const BUILD_INPUTS: [&str; 4] = ["crates", "benchmarks/runners", "Cargo.toml", "Cargo.lock"];
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -30,6 +43,39 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Refuses a build whose [`CHECKOUT_ROOT_VAR`] does not name the checkout being built: the git toplevel, or for
+/// a source export a directory above the package. Cargo reruns this script for another checkout because that value
+/// differs, so a build where it does not follow the checkout could keep another one's identity.
+fn require_checkout_root(
+    declared: Option<&Path>,
+    manifest_dir: &Path,
+    toplevel: Option<&Path>,
+) -> Result<(), String> {
+    let canonical = |path: &Path| {
+        path.canonicalize()
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))
+    };
+    let remedy =
+        "run cargo from inside the checkout being built, so that its .cargo/config.toml applies";
+    let Some(declared) = declared else {
+        return Err(format!("{CHECKOUT_ROOT_VAR} is not set; {remedy}"));
+    };
+    let root = canonical(declared)?;
+    let own = match toplevel {
+        Some(toplevel) => root == canonical(toplevel)?,
+        None => canonical(manifest_dir)?.starts_with(&root),
+    };
+    if own {
+        Ok(())
+    } else {
+        Err(format!(
+            "{CHECKOUT_ROOT_VAR}={} is not the checkout of {}; {remedy}",
+            declared.display(),
+            manifest_dir.display()
+        ))
+    }
+}
+
 /// The checkout's state: its HEAD and whether a build input differs from it.
 struct Checkout {
     head: String,
@@ -39,13 +85,19 @@ struct Checkout {
 /// Run in a binary's `build.rs`: resolve the identity of the build and export it as the compile-time
 /// environment `build_identity!` reads.
 pub fn emit() {
+    println!("cargo:rerun-if-env-changed={CHECKOUT_ROOT_VAR}");
     println!("cargo:rerun-if-env-changed=POOT_BUILD_SHA");
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    let declared_root = std::env::var_os(CHECKOUT_ROOT_VAR).map(PathBuf::from);
+    let toplevel = toplevel(&manifest_dir);
+    require_checkout_root(declared_root.as_deref(), &manifest_dir, toplevel.as_deref())
+        .unwrap_or_else(|reason| panic!("cannot determine the build sha: {reason}"));
     let exported = std::env::var("POOT_BUILD_SHA")
         .ok()
         .filter(|sha| !sha.trim().is_empty());
 
-    let sha = resolve_sha(checkout(&manifest_dir), exported.as_deref())
+    let state = toplevel.as_deref().map(checkout);
+    let sha = resolve_sha(state, exported.as_deref())
         .unwrap_or_else(|reason| panic!("cannot determine the build sha: {reason}"));
     println!("cargo:rustc-env=POOT_BUILD_SHA={sha}");
 
@@ -125,18 +177,24 @@ fn resolve_sha(checkout: Option<Checkout>, exported: Option<&str>) -> Result<Str
     }
 }
 
-fn checkout(manifest_dir: &Path) -> Option<Checkout> {
-    let head = git(manifest_dir, &["rev-parse", "HEAD"])?;
-    let root = PathBuf::from(
+/// The root of the git checkout holding `manifest_dir`, or `None` outside one (a source export).
+fn toplevel(manifest_dir: &Path) -> Option<PathBuf> {
+    git(manifest_dir, &["rev-parse", "HEAD"])?;
+    Some(PathBuf::from(
         git(manifest_dir, &["rev-parse", "--show-toplevel"])
             .expect("git cannot name the toplevel of a git checkout"),
-    );
+    ))
+}
+
+/// The state of the checkout at `root`, watching every file it is read from.
+fn checkout(root: &Path) -> Checkout {
+    let head = git(root, &["rev-parse", "HEAD"]).expect("git cannot name HEAD in a git checkout");
 
     // HEAD moves by checkout (the HEAD file) or by commit (the branch ref it names).
     let mut moving = vec!["HEAD".to_string()];
-    moving.extend(git(&root, &["symbolic-ref", "-q", "HEAD"]));
+    moving.extend(git(root, &["symbolic-ref", "-q", "HEAD"]));
     for name in moving {
-        if let Some(file) = git(&root, &["rev-parse", "--git-path", &name]) {
+        if let Some(file) = git(root, &["rev-parse", "--git-path", &name]) {
             println!("cargo:rerun-if-changed={}", root.join(file).display());
         }
     }
@@ -146,9 +204,9 @@ fn checkout(manifest_dir: &Path) -> Option<Checkout> {
 
     let mut status = vec!["status", "--porcelain", "--untracked-files=no", "--"];
     status.extend(BUILD_INPUTS);
-    // Past this point it is a checkout: failing to read its state is an error, never a fall back to the variable.
-    let dirty = !git(&root, &status)
+    // It is a checkout: failing to read its state is an error, never a fall back to the variable.
+    let dirty = !git(root, &status)
         .expect("git status failed in a git checkout")
         .is_empty();
-    Some(Checkout { head, dirty })
+    Checkout { head, dirty }
 }

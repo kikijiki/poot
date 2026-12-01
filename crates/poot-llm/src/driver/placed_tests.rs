@@ -699,6 +699,10 @@ impl Device for Interp {
             .on_host_of(poot_target::Queried::Known(1 << 40))
     }
 
+    fn measures_device_time(&self) -> bool {
+        self.timed
+    }
+
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
         poot_executor::CopyMechanism::Native
     }

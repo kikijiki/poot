@@ -4,8 +4,7 @@
 
 use std::time::Duration;
 
-use poot_profile::{DeviceCoverage, HostTiming, MeasuredDeviceCoverage, TimingSnapshot};
-use poot_runtime_common::Coverage;
+use poot_profile::{Coverage, DeviceCoverage, HostTiming, MeasuredDeviceCoverage, TimingSnapshot};
 
 use super::recording_engine::{JobSpec, RecordingEngine};
 use super::*;
@@ -16,6 +15,7 @@ fn host(wall_ms: u64) -> HostTiming {
         encode: Duration::from_millis(1),
         wait: Duration::from_millis(2),
         wall: Duration::from_millis(wall_ms),
+        replay: Default::default(),
     }
 }
 
@@ -67,7 +67,7 @@ fn served_timing(timing: Option<TimingSnapshot>, telemetry: TelemetryConfig) -> 
     tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
     drop(tx);
     assert!(matches!(
-        run_engine(&mut engine, &rx, &metrics),
+        run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting()),
         Exit::Shutdown
     ));
     assert!(matches!(
@@ -165,6 +165,101 @@ fn sampled_detail_is_reported_as_sampled() {
             total: 6
         }
     );
+}
+
+/// An encode step is a step: it publishes the executor's timing, so a server that only encodes does not
+/// export zero steps for as long as it runs (POOT-1259).
+///
+/// Mutation: drop the `stepped` call of the loop's encode path; the published step count stays 0.
+#[test]
+fn an_encode_step_publishes_the_executor_timing() {
+    let mut engine = RecordingEngine::new(1);
+    engine.timing = Some(snapshot(0, 6, DeviceCoverage::Unknown));
+    let metrics = test_metrics("encode-timing");
+    let (tx, rx) = mpsc::channel();
+    let (reply, answer) = mpsc::channel();
+    tx.send(EngineMsg::Encode(crate::types::EncodeJob {
+        rows: vec![crate::types::EncodeRow {
+            ids: vec![1, 2],
+            types: Vec::new(),
+        }],
+        reply,
+        cancel: Default::default(),
+    }))
+    .unwrap();
+    drop(tx);
+    let exit = run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
+    assert!(matches!(exit, Exit::Shutdown), "{exit:?}");
+    assert!(
+        answer
+            .recv()
+            .expect("the encode caller is answered")
+            .is_ok()
+    );
+    assert_eq!(metrics.timing.export().steps, 6);
+}
+
+/// `poot_cpu_percent` is the host's CPU use since the previous scrape, so one scrape may read 0 and the
+/// one-request rows let it. A second scrape after a busy interval reads what was used (POOT-1259).
+///
+/// Mutation: export a constant 0 for it; the second scrape reads 0.
+#[test]
+fn a_second_scrape_reads_the_cpu_used_since_the_first() {
+    let metrics = test_metrics("cpu");
+    let cpu = || super::exposition::series(&metrics.prometheus())["poot_cpu_percent"];
+    cpu();
+    let busy = std::time::Instant::now();
+    while busy.elapsed() < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL * 2 {
+        std::hint::spin_loop();
+    }
+    let used = cpu();
+    assert!(used > 0.0, "a busy interval read {used} percent");
+}
+
+/// A span the filter enables logs a line with its duration when it closes, which is what the website
+/// says `RUST_LOG` buys; at the default level no `debug` span logs (POOT-1259).
+///
+/// Mutation: drop `with_span_events(FmtSpan::CLOSE)` from `log_subscriber`; no line is logged.
+#[test]
+fn an_enabled_span_logs_its_duration_when_it_closes() {
+    let logged = |filter: &str| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let writer = {
+            let log = Arc::clone(&log);
+            move || SharedLog(Arc::clone(&log))
+        };
+        let subscriber = crate::startup::log_subscriber(
+            tracing_subscriber::EnvFilter::new(filter),
+            false,
+            writer,
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = tracing::debug_span!("driver.step", rows = 3).entered();
+        });
+        String::from_utf8(log.lock().unwrap().clone()).expect("the log is text")
+    };
+    let enabled = logged("debug");
+    assert!(
+        enabled.contains("driver.step{rows=3}")
+            && enabled.contains("close")
+            && enabled.contains("time.busy="),
+        "{enabled:?}"
+    );
+    assert_eq!(logged("info"), "", "the default level logs no debug span");
+}
+
+/// A log writer a row reads back.
+struct SharedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// An engine with no executor publishes nothing: the export stays the empty one.

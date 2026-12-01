@@ -52,6 +52,7 @@ mod ffi;
 mod publication;
 
 mod aql;
+mod block;
 mod buffer;
 mod context;
 mod discovery;
@@ -65,10 +66,11 @@ mod transfer;
 mod upload;
 
 pub use aql::{DispatchAxis, DispatchGeometryViolation};
+pub use block::{PacketBlock, PreparedDispatch};
 pub use buffer::RocmBuffer;
 pub use context::{DispatchSpan, RocmContext, RocmContextOptions, UploadStrategy};
 pub use error::{DeviceFault, HsaStatus, MissingAgentResource, QueueViolation, RocmError};
-pub use hsaco::{BatchedDispatch, BoundKernarg, HsacoModule, KernargSlot, KernelHandle};
+pub use hsaco::{BoundKernarg, HsacoModule, KernargSlot, KernelHandle};
 pub use in_flight::{ChangedKernarg, FaultPageBinding, InFlightReport};
 
 #[cfg(test)]

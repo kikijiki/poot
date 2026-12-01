@@ -1,3 +1,4 @@
+use crate::PacketBlock;
 use crate::bindings::{
     HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED, HSA_AMD_MEMORY_POOL_LOCATION_CPU,
     hsa_agent_t, hsa_amd_memory_pool_t, hsa_queue_t,
@@ -163,7 +164,7 @@ pub struct RocmContext {
     pub(crate) limits: crate::discovery::AgentLimits,
     /// Work a timed-out wait left in flight, and the poison flag that follows it.
     pub(crate) timeouts: TimeoutLeaks,
-    /// Replays enqueued and not yet completed, oldest first ([`RocmContext::enqueue_graph_batched`]);
+    /// Replays enqueued and not yet completed, oldest first ([`RocmContext::enqueue_block`]);
     /// [`RocmContext::synchronize`] completes them.
     pub(crate) pending: Mutex<Vec<PendingSubmission>>,
     /// The pinned staging ring coarse-pool writes go through ([`RocmContext::ring_write`]); drained ahead
@@ -173,6 +174,11 @@ pub struct RocmContext {
     /// How many times the host waited on an enqueued batch's completion signal
     /// ([`RocmContext::batch_waits`]).
     pub(crate) batch_waits: Arc<std::sync::atomic::AtomicU64>,
+    /// How many dispatches were checked ([`RocmContext::dispatch_checks`]).
+    pub(crate) dispatch_checks: std::sync::atomic::AtomicU64,
+    /// Nanoseconds the host has spent in the context's waits on signals and on queue space
+    /// ([`RocmContext::blocked_time`]).
+    pub(crate) blocked_nanos: std::sync::atomic::AtomicU64,
     /// The bounded-wait ceiling every `wait_completion_bounded`/`synchronize`/queue-space wait reads
     /// (Card 548): typed construction-time configuration, never an environment read in
     /// library code (`poot/AGENTS.md`). Set once, from [`RocmContextOptions`], at construction.
@@ -439,11 +445,9 @@ impl DevicePoison {
 #[derive(Default)]
 pub(crate) struct Held {
     pub(crate) staging: Option<StagingBuffer>,
-    /// The kernels of an enqueued batch: its packets run their code objects until the batch completes.
-    pub(crate) kernels: Vec<KernelHandle>,
-    /// The bound kernargs of an enqueued batch: its packets read them, and the data buffers they
-    /// address, until the batch completes.
-    pub(crate) kernargs: Vec<BoundKernarg>,
+    /// The block of an enqueued batch: until the batch completes, its packets run its kernels' code
+    /// objects and read its kernargs and the data buffers they address.
+    pub(crate) block: Option<PacketBlock>,
     /// The completion signals of an enqueued batch's non-final packets, present only on a context
     /// built with [`RocmContextOptions::device_timing`]; the batch's own signal belongs to its final
     /// packet. Handles, not owners: destroyed only after proven completion, leaked with the rest of an
@@ -465,8 +469,7 @@ impl std::fmt::Debug for Held {
                 "staging_bytes",
                 &self.staging.as_ref().map(StagingBuffer::len),
             )
-            .field("kernels", &self.kernels.len())
-            .field("kernargs", &self.kernargs.len())
+            .field("dispatches", &self.block.as_ref().map(PacketBlock::len))
             .field("dispatch_signals", &self.dispatch_signals.len())
             .finish()
     }
@@ -565,8 +568,7 @@ impl TimeoutLeaks {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for submission in abandoned.iter() {
-            let held = &submission.held;
-            for (kernel, bound) in held.kernels.iter().zip(&held.kernargs) {
+            for (kernel, bound) in submission.held.block.iter().flat_map(PacketBlock::held) {
                 visit(kernel, bound);
             }
         }

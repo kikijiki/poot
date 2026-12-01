@@ -1,0 +1,971 @@
+//! POOT-1254, POOT-1691: whether a replay call ever waits for the device, on a queue of replays deep enough to
+//! fill a driver's launch queue. A device whose `Device::blocked_time` is a constant zero claims it never does.
+//! A device lane measures its own device with [`measure_deep_launch_queue`] and judges the figures with
+//! [`DeepQueueTiming::check`]. The tests of this module run the same measurement and the same rule on drivers
+//! of known behaviour on a virtual clock, so what the rule refuses is shown with no GPU.
+//!
+//! One launch must take the device far longer than the host takes to submit it: a call that waits for a launch
+//! is then much slower than one that does not. The cost of a call that waits for nothing is the median call of
+//! a short queue, too short to fill anything.
+//!
+//! The rule is on host times, so a slow call does not show what slowed it. Every queue over a bound is refused.
+//! When one or two slow calls that stand out from all the others account for that, the refusal is inconclusive
+//! and names no cause ([`QueueRefusal::FewSlowCalls`]).
+//!
+//! What the rule cannot see: a few blocking calls, once about 3000 launches are pending, which is the depth the
+//! rule claims. With a launch that runs ten times as long as it takes to submit, a queue that blocks its last
+//! 58 calls still passes (28 at twenty times, 14 at forty, 7 at a hundred), and waits for whole batches of
+//! launches pass no more blocked calls than that. A single blocked call is limited only by the bound on the
+//! calls' total: at ten times, one that waits for 600 launches passes (30 ms on the virtual queue, with about
+//! 3100 launches pending), and at forty times one that waits for 200. A single slow call is not judged by
+//! itself, because the host can stall any one call. The printed slowest calls and first call over half a launch
+//! are for whoever reads the run to explain.
+//!
+//! "Ten times" is the launch's run over its submission. The guard measures a launch run alone, which also holds
+//! a synchronize, so the true ratio can be lower: with a synchronize of 40 us, a submission of 5 us and a
+//! launch five times that, a queue that blocks its last 128 calls passes. In a run's figures, the queue's total
+//! over 4096 is the better estimate of one launch's time on the device.
+
+use std::fmt;
+use std::ops::Range;
+use std::time::Duration;
+
+/// Replays queued without a synchronize: past the depth at which a driver's launch queue could fill.
+const DEEP_REPLAYS: u32 = 4096;
+/// Replays of the short queue.
+const SHORT_REPLAYS: u32 = 16;
+/// Consecutive calls of the deep queue judged together, so a launch that starts to block late cannot hide
+/// behind the many quick calls before it.
+const STRETCH_CALLS: u32 = 256;
+/// One launch run alone must take at least this many median short-queue calls.
+const ALONE_OVER_SUBMIT: u32 = 10;
+/// Calls may take this many median short-queue calls each, on average. A single call over it is a slow call.
+const PACED_OVER_SUBMIT: u32 = 3;
+/// The most slow calls whose time says nothing about what slowed them.
+const FEW_CALLS: usize = 2;
+/// A slow call stands out when it takes more than this many times as long as every slow call beside it.
+const STAND_OUT: u32 = 2;
+/// How many of the slowest calls the figures list.
+const LISTED_CALLS: usize = 8;
+/// The queue must end at least this many times later than the last call returned. About three quarters of the
+/// replays were then still pending at that return.
+const END_OVER_LAUNCHED: u32 = 4;
+
+/// What the measurement drives: one recorded launch on one device, and the clock it is timed on.
+pub trait ReplayQueue {
+    /// The device's error.
+    type Error;
+    /// Open a step.
+    fn begin_step(&mut self) -> Result<(), Self::Error>;
+    /// Replay the recorded launch, without waiting for it.
+    fn replay(&mut self) -> Result<(), Self::Error>;
+    /// Wait for every replay so far.
+    fn synchronize(&mut self) -> Result<(), Self::Error>;
+    /// Host time since a fixed origin.
+    fn now(&self) -> Duration;
+}
+
+/// The host times of one deep-queue measurement. Its `Display` is the figures a run's receipt quotes.
+#[derive(Debug)]
+pub struct DeepQueueTiming {
+    /// One launch run alone: from its call to the end of the synchronize after it.
+    alone: Duration,
+    /// The median call of the short queue.
+    submit: Duration,
+    /// Each call of the deep queue.
+    calls: Vec<Duration>,
+    /// From before the first deep call to the return of the last.
+    launched: Duration,
+    /// From the same start to the end of the synchronize.
+    total: Duration,
+}
+
+/// The wall time of one replay call.
+fn timed_call<Q: ReplayQueue>(queue: &mut Q) -> Result<Duration, Q::Error> {
+    let started = queue.now();
+    queue.replay()?;
+    Ok(queue.now() - started)
+}
+
+/// Replay once to warm up, once alone, a short queue, then 4096 times with no synchronize between the calls.
+pub fn measure_deep_launch_queue<Q: ReplayQueue>(
+    queue: &mut Q,
+) -> Result<DeepQueueTiming, Q::Error> {
+    queue.begin_step()?;
+    queue.replay()?;
+    queue.synchronize()?;
+
+    let started = queue.now();
+    queue.replay()?;
+    queue.synchronize()?;
+    let alone = queue.now() - started;
+
+    let mut short = Vec::new();
+    for _ in 0..SHORT_REPLAYS {
+        short.push(timed_call(queue)?);
+    }
+    queue.synchronize()?;
+    short.sort();
+    let submit = short[short.len() / 2];
+
+    queue.begin_step()?;
+    let mut calls = Vec::with_capacity(DEEP_REPLAYS as usize);
+    let started = queue.now();
+    for _ in 0..DEEP_REPLAYS {
+        calls.push(timed_call(queue)?);
+    }
+    let launched = queue.now() - started;
+    queue.synchronize()?;
+    let total = queue.now() - started;
+
+    Ok(DeepQueueTiming {
+        alone,
+        submit,
+        calls,
+        launched,
+        total,
+    })
+}
+
+/// One call of the deep queue.
+#[derive(Clone, Copy, Debug)]
+pub struct DeepCall {
+    /// Its place, counted from the start of the deep queue.
+    at: usize,
+    /// Its wall time.
+    took: Duration,
+}
+
+impl fmt::Display for DeepCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?} (deep call {})", self.took, self.at)
+    }
+}
+
+/// Calls of the deep queue, as a list.
+#[derive(Debug)]
+pub struct DeepCalls(Vec<DeepCall>);
+
+impl fmt::Display for DeepCalls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (position, call) in self.0.iter().enumerate() {
+            let separator = if position == 0 { "" } else { ", " };
+            write!(f, "{separator}{call}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A rule the figures break, as measured, with no reading of why.
+#[derive(Clone, Copy, Debug)]
+pub enum Excess {
+    /// The calls of the deep queue, taken together.
+    QueueTime {
+        /// The wall time of the calls.
+        launched: Duration,
+        /// The most they may take.
+        bound: Duration,
+    },
+    /// The slowest stretch of consecutive calls.
+    StretchTime {
+        /// The stretch's first call, counted from the start of the deep queue.
+        first: usize,
+        /// The stretch's time without its slowest call.
+        took: Duration,
+        /// The most it may take.
+        bound: Duration,
+    },
+    /// The end of the queue against the return of its last call.
+    Depth {
+        /// The wall time of the calls.
+        launched: Duration,
+        /// The time to the end of the final synchronize.
+        total: Duration,
+    },
+}
+
+impl fmt::Display for Excess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueTime { launched, bound } => write!(
+                f,
+                "the {DEEP_REPLAYS} replay calls took {launched:?}, over the bound {bound:?}"
+            ),
+            Self::StretchTime { first, took, bound } => write!(
+                f,
+                "the {STRETCH_CALLS} replay calls from deep call {first} took {took:?} without the slowest of \
+                 them, over the bound {bound:?}"
+            ),
+            Self::Depth { launched, total } => write!(
+                f,
+                "the queue ended {total:?} after its first call, less than {END_OVER_LAUNCHED} times the \
+                 {launched:?} the calls took"
+            ),
+        }
+    }
+}
+
+/// Why a deep queue does not show that its replay calls wait for nothing. A refusal that shows calls waiting
+/// says so against `Device::blocked_time`; one that starts with "inconclusive" does not.
+#[derive(Debug, thiserror::Error)]
+pub enum QueueRefusal {
+    /// A launch run alone is not far slower than a short-queue call, so a call that blocks would not stand out.
+    /// Every call blocking looks like this too.
+    #[error(
+        "inconclusive: one launch run alone takes {alone:?}, less than {ALONE_OVER_SUBMIT} times the short \
+         queue's median call {submit:?}. A median close to the time alone means every call blocks: the calls \
+         wait for the device. A median far below it, but not {ALONE_OVER_SUBMIT} times below, means the \
+         fixture is too light for this GPU"
+    )]
+    NoMargin {
+        /// The time of one launch run alone.
+        alone: Duration,
+        /// The median call of the short queue.
+        submit: Duration,
+    },
+    /// The figures break a rule, and would break none without one or two slow calls that stand out from all
+    /// the other slow calls: too few to say what slowed them.
+    #[error(
+        "inconclusive: {excess}. With these calls taken out of the sums, every rule holds: {calls}. One or two \
+         slow calls do not show what slowed them; keep this run's figures"
+    )]
+    FewSlowCalls {
+        /// The first rule the figures break.
+        excess: Excess,
+        /// The one or two calls.
+        calls: DeepCalls,
+    },
+    /// The deep queue's calls, taken together, were too slow.
+    #[error(
+        "`Device::blocked_time` says a replay waits on nothing, but the {DEEP_REPLAYS} replay calls took \
+         {launched:?} of the {total:?} the queue needed, over the bound {bound:?} ({PACED_OVER_SUBMIT} median \
+         short-queue calls each), and no one or two calls that stand out account for it: they are paced by the \
+         device, so a replay waits for it. A host that stalled that many calls would look the same: read the \
+         slow calls in the figures"
+    )]
+    Paced {
+        /// The wall time of the calls.
+        launched: Duration,
+        /// The most they may take.
+        bound: Duration,
+        /// The time to the end of the final synchronize.
+        total: Duration,
+    },
+    /// One stretch of consecutive calls was too slow.
+    #[error(
+        "`Device::blocked_time` says a replay waits on nothing, but the {STRETCH_CALLS} replay calls from deep \
+         call {first} took {took:?} without the slowest of them, over the bound {bound:?} \
+         ({PACED_OVER_SUBMIT} median short-queue calls each), and no one or two calls that stand out account \
+         for it: they are paced by the device, so a replay waits for it once the queue is deep. A host that \
+         stalled that many calls would look the same: read the slow calls in the figures"
+    )]
+    PacedStretch {
+        /// The stretch's first call, counted from the start of the deep queue.
+        first: usize,
+        /// The stretch's time without its slowest call.
+        took: Duration,
+        /// The most it may take.
+        bound: Duration,
+    },
+    /// The queue never got deep, so quick calls show nothing about a deep one.
+    #[error(
+        "inconclusive: the queue ended {total:?} after its first call, less than {END_OVER_LAUNCHED} times the \
+         {launched:?} the calls took, so too few replays were ever pending and the depth claim is unproven. \
+         The fixture is too light for this GPU, or the calls wait for launches shorter than \
+         {PACED_OVER_SUBMIT} short-queue calls"
+    )]
+    ShallowQueue {
+        /// The wall time of the calls.
+        launched: Duration,
+        /// The time to the end of the final synchronize.
+        total: Duration,
+    },
+}
+
+/// The slowest stretch of a deep queue.
+struct Stretch {
+    first: usize,
+    /// The stretch's time without its slowest call: one call the host stalled does not condemn a stretch.
+    rest: Duration,
+}
+
+impl DeepQueueTiming {
+    /// A call that takes longer than this is slow.
+    fn slow_over(&self) -> Duration {
+        self.submit * PACED_OVER_SUBMIT
+    }
+
+    /// The most the calls of the deep queue may take together.
+    fn queue_bound(&self) -> Duration {
+        self.submit * (PACED_OVER_SUBMIT * DEEP_REPLAYS)
+    }
+
+    /// The most a stretch may take without its slowest call.
+    fn stretch_bound(&self) -> Duration {
+        self.submit * (PACED_OVER_SUBMIT * (STRETCH_CALLS - 1))
+    }
+
+    /// Whether a queue whose calls took `launched` was still deep when the last of them returned.
+    fn got_deep(&self, launched: Duration) -> bool {
+        self.total >= launched * END_OVER_LAUNCHED
+    }
+
+    /// Every stretch of consecutive calls of the deep queue.
+    fn stretches(&self) -> impl Iterator<Item = Range<usize>> {
+        let calls = STRETCH_CALLS as usize;
+        (0..=self.calls.len() - calls).map(move |first| first..first + calls)
+    }
+
+    /// The time of `stretch` without its slowest call: one call the host stalled does not condemn a stretch.
+    fn without_slowest(&self, stretch: Range<usize>) -> Duration {
+        let calls = &self.calls[stretch];
+        let sum: Duration = calls.iter().sum();
+        sum - calls.iter().copied().max().unwrap_or_default()
+    }
+
+    fn slowest_stretch(&self) -> Stretch {
+        let mut slowest = Stretch {
+            first: 0,
+            rest: Duration::ZERO,
+        };
+        for stretch in self.stretches() {
+            let first = stretch.start;
+            let rest = self.without_slowest(stretch);
+            if rest > slowest.rest {
+                slowest = Stretch { first, rest };
+            }
+        }
+        slowest
+    }
+
+    /// The `count` slowest calls of `span`, slowest first, calls of equal time in queue order.
+    fn slowest_calls(&self, span: Range<usize>, count: usize) -> Vec<DeepCall> {
+        let mut calls: Vec<DeepCall> = span
+            .map(|at| DeepCall {
+                at,
+                took: self.calls[at],
+            })
+            .collect();
+        calls.sort_by_key(|call| std::cmp::Reverse(call.took));
+        calls.truncate(count);
+        calls
+    }
+
+    /// The first rule of the deep queue that the figures break.
+    fn broken_rule(&self) -> Option<Excess> {
+        let Self {
+            launched, total, ..
+        } = *self;
+        let bound = self.queue_bound();
+        if launched > bound {
+            return Some(Excess::QueueTime { launched, bound });
+        }
+        let stretch = self.slowest_stretch();
+        let bound = self.stretch_bound();
+        if stretch.rest > bound {
+            return Some(Excess::StretchTime {
+                first: stretch.first,
+                took: stretch.rest,
+                bound,
+            });
+        }
+        if !self.got_deep(launched) {
+            return Some(Excess::Depth { launched, total });
+        }
+        None
+    }
+
+    /// Whether every rule would hold with the calls of `held` taken out of the sums. `over` are the stretches
+    /// over their bound.
+    fn keeps_every_rule_without(&self, held: &[DeepCall], over: &[Range<usize>]) -> bool {
+        let launched = self.launched - held.iter().map(|call| call.took).sum::<Duration>();
+        launched <= self.queue_bound()
+            && self.got_deep(launched)
+            && over.iter().all(|stretch| {
+                let theirs: Duration = held
+                    .iter()
+                    .filter(|call| stretch.contains(&call.at))
+                    .map(|call| call.took)
+                    .sum();
+                self.calls[stretch.clone()].iter().sum::<Duration>() - theirs
+                    <= self.stretch_bound()
+            })
+    }
+
+    /// The one or two calls that account for a refusal, if there are such calls: slow ones, without which every
+    /// rule would hold, and which stand out, each more than [`STAND_OUT`] times as long as every other slow call
+    /// under the broken rules. Calls of like length are a pattern, even where two of them would be enough to
+    /// bring the figures within a bound.
+    fn few_calls_that_account(&self) -> Option<DeepCalls> {
+        let over: Vec<Range<usize>> = self
+            .stretches()
+            .filter(|stretch| self.without_slowest(stretch.clone()) > self.stretch_bound())
+            .collect();
+        // The calls under the broken rules: where only stretches are over, those from the first of them to the
+        // last; otherwise the whole queue.
+        let under = match (over.first(), over.last()) {
+            (Some(first), Some(last))
+                if self.launched <= self.queue_bound() && self.got_deep(self.launched) =>
+            {
+                first.start..last.end
+            }
+            _ => 0..self.calls.len(),
+        };
+        let mut slowest = self.slowest_calls(under, FEW_CALLS + 1);
+        slowest.retain(|call| call.took > self.slow_over());
+        (1..=FEW_CALLS.min(slowest.len())).find_map(|count| {
+            let (held, others) = slowest.split_at(count);
+            let stand_out = others
+                .first()
+                .is_none_or(|next| held[count - 1].took > next.took * STAND_OUT);
+            (stand_out && self.keeps_every_rule_without(held, &over)).then(|| {
+                let mut held = held.to_vec();
+                held.sort_by_key(|call| call.at);
+                DeepCalls(held)
+            })
+        })
+    }
+
+    /// Hold the claim that no replay call waited for the device. A blocking launch is refused whether it blocks
+    /// every call ([`QueueRefusal::NoMargin`]), the queue as a whole ([`QueueRefusal::Paced`]) or only once
+    /// the queue is deep ([`QueueRefusal::PacedStretch`]). Where one or two slow calls account for what broke,
+    /// the refusal is [`QueueRefusal::FewSlowCalls`]. Quick calls pass only if the queue got deep.
+    pub fn check(&self) -> Result<(), QueueRefusal> {
+        let Self { alone, submit, .. } = *self;
+        if alone < submit * ALONE_OVER_SUBMIT {
+            return Err(QueueRefusal::NoMargin { alone, submit });
+        }
+        let Some(excess) = self.broken_rule() else {
+            return Ok(());
+        };
+        if let Some(calls) = self.few_calls_that_account() {
+            return Err(QueueRefusal::FewSlowCalls { excess, calls });
+        }
+        Err(match excess {
+            Excess::QueueTime { launched, bound } => QueueRefusal::Paced {
+                launched,
+                bound,
+                total: self.total,
+            },
+            Excess::StretchTime { first, took, bound } => {
+                QueueRefusal::PacedStretch { first, took, bound }
+            }
+            Excess::Depth { launched, total } => QueueRefusal::ShallowQueue { launched, total },
+        })
+    }
+}
+
+impl fmt::Display for DeepQueueTiming {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            alone,
+            submit,
+            calls,
+            launched,
+            total,
+        } = self;
+        let half_a_launch = *alone / 2;
+        let over_half = calls.iter().filter(|&&call| call > half_a_launch);
+        let over_slow = calls.iter().filter(|&&call| call > self.slow_over());
+        let first_over_half = calls.iter().position(|&call| call > half_a_launch);
+        let stretch = self.slowest_stretch();
+        write!(
+            f,
+            "{} replays returned in {launched:?} of {total:?}; one launch alone {alone:?}, a short queue's \
+             median call {submit:?}; first call over half a launch {first_over_half:?}; calls over half a \
+             launch: {}, over {PACED_OVER_SUBMIT} median short-queue calls: {}; slowest {STRETCH_CALLS} calls \
+             in a row without their slowest {:?} (from deep call {}); slowest {LISTED_CALLS} calls: {}",
+            calls.len(),
+            over_half.count(),
+            over_slow.count(),
+            stretch.rest,
+            stretch.first,
+            DeepCalls(self.slowest_calls(0..calls.len(), LISTED_CALLS)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use super::*;
+
+    const fn us(micros: u64) -> Duration {
+        Duration::from_micros(micros)
+    }
+
+    /// How a driver of the virtual queue behaves.
+    #[derive(Clone, Copy)]
+    struct Driver {
+        /// The most launches it holds pending: a call on a full queue waits for the device.
+        depth: usize,
+        /// How many launches a call on a full queue waits for.
+        drain: usize,
+        /// Every call after this many replays also synchronizes before it returns.
+        synchronizes_after: usize,
+        /// Replays the host stalls: the call of the deep queue, and for how long.
+        stalls: &'static [(usize, Duration)],
+    }
+
+    const NEVER_BLOCKS: Driver = Driver {
+        depth: usize::MAX,
+        drain: 1,
+        synchronizes_after: usize::MAX,
+        stalls: &[],
+    };
+
+    /// The replays before the deep queue: the warm-up, the launch alone and the short queue.
+    const BEFORE_DEEP: usize = 2 + SHORT_REPLAYS as usize;
+
+    /// A device that runs its launches one after another, and the host that submits them, on a virtual clock.
+    struct VirtualQueue {
+        driver: Driver,
+        submit: Duration,
+        execute: Duration,
+        /// What a synchronize costs beyond the wait for the device.
+        sync: Duration,
+        now: Duration,
+        /// When each launch so far ends on the device.
+        ends: Vec<Duration>,
+    }
+
+    impl ReplayQueue for VirtualQueue {
+        type Error = Infallible;
+
+        fn begin_step(&mut self) -> Result<(), Infallible> {
+            Ok(())
+        }
+
+        fn replay(&mut self) -> Result<(), Infallible> {
+            let pending = self.ends.len() - self.ends.partition_point(|&end| end <= self.now);
+            if pending >= self.driver.depth {
+                let room = self.driver.depth - self.driver.drain;
+                self.now = self.ends[self.ends.len() - room - 1];
+            }
+            self.now += self.submit;
+            let replay = self.ends.len() + 1;
+            for &(deep_call, by) in self.driver.stalls {
+                if replay == BEFORE_DEEP + deep_call + 1 {
+                    self.now += by;
+                }
+            }
+            let free = self.ends.last().copied().unwrap_or_default();
+            self.ends.push(free.max(self.now) + self.execute);
+            if replay > self.driver.synchronizes_after {
+                self.synchronize()?;
+            }
+            Ok(())
+        }
+
+        fn synchronize(&mut self) -> Result<(), Infallible> {
+            let end = self.ends.last().copied().unwrap_or_default();
+            self.now = self.now.max(end) + self.sync;
+            Ok(())
+        }
+
+        fn now(&self) -> Duration {
+            self.now
+        }
+    }
+
+    /// The figures of `driver` where a launch takes `submit` to submit, `execute` to run and `sync` to
+    /// synchronize.
+    fn measure(
+        driver: Driver,
+        submit: Duration,
+        execute: Duration,
+        sync: Duration,
+    ) -> DeepQueueTiming {
+        let mut queue = VirtualQueue {
+            driver,
+            submit,
+            execute,
+            sync,
+            now: Duration::ZERO,
+            ends: Vec::new(),
+        };
+        let Ok(timing) = measure_deep_launch_queue(&mut queue);
+        timing
+    }
+
+    /// The judgement of [`measure`]'s figures.
+    fn judge_at(
+        driver: Driver,
+        submit: Duration,
+        execute: Duration,
+        sync: Duration,
+    ) -> Result<(), QueueRefusal> {
+        let timing = measure(driver, submit, execute, sync);
+        println!("{timing}");
+        timing.check()
+    }
+
+    /// [`judge_at`] with a launch that runs ten times as long as it takes to submit: the least margin the
+    /// rule is meant for.
+    fn judge(driver: Driver) -> Result<(), QueueRefusal> {
+        judge_at(driver, us(5), us(50), us(10))
+    }
+
+    /// Mutation: make `stretch_bound` zero; quick calls are refused.
+    #[test]
+    fn a_driver_that_never_blocks_passes_the_deep_queue() {
+        judge(NEVER_BLOCKS).unwrap();
+        judge_at(NEVER_BLOCKS, us(5), us(200), us(10)).unwrap();
+    }
+
+    /// Every replay synchronizes, so the short queue's calls are as slow as a launch alone and no call can
+    /// stand out. Mutation: remove the `NoMargin` check; the refusal is another one, or none.
+    #[test]
+    fn a_launch_that_blocks_every_call_is_refused_as_blocking() {
+        let refusal = judge(Driver {
+            synchronizes_after: 0,
+            ..NEVER_BLOCKS
+        })
+        .unwrap_err();
+        assert!(
+            matches!(refusal, QueueRefusal::NoMargin { .. }),
+            "{refusal}"
+        );
+        assert!(refusal.to_string().contains("every call blocks"));
+    }
+
+    /// The PTX rows' named mutation (synchronize once more than 64 replays have run) leaves the 18 replays
+    /// before the deep queue alone, so it reaches the pacing assertion. Mutation: in `broken_rule`, remove the
+    /// queue's time rule and the stretch rule; the queue is refused only as shallow.
+    #[test]
+    fn calls_that_synchronize_after_the_64th_replay_are_paced() {
+        let refusal = judge(Driver {
+            synchronizes_after: 64,
+            ..NEVER_BLOCKS
+        })
+        .unwrap_err();
+        assert!(matches!(refusal, QueueRefusal::Paced { .. }), "{refusal}");
+        assert!(refusal.to_string().contains("they are paced by the device"));
+    }
+
+    /// A driver that holds 64 launches pending, or 2100, blocks for most of the deep queue. With 2100 the
+    /// calls still return in under half of the queue's time. Mutation: replace `check`'s body with
+    /// `launched < total / 2`; the depth of 2100 passes.
+    #[test]
+    fn a_launch_queue_that_fills_early_is_paced() {
+        for depth in [64, 2100] {
+            let refusal = judge(Driver {
+                depth,
+                ..NEVER_BLOCKS
+            })
+            .unwrap_err();
+            assert!(
+                matches!(refusal, QueueRefusal::Paced { .. }),
+                "depth {depth}: {refusal}"
+            );
+        }
+    }
+
+    /// A driver that starts to block late: the calls as a whole stay within three median calls each, and the
+    /// queue still ends more than four times after the last of them, so only the stretches show it. With a
+    /// launch of ten submissions, a depth of 3200 pending blocks about the last 540 calls and a depth of 3600
+    /// about the last 100; with one of forty, a depth of 3900 blocks about the last 100. Mutation: remove the
+    /// stretch rule from `broken_rule`; they pass.
+    #[test]
+    fn a_launch_queue_that_fills_late_is_paced() {
+        for (depth, execute) in [(3200, us(50)), (3600, us(50)), (3900, us(200))] {
+            let refusal = judge_at(
+                Driver {
+                    depth,
+                    ..NEVER_BLOCKS
+                },
+                us(5),
+                execute,
+                us(10),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(refusal, QueueRefusal::PacedStretch { .. }),
+                "depth {depth}: {refusal}"
+            );
+        }
+    }
+
+    /// A full queue that waits for 64 launches at once blocks one call in many, and hard. Setting aside one
+    /// call of a stretch does not hide it. Mutation: judge each stretch by its median call; it passes.
+    #[test]
+    fn a_full_queue_that_drains_in_batches_is_paced() {
+        let refusal = judge_at(
+            Driver {
+                depth: 3850,
+                drain: 64,
+                ..NEVER_BLOCKS
+            },
+            us(5),
+            us(200),
+            us(10),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refusal, QueueRefusal::PacedStretch { .. }),
+            "{refusal}"
+        );
+    }
+
+    /// The host stalls one call for 5 ms, 100 launches' worth: that is no evidence of a launch that blocks.
+    /// Mutation: judge each stretch by all of its calls; the row goes red.
+    #[test]
+    fn one_stalled_call_does_not_condemn_a_queue() {
+        judge(Driver {
+            stalls: const { &[(1981, us(5_000))] },
+            ..NEVER_BLOCKS
+        })
+        .unwrap();
+    }
+
+    /// A driver that never blocks, on a host that stalls one or two calls past a bound: the queue is refused,
+    /// as inconclusive, with those calls and with no cause.
+    #[test]
+    fn a_refusal_that_one_or_two_slow_calls_account_for_names_no_cause() {
+        // The stalls, the submit and run times of a launch, and the calls the refusal must name.
+        type Case = (
+            &'static str,
+            &'static [(usize, Duration)],
+            (Duration, Duration),
+            &'static [usize],
+        );
+        const CASES: [Case; 6] = [
+            (
+                "one stall past the queue's bound",
+                &[(1981, us(25_000))],
+                (us(3), us(200)),
+                &[1981],
+            ),
+            (
+                "one stall of most of the queue's time",
+                &[(1981, us(100_000))],
+                (us(5), us(50)),
+                &[1981],
+            ),
+            (
+                "two stalls in one stretch",
+                &[(1981, us(1_600)), (2081, us(1_600))],
+                (us(3), us(200)),
+                &[1981, 2081],
+            ),
+            (
+                "two stalls past the queue's bound together",
+                &[(1981, us(13_000)), (2981, us(13_000))],
+                (us(3), us(200)),
+                &[1981, 2981],
+            ),
+            (
+                "one stall under the time bounds that leaves the queue shallow",
+                &[(1981, us(35_000))],
+                (us(5), us(50)),
+                &[1981],
+            ),
+            (
+                "two stalls in one stretch beside a longer one the bounds allow",
+                &[(481, us(20_000)), (1981, us(1_600)), (2081, us(1_600))],
+                (us(3), us(200)),
+                &[1981, 2081],
+            ),
+        ];
+        for (case, stalls, (submit, execute), named) in CASES {
+            let driver = Driver {
+                stalls,
+                ..NEVER_BLOCKS
+            };
+            let text = judge_at(driver, submit, execute, us(10))
+                .expect_err(case)
+                .to_string();
+            assert!(text.starts_with("inconclusive: "), "{case}: {text}");
+            for cause in ["wait", "paced", "blocked_time", "stall", "too light"] {
+                assert!(!text.contains(cause), "{case} says {cause:?}: {text}");
+            }
+            for &(at, _) in stalls {
+                assert_eq!(
+                    text.contains(&format!("(deep call {at})")),
+                    named.contains(&at),
+                    "{case}, deep call {at}: {text}"
+                );
+            }
+        }
+    }
+
+    /// Slow calls that no one or two account for: the refusal keeps its cause, and says what else would look
+    /// the same. Mutations, one for each case in order: allow three calls; in `keeps_every_rule_without`, drop
+    /// the queue's bound, then the stretches' bound; in `few_calls_that_account`, drop the test that the calls
+    /// stand out.
+    #[test]
+    fn slow_calls_that_two_do_not_account_for_are_refused_with_the_cause() {
+        type Case = (&'static str, &'static [(usize, Duration)]);
+        const CASES: [Case; 4] = [
+            (
+                "three in one stretch",
+                &[(1981, us(1_600)), (2031, us(1_600)), (2081, us(1_600))],
+            ),
+            (
+                "two that stand out and a third that keeps the queue over its bound without them",
+                &[(981, us(60_000)), (1981, us(60_000)), (2981, us(28_000))],
+            ),
+            (
+                "two that stand out and a third that keeps a stretch over its bound without them",
+                &[(3900, us(10_000)), (3950, us(10_000)), (4000, us(3_000))],
+            ),
+            (
+                "sixteen far apart, over the queue's bound by less than one of them",
+                const {
+                    &{
+                        let mut stalls = [(0, us(1_600)); 16];
+                        let mut at = 0;
+                        while at < stalls.len() {
+                            stalls[at].0 = 100 + at * STRETCH_CALLS as usize;
+                            at += 1;
+                        }
+                        stalls
+                    }
+                },
+            ),
+        ];
+        for (case, stalls) in CASES {
+            let driver = Driver {
+                stalls,
+                ..NEVER_BLOCKS
+            };
+            let text = judge_at(driver, us(3), us(200), us(10))
+                .expect_err(case)
+                .to_string();
+            assert!(text.contains("`Device::blocked_time`"), "{case}: {text}");
+            assert!(
+                text.contains("they are paced by the device"),
+                "{case}: {text}"
+            );
+            assert!(
+                text.contains("A host that stalled that many calls would look the same"),
+                "{case}: {text}"
+            );
+        }
+    }
+
+    /// A queue that fills late is refused by only a little more than one blocked call at some depths: taking
+    /// two calls out then brings it within the bound, and the many other slow calls still show the wait. No
+    /// depth of a full queue may end as inconclusive over a few calls.
+    #[test]
+    fn a_full_queue_refused_by_a_narrow_margin_keeps_its_cause() {
+        for execute in [us(50), us(52)] {
+            let mut refused = 0;
+            for depth in 3590..3660 {
+                let driver = Driver {
+                    depth,
+                    ..NEVER_BLOCKS
+                };
+                let Err(refusal) = measure(driver, us(5), execute, us(10)).check() else {
+                    continue;
+                };
+                refused += 1;
+                let text = refusal.to_string();
+                assert!(
+                    text.contains("`Device::blocked_time`")
+                        && text.contains("they are paced by the device"),
+                    "depth {depth}, launch {execute:?}: {text}"
+                );
+            }
+            assert!(
+                (1..70).contains(&refused),
+                "launch {execute:?}: the depths must straddle the last one refused, {refused} refused"
+            );
+        }
+    }
+
+    /// Three or more waits of like length are no stray calls, even where two of them would bring the queue
+    /// within its bounds: batches of 32 leave three waits at the end, the third inside a stretch's slack, and
+    /// batches of 256 leave four, more than a stretch apart, two of which cover the excess of the whole queue.
+    /// Mutation: in `few_calls_that_account`, drop the test that the calls stand out.
+    #[test]
+    fn a_few_batched_waits_of_like_length_keep_their_cause() {
+        for (depth, drain) in [(3596, 32), (2665, 256)] {
+            let driver = Driver {
+                depth,
+                drain,
+                ..NEVER_BLOCKS
+            };
+            let text = judge(driver).unwrap_err().to_string();
+            assert!(
+                text.contains("`Device::blocked_time`")
+                    && text.contains("they are paced by the device"),
+                "depth {depth}, batches of {drain}: {text}"
+            );
+        }
+    }
+
+    /// The figures a receipt quotes, to the letter: how many calls were slow by each measure and which the
+    /// slowest were. Mutation: drop either count or the list from the `Display`; the text differs.
+    #[test]
+    fn the_printed_figures_count_and_place_the_slow_calls() {
+        // Two stalls past half a launch run alone, and one only past three short-queue calls.
+        let passed = Driver {
+            stalls: const { &[(1981, us(1_000)), (2981, us(2_000)), (3481, us(20))] },
+            ..NEVER_BLOCKS
+        };
+        let timing = measure(passed, us(5), us(50), us(10));
+        timing.check().unwrap();
+        assert_eq!(
+            timing.to_string(),
+            "4096 replays returned in 23.5ms of 204.815ms; one launch alone 65µs, a short queue's median call \
+             5µs; first call over half a launch Some(1981); calls over half a launch: 2, over 3 median \
+             short-queue calls: 3; slowest 256 calls in a row without their slowest 1.275ms (from deep call \
+             0); slowest 8 calls: 2.005ms (deep call 2981), 1.005ms (deep call 1981), 25µs (deep call 3481), \
+             5µs (deep call 0), 5µs (deep call 1), 5µs (deep call 2), 5µs (deep call 3), 5µs (deep call 4)"
+        );
+        // A synchronize longer than a launch runs: no blocked call is over half of the launch run alone, and
+        // the count over three short-queue calls still shows them.
+        let refused = Driver {
+            depth: 3200,
+            ..NEVER_BLOCKS
+        };
+        let timing = measure(refused, us(5), us(50), us(100));
+        timing.check().unwrap_err();
+        let text = timing.to_string();
+        assert!(
+            text.contains(
+                "first call over half a launch None; calls over half a launch: 0, over 3 median \
+                 short-queue calls: 541;"
+            ),
+            "{text}"
+        );
+    }
+
+    /// A launch barely slower than its submission, under a slow synchronize, has the margin when run alone and
+    /// never fills a queue. Mutation: remove the depth rule from `broken_rule`; it passes.
+    #[test]
+    fn a_queue_that_never_got_deep_is_inconclusive() {
+        let refusal = judge_at(NEVER_BLOCKS, us(5), us(8), us(60)).unwrap_err();
+        assert!(
+            matches!(refusal, QueueRefusal::ShallowQueue { .. }),
+            "{refusal}"
+        );
+        assert!(refusal.to_string().contains("depth claim is unproven"));
+        // Two slow calls in that queue do not account for it: it is as shallow without them. Mutation: in
+        // `keeps_every_rule_without`, drop the depth.
+        let two_slow = Driver {
+            stalls: const { &[(1000, us(100)), (2000, us(100))] },
+            ..NEVER_BLOCKS
+        };
+        let refusal = judge_at(two_slow, us(5), us(8), us(60)).unwrap_err();
+        assert!(
+            matches!(refusal, QueueRefusal::ShallowQueue { .. }),
+            "{refusal}"
+        );
+        // Shallow by less than one call that stands out and is still not slow, at 14 us against the 15 of three
+        // short-queue calls: it accounts for nothing. Mutation: in `few_calls_that_account`, take candidates
+        // that are not slow.
+        let one_longer = Driver {
+            stalls: const { &[(1000, us(9))] },
+            ..NEVER_BLOCKS
+        };
+        let by_a_hair = Duration::from_nanos(19_980);
+        let refusal = judge_at(one_longer, us(5), by_a_hair, us(60)).unwrap_err();
+        assert!(
+            matches!(refusal, QueueRefusal::ShallowQueue { .. }),
+            "{refusal}"
+        );
+    }
+}

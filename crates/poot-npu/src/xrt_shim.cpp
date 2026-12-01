@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -56,6 +57,12 @@ struct Kernel {
     // command is still in progress, and a hardware context is not known idle, so such a kernel is never
     // destroyed (see `poot_xrt_kernel_free`).
     bool wedged = false;
+};
+
+// One run object with its arguments set, and the buffers those arguments name.
+struct Run {
+    xrt::run run;
+    std::vector<xrt::bo> buffers;
 };
 
 }  // namespace
@@ -158,27 +165,62 @@ void poot_xrt_kernel_free(void* handle) {
     if (k != nullptr && !k->wedged) delete k;
 }
 
-// Run the loaded kernel once over `n` data buffers (argument slots 3..3+n) and wait up to `timeout_us`
-// microseconds from its start for a successful completion. A completion first seen later than that is a
-// timeout like no completion at all, however long the host thread was held up; a timeout or any other
-// terminal state is a failure (-1). The wait
-// polls the run's state: XRT's own wait has millisecond resolution, and a finite AIE stream finishes in
-// well under one.
-int poot_xrt_kernel_run(void* handle, void* const* bos, std::size_t n, std::uint64_t timeout_us,
-                        char* err, std::size_t err_len) {
+// One run object of the loaded kernel over `n` data buffers (argument slots 3..3+n): everything a start
+// needs, so a replay only starts and waits. XRT keeps a run's arguments from one start to the next. The
+// handle also holds its buffers, so none is freed while the run object can still be started.
+void* poot_xrt_run_new(void* kernel, void* const* bos, std::size_t n, char* err, std::size_t err_len) {
     if (err && err_len > 0) err[0] = '\0';
     try {
-        auto* k = static_cast<Kernel*>(handle);
-        xrt::run run(k->kernel);
-        run.set_arg(0, static_cast<std::uint64_t>(3));
-        run.set_arg(1, k->instructions);
-        run.set_arg(2, k->instruction_bytes);
+        auto* k = static_cast<Kernel*>(kernel);
+        auto built = std::make_unique<Run>(Run{xrt::run(k->kernel), {}});
+        built->run.set_arg(0, static_cast<std::uint64_t>(3));
+        built->run.set_arg(1, k->instructions);
+        built->run.set_arg(2, k->instruction_bytes);
+        built->buffers.reserve(n);
         for (std::size_t i = 0; i < n; ++i) {
-            run.set_arg(static_cast<int>(3 + i), static_cast<Bo*>(bos[i])->bo);
+            built->buffers.push_back(static_cast<Bo*>(bos[i])->bo);
+            built->run.set_arg(static_cast<int>(3 + i), built->buffers.back());
         }
+        return built.release();
+    } catch (const std::exception& e) {
+        set_err(err, err_len, std::string("run object: ") + e.what());
+    } catch (...) {
+        set_err(err, err_len, "run object: unknown C++ exception");
+    }
+    return nullptr;
+}
+
+// The run object of an abandoned run may be freed: the copy `poot_xrt_run_start_and_wait` leaked keeps XRT's
+// reference-counted command alive.
+void poot_xrt_run_free(void* handle) { delete static_cast<Run*>(handle); }
+
+// Start `run_handle`, a run object of the loaded kernel `kernel` whose previous start (if any) completed in
+// time, and wait up to `timeout_us` microseconds from this start for a successful completion. A completion
+// first seen later than that is a timeout like no completion at all, however long the host thread was held up;
+// a timeout or any other terminal state is a failure (-1), after which the run object is not started again.
+// The wait polls the run's state: XRT's own wait has millisecond resolution, and a finite AIE stream finishes
+// in well under one. `*waited_ns` receives the time from the command's start until the wait ended, on success
+// and on failure alike (0 when the command was never started): the time the host spent blocked on the run.
+int poot_xrt_run_start_and_wait(void* kernel, void* run_handle, std::uint64_t timeout_us,
+                                std::uint64_t* waited_ns, char* err, std::size_t err_len) {
+    if (err && err_len > 0) err[0] = '\0';
+    *waited_ns = 0;
+    try {
+        auto* k = static_cast<Kernel*>(kernel);
+        xrt::run& run = static_cast<Run*>(run_handle)->run;
         // Taken before the start, so that no part of the run's time goes uncounted.
         const auto started = std::chrono::steady_clock::now();
         run.start();
+        // Everything past the start is the wait for the command, whichever way this scope ends.
+        const struct Wait {
+            std::chrono::steady_clock::time_point from;
+            std::uint64_t* out;
+            ~Wait() {
+                *out = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                      std::chrono::steady_clock::now() - from)
+                                                      .count());
+            }
+        } wait{std::chrono::steady_clock::now(), waited_ns};
         // From here the command is in flight: whatever ends this scope without a terminal state, a timeout or
         // an exception from the state query or the sleep, abandons the run the same way. XRT aborts the
         // process when an `xrt::run` is destroyed in progress, so a copy of the (reference-counted) run is

@@ -603,6 +603,12 @@ impl Device for FaultyOnceDevice {
     fn device_time(&self) -> poot_executor::DeviceTime {
         self.inner.device_time()
     }
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        self.inner.blocked_time()
+    }
+    fn measures_device_time(&self) -> bool {
+        self.inner.measures_device_time()
+    }
     fn abort(&mut self) -> Result<(), Self::Error> {
         self.inner.abort()
     }
@@ -792,6 +798,12 @@ impl Device for FaultyOnceSyncDevice {
     }
     fn device_time(&self) -> poot_executor::DeviceTime {
         self.inner.device_time()
+    }
+    fn blocked_time(&self) -> Option<std::time::Duration> {
+        self.inner.blocked_time()
+    }
+    fn measures_device_time(&self) -> bool {
+        self.inner.measures_device_time()
     }
     fn abort(&mut self) -> Result<(), Self::Error> {
         self.inner.abort()

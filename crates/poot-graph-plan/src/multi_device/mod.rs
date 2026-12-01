@@ -22,4 +22,4 @@ pub use residency::{
 pub use topology::{DeviceId, DeviceSpec, DomainKey, TopologyError, validate_distinct_devices};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

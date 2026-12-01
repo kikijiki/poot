@@ -15,6 +15,8 @@ struct Replay {
     submits: usize,
     /// Blocking device polls the replay itself made, before any synchronize.
     waits: usize,
+    /// How far [`Device::blocked_time`] advanced across the replay.
+    blocked: std::time::Duration,
     /// The chained value: each add contributes 1.
     value: f32,
 }
@@ -81,7 +83,14 @@ fn replay_chain(device: &mut WgpuDevice, dispatches: usize, work: u64) -> Replay
     let recording = device.finish().unwrap();
     let counters = device.context().counters();
     let before = counters.snapshot();
+    let blocked_before = device
+        .blocked_time()
+        .expect("a wgpu device counts its waits");
     device.replay(&recording).unwrap();
+    let blocked = device
+        .blocked_time()
+        .expect("a wgpu device counts its waits")
+        - blocked_before;
     let during = counters.snapshot();
     device.synchronize().unwrap();
     let submits = during.submits - before.submits;
@@ -96,6 +105,7 @@ fn replay_chain(device: &mut WgpuDevice, dispatches: usize, work: u64) -> Replay
     Replay {
         submits,
         waits,
+        blocked,
         value: f32::from_le_bytes(bytes[..4].try_into().unwrap()),
     }
 }
@@ -161,7 +171,11 @@ fn a_stage_is_one_submit_without_a_watchdog_budget_and_cut_with_one() {
 /// none for the last two, which the step's own synchronize collects. A wait after every submit (the queue
 /// drained between runs) is four, and leaves the device idle for each submit's host turnaround.
 ///
-/// Mutation: `IN_FLIGHT_SUBMITS` of 1 in `poot-wgpu-device`: four waits.
+/// POOT-1254: those waits are the device's blocked time, which the engine takes out of the replay's host cost:
+/// it advances across the replay that waits and stands still across the one that does not.
+///
+/// Mutation: `IN_FLIGHT_SUBMITS` of 1 in `poot-wgpu-device`: four waits. Mutation: drop the `blocked.set` in
+/// `WgpuContext::wait`: three waits and no blocked time.
 #[test]
 fn a_cut_replay_keeps_two_submits_in_flight() {
     let Some(device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {
@@ -177,10 +191,20 @@ fn a_cut_replay_keeps_two_submits_in_flight() {
     let replay = replay_chain(&mut device, 5, 3_000_000);
     assert_eq!((replay.submits, replay.value), (5, 5.0));
     assert_eq!(replay.waits, 3, "the host waits only for the oldest submit");
+    assert!(
+        !replay.blocked.is_zero(),
+        "the replay's {} waits are blocked time",
+        replay.waits
+    );
     let replay = replay_chain(&mut device, 2, 3_000_000);
     assert_eq!(
         (replay.submits, replay.waits),
         (2, 0),
         "a window not yet full never waits"
+    );
+    assert_eq!(
+        replay.blocked,
+        std::time::Duration::ZERO,
+        "a replay that waits on nothing leaves the blocked time where it was"
     );
 }

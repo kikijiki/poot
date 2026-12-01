@@ -33,15 +33,8 @@ fn prometheus_exposition_is_well_formed() {
             engine_compiles: AtomicU64::new(0),
             gpu_weight_bytes: AtomicU64::new(2_000),
             gpu_kv_bytes: AtomicU64::new(512),
-            // 800ns of GPU step time out of 1000ns total -> a 0.8 GPU-active ratio.
-            decode_gpu_ns: AtomicU64::new(800),
-            decode_step_ns: AtomicU64::new(1_000),
             gpu_vram_used_bytes: AtomicU64::new(123_456),
-            gpu_vram_total_bytes: AtomicU64::new(987_654),
-            decode_dispatch_count: AtomicU64::new(105),
-            decode_activation_peak_bytes: AtomicU64::new(4096),
-            prefill_dispatch_count: AtomicU64::new(140),
-            prefill_activation_peak_bytes: AtomicU64::new(65536),
+            gpu_vram_total_bytes: Some(987_654),
         },
         // 4 verified rounds proposed 10 drafts and kept 7; 3 rows decoded one token.
         speculative: SpeculativeMetrics {
@@ -94,12 +87,16 @@ fn prometheus_exposition_is_well_formed() {
     assert!(out.contains("poot_gpu_weight_bytes 2000"));
     assert!(out.contains("poot_gpu_kv_cache_bytes 512"));
     assert!(out.contains("poot_gpu_resident_bytes 2512")); // weights + KV
-    assert!(out.contains("poot_gpu_vram_used_bytes 123456")); // device VRAM via VK_EXT_memory_budget
-    assert!(out.contains("poot_gpu_vram_total_bytes 987654")); // total VRAM budget (VK_EXT_memory_budget)
-    // card 030: the engine-produced GPU-active ratio (800ns GPU / 1000ns step = 0.8). poot's own
-    // measurement - no vendor API, no sysfs - so the gauge name is identical on any backend.
-    assert!(out.contains("# TYPE poot_gpu_active_ratio gauge"));
-    assert!(out.contains("poot_gpu_active_ratio 0.8"));
+    assert!(out.contains("poot_gpu_vram_used_bytes 123456")); // the bytes the engine holds
+    assert!(out.contains("poot_gpu_vram_total_bytes 987654\n")); // the budget found at start
+    let json: serde_json::Value = serde_json::from_str(&m.json()).expect("metrics json");
+    assert_eq!(json["gpu_vram_total_bytes"], 987_654);
+    // A budget no runtime reported is Unknown: an absent series and a `null`, never `0`. Mutation:
+    // export `gpu_vram_total_bytes.unwrap_or(0)`.
+    let unknown = test_metrics("unknown-budget");
+    assert!(!unknown.prometheus().contains("poot_gpu_vram_total_bytes"));
+    let json: serde_json::Value = serde_json::from_str(&unknown.json()).expect("metrics json");
+    assert!(json["gpu_vram_total_bytes"].is_null(), "{json}");
     // The driver's draft-policy accounting, as reported per row.
     for (name, value) in [
         ("rounds", 4),
@@ -184,7 +181,7 @@ fn generation_terminal_failure_accounting_boundary_is_exact_once() {
                 }
                 tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
                 drop(tx);
-                run_engine(&mut engine, &rx, &metrics);
+                run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
                 drop(keep_receiver);
             }
         }

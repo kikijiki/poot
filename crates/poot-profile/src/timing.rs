@@ -16,7 +16,7 @@
 //! step/host/device-sum totals for a window, and separately and honestly reports whether the
 //! per-dispatch detail for that window is still fully retained ([`Coverage`]).
 
-use poot_runtime_common::Coverage;
+use crate::{Coverage, ReplayTiming};
 use poot_target::TargetId;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -37,6 +37,8 @@ pub struct HostTiming {
     pub wait: Duration,
     /// Total wall time of the step; the other two fields partition it.
     pub wall: Duration,
+    /// The step's replay calls and what they cost the host: a part of `encode`, not a further partition.
+    pub replay: ReplayTiming,
 }
 
 impl HostTiming {
@@ -52,6 +54,7 @@ impl HostTiming {
         self.encode += other.encode;
         self.wait += other.wait;
         self.wall += other.wall;
+        self.replay.accumulate(other.replay);
     }
 }
 
@@ -227,6 +230,7 @@ impl EntryCounters {
                 encode: self.host.encode - earlier.host.encode,
                 wait: self.host.wait - earlier.host.wait,
                 wall: self.host.wall - earlier.host.wall,
+                replay: self.host.replay.since(&earlier.host.replay),
             },
             device_sum: match (self.device_sum, earlier.device_sum) {
                 (Some(a), Some(b)) => Some(a - b),
@@ -519,6 +523,19 @@ impl WindowReport {
             ms(self.host.wait),
             self.other_nanos() as f64 / 1.0e6,
         ));
+        let replay = self.host.replay;
+        match replay.host_us_per_replay() {
+            Some(us) => out.push_str(&format!(
+                "host per replay: {us:.1} us over {} replay(s), {:.3} ms blocked inside them excluded\n",
+                replay.replays,
+                ms(replay.blocked),
+            )),
+            None if replay.replays > 0 => out.push_str(&format!(
+                "host per replay: unknown ({} of {} replay(s) on a device that reports no blocked time)\n",
+                replay.unseparated, replay.replays,
+            )),
+            None => out.push_str("host per replay: no replay in the window\n"),
+        }
         if self.perturbed {
             out.push_str(
                 "DIAGNOSTIC / PERTURBED WINDOW: collecting per-dispatch device-time detail \
@@ -725,7 +742,6 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use poot_runtime_common::Coverage;
 
     fn snapshot(max_retained_steps: usize, max_retained_dispatch_records: usize) -> TimingSnapshot {
         TimingSnapshot::new(
@@ -741,6 +757,7 @@ mod tests {
             encode: Duration::from_millis(encode_ms),
             wait: Duration::from_millis(wait_ms),
             wall: Duration::from_millis(wall_ms),
+            replay: ReplayTiming::default(),
         }
     }
 

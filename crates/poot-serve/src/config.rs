@@ -27,6 +27,9 @@ const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 const DEFAULT_MAX_PENDING_REQUESTS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 /// How many admitted requests may still be receiving their body at once.
 const DEFAULT_MAX_RECEIVING_REQUESTS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+/// Seconds the engine may have work with nothing completing before `/health` answers `stalled`, when
+/// `--stall-timeout-secs` is not given.
+pub(crate) const DEFAULT_STALL_TIMEOUT_SECS: NonZeroUsize = NonZeroUsize::new(60).unwrap();
 /// The request body cap of every route but a chat that may carry images, in MiB.
 const DEFAULT_MAX_BODY_MIB: usize = 4;
 /// The request body cap of a chat route on a server that takes images, in MiB: room for base64 images.
@@ -219,6 +222,17 @@ pub(crate) struct ServeConfig {
         value_parser = parse_positive_secs
     )]
     pub(crate) max_queue_wait_secs: Duration,
+    /// Seconds the engine may have work with nothing completing before `/health` answers 503 `stalled`;
+    /// it answers `serving` again once something does. A completed step, encode step or LoRA operation
+    /// counts, and so does each entry a LoRA load, or an unload that leaves an adapter loaded, prepares:
+    /// this bounds one step or one compile, not a whole operation. At least 1.
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = DEFAULT_STALL_TIMEOUT_SECS,
+        value_parser = parse_stall_timeout
+    )]
+    pub(crate) stall_timeout_secs: NonZeroUsize,
     /// Largest request body, in MiB, of every route but a chat on a server that takes images. A larger
     /// `Content-Length` is answered 413 before the body is read.
     #[arg(
@@ -324,6 +338,11 @@ impl ServeConfig {
         )
     }
 
+    /// How long the engine may have work with nothing completing before `/health` calls it stalled.
+    pub(crate) fn stall_timeout(&self) -> Duration {
+        Duration::from_secs(self.stall_timeout_secs.get() as u64)
+    }
+
     /// The timing the executor is opened with: counters only unless `--device-timing` is given.
     pub(crate) fn telemetry(&self) -> TelemetryConfig {
         if !self.device_timing {
@@ -339,7 +358,6 @@ impl ServeConfig {
             max_in_flight_queries: self
                 .timing_max_in_flight_queries
                 .unwrap_or(default.max_in_flight_queries),
-            drain_policy: default.drain_policy,
         })
     }
 }
@@ -496,6 +514,10 @@ fn positive(text: &str, what: &'static str) -> Result<NonZeroUsize, ConfigError>
             what,
             raw: text.into(),
         })
+}
+
+fn parse_stall_timeout(raw: &str) -> Result<NonZeroUsize, ConfigError> {
+    positive(raw, "the stall timeout")
 }
 
 fn parse_rows(raw: &str) -> Result<NonZeroUsize, ConfigError> {

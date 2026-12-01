@@ -47,7 +47,7 @@ The listener opens once the model is prepared on the device, so a client gets co
 
 `/health` is then `200` with `"status": "serving"` and the `backend`, `rows` and `max_seq` the plan settled on.
 
-Logging uses `RUST_LOG` (default `info`). `SIGINT`/`SIGTERM` stop accepting connections and drain in-flight requests.
+Logging uses `RUST_LOG` (default `info`). Each tracing span it enables logs its duration when it closes; the driver's steps and the executor's compiles, recordings and replays are `debug` spans (`RUST_LOG=info,poot_llm=debug,poot_executor=debug`), so the default level logs none. `SIGINT`/`SIGTERM` stop accepting connections and drain in-flight requests.
 
 ```bash
 cargo run -p poot-serve --release -- ~/models/bge-small-en 0.0.0.0:8080
@@ -63,6 +63,7 @@ cargo run -p poot-serve --release -- ~/models/bge-small-en 0.0.0.0:8080
 | `--max-pending-requests N` | `256` | Model requests admitted at once. One more gets `429` with `Retry-After`. At least `1`. |
 | `--max-receiving-requests N` | `64` | Admitted requests reading their body at once. One more gets `429` with `Retry-After`. At least `1`. |
 | `--max-queue-wait-secs N` | `60` | Seconds an admitted generation request may wait for the engine; then `503`. At least `1`. |
+| `--stall-timeout-secs N` | `60` | Seconds the engine may have work with nothing completing before `/health` answers `503` `stalled`. A LoRA load, or an unload that leaves an adapter loaded, prepares several entries and each one counts, so this bounds one step or one compile, not the whole operation. At least `1`. |
 | `--max-body-mib N` | `4` | Largest request body, in MiB, of every route but a chat on a server that takes images. Larger gets `413`. |
 | `--max-image-body-mib N` | `64` | Largest request body, in MiB, of a chat on a server that takes images. |
 | `--request-timeout-secs N` | `30` | Seconds from accept for the whole request to arrive; slower gets `408`. At least `1`. |
@@ -73,7 +74,7 @@ Request headers are capped at 64 KiB. A POST must carry `Content-Type: applicati
 
 ## Device timing
 
-By default the server keeps cumulative counters only. `--device-timing` asks the device for per-dispatch timestamps and keeps bounded detail. It changes how work is submitted, so a run with it is diagnostic and not throughput evidence. Raw Vulkan cannot time its dispatches and reports the device time as unknown.
+By default the server keeps cumulative counters only. `--device-timing` asks the device for per-dispatch timestamps and keeps bounded detail. It changes how work is submitted, so a run with it is diagnostic and not throughput evidence. A device that cannot take timestamps (a wgpu adapter without timestamp queries, a raw Vulkan queue without them) stops startup with an error. Raw Vulkan times up to 4096 dispatches in each recorded stage; a step with a longer stage reports its device time as unknown.
 
 | Flag | Default | Purpose |
 | --- | --- | --- |

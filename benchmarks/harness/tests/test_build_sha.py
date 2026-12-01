@@ -18,6 +18,8 @@ IDENTITY_CRATE = Path(__file__).resolve().parents[3] / "crates" / "poot-build-id
 BUILD_SCRIPT = "fn main() { poot_build_identity::emit(); }\n"
 MANIFEST_SUBDIR = Path("benchmarks") / "runners" / "poot"
 STALE = "5" * 40
+# The checkout root a build of a checkout declares: its own.
+OWN = object()
 
 
 def run(args, **kwargs):
@@ -53,15 +55,18 @@ class BuildShaTests(unittest.TestCase):
         run([*git, "commit", "-q", "-m", "first"])
         return root, run([*git, "rev-parse", "HEAD"]).stdout.strip()
 
-    def build_with_env(self, root, exported=None, **cargo):
-        """Run build.rs as cargo would: the variables cargo sets, plus `cargo` overrides. Returns the process and
-        every `cargo:rustc-env=NAME=VALUE` it printed."""
+    def build_with_env(self, root, exported=None, checkout_root=OWN, **cargo):
+        """Run build.rs as cargo would: the variables cargo sets, plus `cargo` overrides. `checkout_root` is the
+        POOT_CHECKOUT_ROOT of the cargo config: `root` itself by default, None for a build with none. Returns the
+        process and every `cargo:rustc-env=NAME=VALUE` it printed."""
         env = {
             k: v
             for k, v in os.environ.items()
-            if k != "POOT_BUILD_SHA" and not k.startswith("CARGO_FEATURE_")
+            if k not in ("POOT_BUILD_SHA", "POOT_CHECKOUT_ROOT") and not k.startswith("CARGO_FEATURE_")
         }
         env.update(PROFILE="release", RUSTC="rustc", CARGO_MANIFEST_DIR=str(root / MANIFEST_SUBDIR))
+        if checkout_root is not None:
+            env["POOT_CHECKOUT_ROOT"] = str(root if checkout_root is OWN else checkout_root)
         env.update(cargo)
         if exported is not None:
             env["POOT_BUILD_SHA"] = exported
@@ -115,12 +120,52 @@ class BuildShaTests(unittest.TestCase):
     def test_a_build_outside_cargo_has_no_profile_and_fails(self):
         root, _ = self.make_checkout()
         env = {k: v for k, v in os.environ.items() if k not in ("PROFILE", "POOT_BUILD_SHA")}
-        env["CARGO_MANIFEST_DIR"] = str(root / MANIFEST_SUBDIR)
+        env.update(CARGO_MANIFEST_DIR=str(root / MANIFEST_SUBDIR), POOT_CHECKOUT_ROOT=str(root))
 
         done = subprocess.run([str(self.script)], capture_output=True, text=True, check=False, env=env)
 
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("cargo sets PROFILE", done.stderr)
+
+    def assert_refused(self, done, embedded, reason):
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(embedded, {})
+        self.assertIn(reason, done.stderr)
+
+    def test_the_checkout_root_is_declared_as_an_input(self):
+        # POOT-1686: it is what makes cargo rerun the script for another checkout that shares the target directory.
+        root, _ = self.make_checkout()
+
+        done, _ = self.build(root)
+
+        self.assertIn("cargo:rerun-if-env-changed=POOT_CHECKOUT_ROOT", done.stdout.splitlines())
+
+    def test_a_build_without_the_checkout_root_fails(self):
+        root, _ = self.make_checkout()
+
+        done, embedded = self.build_with_env(root, checkout_root=None)
+
+        self.assert_refused(done, embedded, "POOT_CHECKOUT_ROOT is not set")
+
+    def test_the_checkout_root_of_another_checkout_fails(self):
+        root, _ = self.make_checkout()
+        other, _ = self.make_checkout()
+        # A checkout inside another one is still its own checkout: the outer root does not stand for it.
+        nested = root / "nested"
+        shutil.copytree(other, nested)
+
+        for built, declared in ((root, other), (nested, root)):
+            with self.subTest(built=built.name, declared=declared.name):
+                done, embedded = self.build_with_env(built, checkout_root=declared)
+                self.assert_refused(done, embedded, "is not the checkout of")
+
+    def test_an_export_refuses_a_checkout_root_that_does_not_hold_it(self):
+        root, head = self.make_checkout()
+        export, other = self.export(root), self.export(root)
+
+        done, embedded = self.build_with_env(export, exported=head, checkout_root=other)
+
+        self.assert_refused(done, embedded, "is not the checkout of")
 
     def test_tracked_edit_to_a_build_input_marks_the_sha_dirty(self):
         root, head = self.make_checkout()

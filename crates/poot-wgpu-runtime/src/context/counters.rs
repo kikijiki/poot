@@ -108,35 +108,16 @@ impl WgpuContext {
         std::sync::Arc::new(self.memory.record_alloc(role, bytes as u64))
     }
 
-    /// Record one native submission under `purpose` (Card 552's one physical-submission total: a
-    /// call site records exactly one purpose per submission, never more than one).
-    pub(crate) fn record_submit(&self, purpose: poot_runtime_common::CallPurpose) {
-        self.exec_counters.borrow_mut().record_submit(purpose);
+    /// The host time spent blocked in waits for the device since the context opened: every wait goes through
+    /// the one `wait` of this context. A monotonic total, for a caller that takes the difference across a call.
+    pub fn blocked_time(&self) -> std::time::Duration {
+        self.blocked.get()
     }
 
-    pub(crate) fn record_wait(&self, purpose: poot_runtime_common::CallPurpose) {
-        self.exec_counters.borrow_mut().record_wait(purpose);
-    }
-
-    /// Shorthand for the common `record_transfer(Upload, HostToDevice, bytes)` call every
-    /// `upload_*`/`write_*` site makes.
-    pub(crate) fn record_upload_transfer(&self, bytes: usize) {
-        self.record_transfer(
-            poot_runtime_common::CallPurpose::Upload,
-            poot_runtime_common::TransferDirection::HostToDevice,
-            bytes as u64,
-        );
-    }
-
-    pub(crate) fn record_transfer(
-        &self,
-        purpose: poot_runtime_common::CallPurpose,
-        direction: poot_runtime_common::TransferDirection,
-        bytes: u64,
-    ) {
-        self.exec_counters
-            .borrow_mut()
-            .record_transfer(purpose, direction, bytes);
+    /// Whether replays of this context write device timestamps: it was opened with
+    /// [`WgpuContext::new_with_device_timing`] on an adapter with `TIMESTAMP_QUERY`.
+    pub fn measures_device_time(&self) -> bool {
+        self.device_timing.get() && self.timestamps
     }
 }
 
@@ -230,23 +211,5 @@ impl Counter {
     }
     pub(crate) fn set(&self, value: usize) {
         self.0.store(value, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod test_only {
-    use super::*;
-
-    impl WgpuContext {
-        /// Typed, purpose-tagged native call/transfer counters (Card 552): physical submit/wait/transfer
-        /// counts by [`poot_runtime_common::CallPurpose`].
-        /// Independent of the diagnostic gauges above (`submits`, `pipeline_builds`, ...), and never
-        /// reset by a profiler reset - this is the cumulative cross-backend contract.
-        ///
-        /// Read by this crate's reconciliation tests only: the bench runner's pre-driver engines were its
-        /// one production reader.
-        pub(crate) fn execution_counters(&self) -> poot_runtime_common::ExecutionCounters {
-            self.exec_counters.borrow().clone()
-        }
     }
 }

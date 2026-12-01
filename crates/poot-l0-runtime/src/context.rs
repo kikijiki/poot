@@ -22,6 +22,8 @@ struct Inner {
     ordinal: u32,
     /// The PCI vendor id the device reports (`0x8086` for Intel).
     vendor_id: u32,
+    /// The time spent waiting on the queue ([`L0Context::blocked_time`]).
+    blocked: std::cell::Cell<std::time::Duration>,
     /// The driver's graph extension table. The driver owns it for as long as the loader stays loaded, which is
     /// as long as `loader` below.
     graph: NonNull<GraphTable>,
@@ -79,9 +81,21 @@ impl L0Context {
             queue,
             ordinal,
             vendor_id: properties.vendor_id,
+            blocked: std::cell::Cell::new(std::time::Duration::ZERO),
             graph,
             loader,
         })))
+    }
+
+    /// The host time spent waiting for the queue to drain since the context opened. A monotonic total, for a
+    /// caller that takes the difference across a call.
+    pub fn blocked_time(&self) -> std::time::Duration {
+        self.0.blocked.get()
+    }
+
+    /// Count one queue wait of `elapsed` into [`Self::blocked_time`].
+    pub(crate) fn record_blocked(&self, elapsed: std::time::Duration) {
+        self.0.blocked.set(self.0.blocked.get() + elapsed);
     }
 
     /// Whether `other` is a handle to this same context.

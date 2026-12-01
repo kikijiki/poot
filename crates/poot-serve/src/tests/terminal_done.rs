@@ -36,7 +36,7 @@ fn the_loops_terminal_done_publishes_its_count_before_the_event_is_delivered() {
             tx.send(EngineMsg::Generate(Box::new(job))).unwrap();
             drop(tx);
             let metrics = test_metrics(&label);
-            run_engine(&mut engine, &rx, &metrics);
+            run_engine(&mut engine, &rx, &metrics, &EngineHealth::starting());
             let at_delivery = terminal_delivery_probe::at_delivery().unwrap_or_else(|| {
                 panic!(
                     "{label}: the terminal must be delivered through GenEvent::deliver_done, which is \

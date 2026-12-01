@@ -281,6 +281,8 @@ impl RocmContext {
             pending: Mutex::default(),
             upload_ring: Mutex::default(),
             batch_waits: Arc::default(),
+            dispatch_checks: std::sync::atomic::AtomicU64::new(0),
+            blocked_nanos: std::sync::atomic::AtomicU64::new(0),
             wait_timeout: options.wait_timeout,
             device_timing,
         })

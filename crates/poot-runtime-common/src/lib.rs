@@ -12,16 +12,12 @@ pub mod host_memory;
 mod identity;
 mod memory;
 mod ring;
-pub mod telemetry;
 pub mod vulkan_probe;
 pub use dl::{DlError, Library, LoadScope};
 pub use identity::DeviceIdentity;
 pub use memory::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::BufferStorage;
 pub use ring::{RING_SLOTS, RingCursor, UPLOAD_CHUNK_BYTES, chunks, overlaps, slot_bytes};
-pub use telemetry::{
-    CallCounts, CallPurpose, Coverage, ExecutionCounters, TransferCounts, TransferDirection,
-};
 
 /// Failure while converting a logical element count into a native buffer layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

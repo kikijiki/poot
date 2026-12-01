@@ -314,6 +314,13 @@ impl<S: State> Driver<S> {
             side: Side::Right,
             feeds: &feeds,
         };
+        let _span = tracing::debug_span!(
+            "driver.encode",
+            entry = entry.id.raw(),
+            rows = n,
+            tokens = width,
+        )
+        .entered();
         let mut outputs = match self.execute(&entry, &columns, &frame, &mut NoLate) {
             Ok(outputs) => outputs,
             Err(error) => return Err(self.recover_encode(entry.exe, error)),

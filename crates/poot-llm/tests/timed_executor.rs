@@ -165,6 +165,26 @@ fn profiled_executor_reports_a_nonzero_device_time_rocm() {
     assert!(!sum.is_zero(), "the measured device sum is zero");
 }
 
+/// A profiled raw-Vulkan executor measures the generation's device time from its timestamp queries.
+/// Mutation: `open_timed_executor`'s Vulkan arm opens `VulkanDevice::new()` instead of
+/// `new_with_device_timing`; the engine refuses the detail (`InvalidOptions::DeviceTimingUnmeasured`), so
+/// the executor does not open and the row, with Vulkan required, is red.
+#[test]
+fn profiled_executor_reports_a_nonzero_device_time_vulkan() {
+    let Some(executor) = poot_runtime_common::device_skip::open_or_skip(
+        DeviceBackend::Vulkan,
+        open_timed_executor(BackendChoice::Vulkan, detail()),
+    ) else {
+        return;
+    };
+    let window = profiled_window(executor);
+    let sum = window
+        .device
+        .sum_of_dispatch_durations
+        .expect("a timed vulkan executor measures a device sum");
+    assert!(!sum.is_zero(), "the measured device sum is zero");
+}
+
 /// The untimed executor never fabricates a device time. Mutation: have `open_executor` open the timed wgpu
 /// device; the window then carries a sum and this row goes red.
 #[test]

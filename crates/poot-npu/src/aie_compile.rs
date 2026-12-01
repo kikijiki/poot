@@ -64,8 +64,8 @@ use std::sync::{LazyLock, Mutex};
 use crate::aie_bundle::{decode_bundle, encode_bundle};
 use crate::aie_recipe::{AieLinkRecipe, canonical_field};
 use poot_codegen::{
-    AIE_CORE_PROLOGUE, ArtifactTooLarge, CODEGEN_SRC_HASH, CodegenError, CodegenTarget, EmitError,
-    KernelCache, KernelId, KernelKey, Toolchain, compile_with, try_arg_schema,
+    AIE_CORE_PROLOGUE, ArtifactTooLarge, CodegenError, CodegenTarget, EmitError, KernelCache,
+    KernelId, KernelKey, Toolchain, codegen_source_hash, compile_with, try_arg_schema,
 };
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError, AieLinkedArtifact};
@@ -403,7 +403,7 @@ impl AieIdentity {
         canonical_field(&mut core, "numerics", core_abi.numerics);
         canonical_field(&mut core, "core-abi", &core_abi.revision.to_string());
         canonical_field(&mut core, "prologue", core_abi.prologue);
-        canonical_field(&mut core, "codegen", CODEGEN_SRC_HASH);
+        canonical_field(&mut core, "codegen", codegen_source_hash());
         canonical_field(
             &mut core,
             "flags",

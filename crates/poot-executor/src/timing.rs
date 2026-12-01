@@ -1,18 +1,18 @@
 //! Timing collection options (Card 552): typed configuration, never an environment switch
 //! (`poot/AGENTS.md`'s "execution choices are typed configuration, never env vars in library
-//! code"). `TimingOptions` governs two independent things:
+//! code").
 //!
-//! - how much [`crate::Engine`] retains in its own bounded [`poot_profile::TimingSnapshot`]
-//!   (`max_retained_steps`/`max_retained_dispatch_records`), which never perturbs execution: it is
-//!   host-side bookkeeping over numbers the step already produces;
-//! - whether the concrete [`crate::Device`] was constructed to request per-dispatch device
-//!   timestamps at all (a backend-specific capability, decided when the `Device` is built, e.g.
-//!   `WgpuDevice::new_with_device_timing`), which `TimingOptions::Detailed` documents the intent for but
-//!   does not itself switch on a running device.
+//! [`TimingOptions`] says how much [`crate::Engine`] retains in its own bounded
+//! [`poot_profile::TimingSnapshot`]. Retention is host-side bookkeeping over numbers the step already
+//! produces and never perturbs execution. Whether device time is measured is the device's: it is opened
+//! with timing or without (a backend's `new_with_device_timing`) and says so
+//! ([`crate::Device::measures_device_time`]). The engine takes `Detailed` only over a device that
+//! measures, and refuses it otherwise ([`DeviceTimingUnmeasured`]).
 //!
 //! The default, [`TimingOptions::CountersOnly`], retains no per-dispatch detail and asks nothing
-//! extra of the device: cumulative counters (step/dispatch counts, host-wall partitions) are always
-//! produced regardless of this setting, since measuring them costs nothing beyond `Instant::now()`.
+//! extra of the device: cumulative counters (step/dispatch counts, host-wall partitions, the host cost of
+//! each replay) are always produced regardless of this setting, since measuring them costs nothing beyond
+//! `Instant::now()`.
 
 /// How much bounded per-dispatch detail [`crate::Engine`] retains.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -22,12 +22,25 @@ pub enum TimingOptions {
     /// coverage").
     #[default]
     CountersOnly,
-    /// Bounded per-dispatch device-time detail. Retrieving it on a real device typically requires
-    /// requesting timestamps on the replayed work, which some backends can only do without an
-    /// extra, undisclosed synchronization by riding the step's own existing `synchronize()` call;
-    /// a caller that cannot arrange that must label the run diagnostic/perturbed rather than use it
-    /// as unprofiled throughput evidence (Card 552 scope).
+    /// Bounded per-dispatch device-time detail, over a device that measures
+    /// ([`crate::Device::measures_device_time`]). Collecting timestamps on a real device changes how work is
+    /// submitted, so a detailed run is diagnostic (Card 552 scope): never unprofiled throughput evidence.
     Detailed(DetailedTiming),
+}
+
+impl TimingOptions {
+    /// Whether an executor over `device` may retain what these options ask for: detail needs a device
+    /// that measures it. The one check every executor makes when it is built.
+    pub(crate) fn admit<D: crate::Device>(&self, device: &D) -> Result<(), DeviceTimingUnmeasured> {
+        match self {
+            TimingOptions::Detailed(_) if !device.measures_device_time() => {
+                Err(DeviceTimingUnmeasured {
+                    backend: device.backend_name(),
+                })
+            }
+            TimingOptions::CountersOnly | TimingOptions::Detailed(_) => Ok(()),
+        }
+    }
 }
 
 /// Bounds and policy for detailed per-dispatch retention.
@@ -39,11 +52,11 @@ pub struct DetailedTiming {
     pub max_retained_steps: usize,
     /// Maximum retained per-dispatch records across every retained step combined.
     pub max_retained_dispatch_records: usize,
-    /// Maximum number of in-flight device query resources (e.g. timestamp query sets) a `Device`
-    /// may hold at once while collecting this detail.
+    /// The bound a device that holds a query resource per submission is opened with (wgpu's un-drained
+    /// timestamp readbacks): past it, the device waits for the oldest before it issues another, and a
+    /// resource is freed only once its completion is proven. The engine does not read it; the code that opens
+    /// the device from these options does.
     pub max_in_flight_queries: usize,
-    /// What a `Device` does once `max_in_flight_queries` would otherwise be exceeded.
-    pub drain_policy: DrainPolicy,
 }
 
 impl DetailedTiming {
@@ -66,20 +79,19 @@ impl DetailedTiming {
             max_retained_steps,
             max_retained_dispatch_records,
             max_in_flight_queries,
-            drain_policy: DrainPolicy::WaitForCapacity,
         }
     }
 }
 
-/// What a `Device` does once its in-flight query-resource bound would otherwise be exceeded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DrainPolicy {
-    /// Wait for the oldest in-flight query resource to complete before issuing another past the
-    /// bound; a resource is reused or freed only after completion is proven, never while pending
-    /// (Card 552 scope: "dropping detail must not free pending resources or block execution" - this
-    /// policy only ever waits for resources this same step is about to replace, not an unrelated
-    /// consumer's pending read).
-    WaitForCapacity,
+/// [`TimingOptions::Detailed`] was asked of a device that does not measure device time: it was opened
+/// without timing, or its runtime or adapter cannot timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "detailed timing needs a device that measures device time, and this {backend} device does not: open it with device timing, or ask for counters only"
+)]
+pub struct DeviceTimingUnmeasured {
+    /// The device's [`crate::Device::backend_name`].
+    pub backend: &'static str,
 }
 
 #[cfg(test)]
@@ -112,6 +124,5 @@ mod tests {
         assert_eq!(d.max_retained_steps, 8);
         assert_eq!(d.max_retained_dispatch_records, 256);
         assert_eq!(d.max_in_flight_queries, 4);
-        assert_eq!(d.drain_policy, DrainPolicy::WaitForCapacity);
     }
 }

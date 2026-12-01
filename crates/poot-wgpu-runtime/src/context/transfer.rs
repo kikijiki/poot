@@ -90,7 +90,6 @@ impl WgpuContext {
                 contents: bytemuck::cast_slice(data),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
-        self.record_upload_transfer(std::mem::size_of_val(data));
         WgpuBuffer {
             buf,
             elem_count: data.len(),
@@ -115,7 +114,6 @@ impl WgpuContext {
                 contents: bytemuck::cast_slice(data),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
-        self.record_upload_transfer(std::mem::size_of_val(data));
         WgpuBuffer {
             buf,
             elem_count: data.len(),
@@ -142,7 +140,6 @@ impl WgpuContext {
                 contents: bytemuck::cast_slice(data),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
-        self.record_upload_transfer(std::mem::size_of_val(data));
         WgpuBuffer {
             buf,
             elem_count: data.len(),
@@ -166,7 +163,6 @@ impl WgpuContext {
                 contents: bytemuck::cast_slice(data),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             });
-        self.record_upload_transfer(std::mem::size_of_val(data));
         WgpuBuffer {
             buf,
             elem_count: data.len(),
@@ -238,10 +234,12 @@ impl WgpuContext {
     /// [`WgpuError::DeviceLost`]. Every later call is refused as [`WgpuError::Poisoned`].
     fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), WgpuError> {
         self.health.check_live("wait")?;
+        let started = std::time::Instant::now();
         let polled = self.device.poll(wgpu::PollType::Wait {
             submission_index: submission,
             timeout: Some(self.wait_timeout),
         });
+        self.blocked.set(self.blocked.get() + started.elapsed());
         match polled {
             Ok(_) => self.health.check_not_lost(),
             Err(wgpu::PollError::Timeout) => {
@@ -366,7 +364,6 @@ impl WgpuContext {
                 pending = 0;
             }
         }
-        self.record_upload_transfer(len);
         Ok(())
     }
 }
@@ -411,7 +408,6 @@ pub(crate) mod test_only {
                         | wgpu::BufferUsages::COPY_SRC
                         | wgpu::BufferUsages::COPY_DST,
                 });
-            self.record_upload_transfer(std::mem::size_of_val(data));
             WgpuBuffer {
                 buf,
                 elem_count: data.len(),
@@ -439,7 +435,6 @@ pub(crate) mod test_only {
                         | wgpu::BufferUsages::COPY_SRC
                         | wgpu::BufferUsages::COPY_DST,
                 });
-            self.record_upload_transfer(std::mem::size_of_val(data));
             WgpuBuffer {
                 buf,
                 elem_count: data.len(),
@@ -470,7 +465,6 @@ pub(crate) mod test_only {
             );
             self.queue
                 .write_buffer(&buf.buf, 0, bytemuck::cast_slice(data));
-            self.record_upload_transfer(std::mem::size_of_val(data));
             Ok(())
         }
 
@@ -487,9 +481,7 @@ pub(crate) mod test_only {
         /// pre-contract executor.
         pub(crate) fn flush_uploads_and_wait(&self) -> Result<(), WgpuError> {
             self.native_submits.set(self.native_submits.get() + 1);
-            self.record_submit(poot_runtime_common::CallPurpose::Upload);
             self.queue.submit([]);
-            self.record_wait(poot_runtime_common::CallPurpose::Upload);
             self.poll_wait()
         }
     }

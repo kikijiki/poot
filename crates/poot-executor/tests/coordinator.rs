@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use poot_executor::{
     Collectives, Coordinator, CoordinatorError, DetailedTiming, Device, DeviceDispatch,
-    DeviceGroup, DeviceTime, DispatchDeviceTime, Engine, ExecError, ExecutableId, Executor,
-    MeasuredDeviceTime, NativeCounters, NoSync, StepInputs, SupportBound, TimingOptions,
+    DeviceGroup, DeviceTime, DeviceTimingUnmeasured, DispatchDeviceTime, Engine, ExecError,
+    ExecutableId, Executor, MeasuredDeviceTime, NativeCounters, NoSync, StepInputs, SupportBound,
+    TimingOptions,
 };
 use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
@@ -84,6 +85,8 @@ struct World {
     lost: Cell<Option<usize>>,
     /// Whether the devices measure their own time: [`dispatch_time`] per dispatch.
     timed: Cell<bool>,
+    /// The device that says it does not measure device time.
+    unmeasuring: Cell<Option<usize>>,
     /// Directed routes the fake refuses to open.
     refused_routes: RefCell<Vec<(usize, usize)>>,
     /// Free memory every device reports; `None` is a device that cannot say.
@@ -359,6 +362,10 @@ impl Device for FakeDevice {
         }
         self.replayed = 0;
         Ok(())
+    }
+
+    fn measures_device_time(&self) -> bool {
+        self.world.unmeasuring.get() != Some(self.index)
     }
 
     fn replay(&mut self, recording: &Rc<Recording>) -> Result<(), Injected> {
@@ -718,6 +725,40 @@ fn reference(world: &Rc<World>) -> Rig<Engine<FakeDevice>> {
         entry,
         probes,
     }
+}
+
+/// A group asked to retain detail is refused when any of its devices does not measure, before it holds an
+/// engine; counters only asks nothing of them. Mutation: drop the `timing.admit(device)?` loop in
+/// `Coordinator::with_timing`; the detailed group is built.
+#[test]
+fn a_detailed_group_is_refused_when_one_device_does_not_measure() {
+    let world = Rc::new(World::new());
+    world.unmeasuring.set(Some(1));
+    let group = |timing| {
+        Coordinator::with_timing(
+            vec![
+                (DeviceId(0), device(&world, 0)),
+                (DeviceId(1), device(&world, 1)),
+            ],
+            timing,
+        )
+        .map(drop)
+    };
+
+    let refused = group(TimingOptions::Detailed(DetailedTiming::every_step(
+        4, 64, 4,
+    )));
+
+    assert!(
+        matches!(
+            refused,
+            Err(CoordinatorError::DeviceTimingUnmeasured(
+                DeviceTimingUnmeasured { backend: "fake" }
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(group(TimingOptions::CountersOnly).is_ok());
 }
 
 fn coordinated(world: &Rc<World>, devices: &[u32]) -> Rig<Coordinator<FakeDevice>> {

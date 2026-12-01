@@ -1426,6 +1426,90 @@ mod tests {
         );
     }
 
+    /// POOT-1275: a handoff copies rows exactly or not at all. Under its narrowing contract an Intel NPU rounds
+    /// every f32 value it computes to f16, a gathered row included, so a handoff that reads an f32 home there is
+    /// refused naming the device. With no contract recorded the NPU moves the f32 rows as they are, and the same
+    /// handoff compiles.
+    /// Mutation: drop the `InexactStage` check in `compile_handoff`; the narrowing NPU returns a program.
+    #[test]
+    fn a_handoff_an_intel_npu_would_round_is_refused() {
+        use poot_graph_ir::analysis::NumericsProperty;
+        use poot_graph_ir::{Outputs, StateRole};
+        use poot_graph_plan::handoff::{HandoffCapacity, HandoffError, compile_handoff};
+        use poot_graph_plan::multi_device::{DeviceId, plan_residency};
+        use poot_graph_plan::staged::{StagedCompileError, TargetSet};
+        use poot_target::{Backend, DeviceCaps, MemoryDomain, MemoryTopology, ShareMechanisms};
+
+        let b = Builder::for_tests();
+        let carried = b
+            .state_input("mix", f(DType::F32, &[4, 8]), StateRole::Recurrent)
+            .unwrap();
+        let drive = b.constant("drive", f(DType::F32, &[4, 8])).unwrap();
+        let next = b.binary(ElementwiseBinOp::Add, carried, drive).unwrap();
+        let graph = b
+            .finish(Outputs::new(next).with_state(&[(carried, next)]))
+            .unwrap();
+
+        let memory = MemoryTopology {
+            domain: MemoryDomain::Host,
+            share: ShareMechanisms {
+                export: &[],
+                import: &[],
+            },
+            staging: Queried::Unknown,
+            host_memory_bytes: Queried::Known(64 << 30),
+        };
+        let gpu = Target::Gpu {
+            backend: Backend::Nvptx,
+            caps: DeviceCaps {
+                memory_budget_bytes: Some(1 << 30),
+                ..DeviceCaps::ptx_default()
+            },
+        };
+        let options = CompileOptions {
+            npu: Some(npu_lowering()),
+            ..CompileOptions::new(CompileLimits::STANDARD)
+        };
+        let (npu, other) = (DeviceId(0), DeviceId(1));
+        let handoff = |caps: VpuCaps| {
+            let target = Target::Npu(NpuTarget::Vpu {
+                target: VpuTargetId::Npu4,
+                caps: VpuCaps {
+                    memory_budget_bytes: Queried::Known(1 << 30),
+                    ..caps
+                },
+            });
+            let targets =
+                TargetSet::new(vec![(npu, target, memory), (other, gpu, memory)]).unwrap();
+            let plan = plan_residency(&graph, &targets, &[npu, other], &options)
+                .expect("each device homes the state");
+            // The narrowing casts around a carried state and leaves its stored dtype alone.
+            let home = plan.home_on("mix", npu).expect("a home on the NPU");
+            assert_eq!(home.stored.aval.dtype, DType::F32);
+            let capacity = HandoffCapacity {
+                rows: std::num::NonZeroUsize::MIN,
+                pool_slots: None,
+            };
+            compile_handoff(&plan, npu, other, capacity, &targets, &options)
+        };
+
+        handoff(caps()).expect("with no contract the NPU moves the f32 rows as they are");
+        let error = handoff(narrowing_caps()).map(|_| ()).unwrap_err();
+        let StagedCompileError::Handoff(error) = error else {
+            panic!("expected a handoff refusal, got {error}");
+        };
+        assert!(
+            matches!(
+                *error,
+                HandoffError::InexactStage {
+                    device,
+                    produced: NumericsProperty::Narrowing,
+                } if device == npu
+            ),
+            "{error:?}"
+        );
+    }
+
     /// An Intel NPU's artifact is the whole graph: its vendor compiler takes every equation at once, so
     /// `package` groups nothing and the granularity names no region limits.
     /// Mutation: map `Target::Vpu` to `ArtifactGranularity::Kernel` in `Target::granularity`; this row fails.

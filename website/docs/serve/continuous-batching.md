@@ -31,6 +31,7 @@ Batch composition changes between steps without compiling anything: every step r
 
 - A step the driver refuses before running fails only the requests of that step; serving goes on.
 - A step that may have been half applied (a device fault, a poisoned device) fails every request, and the engine is dead: `GET /health` answers `503` with `"status": "dead"`, the cause (`panicked` or `fault`) and the reason.
+- A step that never returns (a hung device) leaves the engine thread alive. Once the engine has had work for `--stall-timeout-secs` with nothing completing, `GET /health` answers `503` with `"status": "stalled"`. The server does not restart itself: a supervisor that probes `/health` decides.
 - During shutdown `/health` answers `503` with `"status": "draining"` while in-flight requests finish.
 
 Row count and positions are not options; the engine plan fits them to the device ([Configuration](./configuration.md)).

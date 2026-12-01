@@ -449,7 +449,53 @@ pub trait Device {
     }
     /// Submit one recording. A step replays one recording per stage, in stage order, between one
     /// [`Self::begin_step`] and one [`Self::synchronize`].
+    ///
+    /// # Host cost
+    ///
+    /// A replay submits what record built. Everything that can refuse a dispatch for what it is (its launch
+    /// kind, element schema, geometry or binding) is decided in [`Self::dispatch`], [`Self::copy`] and
+    /// [`Self::finish`], so a replay re-validates no dispatch. The objects a dispatch is made of (pipeline,
+    /// binding set, kernarg, packet, graph node, run object) are built there too.
+    ///
+    /// What a replay may still cost the host:
+    ///
+    /// - per dispatch, only the work the backend cannot keep from one replay to the next: nothing (one graph
+    ///   launch, a prerecorded command buffer or packet block), one encode (an API that cannot resubmit a command
+    ///   buffer), resetting the error word of a kernel that can trap, or, for a device that runs a dispatch over
+    ///   staging memory of its own, copying and cache-syncing its tensors;
+    /// - per submission, what a submission uses up: a command buffer and its encoder, a completion signal;
+    /// - on a device opened to measure device time ([`Self::measures_device_time`]), the timing objects it
+    ///   cannot reuse, which may be one per dispatch (a completion signal per packet) or sized by the dispatches
+    ///   (a timestamp query set and its read-back buffers). A device without device timing creates no object
+    ///   per dispatch at a replay.
+    ///
+    /// A replay can fail on the state of the device (lost, poisoned, a queue that stays full), on how a launch
+    /// it waits for ends (a failed run, a missed deadline, a kernel trap), and on data a device checks around
+    /// the launch (an Intel NPU with a narrowing contract reads the inputs and results of each replay and
+    /// refuses a value outside the contract's range). It never fails on what a dispatch is.
+    ///
+    /// The engine measures each call and publishes the host microseconds per replay
+    /// ([`poot_profile::ReplayTiming`]), which [`Self::blocked_time`] lets it separate from the waits.
     fn replay(&mut self, recording: &Self::Recording) -> Result<(), Self::Error>;
+
+    /// A monotonic total of the host time this device has spent blocked in waits it issued itself: a watchdog
+    /// window or a fence inside a replay, a queue that was full, the run of a device that executes
+    /// synchronously. The engine reads it before and after each [`Self::replay`] and takes the difference out
+    /// of the call's wall, so only that difference means anything. A device whose replay waits on nothing
+    /// returns a total that a replay leaves unchanged. `None`, the default, for a device that cannot tell its
+    /// waits from its own work: the profile then reports no host cost per replay, never a wall that holds the
+    /// device's run.
+    fn blocked_time(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether this device was opened to measure device time, and can: [`Self::device_time`] then reports
+    /// `Measured` for the steps it can time. The engine asks it once, and refuses
+    /// [`crate::TimingOptions::Detailed`] over a device that answers `false`, so detail nobody measures is an
+    /// error at open and not a profile of `Unknown`. The default is `false`.
+    fn measures_device_time(&self) -> bool {
+        false
+    }
 
     /// Overwrite `len` bytes of `dst` from byte `offset`, ordered before the next submitted step. A
     /// range outside `dst` is a device error. The device hands out host memory it can transfer from:
@@ -476,7 +522,8 @@ pub trait Device {
     fn read(&mut self, src: &Self::Buffer, out: &mut [u8]) -> Result<(), Self::Error>;
     /// Wait for the submitted work and raise any staged kernel-assert fault (Card 531c).
     fn synchronize(&mut self) -> Result<(), Self::Error>;
-    /// The device time of the last synchronized step; [`DeviceTime::Unknown`] when the device cannot measure.
+    /// The device time of the last synchronized step; [`DeviceTime::Unknown`] when the device does not
+    /// measure ([`Self::measures_device_time`]) or could not time this step.
     fn device_time(&self) -> DeviceTime;
 
     /// Abort a scoped transaction after an unsuccessful `begin`/`dispatch`/`copy`/`finish`: publish no

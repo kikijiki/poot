@@ -338,10 +338,10 @@ fn sixteen_tensor_parallel_steps_upload_the_weight_shares_once_on_ptx() {
 }
 
 /// A tensor group opened as serve opens it under `--device-timing` ([`open_timed_group`]) measures
-/// every stage of every step on the stage's own GPU.
+/// every stage of every step on the stage's own GPU, and publishes the host cost per replay.
 ///
 /// Mutation: open the ranks with `TimingOptions::CountersOnly` in `group_of`; no stage has a device
-/// time.
+/// time. Mutation: remove `PtxDevice::blocked_time` (the trait's `None`); no replay has a host cost.
 #[test]
 fn a_timed_tensor_parallel_group_measures_every_stage_on_ptx() {
     // The skip is `open_two`'s; the group then opens the same two GPUs itself.
@@ -374,6 +374,14 @@ fn a_timed_tensor_parallel_group_measures_every_stage_on_ptx() {
         .collect();
     let published: Vec<(u64, u32, u32)> = report.stages.keys().copied().collect();
     assert_eq!(published, expected, "every stage, on its own GPU");
+    // POOT-1254: both GPUs say how long their replays blocked, so the group has a host cost per replay.
+    let replay = report.host.replay;
+    assert!(
+        replay.replays >= steps.len() as u64 * program.stages().count() as u64
+            && replay.host_us_per_replay().is_some_and(|us| us > 0.0),
+        "every stage's replay is counted and costed: {replay:?}"
+    );
+    eprintln!("ptx two-GPU timed group replay cost: {replay:?}");
     for (stage, bucket) in &report.stages {
         assert_eq!(bucket.steps, steps.len() as u64, "{stage:?}");
         assert!(

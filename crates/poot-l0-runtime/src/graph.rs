@@ -335,8 +335,10 @@ impl L0Context {
             )
         })?;
         let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        let started = std::time::Instant::now();
         // SAFETY: the queue is live.
         let waited = unsafe { (self.funcs().command_queue_synchronize)(self.queue(), nanos) };
+        self.record_blocked(started.elapsed());
         if waited == ZE_RESULT_NOT_READY {
             return Err(L0Error::Timeout {
                 millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
