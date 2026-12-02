@@ -9,8 +9,9 @@
 //! so a wait always names the current step's record. A graph retains the buffers it names until it is
 //! destroyed; the coordinator owns the events.
 //!
-//! Only routes the hardware connects directly are admitted: a copy that would stage through the host
-//! cannot be captured, so [`Collectives::open_route`] refuses it and no fallback exists.
+//! A peer route is admitted only where the hardware connects the two GPUs directly: a copy that
+//! would stage through the host cannot be captured, so [`Collectives::open_route`] refuses it, and the
+//! coordinator runs the program's planned peer transfer no other way.
 
 use poot_executor::{Collectives, NativeCounters, SupportBound};
 use poot_ptx_runtime::PtxSyncEvent;

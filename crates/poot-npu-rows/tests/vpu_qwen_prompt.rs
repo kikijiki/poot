@@ -193,7 +193,7 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
         compile_single(&state_reader(&narrowed), target, &options).expect("the reader compiles");
 
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::clone(&map))
+        .load_weights(Arc::clone(&store), Arc::clone(&map), None)
         .unwrap();
     let vendor_started = Instant::now();
     let entry = engine.add_entry(exe, &program).unwrap();

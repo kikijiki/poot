@@ -1,44 +1,65 @@
-//! The captured coordinator: one [`Executor`] over several devices (target architecture section 4).
+//! The coordinator: one [`Executor`] over several devices, of one kind or of several (target
+//! architecture section 4, ADR-0118 decision 8).
 //!
-//! A [`Coordinator`] drives one [`Engine`] per device of its target set and runs the multi-device
-//! [`StagedProgram`] `compile_staged` produces: each device loads its own stages, a boundary value that
-//! crosses devices is a [`Transfer`](poot_graph_plan::staged::Transfer), and a step is the stages'
-//! recordings replayed in stage order. A step runs the one step lifecycle (`crate::step`), so it
-//! publishes the same timing an engine's does, with each stage's device time on its own device's clock.
-//! Nothing here interprets a graph: binding, the exact export/import ABI, state commit and faults are
-//! the engine's shared stage walk, and the coordinator adds only what sits *between* stages.
+//! A [`Coordinator`] drives one [`Engine`] per device of its target set, each behind the object-safe
+//! part, and runs the [`StagedProgram`]s whose stages sit on them: each device loads its own stages, a
+//! boundary value that crosses devices is a [`Transfer`](poot_graph_plan::staged::Transfer), and a step
+//! is the stages' recordings replayed in stage order. A step runs the one step lifecycle (`crate::step`),
+//! so it publishes the same timing an engine's does, with each stage's device time on its own device's
+//! clock. Nothing here interprets a graph: binding, the exact export/import ABI, state commit and faults
+//! are the engine's shared stage walk, and the coordinator adds only what sits *between* stages. It
+//! runs on one thread, so a device whose buffers are not `Send` is one like any other.
 //!
-//! A stage's recording is one scoped transaction, exactly the engine's: `begin`, the stage's own
-//! dispatches and state commit, `finish`. The coordinator adds one thing inside that transaction (the
-//! engine's `StageSeams`): for each transfer out of the stage, a peer copy of the exported value into
-//! the consumer device's import buffer, after the last dispatch. Ordering between devices is by event
-//! at replay: right after a stage's recording is replayed its device records the stage's events, and
-//! right before a consumer's recording is replayed its device waits for them, so every wait names the
-//! record enqueued for the same step, producer first. A device may therefore hold several recordings of
-//! one entry (rank 0, rank 1, rank 0 again); the entry still has one recording session per device, and
-//! a warm step creates nothing.
+//! Each transfer takes the route the planner stated for it, admitted when the entry is added and never
+//! replaced by another:
 //!
-//! The step's one host wait is the completion at the end: every device is synchronized once, in rank
-//! order, after every stage has been enqueued. There is no host sync between stages (a pooled program
-//! with sync points is refused; `compile_staged` already refuses to pool across devices).
+//! - [`Route::Peer`], between two devices of one kind with [`Collectives`](crate::Collectives). The
+//!   producing stage's own recording transaction ends (the engine's `StageSeams`) in a peer copy of the
+//!   exported value into the consumer's import buffer. Ordering is by event at replay: right after a
+//!   stage's recording is replayed its device records the stage's events, and right before a consumer's
+//!   recording is replayed its device waits for them, so every wait names the record enqueued for the
+//!   same step, producer first.
+//! - [`Route::HostStaged`], between any two devices, through a staging buffer the coordinator
+//!   allocates for the transfer when the entry is added and keeps for the entry's lifetime (ADR-0112
+//!   decision 7). Two devices of two runtimes share no event, so the order is the host's: right after
+//!   the producing stage is replayed the host waits for its device (counted, in
+//!   [`DeviceCounters::host_waits`] and the executor's waits) and reads the value into staging, and right
+//!   before the consuming stage is replayed it writes staging into the import buffer.
 //!
-//! Admission is complete before any device work: the stage and device placement, the directed routes (a
-//! route that would need host staging is refused, there is no fallback), and a conservative bound of the
-//! support allocations against each device's free memory.
+//! State that two devices address is a shared home of the executable's [`ResidencyPlan`]: allocated by
+//! one device and imported by the others when the executable is loaded, acquired and published by the
+//! recordings that bind it. A step orders only the stages a transfer connects, and between steps every
+//! device has been waited for, so a shared home is written by one step and read by a later one.
+//!
+//! A device may hold several recordings of one entry (rank 0, rank 1, rank 0 again); the entry still
+//! has one recording session per device, and a warm step creates nothing. Apart from the host-staged
+//! transfers, the step's one host wait is the completion at the end: every device is synchronized once,
+//! in rank order, after every stage has been enqueued. A pooled program with sync points is refused,
+//! so the program itself puts no host sync between stages (`compile_staged` already refuses to pool
+//! across devices). A step's timing counts the waits between stages as wait, not as encode.
+//!
+//! Admission is complete before any device work: the stage and device placement, each transfer's route,
+//! the states against the executable's homes, and the memory everything the coordinator holds and is
+//! about to hold takes in each memory domain.
 //!
 //! A stage's recording on one device may write a buffer, or wait for an event, that another device
 //! owns, so nothing is released before every device is proven finished. A step that fails part way
 //! through its enqueue waits for every device before it returns, and so does dropping the coordinator.
 
+mod admission;
 mod group;
+mod part;
 
 use poot_runtime_common::BufferRole;
-use std::collections::HashMap;
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use poot_graph_ir::SlotKey;
-use poot_graph_plan::multi_device::TopologyError;
+use poot_graph_plan::multi_device::{
+    AccountingError, Allocation, ResidencyPlan, Route, TopologyError,
+};
 use poot_graph_plan::{
     multi_device::topology::DeviceId, staged::StageId, staged::StagedProgram, staged::TargetSet,
     staged::TensorParallel, staged::TransferId,
@@ -47,18 +68,19 @@ use poot_profile::{HostTiming, ReplayTiming, StageTiming};
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
 
-use crate::device::{
-    Collectives, Device, DeviceTime, DispatchDeviceTime, MeasuredDeviceTime, NativeCounters,
-};
-use crate::engine::{Engine, EntryPart, Outgoing, StageSeams, device_error};
+use crate::device::{Device, DeviceTime, DispatchDeviceTime, MeasuredDeviceTime, NativeCounters};
+use crate::engine::{Engine, EntryPart};
 use crate::error::{BindError, ChainError, DeviceLoadError, ExecError};
 use crate::handle::Table;
-use crate::step::{StepLifecycle, StepMeasurement, StepTimer, coverage_of, run_step};
+use crate::step::{Enqueued, StepLifecycle, StepMeasurement, StepTimer, coverage_of, run_step};
 use crate::{
     ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
     ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StageStats,
     StateScope, StepInputs, StepOutputs, TimingOptions,
 };
+
+use admission::Demand;
+use part::{Part, PeerSend};
 
 pub use group::{DeviceGroup, GroupSupport};
 
@@ -83,32 +105,59 @@ pub enum CoordinatorError {
     /// The program has host sync points, which a multi-device program cannot have; carries their count.
     #[error("the program has {0} host sync point(s); a multi-device program has none")]
     HostSync(usize),
-    /// The device refused to open the directed route a transfer needs.
+    /// A transfer's planned route cannot be run between its two devices. Nothing is routed another way.
     #[error("route {from:?} -> {to:?} is not available: {source}")]
     Route {
         /// The sending device.
         from: DeviceId,
         /// The receiving device.
         to: DeviceId,
-        /// The device's own refusal.
-        source: Box<dyn std::error::Error + Send + Sync>,
+        /// Why.
+        source: RouteRefusal,
     },
-    /// An entry's recording support does not fit in the device's free memory.
-    #[error(
-        "device {device:?}: recording support is bounded at {need} bytes and only {free} are free"
-    )]
-    SupportBound {
-        /// The device that cannot hold the support allocations.
+    /// A device that would hold or address memory states no budget: an unknown budget is refused, never
+    /// read as unlimited.
+    #[error("device {device:?} states no memory budget, so what it holds cannot be admitted")]
+    UnknownBudget {
+        /// The device.
         device: DeviceId,
-        /// The conservative byte bound of the entry's support allocations.
+    },
+    /// What the coordinator holds and the load adds does not fit a memory domain's capacity or a
+    /// device's budget.
+    #[error(transparent)]
+    Capacity(AccountingError),
+    /// What the load would newly put in the host's memory is more than the host can still give,
+    /// whichever devices put it there.
+    #[error(
+        "the load needs {need} new bytes of the host's memory and the host can give only {free}"
+    )]
+    HostMemory {
+        /// The new bytes: every `Host` device's, and the new host staging.
+        need: u64,
+        /// What the host said it could still give.
+        free: u64,
+    },
+    /// The host's free memory is not known, so what the load puts there cannot be admitted.
+    #[error("the host's free memory is unknown, so {need} new bytes of it cannot be admitted")]
+    UnknownHostMemory {
+        /// The new bytes.
+        need: u64,
+    },
+    /// What the load would newly put on a device, with a bound on the native objects its recordings
+    /// create, is more than the device's runtime says is free.
+    #[error("device {device:?}: the load is bounded at {need} new bytes and only {free} are free")]
+    DeviceMemory {
+        /// The device that cannot hold it.
+        device: DeviceId,
+        /// The new bytes.
         need: u64,
         /// Free device memory the runtime reported.
         free: u64,
     },
-    /// The device cannot report how much memory is free, so the entry's support allocations cannot be
-    /// bounded: an unknown budget is refused, never read as unlimited.
+    /// The device cannot report how much memory is free, so what the load puts on it cannot be bounded:
+    /// an unknown budget is refused, never read as unlimited.
     #[error(
-        "device {device:?} cannot report its free memory, so recording support cannot be bounded"
+        "device {device:?} cannot report its free memory, so what the load adds cannot be bounded"
     )]
     UnknownFreeMemory {
         /// The device that cannot report its free memory.
@@ -117,6 +166,28 @@ pub enum CoordinatorError {
     /// The coordinator was asked to retain detail over a device that measures no device time.
     #[error(transparent)]
     DeviceTimingUnmeasured(#[from] DeviceTimingUnmeasured),
+}
+
+/// Why a transfer's route is refused.
+#[derive(Debug, thiserror::Error)]
+pub enum RouteRefusal {
+    /// A peer copy was planned between devices of two kinds.
+    #[error("a peer copy needs two devices of one kind, and these are of two ({from} and {to})")]
+    Kinds {
+        /// The sending device's runtime.
+        from: &'static str,
+        /// The receiving device's runtime.
+        to: &'static str,
+    },
+    /// A peer copy was planned between devices of a kind without collectives.
+    #[error("a {backend} device has no collectives, so it copies to no peer")]
+    NoCollectives {
+        /// The devices' runtime.
+        backend: &'static str,
+    },
+    /// The sending device refused to open the route.
+    #[error(transparent)]
+    Device(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<CoordinatorError> for ExecError {
@@ -139,14 +210,25 @@ pub struct DeviceCounters {
     pub launches: u64,
     /// Planned dispatches the replayed recordings hold.
     pub dispatches: u64,
-    /// Peer copies this device issued as the sender.
+    /// Transfers this device sent, over every route, over all steps.
     pub transfers: u64,
+    /// The bytes those transfers carried.
+    pub transfer_bytes: u64,
+    /// Of those bytes, the ones that went through the coordinator's host staging.
+    pub staged_bytes: u64,
+    /// Staging buffers allocated for the host-staged transfers into this device: one per transfer, when
+    /// its entry is added.
+    pub staging_allocations: u64,
+    /// Times the host waited, mid step, for this device to finish a stage another device reads through
+    /// host staging.
+    pub host_waits: u64,
     /// Events the coordinator recorded on this device, over all steps.
     pub event_records: u64,
     /// Events the coordinator made this device wait for, over all steps.
     pub event_waits: u64,
     #[cfg(any(test, feature = "test-support"))]
-    /// The device runtime's own counters of what it created and launched.
+    /// The device runtime's own counters of what it created and launched; all zero for a kind without
+    /// collectives.
     pub native: NativeCounters,
 }
 
@@ -161,24 +243,27 @@ pub struct CoordinatorCounters {
     pub devices: Vec<DeviceCounters>,
 }
 
-/// What preparing one entry on one device is planned to allocate beyond the engine's own buffers.
+/// What preparing one entry on one device is planned to allocate for the transfers into it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SupportPlan {
     /// Bytes of the import buffers the device's incoming transfers write: exact.
     pub import_bytes: u64,
-    /// Events the device's outgoing transfers publish: exact.
+    /// Bytes of the host staging buffers of the host-staged transfers into the device: exact, in the
+    /// host's memory.
+    pub host_staging_bytes: u64,
+    /// Events the device's peer transfers publish: exact.
     pub events: u64,
     /// Recordings (native graphs) the device holds for the entry: exact.
     pub graphs: u64,
-    /// The conservative total: `import_bytes` plus the device's per-event and per-graph bounds.
-    pub bound_bytes: u64,
 }
 
-/// What preparing one entry on one device actually allocated, by the device's own counters.
+/// What preparing one entry on one device actually allocated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SupportActual {
     /// Live bytes of transfer staging the device's memory counters gained while the entry loaded.
     pub import_bytes: u64,
+    /// The bytes of the host staging buffers the coordinator holds for the transfers into the device.
+    pub host_staging_bytes: u64,
     /// Events the device created while the entry loaded.
     pub events: u64,
     /// Native graphs the device instantiated while the entry recorded. Zero until the first step.
@@ -192,8 +277,24 @@ pub struct DeviceSupport {
     pub device: DeviceId,
     /// The bound and exact counts admission checked.
     pub planned: SupportPlan,
-    /// What the device's own counters recorded while the entry loaded and recorded.
+    /// What the device's own counters and the coordinator's staging hold.
     pub actual: SupportActual,
+}
+
+/// One device of a coordinator, whatever its type: its id and the engine that drives it.
+pub struct CoordinatorDevice {
+    id: DeviceId,
+    part: Box<dyn Part>,
+}
+
+impl CoordinatorDevice {
+    /// `device`, as device `id` of a coordinator.
+    pub fn new<D: Device + 'static>(id: DeviceId, device: D) -> Self {
+        Self {
+            id,
+            part: Box::new(Engine::new(device).on_device(id)),
+        }
+    }
 }
 
 /// Where a stage of the program runs: its device's rank, and its position among that rank's stages.
@@ -202,27 +303,50 @@ struct Placed {
     local: usize,
 }
 
-/// One boundary value crossing devices: the global stage indices it connects, its transfer, and the
-/// two events that order it. `ready` is the consumer device's: recorded at the start of each step, after
-/// everything already enqueued for that device (input writes, an allocation's zeroing, the previous
-/// step), and waited for by the producer's device before it replays the stage whose copy writes the
-/// import buffer. `event` is the producer device's: recorded right after the producing stage replays,
-/// waited for by the consumer's device before it replays the consuming stage.
-struct Hop<D: Collectives> {
+/// What carries one transfer's bytes, by its route.
+enum Carry {
+    /// A peer copy, ordered by two events. `ready` is the consumer device's: recorded at the start of
+    /// each step, after everything already enqueued for that device (input writes, an allocation's
+    /// zeroing, the previous step), and waited for by the producer's device before it replays the stage
+    /// whose copy writes the import buffer. `event` is the producer device's: recorded right after the
+    /// producing stage replays, waited for by the consumer's device before it replays the consuming
+    /// stage.
+    Peer {
+        event: Box<dyn Any>,
+        ready: Box<dyn Any>,
+    },
+    /// The transfer's host staging, allocated when the entry was added: filled once the producing stage
+    /// is complete, written to the consumer before its stage replays.
+    HostStaged { staging: Box<[u8]> },
+}
+
+/// One boundary value crossing devices: the global stage indices and ranks it connects, its transfer,
+/// and what carries it.
+struct Hop {
     transfer_id: TransferId,
     from_stage: usize,
     to_stage: usize,
     from_rank: usize,
     to_rank: usize,
-    event: D::Event,
-    ready: D::Event,
+    bytes: u64,
+    carry: Carry,
 }
 
-struct Entry<D: Collectives> {
+impl Hop {
+    /// The bytes of host staging the hop holds.
+    fn staging_bytes(&self) -> u64 {
+        match &self.carry {
+            Carry::Peer { .. } => 0,
+            Carry::HostStaged { staging } => staging.len() as u64,
+        }
+    }
+}
+
+struct Entry {
     /// The entry on each rank that has stages of it.
     per_rank: Vec<Option<EntryId>>,
     stages: Vec<Placed>,
-    hops: Vec<Hop<D>>,
+    hops: Vec<Hop>,
     /// The rank of the program's final stage: the entry's output lives there.
     output_rank: usize,
     recorded: bool,
@@ -230,37 +354,69 @@ struct Entry<D: Collectives> {
     support: Vec<DeviceSupport>,
 }
 
-struct Executable<D: Collectives> {
+struct Executable {
     /// The executable on each rank's engine.
     per_rank: Vec<ExecutableId>,
-    entries: Table<EntryId, Entry<D>>,
+    entries: Table<EntryId, Entry>,
+    /// The residency plan the executable was loaded with, whose homes were allocated then.
+    residency: Option<Arc<ResidencyPlan>>,
+    /// Without a plan, the ranks that hold each carried state, by name: those the first entry to
+    /// declare it placed it on.
+    holders: BTreeMap<String, BTreeSet<usize>>,
+    /// The bytes of the shared homes each rank imports: memory it addresses and did not allocate.
+    imported: Vec<u64>,
+}
+
+impl Executable {
+    /// The ranks whose own allocation a host write of state `name` must reach, one per home.
+    fn homes_of(&self, name: &str, rank_of: impl Fn(DeviceId) -> Option<usize>) -> Vec<usize> {
+        match &self.residency {
+            Some(plan) => plan
+                .states()
+                .iter()
+                .filter(|state| state.name == name)
+                .flat_map(|state| &state.homes)
+                .map(|home| {
+                    rank_of(home.allocation.allocator())
+                        .expect("the plan was admitted over the coordinator's devices")
+                })
+                .collect(),
+            None => self
+                .holders
+                .get(name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect(),
+        }
+    }
 }
 
 /// One [`Executor`] over several devices, each driven by its own [`Engine`].
-pub struct Coordinator<D: Device + Collectives> {
+pub struct Coordinator {
     // Field order is drop order: the entries (and the events they own) drop before the engines
     // that own the devices.
-    executables: Table<ExecutableId, Executable<D>>,
-    engines: Vec<Engine<D>>,
+    executables: Table<ExecutableId, Executable>,
+    parts: Vec<Box<dyn Part>>,
     devices: Vec<DeviceId>,
     counters: Vec<DeviceCounters>,
     /// The timing of the coordinator's steps; its engines record none of their own.
     timer: StepTimer,
 }
 
-impl<D: Device + Collectives> Coordinator<D> {
+impl Coordinator {
     /// This planning coordinator planning for devices whose compile facts `devices` holds
     /// ([`Engine::planning_for`], POOT-1505).
     #[must_use]
     pub fn planning_for(mut self, devices: &poot_graph_plan::DeviceOptions) -> Self {
-        for (&id, engine) in self.devices.iter().zip(&mut self.engines) {
-            engine.plan_for(devices.of(id));
+        for (&id, part) in self.devices.iter().zip(&mut self.parts) {
+            part.plan_for(devices.of(id));
         }
         self
     }
 
     /// A coordinator over `devices`, one engine each, in rank order, with counters-only timing.
-    pub fn new(devices: Vec<(DeviceId, D)>) -> Result<Self, CoordinatorError> {
+    pub fn new(devices: Vec<CoordinatorDevice>) -> Result<Self, CoordinatorError> {
         Self::with_timing(devices, TimingOptions::default())
     }
 
@@ -268,22 +424,31 @@ impl<D: Device + Collectives> Coordinator<D> {
     /// device): detail needs every device to measure its own time
     /// ([`CoordinatorError::DeviceTimingUnmeasured`]).
     pub fn with_timing(
-        devices: Vec<(DeviceId, D)>,
+        devices: Vec<CoordinatorDevice>,
         timing: TimingOptions,
     ) -> Result<Self, CoordinatorError> {
         if devices.is_empty() {
             return Err(CoordinatorError::NoDevices);
         }
-        for (_, device) in &devices {
-            timing.admit(device)?;
+        for device in &devices {
+            timing.admit(
+                device.part.measures_device_time(),
+                device.part.backend_name(),
+            )?;
         }
         TargetSet::new(
             devices
                 .iter()
-                .map(|(id, device)| (*id, device.target(), device.memory_topology()))
+                .map(|device| {
+                    (
+                        device.id,
+                        device.part.target(),
+                        device.part.memory_topology(),
+                    )
+                })
                 .collect(),
         )?;
-        let ids: Vec<DeviceId> = devices.iter().map(|(id, _)| *id).collect();
+        let ids: Vec<DeviceId> = devices.iter().map(|device| device.id).collect();
         let counters = ids
             .iter()
             .map(|&device| DeviceCounters {
@@ -293,21 +458,22 @@ impl<D: Device + Collectives> Coordinator<D> {
                 launches: 0,
                 dispatches: 0,
                 transfers: 0,
+                transfer_bytes: 0,
+                staged_bytes: 0,
+                staging_allocations: 0,
+                host_waits: 0,
                 event_records: 0,
                 event_waits: 0,
                 #[cfg(any(test, feature = "test-support"))]
                 native: NativeCounters::default(),
             })
             .collect();
-        // The ranks of a group share a target, which labels the timing snapshot.
-        let target = devices[0].1.target().id();
-        let engines = devices
-            .into_iter()
-            .map(|(id, device)| Engine::new(device).on_device(id))
-            .collect();
+        // The first device's target labels the timing snapshot.
+        let target = devices[0].part.target().id();
+        let parts = devices.into_iter().map(|device| device.part).collect();
         Ok(Self {
             executables: Table::new(),
-            engines,
+            parts,
             devices: ids,
             counters,
             timer: StepTimer::new(target, timing),
@@ -315,24 +481,24 @@ impl<D: Device + Collectives> Coordinator<D> {
     }
 
     /// The independent counters of what each device did: sessions, recordings, launches, dispatches,
-    /// transfers, and the device runtime's native counts.
+    /// transfers and host waits, and the device runtime's native counts.
     pub fn counters(&self) -> CoordinatorCounters {
         CoordinatorCounters {
             devices: self
                 .counters
                 .iter()
-                .zip(&self.engines)
-                .map(|(counters, _engine)| DeviceCounters {
+                .zip(&self.parts)
+                .map(|(counters, _part)| DeviceCounters {
                     #[cfg(any(test, feature = "test-support"))]
-                    native: _engine.device().native_counters(),
+                    native: _part.native_counters(),
                     ..*counters
                 })
                 .collect(),
         }
     }
 
-    /// What `entry` is planned to allocate on each device that holds a stage of it, beside what it
-    /// actually allocated.
+    /// What `entry` is planned to allocate for the transfers into each device that holds a stage of it,
+    /// beside what it actually allocated.
     pub fn support(
         &self,
         exe: ExecutableId,
@@ -341,30 +507,32 @@ impl<D: Device + Collectives> Coordinator<D> {
         Ok(self.entry(exe, entry)?.support.clone())
     }
 
-    /// Load one executable whose weights each device reads through its own map: engine `i` binds
-    /// `maps[i]`. Nothing is uploaded here; a refusal unloads what the devices before it loaded.
-    fn load_ranked(
-        &mut self,
-        store: Arc<WeightStore>,
-        maps: Vec<Arc<WeightMap>>,
-    ) -> Result<ExecutableId, ExecError> {
-        self.check_usable()?;
-        let mut per_rank: Vec<ExecutableId> = Vec::with_capacity(self.engines.len());
-        for (engine, map) in self.engines.iter_mut().zip(maps) {
-            match engine.load_weights(Arc::clone(&store), map) {
-                Ok(exe) => per_rank.push(exe),
-                Err(error) => {
-                    for (engine, exe) in self.engines.iter_mut().zip(per_rank) {
-                        let _ = engine.unload(exe);
-                    }
-                    return Err(error);
-                }
+    /// The devices of this coordinator as the planner sees them: each with its target and topology, and
+    /// the devices of one kind with collectives as peers of one another.
+    fn targets(&self) -> TargetSet {
+        let mut targets = TargetSet::new(
+            self.devices
+                .iter()
+                .zip(&self.parts)
+                .map(|(&id, part)| (id, part.target(), part.memory_topology()))
+                .collect(),
+        )
+        .expect("the devices were checked distinct at construction");
+        let mut kinds: Vec<(std::any::TypeId, Vec<DeviceId>)> = Vec::new();
+        for (&id, part) in self.devices.iter().zip(&self.parts) {
+            if !part.has_collectives() {
+                continue;
+            }
+            let kind = part.as_any().type_id();
+            match kinds.iter_mut().find(|(seen, _)| *seen == kind) {
+                Some((_, members)) => members.push(id),
+                None => kinds.push((kind, vec![id])),
             }
         }
-        Ok(self.executables.insert(Executable {
-            per_rank,
-            entries: Table::new(),
-        }))
+        for (_, members) in kinds {
+            targets = targets.with_peer_group(&members);
+        }
+        targets
     }
 
     fn rank_of(&self, device: DeviceId) -> Option<usize> {
@@ -372,17 +540,17 @@ impl<D: Device + Collectives> Coordinator<D> {
     }
 
     fn check_usable(&self) -> Result<(), ExecError> {
-        if self.engines.iter().any(Engine::is_poisoned) {
+        if self.parts.iter().any(|part| part.is_poisoned()) {
             return Err(ExecError::Poisoned);
         }
         Ok(())
     }
 
-    fn executable(&self, exe: ExecutableId) -> Result<&Executable<D>, ExecError> {
+    fn executable(&self, exe: ExecutableId) -> Result<&Executable, ExecError> {
         Ok(self.executables.get(exe)?)
     }
 
-    fn entry(&self, exe: ExecutableId, entry: EntryId) -> Result<&Entry<D>, ExecError> {
+    fn entry(&self, exe: ExecutableId, entry: EntryId) -> Result<&Entry, ExecError> {
         Ok(self.executable(exe)?.entries.get(entry)?)
     }
 
@@ -390,49 +558,100 @@ impl<D: Device + Collectives> Coordinator<D> {
     /// still address is released before this has returned `Ok` for all of them.
     fn quiesce_all(&mut self) -> Result<(), ExecError> {
         let mut first = None;
-        for engine in &mut self.engines {
-            if let Err(error) = engine.quiesce() {
+        for part in &mut self.parts {
+            if let Err(error) = part.quiesce() {
                 first.get_or_insert(error);
             }
         }
         first.map_or(Ok(()), Err)
     }
 
-    /// Open the directed routes `program` needs and bound the support allocations, both before the
-    /// first allocation of the entry.
-    fn admit_resources(&mut self, plan: &Plan) -> Result<(), ExecError> {
-        for &(from, to) in &plan.routes {
-            let (sender, receiver) = pair_mut(&mut self.engines, from, to);
-            sender
-                .device_mut()
-                .open_route(receiver.device())
-                .map_err(|source| CoordinatorError::Route {
-                    from: self.devices[from],
-                    to: self.devices[to],
-                    source: Box::new(source),
-                })?;
+    /// One executable per device, device `i` binding `maps[i]`, with the homes of `residency` made on
+    /// them. Without a plan nothing is allocated here. A refusal unloads what the devices before it
+    /// loaded.
+    fn load_ranked(
+        &mut self,
+        store: Arc<WeightStore>,
+        maps: Vec<Arc<WeightMap>>,
+        residency: Option<Arc<ResidencyPlan>>,
+    ) -> Result<ExecutableId, ExecError> {
+        self.check_usable()?;
+        let mut imported = vec![0; self.parts.len()];
+        if let Some(plan) = &residency {
+            let demand = self.check_residency(plan)?;
+            self.admit_memory(&demand)?;
+            imported = demand.imported;
         }
-        for (rank, support) in plan.support.iter().enumerate() {
-            let Some(free) = self.engines[rank].device().free_memory_bytes() else {
-                return Err(CoordinatorError::UnknownFreeMemory {
-                    device: self.devices[rank],
+        let mut per_rank: Vec<ExecutableId> = Vec::with_capacity(self.parts.len());
+        let mut loaded = Ok(());
+        for (part, map) in self.parts.iter_mut().zip(maps) {
+            match part.load_weights(Arc::clone(&store), map, None) {
+                Ok(exe) => per_rank.push(exe),
+                Err(error) => {
+                    loaded = Err(error);
+                    break;
                 }
-                .into());
-            };
-            if support.bound_bytes > free {
-                return Err(CoordinatorError::SupportBound {
-                    device: self.devices[rank],
-                    need: support.bound_bytes,
-                    free,
+            }
+        }
+        if let (Ok(()), Some(plan)) = (&loaded, &residency) {
+            loaded = self.make_homes(&per_rank, plan);
+        }
+        if let Err(error) = loaded {
+            for (part, exe) in self.parts.iter_mut().zip(per_rank) {
+                let _ = part.unload(exe);
+            }
+            return Err(error);
+        }
+        Ok(self.executables.insert(Executable {
+            per_rank,
+            entries: Table::new(),
+            residency,
+            holders: BTreeMap::new(),
+            imported,
+        }))
+    }
+
+    /// Allocate each home of the admitted `plan` on its allocator, and hand each shared one to the
+    /// devices that import it. The handle lives only here: each buffer over it holds its own.
+    fn make_homes(
+        &mut self,
+        per_rank: &[ExecutableId],
+        plan: &ResidencyPlan,
+    ) -> Result<(), ExecError> {
+        for state in plan.states() {
+            for home in &state.homes {
+                let rank_of = |device| {
+                    self.devices
+                        .iter()
+                        .position(|&id| id == device)
+                        .expect("the plan was admitted over the coordinator's devices")
+                };
+                let allocator = rank_of(home.allocation.allocator());
+                self.parts[allocator].allocate_home(per_rank[allocator], state, home)?;
+                let Allocation::Shared {
+                    mechanism,
+                    ref importers,
+                    ..
+                } = home.allocation
+                else {
+                    continue;
+                };
+                let importers: Vec<usize> = importers.iter().copied().map(rank_of).collect();
+                let memory = self.parts[allocator].export_home(
+                    per_rank[allocator],
+                    &state.name,
+                    mechanism,
+                )?;
+                for importer in importers {
+                    self.parts[importer].import_home(per_rank[importer], state, home, &memory)?;
                 }
-                .into());
             }
         }
         Ok(())
     }
 }
 
-impl<D: Device + Collectives> DeviceGroup for Coordinator<D> {
+impl DeviceGroup for Coordinator {
     fn load_tensor_weights(
         &mut self,
         store: Arc<WeightStore>,
@@ -443,7 +662,7 @@ impl<D: Device + Collectives> DeviceGroup for Coordinator<D> {
             .ok()
             .and_then(std::num::NonZeroU32::new)
             .ok_or(CoordinatorError::NoDevices)?;
-        let mut maps = Vec::with_capacity(self.engines.len());
+        let mut maps = Vec::with_capacity(self.parts.len());
         for &device in &self.devices {
             maps.push(
                 match tensor.devices.iter().position(|&rank| rank == device) {
@@ -456,31 +675,35 @@ impl<D: Device + Collectives> DeviceGroup for Coordinator<D> {
                 },
             );
         }
-        self.load_ranked(store, maps)
+        self.load_ranked(store, maps, None)
     }
 }
 
-/// One boundary transfer of a checked program: its id and the stage indices it joins.
+/// One boundary transfer of a checked program.
 #[derive(Clone, Copy)]
 struct PlannedTransfer {
     transfer_id: TransferId,
     from_stage: usize,
     to_stage: usize,
+    bytes: u64,
+    route: Route,
 }
 
-/// The checked shape of one multi-device program on this coordinator's devices.
+/// The checked shape of one program on this coordinator's devices.
 struct Plan {
     /// The rank of each stage, in stage order.
     ranks: Vec<usize>,
     /// Each transfer, in program order.
     transfers: Vec<PlannedTransfer>,
-    /// The distinct directed routes the transfers use, as ranks.
-    routes: Vec<(usize, usize)>,
+    /// The distinct directed peer routes the transfers use, as ranks.
+    peer_routes: Vec<(usize, usize)>,
     /// The planned support per rank.
     support: Vec<SupportPlan>,
 }
 
-impl<D: Device + Collectives> Coordinator<D> {
+impl Coordinator {
+    /// The program's placement on these devices and each transfer's route, admitted as far as the
+    /// parts' types say. Nothing is asked of a device.
     fn plan(&self, program: &StagedProgram) -> Result<Plan, ExecError> {
         if !program.sync_points().is_empty() {
             return Err(CoordinatorError::HostSync(program.sync_points().len()).into());
@@ -493,81 +716,116 @@ impl<D: Device + Collectives> Coordinator<D> {
             ranks.push(rank);
         }
         let mut transfers = Vec::with_capacity(program.transfers().len());
-        let mut routes: Vec<(usize, usize)> = Vec::new();
-        let mut support = vec![SupportPlan::default(); self.engines.len()];
+        let mut peer_routes: Vec<(usize, usize)> = Vec::new();
+        let mut support = vec![SupportPlan::default(); self.parts.len()];
         // A transfer joins two stages of the program on distinct devices, the producer first: the
         // one way a program is built makes it so.
         for transfer in program.transfers() {
             let (from, to) = (transfer.from.0 as usize, transfer.to.0 as usize);
-            let route = (ranks[from], ranks[to]);
-            if !routes.contains(&route) {
-                routes.push(route);
+            let (sender, receiver) = (ranks[from], ranks[to]);
+            support[receiver].import_bytes += transfer.bytes;
+            match transfer.route {
+                Route::Peer => {
+                    self.check_peers(sender, receiver)?;
+                    if !peer_routes.contains(&(sender, receiver)) {
+                        peer_routes.push((sender, receiver));
+                    }
+                    support[sender].events += 1;
+                    support[receiver].events += 1;
+                }
+                Route::HostStaged => support[receiver].host_staging_bytes += transfer.bytes,
             }
-            support[ranks[to]].import_bytes += transfer.bytes;
-            support[ranks[from]].events += 1;
-            support[ranks[to]].events += 1;
             transfers.push(PlannedTransfer {
                 transfer_id: transfer.transfer_id,
                 from_stage: from,
                 to_stage: to,
+                bytes: transfer.bytes,
+                route: transfer.route,
             });
         }
         for &rank in &ranks {
             support[rank].graphs += 1;
         }
-        for (rank, plan) in support.iter_mut().enumerate() {
-            let bound = self.engines[rank].device().support_bound();
-            plan.bound_bytes = plan
-                .import_bytes
-                .saturating_add(plan.events.saturating_mul(bound.event_bytes))
-                .saturating_add(plan.graphs.saturating_mul(bound.graph_bytes));
-        }
         Ok(Plan {
             ranks,
             transfers,
-            routes,
+            peer_routes,
             support,
         })
     }
-}
 
-/// Two engines of the slice: the first mutably, the second shared.
-fn pair_mut<D: Device>(
-    engines: &mut [Engine<D>],
-    first: usize,
-    second: usize,
-) -> (&mut Engine<D>, &Engine<D>) {
-    debug_assert_ne!(first, second);
-    if first < second {
-        let (head, tail) = engines.split_at_mut(second);
-        (&mut head[first], &tail[0])
-    } else {
-        let (head, tail) = engines.split_at_mut(first);
-        (&mut tail[0], &head[second])
+    /// A peer route needs two parts of one kind with collectives.
+    fn check_peers(&self, from: usize, to: usize) -> Result<(), CoordinatorError> {
+        let (sender, receiver) = (&self.parts[from], &self.parts[to]);
+        let refusal = if sender.as_any().type_id() != receiver.as_any().type_id() {
+            RouteRefusal::Kinds {
+                from: sender.backend_name(),
+                to: receiver.backend_name(),
+            }
+        } else if !sender.has_collectives() {
+            RouteRefusal::NoCollectives {
+                backend: sender.backend_name(),
+            }
+        } else {
+            return Ok(());
+        };
+        Err(CoordinatorError::Route {
+            from: self.devices[from],
+            to: self.devices[to],
+            source: refusal,
+        })
+    }
+
+    /// What loading `parts`, the program's share of each rank, would newly take.
+    fn entry_demand(
+        &self,
+        per_rank_exe: &[ExecutableId],
+        parts: &[Option<EntryPart<'_>>],
+        program: &StagedProgram,
+        plan: &Plan,
+    ) -> Result<Demand, ExecError> {
+        let mut demand = Demand::none(self.parts.len());
+        let footprints = program.entry_footprints();
+        for (rank, part) in parts.iter().enumerate() {
+            let Some(part) = part else { continue };
+            let shared = self.parts[rank].new_shared_bytes(per_rank_exe[rank], part)?;
+            let mut taken = footprints[&self.devices[rank]];
+            taken.dense_constants = taken.dense_constants.saturating_add(shared.weights);
+            taken.state = taken.state.saturating_add(shared.state);
+            demand.allocated[rank] = taken;
+            let bound = self.parts[rank].support_bound();
+            let support = &plan.support[rank];
+            demand.objects[rank] = support
+                .events
+                .saturating_mul(bound.event_bytes)
+                .saturating_add(support.graphs.saturating_mul(bound.graph_bytes));
+            demand.staging = demand.staging.saturating_add(support.host_staging_bytes);
+        }
+        Ok(demand)
     }
 }
 
-/// The engines of the slice other than rank `rank`, shared, beside rank `rank` mutably.
-struct Peers<'e, D: Device> {
-    before: &'e [Engine<D>],
-    after: &'e [Engine<D>],
+/// The parts of the slice other than rank `rank`, shared, beside rank `rank` mutably.
+struct Peers<'e> {
+    before: &'e [Box<dyn Part>],
+    after: &'e [Box<dyn Part>],
 }
 
-impl<'e, D: Device> Peers<'e, D> {
-    fn get(&self, rank: usize) -> &'e Engine<D> {
+impl<'e> Peers<'e> {
+    fn get(&self, rank: usize) -> &'e dyn Part {
         if rank < self.before.len() {
-            &self.before[rank]
+            &*self.before[rank]
         } else {
-            &self.after[rank - self.before.len() - 1]
+            &*self.after[rank - self.before.len() - 1]
         }
     }
 }
 
-fn split_rank<D: Device>(engines: &mut [Engine<D>], rank: usize) -> (&mut Engine<D>, Peers<'_, D>) {
-    let (before, rest) = engines.split_at_mut(rank);
+fn split_rank(parts: &mut [Box<dyn Part>], rank: usize) -> (&mut Box<dyn Part>, Peers<'_>) {
+    let (before, rest) = parts.split_at_mut(rank);
     let (this, after) = rest
         .split_first_mut()
-        .expect("a rank names one of the engines");
+        .expect("a rank names one of the parts");
     (
         this,
         Peers {
@@ -577,44 +835,22 @@ fn split_rank<D: Device>(engines: &mut [Engine<D>], rank: usize) -> (&mut Engine
     )
 }
 
-/// The copies recorded after one stage's walk: each outgoing value into its consumer's import buffer.
-struct PeerSeams<'a, D: Collectives> {
-    sends: Vec<Handoff<'a, D>>,
-}
-
-struct Handoff<'a, D: Collectives> {
-    transfer_id: TransferId,
-    destination: &'a D::Buffer,
-}
-
-impl<D: Collectives> StageSeams<D> for PeerSeams<'_, D> {
-    fn after_walk(&mut self, device: &mut D, outgoing: &[Outgoing<'_, D>]) -> Result<(), D::Error> {
-        for send in &self.sends {
-            let source = outgoing
-                .iter()
-                .find(|out| out.transfer_id == send.transfer_id)
-                .expect("the engine loaded an outgoing value for every transfer of the stage");
-            device.peer_copy(source.buffer, send.destination, source.bytes)?;
+/// Remove from each rank the entry `per_rank` holds there: the undo of a part way loaded entry.
+fn remove_parts(
+    parts: &mut [Box<dyn Part>],
+    per_rank_exe: &[ExecutableId],
+    per_rank: &[Option<EntryId>],
+) {
+    for (part, (exe, entry)) in parts.iter_mut().zip(per_rank_exe.iter().zip(per_rank)) {
+        if let Some(entry) = entry {
+            let _ = part.remove_entry(*exe, *entry);
         }
-        Ok(())
     }
 }
 
-impl<D: Device + Collectives> Executor for Coordinator<D> {
+impl Executor for Coordinator {
     fn target_set(&self) -> TargetSet {
-        TargetSet::new(
-            self.devices
-                .iter()
-                .zip(&self.engines)
-                .map(|(&id, engine)| {
-                    let device = engine.device();
-                    (id, device.target(), device.memory_topology())
-                })
-                .collect(),
-        )
-        .expect("the devices were checked distinct at construction")
-        // Every device here has collectives: the one source of a target set's peer copies.
-        .with_peer_copies()
+        self.targets()
     }
 
     fn device_options(
@@ -623,9 +859,9 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
     ) -> poot_graph_plan::DeviceOptions {
         self.devices
             .iter()
-            .zip(&self.engines)
-            .map(|(&id, engine)| {
-                poot_graph_plan::DeviceOptions::single(id, engine.device_facts(limits))
+            .zip(&self.parts)
+            .map(|(&id, part)| {
+                poot_graph_plan::DeviceOptions::single(id, part.device_facts(limits))
             })
             .fold(
                 poot_graph_plan::DeviceOptions::EMPTY,
@@ -636,29 +872,33 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
     fn device_memory(&self) -> Vec<DeviceMemory> {
         self.devices
             .iter()
-            .zip(&self.engines)
-            .map(|(&device, engine)| DeviceMemory {
+            .zip(&self.parts)
+            .map(|(&device, part)| DeviceMemory {
                 device,
-                free_bytes: engine.device().free_memory_bytes(),
-                live: engine.device().memory(),
+                free_bytes: part.free_memory_bytes(),
+                live: part.memory(),
             })
             .collect()
     }
 
+    /// The least any device says it could still allocate; `None` where one cannot say.
     fn free_memory_bytes(&self) -> Option<u64> {
-        self.engines
+        self.parts
             .iter()
-            .map(|engine| engine.device().free_memory_bytes())
-            .try_fold(u64::MAX, |least, free| Some(least.min(free?)))
+            .map(|part| part.free_memory_bytes())
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .min()
     }
 
     fn load_weights(
         &mut self,
         store: Arc<WeightStore>,
         weights: Arc<WeightMap>,
+        residency: Option<Arc<ResidencyPlan>>,
     ) -> Result<ExecutableId, ExecError> {
-        let maps = vec![weights; self.engines.len()];
-        self.load_ranked(store, maps)
+        let maps = vec![weights; self.parts.len()];
+        self.load_ranked(store, maps, residency)
     }
 
     fn add_entry(
@@ -669,125 +909,124 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         self.check_usable()?;
         let per_rank_exe = self.executable(exe)?.per_rank.clone();
         let plan = self.plan(program)?;
-        self.admit_resources(&plan)?;
+        self.check_states(self.executable(exe)?, program, &plan.ranks)?;
 
-        // One event per transfer, owned by the sending device: created before any recording opens.
+        // Each device's share of the program.
+        let entry_parts: Vec<Option<EntryPart<'_>>> = (0..self.parts.len())
+            .map(|rank| {
+                plan.ranks.contains(&rank).then(|| EntryPart {
+                    stages: program
+                        .stages()
+                        .zip(&plan.ranks)
+                        .filter(|&(_, &stage_rank)| stage_rank == rank)
+                        .map(|((stage, _, program), _)| (stage, program))
+                        .collect(),
+                    links: program.links(),
+                    transfers: program.transfers(),
+                    sync_points: &[],
+                    hosted: program.hosted(),
+                    late: None,
+                })
+            })
+            .collect();
+        let demand = self.entry_demand(&per_rank_exe, &entry_parts, program, &plan)?;
+        self.admit_memory(&demand)?;
+        for &(from, to) in &plan.peer_routes {
+            let (sender, peers) = split_rank(&mut self.parts, from);
+            sender
+                .open_route(peers.get(to))
+                .map_err(|source| CoordinatorError::Route {
+                    from: self.devices[from],
+                    to: self.devices[to],
+                    source: RouteRefusal::Device(source),
+                })?;
+        }
+
+        // What carries each transfer, made before any recording opens: a peer route's two events, or
+        // a host-staged route's buffer of the transfer's planned bytes.
         let before: Vec<NativeCounters> = self
-            .engines
+            .parts
             .iter()
-            .map(|engine| engine.device().native_counters())
+            .map(|part| part.native_counters())
             .collect();
         let staging_before: Vec<u64> = self
-            .engines
+            .parts
             .iter()
-            .map(|engine| staging_bytes(engine.device()))
+            .map(|part| staging_bytes(&**part))
             .collect();
         let mut hops = Vec::with_capacity(plan.transfers.len());
-        for &PlannedTransfer {
-            transfer_id,
-            from_stage,
-            to_stage,
-        } in &plan.transfers
-        {
-            let (from_rank, to_rank) = (plan.ranks[from_stage], plan.ranks[to_stage]);
-            let mut create = |rank: usize| -> Result<D::Event, ExecError> {
-                let engine = &mut self.engines[rank];
-                let backend = engine.device().backend_name();
-                engine
-                    .device_mut()
-                    .create_event()
-                    .map_err(device_error(backend))
+        for transfer in &plan.transfers {
+            let (from_rank, to_rank) = (
+                plan.ranks[transfer.from_stage],
+                plan.ranks[transfer.to_stage],
+            );
+            let carry = match transfer.route {
+                Route::Peer => Carry::Peer {
+                    event: self.parts[from_rank].create_event()?,
+                    ready: self.parts[to_rank].create_event()?,
+                },
+                Route::HostStaged => {
+                    let bytes = usize::try_from(transfer.bytes).map_err(|_| {
+                        DeviceLoadError::from(crate::UnsupportedProgram::TransferTooLarge {
+                            bytes: transfer.bytes,
+                        })
+                    })?;
+                    Carry::HostStaged {
+                        staging: vec![0; bytes].into_boxed_slice(),
+                    }
+                }
             };
-            let event = create(from_rank)?;
-            let ready = create(to_rank)?;
-            hops.push(Hop::<D> {
-                transfer_id,
-                from_stage,
-                to_stage,
+            hops.push(Hop {
+                transfer_id: transfer.transfer_id,
+                from_stage: transfer.from_stage,
+                to_stage: transfer.to_stage,
                 from_rank,
                 to_rank,
-                event,
-                ready,
+                bytes: transfer.bytes,
+                carry,
             });
         }
 
         // Each device loads its own stages; a refusal removes what the devices before it added.
-        let mut per_rank: Vec<Option<EntryId>> = vec![None; self.engines.len()];
-        let mut stages = Vec::with_capacity(plan.ranks.len());
-        let mut local_counts = vec![0usize; self.engines.len()];
-        for &rank in &plan.ranks {
-            stages.push(Placed {
-                rank,
-                local: local_counts[rank],
-            });
-            local_counts[rank] += 1;
-        }
-        for rank in 0..self.engines.len() {
-            if local_counts[rank] == 0 {
-                continue;
-            }
-            let part = EntryPart {
-                stages: program
-                    .stages()
-                    .zip(&plan.ranks)
-                    .filter(|&(_, &stage_rank)| stage_rank == rank)
-                    .map(|((stage, _, program), _)| (stage, program))
-                    .collect(),
-                links: program.links(),
-                transfers: program.transfers(),
-                sync_points: &[],
-                hosted: program.hosted(),
-                late: None,
-            };
-            match self.engines[rank].add_part(per_rank_exe[rank], &part) {
+        let mut per_rank: Vec<Option<EntryId>> = vec![None; self.parts.len()];
+        for (rank, part) in entry_parts.iter().enumerate() {
+            let Some(part) = part else { continue };
+            match self.parts[rank].add_part(per_rank_exe[rank], part) {
                 Ok(entry) => per_rank[rank] = Some(entry),
                 Err(error) => {
-                    for (engine, (exe, entry)) in self
-                        .engines
-                        .iter_mut()
-                        .zip(per_rank_exe.iter().zip(&per_rank))
-                    {
-                        if let Some(entry) = entry {
-                            let _ = engine.remove_entry(*exe, *entry);
-                        }
-                    }
+                    remove_parts(&mut self.parts, &per_rank_exe, &per_rank);
                     return Err(error);
                 }
             }
         }
-
         // Every transfer's import must exist on its consumer's device, or the program would copy
         // into nothing.
         for hop in &hops {
             let entry = per_rank[hop.to_rank].expect("a transfer's consumer rank holds the entry");
-            if let Err(error) = self.engines[hop.to_rank].import_buffer(
+            if let Err(error) = self.parts[hop.to_rank].check_import(
                 per_rank_exe[hop.to_rank],
                 entry,
                 hop.transfer_id,
             ) {
-                for (engine, (exe, entry)) in self
-                    .engines
-                    .iter_mut()
-                    .zip(per_rank_exe.iter().zip(&per_rank))
-                {
-                    if let Some(entry) = entry {
-                        let _ = engine.remove_entry(*exe, *entry);
-                    }
-                }
+                remove_parts(&mut self.parts, &per_rank_exe, &per_rank);
                 return Err(error);
             }
         }
 
-        let support = (0..self.engines.len())
-            .filter(|&rank| local_counts[rank] > 0)
+        let support = (0..self.parts.len())
+            .filter(|&rank| per_rank[rank].is_some())
             .map(|rank| DeviceSupport {
                 device: self.devices[rank],
                 planned: plan.support[rank],
                 actual: SupportActual {
-                    import_bytes: staging_bytes(self.engines[rank].device())
+                    import_bytes: staging_bytes(&*self.parts[rank])
                         .saturating_sub(staging_before[rank]),
-                    events: self.engines[rank]
-                        .device()
+                    host_staging_bytes: hops
+                        .iter()
+                        .filter(|hop| hop.to_rank == rank)
+                        .map(Hop::staging_bytes)
+                        .sum(),
+                    events: self.parts[rank]
                         .native_counters()
                         .events
                         .saturating_sub(before[rank].events),
@@ -795,8 +1034,38 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
                 },
             })
             .collect();
+        let mut local_counts = vec![0usize; self.parts.len()];
+        let stages = plan
+            .ranks
+            .iter()
+            .map(|&rank| {
+                local_counts[rank] += 1;
+                Placed {
+                    rank,
+                    local: local_counts[rank] - 1,
+                }
+            })
+            .collect();
         let output_rank = *plan.ranks.last().expect("a program has a stage");
-        Ok(self.executables.get_mut(exe)?.entries.insert(Entry {
+        let executable = self.executables.get_mut(exe)?;
+        if executable.residency.is_none() {
+            let mut declared: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+            for ((_, _, stage), &rank) in program.stages().zip(&plan.ranks) {
+                for pair in stage.graph().state_pairs() {
+                    let name = stage.graph().meta(pair.input).name().unwrap_or_default();
+                    declared.entry(name.into_owned()).or_default().insert(rank);
+                }
+            }
+            for (name, ranks) in declared {
+                executable.holders.entry(name).or_insert(ranks);
+            }
+        }
+        // Counted once the entry is loaded: a refused one keeps no buffer.
+        for hop in &hops {
+            self.counters[hop.to_rank].staging_allocations +=
+                u64::from(matches!(hop.carry, Carry::HostStaged { .. }));
+        }
+        Ok(executable.entries.insert(Entry {
             per_rank,
             stages,
             hops,
@@ -826,7 +1095,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         self.step(exe, entry, &all, sync)
     }
 
-    /// A coordinator orders one step's device work across devices by events within the step; it cannot order
+    /// A coordinator orders one step's device work across devices within the step; it cannot order
     /// the next step's after it without the host.
     fn step_chain(
         &mut self,
@@ -851,12 +1120,16 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
     fn reset_state(&mut self, exe: ExecutableId, scope: StateScope) -> Result<(), ExecError> {
         self.check_usable()?;
         let per_rank = self.executable(exe)?.per_rank.clone();
-        for (engine, exe) in self.engines.iter_mut().zip(per_rank) {
-            engine.reset_state(exe, scope.clone())?;
+        // Each device zeroes what it holds, so every home is zeroed, a shared one by every device
+        // that addresses it.
+        for (part, exe) in self.parts.iter_mut().zip(per_rank) {
+            part.reset_state(exe, scope.clone())?;
         }
         Ok(())
     }
 
+    /// Writes every home of the state, a shared one through the device that allocated it, and only
+    /// after every home has accepted the write.
     fn write_state_range(
         &mut self,
         exe: ExecutableId,
@@ -866,24 +1139,22 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         values: poot_tensor::HostView<'_>,
     ) -> Result<(), ExecError> {
         self.check_usable()?;
-        let per_rank = self.executable(exe)?.per_rank.clone();
-        // A state lives on the devices whose stages carry it; the others do not hold it.
-        let mut written = false;
-        for (engine, exe) in self.engines.iter_mut().zip(per_rank) {
-            match engine.write_state_range(exe, name, row, from, values) {
-                Ok(()) => written = true,
-                Err(ExecError::Bind(bind)) if matches!(*bind, BindError::UnknownState { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if written {
-            Ok(())
-        } else {
-            Err(BindError::UnknownState {
+        let executable = self.executable(exe)?;
+        let per_rank = executable.per_rank.clone();
+        let homes = executable.homes_of(name, |device| self.rank_of(device));
+        if homes.is_empty() {
+            return Err(BindError::UnknownState {
                 name: name.to_string(),
             }
-            .into())
+            .into());
         }
+        for &rank in &homes {
+            self.parts[rank].check_state_write(per_rank[rank], name, row, from, values)?;
+        }
+        for rank in homes {
+            self.parts[rank].write_state_range(per_rank[rank], name, row, from, values)?;
+        }
+        Ok(())
     }
 
     fn remove_entry(&mut self, exe: ExecutableId, entry: EntryId) -> Result<(), ExecError> {
@@ -892,9 +1163,9 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         let per_rank = self.entry(exe, entry)?.per_rank.clone();
         // A recording on one device may still be writing a buffer another device owns.
         self.quiesce_all()?;
-        for (rank, engine) in self.engines.iter_mut().enumerate() {
+        for (rank, part) in self.parts.iter_mut().enumerate() {
             if let Some(entry) = per_rank[rank] {
-                engine.remove_entry(per_rank_exe[rank], entry)?;
+                part.remove_entry(per_rank_exe[rank], entry)?;
             }
         }
         self.executables.get_mut(exe)?.entries.remove(entry)?;
@@ -903,8 +1174,7 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
 
     fn stats(&self) -> ExecutorStats {
         let mut memory: HashMap<BufferRole, crate::MemoryCounterSnapshot> = HashMap::new();
-        let engine_stats: Vec<ExecutorStats> =
-            self.engines.iter().map(|engine| engine.stats()).collect();
+        let engine_stats: Vec<ExecutorStats> = self.parts.iter().map(|part| part.stats()).collect();
         // The engines run no step of their own, so the step timing is the coordinator's alone.
         let mut stats = ExecutorStats::empty(self.timer.snapshot().clone());
         for device in &engine_stats {
@@ -968,21 +1238,21 @@ impl<D: Device + Collectives> Executor for Coordinator<D> {
         // writing a buffer, or waiting on an event, that another device is about to free. A device
         // that cannot prove it keeps the whole executable.
         self.quiesce_all()?;
-        for (engine, exe) in self.engines.iter_mut().zip(per_rank) {
-            engine.unload(exe)?;
+        for (part, exe) in self.parts.iter_mut().zip(per_rank) {
+            part.unload(exe)?;
         }
         self.executables.remove(exe)?;
         Ok(())
     }
 }
 
-impl<D: Device + Collectives> Coordinator<D> {
-    /// Record every stage of the entry, in stage order, each on its own device with its waits and
-    /// sends around the walk; publish all recordings or none.
+impl Coordinator {
+    /// Record every stage of the entry, in stage order, each on its own device, ending in its peer
+    /// copies; publish all recordings or none.
     fn record(&mut self, exe: ExecutableId, entry: EntryId) -> Result<(), ExecError> {
         let Self {
             executables,
-            engines,
+            parts,
             counters,
             devices,
             ..
@@ -990,40 +1260,30 @@ impl<D: Device + Collectives> Coordinator<D> {
         let executable = executables.get_mut(exe)?;
         let per_rank_exe = &executable.per_rank;
         let entry_data = executable.entries.get_mut(entry)?;
-        let graphs_before: Vec<u64> = engines
+        let graphs_before: Vec<u64> = parts
             .iter()
-            .map(|engine| engine.device().native_counters().graph_instantiations)
+            .map(|part| part.native_counters().graph_instantiations)
             .collect();
-        let mut scratch: Vec<Vec<D::Recording>> = engines.iter().map(|_| Vec::new()).collect();
+        let mut scratch: Vec<Vec<Box<dyn Any>>> = parts.iter().map(|_| Vec::new()).collect();
         for (global, placed) in entry_data.stages.iter().enumerate() {
-            let (this, peers) = split_rank(engines.as_mut_slice(), placed.rank);
-            let mut sends = Vec::new();
-            for hop in entry_data
+            let (this, peers) = split_rank(parts.as_mut_slice(), placed.rank);
+            let sends: Vec<PeerSend<'_>> = entry_data
                 .hops
                 .iter()
-                .filter(|hop| hop.from_stage == global)
-            {
-                let consumer = entry_data.per_rank[hop.to_rank]
-                    .expect("a transfer's consumer rank holds the entry");
-                sends.push(Handoff {
+                .filter(|hop| hop.from_stage == global && matches!(hop.carry, Carry::Peer { .. }))
+                .map(|hop| PeerSend {
                     transfer_id: hop.transfer_id,
-                    destination: peers.get(hop.to_rank).import_buffer(
-                        per_rank_exe[hop.to_rank],
-                        consumer,
-                        hop.transfer_id,
-                    )?,
-                });
-            }
-            let mut seams = PeerSeams::<D> { sends };
+                    peer: peers.get(hop.to_rank),
+                    exe: per_rank_exe[hop.to_rank],
+                    entry: entry_data.per_rank[hop.to_rank]
+                        .expect("a transfer's consumer rank holds the entry"),
+                })
+                .collect();
             let local_entry = entry_data.per_rank[placed.rank].expect("a participating rank");
             // A failure aborted this device exactly once and dropped nothing published: the
             // recordings already made are in `scratch` and go with it.
-            let recording = this.record_stage(
-                per_rank_exe[placed.rank],
-                local_entry,
-                placed.local,
-                &mut seams,
-            )?;
+            let recording =
+                this.record_stage(per_rank_exe[placed.rank], local_entry, placed.local, &sends)?;
             scratch[placed.rank].push(recording);
         }
         for (rank, recordings) in scratch.into_iter().enumerate() {
@@ -1031,7 +1291,7 @@ impl<D: Device + Collectives> Coordinator<D> {
                 continue;
             };
             let phases = recordings.len() as u64;
-            engines[rank].publish_recordings(per_rank_exe[rank], local_entry, recordings)?;
+            parts[rank].publish_recordings(per_rank_exe[rank], local_entry, recordings)?;
             counters[rank].sessions += 1;
             counters[rank].phases += phases;
         }
@@ -1040,8 +1300,7 @@ impl<D: Device + Collectives> Coordinator<D> {
                 .iter()
                 .position(|&device| device == support.device)
                 .expect("support is reported for the coordinator's own devices");
-            support.actual.graph_instantiations = engines[rank]
-                .device()
+            support.actual.graph_instantiations = parts[rank]
                 .native_counters()
                 .graph_instantiations
                 .saturating_sub(graphs_before[rank]);
@@ -1069,20 +1328,22 @@ impl<D: Device + Collectives> Coordinator<D> {
         };
         let per_rank = executable.per_rank.clone();
         for &rank in ranks {
-            self.engines[rank].require_reset(per_rank[rank]);
+            self.parts[rank].require_reset(per_rank[rank]);
         }
     }
 
-    /// Submit every stage's recording, producer first, and return what the replay calls cost the host.
+    /// Submit every stage's recording, producer first, ordering and carrying each transfer by its
+    /// route, and return what that cost the host: the replay calls, and the waits for the producers
+    /// of host-staged transfers.
     fn submit(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
         ranks: &[usize],
-    ) -> Result<ReplayTiming, ExecError> {
+    ) -> Result<Enqueued, ExecError> {
         let Self {
             executables,
-            engines,
+            parts,
             counters,
             ..
         } = self;
@@ -1093,66 +1354,90 @@ impl<D: Device + Collectives> Coordinator<D> {
         let local = |rank: usize| per_rank[rank].expect("a participating rank");
 
         for &rank in ranks {
-            engines[rank].begin_replays(per_rank_exe[rank])?;
+            parts[rank].begin_replays(per_rank_exe[rank])?;
         }
         // Every consumer device marks the point its already-enqueued work (this step's input writes,
         // an import buffer's zeroing) ends at, before any producer copies into it.
         for hop in &entry_data.hops {
+            let Carry::Peer { ready, .. } = &hop.carry else {
+                continue;
+            };
             let rank = hop.to_rank;
-            engines[rank]
-                .between_replays(per_rank_exe[rank], |device| device.record_event(&hop.ready))?;
+            parts[rank].record_event(per_rank_exe[rank], &**ready)?;
             counters[rank].event_records += 1;
         }
         let mut replayed = ReplayTiming::default();
+        let mut blocked = Duration::ZERO;
         for (global, placed) in entry_data.stages.iter().enumerate() {
             let rank = placed.rank;
             let exe = per_rank_exe[rank];
             // Producer first: this stage's device waits for the records of the stages it reads from
-            // and for the readiness of the devices it copies into, replays, and then records the
-            // events of the stages that read from it.
-            let waits: Vec<&D::Event> = entry_data
-                .hops
-                .iter()
-                .filter(|hop| hop.to_stage == global)
-                .map(|hop| &hop.event)
-                .chain(
-                    entry_data
-                        .hops
-                        .iter()
-                        .filter(|hop| hop.from_stage == global)
-                        .map(|hop| &hop.ready),
-                )
-                .collect();
-            for event in waits {
-                engines[rank].between_replays(exe, |device| device.wait_event(event))?;
+            // and for the readiness of the devices it copies into.
+            for hop in &entry_data.hops {
+                let Carry::Peer { event, ready } = &hop.carry else {
+                    continue;
+                };
+                let waited = if hop.to_stage == global {
+                    event
+                } else if hop.from_stage == global {
+                    ready
+                } else {
+                    continue;
+                };
+                parts[rank].wait_event(exe, &**waited)?;
                 counters[rank].event_waits += 1;
             }
-            replayed.accumulate(engines[rank].replay_stage(exe, local(rank), placed.local)?);
+            // A host-staged value this stage reads is in staging since its producer completed.
+            for hop in entry_data.hops.iter().filter(|hop| hop.to_stage == global) {
+                if let Carry::HostStaged { staging } = &hop.carry {
+                    parts[rank].write_import(exe, local(rank), hop.transfer_id, staging)?;
+                }
+            }
+            replayed.accumulate(parts[rank].replay_stage(exe, local(rank), placed.local)?);
+            let mut waited = false;
             for hop in entry_data
                 .hops
-                .iter()
+                .iter_mut()
                 .filter(|hop| hop.from_stage == global)
             {
-                engines[rank].between_replays(exe, |device| device.record_event(&hop.event))?;
-                counters[rank].event_records += 1;
+                match &mut hop.carry {
+                    Carry::Peer { event, .. } => {
+                        parts[rank].record_event(exe, &**event)?;
+                        counters[rank].event_records += 1;
+                    }
+                    // Read now: the device's later stages share the entry's arena.
+                    Carry::HostStaged { staging } => {
+                        if !waited {
+                            blocked += parts[rank].host_wait(exe)?;
+                            counters[rank].host_waits += 1;
+                            waited = true;
+                        }
+                        parts[rank].read_export(exe, local(rank), hop.transfer_id, staging)?;
+                    }
+                }
             }
             counters[rank].launches += 1;
             counters[rank].dispatches +=
-                engines[rank].stage_dispatches(per_rank_exe[rank], local(rank), placed.local)?
-                    as u64;
+                parts[rank].stage_dispatches(per_rank_exe[rank], local(rank), placed.local)? as u64;
         }
         for hop in &entry_data.hops {
-            counters[hop.from_rank].transfers += 1;
+            let sent = &mut counters[hop.from_rank];
+            sent.transfers += 1;
+            sent.transfer_bytes += hop.bytes;
+            sent.staged_bytes += hop.staging_bytes();
         }
         for &rank in ranks {
-            engines[rank].count_replay(per_rank_exe[rank], local(rank))?;
+            parts[rank].count_replay(per_rank_exe[rank], local(rank))?;
         }
         entry_data.replays += 1;
-        Ok(replayed)
+        Ok(Enqueued {
+            replay: replayed,
+            waited: blocked,
+        })
     }
 }
 
-impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
+impl StepLifecycle for Coordinator {
     /// Each device takes the inputs its own slots name; one no device names is unknown.
     fn bind_step(
         &mut self,
@@ -1171,7 +1456,7 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
             let mut taken = false;
             for (slot, &rank) in ranks.iter().enumerate() {
                 let entry = per_rank[rank].expect("a participating rank");
-                if self.engines[rank].takes_input(per_rank_exe[rank], entry, key)? {
+                if self.parts[rank].takes_input(per_rank_exe[rank], entry, key)? {
                     split[slot].push(key.clone(), value.shape, value.view);
                     taken = true;
                 }
@@ -1185,7 +1470,7 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
             let mut taken = false;
             for (slot, &rank) in ranks.iter().enumerate() {
                 let entry = per_rank[rank].expect("a participating rank");
-                if self.engines[rank].takes_input(per_rank_exe[rank], entry, key)? {
+                if self.parts[rank].takes_input(per_rank_exe[rank], entry, key)? {
                     split[slot].push_write_map(key.clone(), map);
                     taken = true;
                 }
@@ -1196,7 +1481,7 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
         }
         for (slot, &rank) in ranks.iter().enumerate() {
             let entry = per_rank[rank].expect("a participating rank");
-            self.engines[rank].bind_inputs(per_rank_exe[rank], entry, &split[slot])?;
+            self.parts[rank].bind_inputs(per_rank_exe[rank], entry, &split[slot])?;
         }
         Ok(())
     }
@@ -1209,13 +1494,13 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
         entry: EntryId,
         _sync: &mut dyn HostSync,
         _late: &mut dyn LateInputs,
-    ) -> Result<ReplayTiming, ExecError> {
+    ) -> Result<Enqueued, ExecError> {
         if !self.entry(exe, entry)?.recorded {
             self.record(exe, entry)?;
         }
         let ranks = self.participants(exe, entry)?;
         let error = match self.submit(exe, entry, &ranks) {
-            Ok(replayed) => return Ok(replayed),
+            Ok(enqueued) => return Ok(enqueued),
             Err(error) => error,
         };
         self.require_reset_everywhere(exe, &ranks);
@@ -1237,7 +1522,7 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
         let mut first: Option<ExecError> = None;
         for &rank in &ranks {
             let local = per_rank[rank].expect("a participating rank");
-            if let Err(error) = self.engines[rank].complete_entry(per_rank_exe[rank], local) {
+            if let Err(error) = self.parts[rank].complete_entry(per_rank_exe[rank], local) {
                 first.get_or_insert(error);
             }
         }
@@ -1261,21 +1546,21 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
         let ranks = self.participants(exe, entry)?;
         let per_rank_exe = self.executable(exe)?.per_rank.clone();
         let entry_data = self.entry(exe, entry)?;
-        let mut measured: Vec<DeviceTime> = vec![DeviceTime::Unknown; self.engines.len()];
+        let mut measured: Vec<DeviceTime> = vec![DeviceTime::Unknown; self.parts.len()];
         for &rank in &ranks {
-            measured[rank] = self.engines[rank].device().device_time();
+            measured[rank] = self.parts[rank].device_time();
         }
-        let mut stage_counts = vec![0usize; self.engines.len()];
+        let mut stage_counts = vec![0usize; self.parts.len()];
         for placed in &entry_data.stages {
             stage_counts[placed.rank] += 1;
         }
-        let mut next_dispatch = vec![0usize; self.engines.len()];
+        let mut next_dispatch = vec![0usize; self.parts.len()];
         let mut stage_times = Vec::with_capacity(entry_data.stages.len());
         for placed in &entry_data.stages {
             let rank = placed.rank;
             let local = entry_data.per_rank[rank].expect("a participating rank");
             let dispatches =
-                self.engines[rank].stage_dispatches(per_rank_exe[rank], local, placed.local)?;
+                self.parts[rank].stage_dispatches(per_rank_exe[rank], local, placed.local)?;
             let time = if stage_counts[rank] == 1 {
                 measured[rank].clone()
             } else {
@@ -1315,7 +1600,7 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
     ) -> Result<(), ExecError> {
         let Self {
             executables,
-            engines,
+            parts,
             timer,
             ..
         } = self;
@@ -1325,7 +1610,7 @@ impl<D: Device + Collectives> StepLifecycle for Coordinator<D> {
             let mut names = Vec::new();
             for placed in &entry_data.stages {
                 let local = entry_data.per_rank[placed.rank].expect("a participating rank");
-                names.extend(engines[placed.rank].stage_dispatch_names(
+                names.extend(parts[placed.rank].stage_dispatch_names(
                     executable.per_rank[placed.rank],
                     local,
                     placed.local,
@@ -1364,14 +1649,14 @@ fn program_order(stages: &[(usize, usize, DeviceTime)], span: Option<Duration>) 
     })
 }
 
-impl<D: Device + Collectives> Drop for Coordinator<D> {
+impl Drop for Coordinator {
     /// Every device is waited for before anything is freed: a recording on one device may still be
     /// writing a buffer, or waiting on an event, that another device owns, and the fields' own drops
     /// would free it without waiting for the writer.
     fn drop(&mut self) {
         let mut unproven = None;
-        for engine in &mut self.engines {
-            match engine.quiesce() {
+        for part in &mut self.parts {
+            match part.quiesce() {
                 // A kernel fault is raised by a wait that completed.
                 Ok(()) | Err(ExecError::Fault { .. }) => {}
                 Err(error) => {
@@ -1386,12 +1671,12 @@ impl<D: Device + Collectives> Drop for Coordinator<D> {
                  are leaked rather than freed under it"
             );
             std::mem::forget(std::mem::replace(&mut self.executables, Table::new()));
-            std::mem::forget(std::mem::take(&mut self.engines));
+            std::mem::forget(std::mem::take(&mut self.parts));
         }
     }
 }
 
-impl<D: Device + Collectives> OutputSource for Coordinator<D> {
+impl OutputSource for Coordinator {
     fn read_output(
         &mut self,
         exe: ExecutableId,
@@ -1400,12 +1685,12 @@ impl<D: Device + Collectives> OutputSource for Coordinator<D> {
     ) -> Result<(), ExecError> {
         let (rank, local) = self.output_of(exe, entry)?;
         let exe = self.executable(exe)?.per_rank[rank];
-        self.engines[rank].read_output(exe, local, out)
+        self.parts[rank].read_output(exe, local, out)
     }
 
     fn output_bytes(&self, exe: ExecutableId, entry: EntryId) -> Result<usize, ExecError> {
         let (rank, local) = self.output_of(exe, entry)?;
-        self.engines[rank].output_bytes(self.executable(exe)?.per_rank[rank], local)
+        self.parts[rank].output_bytes(self.executable(exe)?.per_rank[rank], local)
     }
 
     fn output_host(
@@ -1414,11 +1699,11 @@ impl<D: Device + Collectives> OutputSource for Coordinator<D> {
         entry: EntryId,
     ) -> Result<(poot_tensor::DType, Vec<usize>), ExecError> {
         let (rank, local) = self.output_of(exe, entry)?;
-        self.engines[rank].output_host(self.executable(exe)?.per_rank[rank], local)
+        self.parts[rank].output_host(self.executable(exe)?.per_rank[rank], local)
     }
 }
 
-impl<D: Device + Collectives> Coordinator<D> {
+impl Coordinator {
     /// The rank and engine-local entry that hold the program's final output.
     fn output_of(&self, exe: ExecutableId, entry: EntryId) -> Result<(usize, EntryId), ExecError> {
         let entry = self.entry(exe, entry)?;
@@ -1430,10 +1715,9 @@ impl<D: Device + Collectives> Coordinator<D> {
     }
 }
 
-/// Live bytes of transfer staging (the role import buffers are charged to) on `device`.
-fn staging_bytes<D: Device>(device: &D) -> u64 {
-    device
-        .memory()
+/// Live bytes of transfer staging (the role import buffers are charged to) on a part's device.
+fn staging_bytes(part: &dyn Part) -> u64 {
+    part.memory()
         .into_iter()
         .filter(|(role, _)| *role == BufferRole::Staging)
         .map(|(_, snapshot)| snapshot.live_bytes)

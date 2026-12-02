@@ -85,7 +85,7 @@ pub fn live_steps(
     let named = weights.graph(graph);
     let program = compile_live(&named, target);
     let exe = exec
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let (key, shape) = pos_key.expect("the decode reads Slot::Pos");

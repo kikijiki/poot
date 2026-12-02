@@ -195,10 +195,15 @@ impl Driver<Unprepared> {
     #[must_use]
     pub fn serve(self, layout: AdmittedKvLayout) -> Driver<Serving> {
         let state = Serving::new(layout);
+        let mut settings = self.settings;
+        // A width split's tail is padded only where the layout takes a padded row.
+        settings.chunks = settings
+            .chunks
+            .for_layout(matches!(layout, AdmittedKvLayout::Paged(_)));
         Driver {
             handle: self.handle,
             runtime: self.runtime,
-            settings: self.settings,
+            settings,
             ledger: self.ledger,
             speculation: self.speculation,
             lora: self.lora,
@@ -278,6 +283,7 @@ impl Driver<Serving> {
             return Err(InvalidOptions::ContiguousServesOneRow.into());
         }
         self.check_draft()?;
+        self.check_split_shapes(shapes.rows)?;
         self.plan_hidden_carry();
         let kv = match shapes.layout {
             AdmittedKvLayout::Contiguous => KvLayout::Contiguous,
@@ -300,7 +306,14 @@ impl Driver<Serving> {
                 for &head in shapes.heads {
                     for &piece in &pieces {
                         let target = ModelRole::Target;
-                        self.prepare_entry(target, kv, piece_key(piece), rows, head, adapters)?;
+                        self.prepare_entry(
+                            target,
+                            kv,
+                            self.piece_key(piece),
+                            rows,
+                            head,
+                            adapters,
+                        )?;
                     }
                 }
             }
@@ -353,7 +366,7 @@ impl Driver<Serving> {
                         let key = self.step_key(
                             ModelRole::Target,
                             kv,
-                            piece_key(Piece::Decode),
+                            self.piece_key(Piece::Decode),
                             rows,
                             head,
                             adapters,
@@ -493,7 +506,7 @@ impl Driver<Serving> {
                     self.prepare_entry(
                         draft,
                         kv,
-                        piece_key(piece),
+                        self.piece_key(piece),
                         rows,
                         EntrySuffix::GREEDY,
                         None,
@@ -502,7 +515,7 @@ impl Driver<Serving> {
                         self.prepare_entry(
                             draft,
                             kv,
-                            piece_key(piece),
+                            self.piece_key(piece),
                             rows,
                             EntrySuffix::Logits,
                             None,
@@ -516,6 +529,30 @@ impl Driver<Serving> {
 }
 
 impl<S: State> Driver<S> {
+    /// The width and logit rows of the entry that runs `piece`: the piece's own tokens, except where the
+    /// device that runs it compiles only the widths it declares ([`ChunkPolicy::entry_width`]).
+    fn piece_key(&self, piece: Piece) -> (usize, LogitRows) {
+        let fed = match piece {
+            Piece::Prefill(n) => n.get(),
+            Piece::Decode => 1,
+        };
+        (self.settings.chunks.entry_width(fed), LogitRows::Last)
+    }
+
+    /// What a width split over a wide device that declares widths needs of the shapes: one row per entry (the
+    /// device counts rows times tokens, so a row bucket above one is a width of its own, which the chunk
+    /// planner does not feed), and a layout that lets every decode step pad when the split starts at one token.
+    fn check_split_shapes(&self, rows: &[NonZeroUsize]) -> Result<(), DriverError> {
+        let chunks = &self.settings.chunks;
+        chunks.check()?;
+        if chunks.declares_widths()
+            && let Some(rows) = rows.iter().find(|rows| rows.get() > 1)
+        {
+            return Err(InvalidOptions::WideDeviceOneRow { rows: rows.get() }.into());
+        }
+        Ok(())
+    }
+
     fn prepare_entry(
         &mut self,
         role: ModelRole,
@@ -632,6 +669,7 @@ impl Driver<Serving> {
         if self.state.layout() != shapes.layout {
             return Err(InvalidOptions::LayoutChanged.into());
         }
+        self.check_split_shapes(shapes.rows)?;
         let schema = self.handle.model().schema();
         let carriable = schema
             .step()
@@ -813,13 +851,6 @@ impl<S: State> Driver<S> {
         if self.state.admitted_layout().is_some() || self.ledger.encode_shapes.is_some() {
             self.refresh_caps();
         }
-    }
-}
-
-fn piece_key(piece: Piece) -> (usize, LogitRows) {
-    match piece {
-        Piece::Prefill(n) => (n.get(), LogitRows::Last),
-        Piece::Decode => (1, LogitRows::Last),
     }
 }
 

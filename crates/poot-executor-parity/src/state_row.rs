@@ -175,7 +175,11 @@ fn run_dtype(exec: &mut dyn Executor, target: Target, dtype: DType) -> Result<()
     let call = |what: &'static str| move || format!("{dtype:?}: {what}");
     let fixture = fixture(dtype);
     let exe = exec
-        .load_weights(Arc::new(fixture.store.clone()), fixture_weights(&fixture))
+        .load_weights(
+            Arc::new(fixture.store.clone()),
+            fixture_weights(&fixture),
+            None,
+        )
         .at(call("load_weights"))?;
     let entry = exec
         .add_entry(exe, &staged_on(exec, &fixture, target))

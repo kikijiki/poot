@@ -16,12 +16,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use poot_executor::{
-    Collectives, Coordinator, CoordinatorCounters, Device, DeviceDispatch, DeviceTime, Engine,
-    ExecError, Executor, NativeCounters, NoSync, SupportBound,
+    Collectives, Coordinator, CoordinatorCounters, CoordinatorDevice, Device, DeviceCounters,
+    DeviceDispatch, DeviceTime, Engine, ExecError, Executor, NativeCounters, NoSync, Peering,
+    SupportBound,
 };
 use poot_executor_parity::token_step::{TokenStep, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{IndexRange, Slot};
+use poot_graph_plan::multi_device::Route;
 use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, Target, multi_device::topology::DeviceId,
@@ -110,7 +112,7 @@ fn targets(first: Target, second: Target) -> TargetSet {
         ),
     ])
     .unwrap()
-    .with_peer_copies()
+    .with_peer_group(&[DeviceId(0), DeviceId(1)])
 }
 
 /// `model`'s decode logits for `steps` on one device, all stages of `placement` on device 0, and the numerics
@@ -124,7 +126,7 @@ fn single_device(
     let target = device.target();
     let mut engine = Engine::new(device);
     let exe = engine
-        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
+        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map), None)
         .unwrap();
     let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
     let program = if after_layers.is_empty() {
@@ -155,35 +157,40 @@ fn single_device(
 }
 
 /// A coordinator that has run some steps of one entry.
-struct Pipelined<D: Collectives> {
+struct Pipelined {
     logits: Vec<Vec<f32>>,
     /// The numerics class the pipelined program publishes.
     class: Tier2Class,
+    /// The route of each of the program's transfers.
+    routes: Vec<Route>,
     counters: CoordinatorCounters,
-    coordinator: Coordinator<D>,
+    coordinator: Coordinator,
     exe: poot_executor::ExecutableId,
     entry: poot_executor::EntryId,
 }
 
-/// The same steps through a coordinator over `devices`, stage `i` on `placement[i]`.
-fn pipelined<D: Collectives>(
-    devices: Vec<(DeviceId, D)>,
+/// A coordinator over `devices`, in rank order.
+fn coordinator_over<D: Device + 'static>(devices: Vec<(DeviceId, D)>) -> Coordinator {
+    let ranks = devices
+        .into_iter()
+        .map(|(id, device)| CoordinatorDevice::new(id, device))
+        .collect();
+    Coordinator::new(ranks).unwrap()
+}
+
+/// The same steps through a coordinator over `devices`, stage `i` on `placement[i]`, compiled against
+/// the coordinator's own target set, which says which pairs copy to one another.
+fn pipelined(
+    devices: Vec<(DeviceId, PtxDevice)>,
     mapped: &MappedModel,
     steps: &[TokenStep],
     after_layers: &[usize],
     placement: &[u32],
-) -> Pipelined<D> {
-    let set = TargetSet::new(
-        devices
-            .iter()
-            .map(|(id, device)| (*id, device.target(), device.memory_topology()))
-            .collect(),
-    )
-    .unwrap()
-    .with_peer_copies();
-    let mut coordinator = Coordinator::new(devices).unwrap();
+) -> Pipelined {
+    let mut coordinator = coordinator_over(devices);
+    let set = coordinator.target_set();
     let exe = coordinator
-        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
+        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map), None)
         .unwrap();
     let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
     let program = compile(
@@ -212,10 +219,60 @@ fn pipelined<D: Collectives>(
     Pipelined {
         logits,
         class: program.numerics_class(),
+        routes: program
+            .transfers()
+            .iter()
+            .map(|transfer| transfer.route)
+            .collect(),
         counters,
         coordinator,
         exe,
         entry,
+    }
+}
+
+/// POOT-1276 SC-006: between the two GPUs every transfer takes the peer route: each is a copy the
+/// sending GPU recorded, and no byte of it passes through host staging.
+///
+/// Mutation: admit every transfer as `HostStaged` in `Coordinator::plan`; staged bytes, staging
+/// buffers and host waits appear and this goes red.
+fn assert_peer_without_staging(run: &Pipelined, label: &str) {
+    assert!(
+        !run.routes.is_empty() && run.routes.iter().all(|&route| route == Route::Peer),
+        "{label}: the planned routes are peer routes: {:?}",
+        run.routes
+    );
+    let sum = |figure: fn(&DeviceCounters) -> u64| -> u64 {
+        run.counters.devices.iter().map(figure).sum()
+    };
+    assert_eq!(
+        (
+            sum(|d| d.staged_bytes),
+            sum(|d| d.staging_allocations),
+            sum(|d| d.host_waits)
+        ),
+        (0, 0, 0),
+        "{label}: no transfer is staged through the host: {:?}",
+        run.counters
+    );
+    assert!(
+        sum(|d| d.transfer_bytes) > 0 && sum(|d| d.native.peer_copies) > 0,
+        "{label}: the transfers are peer copies: {:?}",
+        run.counters
+    );
+    for support in run
+        .coordinator
+        .support(run.exe, run.entry)
+        .expect("the entry's support")
+    {
+        assert_eq!(
+            (
+                support.planned.host_staging_bytes,
+                support.actual.host_staging_bytes
+            ),
+            (0, 0),
+            "{label}: {support:?}"
+        );
     }
 }
 
@@ -279,6 +336,7 @@ fn assert_two_device_matches_single(mapped: &MappedModel, after_layers: &[usize]
             device.device
         );
     }
+    assert_peer_without_staging(&run, label);
 }
 
 /// SC-001: MiniMax-M2's fixture (POOT-570) as a two-device pipeline matches single-device decode.
@@ -388,11 +446,11 @@ fn rank_zero_to_rank_one_to_rank_zero_never_consumes_a_prior_generation_on_ptx()
     assert_non_constant(&want, "three-stage reference");
     let Pipelined {
         logits,
-        class: _,
         counters: prepared,
         mut coordinator,
         exe,
         entry,
+        ..
     } = pipelined(
         vec![(DeviceId(0), first), (DeviceId(1), second)],
         &mapped,
@@ -478,6 +536,10 @@ impl Device for FailingFinish {
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         self.inner.memory_topology()
+    }
+
+    fn peering() -> Option<Peering<Self>> {
+        Some(Peering::collectives())
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
@@ -682,10 +744,9 @@ fn a_capture_failure_on_the_later_rank_aborts_cleanly_and_the_retry_runs_on_ptx(
     second.fail_at = Rc::clone(&fail_at);
 
     let set = targets(first.target(), second.target());
-    let mut coordinator =
-        Coordinator::new(vec![(DeviceId(0), first), (DeviceId(1), second)]).unwrap();
+    let mut coordinator = coordinator_over(vec![(DeviceId(0), first), (DeviceId(1), second)]);
     let exe = coordinator
-        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
+        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map), None)
         .unwrap();
     let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
     let program = compile(
@@ -849,7 +910,7 @@ fn split_kv_decode_in_each_stage_of_a_two_device_pipeline_matches_the_oracle_on_
     };
     let ids = [DeviceId(0), DeviceId(1)];
     let set = targets(first.target(), second.target());
-    let mut coordinator = Coordinator::new(vec![(ids[0], first), (ids[1], second)]).unwrap();
+    let mut coordinator = coordinator_over(vec![(ids[0], first), (ids[1], second)]);
     poot_executor_parity::attention::assert_split_kv_pipeline_matches_the_oracle(
         &mut coordinator,
         &set,

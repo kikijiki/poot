@@ -8,6 +8,7 @@ use poot_target::{AieTargetId, ArgAccess, BufferStorage};
 
 use super::{
     AieCompileError, AieIdentity, AieToolIdentity, AieTools, CORE_ABI, CoreAbi, compile_aie,
+    emit_core,
 };
 use crate::test_support::{scripted_toolchain_with_stack, single_tile_recipe};
 
@@ -62,16 +63,18 @@ fn the_core_identity_names_the_abi_revision_and_the_rounding_prologue() {
     let recipe = single_tile_recipe(AieTargetId::Xdna2, &abi);
     let body = body();
     let programs = [(&body).into()];
-    let current = AieIdentity::new(&programs, &recipe, &tools());
+    let current = AieIdentity::new(&programs, &recipe, &tools()).unwrap();
     let first = AieIdentity::under(
         CoreAbi {
             revision: 1,
             ..CORE_ABI
         },
+        &emit_core,
         &programs,
         &recipe,
         &tools(),
-    );
+    )
+    .unwrap();
     assert_ne!(
         current.cache_key(),
         first.cache_key(),
@@ -89,6 +92,48 @@ fn the_core_identity_names_the_abi_revision_and_the_rounding_prologue() {
             current.core
         );
     }
+}
+
+/// A core object is named by the IR it is compiled from, not only by the body (POOT-1692): the emitter is code
+/// of this crate's dependencies (`poot-kernel-ir`, `poot-tensor`, `poot-target`), a change to it changes the
+/// object and not the body, and the codegen source hash cannot see it. Two builds whose emitters differ present
+/// the same body, tools and recipe; the identity must differ, and a refusal to emit is not an identity.
+///
+/// Mutation: leave the `ir` field out of the core text; the two emitters share one cache key.
+#[test]
+fn the_core_identity_names_the_ir_the_emitter_produced() {
+    let abi = AieShapeAbi::new(vec![
+        AieBinding::new(0, BufferStorage::f32(), ArgAccess::Write, &[4], 4).unwrap(),
+    ])
+    .unwrap();
+    let recipe = single_tile_recipe(AieTargetId::Xdna2, &abi);
+    let body = body();
+    let programs = [(&body).into()];
+    let under = |emit: &dyn Fn(&Body) -> Result<String, poot_codegen::EmitError>| {
+        AieIdentity::under(CORE_ABI, emit, &programs, &recipe, &tools())
+    };
+
+    let current = under(&emit_core).unwrap();
+    let again = under(&emit_core).unwrap();
+    let other =
+        under(&|body| Ok(format!("{}\n; another build's emitter", emit_core(body)?))).unwrap();
+
+    assert_eq!(current, again, "the same emitter, the same identity");
+    assert_ne!(
+        current.cache_key(),
+        other.cache_key(),
+        "two emitters of one body name one cache entry"
+    );
+    assert_ne!(current.core_digest(), other.core_digest());
+    assert!(current.core.contains("\nir["), "{}", current.core);
+    let refused = poot_codegen::EmitError::UnremovedTrap;
+    assert!(
+        matches!(
+            under(&|_| Err(poot_codegen::EmitError::UnremovedTrap)),
+            Err(error) if error.to_string() == refused.to_string()
+        ),
+        "a body that does not emit has no identity"
+    );
 }
 
 /// POOT-1665: a core object whose frames, with the deepest runtime routine it calls, are over what a core

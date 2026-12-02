@@ -156,7 +156,7 @@ fn disjoint_lifetimes_reuse_one_slot_and_match_the_oracle() {
     );
 
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
-    let exe = exec.load_weights(weights, Arc::new(map)).unwrap();
+    let exe = exec.load_weights(weights, Arc::new(map), None).unwrap();
     let entry = exec.add_entry(exe, &staged(&named, target)).unwrap();
     let mut out = exec
         .step(exe, entry, &StepInputs::new(), &mut NoSync)
@@ -191,7 +191,7 @@ fn a_short_value_reusing_a_larger_slot_publishes_its_own_length_not_the_slots() 
     let mut exec: Box<dyn Executor> = Box::new(Engine::new(device));
     let weights = store(&a, &b, c);
     let (named, map) = ConstWeights::bind(&g, &weights);
-    let exe = exec.load_weights(weights, Arc::new(map)).unwrap();
+    let exe = exec.load_weights(weights, Arc::new(map), None).unwrap();
     let entry = exec.add_entry(exe, &staged(&named, target)).unwrap();
     let mut out = exec
         .step(exe, entry, &StepInputs::new(), &mut NoSync)

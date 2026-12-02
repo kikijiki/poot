@@ -14,7 +14,8 @@ publish = false
 product = true
 
 [dependencies]
-blake3 = { workspace = true, optional = true }
+# The Intel NPU blob cache digests its artifacts, and an AIE core object is named by the digest of the IR it is compiled from.
+blake3.workspace = true
 # The core objects' frames and calls, read off the ELF Peano writes (`aie_compile::stack`).
 object.workspace = true
 poot-codegen.workspace = true
@@ -39,6 +40,8 @@ cc = { workspace = true, optional = true }
 # The device's run and load counters, which only this crate's device rows read (ADR-0113): they have no
 # production caller, so they sit behind `test-support` and the rows reach them through this self edge.
 poot-npu = { path = ".", features = ["test-support"] }
+# The share-declaration check every device's row runs.
+poot-executor = { workspace = true, features = ["test-support"] }
 poot-runtime-common = { workspace = true, features = ["test-support"] }
 poot-eval = { workspace = true, features = ["test-support"] }
 poot-codegen = { workspace = true, features = ["test-support"] }
@@ -57,7 +60,7 @@ poot-weights.workspace = true
 # The Intel NPU device over Level Zero (POOT-1164): the vendor graph compiler, the blob cache and the `Device`.
 # The Level Zero loader and the NPU driver are `dlopen`ed, so this builds anywhere; running it needs
 # `nix develop .#npu-intel` (the driver, its compiler and the loader).
-vpu = ["dep:blake3", "dep:poot-l0-runtime"]
+vpu = ["dep:poot-l0-runtime"]
 # The XRT FFI and the `Device` itself. Off by default: the shim needs the XRT headers and `libxrt_coreutil`,
 # which only `nix develop .#npu` provides, so a default workspace build and the model-free gate compile this
 # crate to its documentation. The device lane builds it with `--features xdna` (spec 1002, POOT-1118).

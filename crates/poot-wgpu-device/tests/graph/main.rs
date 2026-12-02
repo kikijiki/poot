@@ -217,7 +217,9 @@ fn add_resident_entry(
     }
     let store = builder.build();
     let (bound, map) = ConstWeights::bind(g, &store);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let staged = staged_replay(&bound, target);
     let entry = exec.add_entry(exe, &staged).unwrap();
     (exe, entry)

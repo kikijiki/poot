@@ -46,7 +46,7 @@ use poot_graph_ir::{
     Atom, BoundaryId, ContractionRows, EditError, Eqn, ExpertRows, Export, Graph, IndexRange,
     MatmulPrecision, OpKind, Slot, ValueId, ValueTable, value_ranges,
 };
-use poot_target::{Backend, DeviceCaps, Queried, TargetId};
+use poot_target::{Backend, DeviceCaps, Queried, StepWidths, TargetId};
 use poot_tensor::DType;
 
 use crate::passes::{
@@ -125,6 +125,18 @@ impl Target {
                 Queried::Known(bytes) => Some(bytes),
                 Queried::Unknown => None,
             },
+        }
+    }
+
+    /// The step widths this target compiles an entry for (POOT-1277): an NPU's region artifacts have static
+    /// shapes, so it declares the widths its operator configured and refuses an entry of any other. `None`
+    /// means no width is declared: a GPU target plans a step of any width. An NPU with no width configured
+    /// declares the empty set, which admits none, never "any".
+    pub const fn step_widths(&self) -> Option<StepWidths> {
+        match self {
+            Target::Gpu { .. } => None,
+            Target::Npu(NpuTarget::Aie { caps, .. }) => Some(caps.step_widths),
+            Target::Npu(NpuTarget::Vpu { caps, .. }) => Some(caps.step_widths),
         }
     }
 
@@ -1198,16 +1210,19 @@ pub(crate) fn compile_in_homes(
             #[cfg(not(any(test, feature = "test-support")))]
             let declared = false;
             transform::select_operand_precision(g, options.matmul_precision, units, |graph, eqn| {
-                declared
-                    || planner::runs_on_matrix_unit(
-                        graph,
-                        eqn,
-                        target,
-                        &views,
-                        &limits,
-                        npu,
-                        options.register_feedback.as_ref(),
-                    )
+                if declared {
+                    return Ok(true);
+                }
+                planner::runs_on_matrix_unit(
+                    graph,
+                    eqn,
+                    target,
+                    &views,
+                    &limits,
+                    npu,
+                    options.register_feedback.as_ref(),
+                )
+                .map_err(CompileError::from)
             })
         })?;
         // The detector's witnesses are new: admit them like every other witness, still on the unfused graph.
@@ -1465,14 +1480,17 @@ impl<'t> PassPipeline<'t> {
         self.after_apply(pass, out)
     }
 
-    /// Like [`Self::run`], for a transform the target requires: the graph it produces is the one the planner
+    /// Like [`Self::try_run`], for a transform the target requires: the graph it produces is the one the planner
     /// receives, so no rewrite of it is reverted.
     // Admit and record are `after_apply`'s tail without its revert: a required transform's output is final.
-    fn require(
+    fn require<E>(
         &mut self,
         pass: &'static str,
-        apply: impl FnOnce(&Graph) -> Result<Graph, EditError>,
-    ) -> Result<(), CompileError> {
+        apply: impl FnOnce(&Graph) -> Result<Graph, E>,
+    ) -> Result<(), CompileError>
+    where
+        CompileError: From<E>,
+    {
         let out = apply(&self.graph)?;
         self.budget.admit(pass, &out)?;
         self.record(pass, out);
@@ -2373,6 +2391,34 @@ mod tests {
                 matrix_units: poot_target::AieTargetId::Xdna2.matrix_units(),
             },
         })
+    }
+
+    /// The step widths a target declares: an NPU its configured set (the empty set declares none, which
+    /// admits none), a GPU `None`, which takes a step of any width.
+    /// Mutation: answer `None` for an NPU (`Target::step_widths`); the AIE and VPU rows go red.
+    #[test]
+    fn a_target_declares_the_step_widths_it_compiles() {
+        use poot_target::StepWidths;
+        let widths = StepWidths::new([64, 256]).unwrap();
+        let with = |mut target: Target| {
+            match &mut target {
+                Target::Npu(NpuTarget::Aie { caps, .. }) => caps.step_widths = widths,
+                Target::Npu(NpuTarget::Vpu { caps, .. }) => caps.step_widths = widths,
+                Target::Gpu { .. } => unreachable!("a GPU has no widths to set"),
+            }
+            target
+        };
+        assert_eq!(with(xdna2()).step_widths(), Some(widths));
+        assert_eq!(xdna2().step_widths(), Some(StepWidths::NONE));
+        assert_eq!(wgpu().step_widths(), None);
+        assert_eq!(
+            Target::Gpu {
+                backend: Backend::Nvptx,
+                caps: DeviceCaps::ptx_default(),
+            }
+            .step_widths(),
+            None
+        );
     }
 
     /// Every [`Rewrite`]. The exhaustive `match` fails to compile when a rewrite is added without a row here.

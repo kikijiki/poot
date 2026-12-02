@@ -69,7 +69,9 @@ Compiled kernels are cached on disk and reused across processes.
 | `POOT_KERNEL_CACHE_DIR` | Cache directory, else `$XDG_CACHE_HOME/poot/kernels`, else `~/.cache/poot/kernels` |
 | `POOT_KERNEL_CACHE=0` (or `off`, `false`) | Disable the shared cache and use a per-process directory |
 
-The cache prunes itself: old entries go once they have been idle for more than a day.
+An entry is named by the LLVM IR of its kernel, the compiler and its version, and the code that runs the compiler. A change to poot that alters a kernel, or an LLVM upgrade, compiles that kernel again and never serves the old one, so builds of different checkouts can share a directory.
+
+The cache removes whole directories of an older compiler or toolchain once they have been idle for more than a day. Inside a directory that is still in use, entries are kept: a kernel that poot no longer emits stays on disk until you delete it, so clear the cache directory now and then if you change poot often.
 
 ## Run a binary outside the dev shell
 

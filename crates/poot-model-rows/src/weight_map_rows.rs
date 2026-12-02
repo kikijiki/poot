@@ -45,7 +45,7 @@ pub fn run_steps(
     steps: &[TokenStep],
     options: &CompileOptions,
 ) -> Result<Run, ExecError> {
-    let exe = exec.load_weights(store, Arc::clone(&map))?;
+    let exe = exec.load_weights(store, Arc::clone(&map), None)?;
     let mut entries = HashMap::new();
     let mut logits = Vec::with_capacity(steps.len());
     let mut class = Tier2Class::BitExact;
@@ -344,7 +344,7 @@ pub fn check_hosted_gathers(exec: &mut dyn Executor, target: Target, oracle: &Ma
                 .max(program.numerics_class()),
         );
         let exe = exec
-            .load_weights(Arc::clone(&store), Arc::clone(&map))
+            .load_weights(Arc::clone(&store), Arc::clone(&map), None)
             .unwrap_or_else(|e| panic!("{label}: {e}"));
         let entry = exec
             .add_entry(exe, &program)
@@ -515,7 +515,7 @@ pub fn check_tied_head(exec: &mut dyn Executor, target: Target, oracle: &MappedO
 
     let g = trace(model.as_ref(), &map, 1, CAPACITY);
     let exe = exec
-        .load_weights(Arc::clone(&store), Arc::clone(&map))
+        .load_weights(Arc::clone(&store), Arc::clone(&map), None)
         .unwrap();
     let program = compile_single(&g, target, &exact_options()).expect("the graph compiles");
     let entry = exec.add_entry(exe, &program).unwrap();

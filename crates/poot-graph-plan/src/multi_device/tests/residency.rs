@@ -8,7 +8,6 @@ use poot_target::{MemoryDomain, MemoryTopology, Queried, ShareMechanism};
 
 use super::fixtures::*;
 use crate::multi_device::accounting::{AccountingError, ByteCategories};
-use crate::multi_device::exchange::Route;
 use crate::multi_device::residency::{
     Allocation, ExchangeReason, Home, ResidencyPlan, ResidencyPlanError, plan_residency,
 };
@@ -184,7 +183,6 @@ fn devices_with_disjoint_cache_extents_stage_the_caches_and_share_the_rest() {
                 (
                     handoff.from,
                     handoff.to,
-                    handoff.route,
                     handoff.row_bytes,
                     handoff.reason.clone(),
                 )
@@ -196,20 +194,8 @@ fn devices_with_disjoint_cache_extents_stage_the_caches_and_share_the_rest() {
         assert_eq!(
             moves,
             [
-                (
-                    first.id,
-                    second.id,
-                    Route::HostStaged,
-                    cache_bytes(513),
-                    disagrees.clone()
-                ),
-                (
-                    second.id,
-                    first.id,
-                    Route::HostStaged,
-                    cache_bytes(512),
-                    disagrees
-                ),
+                (first.id, second.id, cache_bytes(513), disagrees.clone()),
+                (second.id, first.id, cache_bytes(512), disagrees),
             ]
         );
     }
@@ -739,16 +725,14 @@ fn a_split_over_a_device_of_unknown_budget_is_refused() {
 }
 
 /// SC-005: a staged handoff's bytes are those of the planned storage: a row of the padded cache moves 513
-/// positions, more than the 512 it declares, and the route's seconds are the sum over its hops of latency plus
-/// those bytes over bandwidth.
+/// positions, more than the 512 it declares. (The seconds a copy takes are the compiled program's own, read
+/// from its transfers: `a_staged_transfer_costs_the_planned_bytes_over_every_hop` in the handoff rows.)
 ///
 /// Mutation: take `row_bytes` from the declared aval in `plan_residency`; the padded row moves 512 positions
-/// and the bytes and seconds rows go red.
+/// and the bytes row goes red.
 #[test]
-fn a_staged_handoff_costs_the_planned_bytes_over_every_hop() {
-    let (mut from, mut to) = (unshared(), unshared());
-    (from.staging, to.staging) = (link(500, 1_000_000_000), link(700, 2_000_000_000));
-    let targets = set(&[(camping(), from), (declining(), to)]);
+fn a_staged_handoff_moves_the_planned_bytes_of_a_row() {
+    let targets = set(&[(camping(), unshared()), (declining(), unshared())]);
     let planned = plan(&targets, 2).expect("plans");
     let [padded, _] = homes(&planned, "kv.k") else {
         panic!("two homes");
@@ -761,12 +745,4 @@ fn a_staged_handoff_costs_the_planned_bytes_over_every_hop() {
     let declared = &planned.states()[0].declared;
     assert_eq!(declared.shape[2], 512);
     assert_eq!(handoff.row_bytes, cache_bytes(513));
-    let rows = 3;
-    let bytes = rows * handoff.row_bytes;
-    let seconds = handoff.cost.seconds(bytes).expect("both hops measured");
-    let expected = (5e-7 + bytes as f64 / 1e9) + (7e-7 + bytes as f64 / 2e9);
-    assert!(
-        (seconds - expected).abs() < 1e-12,
-        "{seconds} != {expected}"
-    );
 }

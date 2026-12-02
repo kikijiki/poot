@@ -214,7 +214,7 @@ fn qwen2_decode_on_the_contract_matches_the_oracle_and_records_once() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(store.clone(), Arc::new(weights.map()))
+        .load_weights(store.clone(), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine
         .add_entry(exe, &decode_staged(&named, target))
@@ -274,7 +274,7 @@ fn live_bound_decode_matches_the_oracle_at_the_first_a_middle_and_the_last_posit
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(store.clone(), Arc::new(weights.map()))
+        .load_weights(store.clone(), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine
         .add_entry(exe, &decode_staged(&named, target))
@@ -424,7 +424,7 @@ fn memory_counters_charge_the_roles_a_decode_entry_actually_allocates() {
     let named = weights.graph(&g);
     let source = Arc::new(weights.map());
     let exe = engine
-        .load_weights(Arc::clone(&store), source.clone())
+        .load_weights(Arc::clone(&store), source.clone(), None)
         .unwrap();
     let _entry = engine
         .add_entry(exe, &decode_staged(&named, target))
@@ -457,7 +457,7 @@ fn memory_counters_charge_the_roles_a_decode_entry_actually_allocates() {
     };
     let wgpu_target = wgpu_device.target();
     let mut wgpu_engine = Engine::new(wgpu_device);
-    let wgpu_exe = wgpu_engine.load_weights(store, source).unwrap();
+    let wgpu_exe = wgpu_engine.load_weights(store, source, None).unwrap();
     let _wgpu_entry = wgpu_engine
         .add_entry(wgpu_exe, &decode_staged(&named, wgpu_target))
         .unwrap();
@@ -502,7 +502,7 @@ fn wait_timeout_is_typed_construction_state_not_an_env_read() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&g);
         let exe = engine
-            .load_weights(store.clone(), Arc::new(weights.map()))
+            .load_weights(store.clone(), Arc::new(weights.map()), None)
             .unwrap();
         let entry = engine
             .add_entry(exe, &decode_staged(&named, target))
@@ -576,7 +576,7 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps_on_rocm() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine
         .add_entry(exe, &decode_staged(&named, target))
@@ -677,7 +677,7 @@ fn a_state_window_commits_from_its_offset_on_rocm() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine
         .add_entry(exe, &decode_staged(&named, target))
@@ -910,7 +910,7 @@ fn an_ordinary_unload_with_completion_proven_releases_its_allocations() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine
         .add_entry(exe, &decode_staged(&named, target))
@@ -1030,7 +1030,7 @@ fn i32_slot_gather_variants_compiled_match_cpu_oracle_on_rocm() {
             seed_graphs.push((name, weights.graph(&seed_g)));
         }
         let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
             .map_err(|e| format!("load_weights: {e}"))?;
 
         for (name, seed_g) in &seed_graphs {
@@ -1181,7 +1181,7 @@ fn sliding_window_mask_from_pos_rocm_matches_cpu() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine
         .add_entry(exe, &decode_staged(&named, target))

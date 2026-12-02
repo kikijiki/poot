@@ -8,6 +8,7 @@ use crate::handle::Table;
 use crate::{EntryId, SiteIdentity, TableIdentity};
 use poot_graph_ir::{BoundaryId, SlotKey, StateRole, TensorType};
 use poot_graph_plan::IndexSource;
+use poot_graph_plan::multi_device::ResidencyPlan;
 use poot_graph_plan::staged::{StageId, SyncPoint, TransferId};
 use poot_target::BufferStorage;
 use poot_tensor::DType;
@@ -57,12 +58,17 @@ pub(super) struct Loaded<D: Device> {
     /// Set after a state-mutating failure; the next `step` refuses until `reset_state(All)` clears
     /// it (core review CR30).
     pub(super) needs_reset: bool,
+    /// The residency plan a standalone engine loaded the executable with: every entry's states are its
+    /// homes, allocated at load. A coordinator keeps its executables' plans itself and hands each engine
+    /// the homes it holds.
+    pub(super) residency: Option<Arc<ResidencyPlan>>,
 }
 
 impl<D: Device> Loaded<D> {
     /// An executable over `binder`'s weights that holds nothing yet.
     pub(super) fn new(binder: WeightBinder) -> Self {
         Self {
+            residency: None,
             links: Vec::new(),
             entries: Table::new(),
             binder,
@@ -125,6 +131,9 @@ pub(super) struct StateBuffer<D: Device> {
     /// the exact length a dispatch reading it should publish.
     pub(super) elems: usize,
     pub(super) buffer: D::Buffer,
+    /// Whether another device addresses this allocation too (an exported or imported home): every
+    /// recording that binds it acquires it first and publishes it after writing it.
+    pub(super) shared: bool,
 }
 
 /// The device buffer a transfer writes: a local buffer of the entry, sized to the boundary's
@@ -227,6 +236,11 @@ pub(super) struct StageRun<D: Device> {
     pub(super) recordings: u64,
     pub(super) replays: u64,
     pub(super) steps: Vec<LoadedStep>,
+    /// The shared homes the stage binds, as indices into [`Loaded::state`]: its recording starts by
+    /// acquiring each.
+    pub(super) acquires: Vec<usize>,
+    /// Those of them the stage writes: its recording ends, after the commit, by publishing each.
+    pub(super) publishes: Vec<usize>,
     /// Explicit two-phase commit copies, run after every step's dispatches.
     pub(super) commits: Vec<Commit>,
     /// This stage's primary output and, when it aliases a destination the commit copies overwrite,

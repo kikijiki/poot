@@ -156,16 +156,34 @@ A dense matmul `[M, K] x [K, N]` with an `F32` result runs on one of two schedul
 | Scalar | `F32` and `F32`, read exactly | `--matmul-precision exact`, or a shape the matrix unit cannot cut |
 | [Matrix unit](#matrix-fragments) | `F32` `A`; `F32` or `BF16` `B`; both read as `BF16` | The default `narrow` policy, when `M` is a multiple of 4 and `K` and `N` multiples of 8, in a cut that fits |
 
-The [operand precision](./graph-ir.mdx#operand-precision) policy decides whether a matmul may use the matrix unit. Unlike
-a GPU, the core has no cost model: under `narrow`, every matmul that plans on the unit is narrowed to `BF16` and runs
-there. The core rounds an `F32` operand to `BF16`, to nearest with ties to even. A `BF16` weight is bound as stored. A
-`BF16` operand read exactly has no schedule, so with `exact`, or with a shape the unit cannot cut, a `BF16` weight is
-refused.
+The [operand precision](./graph-ir.mdx#operand-precision) policy decides whether a matmul may use the matrix unit.
+Unlike a GPU, the core has no cost model, so the rule is plain:
+
+- Under `narrow`, an `F32` by `F32` matmul is rounded to `BF16` wherever the matrix unit admits it, and runs there.
+- Under `exact`, nothing is rounded: every `F32` matmul runs on the scalar schedule.
+
+The core rounds an `F32` operand to `BF16`, to nearest with ties to even. A `BF16` weight is bound as stored.
+
+A matmul stays on the scalar schedule under `narrow` only when the unit's refusal is about fit: no cut of its shape fits,
+or every cut that fits passes a limit (a limit the planner could not measure counts as one). Any other fault in planning it on the unit refuses the compile, naming that fault.
+A `BF16` operand read exactly has no schedule:
+
+- Under `exact`, a `BF16` weight is refused for its dtype.
+- Under `narrow`, a `BF16` weight whose shape does not fit the unit is refused with the unit's reason: no schedule, or the
+  limit it passes.
 
 **Cost.** Each matrix-unit matmul is its own artifact and its own run, while a scalar matmul that fits one tile can share
-one with the equations around it. So the unit is not always the faster choice: one very small matmul, or a chain of small
-ones, can run several times slower under `narrow` than under `exact`, and less accurately. `--matmul-precision exact`
-keeps `F32` matmuls on the scalar schedule.
+one with the equations around it. A long chain of very small matmuls therefore runs slower, and less accurately, under
+`narrow` than under `exact`. Choose `--matmul-precision exact` for such a program. Measured on one shared XDNA2 machine
+(median of 200 steps, one matmul followed by an add per link):
+
+| Program | `exact` | `narrow` |
+| --- | --- | --- |
+| One matmul, 4x8x8 to 64x64x64, or 8x512x64 | 0.15 to 31 ms | 0.08 to 4.9 ms, 2 to 6 times faster |
+| 12 links of 8x8 | 2.4 ms in 2 artifacts | 5.2 ms in 24 artifacts, 2.2 times slower |
+| 40 links of 8x8 | 7.8 ms in 6 artifacts | 17.5 ms in 80 artifacts, 2.2 times slower |
+| 12 links of 16x16 | 7.6 ms | 6.0 ms, faster |
+| 12 links of 32x32 | 47.8 ms | 13.1 ms, 3.6 times faster |
 
 The compiler cuts a matmul no further than the tile memory and the transfer bounds require: the fewest tiles first, then
 the fewest runs.

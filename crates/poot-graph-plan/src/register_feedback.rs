@@ -15,6 +15,9 @@
 //! - A probe is the generator's body for the contraction's shape and tiling, its operands, format and rows,
 //!   without an epilogue: the precision pass, the expert grouping and the final plan ask the same question of the
 //!   same body, so they cannot disagree.
+//! - A verdict is a function of what the compiler is given, which is the lowering of the body and not the body: the
+//!   emitter that lowers it is code, and a verdict kept for a body must not outlive a change to it
+//!   ([`ProbeLowering`], POOT-1692).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,7 +34,8 @@ pub struct RegisterProbe {
 }
 
 impl RegisterProbe {
-    /// A stable digest of the body (its serialized form), the key of a cached verdict together with the compiler.
+    /// A stable digest of the body (its serialized form): what names a verdict in one process. A verdict kept on
+    /// disk is named by the lowering ([`ProbeLowering`]), which a change to the emitter moves and the body does not.
     pub fn digest(&self) -> blake3::Hash {
         blake3::hash(&serde_json::to_vec(&self.body).expect("a kernel body serializes"))
     }
@@ -144,10 +148,20 @@ impl PartialEq for RegisterFeedback {
 
 impl Eq for RegisterFeedback {}
 
-/// An oracle whose verdicts are kept on disk, under `dir`, by compiler and probe digest: a probe is compiled once per
-/// compiler, and a later plan of the same graph reads the verdict back (a planner's compile cache is per process;
-/// the ROCm code-object cache is in memory only). A verdict file holds `registers local_bytes`. An error is not
-/// cached.
+/// A compiler that can say, without compiling, what it is given for a probe: a name for the kernel the probe lowers
+/// to. A verdict is a function of that kernel and the compiler, and the lowering is code (the emitter, in crates this
+/// one does not see), so a verdict kept on disk is named by the lowering and not by the body that went into it
+/// (POOT-1692: a body whose emission changed kept its verdict).
+pub trait ProbeLowering: CompiledRegisters {
+    /// A name that holds everything this compiler is given for `probe`, or why the probe lowers to nothing. Two
+    /// probes whose names are equal are the same kernel.
+    fn lowering(&self, probe: &RegisterProbe) -> Result<String, FeedbackError>;
+}
+
+/// An oracle whose verdicts are kept on disk, under `dir`, by compiler and lowering digest
+/// ([`ProbeLowering`]): a probe is compiled once per compiler and lowering, and a later plan of the same graph reads
+/// the verdict back (a planner's compile cache is per process; the ROCm code-object cache is in memory only). A
+/// verdict file holds `registers local_bytes`. An error is not cached.
 #[derive(Debug)]
 pub struct VerdictCache<O> {
     inner: O,
@@ -155,7 +169,7 @@ pub struct VerdictCache<O> {
     memory: Mutex<HashMap<blake3::Hash, RegisterVerdict>>,
 }
 
-impl<O: CompiledRegisters> VerdictCache<O> {
+impl<O: ProbeLowering> VerdictCache<O> {
     /// `inner`'s verdicts, kept under `dir`.
     pub fn new(inner: O, dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -165,16 +179,16 @@ impl<O: CompiledRegisters> VerdictCache<O> {
         }
     }
 
-    /// The file of `probe`'s verdict under this cache's compiler.
-    fn path(&self, digest: blake3::Hash) -> PathBuf {
+    /// The file of the verdict of a probe that lowers to `lowering`, under this cache's compiler.
+    fn path(&self, lowering: &str) -> PathBuf {
         let compiler = blake3::hash(format!("{:?}", self.inner.compiler()).as_bytes());
         self.dir
             .join(&compiler.to_hex()[..16])
-            .join(digest.to_hex().as_str())
+            .join(blake3::hash(lowering.as_bytes()).to_hex().as_str())
     }
 }
 
-impl<O: CompiledRegisters> CompiledRegisters for VerdictCache<O> {
+impl<O: ProbeLowering> CompiledRegisters for VerdictCache<O> {
     fn compiler(&self) -> KernelCompiler {
         self.inner.compiler()
     }
@@ -184,7 +198,7 @@ impl<O: CompiledRegisters> CompiledRegisters for VerdictCache<O> {
         if let Some(&verdict) = self.memory.lock().expect("the verdict map").get(&digest) {
             return Ok(verdict);
         }
-        let path = self.path(digest);
+        let path = self.path(&self.inner.lowering(probe)?);
         let read = std::fs::read_to_string(&path).ok().and_then(|text| {
             let mut fields = text.split_whitespace().map(str::parse::<u32>);
             match (fields.next(), fields.next()) {
@@ -241,6 +255,14 @@ impl std::fmt::Debug for FakeCompiledRegisters {
         f.debug_struct("FakeCompiledRegisters")
             .field("compiler", &self.compiler)
             .finish_non_exhaustive()
+    }
+}
+
+/// A fake has no emitter: what it is given for a probe is the probe's body.
+#[cfg(any(test, feature = "test-support"))]
+impl ProbeLowering for FakeCompiledRegisters {
+    fn lowering(&self, probe: &RegisterProbe) -> Result<String, FeedbackError> {
+        Ok(probe.digest().to_hex().to_string())
     }
 }
 
@@ -319,6 +341,76 @@ mod tests {
         assert!(
             second.compile(&probe("b")).unwrap().spills(),
             "another probe compiles"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compiler whose emitter is `emitter`: the same body lowers to different kernels under two of them.
+    #[derive(Debug)]
+    struct Emitted {
+        fake: FakeCompiledRegisters,
+        emitter: u8,
+    }
+
+    impl CompiledRegisters for Emitted {
+        fn compiler(&self) -> KernelCompiler {
+            self.fake.compiler()
+        }
+
+        fn compile(&self, probe: &RegisterProbe) -> Result<RegisterVerdict, FeedbackError> {
+            self.fake.compile(probe)
+        }
+    }
+
+    impl ProbeLowering for Emitted {
+        fn lowering(&self, probe: &RegisterProbe) -> Result<String, FeedbackError> {
+            Ok(format!(
+                "{}/emitter {}",
+                probe.digest().to_hex(),
+                self.emitter
+            ))
+        }
+    }
+
+    /// A verdict is of the kernel the probe lowers to, and a change to the emitter changes that kernel and not the
+    /// body (POOT-1692): the verdict one emitter's kernel earned is not read for another's, the same compiler
+    /// and the same body notwithstanding. Mutation: name the verdict file by `probe.digest()` in `VerdictCache::compile`;
+    /// the second emitter reads the first's clean verdict and does not compile.
+    #[test]
+    fn a_verdict_kept_for_one_lowering_is_not_read_for_another() {
+        let dir =
+            std::env::temp_dir().join(format!("poot-verdict-lowering-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = VerdictCache::new(
+            Emitted {
+                fake: counting(0),
+                emitter: 1,
+            },
+            &dir,
+        );
+        assert!(!first.compile(&probe("a")).unwrap().spills());
+
+        let second = VerdictCache::new(
+            Emitted {
+                fake: counting(16),
+                emitter: 2,
+            },
+            &dir,
+        );
+        assert!(
+            second.compile(&probe("a")).unwrap().spills(),
+            "the verdict of another emitter's kernel is not this kernel's"
+        );
+        let same = VerdictCache::new(
+            Emitted {
+                fake: counting(16),
+                emitter: 1,
+            },
+            &dir,
+        );
+        assert!(
+            !same.compile(&probe("a")).unwrap().spills(),
+            "the first emitter's verdict is still on disk for its own kernel"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

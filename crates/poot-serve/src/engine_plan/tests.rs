@@ -12,11 +12,13 @@ use std::time::Duration;
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Collectives, Coordinator, Device, DeviceDispatch, DeviceTime, Engine, EntryId, ExecError,
-    ExecutableId, Executor, ExecutorStats, HostSync, NativeCounters, StateScope, StepInputs,
-    StepOutputs, SupportBound,
+    Collectives, Coordinator, CoordinatorDevice, Device, DeviceDispatch, DeviceTime, Engine,
+    EntryId, ExecError, ExecutableId, Executor, ExecutorStats, HostSync, NativeCounters, Peering,
+    StateScope, StepInputs, StepOutputs, SupportBound,
 };
-use poot_graph_plan::{Capability, Target, staged::StagedProgram, staged::TargetSet};
+use poot_graph_plan::{
+    Capability, Target, multi_device::ResidencyPlan, staged::StagedProgram, staged::TargetSet,
+};
 use poot_llm::driver::{BackendChoice, DraftPolicy, ModelHandle};
 use poot_quant::weights::WeightStore;
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot, MemoryCounters};
@@ -246,6 +248,10 @@ impl Device for FixtureDevice {
             .on_host_of(poot_target::Queried::Known(1 << 40))
     }
 
+    fn peering() -> Option<Peering<Self>> {
+        Some(Peering::collectives())
+    }
+
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
         poot_executor::CopyMechanism::Native
     }
@@ -419,8 +425,9 @@ impl Executor for Probe {
         &mut self,
         store: Arc<WeightStore>,
         weights: Arc<WeightMap>,
+        residency: Option<Arc<ResidencyPlan>>,
     ) -> Result<ExecutableId, ExecError> {
-        self.inner.load_weights(store, weights)
+        self.inner.load_weights(store, weights, residency)
     }
     fn add_entry(
         &mut self,
@@ -1953,16 +1960,13 @@ fn ptx_target() -> Target {
 }
 
 /// Two fixture devices under one coordinator, each reporting `loaded` kernels it is handed.
-fn group(loaded: &Arc<Mutex<HashSet<u64>>>) -> Coordinator<FixtureDevice> {
+fn group(loaded: &Arc<Mutex<HashSet<u64>>>) -> Coordinator {
     group_inflating(loaded, [0, 0])
 }
 
 /// [`group`] whose devices charge `inflate[rank]` extra `State` bytes per allocation, as a runtime that
 /// holds more on that rank than the plan counted.
-fn group_inflating(
-    loaded: &Arc<Mutex<HashSet<u64>>>,
-    inflate: [u64; 2],
-) -> Coordinator<FixtureDevice> {
+fn group_inflating(loaded: &Arc<Mutex<HashSet<u64>>>, inflate: [u64; 2]) -> Coordinator {
     group_of(loaded, inflate, [None, None])
 }
 
@@ -1972,11 +1976,11 @@ fn group_of(
     loaded: &Arc<Mutex<HashSet<u64>>>,
     inflate: [u64; 2],
     capacity: [Option<u64>; 2],
-) -> Coordinator<FixtureDevice> {
+) -> Coordinator {
     Coordinator::new(
         (0..2)
             .map(|index| {
-                (
+                CoordinatorDevice::new(
                     DeviceId(index),
                     FixtureDevice {
                         target: ptx_target(),
@@ -2021,7 +2025,7 @@ fn known_pair(first: u64, second: u64) -> Budget {
 fn build_group(
     args: &EngineArgs,
     handle: &Arc<ModelHandle>,
-    group: Coordinator<FixtureDevice>,
+    group: Coordinator,
     observe: impl FnMut(&Observation) -> Budget,
     health: &EngineHealth,
 ) -> Result<Started, StartupError> {
@@ -2062,7 +2066,7 @@ fn smallest_candidate_bytes(
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let rows = [candidate.rows];
     let planned = Planner::new(
         Arc::clone(handle),

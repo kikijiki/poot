@@ -306,7 +306,9 @@ mod tests {
             std::env::temp_dir().join(format!("poot-handle-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = KernelCache::at(&dir, target.into());
-        cache.store(&cache.key(body), bytes).unwrap();
+        cache
+            .store(&cache.key(body).expect("the body emits"), bytes)
+            .unwrap();
         let artifact = cache
             .load_or_compile(body, NonZeroU64::new(1 << 20).unwrap())
             .expect("a stored entry is a hit");

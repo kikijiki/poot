@@ -238,7 +238,7 @@ mod aie_engine {
             },
         )
         .expect("the add compiles for an AIE target");
-        let exe = engine.load_weights(store, Arc::new(weights))?;
+        let exe = engine.load_weights(store, Arc::new(weights), None)?;
         let entry = engine.add_entry(exe, &program)?;
         Ok((exe, entry))
     }
@@ -614,7 +614,7 @@ mod vpu_engine {
             },
         )
         .expect("the graph compiles for an Intel NPU target");
-        let exe = engine.load_weights(store, Arc::new(weights))?;
+        let exe = engine.load_weights(store, Arc::new(weights), None)?;
         let entry = engine.add_entry(exe, &program)?;
         Ok((exe, entry))
     }

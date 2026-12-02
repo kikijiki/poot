@@ -52,6 +52,8 @@ pub mod open;
 pub mod placement;
 pub mod prefix_cache;
 mod programs;
+mod residency;
+pub use residency::{HandoffReport, HandoffStats, ResidencyReport, StateReport};
 mod sequences;
 pub use sequences::Serving;
 mod snapshot;
@@ -330,7 +332,14 @@ impl State for Serving {
 /// What the driver loaded and runs on: the executor, the executables on it and the placement.
 struct Runtime {
     executor: Box<dyn Executor>,
-    exe: ExecutableId,
+    /// The executable serving the model's entries. A width split loads it when the first entry is prepared,
+    /// because the homes of its carried state are planned for the KV layout the driver admits then
+    /// ([`Driver::base_exe`]); every other placement loads it when the driver opens.
+    exe: Option<ExecutableId>,
+    /// The homes of a width split's carried state, the directory of which device holds each row and block,
+    /// and the handoff entries ([`residency`]); `None` for every other placement and until the split's
+    /// executable is loaded.
+    homes: Option<residency::Homes>,
     /// Where the model runs: the executor's devices and how the placement uses them.
     placed: Placed,
     /// The served model's weights, which a tensor placement divides by role.
@@ -432,9 +441,16 @@ impl Driver<Unprepared> {
         let chunks = Self::check_options(&handle, &options)?;
         let weights = Arc::new(handle.model().weights().clone());
         capacity::log_device_memory(&*executor, "executor open");
-        let exe = executor.load_weights(handle.shared_store().clone(), Arc::clone(&weights))?;
+        let exe =
+            executor.load_weights(handle.shared_store().clone(), Arc::clone(&weights), None)?;
         Ok(Self::assemble(
-            handle, executor, exe, options, chunks, placed, weights,
+            handle,
+            executor,
+            Some(exe),
+            options,
+            chunks,
+            placed,
+            weights,
         ))
     }
 
@@ -464,21 +480,60 @@ impl Driver<Unprepared> {
         placed: Placed,
     ) -> Result<Self, DriverError> {
         Self::compose_config(&options.draft, &placed)?;
-        let chunks = Self::check_options(&handle, &options)?;
+        let mut chunks = Self::check_options(&handle, &options)?;
         let weights = Arc::new(handle.model().weights().clone());
         let store = handle.shared_store().clone();
         let exe = match placed.placement() {
             Placement::Tensor { rule } => {
                 let tensor = Self::tensor_shares(&handle, &options, &placed, &weights, *rule)?;
-                group.load_tensor_weights(store, Arc::clone(&weights), &tensor)?
+                Some(group.load_tensor_weights(store, Arc::clone(&weights), &tensor)?)
             }
             Placement::Single | Placement::Pipeline { .. } => {
-                group.load_weights(store, Arc::clone(&weights))?
+                Some(group.load_weights(store, Arc::clone(&weights), None)?)
+            }
+            Placement::ByStepWidth { .. } => {
+                chunks = Self::split_chunks(&handle, &options, &placed, chunks)?;
+                None
             }
         };
         Ok(Self::assemble(
             handle, group, exe, options, chunks, placed, weights,
         ))
+    }
+
+    /// `chunks` fed to a width split's two devices: the wide one takes only the widths its target declares
+    /// ([`poot_graph_plan::Target::step_widths`]). Whether the model's state takes a padded tail is decided
+    /// here, from the state residency of one traced decode step, as every entry's is; whether the KV layout
+    /// does is decided when a layout is admitted ([`ChunkPolicy::for_layout`]).
+    fn split_chunks(
+        handle: &ModelHandle,
+        options: &DriverOptions,
+        placed: &Placed,
+        chunks: ChunkPolicy,
+    ) -> Result<ChunkPolicy, DriverError> {
+        let split = placed
+            .split()
+            .expect("only a width split limits its chunks to a device's widths");
+        let declared = placed
+            .targets()
+            .devices()
+            .iter()
+            .find(|&&(id, _)| id == split.wide)
+            .and_then(|(_, target)| target.step_widths());
+        let shape = StepShape::new(NonZeroUsize::MIN, NonZeroUsize::MIN, options.capacity)
+            .with_kv_dtype(KvDtype::resolve(options.kv_dtype, handle.config().kv_dtype));
+        let graph = handle
+            .model()
+            .trace(&StepSpec::step(shape), options.trace)
+            .map_err(Unsupported::Trace)?;
+        // Padding is masked out of attention and folded into a recurrent state.
+        let state_pads = Self::check_state_rows(handle, &graph, shape)? == StateResidency::KvOnly;
+        Ok(chunks.split(
+            split.wide_from,
+            declared,
+            state_pads,
+            options.trace.max_tokens,
+        )?)
     }
 
     /// The options a driver can honor, as the chunk policy they make.
@@ -543,7 +598,7 @@ impl Driver<Unprepared> {
     fn assemble(
         handle: Arc<ModelHandle>,
         executor: Box<dyn Executor>,
-        exe: ExecutableId,
+        exe: Option<ExecutableId>,
         options: DriverOptions,
         chunks: ChunkPolicy,
         placed: Placed,
@@ -558,6 +613,7 @@ impl Driver<Unprepared> {
             runtime: Runtime {
                 executor,
                 exe,
+                homes: None,
                 placed,
                 weights,
                 formats,
@@ -724,7 +780,7 @@ impl<S: State> Driver<S> {
     /// after a failed step left an executable needing a reset. A manager that outlived the device's
     /// cleared pool rows would trust rows that are gone, so the two are cleared in one call.
     pub fn reset_executables(&mut self) -> Result<(), DriverError> {
-        let mut exes = vec![self.runtime.exe];
+        let mut exes: Vec<ExecutableId> = self.runtime.exe.into_iter().collect();
         exes.extend(self.speculation.draft.iter().map(|draft| draft.exe));
         exes.extend(self.runtime.adapter_exes.values().copied());
         exes.extend(self.runtime.encode_exes.values().copied());
@@ -739,7 +795,7 @@ impl<S: State> Driver<S> {
     /// on the same executor. A caller that measures several capacities in one process needs this, because
     /// a ROCm runtime does not survive opening a second executor after dropping the first.
     pub fn into_executor(mut self) -> Result<Box<dyn Executor>, DriverError> {
-        let mut exes = vec![self.runtime.exe];
+        let mut exes: Vec<ExecutableId> = self.runtime.exe.into_iter().collect();
         exes.extend(self.speculation.draft.iter().map(|draft| draft.exe));
         exes.extend(self.runtime.adapter_exes.values().copied());
         exes.extend(self.runtime.encode_exes.values().copied());
@@ -789,6 +845,12 @@ impl<S: State> Driver<S> {
             .reset_state(exe, poot_executor::StateScope::All)?;
         // The reset zeroed the executable's block table: the host's account of it is empty again.
         self.runtime.tables.remove(&exe);
+        // Every home of the executable was zeroed, so each holds the same contents again.
+        if self.runtime.exe == Some(exe)
+            && let Some(homes) = &mut self.runtime.homes
+        {
+            homes.directory().reset_all();
+        }
         if let Some(manager) = self
             .runtime
             .pool
@@ -893,6 +955,7 @@ impl<S: State> Driver<S> {
         {
             return Err(lora::LoraError::UnknownGeneration(generation).into());
         }
+        self.base_exe()?;
         let (handle, exe) = self.scope(key.role);
         let schema = handle.model().schema();
         let program = key.program.spec_in(schema, handle.config().family)?;
@@ -963,7 +1026,7 @@ impl<S: State> Driver<S> {
             }
             None => {
                 self.stats.compiles += 1;
-                Arc::new(self.compile(&graph, self.formats_of(key.role), &compile)?)
+                Arc::new(self.compile(&graph, self.formats_of(key.role), key.shape, &compile)?)
             }
         };
         self.ledger.programs.record(key, &program);
@@ -1002,16 +1065,11 @@ impl<S: State> Driver<S> {
         &self,
         graph: &Graph,
         formats: &WeightFormats,
+        shape: StepShape,
         options: &CompileOptions,
     ) -> Result<StagedProgram, Unsupported> {
         let graph = &bound(graph, formats)?;
-        // A table the checkpoint also binds under another id (a tied head) is not hosted.
-        // The devices' own facts (their NPU lowering, their compiler's register feedback) come from the executor and
-        // replace whatever the options held: the one place every program of the driver gets them (POOT-1505).
-        let options = &options
-            .clone()
-            .with_aliases(formats.aliases().clone())
-            .with_device(self.runtime.executor.device_options(options.limits));
+        let options = &self.compile_options_for(formats, options);
         // The pool pages the graphs that have routed experts; a dense draft model's or an encode graph's
         // stays resident, decided here from the graph rather than by catching the pool's refusal.
         let experts = match &self.runtime.pool {
@@ -1032,7 +1090,7 @@ impl<S: State> Driver<S> {
             &self
                 .runtime
                 .placed
-                .partition(experts, &self.runtime.weights),
+                .partition(shape, experts, &self.runtime.weights),
             options,
         )
         .map_err(|e| match e {
@@ -1042,6 +1100,21 @@ impl<S: State> Driver<S> {
             },
             other => Unsupported::Compile(other),
         })
+    }
+
+    /// `options` as every compile of the driver takes them: a table the checkpoint also binds under another id
+    /// (a tied head) is not hosted, and the devices' own facts (their NPU lowering, their compiler's register
+    /// feedback) come from the executor and replace whatever the options held: the one place every program of
+    /// the driver gets them (POOT-1505).
+    pub(super) fn compile_options_for(
+        &self,
+        formats: &WeightFormats,
+        options: &CompileOptions,
+    ) -> CompileOptions {
+        options
+            .clone()
+            .with_aliases(formats.aliases().clone())
+            .with_device(self.runtime.executor.device_options(options.limits))
     }
 
     /// Record the compilers `program` planned with and check what retaining it would hold against the limits.
@@ -1323,10 +1396,11 @@ impl<S: State> Driver<S> {
             return Ok(exe);
         }
         let weights = Arc::new(self.handle.model().weights().clone());
-        let exe = self
-            .runtime
-            .executor
-            .load_weights(self.handle.shared_store().clone(), weights)?;
+        let exe = self.runtime.executor.load_weights(
+            self.handle.shared_store().clone(),
+            weights,
+            None,
+        )?;
         self.runtime.encode_exes.insert(extent, exe);
         Ok(exe)
     }
@@ -1346,7 +1420,7 @@ impl<S: State> Driver<S> {
         let exe = self
             .runtime
             .executor
-            .load_weights(Arc::new(store), Arc::new(map))?;
+            .load_weights(Arc::new(store), Arc::new(map), None)?;
         self.runtime.adapter_exes.insert(generation, exe);
         Ok(exe)
     }
@@ -1354,9 +1428,12 @@ impl<S: State> Driver<S> {
     /// The model and executable `role`'s entries run: the served model's, or the loaded draft's.
     fn scope(&self, role: ModelRole) -> (Arc<ModelHandle>, ExecutableId) {
         match role {
-            ModelRole::Target | ModelRole::Mtp | ModelRole::Snapshot | ModelRole::Restore => {
-                (Arc::clone(&self.handle), self.runtime.exe)
-            }
+            ModelRole::Target | ModelRole::Mtp | ModelRole::Snapshot | ModelRole::Restore => (
+                Arc::clone(&self.handle),
+                self.runtime
+                    .exe
+                    .expect("the executable is loaded before an entry is prepared"),
+            ),
             ModelRole::Draft => self
                 .speculation
                 .draft
@@ -1702,6 +1779,7 @@ fn config_features(draft: &DraftPolicy, placed: &Placed) -> FeatureSet {
             Feature::PipelinePlacement,
         )
         .with_if(placed.is_tensor(), Feature::TensorPlacement)
+        .with_if(placed.split().is_some(), Feature::StepWidthPlacement)
 }
 
 fn bound(graph: &Graph, formats: &WeightFormats) -> Result<Graph, Unsupported> {

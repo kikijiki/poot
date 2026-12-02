@@ -234,7 +234,7 @@ fn an_executable_releases_its_recordings_before_its_weights_and_state() {
     };
     let mut engine = Engine::new(device);
     let (program, store, map) = program();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     // The entry records its stages on its first step.
     let values = [1.5f32, -0.25, 3.0, 0.75];

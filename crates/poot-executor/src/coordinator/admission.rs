@@ -1,0 +1,299 @@
+//! What a coordinator admits before any device work of a load: that a residency plan's homes can be
+//! made on its devices, that an entry's stages run over those homes, and that everything its devices
+//! and staging will then hold fits.
+//!
+//! Memory is admitted per domain over **everything the executor holds and is about to hold** (ADR-0118
+//! decision 5), not one program at a time: every entry's own allocations, each weight upload and carried
+//! state once, each home once whoever imports it, and the host staging buffers in the host's memory,
+//! also between devices that each have memory of their own. What is held is read from the devices' own
+//! live counters; what is new is sized from the programs before anything is allocated. Three facts must
+//! agree: each domain's total fits its capacity and what each device addresses fits its budget
+//! ([`admit_capacity`]); what is new in the host's memory fits what the host can still give now; and what
+//! is new on a device fits what its runtime says is free now. The middle one is what a per-device check
+//! cannot see: two devices of the host's memory can each have room while their sum does not.
+//!
+//! A device that only records ([`MemoryBound::RecordsOnly`]) owns no memory, so none of what it is asked
+//! to allocate enters any of the three. The coordinator's own staging buffers are real whatever its
+//! devices are, and are always admitted.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use poot_graph_plan::multi_device::topology::DeviceId;
+use poot_graph_plan::multi_device::{
+    AdmittedDevice, Allocation, ByteCategories, DomainKey, ResidencyPlan, admit_capacity,
+};
+use poot_graph_plan::staged::StagedProgram;
+use poot_runtime_common::BufferRole;
+use poot_target::{MemoryDomain, ShareMechanism};
+
+use super::{Coordinator, CoordinatorError, Executable};
+use crate::MemoryBound;
+use crate::error::{ExecError, HomeError};
+
+/// What one load would newly take, per rank.
+pub(super) struct Demand {
+    /// What each rank would newly allocate.
+    pub(super) allocated: Vec<ByteCategories>,
+    /// The bytes of the shared homes each rank would newly address through an import, which it does not
+    /// allocate: they count against its budget and not again in its memory.
+    pub(super) imported: Vec<u64>,
+    /// A bound on the device memory of the native objects each rank's recordings would create.
+    pub(super) objects: Vec<u64>,
+    /// New host staging, in the host's memory.
+    pub(super) staging: u64,
+}
+
+impl Demand {
+    /// Nothing, over `ranks` devices.
+    pub(super) fn none(ranks: usize) -> Self {
+        Self {
+            allocated: vec![ByteCategories::default(); ranks],
+            imported: vec![0; ranks],
+            objects: vec![0; ranks],
+            staging: 0,
+        }
+    }
+}
+
+/// The live bytes of a device by its own counters, in the categories admission sums.
+fn held_of(memory: &[(BufferRole, poot_runtime_common::MemoryCounterSnapshot)]) -> ByteCategories {
+    let mut held = ByteCategories::default();
+    for &(role, snapshot) in memory {
+        let category = match role {
+            BufferRole::Weight => &mut held.dense_constants,
+            BufferRole::State => &mut held.state,
+            BufferRole::Activation | BufferRole::Input => &mut held.activations,
+            BufferRole::Output => &mut held.outputs,
+            BufferRole::Meta => &mut held.workspace,
+            BufferRole::Staging => &mut held.communication,
+        };
+        *category = category.saturating_add(snapshot.live_bytes);
+    }
+    held
+}
+
+fn total(categories: &ByteCategories) -> u64 {
+    categories.checked_total().unwrap_or(u64::MAX)
+}
+
+impl Coordinator {
+    /// Admit `demand` beside everything the coordinator already holds (the module doc).
+    pub(super) fn admit_memory(&self, demand: &Demand) -> Result<(), ExecError> {
+        let targets = self.targets();
+        let domain_of = |rank: usize| {
+            targets
+                .domain_key(self.devices[rank])
+                .expect("the coordinator's own devices are in its target set")
+        };
+        let bounds: Vec<MemoryBound> = self.parts.iter().map(|part| part.memory_bound()).collect();
+        let mut admitted = BTreeMap::new();
+        let mut domains: BTreeMap<DomainKey, ByteCategories> = BTreeMap::new();
+        let mut addressed: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
+        for (rank, part) in self.parts.iter().enumerate() {
+            let MemoryBound::Budget(budget) = bounds[rank] else {
+                continue;
+            };
+            let device = self.devices[rank];
+            let mut owned = held_of(&part.memory());
+            owned.absorb(&demand.allocated[rank]);
+            let imported: u64 = self
+                .executables
+                .iter()
+                .map(|(_, executable)| executable.imported[rank])
+                .fold(demand.imported[rank], u64::saturating_add);
+            let mut reached = owned;
+            reached.state = reached.state.saturating_add(imported);
+            match budget {
+                Some(budget_bytes) => {
+                    admitted.insert(
+                        device,
+                        AdmittedDevice {
+                            domain: domain_of(rank),
+                            host_memory_bytes: part.memory_topology().host_memory_bytes,
+                            budget_bytes,
+                        },
+                    );
+                }
+                None if total(&reached) > 0 => {
+                    return Err(CoordinatorError::UnknownBudget { device }.into());
+                }
+                None => {}
+            }
+            if total(&owned) > 0 {
+                domains.entry(domain_of(rank)).or_default().absorb(&owned);
+            }
+            if total(&reached) > 0 {
+                addressed.insert(device, reached);
+            }
+        }
+        let staging = self
+            .executables
+            .iter()
+            .flat_map(|(_, executable)| executable.entries.iter())
+            .flat_map(|(_, entry)| &entry.hops)
+            .map(|hop| hop.staging_bytes())
+            .fold(demand.staging, u64::saturating_add);
+        if staging > 0 {
+            let host = domains.entry(DomainKey::Host).or_default();
+            host.communication = host.communication.saturating_add(staging);
+        }
+        admit_capacity(&admitted, &domains, &addressed).map_err(CoordinatorError::Capacity)?;
+
+        let records_only = |rank: usize| bounds[rank] == MemoryBound::RecordsOnly;
+        let new_in_host = (0..self.parts.len())
+            .filter(|&rank| !records_only(rank) && domain_of(rank) == DomainKey::Host)
+            .map(|rank| total(&demand.allocated[rank]))
+            .fold(demand.staging, u64::saturating_add);
+        if new_in_host > 0 {
+            // One host, asked through each device: the least answer, and an unknown one refuses.
+            let free = self
+                .parts
+                .iter()
+                .map(|part| part.host_free_memory_bytes())
+                .try_fold(u64::MAX, |least, free| Some(least.min(free?)))
+                .ok_or(CoordinatorError::UnknownHostMemory { need: new_in_host })?;
+            if new_in_host > free {
+                return Err(CoordinatorError::HostMemory {
+                    need: new_in_host,
+                    free,
+                }
+                .into());
+            }
+        }
+        for (rank, part) in self.parts.iter().enumerate() {
+            let need = total(&demand.allocated[rank]).saturating_add(demand.objects[rank]);
+            if need == 0 || records_only(rank) {
+                continue;
+            }
+            let device = self.devices[rank];
+            let free = part
+                .free_memory_bytes()
+                .ok_or(CoordinatorError::UnknownFreeMemory { device })?;
+            if need > free {
+                return Err(CoordinatorError::DeviceMemory { device, need, free }.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every home of `plan` can be made on the coordinator's devices: each device is one of
+    /// them, and a shared home's devices all allocate from the host's memory, its allocator declaring
+    /// the mechanism for export and each other device for import. And what its homes newly take.
+    pub(super) fn check_residency(&self, plan: &ResidencyPlan) -> Result<Demand, ExecError> {
+        let mut demand = Demand::none(self.parts.len());
+        for state in plan.states() {
+            for home in &state.homes {
+                let rank = |device| {
+                    self.rank_of(device)
+                        .ok_or_else(|| HomeError::ForeignDevice {
+                            state: state.name.clone(),
+                            device,
+                        })
+                };
+                let bytes = home.stored.bytes();
+                let allocator = rank(home.allocation.allocator())?;
+                let held = &mut demand.allocated[allocator].state;
+                *held = held.saturating_add(bytes);
+                let Allocation::Shared {
+                    mechanism,
+                    ref importers,
+                    exporter,
+                } = home.allocation
+                else {
+                    continue;
+                };
+                let declares = |device, export: bool| -> Result<usize, HomeError> {
+                    let found = rank(device)?;
+                    let memory = self.parts[found].memory_topology();
+                    let mechanisms: &[ShareMechanism] = if export {
+                        memory.share.export
+                    } else {
+                        memory.share.import
+                    };
+                    if memory.domain != MemoryDomain::Host || !mechanisms.contains(&mechanism) {
+                        return Err(HomeError::Mechanism {
+                            state: state.name.clone(),
+                            device,
+                            mechanism,
+                        });
+                    }
+                    Ok(found)
+                };
+                declares(exporter, true)?;
+                for &importer in importers {
+                    let found = declares(importer, false)?;
+                    demand.imported[found] = demand.imported[found].saturating_add(bytes);
+                }
+            }
+        }
+        Ok(demand)
+    }
+
+    /// Whether the stages of `program`, stage `i` on rank `ranks[i]`, run over `executable`'s states:
+    /// over a residency plan, each state a stage declares is the home its device reaches, and no two
+    /// devices bind one shared home in a step where one writes it; with no plan, no state gains a second
+    /// home.
+    pub(super) fn check_states(
+        &self,
+        executable: &Executable,
+        program: &StagedProgram,
+        ranks: &[usize],
+    ) -> Result<(), ExecError> {
+        let Some(plan) = &executable.residency else {
+            // The holders a state already has, which the first entry that declared it fixed.
+            for ((_, device, stage), &rank) in program.stages().zip(ranks) {
+                for pair in stage.graph().state_pairs() {
+                    let name = stage.graph().meta(pair.input).name().unwrap_or_default();
+                    if let Some(holders) = executable.holders.get(name.as_ref())
+                        && !holders.contains(&rank)
+                    {
+                        let held = holders
+                            .first()
+                            .expect("a held state is held by some device");
+                        return Err(HomeError::SecondHome {
+                            state: name.into_owned(),
+                            held: self.devices[*held],
+                            device,
+                        }
+                        .into());
+                    }
+                }
+            }
+            return Ok(());
+        };
+        plan.check_program(program).map_err(HomeError::from)?;
+        // The stages that bind each shared home: the first device to, and whether any of them writes.
+        let mut shared: BTreeMap<_, (DeviceId, BTreeSet<DeviceId>, bool)> = BTreeMap::new();
+        for (_, device, stage) in program.stages() {
+            for pair in stage.graph().state_pairs() {
+                let name = stage.graph().meta(pair.input).name().unwrap_or_default();
+                let home = plan
+                    .home_on(&name, device)
+                    .expect("the program was checked against the plan");
+                if !matches!(home.allocation, Allocation::Shared { .. }) {
+                    continue;
+                }
+                let (first, devices, written) =
+                    shared
+                        .entry(home.id)
+                        .or_insert((device, BTreeSet::new(), false));
+                devices.insert(device);
+                *written |= pair.output != pair.input;
+                if *written && devices.len() > 1 {
+                    let second = devices
+                        .iter()
+                        .copied()
+                        .find(|&other| other != *first)
+                        .expect("two devices bind the home");
+                    return Err(HomeError::SharedInStep {
+                        state: name.into_owned(),
+                        first: *first,
+                        second,
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(())
+    }
+}

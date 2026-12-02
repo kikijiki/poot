@@ -4,8 +4,11 @@
 //! never asked of the device.
 
 use poot_runtime_common::{BufferRole, DeviceIdentity, MemoryCounterSnapshot};
+use std::any::Any;
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::coordinator::GroupSupport;
@@ -13,7 +16,83 @@ use poot_codegen::CompiledKernel;
 use poot_graph_plan::{ImportedKernel, NpuHandle, Program, Region, Target};
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieInvocation, VpuInvocation};
-use poot_target::{BufferStorage, MemoryTopology};
+use poot_target::{BufferStorage, MemoryTopology, ShareMechanism};
+
+/// An allocation in host memory that the devices of one memory map. Dropping the last handle frees it.
+pub trait HostAllocation: Send + Sync + 'static {
+    /// The allocation's size in bytes.
+    fn bytes(&self) -> u64;
+    /// The allocating runtime's own type, which an importer that knows it downcasts to.
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// An owned handle to a buffer one device allocated, which another device of the same memory imports
+/// ([`Device::export`], [`Device::import`]). The handle keeps the allocation alive: the exporter's buffer,
+/// every importer's buffer and every recording that binds one of them hold it, and the allocation is freed
+/// when the last of them drops (ADR-0112 decision 8).
+pub enum SharedMemory {
+    /// A dma-buf file descriptor and the bytes of the buffer behind it.
+    // dead-pub: awaits POOT-1280: the XDNA device exports a buffer object as dma-buf
+    DmaBuf(OwnedFd, u64),
+    /// An allocation in host memory both devices map.
+    // dead-pub: awaits POOT-1279: the Intel NPU device exports its host allocation
+    HostAllocation(Arc<dyn HostAllocation>),
+}
+
+impl SharedMemory {
+    /// The mechanism the handle is shared through.
+    pub fn mechanism(&self) -> ShareMechanism {
+        match self {
+            SharedMemory::DmaBuf(..) => ShareMechanism::DmaBuf,
+            SharedMemory::HostAllocation(_) => ShareMechanism::HostAllocation,
+        }
+    }
+
+    /// The size in bytes of the shared buffer.
+    pub fn bytes(&self) -> u64 {
+        match self {
+            SharedMemory::DmaBuf(_, bytes) => *bytes,
+            SharedMemory::HostAllocation(allocation) => allocation.bytes(),
+        }
+    }
+}
+
+impl std::fmt::Debug for SharedMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedMemory")
+            .field("mechanism", &self.mechanism())
+            .field("bytes", &self.bytes())
+            .finish()
+    }
+}
+
+/// Why a device did not export or import a shared buffer.
+#[derive(Debug, thiserror::Error)]
+pub enum ShareError {
+    /// The device does not share memory through this mechanism: its
+    /// [`Device::memory_topology`] declares none such.
+    #[error("the device does not share memory through {0:?}")]
+    Unsupported(ShareMechanism),
+    /// The device's runtime failed to export or import: its own typed error.
+    #[error(transparent)]
+    // dead-pub: awaits POOT-1279: the first device that shares memory reports its runtime's failure
+    Device(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// What admission over several devices holds one device's memory to ([`Device::memory_bound`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryBound {
+    /// The device allocates real memory. This is the most its runtime says it can allocate: what
+    /// everything the device addresses is held to, and the capacity of its memory where that memory is
+    /// `Local`. `None` where nothing measured it, which admission refuses: unknown is never unlimited.
+    /// What is new on the device is also held to what its runtime says is free now
+    /// ([`Device::free_memory_bytes`]).
+    Budget(Option<u64>),
+    /// The device owns no memory: it records what it is asked to allocate, as a planner's stand-in
+    /// does. Admission holds nothing of it to a memory, a budget or a free figure; what it recorded is
+    /// for whoever opened it to hold to the real devices.
+    RecordsOnly,
+}
 
 /// One dispatch's device duration within a step's recording, in replay order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,11 +378,11 @@ pub trait Device {
     /// The compile target this device executes.
     fn target(&self) -> Target;
 
-    /// How devices of this kind take part in a multi-device program: the one capability a group is
-    /// admitted by. `Some` for a kind with [`Collectives`] (a [`GroupSupport`] cannot be built for any
-    /// other); `None`, the default, for one whose devices copy nothing to one another, which a group
-    /// opens none of and refuses with [`poot_graph_plan::Capability::PeerCopy`]. It is asked of the kind,
-    /// not of an open device, so a refusal opens nothing.
+    /// How a binary forms a group of devices of this kind: how one opens by ordinal, and the kind's
+    /// collectives, which a group is admitted by. `Some` only for a kind with [`Collectives`] (a
+    /// [`GroupSupport`] cannot be built for any other); `None`, the default, for one a group opens none of
+    /// and refuses with [`poot_graph_plan::Capability::PeerCopy`]. It is asked of the kind, not of an open
+    /// device, so a refusal opens nothing.
     fn group_support() -> Option<GroupSupport<Self>>
     where
         Self: Sized,
@@ -311,10 +390,71 @@ pub trait Device {
         None
     }
 
+    /// The collectives of this kind, which a [`crate::Coordinator`] copies between two of its devices
+    /// with: `Some` only for a kind with [`Collectives`] ([`Peering::collectives`]). The default is the
+    /// kind's [`Self::group_support`]'s; a kind with collectives that no binary opens by ordinal (a
+    /// recording or a fake device) states them here.
+    fn peering() -> Option<Peering<Self>>
+    where
+        Self: Sized,
+    {
+        Self::group_support().map(|support| support.peering())
+    }
+
     /// Which memory this device allocates from and how it shares it (POOT-1273): the domain its runtime reads
     /// from the memory it allocates, the mechanisms it can share through and what staging costs. Required: a
     /// device states it from its runtime's query, never from its backend name.
     fn memory_topology(&self) -> MemoryTopology;
+
+    /// An owned handle to the whole allocation of `buffer`, through `mechanism`. A mechanism
+    /// [`Self::memory_topology`] declares in `share.export` succeeds; any other is
+    /// [`ShareError::Unsupported`], which is all the default answers, so a device that declares none needs
+    /// no code. The handle owns the allocation: it outlives `buffer`.
+    ///
+    /// A host write ([`Self::write_with`]) to an exported or imported buffer returns with the bytes visible
+    /// to the other devices of the memory from their next [`Self::acquire`].
+    fn export(
+        &mut self,
+        buffer: &Self::Buffer,
+        mechanism: ShareMechanism,
+    ) -> Result<SharedMemory, ShareError> {
+        let _ = buffer;
+        Err(ShareError::Unsupported(mechanism))
+    }
+
+    /// A buffer of `elems` native elements of `storage` over the allocation `memory` names, which another
+    /// device exported. The buffer owns a handle of its own, never a borrow of `memory`, and every
+    /// recording that binds it keeps that handle (ADR-0112 decision 8). It allocates nothing, so it adds
+    /// nothing to [`Self::memory`]: the exporter counts the allocation once. A mechanism
+    /// [`Self::memory_topology`] does not declare in `share.import` is [`ShareError::Unsupported`], which
+    /// is all the default answers.
+    fn import(
+        &mut self,
+        memory: &SharedMemory,
+        storage: BufferStorage,
+        elems: usize,
+    ) -> Result<Self::Buffer, ShareError> {
+        let _ = (storage, elems);
+        Err(ShareError::Unsupported(memory.mechanism()))
+    }
+
+    /// Record, into the open recording after its last write to the shared buffer `buffer`, what makes
+    /// those writes visible to the other devices of the memory. The engine records it in every recording
+    /// that writes a shared buffer. The default records nothing, which is right for coherent memory; a
+    /// device whose shared memory is not coherent overrides it.
+    fn publish(&mut self, buffer: &Self::Buffer) -> Result<(), Self::Error> {
+        let _ = buffer;
+        Ok(())
+    }
+
+    /// Record, into the open recording before its first access to the shared buffer `buffer`, what makes
+    /// the writes other devices of the memory published visible to this one. The engine records it at the
+    /// start of every recording that binds a shared buffer. The default records nothing, as for
+    /// [`Self::publish`].
+    fn acquire(&mut self, buffer: &Self::Buffer) -> Result<(), Self::Error> {
+        let _ = buffer;
+        Ok(())
+    }
 
     /// What this device does with weight bytes. Every executing device takes them; only a recording-only
     /// planning device sizes them.
@@ -353,6 +493,20 @@ pub trait Device {
     /// device that cannot observe its memory says so by not overriding it.
     fn free_memory_bytes(&self) -> Option<u64> {
         None
+    }
+
+    /// What admission over several devices holds this device's memory to. The default is the target's
+    /// measured budget; a device that owns no memory says it only records.
+    fn memory_bound(&self) -> MemoryBound {
+        MemoryBound::Budget(self.target().memory_budget_bytes())
+    }
+
+    /// What the host of this device could still allocate now, in bytes, read when asked: what admission
+    /// holds everything new in the host's memory against, whichever devices put it there. The default
+    /// reads this process's host ([`poot_runtime_common::host_memory::available_bytes`]); `None` is
+    /// unknown, which admission refuses.
+    fn host_free_memory_bytes(&self) -> Option<u64> {
+        poot_runtime_common::host_memory::available_bytes()
     }
 
     /// The adapter and driver this device runs on, read from its runtime. `None` where the runtime cannot say,
@@ -583,10 +737,11 @@ pub struct SupportBound {
     pub event_bytes: u64,
 }
 
-/// What a device adds to take part in a multi-device program: peer copies recorded into the same
-/// recording as its dispatches, and ordering events between devices. Only a backend that can do both
-/// implements it; a coordinator over a device without it does not compile. A kind that implements it
-/// states so from [`Device::group_support`].
+/// What a device kind adds to copy to its own kind: peer copies recorded into the same recording as its
+/// dispatches, and ordering events between devices. Only a backend that can do both implements it, and
+/// says so from [`Device::peering`] (through [`Device::group_support`] for one a binary opens as a
+/// group). A [`crate::Coordinator`] runs a [`Route::Peer`](poot_graph_plan::multi_device::Route::Peer)
+/// transfer only between two devices of one such kind; every other route goes through memory it owns.
 ///
 /// There is one recording model: a stage is one `begin`, its dispatches, any peer copy of its exported
 /// values, and one `finish`; its recording is replayed with [`Device::replay`] like any other. Ordering
@@ -603,8 +758,9 @@ pub trait Collectives: Device {
     /// The conservative byte bound this device states for each native object a recording session creates.
     fn support_bound(&self) -> SupportBound;
 
-    /// Admit the directed route from this device to `peer`, outside any recording. A route that would
-    /// need a host-staged copy is an error: a recording cannot hold it, and no fallback exists.
+    /// Admit the directed peer route from this device to `peer`, outside any recording: the runtime's own
+    /// check and enabling of the copy. A pair it cannot copy between directly is an error: the program
+    /// planned a peer route there, and no other route is substituted for it.
     fn open_route(&mut self, peer: &Self) -> Result<(), Self::Error>;
 
     /// A new event owned by this device. Outside any recording.
@@ -627,6 +783,60 @@ pub trait Collectives: Device {
         dst: &Self::Buffer,
         bytes: usize,
     ) -> Result<(), Self::Error>;
+}
+
+/// [`Collectives::create_event`] with the event's type erased.
+type CreateEvent<D> = fn(&mut D) -> Result<Box<dyn Any>, <D as Device>::Error>;
+
+/// [`Collectives::peer_copy`].
+type PeerCopy<D> = fn(
+    &mut D,
+    &<D as Device>::Buffer,
+    &<D as Device>::Buffer,
+    usize,
+) -> Result<(), <D as Device>::Error>;
+
+/// The [`Collectives`] of the kind `D` as a value a caller that knows only [`Device`] holds, with its
+/// events type-erased. [`Self::collectives`] is the only constructor, so a value exists only for a kind
+/// with collectives.
+pub struct Peering<D: Device + ?Sized> {
+    pub(crate) native_counters: fn(&D) -> NativeCounters,
+    pub(crate) support_bound: fn(&D) -> SupportBound,
+    pub(crate) open_route: fn(&mut D, &D) -> Result<(), D::Error>,
+    pub(crate) create_event: CreateEvent<D>,
+    pub(crate) record_event: fn(&mut D, &dyn Any) -> Result<(), D::Error>,
+    pub(crate) wait_event: fn(&mut D, &dyn Any) -> Result<(), D::Error>,
+    pub(crate) peer_copy: PeerCopy<D>,
+}
+
+impl<D: Device + ?Sized> Clone for Peering<D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: Device + ?Sized> Copy for Peering<D> {}
+
+/// The event of kind `D` behind `event`, which `D` created.
+fn event_of<D: Collectives>(event: &dyn Any) -> &D::Event {
+    event
+        .downcast_ref()
+        .expect("a coordinator hands a device only events of the device's own kind")
+}
+
+impl<D: Collectives> Peering<D> {
+    /// The collectives of `D`.
+    pub fn collectives() -> Self {
+        Self {
+            native_counters: D::native_counters,
+            support_bound: D::support_bound,
+            open_route: D::open_route,
+            create_event: |device| Ok(Box::new(device.create_event()?)),
+            record_event: |device, event| device.record_event(event_of::<D>(event)),
+            wait_event: |device, event| device.wait_event(event_of::<D>(event)),
+            peer_copy: D::peer_copy,
+        }
+    }
 }
 
 #[cfg(test)]

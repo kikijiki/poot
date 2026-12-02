@@ -110,6 +110,12 @@ impl<'a> AieTileProgram<'a> {
     }
 }
 
+/// The IR a core object is compiled from: what `compile_with` hands Peano for `body`, which carries its symbol as
+/// its name.
+fn emit_core(body: &Body) -> Result<String, EmitError> {
+    poot_codegen::emit_llvm_ir(body, CodegenTarget::AieCore)
+}
+
 /// The 64-bit content fingerprint of a kernel `Body` (a hash of its `Debug` form): what names a body in an AIE
 /// identity text.
 fn body_fingerprint(body: &Body) -> u64 {
@@ -427,35 +433,51 @@ pub struct AieIdentity {
 impl AieIdentity {
     /// The identity of linking `programs` (one per tile, in tile order) with `recipe` using `tools`. Pure
     /// over its inputs: it reads no environment and starts no process, so a test names exactly the
-    /// dimension it varies. The core text names the distinct core objects and how they are built; the
-    /// link text places them: which body runs on which tile and how the tiles are wired.
-    pub fn new(programs: &[AieTileProgram<'_>], recipe: &AieLinkRecipe, tools: &AieTools) -> Self {
-        Self::under(CORE_ABI, programs, recipe, tools)
-    }
-
-    /// [`AieIdentity::new`] for core objects of `core_abi`.
-    fn under(
-        core_abi: CoreAbi,
+    /// dimension it varies. The core text names the distinct core objects and how they are built, down to the IR
+    /// each is compiled from: a body is not that IR, because the emitter is code, and a change to it in any crate
+    /// changes the object (POOT-1692). The link text places the objects: which body runs on which tile and how the
+    /// tiles are wired. A body that does not emit has no identity, only the error.
+    pub fn new(
         programs: &[AieTileProgram<'_>],
         recipe: &AieLinkRecipe,
         tools: &AieTools,
-    ) -> Self {
+    ) -> Result<Self, EmitError> {
+        Self::under(CORE_ABI, &emit_core, programs, recipe, tools)
+    }
+
+    /// [`AieIdentity::new`] for core objects of `core_abi`, whose IR `emit` produces from the body renamed to its
+    /// symbol, as the object is compiled.
+    fn under(
+        core_abi: CoreAbi,
+        emit: &dyn Fn(&Body) -> Result<String, EmitError>,
+        programs: &[AieTileProgram<'_>],
+        recipe: &AieLinkRecipe,
+        tools: &AieTools,
+    ) -> Result<Self, EmitError> {
         let target = recipe.target();
-        let mut distinct: Vec<(u64, String)> = programs
+        let mut distinct: Vec<(u64, String, &Body)> = programs
             .iter()
             .enumerate()
             .flat_map(|(tile, program)| {
-                program
-                    .bodies()
-                    .map(move |body| (body_fingerprint(body), core_symbol(recipe, tile, body)))
+                program.bodies().map(move |body| {
+                    (
+                        body_fingerprint(body),
+                        core_symbol(recipe, tile, body),
+                        body,
+                    )
+                })
             })
             .collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        let mut core = String::from("poot-aie-core-v3\n");
-        for (fingerprint, symbol) in distinct {
+        distinct.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        distinct.dedup_by(|a, b| (a.0, &a.1) == (b.0, &b.1));
+        let mut core = String::from("poot-aie-core-v4\n");
+        for (fingerprint, symbol, body) in distinct {
             canonical_field(&mut core, "body", &format!("{fingerprint:016x}"));
             canonical_field(&mut core, "symbol", &symbol);
+            let mut renamed = body.clone();
+            renamed.name = symbol;
+            let ir = emit(&renamed)?;
+            canonical_field(&mut core, "ir", &blake3::hash(ir.as_bytes()).to_hex()[..32]);
         }
         canonical_field(&mut core, "isa", target.isa().march());
         canonical_field(&mut core, "numerics", core_abi.numerics);
@@ -497,7 +519,7 @@ impl AieIdentity {
             "finalization",
             &FINALIZATION_POLICY_REVISION.to_string(),
         );
-        Self { core, link }
+        Ok(Self { core, link })
     }
 
     /// FNV-1a digest of the core object's canonical identity text.
@@ -780,7 +802,7 @@ pub fn compile_aie(
     let (abi, target) = (recipe.abi(), recipe.target());
     let tools = resolve_aie_tools(toolchain, target)?;
     check_programs(programs, recipe)?;
-    let identity = AieIdentity::new(programs, recipe, &tools);
+    let identity = AieIdentity::new(programs, recipe, &tools)?;
     let key = identity.cache_key();
     let built = cache.load_or_build(&key, max_artifact_bytes, || {
         let scratch = cache.work_dir(&key)?;

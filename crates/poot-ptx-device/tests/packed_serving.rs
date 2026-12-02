@@ -853,7 +853,7 @@ fn dense_e4m3_row_gather_is_bit_exact_on_ptx() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&graph);
         let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
             .unwrap();
         let entry = engine
             .add_entry(

@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use poot_executor::{
-    Collectives, Coordinator, CoordinatorError, DetailedTiming, Device, DeviceDispatch,
-    DeviceGroup, DeviceTime, DeviceTimingUnmeasured, DispatchDeviceTime, Engine, ExecError,
-    ExecutableId, Executor, MeasuredDeviceTime, NativeCounters, NoSync, StepInputs, SupportBound,
-    TimingOptions,
+    Collectives, Coordinator, CoordinatorDevice, CoordinatorError, DetailedTiming, Device,
+    DeviceDispatch, DeviceGroup, DeviceTime, DeviceTimingUnmeasured, DispatchDeviceTime, Engine,
+    ExecError, ExecutableId, Executor, MeasuredDeviceTime, NativeCounters, NoSync, Peering,
+    StepInputs, SupportBound, TimingOptions,
 };
 use poot_graph_ir::{Builder, ElementwiseBinOp, Graph, Slot, SlotKey, StateRole, TensorType};
 use poot_graph_plan::{
@@ -245,6 +245,11 @@ impl Device for FakeDevice {
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+            .on_host_of(poot_target::Queried::Known(1 << 40))
+    }
+
+    fn peering() -> Option<Peering<Self>> {
+        Some(Peering::collectives())
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
@@ -639,7 +644,7 @@ fn targets(devices: usize) -> TargetSet {
             .collect(),
     )
     .unwrap()
-    .with_peer_copies()
+    .with_peer_group(&(0..devices as u32).map(DeviceId).collect::<Vec<_>>())
 }
 
 /// The layered graph cut after layers 0 and 1, stage `i` on `devices[i]`.
@@ -711,7 +716,7 @@ struct Rig<E: Executor> {
 fn reference(world: &Rc<World>) -> Rig<Engine<FakeDevice>> {
     let (g, store, map) = layered();
     let mut exec = Engine::new(device(world, 0));
-    let exe = exec.load_weights(store, map).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let entry = exec.add_entry(exe, &pipeline(&g, &[0, 0, 0])).unwrap();
     let probes = (0..LAYERS)
         .map(|layer| {
@@ -727,23 +732,21 @@ fn reference(world: &Rc<World>) -> Rig<Engine<FakeDevice>> {
     }
 }
 
+/// The two fake devices of one test, as ranks 0 and 1 of a coordinator.
+fn pair(world: &Rc<World>) -> Vec<CoordinatorDevice> {
+    (0..2)
+        .map(|index| CoordinatorDevice::new(DeviceId(index as u32), device(world, index)))
+        .collect()
+}
+
 /// A group asked to retain detail is refused when any of its devices does not measure, before it holds an
-/// engine; counters only asks nothing of them. Mutation: drop the `timing.admit(device)?` loop in
+/// engine; counters only asks nothing of them. Mutation: drop the `timing.admit(..)?` loop in
 /// `Coordinator::with_timing`; the detailed group is built.
 #[test]
 fn a_detailed_group_is_refused_when_one_device_does_not_measure() {
     let world = Rc::new(World::new());
     world.unmeasuring.set(Some(1));
-    let group = |timing| {
-        Coordinator::with_timing(
-            vec![
-                (DeviceId(0), device(&world, 0)),
-                (DeviceId(1), device(&world, 1)),
-            ],
-            timing,
-        )
-        .map(drop)
-    };
+    let group = |timing| Coordinator::with_timing(pair(&world), timing).map(drop);
 
     let refused = group(TimingOptions::Detailed(DetailedTiming::every_step(
         4, 64, 4,
@@ -761,25 +764,14 @@ fn a_detailed_group_is_refused_when_one_device_does_not_measure() {
     assert!(group(TimingOptions::CountersOnly).is_ok());
 }
 
-fn coordinated(world: &Rc<World>, devices: &[u32]) -> Rig<Coordinator<FakeDevice>> {
+fn coordinated(world: &Rc<World>, devices: &[u32]) -> Rig<Coordinator> {
     coordinated_with(world, devices, TimingOptions::CountersOnly)
 }
 
-fn coordinated_with(
-    world: &Rc<World>,
-    devices: &[u32],
-    timing: TimingOptions,
-) -> Rig<Coordinator<FakeDevice>> {
+fn coordinated_with(world: &Rc<World>, devices: &[u32], timing: TimingOptions) -> Rig<Coordinator> {
     let (g, store, map) = layered();
-    let mut exec = Coordinator::with_timing(
-        vec![
-            (DeviceId(0), device(world, 0)),
-            (DeviceId(1), device(world, 1)),
-        ],
-        timing,
-    )
-    .unwrap();
-    let exe = exec.load_weights(store, map).unwrap();
+    let mut exec = Coordinator::with_timing(pair(world), timing).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let entry = exec.add_entry(exe, &pipeline(&g, devices)).unwrap();
     // State lives with the stage that owns it: layer `k` on the device of stage `k`.
     let probes = (0..LAYERS)
@@ -842,6 +834,20 @@ fn a_two_device_step_logs_producer_transfer_consumer_and_one_completion_wait() {
     world.clear();
     let first = run(&mut rig, 0);
     assert_eq!(first, expected[0], "step 0 output equals the engine's");
+    // POOT-1276: between two devices of one kind every transfer is a peer copy: nothing is staged
+    // through the host and the host waits for no device mid step. (The two-GPU rows ask the same of
+    // PTX.) Mutation: admit every transfer as `HostStaged` in `Coordinator::plan`.
+    for counter in rig.exec.counters().devices {
+        assert_eq!(
+            (
+                counter.staged_bytes,
+                counter.staging_allocations,
+                counter.host_waits
+            ),
+            (0, 0, 0),
+            "{counter:?}"
+        );
+    }
 
     let ops = world.ops();
     let replay_positions: Vec<usize> = ops
@@ -1087,22 +1093,19 @@ fn a_recording_failure_on_a_later_rank_publishes_nothing_and_a_retry_records_onc
     );
 }
 
-/// SC-008, first half: a forced non-peer route is refused before anything is recorded or submitted,
-/// and a route only one direction of which is refused still refuses the program.
+/// SC-008, first half: a peer route a device refuses to open is refused before anything is recorded or
+/// submitted, and a route only one direction of which is refused still refuses the program: no host
+/// staging stands in for it.
 ///
-/// Mutation: let `open_route` succeed for a non-peer route (an eager host-staged copy); the program
-/// loads and this fails.
+/// Mutation: ignore the error of `open_route` in `Coordinator::add_entry`; the program loads and this
+/// fails.
 #[test]
 fn a_non_peer_route_refuses_before_any_recording() {
     let world = Rc::new(World::new());
     world.refused_routes.borrow_mut().push((1, 0));
     let (g, store, map) = layered();
-    let mut exec = Coordinator::new(vec![
-        (DeviceId(0), device(&world, 0)),
-        (DeviceId(1), device(&world, 1)),
-    ])
-    .unwrap();
-    let exe = exec.load_weights(store, map).unwrap();
+    let mut exec = Coordinator::new(pair(&world)).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let before = world.allocations.get();
     let error = exec
         .add_entry(exe, &pipeline(&g, &[0, 1, 0]))
@@ -1131,12 +1134,14 @@ fn a_non_peer_route_refuses_before_any_recording() {
     assert_eq!(world.events_created.get(), 0);
 }
 
-/// SC-008, second half: every device's planned support bound covers what preparing the entry
-/// actually created, and a budget below the bound refuses the entry before it allocates.
+/// SC-008, second half: every device's planned support covers what preparing the entry actually
+/// created, and a device without room for the entry and the native support of its recordings refuses
+/// the entry before it allocates.
 ///
 /// Mutation: report no support bytes for a rank (drop its import bytes from the plan); the plan no
 /// longer covers the staging bytes the device's own counters gained and this fails. A small free
-/// budget that the admission ignores loads the entry and the refusal row fails.
+/// budget that the admission ignores loads the entry and the refusal row fails; leaving the native
+/// support out of the admitted need fails it on the need.
 #[test]
 fn the_planned_support_covers_the_actual_and_a_small_budget_refuses() {
     let world = Rc::new(World::new());
@@ -1159,33 +1164,35 @@ fn the_planned_support_covers_the_actual_and_a_small_budget_refuses() {
             device.planned.graphs >= device.actual.graph_instantiations,
             "{device:?}: planned graphs cover the instantiated graphs"
         );
-        assert!(
-            device.planned.bound_bytes
-                >= device.planned.import_bytes
-                    + device.planned.events * 64
-                    + device.planned.graphs * 4096,
-            "{device:?}: the bound includes the native support"
-        );
     }
 
     let world = Rc::new(World::new());
     world.free_memory.set(Some(8));
     let (g, store, map) = layered();
-    let mut exec = Coordinator::new(vec![
-        (DeviceId(0), device(&world, 0)),
-        (DeviceId(1), device(&world, 1)),
-    ])
-    .unwrap();
-    let exe = exec.load_weights(store, map).unwrap();
+    let mut exec = Coordinator::new(pair(&world)).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let error = exec
         .add_entry(exe, &pipeline(&g, &[0, 1, 0]))
-        .expect_err("8 free bytes cannot hold the support allocations");
+        .expect_err("8 free bytes cannot hold the entry and its support");
     let ExecError::Coordinator(refused) = &error else {
         panic!("expected a coordinator refusal, got {error:?}");
     };
+    let CoordinatorError::DeviceMemory {
+        device,
+        need,
+        free: 8,
+    } = **refused
+    else {
+        panic!("expected a device memory refusal, got {refused:?}");
+    };
+    let planned = support
+        .iter()
+        .find(|of| of.device == device)
+        .expect("the refused device holds stages")
+        .planned;
     assert!(
-        matches!(**refused, CoordinatorError::SupportBound { free: 8, .. }),
-        "{refused:?}"
+        need >= planned.import_bytes + planned.events * 64 + planned.graphs * 4096,
+        "the need {need} covers the imports and the native support: {planned:?}"
     );
     assert_eq!(world.allocations.get(), 0, "refused before any allocation");
 
@@ -1193,12 +1200,8 @@ fn the_planned_support_covers_the_actual_and_a_small_budget_refuses() {
     let world = Rc::new(World::new());
     world.free_memory.set(None);
     let (g, store, map) = layered();
-    let mut exec = Coordinator::new(vec![
-        (DeviceId(0), device(&world, 0)),
-        (DeviceId(1), device(&world, 1)),
-    ])
-    .unwrap();
-    let exe = exec.load_weights(store, map).unwrap();
+    let mut exec = Coordinator::new(pair(&world)).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let error = exec
         .add_entry(exe, &pipeline(&g, &[0, 1, 0]))
         .expect_err("an unknown free-memory figure cannot bound the support allocations");
@@ -1369,12 +1372,8 @@ fn tensor_step<E: Executor>(
         .expect("the step runs");
 }
 
-fn coordinator_over_two(world: &Rc<World>) -> Coordinator<FakeDevice> {
-    Coordinator::new(vec![
-        (DeviceId(0), device(world, 0)),
-        (DeviceId(1), device(world, 1)),
-    ])
-    .unwrap()
+fn coordinator_over_two(world: &Rc<World>) -> Coordinator {
+    Coordinator::new(pair(world)).unwrap()
 }
 
 /// SC-004: the shares of the weights upload once per load, not per token, and each rank reads only its
@@ -1463,7 +1462,7 @@ fn a_rank_that_binds_the_whole_weight_is_refused_by_name() {
     let program = tensor_program(&g, &map);
     let world = Rc::new(World::new());
     let mut exec = coordinator_over_two(&world);
-    let exe = exec.load_weights(store, map).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let error = exec
         .add_entry(exe, &program)
         .expect_err("the whole [16, 8] gate is not the rank's [8, 8] share");
@@ -1556,7 +1555,7 @@ fn a_fault_on_one_rank_requires_a_reset_on_every_rank() {
 
 /// One step of the `[0, 1, 0]` pipeline in which rank 1's replay fails: rank 0's first stage, with
 /// its peer copy into rank 1's buffer, is already submitted. The log holds that step alone.
-fn fail_the_second_ranks_replay(world: &Rc<World>) -> Rig<Coordinator<FakeDevice>> {
+fn fail_the_second_ranks_replay(world: &Rc<World>) -> Rig<Coordinator> {
     let mut rig = coordinated(world, &[0, 1, 0]);
     run(&mut rig, 0);
     world.clear();

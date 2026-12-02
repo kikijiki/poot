@@ -82,7 +82,7 @@ fn run_once_rocm_classed(
     };
     let class = staged.numerics_class();
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine.add_entry(exe, &staged).unwrap();
     let bytes = engine
@@ -752,7 +752,7 @@ fn i32_table_gather_is_exact_beyond_f32_rocm() {
         .expect("compile_staged")
     };
     let exe = rocm
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = rocm.add_entry(exe, &staged).unwrap();
     let tokens = fixture::tokens();
@@ -1208,7 +1208,7 @@ fn sample_token_greedy_rocm_matches_cpu() {
         .expect("compile_staged")
     };
     let exe = rocm
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = rocm.add_entry(exe, &staged).unwrap();
     let bytes = rocm
@@ -1277,7 +1277,7 @@ fn random_uniform_rocm_matches_cpu() {
         .expect("compile_staged")
     };
     let store = Arc::new(WeightStore::builder().build());
-    let exe = rocm.load_weights(store, Arc::default()).unwrap();
+    let exe = rocm.load_weights(store, Arc::default(), None).unwrap();
     let entry = rocm.add_entry(exe, &staged).unwrap();
     let seed_bytes: Vec<u8> = seed_data.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut step_in = StepInputs::new();
@@ -1338,7 +1338,7 @@ fn run_gumbel_family_contract_rocm(
         .expect("compile_staged")
     };
     let exe = rocm
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = rocm.add_entry(exe, &staged).unwrap();
     let mut step_in = StepInputs::new();
@@ -1897,7 +1897,7 @@ fn run_under(
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(g);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let staged = poot_graph_plan::test_support::compile_single(
         &named,

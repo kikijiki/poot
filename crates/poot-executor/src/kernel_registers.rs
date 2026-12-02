@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use poot_codegen::{CompiledKernel, KernelCache};
 use poot_graph_plan::{
-    CompiledRegisters, FeedbackError, RegisterFeedback, RegisterProbe, RegisterVerdict,
-    VerdictCache,
+    CompiledRegisters, FeedbackError, ProbeLowering, RegisterFeedback, RegisterProbe,
+    RegisterVerdict, VerdictCache,
 };
 use poot_target::KernelCompiler;
 
@@ -44,6 +44,21 @@ struct LoweredRegisters {
     max_artifact_bytes: std::num::NonZeroU64,
 }
 
+/// What the device is given for a probe is the engine's lowering of it: the kernel cache's entry for the body, which
+/// names the epoch, the body and the IR the body emits now. A verdict kept under it is of that kernel and no other.
+impl ProbeLowering for LoweredRegisters {
+    fn lowering(&self, probe: &RegisterProbe) -> Result<String, FeedbackError> {
+        let key = self
+            .kernels
+            .key(&probe.body)
+            .map_err(|error| FeedbackError::Compile {
+                name: probe.body.name.clone(),
+                reason: error.to_string(),
+            })?;
+        Ok(key.as_str().to_owned())
+    }
+}
+
 impl CompiledRegisters for LoweredRegisters {
     fn compiler(&self) -> KernelCompiler {
         self.device.compiler()
@@ -72,8 +87,9 @@ impl CompiledRegisters for LoweredRegisters {
 }
 
 /// The planner's feedback from `device`'s compiler: probes lowered through `kernels`, their verdicts kept on disk
-/// beside the cache's entries (in the cache directory of the codegen epoch, so a codegen or toolchain change starts
-/// them afresh) and in memory only where the cache is disabled.
+/// beside the cache's entries (in the cache directory of the codegen epoch, so a toolchain change starts them
+/// afresh, and each named by the lowering of its probe, so a change to the emitter does too) and in memory only where
+/// the cache is disabled.
 pub(crate) fn register_feedback(
     device: Arc<dyn KernelRegisters>,
     kernels: KernelCache,

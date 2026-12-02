@@ -287,7 +287,7 @@ fn load_with(
 ) -> (crate::ExecutableId, crate::EntryId) {
     let target = engine.device().target();
     let program = staged(&g, target);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     (exe, entry)
 }
@@ -772,7 +772,7 @@ fn chain_fixture(
     let program = staged(&graph, engine.device().target());
     let weights = Arc::new(WeightStore::builder().build());
     let map = Arc::new(poot_weights::WeightMap::default());
-    let exe = engine.load_weights(weights, map).unwrap();
+    let exe = engine.load_weights(weights, map, None).unwrap();
     let entries = [
         engine.add_entry(exe, &program).unwrap(),
         engine.add_entry(exe, &program).unwrap(),

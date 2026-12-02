@@ -185,7 +185,7 @@ fn a_device_indexed_site_across_devices_is_refused() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let error = compile_staged(
         &g,
         &targets,

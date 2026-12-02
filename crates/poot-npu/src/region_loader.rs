@@ -112,7 +112,7 @@ impl AieRegionLoader {
             let mut text = recipe.canonical();
             for program in &programs {
                 for body in std::iter::once(program.body).chain(program.carried) {
-                    text.push_str(&format!("{}\n", self.cache.key(body).id()));
+                    text.push_str(&format!("{}\n", self.cache.kernel_id(body)));
                 }
             }
             text

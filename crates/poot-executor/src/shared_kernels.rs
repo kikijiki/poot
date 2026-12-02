@@ -8,7 +8,7 @@ use poot_codegen::{ArtifactTooLarge, CodegenError, CompiledArtifact, KernelId};
 use poot_target::TargetId;
 
 /// Compiled kernel artifacts, keyed by the kernel's content id
-/// (`poot_codegen::KernelKey::id`, the same key `KernelTable::kernel` indexes by), shared by every
+/// (`poot_codegen::KernelCache::kernel_id`, the same key `KernelTable::kernel` indexes by), shared by every
 /// engine built with [`Engine::with_shared_kernels`](crate::Engine::with_shared_kernels).
 ///
 /// The startup fit plans many candidates, each through its own planning `Engine`; the candidates draw on

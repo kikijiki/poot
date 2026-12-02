@@ -152,6 +152,7 @@ fn rocm_replays_check_no_dispatch() {
         .load_weights(
             std::sync::Arc::new(fixture.store.clone()),
             poot_executor_parity::fixture_weights(&fixture),
+            None,
         )
         .unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();

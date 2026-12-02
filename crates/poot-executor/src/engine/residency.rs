@@ -2,7 +2,7 @@
 
 use crate::binder::{self, StoredAs, WeightBinder};
 use crate::device::{Device, WeightUpload};
-use crate::engine::alloc::{allocate, allocate_native};
+use crate::engine::alloc::{allocate_native, element_count};
 use crate::engine::device_error;
 use crate::error::{DeviceLoadError, ExecError};
 use crate::{HostMemory, LoadMemory};
@@ -68,6 +68,60 @@ pub(super) struct ConstUpload<'a> {
     pub(super) storage: BufferStorage,
 }
 
+/// What one upload is and what its buffer holds, from where the bytes sit in the store alone: nothing is
+/// read.
+struct UploadShape {
+    key: ResidencyKey,
+    /// The lane the buffer is allocated in, and its native element count.
+    storage: BufferStorage,
+    elems: usize,
+}
+
+impl UploadShape {
+    fn of(request: ConstUpload<'_>, bytes: &binder::ConstBytes) -> Result<Self, DeviceLoadError> {
+        let key = ResidencyKey {
+            runs: bytes
+                .spans
+                .iter()
+                .map(|span| (span.generation, span.role, span.bytes.clone()))
+                .collect(),
+            storage: request.storage,
+        };
+        let packed = matches!(
+            bytes.stored,
+            StoredAs::PackedSource | StoredAs::PackedStackSource { .. }
+        );
+        // A generated kernel's packed-source argument always reads `u32` words (Card 642, dquant.md D9),
+        // regardless of this value's declared I8/RawBytes logical dtype, padded by one zero word
+        // (`poot_quant::packed_source_words`, the one definition of this layout).
+        let (storage, elems) = if packed {
+            (BufferStorage::i32(), bytes.stored_len().div_ceil(4) + 1)
+        } else {
+            (
+                request.storage,
+                element_count(request.storage, &request.meta.aval.shape)?,
+            )
+        };
+        Ok(Self {
+            key,
+            storage,
+            elems,
+        })
+    }
+
+    /// The bytes the upload's buffer takes.
+    fn bytes(&self) -> u64 {
+        (self.elems.max(1) as u64).saturating_mul(self.storage.element().byte_width() as u64)
+    }
+}
+
+/// The uploads a load would newly make, each counted once however many of its consts read it.
+#[derive(Default)]
+pub(super) struct NewUploads {
+    counted: std::collections::HashSet<ResidencyKey>,
+    pub(super) bytes: u64,
+}
+
 /// The engine's weight residency: which uploads are live, and what uploading them cost.
 pub(super) struct WeightResidency<D: Device> {
     /// Every live weight upload, by what it uploads. Weak: an upload lives exactly as long as some
@@ -108,6 +162,30 @@ impl<D: Device> WeightResidency<D> {
 
     pub(super) fn load_memory(&self) -> LoadMemory {
         self.load_memory
+    }
+
+    /// Add to `new` the upload of the const `request` names where no executable holds it yet and `new`
+    /// has not counted it: what [`Self::upload`] would allocate for it, from the same shape. No byte of
+    /// the store is read.
+    pub(super) fn count_new(
+        &self,
+        binder: &WeightBinder,
+        request: ConstUpload<'_>,
+        new: &mut NewUploads,
+    ) -> Result<(), DeviceLoadError> {
+        let bytes = binder.const_bytes(
+            request.value,
+            request.name,
+            &request.meta.aval,
+            request.chunk,
+        )?;
+        let shape = UploadShape::of(request, &bytes)?;
+        let resident = self.uploads.get(&shape.key).and_then(Weak::upgrade);
+        let size = shape.bytes();
+        if resident.is_none() && new.counted.insert(shape.key) {
+            new.bytes = new.bytes.saturating_add(size);
+        }
+        Ok(())
     }
 
     /// The writer for one weight upload, built once (the allocation and the write both use it) after checking
@@ -157,18 +235,10 @@ impl<D: Device> WeightResidency<D> {
             chunk,
             storage,
         } = request;
-        let aval = &meta.aval;
-        let bytes = binder.const_bytes(value, name, aval, chunk)?;
+        let bytes = binder.const_bytes(value, name, &meta.aval, chunk)?;
         let bound = meta.bound();
-        let key = ResidencyKey {
-            runs: bytes
-                .spans
-                .iter()
-                .map(|span| (span.generation, span.role, span.bytes.clone()))
-                .collect(),
-            storage,
-        };
-        if let Some(resident) = self.uploads.get(&key).and_then(Weak::upgrade) {
+        let shape = UploadShape::of(request, &bytes)?;
+        if let Some(resident) = self.uploads.get(&shape.key).and_then(Weak::upgrade) {
             // The bytes may be resident under another executable that declared no bound or another one, and this
             // graph's declaration is what its consumers rely on: a resident copy that has not met it is checked
             // here, and one that has is not read again.
@@ -180,10 +250,6 @@ impl<D: Device> WeightResidency<D> {
             }
             return Ok(resident);
         }
-        let packed = matches!(
-            bytes.stored,
-            StoredAs::PackedSource | StoredAs::PackedStackSource { .. }
-        );
         if let StoredAs::Dense(dtype) = bytes.stored {
             // The graph declares the checkpoint's dtype for the weight; any stored/declared difference is the
             // tracer's and is refused.
@@ -204,10 +270,6 @@ impl<D: Device> WeightResidency<D> {
                 .into());
             }
         }
-        // A generated kernel's packed-source argument always reads `u32` words (Card 642, dquant.md D9),
-        // regardless of this value's declared I8/RawBytes logical dtype, padded by one zero word
-        // (`poot_quant::packed_source_words`, the one definition of this layout).
-        let packed_words = bytes.stored_len().div_ceil(4) + 1;
         // The bound's one pass over the bytes is the upload's own read where the upload reads them and the bound is
         // one the writer checks; otherwise (a bound on an index table, a device that uploads sizes only) it is
         // a read of its own, so no bound goes unchecked.
@@ -231,24 +293,10 @@ impl<D: Device> WeightResidency<D> {
             WeightUpload::SizeOnly => None,
         };
         let label = device.backend_name();
-        let (buffer, elems) = if packed {
-            // A packed source's device buffer is always `u32` words (Card 642), never this value's
-            // declared I8/RawBytes logical storage (`BufferStorage::device_elems` explicitly
-            // refuses that lane): bypass [`allocate`]'s value-lane gate exactly as `meta_buffer`
-            // does, sized and typed by the packed word count rather than `storage`/`aval.numel()`.
-            let buffer = allocate_native(
-                device,
-                name,
-                BufferRole::Weight,
-                BufferStorage::i32(),
-                packed_words,
-            )?;
-            (buffer, packed_words)
-        } else {
-            let (buffer, _bytes, elems) =
-                allocate(device, name, BufferRole::Weight, storage, &aval.shape)?;
-            (buffer, elems)
-        };
+        // The shape's count is already native: a packed source's is its `u32` words (Card 642), never its
+        // declared I8/RawBytes logical storage, which `BufferStorage::device_elems` refuses.
+        let elems = shape.elems;
+        let buffer = allocate_native(device, name, BufferRole::Weight, shape.storage, elems)?;
         if let Some(writer) = writer {
             device
                 .write_with(&buffer, 0, writer.len(), &mut |range, out| {
@@ -263,7 +311,7 @@ impl<D: Device> WeightResidency<D> {
             elems,
             verified: Mutex::new(bound.into_iter().collect()),
         });
-        self.uploads.insert(key, Arc::downgrade(&resident));
+        self.uploads.insert(shape.key, Arc::downgrade(&resident));
         Ok(resident)
     }
 }

@@ -3,10 +3,12 @@
 //! needs a full reset before its next step (`NeedsReset`), and a device that failed to clean up after
 //! an aborted transaction can never be reused (`Poisoned`).
 
+use crate::device::ShareError;
 use poot_graph_ir::{BoundaryId, SlotKey, ValidationPacketError, ValueId};
+use poot_graph_plan::multi_device::HomeMismatch;
 use poot_graph_plan::staged::SyncId;
 use poot_graph_plan::{Target, multi_device::topology::DeviceId, staged::StageId};
-use poot_target::BufferStorage;
+use poot_target::{BufferStorage, ShareMechanism};
 use poot_tensor::DType;
 
 /// Why an [`crate::Executor`] call failed. A failure that may have left an executable's state dirty is reported as [`ExecError::NeedsReset`] on the next step; a device that cannot clean up after an abort is [`ExecError::Poisoned`] for good.
@@ -75,6 +77,105 @@ pub enum ExecError {
         /// The device this engine drives.
         engine: DeviceId,
     },
+    /// A planned residency, or a program run over one, was refused; see [`HomeError`].
+    #[error(transparent)]
+    Home(Box<HomeError>),
+}
+
+/// Why an executor refused a residency plan at [`crate::Executor::load_weights`], or an entry over the
+/// executable's homes at [`crate::Executor::add_entry`]. A refusal of an entry is raised before any
+/// device work of it.
+#[derive(Debug, thiserror::Error)]
+pub enum HomeError {
+    /// The plan places a home on a device the executor does not drive.
+    #[error("state {state} has a home on {device:?}, which this executor does not drive")]
+    ForeignDevice {
+        /// The state's name.
+        state: String,
+        /// The device.
+        device: DeviceId,
+    },
+    /// The plan shares a home through a mechanism one of its devices does not declare for its side of
+    /// it, or between devices that do not both allocate from the host's memory.
+    #[error(
+        "state {state} is planned shared through {mechanism:?}, which {device:?} does not declare for \
+         that"
+    )]
+    Mechanism {
+        /// The state's name.
+        state: String,
+        /// The device whose topology does not allow it.
+        device: DeviceId,
+        /// The mechanism.
+        mechanism: ShareMechanism,
+    },
+    /// A device failed to export or import a shared home.
+    #[error("device {device:?} did not share the home of state {state}: {source}")]
+    Share {
+        /// The state's name.
+        state: String,
+        /// The device.
+        device: DeviceId,
+        /// What the device answered.
+        #[source]
+        source: ShareError,
+    },
+    /// A device exported another handle than the home: another mechanism, or fewer bytes.
+    #[error(
+        "device {device:?} exported state {state} as {got:?}; the home is {need} bytes through \
+         {mechanism:?}"
+    )]
+    Handle {
+        /// The state's name.
+        state: String,
+        /// The exporting device.
+        device: DeviceId,
+        /// The planned mechanism.
+        mechanism: ShareMechanism,
+        /// The home's bytes.
+        need: u64,
+        /// The handle's mechanism and bytes.
+        got: (ShareMechanism, u64),
+    },
+    /// A stage declares a state the plan gives its device no home of, or in another form than the home.
+    #[error(transparent)]
+    Mismatch(#[from] HomeMismatch),
+    /// Two stages of one entry on distinct devices bind one shared home and one of them writes it. A
+    /// step orders only the stages a transfer connects, so such a program has no defined result.
+    #[error(
+        "stages on {first:?} and {second:?} bind the shared home of state {state} within one step, \
+         and one writes it"
+    )]
+    SharedInStep {
+        /// The state's name.
+        state: String,
+        /// The device of the earlier stage.
+        first: DeviceId,
+        /// The device of the later one.
+        second: DeviceId,
+    },
+    /// An entry of an executable loaded without a plan declares a state on a device that does not hold
+    /// it while another device does: a second home, which starts zeroed and misses every write the
+    /// first has taken. A state two devices hold needs a residency plan, which allocates its homes at
+    /// load.
+    #[error(
+        "state {state} is held on {held:?}; an entry cannot add a second home of it on {device:?} \
+         without a residency plan"
+    )]
+    SecondHome {
+        /// The state's name.
+        state: String,
+        /// A device that holds it.
+        held: DeviceId,
+        /// The device the entry declares it on.
+        device: DeviceId,
+    },
+}
+
+impl From<HomeError> for ExecError {
+    fn from(error: HomeError) -> Self {
+        ExecError::Home(Box::new(error))
+    }
 }
 
 impl From<DeviceLoadError> for ExecError {

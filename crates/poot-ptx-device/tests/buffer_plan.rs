@@ -126,7 +126,7 @@ fn a_short_value_reusing_a_larger_slot_matches_the_oracle_on_ptx() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let map = Arc::new(weights.map());
-    let exe = exec.load_weights(store, map).unwrap();
+    let exe = exec.load_weights(store, map, None).unwrap();
     let entry = exec.add_entry(exe, &staged(&named, target)).unwrap();
     let mut out = exec
         .step(exe, entry, &StepInputs::new(), &mut NoSync)

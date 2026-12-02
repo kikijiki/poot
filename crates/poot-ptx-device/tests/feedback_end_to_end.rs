@@ -122,7 +122,7 @@ fn run(gpu: PtxDevice, rows: usize, precision: Option<MatmulPrecision>) -> Run {
     let mut weights = ConstWeights::new(&store);
     let bound = weights.graph(&graph);
     let exe = exec
-        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()))
+        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()), None)
         .unwrap();
     // The engine's own options: the device's feedback included. Only the precision is chosen here.
     let mut options = exec.compile_options(CompileLimits::STANDARD);

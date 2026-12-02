@@ -293,7 +293,9 @@ fn gemma2_softcap_flash_prefill_gpu_matches_cpu() {
     // `compile` preserves `g`'s input/const identity, so binding against it stays valid. Card 546a's
     // contract zero-seeds a newly allocated state buffer on first use (`Engine`'s own state arena), the
     // same zero seed the deleted `GpuExecutor::run_prefill` used to upload by hand.
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let inputs = step_inputs(&slot_binds);
     let gpu_bytes = exec
@@ -434,7 +436,9 @@ fn run_decode_once(
     let (bound, map) = ConstWeights::bind(g, store);
     let program = staged(&bound, target);
     let class = program.numerics_class();
-    let exe = exec.load_weights(Arc::clone(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::clone(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let inputs = step_inputs(binds);
     let bytes = exec

@@ -22,6 +22,17 @@ pub(super) const REMOTE_STEP_BUDGET: Duration = Duration::from_secs(5 * 60);
 /// pod can replace it.
 pub(super) const POD_TTL_PID_FILE: &str = "/root/.poot-pod-ttl.pid";
 
+/// The directory on the pod that holds one kernel cache directory per `exec`.
+pub(super) const POD_KERNEL_CACHES: &str = "/root/.poot-kernel-caches";
+
+/// The remote command that makes a new, empty kernel cache directory for one `exec` and prints its path. A kept-warm
+/// pod outlives the exec that ran on it, and the next exec may run another build of poot: the kernel cache of the
+/// pod's user is one directory for every build, so a build would read the kernels of the one before it. An exec
+/// gets a cache no other exec ever used (POOT-1692).
+pub(super) fn fresh_kernel_cache_command() -> String {
+    format!("mkdir -p {POD_KERNEL_CACHES} && mktemp -d {POD_KERNEL_CACHES}/exec.XXXXXXXX")
+}
+
 /// How long the pod lives before it removes itself: `--pod-ttl`, else the longest this `exec` can run.
 pub(super) fn pod_ttl(a: &ExecArgs) -> Duration {
     match a.pod_ttl {
@@ -464,25 +475,28 @@ pub(super) fn exec_body<R: Remote + ?Sized>(
         remote.scp_up(local, remote_path)?;
     }
     let deadline = Instant::now() + a.max_cmd;
+    let kernel_cache = remote_checked(
+        remote,
+        &fresh_kernel_cache_command(),
+        Instant::now() + REMOTE_STEP_BUDGET,
+        "kernel cache",
+    )?
+    .trim()
+    .to_owned();
+    log(format!("kernel cache: {kernel_cache}"));
+    let environment = ExecEnvironment {
+        image_digest,
+        kernel_cache: &kernel_cache,
+    };
     if let Some(setup) = &a.setup {
         log(format!("setup: {setup}"));
-        let out = remote_checked(
-            remote,
-            &with_image_digest(image_digest, setup),
-            deadline,
-            "setup",
-        )?;
+        let out = remote_checked(remote, &environment.command(setup), deadline, "setup")?;
         if !out.trim().is_empty() {
             log(out);
         }
     }
     log(format!("exec: {} (at most {:?})", a.cmd, a.max_cmd));
-    let run = remote_run(
-        remote,
-        &with_image_digest(image_digest, &a.cmd),
-        deadline,
-        "command",
-    )?;
+    let run = remote_run(remote, &environment.command(&a.cmd), deadline, "command")?;
     // Raw stdout goes to our stdout (callers parse the JSON last line) and verbatim into the run log.
     print!("{}", run.stdout);
     if !run.stderr.trim().is_empty() {
@@ -498,10 +512,24 @@ pub(super) fn exec_body<R: Remote + ?Sized>(
     Ok(run.ok())
 }
 
-/// `cmd` run with the digest of the image the pod runs in `POOT_BENCH_IMAGE_DIGEST`: the ssh shell drops the
-/// container's environment, so a result the command records can name its image only if the command is given it.
-pub(super) fn with_image_digest(image_digest: &str, cmd: &str) -> String {
-    format!("export POOT_BENCH_IMAGE_DIGEST={image_digest}; {cmd}")
+/// What an exec's setup and command are given besides the command: the ssh shell drops the container's
+/// environment, so each variable has to be exported in the command that needs it.
+pub(super) struct ExecEnvironment<'a> {
+    /// The digest of the image the pod runs, for `POOT_BENCH_IMAGE_DIGEST`: a result the command records can name
+    /// its image only if the command is given it.
+    pub(super) image_digest: &'a str,
+    /// The kernel cache directory of this exec, for `POOT_KERNEL_CACHE_DIR` ([`fresh_kernel_cache_command`]).
+    pub(super) kernel_cache: &'a str,
+}
+
+impl ExecEnvironment<'_> {
+    /// `cmd` run in this environment.
+    pub(super) fn command(&self, cmd: &str) -> String {
+        format!(
+            "export POOT_BENCH_IMAGE_DIGEST={} POOT_KERNEL_CACHE_DIR={}; {cmd}",
+            self.image_digest, self.kernel_cache
+        )
+    }
 }
 
 /// How a kept-warm pod is probed before `exec` adopts it.

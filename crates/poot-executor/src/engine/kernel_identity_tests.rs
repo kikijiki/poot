@@ -255,8 +255,8 @@ fn a_native_copy_device_is_never_offered_a_copy_kernel() {
 
 /// SC-024: two equations whose planner-given display key happens to collide but whose compiled
 /// bodies differ must never alias onto the same device kernel, in either insertion order.
-/// Mutation (run by hand): revert `KernelTable`'s `index` key from `KernelCache::key(body).
-/// fingerprint()` back to the display `key: &str`; the second body's `kernel()` call returns the
+/// Mutation (run by hand): revert `KernelTable`'s `index` key from `KernelCache::kernel_id(body)`
+/// back to the display `key: &str`; the second body's `kernel()` call returns the
 /// first body's index instead of compiling its own, and the row goes red.
 #[test]
 fn colliding_display_keys_with_different_bodies_never_alias_in_either_order() {

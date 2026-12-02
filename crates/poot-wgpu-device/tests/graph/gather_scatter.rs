@@ -925,7 +925,7 @@ fn i32_slot_gather_variants_compiled_match_cpu_bit_exact() {
         });
         let map = Arc::new(weights.map());
         let exe = gpu
-            .load_weights(Arc::new(store), map)
+            .load_weights(Arc::new(store), map, None)
             .map_err(|e| e.to_string())?;
 
         if let Some(prime) = &prime {

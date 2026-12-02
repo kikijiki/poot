@@ -15,23 +15,23 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Collectives, Coordinator, DetailedTiming, Device, DeviceDispatch, DeviceGroup, DeviceTime,
-    DispatchDeviceTime, Engine, GroupSupport, MeasuredDeviceTime, NativeCounters, SupportBound,
-    TimingOptions,
+    Collectives, Coordinator, CoordinatorDevice, DetailedTiming, Device, DeviceDispatch,
+    DeviceGroup, DeviceTime, DispatchDeviceTime, Engine, GroupSupport, HostAllocation,
+    MeasuredDeviceTime, NativeCounters, ShareError, SharedMemory, SupportBound, TimingOptions,
 };
 use poot_graph_ir::{ElementwiseBinOp, Graph};
 use poot_graph_plan::Capability;
 use poot_graph_plan::{
-    CompileOptions, ShardRule, Target, multi_device::topology::DeviceId,
+    CompileOptions, NpuTarget, ShardRule, Target, multi_device::topology::DeviceId,
     staged::StagedCompileError, staged::StagedProgram, staged::TargetSet,
 };
-use poot_kernel_ir::interp::{Buffer, run};
-use poot_kernel_ir::{Body, Ty};
+use poot_kernel_ir::Body;
+use poot_kernel_ir::test_support::dispatch::{BoundBytes, run_over_bytes};
 use poot_models::components::attention::{AttentionParams, AttentionWeights, attention};
 use poot_models::components::linear::{Weight, linear};
 use poot_models::components::standard::{Step, decoder_program};
@@ -44,7 +44,9 @@ use poot_models::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig, Re
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
-use poot_target::{Backend, BufferStorage, DeviceCaps};
+use poot_target::{
+    AieCaps, AieTargetId, Backend, BufferStorage, DeviceCaps, Queried, ShareMechanism, StepWidths,
+};
 use poot_tensor::DType;
 use poot_text::{ChatFormat, HermesToolCodec};
 use poot_weights::{AttnRole, FfnRole, WeightId, WeightMap, WeightRole, WeightView};
@@ -52,13 +54,13 @@ use poot_weights::{AttnRole, FfnRole, WeightId, WeightMap, WeightRole, WeightVie
 use super::capacity::{AllocationOwner, CandidatePlanError, Footprint, Planner};
 use super::error::{DriverError, InvalidOptions, Unsupported};
 use super::open::{BackendChoice, group_of, open_group};
-use super::placement::Placement;
+use super::placement::{Placed, Placement};
 use super::tests::tiny_text;
 use super::{
-    AdapterRef, Admission, AdmittedKvLayout, DraftPolicy, Driver, DriverOptions, EncodeShapes,
-    EntrySuffix, Feature, GenerateRequest, Generation, GenerationId, Incompatible, ModelHandle,
-    PoolShape, PreparedSetLimits, Retention, RowWork, SeqRequest, Serving, ServingShapes, State,
-    StepRow, Warm,
+    AdapterRef, Admission, AdmittedKvLayout, Conversation, DraftPolicy, Driver, DriverOptions,
+    EncodeShapes, EntrySuffix, Feature, GenerateRequest, Generation, GenerationId, Incompatible,
+    ModelHandle, PoolShape, PreparedSetLimits, Release, Retention, RowWork, SeqId, SeqRequest,
+    Serving, ServingShapes, State, StepRow, Warm,
 };
 use crate::GenerationControl;
 use crate::core::sampler::Sampler;
@@ -290,6 +292,10 @@ struct Attn {
     config: ModelConfig,
     schema: ModelSchema,
     weights: WeightMap,
+    /// Whether the seed row carries the position: it does for the rows of the placements above, whose
+    /// decode wanders; the split rows leave it out, so a long context does not average into one token and
+    /// a row of the cache that is lost or stale changes the pick.
+    positional: bool,
 }
 
 impl Model for Attn {
@@ -334,8 +340,12 @@ impl Model for Attn {
                 .guarded,
             DType::F32,
         )?;
-        let pos = b.cast(step.pos(), DType::F32)?;
-        let seed = b.binary(ElementwiseBinOp::Add, token, pos)?;
+        let seed = if self.positional {
+            let pos = b.cast(step.pos(), DType::F32)?;
+            b.binary(ElementwiseBinOp::Add, token, pos)?
+        } else {
+            token
+        };
         let seed = b.broadcast(b.reshape(seed, vec![rows, n, 1])?, vec![rows, n, HIDDEN])?;
         // A ramp over the hidden columns: with equal columns every projection is one direction scaled
         // by the seed, and the decode would be one token.
@@ -355,6 +365,19 @@ impl Model for Attn {
 }
 
 fn build_attn(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelError> {
+    attn_parts(raw, store, true)
+}
+
+/// [`build_attn`] with a seed row of the token alone.
+fn build_attn_by_token(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, ModelError> {
+    attn_parts(raw, store, false)
+}
+
+fn attn_parts(
+    raw: &RawConfig<'_>,
+    store: &WeightStore,
+    positional: bool,
+) -> Result<ModelParts, ModelError> {
     let RawConfig::HfJson { config, .. } = raw else {
         unreachable!("the fixture family names only HF configs")
     };
@@ -382,6 +405,7 @@ fn build_attn(raw: &RawConfig<'_>, store: &WeightStore) -> Result<ModelParts, Mo
         .step(decoder_program(VOCAB))
         .build_for(ATTN)?;
     Ok(ModelParts::new(Box::new(Attn {
+        positional,
         schema,
         config: ModelConfig {
             family: ATTN,
@@ -412,13 +436,32 @@ fn attn_store() -> WeightStore {
 }
 
 fn attn_handle() -> Arc<ModelHandle> {
+    attn_handle_of("attn1", &[(ConfigSource::HfModelType, "attn1")], build_attn)
+}
+
+/// The attention fixture whose seed row is the token alone ([`Attn::positional`]).
+fn by_token_handle() -> Arc<ModelHandle> {
+    attn_handle_of(
+        "attn2",
+        &[(ConfigSource::HfModelType, "attn2")],
+        build_attn_by_token,
+    )
+}
+
+type AttnBuild = fn(&RawConfig<'_>, &WeightStore) -> Result<ModelParts, ModelError>;
+
+fn attn_handle_of(
+    model_type: &'static str,
+    keys: &'static [(ConfigSource, &'static str)],
+    build: AttnBuild,
+) -> Arc<ModelHandle> {
     let registry = Registry::of(&[FamilyEntry {
         family: ATTN,
-        keys: &[(ConfigSource::HfModelType, "attn1")],
-        build: build_attn,
+        keys,
+        build,
     }])
     .unwrap();
-    let config = serde_json::json!({"model_type": "attn1", "max_positions": 32});
+    let config = serde_json::json!({"model_type": model_type, "max_positions": 64});
     let raw = RawConfig::HfJson {
         config: &config,
         generation: None,
@@ -471,6 +514,11 @@ struct World {
     dispatches: RefCell<Vec<u64>>,
     /// Peer copies executed, by the sending device's index.
     peer_copies: RefCell<Vec<u64>>,
+    /// The device index of every recording replayed, in order.
+    order: RefCell<Vec<usize>>,
+    /// Every carried-state allocation made, with its device's index, in creation order: a row compares the
+    /// two devices' copies of a cache.
+    states: RefCell<Vec<(usize, std::rc::Weak<Alloc>)>>,
 }
 
 impl World {
@@ -489,11 +537,40 @@ impl World {
     }
 }
 
+/// The bytes of one allocation, which two devices of a shared home both address: a device's own handle and an
+/// importer's hold the same one.
+struct Region {
+    bytes: Mutex<Vec<u8>>,
+    _guard: AllocGuard,
+}
+
+impl HostAllocation for Region {
+    fn bytes(&self) -> u64 {
+        self.bytes.lock().unwrap().len() as u64
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 struct Alloc {
     /// The native element capacity the buffer was allocated with.
     elems: usize,
-    data: RefCell<Vec<u8>>,
-    _guard: AllocGuard,
+    /// The allocation: this device's own, or one another device exported and this one imported.
+    memory: Arc<dyn HostAllocation>,
+}
+
+impl Alloc {
+    fn data(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
+        self.memory
+            .as_any()
+            .downcast_ref::<Region>()
+            .expect("the fakes share only their own allocations")
+            .bytes
+            .lock()
+            .unwrap()
+    }
 }
 
 type Buf = Rc<Alloc>;
@@ -514,8 +591,18 @@ enum Recorded {
     },
 }
 
-struct Interp {
+/// A fake device; `SIDE` makes two of them two device types, which no peer copy joins.
+struct Interp<const SIDE: u8 = 0> {
     index: usize,
+    /// Whether the device exports and imports a host allocation, so it shares a home with a device that does.
+    shares: bool,
+    /// The target the device declares in place of the interpreter's own, for a row that needs a device kind
+    /// the planner treats differently.
+    declared: Option<Target>,
+    /// How many kernels the device loads before it refuses the next, for a row where one device fails an entry.
+    loads_before_refusing: Option<usize>,
+    /// Kernels loaded so far.
+    loaded: usize,
     world: Rc<World>,
     memory: MemoryCounters,
     open: Option<Vec<Recorded>>,
@@ -527,14 +614,32 @@ struct Interp {
 }
 
 fn interp(world: &Rc<World>, index: usize) -> Interp {
+    Interp::new(world, index)
+}
+
+/// A device of the second type, which shares a home with the first when both `share`.
+fn other_interp(world: &Rc<World>, index: usize, share: bool) -> Interp<1> {
     Interp {
-        index,
-        world: Rc::clone(world),
-        memory: MemoryCounters::new(),
-        open: None,
-        free_bytes: 1 << 30,
-        timed: false,
-        replayed: 0,
+        shares: share,
+        ..Interp::new(world, index)
+    }
+}
+
+impl<const SIDE: u8> Interp<SIDE> {
+    fn new(world: &Rc<World>, index: usize) -> Self {
+        Interp {
+            index,
+            shares: false,
+            declared: None,
+            loads_before_refusing: None,
+            loaded: 0,
+            world: Rc::clone(world),
+            memory: MemoryCounters::new(),
+            open: None,
+            free_bytes: 1 << 30,
+            timed: false,
+            replayed: 0,
+        }
     }
 }
 
@@ -559,112 +664,18 @@ fn fault(reason: impl std::fmt::Display) -> InterpFault {
     InterpFault(reason.to_string())
 }
 
-/// The element type of kernel parameter `index` (zero-based).
-fn element_of(body: &Body, index: usize) -> Result<Ty, InterpFault> {
-    let param = body
-        .params()
-        .nth(index)
-        .ok_or_else(|| fault(format!("kernel {} has no parameter {index}", body.name)))?;
-    match body.local_ty(param) {
-        Ty::Ref { pointee, .. } => match &**pointee {
-            Ty::Slice(elem) => Ok((**elem).clone()),
-            other => Err(fault(format!("parameter {index} points at {other:?}"))),
-        },
-        other => Err(fault(format!("parameter {index} is {other:?}"))),
-    }
-}
-
-/// The bytes one element of a kernel buffer of `elem` occupies: two for an f16 or bf16 buffer (a narrow KV
-/// cache), four for every other element this device binds.
-fn element_bytes(elem: &Ty) -> usize {
-    match elem {
-        Ty::F16 | Ty::BF16 => 2,
-        _ => 4,
-    }
-}
-
+/// Run one dispatch over its buffers' bytes ([`run_over_bytes`]).
 fn execute(body: &Body, args: &[(Buf, usize)], workgroups: [u32; 3]) -> Result<(), InterpFault> {
-    let mut buffers = Vec::with_capacity(args.len());
-    for (index, (buf, elems)) in args.iter().enumerate() {
-        let data = buf.data.borrow();
-        let elem = element_of(body, index)?;
-        let bytes = &data[..elems * element_bytes(&elem)];
-        let (words, _) = bytes.as_chunks::<4>();
-        let (halves, _) = bytes.as_chunks::<2>();
-        let buffer = match elem {
-            Ty::F16 => Buffer::from_halves(
-                Ty::F16,
-                &halves
-                    .iter()
-                    .map(|h| poot_tensor::float::f16_to_f32(u16::from_le_bytes(*h)))
-                    .collect::<Vec<_>>(),
-            ),
-            Ty::BF16 => Buffer::from_halves(
-                Ty::BF16,
-                &halves
-                    .iter()
-                    .map(|h| poot_tensor::float::bf16_to_f32(u16::from_le_bytes(*h)))
-                    .collect::<Vec<_>>(),
-            ),
-            Ty::F32 => Buffer::from_f32s(
-                &words
-                    .iter()
-                    .map(|w| f32::from_le_bytes(*w))
-                    .collect::<Vec<_>>(),
-            ),
-            Ty::I32 => Buffer::from_i32s(
-                &words
-                    .iter()
-                    .map(|w| i32::from_le_bytes(*w))
-                    .collect::<Vec<_>>(),
-            ),
-            Ty::U32 => Buffer::from_u32s(
-                &words
-                    .iter()
-                    .map(|w| u32::from_le_bytes(*w))
-                    .collect::<Vec<_>>(),
-            ),
-            other => return Err(fault(format!("kernel {} binds {other:?}", body.name))),
-        };
-        buffers.push(buffer);
-    }
-    run(body, workgroups, &mut buffers).map_err(|e| fault(format!("kernel {}: {e}", body.name)))?;
-    for (index, ((buf, elems), buffer)) in args.iter().zip(&buffers).enumerate() {
-        let mut data = buf.data.borrow_mut();
-        let elem = element_of(body, index)?;
-        let bytes: Vec<u8> = match elem {
-            Ty::F16 => buffer
-                .to_halves()
-                .map_err(fault)?
-                .iter()
-                .flat_map(|&v| poot_tensor::float::f32_to_f16(v).to_le_bytes())
-                .collect(),
-            Ty::BF16 => buffer
-                .to_halves()
-                .map_err(fault)?
-                .iter()
-                .flat_map(|&v| poot_tensor::float::f32_to_bf16(v).to_le_bytes())
-                .collect(),
-            Ty::F32 => buffer
-                .to_f32s()
-                .map_err(fault)?
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
-            Ty::I32 => buffer
-                .to_i32s()
-                .map_err(fault)?
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
-            _ => buffer
-                .to_u32s()
-                .map_err(fault)?
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
-        };
-        data[..elems * element_bytes(&elem)].copy_from_slice(&bytes);
+    let bound: Vec<BoundBytes> = args
+        .iter()
+        .map(|(buf, elems)| BoundBytes {
+            bytes: buf.data().clone(),
+            elems: *elems,
+        })
+        .collect();
+    let written = run_over_bytes(body, workgroups, &bound).map_err(fault)?;
+    for ((buf, _), bytes) in args.iter().zip(written) {
+        buf.data()[..bytes.len()].copy_from_slice(&bytes);
     }
     Ok(())
 }
@@ -675,28 +686,69 @@ thread_local! {
 }
 
 /// Opens as `PtxDevice` does for a group: a device that measures only when the timing asks for detail.
-fn open_interp(ordinal: usize, timing: &TimingOptions) -> Result<Interp, InterpFault> {
+fn open_interp<const SIDE: u8>(
+    ordinal: usize,
+    timing: &TimingOptions,
+) -> Result<Interp<SIDE>, InterpFault> {
     Ok(GROUP_WORLD.with(|world| Interp {
         timed: matches!(timing, TimingOptions::Detailed(_)),
-        ..interp(world, ordinal)
+        ..Interp::new(world, ordinal)
     }))
 }
 
-impl Device for Interp {
+impl<const SIDE: u8> Device for Interp<SIDE> {
     type Buffer = Buf;
     type Kernel = Body;
     type Recording = Rc<Vec<Recorded>>;
     type Error = InterpFault;
 
     fn group_support() -> Option<GroupSupport<Self>> {
-        Some(GroupSupport::collectives(open_interp))
+        Some(GroupSupport::collectives(open_interp::<SIDE>))
     }
 
     /// A `Host` device, which states the size of the host's memory as a runtime does: far more than these
-    /// models hold, so the rows' device budgets are what bind.
+    /// models hold, so the rows' device budgets are what bind. One that shares exports and imports a host
+    /// allocation.
     fn memory_topology(&self) -> poot_target::MemoryTopology {
-        poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
-            .on_host_of(poot_target::Queried::Known(1 << 40))
+        const HOST_ALLOCATION: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
+        let topology = poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+            .on_host_of(poot_target::Queried::Known(1 << 40));
+        match self.shares {
+            true => poot_target::MemoryTopology {
+                share: poot_target::ShareMechanisms {
+                    export: HOST_ALLOCATION,
+                    import: HOST_ALLOCATION,
+                },
+                ..topology
+            },
+            false => topology,
+        }
+    }
+
+    fn export(
+        &mut self,
+        buffer: &Buf,
+        mechanism: ShareMechanism,
+    ) -> Result<SharedMemory, ShareError> {
+        if !self.shares || mechanism != ShareMechanism::HostAllocation {
+            return Err(ShareError::Unsupported(mechanism));
+        }
+        Ok(SharedMemory::HostAllocation(Arc::clone(&buffer.memory)))
+    }
+
+    fn import(
+        &mut self,
+        memory: &SharedMemory,
+        _storage: BufferStorage,
+        elems: usize,
+    ) -> Result<Buf, ShareError> {
+        match memory {
+            SharedMemory::HostAllocation(allocation) if self.shares => Ok(Rc::new(Alloc {
+                elems,
+                memory: Arc::clone(allocation),
+            })),
+            _ => Err(ShareError::Unsupported(memory.mechanism())),
+        }
     }
 
     fn measures_device_time(&self) -> bool {
@@ -711,7 +763,7 @@ impl Device for Interp {
     }
 
     fn target(&self) -> Target {
-        target()
+        self.declared.unwrap_or_else(target)
     }
 
     fn memory(&self) -> Vec<(BufferRole, MemoryCounterSnapshot)> {
@@ -729,11 +781,20 @@ impl Device for Interp {
         elems: usize,
     ) -> Result<Buf, InterpFault> {
         let bytes = elems * storage.element().byte_width();
-        Ok(Rc::new(Alloc {
+        let buffer = Rc::new(Alloc {
             elems,
-            data: RefCell::new(vec![0; bytes]),
-            _guard: self.memory.record_alloc(role, bytes as u64),
-        }))
+            memory: Arc::new(Region {
+                bytes: Mutex::new(vec![0; bytes]),
+                _guard: self.memory.record_alloc(role, bytes as u64),
+            }),
+        });
+        if role == BufferRole::State {
+            self.world
+                .states
+                .borrow_mut()
+                .push((self.index, Rc::downgrade(&buffer)));
+        }
+        Ok(buffer)
     }
 
     fn view(&self, buffer: &Buf, _storage: BufferStorage) -> Result<Buf, Self::Error> {
@@ -745,6 +806,10 @@ impl Device for Interp {
     }
 
     fn load_kernel(&mut self, key: &str, _kernel: CompiledKernel) -> Result<Body, InterpFault> {
+        if self.loads_before_refusing == Some(self.loaded) {
+            return Err(fault(format!("the device refuses kernel {key}")));
+        }
+        self.loaded += 1;
         BODIES
             .with(|bodies| bodies.borrow().get(key).cloned())
             .ok_or_else(|| fault(format!("no recorded body for kernel {key}")))
@@ -802,6 +867,7 @@ impl Device for Interp {
 
     fn replay(&mut self, recording: &Rc<Vec<Recorded>>) -> Result<(), InterpFault> {
         World::bump(&self.world.replays, self.index);
+        self.world.order.borrow_mut().push(self.index);
         self.replayed += recording
             .iter()
             .filter(|op| matches!(op, Recorded::Dispatch { .. }))
@@ -817,13 +883,13 @@ impl Device for Interp {
                     World::bump(&self.world.dispatches, self.index);
                 }
                 Recorded::Copy(src, offset, dst) => {
-                    let len = dst.data.borrow().len();
-                    let bytes = src.data.borrow()[*offset..*offset + len].to_vec();
-                    dst.data.borrow_mut().copy_from_slice(&bytes);
+                    let len = dst.data().len();
+                    let bytes = src.data()[*offset..*offset + len].to_vec();
+                    dst.data().copy_from_slice(&bytes);
                 }
                 Recorded::PeerCopy { src, dst, bytes } => {
-                    let moved = src.data.borrow()[..*bytes].to_vec();
-                    dst.data.borrow_mut()[..*bytes].copy_from_slice(&moved);
+                    let moved = src.data()[..*bytes].to_vec();
+                    dst.data()[..*bytes].copy_from_slice(&moved);
                     World::bump(&self.world.peer_copies, self.index);
                 }
             }
@@ -838,13 +904,13 @@ impl Device for Interp {
         len: usize,
         fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
     ) -> Result<(), InterpFault> {
-        let mut data = dst.data.borrow_mut();
+        let mut data = dst.data();
         fill(offset..offset + len, &mut data[offset..offset + len]);
         Ok(())
     }
 
     fn read(&mut self, src: &Buf, out: &mut [u8]) -> Result<(), InterpFault> {
-        out.copy_from_slice(&src.data.borrow()[..out.len()]);
+        out.copy_from_slice(&src.data()[..out.len()]);
         Ok(())
     }
 
@@ -875,7 +941,7 @@ impl Device for Interp {
     }
 }
 
-impl Collectives for Interp {
+impl<const SIDE: u8> Collectives for Interp<SIDE> {
     type Event = ();
 
     fn native_counters(&self) -> NativeCounters {
@@ -939,10 +1005,10 @@ fn options() -> DriverOptions {
     }
 }
 
-fn coordinator(world: &Rc<World>) -> Coordinator<Interp> {
+fn coordinator(world: &Rc<World>) -> Coordinator {
     Coordinator::new(vec![
-        (DeviceId(0), interp(world, 0)),
-        (DeviceId(1), interp(world, 1)),
+        CoordinatorDevice::new(DeviceId(0), interp(world, 0)),
+        CoordinatorDevice::new(DeviceId(1), interp(world, 1)),
     ])
     .unwrap()
 }
@@ -1106,7 +1172,7 @@ fn a_group_is_admitted_by_its_devices_capability_not_its_backends_name() {
     let group = group_of::<Interp>("wgpu", &[0, 1], TimingOptions::CountersOnly)
         .unwrap_or_else(|error| panic!("devices with collectives form a group: {error}"));
     assert_eq!(group.target_set().devices().len(), 2);
-    assert!(group.target_set().peer_copies());
+    assert!(group.target_set().peers(DeviceId(0), DeviceId(1)));
     let driver = Driver::placed(Arc::clone(&handle), group, options(), pipeline())
         .expect("a driver over the group opens");
     assert_eq!(
@@ -1243,6 +1309,7 @@ fn placement_of(feature: Feature) -> Placement {
     match feature {
         Feature::PipelinePlacement => pipeline(),
         Feature::TensorPlacement => tensor(),
+        Feature::StepWidthPlacement => split(),
         other => panic!("{other} is not a placement"),
     }
 }
@@ -1379,7 +1446,7 @@ fn the_planner_keeps_a_footprint_per_device() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let shapes = serving();
     let reference = {
         let one = TargetSet::single(DeviceId(0), target());
@@ -1472,7 +1539,10 @@ fn the_planner_refuses_a_stage_cut_over_devices_that_state_no_peer_copies() {
             Err(other) => panic!("{placement:?}: expected the missing peer copy, got {other}"),
             Ok(_) => panic!("{placement:?}: planned over devices that copy nothing to one another"),
         }
-        plan(&unconnected.clone().with_peer_copies(), &placement)
+        let connected = unconnected
+            .clone()
+            .with_peer_group(&[DeviceId(0), DeviceId(1)]);
+        plan(&connected, &placement)
             .unwrap_or_else(|error| panic!("{placement:?}: the connected set plans: {error}"));
     }
 }
@@ -1498,7 +1568,7 @@ fn each_devices_planned_role_bytes_equal_its_own_prepared_counters() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let shapes = serving();
     for placement in [pipeline(), tensor()] {
         let planned = Planner::new(
@@ -1544,7 +1614,7 @@ fn every_planned_owner_names_a_device_of_the_placement() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let planned = Planner::new(
         Arc::clone(&handle),
         &targets,
@@ -1593,7 +1663,7 @@ fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let shapes = serving();
     for placement in [pipeline(), tensor()] {
         let planner = Planner::new(
@@ -1753,7 +1823,7 @@ fn each_ranks_paged_kv_footprint_is_its_heads_of_the_pool_and_equals_the_prepare
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let shapes = paged_serving();
 
     let one = TargetSet::single(DeviceId(0), target());
@@ -1887,7 +1957,7 @@ fn each_stage_plans_with_its_own_devices_compiler() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let devices = poot_graph_plan::DeviceOptions::none([DeviceId(0)]).union(
         poot_graph_plan::DeviceOptions::single(DeviceId(1), cuda_facts()),
     );
@@ -1906,4 +1976,983 @@ fn each_stage_plans_with_its_own_devices_compiler() {
         let expected = (device == DeviceId(1)).then_some(CUDA);
         assert_eq!(compiler, expected, "a stage on {device:?}: {planned:?}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Width split rows (POOT-1277).
+// ---------------------------------------------------------------------------------------------
+
+/// Steps of at least two tokens per row on device 0, narrower steps on device 1.
+fn split() -> Placement {
+    Placement::ByStepWidth {
+        wide_from: nz(2),
+        wide: 0,
+        narrow: 1,
+    }
+}
+
+/// The options of the split rows: room for a 40-token prompt and the tokens after it.
+fn split_options() -> DriverOptions {
+    DriverOptions {
+        capacity: nz(64),
+        ..options()
+    }
+}
+
+/// A prompt of `len` tokens whose ids repeat no short cycle, so a lost row of KV changes the pick.
+fn long_prompt(len: usize) -> Vec<u32> {
+    (0..len as u32).map(|i| (i * 7 + 1) % 11).collect()
+}
+
+fn request(prompt: Vec<u32>, max_new: usize) -> GenerateRequest {
+    GenerateRequest {
+        prompt,
+        max_new,
+        sampler: Sampler::greedy(),
+        stops: Vec::new(),
+        ignore_eos: true,
+    }
+}
+
+fn run(driver: &mut Driver<Serving>, prompt: Vec<u32>, max_new: usize) -> Generation {
+    driver
+        .generate(request(prompt, max_new), &mut |_: u32, _: &str| {
+            GenerationControl::Continue(())
+        })
+        .expect("the request generates")
+}
+
+/// The one-device driver a split's tokens are held to, over the same model and options.
+fn whole(handle: &Arc<ModelHandle>) -> Driver {
+    whole_in(handle).0
+}
+
+/// [`whole`] with the world its device shares, for a row that reads the device's cache.
+fn whole_in(handle: &Arc<ModelHandle>) -> (Driver, Rc<World>) {
+    let world = Rc::new(World::default());
+    let driver = Driver::new(
+        Arc::clone(handle),
+        Box::new(Engine::new(interp(&world, 0))),
+        split_options(),
+    )
+    .expect("the one-device driver opens");
+    (driver, world)
+}
+
+/// Two devices of two types: device 0 runs the wide steps, device 1 the narrow ones. With `share`, both
+/// export and import a host allocation of one memory, so the planner gives each state one home.
+fn coordinator_of_two_types(world: &Rc<World>, share: bool) -> Coordinator {
+    let wide = Interp {
+        shares: share,
+        ..interp(world, 0)
+    };
+    Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), wide),
+        CoordinatorDevice::new(DeviceId(1), other_interp(world, 1, share)),
+    ])
+    .expect("two devices of two types form a coordinator")
+}
+
+fn split_driver(
+    handle: &Arc<ModelHandle>,
+    share: bool,
+) -> Result<(Driver, Rc<World>), DriverError> {
+    let world = Rc::new(World::default());
+    let driver = Driver::placed(
+        Arc::clone(handle),
+        Box::new(coordinator_of_two_types(&world, share)),
+        split_options(),
+        split(),
+    )?;
+    Ok((driver, world))
+}
+
+/// SC-001: over a coordinator of two device types, a width split runs every prompt step on the wide device
+/// and every one-token step on the narrow one, and the tokens equal the one device's. The 40-token prompt is
+/// ten pieces of four (the options' chunk), the eight generated tokens one pick of the prompt and seven
+/// decode steps; each device also replays the one handoff that brought the prompt's rows across.
+///
+/// Mutation: make `Placed::partition` ignore the shape (always the narrow device); device 0 replays nothing
+/// and the row goes red.
+#[test]
+fn a_width_split_runs_prompt_steps_on_the_wide_device_and_decode_steps_on_the_narrow_one() {
+    let handle = by_token_handle();
+    let prompt = long_prompt(40);
+    let mut reference = whole(&handle).serve(AdmittedKvLayout::Contiguous);
+    let want = run(&mut reference, prompt.clone(), 8).tokens;
+    assert_eq!(want.len(), 8);
+
+    let (driver, world) = split_driver(&handle, false).expect("the split opens");
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
+    let got = run(&mut driver, prompt, 8).tokens;
+    assert_eq!(got, want, "split tokens against the one device's");
+    assert_eq!(driver.placement(), &split());
+
+    let replays = World::tally(&world.replays, 2);
+    assert!(
+        replays[0] > 0,
+        "device 0 runs the prompt steps: {replays:?}"
+    );
+    let handoffs = driver.handoff_stats().runs;
+    assert_eq!(handoffs, 1, "the prompt's row crosses once");
+    assert_eq!(
+        replays,
+        [10 + handoffs, 7 + handoffs],
+        "device 0 runs the ten prompt pieces and device 1 the seven decode steps, each one stage of the handoff"
+    );
+    kv_alike(&world, &Kept::Positions(40)).expect("the devices hold the prompt's cache alike");
+}
+
+/// SC-002: with a staged exchange, the handoff entry runs once after the prompt, when the row's contents
+/// are stale on the narrow device, and the tokens equal the one device's. Mutation: skip the handoff
+/// (`hand_off_to` returns at once); the narrow device decodes from an empty cache, the tokens differ and the
+/// row goes red.
+#[test]
+fn a_staged_split_hands_the_prompts_row_to_the_narrow_device_once() {
+    let handle = by_token_handle();
+    let prompt = long_prompt(40);
+    let mut reference = whole(&handle).serve(AdmittedKvLayout::Contiguous);
+    let want = run(&mut reference, prompt.clone(), 8).tokens;
+
+    let (driver, world) = split_driver(&handle, false).expect("the split opens");
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
+    let got = run(&mut driver, prompt, 8).tokens;
+    assert_eq!(
+        got, want,
+        "tokens after one handoff against the one device's"
+    );
+    kv_alike(&world, &Kept::Positions(40)).expect("the prompt's cache reached the narrow device");
+    let stats = driver.handoff_stats();
+    assert_eq!((stats.runs, stats.rows, stats.blocks), (1, 1, 0));
+    assert!(stats.bytes > 0, "a handoff carries bytes: {stats:?}");
+}
+
+/// SC-002: a sequence that decodes on the narrow device and then appends a multi-token turn runs a handoff
+/// back to the wide device first. Mutation: never hand back (`hand_off_to` returns for the wide side); the
+/// wide device prefills the turn over a stale cache, the tokens differ and the row goes red.
+#[test]
+fn a_turn_after_decoding_on_the_narrow_device_hands_the_row_back_first() {
+    let handle = by_token_handle();
+    let first = long_prompt(20);
+    let turns = |driver: &mut Driver<Serving>| -> (Vec<u32>, Vec<u32>) {
+        let mut conversation = Conversation::default();
+        let mut sink = |_: u32, _: &str| GenerationControl::Continue(());
+        let one = driver
+            .generate_turn(&mut conversation, request(first.clone(), 4), &mut sink)
+            .expect("the first turn generates")
+            .tokens;
+        // The next turn's prompt is the whole context so far, then six new tokens.
+        let mut context = first.clone();
+        context.extend(&one);
+        context.extend([3, 1, 4, 1, 5, 9]);
+        let two = driver
+            .generate_turn(&mut conversation, request(context, 4), &mut sink)
+            .expect("the second turn generates")
+            .tokens;
+        driver
+            .end_conversation(conversation)
+            .expect("the conversation ends");
+        (one, two)
+    };
+    let mut reference = whole(&handle).serve(AdmittedKvLayout::Contiguous);
+    let want = turns(&mut reference);
+
+    let (driver, world) = split_driver(&handle, false).expect("the split opens");
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
+    let got = turns(&mut driver);
+    assert_eq!(got, want, "both turns' tokens against the one device's");
+    // The second turn's pieces read the first turn's picks, which the narrow device wrote, on the wide
+    // device; its last prompt token is a one-token step, the narrow device's, so the wide one never holds it.
+    kv_alike(&world, &Kept::Positions(29)).expect("both devices hold the context alike");
+    // 0 to 1 after the first prompt; 1 to 0 before the second turn's pieces; 0 to 1 after them.
+    assert_eq!(driver.handoff_stats().runs, 3);
+}
+
+/// SC-003: with a shared exchange there is one home per state, so no handoff entry is prepared or run, and the
+/// tokens equal the one device's. Mutation: treat a shared home as two homes (`Homes::tracks` answers true);
+/// the handoff of a home no device has twice refuses to compile and the row goes red.
+#[test]
+fn a_shared_split_prepares_and_runs_no_handoff() {
+    let handle = by_token_handle();
+    let prompt = long_prompt(40);
+    let mut reference = whole(&handle).serve(AdmittedKvLayout::Contiguous);
+    let want = run(&mut reference, prompt.clone(), 8).tokens;
+
+    let (driver, world) = split_driver(&handle, true).expect("the split opens");
+    let mut driver = driver.serve(AdmittedKvLayout::Contiguous);
+    let got = run(&mut driver, prompt, 8).tokens;
+    assert_eq!(
+        got, want,
+        "tokens over shared homes against the one device's"
+    );
+    assert_eq!(driver.handoff_stats(), super::HandoffStats::default());
+    let report = driver.residency_report().expect("the homes are planned");
+    assert!(report.handoffs.is_empty(), "{report:?}");
+    assert!(
+        report.states.iter().all(|state| state.homes == 1),
+        "{report:?}"
+    );
+    assert_eq!(
+        World::tally(&world.replays, 2),
+        [10, 7],
+        "each device runs its own steps and nothing else"
+    );
+}
+
+/// The two-row paged layout of the rows below: sequences on the shared pool, each in its own slot.
+fn paged_two() -> AdmittedKvLayout {
+    AdmittedKvLayout::Paged(PoolShape {
+        blocks: nz(6),
+        max_seqs: nz(2),
+    })
+}
+
+/// The shapes of the paged rows over `layout`, for one row and for two.
+fn shapes_of(layout: AdmittedKvLayout) -> ServingShapes<'static> {
+    static ROWS: [NonZeroUsize; 2] = [NonZeroUsize::MIN, NonZeroUsize::MIN.saturating_add(1)];
+    ServingShapes {
+        layout,
+        rows: &ROWS,
+        ..paged_serving()
+    }
+}
+
+fn open_seq(driver: &mut Driver<Serving>, prompt: &[u32], max_new: usize) -> (SeqId, usize) {
+    match driver
+        .open(SeqRequest::new(prompt, max_new, AdapterRef::Base))
+        .expect("the sequence opens")
+    {
+        Admission::Opened { seq, reused } => (seq, reused),
+        Admission::NoRoom { .. } => panic!("the pool has room"),
+    }
+}
+
+/// One step of `work` over `seq` alone, then the commit of its one token.
+fn step_alone(
+    driver: &mut Driver<Serving>,
+    seq: SeqId,
+    work: RowWork<'_>,
+    sampler: &mut Sampler,
+) -> super::RowResult {
+    let mut rows = [StepRow { seq, work, sampler }];
+    driver.step(&mut rows).expect("the step runs").remove(0)
+}
+
+/// SC-004: one `step` call with a one-token row and a prompt row runs two entries, the narrow one first, and
+/// each row's result equals the rows stepped alone on one device. Mutation: run the mixed step as one group
+/// (`same_device` answers true); the one-token row rides the wide entry, device 1 never runs and the row goes
+/// red.
+#[test]
+fn a_mixed_step_runs_the_narrow_entry_first_and_each_row_as_if_alone() {
+    let handle = by_token_handle();
+    let (prompt_a, prompt_b) = (long_prompt(12), long_prompt(8));
+    let layout = paged_two();
+    // A finishes its prompt and holds its first token; then A decodes one token while B feeds its prompt:
+    // together in one step, or one step each. Returns A's first token and the two rows' results.
+    let drive = |driver: &mut Driver<Serving>, together: bool| {
+        let (a, _) = open_seq(driver, &prompt_a, 4);
+        let (b, _) = open_seq(driver, &prompt_b, 4);
+        let (mut sampler_a, mut sampler_b) = (Sampler::greedy(), Sampler::greedy());
+        let mut first = Vec::new();
+        while first.is_empty() {
+            let upto = prompt_a.len();
+            first = step_alone(driver, a, RowWork::Prefill { upto }, &mut sampler_a).tokens;
+        }
+        driver.commit(a, 1, &mut sampler_a).expect("commit");
+        let decode = RowWork::Decode { ahead: &[] };
+        let piece = RowWork::Prefill {
+            upto: prompt_b.len(),
+        };
+        let results = if together {
+            let mut rows = [
+                StepRow {
+                    seq: a,
+                    work: decode,
+                    sampler: &mut sampler_a,
+                },
+                StepRow {
+                    seq: b,
+                    work: piece,
+                    sampler: &mut sampler_b,
+                },
+            ];
+            driver.step(&mut rows).expect("the mixed step runs")
+        } else {
+            vec![
+                step_alone(driver, a, decode, &mut sampler_a),
+                step_alone(driver, b, piece, &mut sampler_b),
+            ]
+        };
+        let rows: Vec<(usize, Vec<u32>)> = results
+            .into_iter()
+            .map(|result| (result.consumed, result.tokens))
+            .collect();
+        (first, rows)
+    };
+    let mut reference = whole(&handle).prepare(&shapes_of(layout)).unwrap();
+    let want = drive(&mut reference, false);
+
+    let (driver, world) = split_driver(&handle, false).expect("the split opens");
+    let mut driver = driver
+        .prepare(&shapes_of(layout))
+        .expect("the paged split prepares");
+    let got = drive(&mut driver, true);
+    assert_eq!(
+        got, want,
+        "each row's result against the rows stepped alone"
+    );
+    // The mixed step ran last, as two entries: the narrow device's (A's decode), then the wide one's (B's
+    // prompt piece), each after the handoff its sequence needed.
+    let order = world.order.borrow();
+    let tail = &order[order.len() - 2..];
+    assert_eq!(tail, [1, 0], "the narrow device runs first: {order:?}");
+}
+
+/// SC-005: a prefix-cache hit on blocks written on the wide device, by a sequence that then decodes on the
+/// narrow device, hands off exactly those blocks (the two reused and the one the sequence wrote itself), and
+/// the tokens equal the one device's. Mutation: key validity per sequence (a block counts as written only for
+/// the sequence that wrote it); the reusing sequence reads its two reused blocks empty, the tokens differ and
+/// the row goes red.
+#[test]
+fn a_prefix_hit_on_blocks_the_wide_device_wrote_hands_off_those_blocks() {
+    let handle = by_token_handle();
+    let prompt = long_prompt(40);
+    let layout = AdmittedKvLayout::Paged(PoolShape {
+        blocks: nz(8),
+        max_seqs: nz(2),
+    });
+    let drive = |driver: &mut Driver<Serving>| -> (Vec<u32>, Vec<u32>) {
+        // The first sequence prefills the prompt and ends: its filled blocks enter the prefix cache.
+        let mut sampler = Sampler::greedy();
+        let (first, reused) = open_seq(driver, &prompt, 4);
+        assert_eq!(reused, 0);
+        let mut token = Vec::new();
+        while token.is_empty() {
+            let upto = prompt.len();
+            token = step_alone(driver, first, RowWork::Prefill { upto }, &mut sampler).tokens;
+        }
+        driver.commit(first, 1, &mut sampler).expect("commit");
+        driver.release(first, Release::Finished).expect("release");
+        // The second runs the same prompt: two blocks come from the cache.
+        let mut sampler = Sampler::greedy();
+        let (second, reused) = open_seq(driver, &prompt, 4);
+        assert_eq!(reused, 32, "two full blocks of the prompt are cached");
+        let mut tokens = Vec::new();
+        let mut work = RowWork::Prefill { upto: prompt.len() };
+        while tokens.len() < 3 {
+            let result = step_alone(driver, second, work, &mut sampler);
+            if let Some(&token) = result.tokens.first() {
+                driver.commit(second, 1, &mut sampler).expect("commit");
+                tokens.push(token);
+                work = RowWork::Decode { ahead: &[] };
+            }
+        }
+        let slot = driver.state.seqs[&second].slot;
+        let super::sequences::KvStore::Paged { cache, .. } = &driver.state.kv else {
+            panic!("the layout is paged")
+        };
+        (tokens, cache.blocks(slot)[..3].to_vec())
+    };
+    let mut reference = whole(&handle).prepare(&shapes_of(layout)).unwrap();
+    let (want, _) = drive(&mut reference);
+
+    let (driver, world) = split_driver(&handle, false).expect("the split opens");
+    let mut driver = driver
+        .prepare(&shapes_of(layout))
+        .expect("the paged split prepares");
+    let (got, blocks) = drive(&mut driver);
+    assert_eq!(
+        got, want,
+        "the reusing sequence's tokens against the one device's"
+    );
+    // The two reused blocks whole, and the eight positions of the third the prompt filled.
+    let block = super::block_table::BLOCK_SIZE;
+    let slots = (0..2 * block + 8)
+        .map(|at| blocks[at / block] as usize * block + at % block)
+        .collect();
+    kv_alike(&world, &Kept::Slots(slots)).expect("the narrow device holds the prompt's blocks");
+    // The first sequence decoded nothing on the narrow device. The second's first decode step reads its two
+    // reused blocks and the one it wrote.
+    let stats = driver.handoff_stats();
+    assert_eq!((stats.runs, stats.blocks), (1, 3), "{stats:?}");
+}
+
+/// What of a KV cache two devices must hold alike.
+enum Kept {
+    /// The first `n` positions of the contiguous cache `[1, heads, stored capacity, head dim]`.
+    Positions(usize),
+    /// These slots of the paged pool `[pool slots, heads, head dim]`.
+    Slots(Vec<usize>),
+}
+
+/// Whether the second device's K and V caches hold what the first's do, over `kept`: the bytes themselves,
+/// where a token reads a pick through attention that a long context averages away.
+fn kv_alike(world: &World, kept: &Kept) -> Result<(), String> {
+    kv_equal((world, 0), (world, 1), kept)
+}
+
+/// The K and V caches (the largest carried states) `device` of `world` holds, in creation order.
+fn caches_of((world, device): (&World, usize)) -> Vec<Buf> {
+    let states = world.states.borrow();
+    let all: Vec<(usize, Buf)> = states
+        .iter()
+        .filter_map(|(d, state)| Some((*d, state.upgrade()?)))
+        .collect();
+    let largest = all.iter().map(|(_, buffer)| buffer.data().len()).max();
+    all.into_iter()
+        .filter(|(d, buffer)| *d == device && Some(buffer.data().len()) == largest)
+        .map(|(_, buffer)| buffer)
+        .collect()
+}
+
+/// Whether the K and V caches of device `b` hold the bytes device `a` holds over `kept`, and are not empty
+/// there.
+fn kv_equal(a: (&World, usize), b: (&World, usize), kept: &Kept) -> Result<(), String> {
+    let (first, second) = (caches_of(a), caches_of(b));
+    if first.is_empty() || first.len() != second.len() {
+        return Err(format!(
+            "the devices hold {} and {} caches",
+            first.len(),
+            second.len()
+        ));
+    }
+    let largest = first[0].data().len();
+    let element = poot_models::model::KvDtype::DEFAULT.dtype().byte_size();
+    let row = HEAD_DIM * element;
+    for (cache, (a, b)) in first.iter().zip(&second).enumerate() {
+        let (a, b) = (a.data(), b.data());
+        if a.len() != b.len() {
+            return Err(format!(
+                "cache {cache} has {} and {} bytes",
+                a.len(),
+                b.len()
+            ));
+        }
+        let spans: Vec<std::ops::Range<usize>> = match kept {
+            Kept::Positions(n) => {
+                let stored = largest / (HEADS * row);
+                (0..HEADS)
+                    .map(|head| (head * stored * row)..(head * stored * row + n * row))
+                    .collect()
+            }
+            Kept::Slots(slots) => slots
+                .iter()
+                .map(|slot| (slot * HEADS * row)..((slot + 1) * HEADS * row))
+                .collect(),
+        };
+        for span in spans {
+            if a[span.clone()] != b[span.clone()] {
+                return Err(format!("cache {cache} differs over bytes {span:?}"));
+            }
+            if a[span.clone()].iter().all(|&byte| byte == 0) {
+                return Err(format!("cache {cache} is empty over bytes {span:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An XDNA2 part that compiles steps of `widths` only; its planner lowers no contraction, so no model
+/// with a matmul compiles for it.
+fn xdna_declaring(widths: &[usize]) -> Target {
+    Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: AieCaps {
+            target: AieTargetId::Xdna2,
+            tile_local_bytes: Queried::Known(64512),
+            host_bindings: Queried::Known(16),
+            instruction_bytes: Queried::Known(1 << 20),
+            memory_budget_bytes: Queried::Known(1 << 30),
+            region: poot_target::aie::RegionLimits {
+                compute_tiles: Queried::Known(32),
+                tile_input_channels: Queried::Known(2),
+                tile_output_channels: Queried::Known(2),
+                host_input_streams: Queried::Known(16),
+                host_output_streams: Queried::Known(16),
+                shim_transfer_loops: Queried::Known(4),
+                shim_four_loop_repeats: Queried::Known(64),
+                shim_loop_elements: Queried::Known(1023),
+                shim_stride_elements: Queried::Known(1 << 20),
+                core_work_per_run: Queried::Known(12_000_000),
+            },
+            step_widths: StepWidths::new(widths.iter().copied()).unwrap(),
+            matrix_units: AieTargetId::Xdna2.matrix_units(),
+        },
+    })
+}
+
+/// A coordinator whose wide device declares the target `wide`, over a narrow device of the interpreter's own.
+fn coordinator_with_wide(world: &Rc<World>, wide: Target) -> Coordinator {
+    let declared = Interp {
+        declared: Some(wide),
+        ..interp(world, 0)
+    };
+    Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), declared),
+        CoordinatorDevice::new(DeviceId(1), other_interp(world, 1, false)),
+    ])
+    .expect("the two devices form a coordinator")
+}
+
+/// SC-006: the chunk planner feeds the wide device only the step widths its target declares. A device that
+/// declares {1, 4, 8}, under a chunk of 4 and a split at 2, is fed width 4: a 7-token prompt is a piece of
+/// four and a tail of three padded to four, where the driver's own pieces are 4, 2 and 1.
+///
+/// Mutation: plan from the driver's own piece sizes (ignore `wide` in `ChunkPolicy::plan`): the pieces are
+/// 4, 2, 1, the wide entry of width 2 would be requested and the row goes red.
+#[test]
+fn a_wide_device_is_fed_the_widths_its_target_declares() {
+    let handle = by_token_handle();
+    let targets = TargetSet::new(vec![
+        (
+            DeviceId(0),
+            xdna_declaring(&[1, 4, 8]),
+            poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host),
+        ),
+        (
+            DeviceId(1),
+            target(),
+            poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host),
+        ),
+    ])
+    .unwrap();
+    let placed = Placed::resolve(targets, split()).expect("the split resolves");
+    let own = Driver::check_options(&handle, &split_options()).expect("the options are honored");
+    assert_eq!(
+        own.plan(7)
+            .iter()
+            .map(|piece| format!("{piece:?}"))
+            .collect::<Vec<_>>(),
+        ["Prefill(4)", "Prefill(2)", "Prefill(1)"],
+        "the driver's own pieces"
+    );
+    let fed = Driver::split_chunks(&handle, &split_options(), &placed, own)
+        .expect("the wide device declares a width the driver can feed");
+    let planned: Vec<usize> = fed
+        .plan(7)
+        .iter()
+        .map(|piece| match piece {
+            super::chunks::Piece::Prefill(fed) => fed.get(),
+            super::chunks::Piece::Decode => 1,
+        })
+        .collect();
+    assert_eq!(planned, [4, 3], "a piece of four and the tail of three");
+    assert_eq!(
+        fed.entry_width(3),
+        4,
+        "the tail runs padded to the declared width"
+    );
+    assert_eq!(
+        fed.entry_width(1),
+        1,
+        "a step below the split keeps its own width"
+    );
+}
+
+/// SC-007: a wide entry the wide device refuses is the typed refusal at prepare, and nothing runs on the
+/// narrow device in its place. The wide device here has a grid of one workgroup, which the model's matmul at
+/// the wide width does not fit.
+///
+/// Mutation: fall back to the narrow device (`Placed::partition` picks the narrow device whatever the width):
+/// the wide entry compiles for the narrow device, `prepare` succeeds and the row goes red.
+#[test]
+fn a_wide_entry_the_wide_device_refuses_is_refused_and_not_run_on_the_narrow_one() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let wide = Target::Gpu {
+        backend: Backend::Nvptx,
+        caps: DeviceCaps {
+            memory_budget_bytes: Some(1 << 30),
+            max_grid: [1, 1, 1],
+            ..DeviceCaps::ptx_default()
+        },
+    };
+    let driver = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator_with_wide(&world, wide)),
+        split_options(),
+        split(),
+    )
+    .expect("the split opens");
+    let refused = driver
+        .prepare(&serving())
+        .expect_err("the wide entry is refused at prepare");
+    assert!(
+        matches!(
+            &refused.error,
+            DriverError::Unsupported(Unsupported::Plan(refusal))
+                if matches!(refusal.missing, Capability::DispatchGridLimit { .. })
+        ),
+        "a typed refusal of the wide device's planner, got {}",
+        refused.error
+    );
+    assert_eq!(
+        refused.driver.prepared_entries(),
+        0,
+        "no entry of the narrow device was prepared in its place"
+    );
+    assert_eq!(World::tally(&world.replays, 2), [0, 0], "nothing ran");
+}
+
+/// A width split composes with a prompt-lookup draft and refuses what loads a second executable or has no
+/// layer of its own on the two devices: a draft model, the MTP layer, an adapter and an encode step.
+#[test]
+fn a_width_split_refuses_the_features_that_need_a_second_executable() {
+    let handle = by_token_handle();
+    let refused = |draft: DraftPolicy| {
+        let world = Rc::new(World::default());
+        let mut opts = split_options();
+        opts.draft = draft;
+        Driver::placed(
+            Arc::clone(&handle),
+            Box::new(coordinator_of_two_types(&world, false)),
+            opts,
+            split(),
+        )
+        .expect_err("the draft policy is refused")
+    };
+    for (draft, first) in [
+        (
+            DraftPolicy::DraftModel {
+                handle: Arc::clone(&handle),
+                k: nz(2),
+            },
+            Feature::DraftModel,
+        ),
+        (DraftPolicy::Mtp { k: nz(2) }, Feature::Mtp),
+    ] {
+        assert!(
+            matches!(
+                refused(draft),
+                DriverError::Unsupported(Unsupported::Incompatible(Incompatible {
+                    first: got,
+                    second: Feature::StepWidthPlacement,
+                    ..
+                })) if got == first
+            ),
+            "{first}"
+        );
+    }
+    let adapters = witness_split_adapters();
+    assert!(
+        matches!(
+            adapters,
+            DriverError::Unsupported(Unsupported::Incompatible(Incompatible {
+                first: Feature::Adapters,
+                second: Feature::StepWidthPlacement,
+                ..
+            }))
+        ),
+        "{adapters}"
+    );
+    let encode = witness_split_encode();
+    assert!(
+        matches!(
+            encode,
+            DriverError::Unsupported(Unsupported::Incompatible(Incompatible {
+                first: Feature::Encode,
+                second: Feature::StepWidthPlacement,
+                ..
+            }))
+        ),
+        "{encode}"
+    );
+}
+
+/// A width split loads one executable whose homes are planned once, so a request under an adapter generation
+/// is refused at `prepare`.
+pub(in crate::driver) fn witness_split_adapters() -> DriverError {
+    let (driver, _) = split_driver(&by_token_handle(), false).expect("the split opens");
+    driver
+        .prepare(&ServingShapes {
+            adapters: &[GenerationId::unissued(1)],
+            ..serving()
+        })
+        .expect_err("an adapter generation under a split is refused")
+        .error
+}
+
+/// A width split serves no encode step beside its one executable.
+pub(in crate::driver) fn witness_split_encode() -> DriverError {
+    let (mut driver, _) = split_driver(&by_token_handle(), false).expect("the split opens");
+    driver
+        .prepare_encode(&EncodeShapes {
+            rows: nz(1),
+            max_len: nz(2),
+        })
+        .expect_err("an encode step under a split is refused")
+}
+
+/// A split names two distinct ranks of the executor's devices; a rank the executor lacks, or one named twice,
+/// is a typed refusal before any weight loads.
+#[test]
+fn a_split_over_ranks_the_executor_lacks_is_a_typed_refusal() {
+    let handle = by_token_handle();
+    for (wide, narrow) in [(0, 0), (0, 2), (2, 1)] {
+        let world = Rc::new(World::default());
+        let error = Driver::placed(
+            Arc::clone(&handle),
+            Box::new(coordinator_of_two_types(&world, false)),
+            split_options(),
+            Placement::ByStepWidth {
+                wide_from: nz(2),
+                wide,
+                narrow,
+            },
+        )
+        .expect_err("the ranks are refused");
+        assert!(
+            matches!(
+                error,
+                DriverError::InvalidOptions(InvalidOptions::StepWidthRanks { devices: 2, .. })
+            ),
+            "({wide}, {narrow}): {error}"
+        );
+    }
+}
+
+/// `driver` as a wide device declaring `widths` makes it: the policy `Driver::placed` builds from such a
+/// target ([`ChunkPolicy::split`]), which the fixture's GPU targets, declaring none, cannot give it. Every
+/// step after it, the padding, the entries and the cache, is the production path.
+fn declaring_widths(mut driver: Driver, from: usize, widths: &[usize]) -> Driver {
+    let max_tokens = driver.settings.options.trace.max_tokens;
+    driver.settings.chunks = driver
+        .settings
+        .chunks
+        .clone()
+        .split(
+            nz(from),
+            Some(StepWidths::new(widths.iter().copied()).unwrap()),
+            true,
+            max_tokens,
+        )
+        .expect("the widths are feedable");
+    driver
+}
+
+/// F1 of the POOT-1277 review: a tail padded up to a declared width leaves the cache a one-device run leaves,
+/// on each layout. A paged step writes no slot for a pad token, so it pads; a contiguous cache writes a
+/// step's window from the row's first position, so the tail there runs as the narrow device's own pieces,
+/// the pieces the chunk planner already emits for a model whose state cannot pad. The device that ran the
+/// last piece holds every position, and its cache bytes are compared (the fixture's picks are not
+/// chunk-invariant, so tokens would flip by numerics alone). Every prompt length is run on both layouts
+/// before the row judges, so a failure names each case that differs.
+///
+/// Mutation: let a contiguous layout pad (`ChunkPolicy::for_layout` keeps `layout_pads`); the tail's real
+/// K and V land late and every contiguous case goes red, while the paged cases stay green.
+#[test]
+fn a_tail_leaves_the_cache_a_one_device_run_leaves_on_each_layout() {
+    let handle = by_token_handle();
+    let mut wrong = Vec::new();
+    for (name, layout) in [
+        ("contiguous", AdmittedKvLayout::Contiguous),
+        ("paged", paged_two()),
+    ] {
+        for len in [6usize, 7, 10, 11] {
+            let prompt = long_prompt(len);
+            let (reference, reference_world) = whole_in(&handle);
+            let mut reference = reference.serve(layout);
+            run(&mut reference, prompt.clone(), 1);
+
+            let (driver, world) = split_driver(&handle, false).expect("the split opens");
+            let mut driver = declaring_widths(driver, 2, &[4]).serve(layout);
+            run(&mut driver, prompt, 1);
+            let last = *world.order.borrow().last().expect("the split ran");
+            let kept = match layout {
+                AdmittedKvLayout::Contiguous => Kept::Positions(len),
+                // The first sequence's blocks are the pool's first, in order.
+                AdmittedKvLayout::Paged(_) => Kept::Slots((0..len).collect()),
+            };
+            if let Err(why) = kv_equal((&reference_world, 0), (&world, last), &kept) {
+                wrong.push(format!("{name}, {len} tokens: {why}"));
+            }
+            // Contiguous: the tail's one-token pieces ran on the narrow device (1). Paged: the padded tail
+            // ran on the wide one (0).
+            let wanted = usize::from(matches!(layout, AdmittedKvLayout::Contiguous));
+            if last != wanted {
+                wrong.push(format!(
+                    "{name}, {len} tokens: the last piece ran on device {last}, not {wanted}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// F2: a split from one token over a wide device that declares widths sends every decode step to it, padded
+/// to a declared width, which a contiguous cache does not take: refused at `prepare`, typed. (A model whose
+/// state cannot pad is refused at open: `chunks::tests`.)
+#[test]
+fn a_split_from_one_token_is_refused_where_the_layout_cannot_pad() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let driver = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator_of_two_types(&world, false)),
+        split_options(),
+        Placement::ByStepWidth {
+            wide_from: nz(1),
+            wide: 0,
+            narrow: 1,
+        },
+    )
+    .expect("the split opens");
+    let refused = declaring_widths(driver, 1, &[4])
+        .prepare(&serving())
+        .expect_err("a contiguous layout takes no padded decode step");
+    assert!(
+        matches!(
+            refused.error,
+            DriverError::InvalidOptions(InvalidOptions::WideFromOneNeedsPadding)
+        ),
+        "{}",
+        refused.error
+    );
+}
+
+/// F3: a wide device that declares widths counts rows times tokens, so a row bucket above one is refused at
+/// `prepare`, typed, before an entry compiles. Mutation: leave the rows unchecked (`check_split_shapes`
+/// returns after the policy check); the second bucket prepares and the row goes red.
+#[test]
+fn a_wide_device_declaring_widths_is_prepared_for_one_row_only() {
+    let handle = by_token_handle();
+    let (driver, _) = split_driver(&handle, false).expect("the split opens");
+    let refused = declaring_widths(driver, 2, &[4])
+        .prepare(&shapes_of(paged_two()))
+        .expect_err("two rows over a declared width are refused");
+    assert!(
+        matches!(
+            refused.error,
+            DriverError::InvalidOptions(InvalidOptions::WideDeviceOneRow { rows: 2 })
+        ),
+        "{}",
+        refused.error
+    );
+    assert_eq!(refused.driver.prepared_entries(), 0, "nothing compiled");
+}
+
+/// F4: when the second direction's handoff entry fails to load, the first direction's retention is dropped
+/// with the executable: a retry would otherwise count it twice. Here the wide device loads the two kernels of
+/// the first direction's stage and refuses the second direction's.
+/// Mutation: keep the holds (`prepare_handoffs` does not drop them); the driver retains bytes and the row
+/// goes red.
+#[test]
+fn a_handoff_entry_that_fails_to_load_leaves_nothing_retained() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let wide = Interp {
+        loads_before_refusing: Some(2),
+        ..interp(&world, 0)
+    };
+    let coordinator = Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), wide),
+        CoordinatorDevice::new(DeviceId(1), other_interp(&world, 1, false)),
+    ])
+    .unwrap();
+    let driver = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator),
+        split_options(),
+        split(),
+    )
+    .expect("the split opens");
+    let refused = driver
+        .prepare(&serving())
+        .expect_err("the wide device refuses the second handoff entry");
+    assert!(
+        matches!(refused.error, DriverError::Device(_)),
+        "{}",
+        refused.error
+    );
+    assert_eq!(refused.driver.retained_bytes(), 0, "no retention is left");
+    assert_eq!(refused.driver.prepared_entries(), 0);
+}
+
+/// F5: the homes of a split are planned for one KV layout. A `prepare` that was refused leaves them loaded,
+/// and a second over another layout is refused with the layout error every driver gives, not run over homes
+/// of the wrong shape. Mutation: drop the layout comparison in `base_exe`; the second `prepare` goes on over
+/// the old homes and the row goes red.
+#[test]
+fn a_second_prepare_over_another_layout_is_refused_after_a_refused_one() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let wide = Target::Gpu {
+        backend: Backend::Nvptx,
+        caps: DeviceCaps {
+            memory_budget_bytes: Some(1 << 30),
+            max_grid: [1, 1, 1],
+            ..DeviceCaps::ptx_default()
+        },
+    };
+    let driver = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator_with_wide(&world, wide)),
+        split_options(),
+        split(),
+    )
+    .expect("the split opens");
+    let first = driver
+        .prepare(&serving())
+        .expect_err("the wide entry is refused");
+    let second = first
+        .driver
+        .prepare(&paged_serving())
+        .expect_err("the homes were planned for the contiguous layout");
+    assert!(
+        matches!(
+            second.error,
+            DriverError::InvalidOptions(InvalidOptions::LayoutChanged)
+        ),
+        "{}",
+        second.error
+    );
+}
+
+/// F6: a sequence opened in a slot a finished sequence used finds its row current on both devices, so the
+/// wide step that starts it runs no handoff, though the earlier sequence's last step wrote the row on the
+/// narrow device. Mutation: admit without `reset_row` (`admitted_to_homes`); the row is stale on the wide
+/// device, a handoff runs and the row goes red.
+#[test]
+fn a_sequence_opened_in_a_used_slot_runs_no_handoff_for_the_old_rows() {
+    let handle = by_token_handle();
+    let layout = paged_two();
+    let (driver, _) = split_driver(&handle, false).expect("the split opens");
+    let mut driver = driver
+        .prepare(&shapes_of(layout))
+        .expect("the paged split prepares");
+    let prompt = long_prompt(12);
+    let mut sampler = Sampler::greedy();
+    let (first, _) = open_seq(&mut driver, &prompt, 4);
+    let mut work = RowWork::Prefill { upto: prompt.len() };
+    for _ in 0..2 {
+        // A prompt that ends, then one decode step, on the narrow device.
+        let mut result = step_alone(&mut driver, first, work, &mut sampler);
+        while result.tokens.is_empty() {
+            result = step_alone(&mut driver, first, work, &mut sampler);
+        }
+        driver.commit(first, 1, &mut sampler).expect("commit");
+        work = RowWork::Decode { ahead: &[] };
+    }
+    let used = driver.state.seqs[&first].slot;
+    driver.release(first, Release::Finished).expect("release");
+    assert!(
+        driver.handoff_stats().runs > 0,
+        "the narrow step handed off"
+    );
+
+    let (second, _) = open_seq(&mut driver, &prompt, 4);
+    assert_eq!(driver.state.seqs[&second].slot, used, "the slot is reused");
+    let before = driver.handoff_stats().runs;
+    let mut sampler = Sampler::greedy();
+    step_alone(
+        &mut driver,
+        second,
+        RowWork::Prefill { upto: prompt.len() },
+        &mut sampler,
+    );
+    assert_eq!(
+        driver.handoff_stats().runs,
+        before,
+        "the wide device starts a fresh sequence from rows both devices hold"
+    );
 }

@@ -151,7 +151,7 @@ fn run(
     let staged = poot_graph_plan::test_support::compile_single(graph, target, &exact_options())
         .expect("the prefill compiles");
     let exe = engine
-        .load_weights(Arc::clone(&fixture.store), Arc::clone(&fixture.map))
+        .load_weights(Arc::clone(&fixture.store), Arc::clone(&fixture.map), None)
         .expect("weights load");
     let entry = engine.add_entry(exe, &staged).expect("the entry loads");
     let mark = engine.stats().timing.mark();

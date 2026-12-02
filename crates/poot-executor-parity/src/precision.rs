@@ -9,6 +9,7 @@
 use poot_graph_ir::{
     Atom, AttentionAttrs, Builder, MatmulPrecision, OpKind, OperandPrecision, TensorType,
 };
+use poot_graph_plan::CompileError;
 use poot_tensor::{DType, HostTensor};
 
 use crate::error::CallContext;
@@ -173,6 +174,7 @@ fn run_against_declared(
             &policy.declaring_target(target),
             policy.precision,
         )
+        .map_err(CompileError::from)
     } else {
         poot_graph_plan::with_operand_precision(
             &fixture.graph,
@@ -183,6 +185,7 @@ fn run_against_declared(
                 .as_ref(),
         )
     }
+    .map_err(poot_graph_plan::staged::StagedCompileError::Compile)
     .at(|| format!("{}: declare the precision", fixture.name))?;
     let mut oracle = oracle_for(&declared, &fixture.store);
     crate::run_parity_under(exec, target, fixture, policy, &mut oracle)

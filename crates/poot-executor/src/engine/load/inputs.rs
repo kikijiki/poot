@@ -7,16 +7,87 @@ use crate::engine::alloc::{allocate, allocate_native};
 use crate::engine::device_error;
 use crate::engine::load::stage::{elems_of, storage_of};
 use crate::engine::load::{EntryBuild, EntryLoader, EntryPart};
-use crate::engine::program::{Held, HostedSlot, ImportBuffer, Loc, StateBuffer, resolve};
-use crate::engine::residency::ConstUpload;
+use crate::engine::program::{Held, HostedSlot, ImportBuffer, Loaded, Loc, StateBuffer, resolve};
+use crate::engine::residency::{ConstUpload, NewUploads, WeightResidency};
 use crate::error::{
     BindError, DeviceLoadError, ExecError, PlanInvalid, StateSchema, UnsupportedProgram,
 };
-use poot_graph_ir::{Slot, StateRole, Storage, TensorType, ValueTable};
+use poot_graph_ir::{Graph, Slot, StateRole, Storage, TensorType, ValueId, ValueTable};
 use poot_graph_plan::staged::StageId;
 use poot_graph_plan::{HOSTED_ROWS, Program};
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
+use std::collections::{HashMap, HashSet};
+
+/// Where each const of `g` that is one chunk of a stacked group lies in the group.
+fn const_chunks(g: &Graph) -> Result<HashMap<ValueId, binder::Chunk>, DeviceLoadError> {
+    binder::chunks(g.inputs().iter().filter_map(|&id| {
+        let meta = g.meta(id);
+        (meta.storage == Storage::Const)
+            .then(|| Some((id, meta.weight()?, meta.aval.shape.as_slice())))
+            .flatten()
+    }))
+}
+
+/// The bytes a load would newly allocate of what executables and entries share, on one device.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SharedBytes {
+    /// Weight uploads no executable of the engine holds yet.
+    pub(crate) weights: u64,
+    /// Carried states the executable does not hold yet: none where its homes are allocated.
+    pub(crate) state: u64,
+}
+
+/// [`SharedBytes`] of loading `part` into `loaded`, each upload and state counted once: what the walk
+/// of [`EntryLoader::stage_inputs`] would allocate for the part's consts and states.
+pub(in crate::engine) fn new_shared_bytes<D: Device>(
+    loaded: &Loaded<D>,
+    residency: &WeightResidency<D>,
+    part: &EntryPart<'_>,
+) -> Result<SharedBytes, ExecError> {
+    let mut uploads = NewUploads::default();
+    let mut states = HashSet::new();
+    let mut state_bytes = 0u64;
+    for &(_, program) in &part.stages {
+        let g = program.graph();
+        let chunks = const_chunks(g)?;
+        for &id in g.inputs() {
+            let meta = g.meta(id);
+            let storage = storage_of(program, id);
+            let named = || {
+                meta.name()
+                    .ok_or(DeviceLoadError::UnnamedConst { value: id })
+            };
+            match meta.storage {
+                Storage::Const => {
+                    let name = named()?;
+                    let request = ConstUpload {
+                        value: id,
+                        name: &name,
+                        meta,
+                        chunk: chunks.get(&id),
+                        storage,
+                    };
+                    residency.count_new(&loaded.binder, request, &mut uploads)?;
+                }
+                Storage::State => {
+                    let name = named()?.into_owned();
+                    let held = loaded.state.iter().any(|state| state.name == name);
+                    if !held && states.insert(name) {
+                        let elems = elems_of(program, id)?.max(1) as u64;
+                        let width = storage.element().byte_width() as u64;
+                        state_bytes = state_bytes.saturating_add(elems.saturating_mul(width));
+                    }
+                }
+                Storage::Computed(_) | Storage::Slot(_) | Storage::Device => {}
+            }
+        }
+    }
+    Ok(SharedBytes {
+        weights: uploads.bytes,
+        state: state_bytes,
+    })
+}
 
 impl<D: Device> EntryLoader<'_, D> {
     /// Place every input of `program`'s graph in the entry's buffers, allocating or sharing what the
@@ -51,12 +122,7 @@ impl<D: Device> EntryLoader<'_, D> {
             }};
         }
 
-        let chunks = binder::chunks(g.inputs().iter().filter_map(|&id| {
-            let meta = g.meta(id);
-            (meta.storage == Storage::Const)
-                .then(|| Some((id, meta.weight()?, meta.aval.shape.as_slice())))
-                .flatten()
-        }))?;
+        let chunks = const_chunks(g)?;
         for &id in g.inputs() {
             let meta = g.meta(id);
             let storage = storage_of(program, id);
@@ -325,6 +391,7 @@ impl<D: Device> EntryLoader<'_, D> {
             bytes,
             elems,
             buffer,
+            shared: false,
         });
         Ok((state.len() - 1, elems))
     }

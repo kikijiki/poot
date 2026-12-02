@@ -460,6 +460,7 @@ impl TeacherForced {
             .load_weights(
                 Arc::clone(handle.shared_store()),
                 Arc::new(model.weights().clone()),
+                None,
             )
             .expect("load the weights");
         let entry = exec.add_entry(exe, &program).expect("add the entry");

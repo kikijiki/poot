@@ -878,7 +878,7 @@ pub fn run_once_classed_under(
     let mut weights = ConstWeights::new(&store);
     let g = weights.graph(g);
     let exe = exec
-        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()))
+        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()), None)
         .at(call("load_weights"))?;
     let staged = poot_graph_plan::test_support::compile_single(
         &g,
@@ -980,7 +980,11 @@ pub fn run_parity_under(
 ) -> Result<(), ParityError> {
     let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
-        .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
+        .load_weights(
+            Arc::new(fixture.store.clone()),
+            fixture_weights(fixture),
+            None,
+        )
         .at(call("load_weights"))?;
     let program = staged_under(exec, fixture, target, policy);
     let class = program.numerics_class();
@@ -1047,7 +1051,11 @@ pub fn run_outputs_under(
     let policy = policy.into();
     let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
-        .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
+        .load_weights(
+            Arc::new(fixture.store.clone()),
+            fixture_weights(fixture),
+            None,
+        )
         .at(call("load_weights"))?;
     let entry = exec
         .add_entry(exe, &staged_under(exec, fixture, target, policy))
@@ -1097,7 +1105,11 @@ pub fn run_device_times(
 ) -> Result<Vec<std::time::Duration>, ParityError> {
     let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
-        .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
+        .load_weights(
+            Arc::new(fixture.store.clone()),
+            fixture_weights(fixture),
+            None,
+        )
         .at(call("load_weights"))?;
     let entry = exec
         .add_entry(exe, &staged_on(exec, fixture, target))
@@ -1165,7 +1177,11 @@ pub fn run_capture_replay(
 ) -> Result<(), ParityError> {
     let call = |what: &'static str| move || format!("{}: {what}", fixture.name);
     let exe = exec
-        .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
+        .load_weights(
+            Arc::new(fixture.store.clone()),
+            fixture_weights(fixture),
+            None,
+        )
         .at(call("load_weights"))?;
     let program = staged_on(exec, fixture, target);
     let class = program.numerics_class();

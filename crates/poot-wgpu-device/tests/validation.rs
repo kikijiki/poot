@@ -237,7 +237,9 @@ fn wgpu_validation_ge_ieee_edges_match_cpu() {
     let (store, slot_binds) = split_consts_and_slots(&passing, &inputs);
     let (bound, map) = ConstWeights::bind(&passing, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let observed = f32_bytes(
@@ -280,7 +282,9 @@ fn wgpu_validation_ge_ieee_edges_match_cpu() {
     let (store, slot_binds) = split_consts_and_slots(&failing, &inputs);
     let (bound, map) = ConstWeights::bind(&failing, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let result = exec.step(exe, entry, &step_in, &mut NoSync);
@@ -324,7 +328,9 @@ fn wgpu_validation_view_source_is_materialized() {
     let (store, slot_binds) = split_consts_and_slots(&graph, &inputs);
     let (bound, map) = ConstWeights::bind(&graph, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let result = exec.step(exe, entry, &step_in, &mut NoSync);
@@ -466,7 +472,9 @@ fn wgpu_validation_prefill_rejects_a_failing_witness() {
     let (store, slot_binds) = split_consts_and_slots(&graph, &step);
     let (bound, map) = ConstWeights::bind(&graph, &store);
     let program = staged(&bound, target);
-    let exe1 = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe1 = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry1 = exec.add_entry(exe1, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let published = f32_bytes(
@@ -500,7 +508,9 @@ fn wgpu_validation_prefill_rejects_a_failing_witness() {
     )]);
     let (store, slot_binds) = split_consts_and_slots(&graph, &poisoned);
     let (_, map) = ConstWeights::bind(&graph, &store);
-    let exe2 = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe2 = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry2 = exec.add_entry(exe2, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let result = exec.step(exe2, entry2, &step_in, &mut NoSync);
@@ -545,7 +555,9 @@ fn wgpu_validation_plan_uses_prepared_graph_ids() {
     let (store, slot_binds) = split_consts_and_slots(&graph, &inputs);
     let (bound, map) = ConstWeights::bind(&graph, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let result = exec.step(exe, entry, &step_in, &mut NoSync);

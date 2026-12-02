@@ -90,7 +90,7 @@ fn tensor_partition_over(weights: Arc<WeightMap>, world: u32) -> Partition {
 /// `world` identical devices of `backend` that copy values to one another: the fake topology the
 /// lowering is measured on.
 fn gpus(backend: Backend, world: u32) -> TargetSet {
-    unconnected_gpus(backend, world).with_peer_copies()
+    unconnected_gpus(backend, world).with_peer_group(&ranks(world))
 }
 
 /// `world` identical devices of `backend` that state no peer copies.

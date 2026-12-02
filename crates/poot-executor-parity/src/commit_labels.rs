@@ -88,7 +88,7 @@ pub fn run_dispatch_labels_survive_the_stage_commit(
     let store = WeightStore::builder().build();
     let map = WeightMap::builder(&store).build();
     let exe = exec
-        .load_weights(Arc::new(store), Arc::new(map))
+        .load_weights(Arc::new(store), Arc::new(map), None)
         .at(call("load_weights"))?;
     let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;
     let x = [1.0f32, 2.0].map(f32::to_le_bytes).concat();

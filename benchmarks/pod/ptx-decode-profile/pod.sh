@@ -8,7 +8,7 @@ set -u
 OUT="${OUT:-/root/results}"; WORK="${WORK:-/root/work}"; BIN="${BIN:-/root/bin}"
 ISLS="${ISLS:-128,8192}"; OSL="${OSL:-64}"
 mkdir -p "$OUT/logs" "$WORK"
-export PATH="/root/.local/bin:/usr/local/cuda/bin:$PATH" POOT_KERNEL_CACHE_DIR="$WORK/poot-kernel-cache" HF_HUB_DISABLE_TELEMETRY=1 HF_XET_HIGH_PERFORMANCE=1
+export PATH="/root/.local/bin:/usr/local/cuda/bin:$PATH" POOT_KERNEL_CACHE_DIR="${POOT_KERNEL_CACHE_DIR:-$WORK/poot-kernel-cache}" HF_HUB_DISABLE_TELEMETRY=1 HF_XET_HIGH_PERFORMANCE=1
 START=$(date +%s)
 say() { printf '[%s +%ss] %s\n' "$(date +%T)" "$(( $(date +%s) - START ))" "$*" | tee -a "$OUT/progress.log"; }
 HF=$(command -v hf || command -v huggingface-cli)

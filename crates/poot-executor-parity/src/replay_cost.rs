@@ -62,7 +62,11 @@ pub fn run_replay_host_cost_is_reported(
 ) -> Result<ReplayTiming, ParityError> {
     let call = |what: &'static str| move || format!("replay cost of {}: {what}", fixture.name);
     let exe = exec
-        .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
+        .load_weights(
+            Arc::new(fixture.store.clone()),
+            fixture_weights(fixture),
+            None,
+        )
         .at(call("load_weights"))?;
     let program = staged_on(exec, fixture, target);
     let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;

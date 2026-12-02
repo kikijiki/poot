@@ -516,7 +516,7 @@ fn identity(
     let n = dims.iter().product();
     let (_, abi) = generated(n, dims);
     let recipe = single_tile_recipe(target, &abi);
-    AieIdentity::new(&[body.into()], &recipe, t)
+    AieIdentity::new(&[body.into()], &recipe, t).unwrap()
 }
 
 /// Same Body and the same element count under different dimensions, a different Peano or IRON build (version
@@ -715,7 +715,7 @@ impl Chain2 {
     fn identity(&self, dims: &[u64], t: &AieTools) -> AieIdentity {
         let (bodies, recipe) = self.build(dims);
         let programs: Vec<AieTileProgram<'_>> = bodies.iter().map(AieTileProgram::from).collect();
-        AieIdentity::new(&programs, &recipe, t)
+        AieIdentity::new(&programs, &recipe, t).unwrap()
     }
 }
 
@@ -1328,7 +1328,9 @@ exec '{}' "$@""#,
             linked.artifact.tile_local_bytes(),
         )
         .unwrap();
-        let key = AieIdentity::new(&[(&body).into()], &recipe, &tools).cache_key();
+        let key = AieIdentity::new(&[(&body).into()], &recipe, &tools)
+            .unwrap()
+            .cache_key();
         KernelCache::at(dir.join(cache), CodegenTarget::AieCore)
             .load_or_build(&key, LIMIT, || {
                 Ok::<_, AieCompileError>(encode_bundle(&artifact))

@@ -18,6 +18,7 @@ use crate::{
     WmmaShape, WorkgroupLocalDecl, accumulator_map,
 };
 
+pub mod dispatch;
 mod fragment_probe;
 pub use fragment_probe::{AccInit, FragmentProbe, Readout};
 mod subgroup_shuffle;

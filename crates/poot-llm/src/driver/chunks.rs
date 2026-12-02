@@ -7,8 +7,19 @@
 //! driver ever asks for are the full chunk plus the power-of-two multiples of the granule not above it:
 //! a finite, enumerable set ([`admitted_pieces`]). The chunk is also bounded by the caller's
 //! `max_tokens` independently of alignment: an aligned chunk above the limit is refused.
+//!
+//! Under a width split ([`Placement::ByStepWidth`](super::Placement)) the wide device is fed only the widths
+//! its target declares ([`poot_graph_plan::Target::step_widths`]): a device whose region artifacts have
+//! static shapes compiles one per width and refuses any other. A prompt then runs as the largest declared
+//! widths that fit, a tail the widths do not reach is padded up to the smallest of them, and what is left
+//! below the split runs as the narrow device's own pieces. A tail is padded only where both the model's
+//! state and the KV layout take padding: a recurrent state folds a pad token in, and a contiguous cache
+//! writes a left-padded row's real tokens late. Elsewhere the tail is not padded and runs as the narrow
+//! device's own pieces too. The driver names no width itself.
 
 use std::num::NonZeroUsize;
+
+use poot_target::StepWidths;
 
 use crate::driver::error::InvalidOptions;
 
@@ -21,11 +32,32 @@ pub(crate) enum Piece {
     Decode,
 }
 
+/// The widths a wide device is fed, and from how many tokens a step goes to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WideWidths {
+    /// The fewest tokens per row of a step the wide device runs.
+    from: NonZeroUsize,
+    /// The widths its target declares that the driver can feed it, ascending: at least `from`, within the
+    /// chunk and the trace limit, and a multiple of the granule.
+    widths: Vec<NonZeroUsize>,
+    /// Whether the model's state takes padding: attention masks it out, a recurrent state folds it in.
+    state_pads: bool,
+    /// Whether the KV layout takes padding. A paged step writes no slot for a pad token; a contiguous cache
+    /// writes the step's window consecutively from the row's first position, so a left-padded row would land
+    /// its real tokens late. Known when the layout is admitted ([`ChunkPolicy::for_layout`]).
+    layout_pads: bool,
+    /// The largest piece the narrow device runs: below `from`, within the chunk, a multiple of the granule;
+    /// `None` when the granule leaves none, so the narrow device runs single tokens only.
+    narrow_chunk: Option<NonZeroUsize>,
+}
+
 /// The validated chunking of a prompt: `chunk` is a multiple of `granule` and not above `max_tokens`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChunkPolicy {
     chunk: NonZeroUsize,
     granule: NonZeroUsize,
+    /// The width split's wide device, when the placement has one that declares step widths.
+    wide: Option<WideWidths>,
 }
 
 impl ChunkPolicy {
@@ -46,14 +78,153 @@ impl ChunkPolicy {
                 max_tokens: max_tokens.get(),
             });
         }
-        Ok(Self { chunk, granule })
+        Ok(Self {
+            chunk,
+            granule,
+            wide: None,
+        })
+    }
+
+    /// This policy under a width split that sends steps of at least `from` tokens to a device whose target
+    /// declares `declared` ([`poot_graph_plan::Target::step_widths`]): `None` declares no width, so that
+    /// device runs a step of any width and the pieces are the policy's own. With widths, `state_pads` says
+    /// whether the model's state takes a padded tail; whether the layout does is known later
+    /// ([`Self::for_layout`]), and the two together decide ([`Self::pads`]).
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidOptions::NoStepWidth`] when the device declares widths and none is one the driver can feed;
+    /// [`InvalidOptions::WideFromOneNeedsPadding`] ([`Self::check`]).
+    pub(crate) fn split(
+        self,
+        from: NonZeroUsize,
+        declared: Option<StepWidths>,
+        state_pads: bool,
+        max_tokens: NonZeroUsize,
+    ) -> Result<Self, InvalidOptions> {
+        let Some(declared) = declared else {
+            return Ok(self);
+        };
+        let granule = self.granule.get();
+        let widths: Vec<NonZeroUsize> = declared
+            .iter()
+            .filter(|&width| {
+                width >= from.get()
+                    && width <= self.chunk.get()
+                    && width <= max_tokens.get()
+                    && width.is_multiple_of(granule)
+            })
+            .filter_map(NonZeroUsize::new)
+            .collect();
+        if widths.is_empty() {
+            return Err(InvalidOptions::NoStepWidth {
+                wide_from: from.get(),
+                max_tokens: max_tokens.get(),
+            });
+        }
+        let narrow_chunk =
+            NonZeroUsize::new(self.chunk.get().min((from.get() - 1) / granule * granule));
+        let split = Self {
+            wide: Some(WideWidths {
+                from,
+                widths,
+                state_pads,
+                layout_pads: true,
+                narrow_chunk,
+            }),
+            ..self
+        };
+        split.check()?;
+        Ok(split)
+    }
+
+    /// This policy for the KV layout the driver admits: a contiguous cache takes no padded row, so a tail the
+    /// widths do not reach runs as the narrow device's own pieces, as for a model whose state cannot pad.
+    #[must_use]
+    pub(crate) fn for_layout(mut self, paged: bool) -> Self {
+        if let Some(wide) = &mut self.wide {
+            wide.layout_pads = paged;
+        }
+        self
+    }
+
+    /// Whether a tail the widths do not reach is padded up to the smallest of them.
+    fn pads(&self) -> bool {
+        self.wide
+            .as_ref()
+            .is_some_and(|wide| wide.state_pads && wide.layout_pads)
+    }
+
+    /// Whether the wide device declares widths, so it compiles no step of any other.
+    pub(crate) fn declares_widths(&self) -> bool {
+        self.wide.is_some()
+    }
+
+    /// A split at one token cannot leave a decode step to the narrow device: every step would reach the wide
+    /// device, padded to a declared width, which a state or layout that cannot pad does not take.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidOptions::WideFromOneNeedsPadding`].
+    pub(crate) fn check(&self) -> Result<(), InvalidOptions> {
+        match &self.wide {
+            Some(wide) if wide.from.get() <= 1 && !self.pads() => {
+                Err(InvalidOptions::WideFromOneNeedsPadding)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The width of the entry that runs a step whose widest row feeds `fed` tokens: the smallest width the
+    /// wide device declares that holds them, when the step goes to that device and padding is taken, else
+    /// `fed` itself. A padded row is left-padded to it.
+    pub(crate) fn entry_width(&self, fed: usize) -> usize {
+        match &self.wide {
+            Some(wide) if self.pads() && fed >= wide.from.get() => wide
+                .widths
+                .iter()
+                .map(|width| width.get())
+                .find(|&width| width >= fed)
+                .unwrap_or(fed),
+            _ => fed,
+        }
     }
 
     /// The pieces covering a prompt of `prompt_len` tokens, in execution order.
     pub(crate) fn plan(&self, prompt_len: usize) -> Vec<Piece> {
-        let chunk = self.chunk.get();
+        let Some(wide) = &self.wide else {
+            return self.decompose(prompt_len, self.chunk.get());
+        };
+        let mut pieces = Vec::new();
+        let mut remaining = prompt_len;
+        while let Some(width) = wide
+            .widths
+            .iter()
+            .rev()
+            .find(|width| width.get() <= remaining)
+        {
+            pieces.push(Piece::Prefill(*width));
+            remaining -= width.get();
+        }
+        if self.pads() && remaining >= wide.from.get() {
+            let granules = remaining / self.granule * self.granule.get();
+            if let Some(padded) = NonZeroUsize::new(granules) {
+                pieces.push(Piece::Prefill(padded));
+                remaining -= granules;
+            }
+        }
+        match wide.narrow_chunk {
+            Some(chunk) => pieces.extend(self.decompose(remaining, chunk.get())),
+            None => pieces.extend(std::iter::repeat_n(Piece::Decode, remaining)),
+        }
+        pieces
+    }
+
+    /// The pieces the policy's own sizes make of `prompt_len` tokens, none above `chunk`.
+    fn decompose(&self, prompt_len: usize, chunk: usize) -> Vec<Piece> {
         let granule = self.granule.get();
-        let mut pieces = vec![Piece::Prefill(self.chunk); prompt_len / chunk];
+        let full = NonZeroUsize::new(chunk).expect("a chunk is at least one token");
+        let mut pieces = vec![Piece::Prefill(full); prompt_len / chunk];
         let tail = prompt_len % chunk;
         let mut granules = tail / granule;
         let mut power = granules.checked_ilog2().map(|bits| 1usize << bits);
@@ -71,11 +242,30 @@ impl ChunkPolicy {
     }
 
     /// Every piece any prompt can plan to, each once: the full chunk, the power-of-two multiples of the
-    /// granule below it, and the decode step when the granule is above one.
+    /// granule below it, and the decode step when the granule is above one. Under a width split, the wide
+    /// device's widths and the narrow device's own pieces. A padded piece feeds fewer tokens than the width
+    /// it runs at, which is among them.
     pub(crate) fn admitted_pieces(&self) -> Vec<Piece> {
-        let chunk = self.chunk.get();
+        match &self.wide {
+            None => self.admitted_below(self.chunk.get()),
+            Some(wide) => {
+                let mut pieces: Vec<Piece> =
+                    wide.widths.iter().map(|&w| Piece::Prefill(w)).collect();
+                if let Some(chunk) = wide.narrow_chunk {
+                    pieces.extend(self.admitted_below(chunk.get()));
+                }
+                pieces.push(Piece::Decode);
+                pieces.dedup();
+                pieces
+            }
+        }
+    }
+
+    fn admitted_below(&self, chunk: usize) -> Vec<Piece> {
         let granule = self.granule.get();
-        let mut pieces = vec![Piece::Prefill(self.chunk)];
+        let mut pieces = vec![Piece::Prefill(
+            NonZeroUsize::new(chunk).expect("a chunk is a token"),
+        )];
         let mut power = 1usize;
         while power * granule < chunk {
             pieces.push(Piece::Prefill(
@@ -142,6 +332,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A policy over a 300-token chunk that feeds a device declaring `widths`.
+    fn split_of(widths: &[usize], from: usize, pad: bool) -> ChunkPolicy {
+        ChunkPolicy::new(nz(300), nz(1), nz(1024))
+            .unwrap()
+            .split(
+                nz(from),
+                Some(StepWidths::new(widths.iter().copied()).unwrap()),
+                pad,
+                nz(1024),
+            )
+            .unwrap()
+    }
+
+    /// SC-006: a wide device is fed only the widths its target declares. A 300-token prompt over widths
+    /// {64, 256} is fed as 256, then the 44-token tail padded to 64, and each piece runs at a declared width.
+    /// Mutation: plan from the driver's own piece sizes (ignore `wide` in `plan`); the one 300-token piece
+    /// the wide device never compiles is planned and the row goes red.
+    #[test]
+    fn a_wide_device_is_fed_only_the_widths_its_target_declares() {
+        let policy = split_of(&[64, 256], 2, true);
+        assert_eq!(sizes(&policy.plan(300)), [256, 44]);
+        let widths: Vec<usize> = policy
+            .plan(300)
+            .iter()
+            .map(|piece| match piece {
+                Piece::Prefill(fed) => policy.entry_width(fed.get()),
+                Piece::Decode => policy.entry_width(1),
+            })
+            .collect();
+        assert_eq!(
+            widths,
+            [256, 64],
+            "the tail runs padded to the smaller declared width"
+        );
+        // A prompt of exactly a width, and one of several: the largest widths that fit come first.
+        assert_eq!(sizes(&policy.plan(64)), [64]);
+        assert_eq!(sizes(&policy.plan(256 + 64 + 64)), [256, 64, 64]);
+        // The pieces a prompt can plan to are the declared widths, and the narrow device's own below the
+        // split: a tail below two tokens is the narrow device's single token.
+        assert_eq!(sizes(&policy.plan(1)), [1]);
+        for piece in policy.admitted_pieces() {
+            if let Piece::Prefill(fed) = piece {
+                assert!(
+                    fed.get() < 2 || [64, 256].contains(&fed.get()),
+                    "{piece:?} is neither narrow nor a declared width"
+                );
+            }
+        }
+    }
+
+    /// A recurrent state folds padding, so a tail the widths do not reach is not padded: it runs as the
+    /// narrow device's own pieces, each below the split. Mutation: pad whatever the model (`pad` forced on in
+    /// `plan`); the 44-token tail is planned as one piece and the row goes red.
+    #[test]
+    fn a_tail_is_not_padded_where_the_state_cannot_take_padding() {
+        let policy = split_of(&[64, 256], 32, false);
+        assert_eq!(sizes(&policy.plan(300)), [256, 31, 8, 4, 1]);
+        assert!(
+            sizes(&policy.plan(300))[1..]
+                .iter()
+                .all(|&piece| piece < 32)
+        );
+        assert_eq!(
+            policy.entry_width(8),
+            8,
+            "a narrow piece keeps its own width"
+        );
+    }
+
+    /// F2: a model whose state or layout cannot pad runs a step at the width it feeds, whatever the split, and a
+    /// split from one token over declared widths is refused there (every decode step would be padded).
+    /// Mutation: let `entry_width` ignore `pads()`; the 44-token tail's entry is 64 wide and the row goes red.
+    #[test]
+    fn an_unpadded_step_keeps_its_width_and_a_split_from_one_token_needs_padding() {
+        let unpadded = split_of(&[64, 256], 32, false);
+        assert_eq!(unpadded.entry_width(44), 44);
+        assert_eq!(unpadded.entry_width(64), 64);
+        let padded = split_of(&[64, 256], 32, true);
+        assert_eq!(padded.entry_width(44), 64);
+        // A contiguous layout takes no padded row, whatever the state.
+        let contiguous = padded.clone().for_layout(false);
+        assert_eq!(contiguous.entry_width(44), 44);
+        assert_eq!(sizes(&contiguous.plan(300)), [256, 31, 8, 4, 1]);
+        assert_eq!(padded.for_layout(true).entry_width(44), 64);
+
+        let from_one = |state_pads| {
+            ChunkPolicy::new(nz(300), nz(1), nz(1024)).unwrap().split(
+                nz(1),
+                Some(StepWidths::new([64, 256]).unwrap()),
+                state_pads,
+                nz(1024),
+            )
+        };
+        assert_eq!(
+            from_one(false),
+            Err(InvalidOptions::WideFromOneNeedsPadding)
+        );
+        // A model that pads is refused once the layout cannot.
+        let split = from_one(true).expect("a paged layout pads every decode step");
+        assert_eq!(split.check(), Ok(()));
+        assert_eq!(
+            split.for_layout(false).check(),
+            Err(InvalidOptions::WideFromOneNeedsPadding)
+        );
+    }
+
+    /// A device that declares no width takes any: the pieces are the policy's own. A device that declares
+    /// widths the driver cannot feed (none at least the split's width, within the chunk) is refused.
+    #[test]
+    fn a_device_declaring_no_width_takes_any_and_one_declaring_none_usable_is_refused() {
+        let own = ChunkPolicy::new(nz(300), nz(1), nz(1024)).unwrap();
+        assert_eq!(
+            own.clone().split(nz(2), None, true, nz(1024)),
+            Ok(own.clone())
+        );
+        assert_eq!(
+            own.clone()
+                .split(nz(2), Some(StepWidths::NONE), true, nz(1024)),
+            Err(InvalidOptions::NoStepWidth {
+                wide_from: 2,
+                max_tokens: 1024
+            })
+        );
+        // Widths below the split, above the chunk or above the trace limit are not feedable either.
+        let declared = StepWidths::new([1, 512]).unwrap();
+        assert_eq!(
+            own.split(nz(2), Some(declared), true, nz(1024)),
+            Err(InvalidOptions::NoStepWidth {
+                wide_from: 2,
+                max_tokens: 1024
+            })
+        );
     }
 
     /// An aligned chunk above the trace limit and a misaligned chunk are both refused, with distinct

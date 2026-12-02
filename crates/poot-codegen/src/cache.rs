@@ -20,8 +20,8 @@ use std::time::{Duration, SystemTime};
 use poot_kernel_ir::Body;
 
 use crate::{
-    CodegenError, CodegenTarget, CompiledArtifact, Toolchain, capability, codegen_source_hash,
-    compile,
+    CodegenError, CodegenTarget, CompiledArtifact, EmitError, Toolchain, capability,
+    codegen_source_hash,
 };
 use poot_target::Backend;
 
@@ -84,10 +84,18 @@ fn resolve_tool(target: CodegenTarget, toolchain: &Toolchain) -> String {
         .map_or_else(|_| "unset".to_string(), str::to_owned)
 }
 
-/// First line of `<tool> --version`, or `"unknown"` if the tool cannot be run. The epoch needs a value in
-/// that case, and "unknown" becoming a real version later is a correct epoch change. Memoized per tool
-/// string for the life of the process (a toolchain is not swapped under a running process), so opening a
-/// [`KernelCache`] does not spawn the compiler each time.
+/// The lines of a tool's `--version` report that describe the machine it runs on, not the build: an `llc` prints
+/// the host's default target and CPU. Neither changes what it emits for SPIR-V or PTX, so they stay out of the
+/// epoch, and a pod on another CPU does not start cold.
+const HOST_LINES: [&str; 2] = ["Default target:", "Host CPU:"];
+
+/// What `<tool> --version` reports about the build, or `"unknown"` if the tool cannot be run. Its first paragraph
+/// without the [`HOST_LINES`], not its first line: a plain `llc` opens with `LLVM (http://llvm.org/):` and states
+/// its version on the next line, and a clang states the commit it was built from after its version line. (An `llc`
+/// follows its paragraph with the list of targets it was built with, which says nothing more about what it emits.)
+/// The epoch needs a value when the tool cannot be run, and "unknown" becoming a real version later is a correct
+/// epoch change. Memoized per tool string for the life of the process (a toolchain is not swapped under a running
+/// process), so opening a [`KernelCache`] does not spawn the compiler each time.
 fn tool_version(tool: &str) -> String {
     static VERSIONS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
     let mut versions = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -97,18 +105,25 @@ fn tool_version(tool: &str) -> String {
         .clone()
 }
 
+/// [`tool_version`] without the memo: the report's first paragraph less the [`HOST_LINES`], its lines trimmed and
+/// joined onto one, so the `EPOCH` sidecar keeps a `name=value` line per field.
 fn query_tool_version(tool: &str) -> String {
     Command::new(tool)
         .arg("--version")
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| {
+        .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .next()
-                .map(str::to_owned)
+                .map(str::trim)
+                .skip_while(|line| line.is_empty())
+                .take_while(|line| !line.is_empty())
+                .filter(|line| !HOST_LINES.iter().any(|host| line.starts_with(host)))
+                .collect::<Vec<_>>()
+                .join("; ")
         })
+        .filter(|version| !version.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -116,20 +131,33 @@ fn query_tool_version(tool: &str) -> String {
 /// [`epoch`] so the `EPOCH` sidecar file can hold the readable form.
 fn epoch_canonical(target: CodegenTarget, toolchain: &Toolchain) -> String {
     let tool = resolve_tool(target, toolchain);
-    let tool_version = tool_version(&tool);
+    epoch_text(target, toolchain, &tool, &tool_version(&tool))
+}
+
+/// [`epoch_canonical`] for a tool that reports `tool_version`.
+fn epoch_text(
+    target: CodegenTarget,
+    toolchain: &Toolchain,
+    tool: &str,
+    tool_version: &str,
+) -> String {
     let device_libs = toolchain.rocm_device_libs.as_deref().unwrap_or_default();
     let flags = target.llc_args().join(" ");
+    // v2: an entry is also named by the IR it emits, and the version report is the build's, not its first line
+    // (POOT-1692). Entries of the old layout are never read; this tag records that the epoch text changed.
     format!(
-        "poot-kernel-cache-v1\ncodegen_src={}\ntool={tool}\ntool_version={tool_version}\ndevice_libs={device_libs}\nflags={flags}",
+        "poot-kernel-cache-v2\ncodegen_src={}\ntool={tool}\ntool_version={tool_version}\ndevice_libs={device_libs}\nflags={flags}",
         codegen_source_hash()
     )
 }
 
-/// The toolchain/codegen epoch for `target`: a 16-hex-digit fingerprint of the compiler binary and
-/// version, linked device libs, codegen flags, and `poot-codegen`'s own source. Artifacts from a
-/// different epoch are never consulted (see `kernel_cache_root`). The tools are the process environment's
-/// ([`Toolchain::from_env`]). The epoch does not cover code of other crates that emission runs (see
-/// `source_hash.rs`), nor, for a plain `llc`, the LLVM version.
+/// The toolchain/codegen epoch for `target`: a 16-hex-digit fingerprint of the compiler binary and its
+/// version report, linked device libs, codegen flags, and the source of `poot-codegen`, which runs the tool and
+/// post-processes its output. Artifacts from a different epoch are never consulted (see `kernel_cache_root`). The
+/// tools are the process environment's ([`Toolchain::from_env`]).
+///
+/// The epoch is the half of an entry's name that describes how the emitted IR is lowered. The other half is the
+/// IR itself ([`KernelKey`]), which carries every input of emission, whichever crate it comes from.
 pub fn epoch(target: CodegenTarget) -> String {
     epoch_with(target, &Toolchain::from_env())
 }
@@ -485,8 +513,10 @@ const ENTRY_ID_LEN: usize = size_of::<KernelId>();
 const ENTRY_DIGEST_LEN: usize = blake3::OUT_LEN;
 const ENTRY_HEADER_LEN: usize = ENTRY_MAGIC.len() + ENTRY_ID_LEN + ENTRY_DIGEST_LEN;
 
-/// The name of one cache entry: the codegen epoch, the target and the kernel's content id. Two kernels
-/// share a key only if the same toolchain and emitter would produce the same artifact from the same Body.
+/// The name of one cache entry: the codegen epoch, the kernel's content id and a digest of the LLVM IR the
+/// kernel emits. The IR is what the toolchain is given, so two kernels share a key only if the same toolchain
+/// would produce the same artifact from the same text, whichever code (this crate's, `poot-kernel-ir`'s,
+/// `poot-tensor`'s, `poot-target`'s) made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KernelKey {
     name: String,
@@ -501,7 +531,7 @@ impl KernelKey {
         Self { name, id }
     }
 
-    /// The entry's file name (`k<epoch>-<kernel id>.<ext>`).
+    /// The entry's file name (`k<epoch>-<kernel id>-<ir digest>.<ext>`).
     pub fn as_str(&self) -> &str {
         &self.name
     }
@@ -512,11 +542,17 @@ impl KernelKey {
     }
 }
 
+/// The 128-bit blake3 digest of emitted LLVM IR, in hex: the half of an entry's name that says what emission
+/// produced.
+fn ir_digest(ir: &str) -> String {
+    blake3::hash(ir.as_bytes()).to_hex()[..32].to_owned()
+}
+
 /// The one key function every backend's disk cache uses. Pure: it reads no environment and touches no disk,
-/// so the epoch and target it is given are exactly what scopes the entry.
-fn kernel_entry_key(epoch: &str, target: CodegenTarget, id: KernelId) -> KernelKey {
+/// so the epoch, target and IR it is given are exactly what scopes the entry.
+fn kernel_entry_key(epoch: &str, target: CodegenTarget, id: KernelId, ir: &str) -> KernelKey {
     KernelKey {
-        name: format!("k{epoch}-{id}.{}", target.output_ext()),
+        name: format!("k{epoch}-{id}-{}.{}", ir_digest(ir), target.output_ext()),
         id,
     }
 }
@@ -593,17 +629,21 @@ pub struct CachedArtifact {
 
 /// One target's persistent kernel artifact cache, scoped by the codegen [`epoch`] both by directory (an
 /// old epoch's directory is never consulted) and by key (an entry carries its epoch in its name and its
-/// digest). Every entry is verified on read: a truncated, corrupted, misplaced or foreign-body file is a
+/// digest). An entry is also named by the LLVM IR its body emits, so code that emission runs in any crate
+/// changes the key. Every entry is verified on read: a truncated, corrupted, misplaced or foreign-body file is a
 /// miss, never a load. Shared by the wgpu and PTX backends; entries are content-addressed, so concurrent
 /// processes writing the same key write the same bytes.
 ///
 /// A cache may be disabled (`dir()` is `None`): it then keeps nothing, and every
 /// kernel is compiled in a private scratch directory that is removed before the call returns.
+///
+/// The cache compiles with the tools its epoch names ([`Toolchain`]), never with another environment's.
 #[derive(Debug, Clone)]
 pub struct KernelCache {
     dir: Option<PathBuf>,
     epoch: String,
     target: CodegenTarget,
+    toolchain: Toolchain,
 }
 
 impl KernelCache {
@@ -621,6 +661,7 @@ impl KernelCache {
             dir: kernel_cache_root(cache_kind(target), target, toolchain, env),
             epoch: epoch_with(target, toolchain),
             target,
+            toolchain: toolchain.clone(),
         }
     }
 
@@ -634,6 +675,7 @@ impl KernelCache {
             dir: Some(dir),
             epoch,
             target,
+            toolchain: Toolchain::from_env(),
         }
     }
 
@@ -643,9 +685,22 @@ impl KernelCache {
         self.dir.as_deref()
     }
 
-    /// The entry key for `body` under this cache's epoch and target.
-    pub fn key(&self, body: &Body) -> KernelKey {
-        kernel_entry_key(&self.epoch, self.target, KernelId::of(body, self.target))
+    /// The content id of `body` on this cache's target: what a loaded kernel is checked against, and what
+    /// names it inside one process. It does not change with the code that emits the body.
+    pub fn kernel_id(&self, body: &Body) -> KernelId {
+        KernelId::of(body, self.target)
+    }
+
+    /// The entry key for `body` under this cache's epoch and target: the epoch, the body's id and the digest of
+    /// the LLVM IR the body emits now. Emission is pure Rust, so asking for a key runs no tool.
+    pub fn key(&self, body: &Body) -> Result<KernelKey, EmitError> {
+        let ir = crate::emit_llvm_ir(body, self.target)?;
+        Ok(self.entry_key(body, &ir))
+    }
+
+    /// The key of the entry for `body`, which emitted `ir`.
+    fn entry_key(&self, body: &Body, ir: &str) -> KernelKey {
+        kernel_entry_key(&self.epoch, self.target, self.kernel_id(body), ir)
     }
 
     fn entry_path(dir: &Path, key: &KernelKey) -> PathBuf {
@@ -730,18 +785,20 @@ impl KernelCache {
             })
     }
 
-    /// `llc` `body` to bytes without touching the cache entries. The scratch artifact is unique per call
-    /// and removed before returning, so a failed compile leaves the directory as it found it; a disabled
-    /// cache compiles in a [`PrivateScratch`] instead. The artifact is read under `max_artifact_bytes`: a
-    /// longer one is [`ArtifactTooLarge`] and is never held in memory.
-    fn compile_body(
+    /// Lower `ir`, which `key`'s body emitted, to bytes with this cache's tools, without touching the cache
+    /// entries. The scratch artifact is unique per call and removed before returning, so a failed compile leaves
+    /// the directory as it found it; a disabled cache compiles in a [`WorkDir::private`] one instead. The
+    /// artifact is read under `max_artifact_bytes`: a longer one is [`ArtifactTooLarge`] and is never held in
+    /// memory.
+    fn compile_ir(
         &self,
-        body: &Body,
+        key: &KernelKey,
+        ir: &str,
         max_artifact_bytes: NonZeroU64,
     ) -> Result<Vec<u8>, CodegenError> {
-        let work = self.work_dir(&self.key(body))?;
+        let work = self.work_dir(key)?;
         let scratch = work.path().join("out");
-        compile(body, self.target, &scratch)?;
+        crate::lower(ir, self.target, &scratch, &self.toolchain)?;
         read_bounded(&scratch, max_artifact_bytes.get())?.map_err(CodegenError::from)
     }
 
@@ -776,9 +833,11 @@ impl KernelCache {
         max_artifact_bytes: NonZeroU64,
     ) -> Result<CompiledArtifact, CodegenError> {
         let target = Backend::try_from(self.target)?;
-        let key = self.key(body);
+        // The IR is emitted before the lookup: it is what the entry is named by, and what a miss compiles.
+        let ir = crate::emit_llvm_ir(body, self.target).map_err(CodegenError::Emit)?;
+        let key = self.entry_key(body, &ir);
         let artifact = self.load_or_build(&key, max_artifact_bytes, || {
-            self.compile_body(body, max_artifact_bytes)
+            self.compile_ir(&key, &ir, max_artifact_bytes)
         })?;
         Ok(CompiledArtifact::new(
             key.id,
@@ -1123,6 +1182,118 @@ mod tests {
         );
     }
 
+    /// A `llc` that reports `version` and "lowers" IR by copying it, so the artifact it publishes is the text it
+    /// was given. It opens its report as the real one does (`LLVM (http://llvm.org/):`) and states the version
+    /// on the next line. Returns its path; `version` is rewritten by [`set_llc_version`].
+    fn scripted_llc(dir: &Path, version: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let llc = dir.join("llc");
+        std::fs::write(
+            &llc,
+            "#!/bin/sh\n\
+             if [ \"$1\" = --version ]; then cat \"$0.version\"; exit 0; fi\n\
+             # the arguments end in `<ir> -o <out>`\n\
+             for arg do ll=$p2; p2=$p1; p1=$arg; out=$arg; done\n\
+             cp \"$ll\" \"$out\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&llc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        set_llc_version(&llc, version);
+        llc
+    }
+
+    fn set_llc_version(llc: &Path, version: &str) {
+        set_llc_report(llc, version, "znver5");
+    }
+
+    /// The report of an `llc` of `version` on a machine whose CPU is `host_cpu`.
+    fn set_llc_report(llc: &Path, version: &str, host_cpu: &str) {
+        let mut report = llc.as_os_str().to_owned();
+        report.push(".version");
+        std::fs::write(
+            report,
+            format!(
+                "LLVM (http://llvm.org/):\n  LLVM version {version}\n  Optimized build.\n  Default target: x86_64-unknown-linux-gnu\n  Host CPU: {host_cpu}\n\n  Registered Targets:\n    nvptx - NVIDIA PTX 32-bit\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// An LLVM upgrade changes the epoch (POOT-1692 F2). A plain `llc` opens its report with
+    /// `LLVM (http://llvm.org/):`, so the first line says nothing about the version and an upgrade kept the epoch.
+    /// The tool string is the same before and after, as it is when the devshell's `llc` on `PATH` is upgraded.
+    /// Mutation: take the first line of the report in `query_tool_version`; both reports read
+    /// `LLVM (http://llvm.org/):` and this goes red.
+    #[test]
+    fn an_llvm_upgrade_changes_the_epoch() {
+        let dir = unique_tmp("llvm-upgrade");
+        let _ = std::fs::remove_dir_all(&dir);
+        let llc = scripted_llc(&dir, "22.1.5");
+        let tool = llc.to_str().unwrap();
+        let toolchain = toolchain_of(&[("POOT_LLC", tool)]);
+
+        for target in TARGETS {
+            set_llc_version(&llc, "22.1.5");
+            let before = query_tool_version(tool);
+            set_llc_version(&llc, "23.0.0");
+            let after = query_tool_version(tool);
+
+            assert!(before.contains("22.1.5"), "{before}");
+            assert!(after.contains("23.0.0"), "{after}");
+            let epoch_of = |version: &str| {
+                poot_runtime_common::fnv1a_bytes(
+                    epoch_text(target, &toolchain, tool, version).as_bytes(),
+                )
+            };
+            assert_ne!(
+                epoch_of(&before),
+                epoch_of(&after),
+                "{target:?}: the same tool at another LLVM version must be another epoch"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same `llc` build on another CPU is the same epoch: the host's default target and CPU do not change what it
+    /// emits, and a pod on another CPU would otherwise start cold. The version still counts.
+    /// Mutation: leave the `HOST_LINES` filter out of `query_tool_version`; the two reports differ and this goes red.
+    #[test]
+    fn the_host_cpu_is_not_in_the_epoch() {
+        let dir = unique_tmp("host-cpu");
+        let _ = std::fs::remove_dir_all(&dir);
+        let llc = scripted_llc(&dir, "22.1.5");
+        let tool = llc.to_str().unwrap();
+
+        set_llc_report(&llc, "22.1.5", "znver5");
+        let here = query_tool_version(tool);
+        set_llc_report(&llc, "22.1.5", "skylake-avx512");
+        let there = query_tool_version(tool);
+
+        assert_eq!(here, there, "another host CPU");
+        assert!(here.contains("LLVM version 22.1.5"), "{here}");
+        assert!(
+            !here.contains("Host CPU") && !here.contains("Default target"),
+            "{here}"
+        );
+        assert!(
+            !here.contains("Registered Targets"),
+            "only the first paragraph: {here}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The report of the devshell's own `llc` states its version number somewhere: the epoch records it.
+    #[test]
+    fn the_devshells_llc_reports_a_version_number() {
+        poot_test_util::toolchain::require_tools(&["llc"]);
+        let version = query_tool_version("llc");
+        assert!(
+            version.contains("LLVM version "),
+            "the epoch's tool version must hold the LLVM version: {version:?}"
+        );
+    }
+
     /// An artifact limit no fixture here comes near.
     const ROOMY: NonZeroU64 = NonZeroU64::new(1 << 20).unwrap();
 
@@ -1150,22 +1321,117 @@ mod tests {
             let old = KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), target);
             let new = KernelCache::with_epoch(dir.clone(), "0000000000000002".into(), target);
 
-            let old_key = old.key(&body);
+            let old_key = old.key(&body).unwrap();
             old.store(&old_key, b"old artifact").unwrap();
             assert_eq!(load(&old, &old_key).as_deref(), Some(&b"old artifact"[..]));
 
             assert_eq!(
-                load(&new, &new.key(&body)),
+                load(&new, &new.key(&body).unwrap()),
                 None,
                 "{target:?}: a bumped epoch must not load the older epoch's entry"
             );
             assert_ne!(
                 old_key,
-                new.key(&body),
+                new.key(&body).unwrap(),
                 "{target:?}: the epoch must be in the key"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A kernel is cached under the IR it emits, so code that emission runs in any crate can change the entry's
+    /// name (POOT-1692 F1). `emit/value.rs` computes constants with `poot_tensor::float::e4m3fn_to_f32` and
+    /// `emit/wmma.rs` takes its lane layout from `poot_kernel_ir::accumulator_map`: a change to either changed the
+    /// IR of a body and kept the epoch and the entry's name, and the old kernel was served. Another build's emission
+    /// is planted here as an entry under the key the same body would have for other IR, in the epoch and directory
+    /// this cache reads; the body then compiles the IR it emits now, and the entry that is there is not its own.
+    /// The scripted `llc` publishes the text it is given, so the artifact shows which IR was compiled.
+    /// Mutation: leave the IR out of `kernel_entry_key`; the planted entry has this body's key, and this goes red.
+    #[test]
+    fn an_entry_made_from_other_ir_is_not_served_for_this_ir() {
+        let base = unique_tmp("other-ir");
+        let _ = std::fs::remove_dir_all(&base);
+        let llc = scripted_llc(&base.join("tools"), "22.1.5");
+        let toolchain = toolchain_of(&[("POOT_LLC", llc.to_str().unwrap())]);
+        let env = cache_dir_env(&base.join("cache"));
+        let body = sample_body("other_ir");
+
+        for target in TARGETS {
+            let cache = KernelCache::open_in(target, &toolchain, &env);
+            let ir = crate::emit_llvm_ir(&body, target).unwrap();
+            let other = cache.entry_key(&body, "; the IR another build emitted for this body");
+            assert_ne!(other, cache.key(&body).unwrap(), "{target:?}");
+            assert_eq!(other.id(), cache.kernel_id(&body), "{target:?}");
+            cache.store(&other, b"another build's kernel").unwrap();
+
+            let key = cache.key(&body).unwrap();
+            let first = cache.load_or_compile(&body, ROOMY).unwrap();
+            assert!(first.built(), "{target:?}: no entry is this IR's");
+            assert!(
+                load(&cache, &key).as_deref() == Some(ir.as_bytes()),
+                "{target:?}: the entry holds the IR the scripted llc was given"
+            );
+            let second = cache.load_or_compile(&body, ROOMY).unwrap();
+            assert!(!second.built(), "{target:?}: the entry just made is a hit");
+            assert_eq!(
+                load(&cache, &other).as_deref(),
+                Some(&b"another build's kernel"[..]),
+                "{target:?}: the other build's entry is left as it was"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The entry a cache reads is named by the IR its own emission produced, not by a digest taken of the body
+    /// alone: the key follows `emit_llvm_ir`'s text. Mutation: compute `KernelCache::key`'s digest from the
+    /// body's `Debug` text; the IR digest is not in the name.
+    #[test]
+    fn an_entry_key_holds_the_digest_of_the_emitted_ir() {
+        for target in TARGETS {
+            let cache = KernelCache::at(unique_tmp("key-digest"), target);
+            let body = sample_body("key_digest");
+            let ir = crate::emit_llvm_ir(&body, target).unwrap();
+            let key = cache.key(&body).unwrap();
+            assert!(
+                key.as_str().contains(&ir_digest(&ir)),
+                "{target:?}: {} must hold {}",
+                key.as_str(),
+                ir_digest(&ir)
+            );
+            assert_eq!(key.id(), KernelId::of(&body, target));
+            assert_ne!(
+                ir_digest(&ir),
+                ir_digest(&format!("{ir}\n; changed")),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// The tools a cache compiles with are the tools its epoch names. A cache opened over one toolchain used to
+    /// compile with the process environment's, so an artifact built by one tool sat under the epoch of another.
+    /// The scripted `llc` publishes its input; the environment's `llc` would publish SPIR-V or PTX.
+    #[test]
+    fn a_cache_compiles_with_the_tools_it_was_opened_over() {
+        let base = unique_tmp("own-tools");
+        let _ = std::fs::remove_dir_all(&base);
+        let llc = scripted_llc(&base.join("tools"), "22.1.5");
+        let toolchain = toolchain_of(&[("POOT_LLC", llc.to_str().unwrap())]);
+        let cache = KernelCache::open_in(
+            CodegenTarget::Nvptx,
+            &toolchain,
+            &cache_dir_env(&base.join("cache")),
+        );
+        let body = sample_body("own_tools");
+
+        cache.load_or_compile(&body, ROOMY).unwrap();
+
+        let ir = crate::emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
+        let key = cache.key(&body).unwrap();
+        assert!(
+            load(&cache, &key).as_deref() == Some(ir.as_bytes()),
+            "the scripted llc this cache was opened over publishes the IR it was given"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// SC-001, end to end: changing an epoch input (the compiler path) moves `open` to a different root and
@@ -1183,8 +1449,10 @@ mod tests {
                 &toolchain_of(&[("POOT_LLC", "/nix/store/aaaa-llvm/bin/llc")]),
                 &env,
             );
-            before.store(&before.key(&body), b"artifact").unwrap();
-            assert!(load(&before, &before.key(&body)).is_some());
+            before
+                .store(&before.key(&body).unwrap(), b"artifact")
+                .unwrap();
+            assert!(load(&before, &before.key(&body).unwrap()).is_some());
 
             let after = KernelCache::open_in(
                 target,
@@ -1193,7 +1461,7 @@ mod tests {
             );
             assert_ne!(before.dir(), after.dir(), "{target:?}");
             assert_eq!(
-                load(&after, &after.key(&body)),
+                load(&after, &after.key(&body).unwrap()),
                 None,
                 "{target:?}: a toolchain change must miss the older epoch's entry"
             );
@@ -1208,7 +1476,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let cache =
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
-        let key = cache.key(&sample_body("corrupt_entry"));
+        let key = cache.key(&sample_body("corrupt_entry")).unwrap();
         cache.store(&key, b"good artifact").unwrap();
         let path = dir.join(key.as_str());
 
@@ -1262,13 +1530,13 @@ mod tests {
         let new =
             KernelCache::with_epoch(dir.clone(), "0000000000000002".into(), CodegenTarget::Nvptx);
         let body = sample_body("moved_entry");
-        old.store(&old.key(&body), b"artifact").unwrap();
+        old.store(&old.key(&body).unwrap(), b"artifact").unwrap();
         std::fs::copy(
-            dir.join(old.key(&body).as_str()),
-            dir.join(new.key(&body).as_str()),
+            dir.join(old.key(&body).unwrap().as_str()),
+            dir.join(new.key(&body).unwrap().as_str()),
         )
         .unwrap();
-        assert_eq!(load(&new, &new.key(&body)), None);
+        assert_eq!(load(&new, &new.key(&body).unwrap()), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1291,10 +1559,13 @@ mod tests {
             "the fixture needs two targets that share an extension"
         );
 
-        assert_ne!(first.key(&body).id(), second.key(&body).id());
-        assert_ne!(first.key(&body), second.key(&body));
-        let other = first.key(&sample_body("some_other_kernel"));
-        assert_ne!(first.key(&body).id(), other.id());
+        assert_ne!(
+            first.key(&body).unwrap().id(),
+            second.key(&body).unwrap().id()
+        );
+        assert_ne!(first.key(&body).unwrap(), second.key(&body).unwrap());
+        let other = first.key(&sample_body("some_other_kernel")).unwrap();
+        assert_ne!(first.key(&body).unwrap().id(), other.id());
         let gfx1100 = KernelId::of(&body, CodegenTarget::AmdGcn(AmdArch::new("gfx1100", 32)));
         let gfx1151 = KernelId::of(&body, CodegenTarget::AmdGcn(AmdArch::gfx1151()));
         assert_ne!(gfx1100, gfx1151, "an AMD arch is part of the target");
@@ -1310,8 +1581,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cache =
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
-        let key = cache.key(&sample_body("wanted"));
-        let foreign = cache.key(&sample_body("foreign")).id();
+        let key = cache.key(&sample_body("wanted")).unwrap();
+        let foreign = cache.key(&sample_body("foreign")).unwrap().id();
         assert_ne!(foreign, key.id());
 
         let artifact = b"artifact of the foreign body";
@@ -1339,8 +1610,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let cache =
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
-        let fits = cache.key(&sample_body("artifact_fits"));
-        let over = cache.key(&sample_body("artifact_over"));
+        let fits = cache.key(&sample_body("artifact_fits")).unwrap();
+        let over = cache.key(&sample_body("artifact_over")).unwrap();
 
         let artifact = cache
             .load_or_build(&fits, limit(64), || Ok::<_, CodegenError>(vec![7u8; 64]))
@@ -1379,7 +1650,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let cache =
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
-        let key = cache.key(&sample_body("artifact_oversize_entry"));
+        let key = cache.key(&sample_body("artifact_oversize_entry")).unwrap();
         cache.store(&key, &[9u8; 65]).unwrap();
 
         assert_eq!(
@@ -1420,11 +1691,13 @@ mod tests {
         let cache =
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let body = sample_body("artifact_compile_limit");
+        let ir = crate::emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
+        let key = cache.entry_key(&body, &ir);
         let whole = cache
-            .compile_body(&body, ROOMY)
+            .compile_ir(&key, &ir, ROOMY)
             .expect("the sample body compiles");
         let refused = cache
-            .compile_body(&body, limit(whole.len() as u64 - 1))
+            .compile_ir(&key, &ir, limit(whole.len() as u64 - 1))
             .unwrap_err();
         assert!(
             matches!(refused, CodegenError::ArtifactTooLarge(over) if over.limit == whole.len() as u64 - 1),
@@ -1497,6 +1770,7 @@ mod tests {
             "0123456789abcdef",
             CodegenTarget::SpirvVulkan,
             KernelId([9; 16]),
+            "; ModuleID = 'scratch'",
         );
         for scratch in [
             ll,
@@ -1681,7 +1955,7 @@ mod tests {
         );
         assert!(kept.iter().all(|arch| arch.join("entry.hsaco").exists()));
         let body = sample_body("prune_failure");
-        let key = cache.key(&body);
+        let key = cache.key(&body).unwrap();
         let built = cache
             .load_or_build(&key, ROOMY, || Ok::<_, CodegenError>(b"artifact".to_vec()))
             .unwrap();
@@ -1706,7 +1980,7 @@ mod tests {
         let used = make_epoch(&root, "used", 30 * DAY, now);
         make_epoch(&root, "unused", 30 * DAY, now);
         let cache = KernelCache::at(&used, CodegenTarget::SpirvVulkan);
-        let key = cache.key(&sample_body("refreshed"));
+        let key = cache.key(&sample_body("refreshed")).unwrap();
         cache.store(&key, b"artifact").unwrap();
         set_mtime(&root.join("used/EPOCH"), now - 30 * DAY);
 
@@ -1728,7 +2002,7 @@ mod tests {
         let now = SystemTime::now();
         let arch = make_epoch(&root, "used", Duration::ZERO, now);
         let cache = KernelCache::at(&arch, CodegenTarget::SpirvVulkan);
-        let key = cache.key(&sample_body("interval"));
+        let key = cache.key(&sample_body("interval")).unwrap();
         cache.store(&key, b"artifact").unwrap();
         let sidecar = root.join("used/EPOCH");
         let recent = now - Duration::from_secs(10 * 60);

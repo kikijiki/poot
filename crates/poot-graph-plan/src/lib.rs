@@ -114,8 +114,8 @@ pub use predicates::{
 };
 pub use refusal::{Capability, FusedStepGap, Refusal, RefusalDtypes, StorageGap};
 pub use register_feedback::{
-    CompiledRegisters, FeedbackError, RegisterFeedback, RegisterProbe, RegisterVerdict,
-    VerdictCache,
+    CompiledRegisters, FeedbackError, ProbeLowering, RegisterFeedback, RegisterProbe,
+    RegisterVerdict, VerdictCache,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use register_feedback::{FakeCompiledRegisters, FakeVerdict};

@@ -129,6 +129,7 @@ fn run_steps(
         .load_weights(
             Arc::new(fixture.store.clone()),
             crate::fixture_weights(fixture),
+            None,
         )
         .at(call("load_weights"))?;
     let entry = exec.add_entry(exe, &staged).at(call("add_entry"))?;

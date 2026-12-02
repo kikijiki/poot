@@ -223,7 +223,7 @@ fn load_projection(
         },
     )
     .expect("the projection compiles");
-    let exe = engine.load_weights(store, Arc::new(weights))?;
+    let exe = engine.load_weights(store, Arc::new(weights), None)?;
     engine.add_entry(exe, &program)
 }
 
@@ -296,7 +296,7 @@ fn add_tied_head(
             },
         )
         .expect("the tied head compiles");
-        let exe = engine.load_weights(Arc::clone(&store), Arc::clone(&map))?;
+        let exe = engine.load_weights(Arc::clone(&store), Arc::clone(&map), None)?;
         engine.add_entry(exe, &program)?;
     }
     let allocations = engine
@@ -448,22 +448,6 @@ fn a_narrowed_weight_is_checked_by_the_read_that_uploads_it() {
     }
 }
 
-/// `RssFile` of this process in bytes: the file-backed pages (a mapped checkpoint's) in its page tables.
-fn rss_file_bytes() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let kib: u64 = status
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("RssFile:")?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-        .expect("RssFile in /proc/self/status");
-    kib * 1024
-}
-
 /// A [`mapped_projection`] ready for its `add_entry`: the engine over `device`, the loaded executable, the
 /// compiled program, the store (for its read counter), the file's path guard and the weight's byte length.
 type MappedProjection = (
@@ -541,29 +525,28 @@ fn mapped_projection(
     )
     .expect("the projection compiles");
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights))
+        .load_weights(Arc::clone(&store), Arc::new(weights), None)
         .unwrap();
     (engine, exe, program, store, path, w_len)
 }
 
 /// POOT-1382 / POOT-1416: a weight uploaded from a mapped checkpoint never enters the process's resident
-/// set (`RssFile`) and is read from its file exactly once: the upload reads by `pread` into the device's
-/// staging, not through the mapping, so the checkpoint is not counted in the host beside its device copy
-/// and no release step is needed. The weight is 8 MiB; the device received every byte; the file's own
-/// read counter shows each byte of the input and the weight read once.
+/// set through the checkpoint's mapping and is read from its file exactly once: the upload reads by
+/// `pread` into the device's staging, not through the mapping, so the checkpoint is not counted in the
+/// host beside its device copy and no release step is needed. The weight is 8 MiB; the device received
+/// every byte; the file's own read counter shows each byte of the input and the weight read once.
 ///
 /// Mutation: have `WeightWriter::read_one` copy from the mapping (`dense.bytes().as_slice()`) instead of
-/// `read_at`; `RssFile` grows by the weight and this row goes red. A second pass over the bytes (a
-/// separate validation read) doubles the counter and goes red on the equality.
+/// `read_at`; the mapping's resident size grows by the weight and this row goes red. A second pass over
+/// the bytes (a separate validation read) doubles the counter and goes red on the equality.
 #[test]
 fn an_uploaded_mapped_weight_is_read_once_and_never_resident() {
     const ROWS: usize = 2048;
     const WIDTH: usize = 1024;
-    let (mut engine, exe, program, store, _path, w_len) =
+    let (mut engine, exe, program, store, path, w_len) =
         mapped_projection(UploadRecorder::default(), "read_once.bin", ROWS, WIDTH);
-    let before = rss_file_bytes();
     engine.add_entry(exe, &program).unwrap();
-    let resident = rss_file_bytes().saturating_sub(before);
+    let resident = poot_test_util::mapped_resident_bytes(&path);
 
     assert!(
         engine

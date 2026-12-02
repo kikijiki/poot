@@ -7,6 +7,9 @@ mod pools;
 mod stage;
 mod steps;
 
+pub(crate) use inputs::SharedBytes;
+pub(in crate::engine) use inputs::new_shared_bytes;
+
 use crate::binder::BoundSlot;
 use crate::device::Device;
 use crate::engine::alloc::allocate_native;

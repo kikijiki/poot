@@ -64,6 +64,8 @@ features! {
     PipelinePlacement => "a pipeline placement",
     /// A tensor-parallel placement over several devices.
     TensorPlacement => "a tensor placement",
+    /// A width split: steps of different widths run on different devices.
+    StepWidthPlacement => "a width split",
 }
 
 impl fmt::Display for Feature {
@@ -171,6 +173,8 @@ const MTP_ROLLBACK: &str = "a rejected draft cannot be rolled back out of the MT
                             recurrent state, only the target's";
 const MTP_BASE_WEIGHTS: &str = "the MTP layer drafts for the base weights, and an adapter changes \
                                 the target's effective weights";
+const SPLIT_ONE_EXECUTABLE: &str = "a width split plans the homes of one executable's carried state, so no second \
+                                    executable (an adapter generation's, an encode step's) is served beside it";
 const TENSOR_ONE_EXECUTABLE: &str = "a tensor placement loads one executable whose weights are cut \
                                      per rank, so no second executable over whole weights is served";
 
@@ -194,6 +198,7 @@ pub(super) const TABLE: &[Row] = &[
             ),
             (Feature::PipelinePlacement, DRAFT_PLACEMENT),
             (Feature::TensorPlacement, DRAFT_PLACEMENT),
+            (Feature::StepWidthPlacement, DRAFT_PLACEMENT),
         ],
     },
     Row {
@@ -208,6 +213,10 @@ pub(super) const TABLE: &[Row] = &[
             (
                 Feature::TensorPlacement,
                 "the MTP layer's hidden-state carry and cache sit on one device past the target's stages",
+            ),
+            (
+                Feature::StepWidthPlacement,
+                "the MTP layer's hidden-state carry and cache are not among the homes a width split plans",
             ),
         ],
     },
@@ -229,7 +238,10 @@ pub(super) const TABLE: &[Row] = &[
     },
     Row {
         feature: Feature::Adapters,
-        refuses: &[(Feature::TensorPlacement, TENSOR_ONE_EXECUTABLE)],
+        refuses: &[
+            (Feature::TensorPlacement, TENSOR_ONE_EXECUTABLE),
+            (Feature::StepWidthPlacement, SPLIT_ONE_EXECUTABLE),
+        ],
     },
     Row {
         feature: Feature::RequestInputs,
@@ -247,7 +259,10 @@ pub(super) const TABLE: &[Row] = &[
     },
     Row {
         feature: Feature::Encode,
-        refuses: &[(Feature::TensorPlacement, TENSOR_ONE_EXECUTABLE)],
+        refuses: &[
+            (Feature::TensorPlacement, TENSOR_ONE_EXECUTABLE),
+            (Feature::StepWidthPlacement, SPLIT_ONE_EXECUTABLE),
+        ],
     },
     Row {
         feature: Feature::PagedKv,
@@ -255,10 +270,17 @@ pub(super) const TABLE: &[Row] = &[
     },
     Row {
         feature: Feature::PipelinePlacement,
-        refuses: &[(Feature::TensorPlacement, ONE_PLACEMENT)],
+        refuses: &[
+            (Feature::TensorPlacement, ONE_PLACEMENT),
+            (Feature::StepWidthPlacement, ONE_PLACEMENT),
+        ],
     },
     Row {
         feature: Feature::TensorPlacement,
+        refuses: &[(Feature::StepWidthPlacement, ONE_PLACEMENT)],
+    },
+    Row {
+        feature: Feature::StepWidthPlacement,
         refuses: &[],
     },
 ];

@@ -242,7 +242,7 @@ fn a_qwen2_pipeline_on_two_ptx_devices_places_each_layers_weights_on_its_stage()
     };
     let targets = TargetSet::new(vec![ptx(0), ptx(1)])
         .expect("distinct devices")
-        .with_peer_copies();
+        .with_peer_group(&[DeviceId(0), DeviceId(1)]);
     let graph = qwen2_decode(LAYERS);
     let program = compile_staged(
         &graph,

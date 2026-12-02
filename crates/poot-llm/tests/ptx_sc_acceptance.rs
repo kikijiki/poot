@@ -302,7 +302,7 @@ fn sc001_dense_decode_golden_records_each_entry_once_ptx() {
     let mut weights = ConstWeights::new(&store);
     let (prefill_named, decode_named) = (weights.graph(&prefill_g), weights.graph(&decode_g));
     let exe = engine
-        .load_weights(Arc::clone(&store), map_source(weights))
+        .load_weights(Arc::clone(&store), map_source(weights), None)
         .unwrap();
     let prefill = engine
         .add_entry(exe, &staged(&prefill_named, target))
@@ -454,7 +454,7 @@ fn sc007_memory_counters_track_each_role_ptx() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = engine
-        .load_weights(Arc::clone(&store), map_source(weights))
+        .load_weights(Arc::clone(&store), map_source(weights), None)
         .unwrap();
     let decode = engine.add_entry(exe, &staged(&named, target)).unwrap();
     let values = slot_values(&g, &[5], 0);
@@ -637,11 +637,11 @@ fn sc009_failure_injection_aborts_once_and_retains_other_executables_ptx() {
     let named = weights.graph(&g);
     let source = map_source(weights);
     let exe_bad = engine
-        .load_weights(Arc::clone(&store), source.clone())
+        .load_weights(Arc::clone(&store), source.clone(), None)
         .unwrap();
     let decode_bad = engine.add_entry(exe_bad, &staged(&named, target)).unwrap();
     let exe_ok = engine
-        .load_weights(Arc::clone(&store), source.clone())
+        .load_weights(Arc::clone(&store), source.clone(), None)
         .unwrap();
     let decode_ok = engine.add_entry(exe_ok, &staged(&named, target)).unwrap();
 
@@ -847,11 +847,11 @@ fn sc010_sc011_fixture() -> Option<(
     let named = weights.graph(&g);
     let source = map_source(weights);
     let exe_bad = engine
-        .load_weights(Arc::clone(&store), source.clone())
+        .load_weights(Arc::clone(&store), source.clone(), None)
         .unwrap();
     let decode_bad = engine.add_entry(exe_bad, &staged(&named, target)).unwrap();
     let exe_ok = engine
-        .load_weights(Arc::clone(&store), source.clone())
+        .load_weights(Arc::clone(&store), source.clone(), None)
         .unwrap();
     let decode_ok = engine.add_entry(exe_ok, &staged(&named, target)).unwrap();
 
@@ -1034,7 +1034,7 @@ fn card551b_sc001_device_suffix_matches_host_oracle_ptx() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&suffix_g);
     let exe = engine
-        .load_weights(Arc::clone(&store), map_source(weights))
+        .load_weights(Arc::clone(&store), map_source(weights), None)
         .unwrap();
     let entry = engine.add_entry(exe, &staged(&named, target)).unwrap();
 
@@ -1131,7 +1131,7 @@ fn card551b_sc003_nan_logits_are_a_typed_fault_ptx() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&suffix_g);
         let exe = engine
-            .load_weights(Arc::clone(&store), map_source(weights))
+            .load_weights(Arc::clone(&store), map_source(weights), None)
             .unwrap();
         let entry = engine.add_entry(exe, &staged(&named, target)).unwrap();
 

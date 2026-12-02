@@ -42,7 +42,7 @@ fn an_exporter_and_an_importer_of_one_host_memory_share_an_allocation() {
         );
     }
     assert!(matches!(
-        state_exchange(&targets.with_peer_copies(), A, B),
+        state_exchange(&targets.with_peer_group(&[A, B]), A, B),
         Some(StateExchange::Shared {
             ordering: ReaderOrdering::DeviceEvent,
             ..
@@ -93,7 +93,7 @@ fn a_host_and_a_local_device_are_staged() {
     let targets = set(&[(plain(), local), (plain(), local)]);
     assert_eq!(staged(state_exchange(&targets, A, B)).0, Route::HostStaged);
     assert_eq!(
-        staged(state_exchange(&targets.with_peer_copies(), A, B)),
+        staged(state_exchange(&targets.with_peer_group(&[A, B]), A, B)),
         (Route::Peer, vec![Queried::Unknown])
     );
 }

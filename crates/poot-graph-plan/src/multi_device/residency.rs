@@ -13,18 +13,16 @@
 
 use std::collections::BTreeMap;
 
-use poot_graph_ir::{Graph, StateRole, TensorType, ValueId};
+use poot_graph_ir::{Graph, IndexRange, StateRole, TensorType, ValueId};
 use poot_target::{BufferStorage, MemoryTopology, ShareMechanism};
 
 use crate::compile::state_forms;
 use crate::multi_device::accounting::{
     AccountingError, AdmittedDevice, ByteCategories, admit_capacity, value_bytes,
 };
-use crate::multi_device::exchange::{
-    Route, RouteCost, StateExchange, sharing, staged_route, state_exchange,
-};
+use crate::multi_device::exchange::{StateExchange, sharing, state_exchange};
 use crate::multi_device::topology::{DeviceId, DomainKey};
-use crate::staged::{StagedCompileError, TargetSet, Uncut, uncut_graph};
+use crate::staged::{StagedCompileError, StagedProgram, TargetSet, Uncut, uncut_graph};
 use crate::{CompileError, CompileOptions};
 
 /// The form one allocation of a state is stored in: the shape the device holds (a contiguous KV cache may
@@ -113,18 +111,57 @@ pub struct StateHomes {
     pub declared: TensorType,
     /// The role the graph traced it with.
     pub role: StateRole,
+    /// The range every word of the state lies in, where the graph declares one (a paged layout's block
+    /// table): what the executor checks each host write against, from the moment the homes are allocated.
+    pub range: Option<IndexRange>,
     /// Its homes. Every device of the placement reaches exactly one.
     pub homes: Vec<Home>,
+}
+
+/// A state as one side states it: a home of a [`ResidencyPlan`], or one stage's declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateForm {
+    /// The stored dtype and shape, and the buffer storage.
+    pub stored: StoredState,
+    /// The state's role.
+    pub role: StateRole,
+    /// The range its words lie in, where one is declared.
+    pub range: Option<IndexRange>,
+}
+
+/// Why a program does not run over the homes of a [`ResidencyPlan`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum HomeMismatch {
+    /// A stage declares a state the plan gives its device no home of.
+    #[error("state {state} has no home on device {device:?}")]
+    NoHome {
+        /// The state's name.
+        state: String,
+        /// The stage's device.
+        device: DeviceId,
+    },
+    /// A stage declares a state in another form than the home its device reaches.
+    #[error(
+        "device {device:?} declares state {state} as {declared:?}, and its home holds {home:?}"
+    )]
+    Differs {
+        /// The state's name.
+        state: String,
+        /// The stage's device.
+        device: DeviceId,
+        /// The home's form.
+        home: Box<StateForm>,
+        /// The stage's.
+        declared: Box<StateForm>,
+    },
 }
 
 /// Why two homes of one state are two allocations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExchangeReason {
     /// The devices' memory topologies admit no shared allocation.
-    // dead-pub: awaits POOT-1277: the driver reports the plan, with why each state is staged
     Topology,
     /// The devices could address one allocation, but no stored form of the state is legal on both.
-    // dead-pub: awaits POOT-1277: the driver reports the plan, with why each state is staged
     StorageDisagrees {
         /// The state's name.
         state: String,
@@ -140,12 +177,6 @@ pub struct Handoff {
     pub from: HomeId,
     /// The home they are written to.
     pub to: HomeId,
-    /// The way the bytes travel.
-    // dead-pub: awaits POOT-1277: the driver reports the plan's staged copies before it compiles them
-    pub route: Route,
-    /// What each hop costs between the first device of each home.
-    // dead-pub: awaits POOT-1277: the driver reports the plan's staged copies before it compiles them
-    pub cost: RouteCost,
     /// The bytes one row takes in the storage of `from`, which is what the copy moves per row.
     pub row_bytes: u64,
     /// Why the two homes are not one.
@@ -185,6 +216,56 @@ impl ResidencyPlan {
             .homes
             .iter()
             .find(|home| home.allocation.devices().any(|id| id == device))
+    }
+
+    /// Whether every state every stage of `program` declares is, in dtype, shape, storage, role and range,
+    /// the home its stage's device reaches: what an executor holding these homes checks before it loads
+    /// anything of an entry.
+    ///
+    /// # Errors
+    ///
+    /// [`HomeMismatch`] naming the first stage state that is not.
+    pub fn check_program(&self, program: &StagedProgram) -> Result<(), HomeMismatch> {
+        for (_, device, stage) in program.stages() {
+            let graph = stage.graph();
+            for pair in graph.state_pairs() {
+                let meta = graph.meta(pair.input);
+                let name = meta.name().unwrap_or_default().into_owned();
+                let found = self
+                    .states
+                    .iter()
+                    .find(|state| state.name == name)
+                    .and_then(|state| Some((state, self.home_on(&name, device)?)));
+                let Some((state, home)) = found else {
+                    return Err(HomeMismatch::NoHome {
+                        state: name,
+                        device,
+                    });
+                };
+                let home = StateForm {
+                    stored: home.stored.clone(),
+                    role: state.role,
+                    range: state.range,
+                };
+                let declared = StateForm {
+                    stored: StoredState {
+                        aval: meta.aval.clone(),
+                        storage: stage.storage().storage(pair.input).buffer_storage(),
+                    },
+                    role: pair.role,
+                    range: meta.range(),
+                };
+                if home != declared {
+                    return Err(HomeMismatch::Differs {
+                        state: name,
+                        device,
+                        home: Box::new(home),
+                        declared: Box::new(declared),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The forms a compile for `device` stores the states of `graph` in.
@@ -228,19 +309,15 @@ pub(crate) struct StageHomes {
 pub enum ResidencyPlanError {
     /// The placement uses no device.
     #[error("a residency plan needs at least one device")]
-    // dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
     NoDevices,
     /// A device of the placement is not in the target set.
     #[error("the placement uses device {0:?}, which the target set does not contain")]
-    // dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
     UnknownDevice(DeviceId),
     /// The graph could not be prepared as every compile prepares it.
     #[error(transparent)]
-    // dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
     Graph(Box<StagedCompileError>),
     /// The passes of one device's compile refused the graph.
     #[error("device {device:?} does not compile the graph: {source}")]
-    // dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
     Compile {
         /// The device.
         device: DeviceId,
@@ -250,11 +327,9 @@ pub enum ResidencyPlanError {
     },
     /// A carried state has no name, so no two entries can share it.
     #[error("carried state {0} has no name")]
-    // dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
     UnnamedState(ValueId),
     /// No stored form of a state is legal on one device.
     #[error("device {device:?} can store state {state} in no form")]
-    // dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
     NoLegalForm {
         /// The state's name.
         state: String,
@@ -282,7 +357,6 @@ pub enum ResidencyPlanError {
 /// # Errors
 ///
 /// [`ResidencyPlanError`].
-// dead-pub: awaits POOT-1277: the driver plans the residency of a split placement at open
 pub fn plan_residency(
     graph: &Graph,
     targets: &TargetSet,
@@ -363,12 +437,6 @@ pub fn plan_residency(
                     continue;
                 }
                 let (writer, reader) = (source.devices[0], destination.devices[0]);
-                let (Some(from_memory), Some(to_memory)) =
-                    (targets.topology(writer), targets.topology(reader))
-                else {
-                    unreachable!("a set of several devices states each topology");
-                };
-                let (route, cost) = staged_route(targets, from_memory, to_memory);
                 let addressable = matches!(
                     state_exchange(targets, writer, reader),
                     Some(StateExchange::Shared { .. })
@@ -380,8 +448,6 @@ pub fn plan_residency(
                 handoffs.push(Handoff {
                     from: home_of(from),
                     to: home_of(to),
-                    route,
-                    cost,
                     row_bytes: source.forms[0].row_bytes(),
                     reason: if addressable && disagree {
                         ExchangeReason::StorageDisagrees {
@@ -409,6 +475,7 @@ pub fn plan_residency(
             name,
             declared: uncut.aval(pair.input).clone(),
             role: pair.role,
+            range: uncut.meta(pair.input).range(),
             homes,
         });
     }

@@ -127,7 +127,9 @@ fn run_moe(exec: &mut dyn Executor, target: Target, out: usize, k: usize) -> (Ve
         compiled_graph.eqns()
     );
 
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
 
     let mut one_hot = vec![0.0f32; ROWS * k];
@@ -244,7 +246,9 @@ fn a_widened_row_gather_after_a_narrow_one_is_bit_exact() {
             "{n} ids: compile claims the embedding"
         );
 
-        let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+        let exe = exec
+            .load_weights(Arc::new(store), Arc::new(map), None)
+            .unwrap();
         let entry = exec.add_entry(exe, &program).unwrap();
 
         let ids: Vec<usize> = (0..n).map(|r| (r * 13 + 5) % VOCAB).collect();

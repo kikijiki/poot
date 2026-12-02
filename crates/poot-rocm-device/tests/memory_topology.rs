@@ -9,6 +9,19 @@ use poot_runtime_common::device_skip::open_or_skip;
 use poot_runtime_common::host_memory::meminfo_bytes;
 use poot_target::{MemoryDomain, MemoryTopology, Queried};
 
+/// POOT-1276 SC-005: the device exports exactly the mechanisms its topology declares for export, and
+/// answers `Unsupported` for every other. It declares none until POOT-1280.
+///
+/// Mutation: declare `DmaBuf` for export in `RocmDevice::memory_topology` without implementing
+/// `Device::export`; the row goes red.
+#[test]
+fn the_rocm_device_exports_exactly_the_mechanisms_it_declares() {
+    let Some(mut device) = open_or_skip(DeviceBackend::Rocm, RocmDevice::new()) else {
+        return;
+    };
+    poot_executor::test_support::assert_shares_as_declared(&mut device);
+}
+
 /// POOT-1274: it also states the size of the host's memory, which admission holds the `Host` domain against.
 /// Mutation: make `memory_domain_for_pool` ignore the pool and return `Local`; this row goes red on the iGPU.
 /// Mutation: build the topology with `MemoryTopology::unmeasured`; the memory's size is unknown and the row goes

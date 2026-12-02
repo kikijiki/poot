@@ -242,7 +242,7 @@ fn pooled_engine() -> (Engine<Recorder>, ExecutableId, EntryId) {
     )
     .expect("the routed fixture pools");
     let (weights, mapped) = routed_weights();
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     (engine, exe, entry)
 }

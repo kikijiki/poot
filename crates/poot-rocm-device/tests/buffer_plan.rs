@@ -110,7 +110,7 @@ fn a_short_value_reusing_a_larger_slot_matches_the_oracle_on_rocm() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&g);
     let exe = exec
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = exec.add_entry(exe, &staged(&named, target)).unwrap();
     let mut out = exec

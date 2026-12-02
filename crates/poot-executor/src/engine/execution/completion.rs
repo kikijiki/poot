@@ -20,6 +20,24 @@ impl<D: Device> Execution<D> {
         exe: ExecutableId,
         entry: EntryId,
     ) -> Result<std::time::Duration, ExecError> {
+        let wait = self.drain(executables, residency, exe)?;
+        if let Err(rejected) = self.check_validation(executables, exe, entry) {
+            // The rejected step's carried state was already committed; it is not steppable.
+            executables.mark_needs_reset(exe);
+            return Err(rejected);
+        }
+        Ok(wait)
+    }
+
+    /// Wait for everything enqueued for a step of `exe` that is under way or ending, counting one host
+    /// wait, and drain deferred releases. A kernel fault or a failed wait marks `exe` as needing a reset.
+    /// Returns the host time spent waiting.
+    pub(in crate::engine) fn drain(
+        &mut self,
+        executables: &mut Executables<D>,
+        residency: &mut WeightResidency<D>,
+        exe: ExecutableId,
+    ) -> Result<std::time::Duration, ExecError> {
         let label = self.device.backend_name();
         let error = device_error(label);
         let sync_t0 = Instant::now();
@@ -43,11 +61,6 @@ impl<D: Device> Execution<D> {
         // whatever `unload` retired - has completed. Safe to finally drop.
         executables.release_retired();
         residency.release_unused();
-        if let Err(rejected) = self.check_validation(executables, exe, entry) {
-            // The rejected step's carried state was already committed; it is not steppable.
-            executables.mark_needs_reset(exe);
-            return Err(rejected);
-        }
         Ok(wait_dur)
     }
 

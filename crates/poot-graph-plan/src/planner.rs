@@ -504,11 +504,17 @@ pub(crate) fn plan_eqn_compiled(
 /// selection over its exact and narrowed schedules chooses a fragment tiling (`RegisterTiling::select`, POOT-1505):
 /// the precision is that choice's output, so narrowing happens only where it is the cheapest schedule of the shape
 /// the plan runs, never because the policy permits it. An AIE target has no cost model to ask: its narrowed matmul
-/// is the bf16 matrix unit's schedule wherever it plans.
+/// is the bf16 matrix unit's schedule wherever it plans, and [`matmul::aie_matrix_unit_runs`] says which of the
+/// unit's refusals leave it exact.
 ///
 /// A per-row indexed contraction past the Gemv rows is the one op the planner refuses before its rows are grouped by
 /// expert (`group_expert_rows`, which runs after the precision is selected): its grouped shape is asked of the
 /// selection directly, which costs it at the blocks the grouping can take, as the grouping will plan it.
+///
+/// # Errors
+///
+/// An AIE matrix unit's refusal of a matmul that cannot stay exact ([`matmul::aie_matrix_unit_runs`]). A GPU's
+/// answer is never an error.
 pub(crate) fn runs_on_matrix_unit(
     g: &Graph,
     eqn: &Eqn,
@@ -517,17 +523,19 @@ pub(crate) fn runs_on_matrix_unit(
     limits: &BodyLimits,
     npu: Option<&dyn NpuLowering>,
     feedback: Option<&crate::RegisterFeedback>,
-) -> bool {
+) -> Result<bool, PlanError> {
     let (backend, caps) = match target {
         Target::Gpu { backend, caps } => (backend, caps),
         // An AIE core has one schedule for a narrowed matmul, its matrix unit's, and no cost model to weigh it
-        // against the scalar one (POOT-1665): the narrowed op runs on the unit wherever it plans. That is not
-        // always the faster choice, since each matrix-unit matmul is its own artifact and run (POOT-1696).
+        // against the scalar one (POOT-1665, POOT-1696): under `narrow` an F32 matmul is rounded wherever the unit
+        // plans it, and `exact` never asks. That is not always the faster choice: each matrix-unit matmul is its own
+        // artifact and run, so a long chain of very small matmuls runs about twice as slow as exact (8x8: 2.2x).
         Target::Npu(NpuTarget::Aie { .. }) => {
-            return plan_eqn_compiled(g, eqn, target, views, limits, npu, OutputBuffer::Fresh)
-                .is_ok();
+            return matmul::aie_matrix_unit_runs(g, eqn, || {
+                plan_eqn_compiled(g, eqn, target, views, limits, npu, OutputBuffer::Fresh)
+            });
         }
-        Target::Npu(NpuTarget::Vpu { .. }) => return false,
+        Target::Npu(NpuTarget::Vpu { .. }) => return Ok(false),
     };
     let feasibility = crate::register_feedback::feasibility(feedback);
     let grouped = match &eqn.op {
@@ -548,16 +556,16 @@ pub(crate) fn runs_on_matrix_unit(
         _ => None,
     };
     if let Some(shape) = grouped {
-        return shape.is_some_and(|shape| narrows(shape, None, caps, feasibility));
+        return Ok(shape.is_some_and(|shape| narrows(shape, None, caps, feasibility)));
     }
     if plan_eqn_compiled(g, eqn, target, views, limits, npu, OutputBuffer::Fresh).is_err() {
-        return false;
+        return Ok(false);
     }
     let tables = GraphTables::from(g);
     let shapes = packed::dense_cost_shapes(tables, eqn, caps)
         .or_else(|| packed_dequant::packed_cost_shapes(tables, eqn, *backend, caps, *limits))
         .or_else(|| matmul::matmul_cost_shape(g, eqn, caps).map(|shape| (shape, None)));
-    shapes.is_none_or(|(tiled, gemv)| narrows(tiled, gemv, caps, feasibility))
+    Ok(shapes.is_none_or(|(tiled, gemv)| narrows(tiled, gemv, caps, feasibility)))
 }
 
 /// Whether the selection over `shape`'s exact and narrowed schedules (and the exact Gemv `gemv`) chooses its

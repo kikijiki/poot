@@ -386,7 +386,9 @@ fn rig_timed(timing: TimingOptions) -> Rig {
     let (mut engine, control) = new_engine_timed(timing);
     let (g, store, map) = layered();
     let load = |engine: &mut Engine<FakeDevice>, program: &StagedProgram| {
-        let exe = engine.load_weights(store.clone(), map.clone()).unwrap();
+        let exe = engine
+            .load_weights(store.clone(), map.clone(), None)
+            .unwrap();
         let entry = engine.add_entry(exe, program).unwrap();
         (exe, entry)
     };
@@ -498,7 +500,7 @@ fn every_stage_records_once_across_sixteen_steps() {
 fn a_program_for_another_device_is_refused_before_allocation() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = layered();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let foreign = single_on(&g, DeviceId(1));
     control.clear();
     let error = engine
@@ -700,7 +702,7 @@ fn load_refusal(
     map: Arc<WeightMap>,
 ) -> DeviceLoadError {
     let (mut engine, _control) = new_engine();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let program = StagedProgram::from_parts(parts);
     match engine.add_entry(exe, &program) {
         Err(ExecError::Load(error)) => *error,
@@ -730,7 +732,7 @@ fn carries_k(role: StateRole) -> StagedProgram {
 fn a_shared_state_of_another_role_is_refused() {
     let (_, store, map) = layered();
     let (mut engine, _control) = new_engine();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     engine
         .add_entry(exe, &carries_k(StateRole::Recurrent))
         .unwrap();
@@ -943,7 +945,9 @@ fn a_handle_names_only_what_the_engine_that_issued_it_loaded() {
     let (g, store, map) = layered();
     let program = single(&g);
     let load = |engine: &mut Engine<FakeDevice>| {
-        let exe = engine.load_weights(store.clone(), map.clone()).unwrap();
+        let exe = engine
+            .load_weights(store.clone(), map.clone(), None)
+            .unwrap();
         let entry = engine.add_entry(exe, &program).unwrap();
         (exe, entry)
     };
@@ -1001,7 +1005,7 @@ fn a_warm_step_copies_no_input_on_the_host() {
     let g = names.graph(&g);
     let map = Arc::new(names.map());
     let (mut engine, control) = new_engine();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &single(&g)).unwrap();
 
     let values = vec![1.5f32; WIDE];

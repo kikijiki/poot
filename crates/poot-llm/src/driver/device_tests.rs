@@ -5252,6 +5252,7 @@ fn glm53_flash_mtp_chain_matches_the_reference(choice: BackendChoice) {
         .load_weights(
             Arc::new(handle.store().clone()),
             Arc::new(model.weights().clone()),
+            None,
         )
         .unwrap();
     // One entry per program, all on the one executable: the carry is shared by its name and aval.

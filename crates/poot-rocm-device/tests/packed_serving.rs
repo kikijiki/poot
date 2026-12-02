@@ -244,7 +244,7 @@ fn packed_decode_through_the_contract_is_bit_exact() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&graph);
         let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
             .unwrap();
         let entry = engine.add_entry(exe, &staged(target, &named)).unwrap();
         for step in 0..STEPS {
@@ -331,7 +331,7 @@ fn packed_e4m3_per_channel_decode_through_the_contract_is_bit_exact() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&graph);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let entry = engine.add_entry(exe, &staged(target, &named)).unwrap();
     for step in 0..STEPS {
@@ -412,7 +412,7 @@ fn packed_prefill_through_the_contract_is_bit_exact() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&graph);
         let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
             .unwrap();
         let entry = engine.add_entry(exe, &staged(target, &named)).unwrap();
         let values = [(x_key, vec![K, K], DType::F32, one_hot_bytes(K, K, |r| r))];
@@ -482,7 +482,7 @@ fn a_swapped_packed_role_is_refused_before_upload() {
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&graph);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let staged_program = staged(target, &named);
     let Err(error) = engine.add_entry(exe, &staged_program) else {
@@ -676,7 +676,7 @@ fn run_indexed_case(
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(&graph);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let named = buffers.graph(&named, target, table.descriptor);
     let program = staged_rows(target, &named, Some(indexed_rows));
@@ -947,7 +947,7 @@ fn packed_embedding_row_gather_is_bit_exact() {
             let mut weights = ConstWeights::new(&store);
             let named = weights.graph(&graph);
             let exe = engine
-                .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+                .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
                 .unwrap();
             let entry = engine.add_entry(exe, &staged(target, &named)).unwrap();
             let token_ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
@@ -1032,7 +1032,7 @@ fn dense_e4m3_row_gather_is_bit_exact() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&graph);
         let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
             .unwrap();
         let entry = engine.add_entry(exe, &staged(target, &named)).unwrap();
         let id_bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
@@ -1132,7 +1132,7 @@ fn run_dense_activation(
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(graph);
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+        .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
         .unwrap();
     let program = staged(target, &named);
     let entry = engine.add_entry(exe, &program).unwrap();

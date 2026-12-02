@@ -24,6 +24,8 @@ poot-executor.workspace = true
 
 [dev-dependencies]
 poot-blocks = { workspace = true, features = ["test-support"] }
+# The share-declaration check every device's row runs.
+poot-executor = { workspace = true, features = ["test-support"] }
 # This crate's own `tests/*.rs` integration binaries read the gated adapter probe.
 poot-wgpu-device = { path = ".", features = ["test-support"] }
 # The performance-bank example loads a checkpoint through the loader and hashes its plan with

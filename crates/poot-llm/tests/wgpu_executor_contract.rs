@@ -339,7 +339,9 @@ fn qwen2_decode_on_the_contract_matches_the_oracle_and_records_once() {
     let g = decode_graph(&dense(), CAP);
     let store = store_for(&[&g]);
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = exec.load_weights(Arc::new(store.clone()), map).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store.clone()), map, None)
+        .unwrap();
     let program = staged(&named[0], target);
     let class = program.numerics_class();
     let decode = exec.add_entry(exe, &program).unwrap();
@@ -376,7 +378,7 @@ fn prefill_and_decode_entries_share_state_and_reset_without_rerecording() {
     let decode_g = decode_graph(&dense(), CAP);
     let store = Arc::new(store_for(&[&prefill_g, &decode_g]));
     let (named, map) = bind_graphs(&store, &[&prefill_g, &decode_g]);
-    let exe = engine.load_weights(store.clone(), map).unwrap();
+    let exe = engine.load_weights(store.clone(), map, None).unwrap();
     let prefill_program = staged(&named[0], target);
     let decode_program = staged(&named[1], target);
     let prefill_class = prefill_program.numerics_class();
@@ -470,7 +472,7 @@ fn remove_entry_frees_its_arena_and_leaves_the_other_entry_unaffected() {
     let decode_g = decode_graph(&dense(), CAP);
     let store = Arc::new(store_for(&[&prefill_g, &decode_g]));
     let (named, map) = bind_graphs(&store, &[&prefill_g, &decode_g]);
-    let exe = engine.load_weights(store.clone(), map).unwrap();
+    let exe = engine.load_weights(store.clone(), map, None).unwrap();
     let prefill = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
     let decode = engine.add_entry(exe, &staged(&named[1], target)).unwrap();
 
@@ -548,7 +550,7 @@ fn unload_on_the_wgpu_engine_reads_zero_memory() {
     let decode_g = decode_graph(&dense(), CAP);
     let store = Arc::new(store_for(&[&prefill_g, &decode_g]));
     let (named, map) = bind_graphs(&store, &[&prefill_g, &decode_g]);
-    let exe = engine.load_weights(store.clone(), map).unwrap();
+    let exe = engine.load_weights(store.clone(), map, None).unwrap();
     let prefill = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
     let decode = engine.add_entry(exe, &staged(&named[1], target)).unwrap();
     let prompt: Vec<u32> = (0..n as u32).collect();
@@ -596,7 +598,7 @@ fn state_with_same_name_and_other_aval_is_refused() {
     let other = decode_graph(&dense(), CAP + 4);
     let store = Arc::new(store_for(&[&g, &other]));
     let (named, map) = bind_graphs(&store, &[&g, &other]);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     engine.add_entry(exe, &staged(&named[0], target)).unwrap();
     let err = engine
         .add_entry(exe, &staged(&named[1], target))
@@ -655,7 +657,7 @@ fn mid_load_refusal_rolls_back_a_newly_allocated_state_and_leaves_the_existing_e
 
     let store = Arc::new(WeightStore::builder().build());
     let (named, map) = bind_graphs(&store, &[&g1, &g2]);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
     engine
         .step(exe, entry, &StepInputs::new(), &mut NoSync)
@@ -718,7 +720,7 @@ fn binder_and_target_refusals_are_typed() {
     let g = decode_graph(&dense(), CAP);
     let store = Arc::new(store_for(&[&g]));
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let decode = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
     let values = slot_values(&g, &[1], 0);
 
@@ -935,7 +937,7 @@ fn two_phase_state_commit_matches_the_oracle_after_four_steps() {
         .unwrap();
     let store = Arc::new(builder.build());
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
 
     let mut oracle_a = vec![0.0f32; 4];
@@ -1033,7 +1035,7 @@ fn a_state_window_commits_from_its_offset_on_wgpu() {
         "the window is a view of `ext`, so the commit reads it at an offset"
     );
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
 
     let mut oracle = vec![0.0f32; 64];
@@ -1077,7 +1079,9 @@ fn many_layer_prefill_splits_submits_by_dispatch_count_and_matches_the_oracle() 
     let prefill_g = prefill_graph(&cfg, n, cap);
     let store = store_for(&[&prefill_g]);
     let (named, map) = bind_graphs(&store, &[&prefill_g]);
-    let exe = engine.load_weights(Arc::new(store.clone()), map).unwrap();
+    let exe = engine
+        .load_weights(Arc::new(store.clone()), map, None)
+        .unwrap();
     let program = staged(&named[0], target);
     let class = program.numerics_class();
     let prefill = engine.add_entry(exe, &program).unwrap();
@@ -1120,7 +1124,9 @@ fn single_decode_step_crosses_flush_work_by_summed_work_and_matches_the_oracle()
     let g = decode_graph(&cfg, CAP);
     let store = store_for(&[&g]);
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = engine.load_weights(Arc::new(store.clone()), map).unwrap();
+    let exe = engine
+        .load_weights(Arc::new(store.clone()), map, None)
+        .unwrap();
     let program = staged(&named[0], target);
     let class = program.numerics_class();
     let decode = engine.add_entry(exe, &program).unwrap();
@@ -1190,7 +1196,7 @@ fn packed_linear_matches_the_oracle(format: WeightFormat, out: usize, k: usize) 
     };
 
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = engine.load_weights(Arc::new(store), map).unwrap();
+    let exe = engine.load_weights(Arc::new(store), map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
 
     let x_values = fill(k, 0xA5);
@@ -1525,7 +1531,9 @@ fn planted_bad_validation_packet_fails_before_any_output_readback() {
     )
     .unwrap();
 
-    let exe = engine.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = engine
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = engine.add_entry(exe, &staged_program).unwrap();
     let inputs = StepInputs::new();
     let error = match engine.step(exe, entry, &inputs, &mut NoSync) {
@@ -1600,7 +1608,7 @@ fn bf16_embed_weight_feeds_gather_and_decode_gemv_with_no_host_f32_copy() {
     };
 
     let (named, map) = bind_graphs(&store, &[&g]);
-    let exe = engine.load_weights(Arc::new(store), map).unwrap();
+    let exe = engine.load_weights(Arc::new(store), map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&named[0], target)).unwrap();
 
     let idx_value: i32 = 2;

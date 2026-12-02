@@ -29,8 +29,9 @@ use std::sync::{Arc, Mutex};
 
 use poot_codegen::CompiledKernel;
 use poot_executor::{
-    Collectives, Coordinator, Device, DeviceDispatch, DeviceTime, Engine, ExecError, Executor,
-    NativeCounters, SharedKernels, SharedKernelsMismatch, SupportBound, WeightUpload,
+    Collectives, Coordinator, CoordinatorDevice, Device, DeviceDispatch, DeviceTime, Engine,
+    ExecError, Executor, MemoryBound, NativeCounters, Peering, SharedKernels,
+    SharedKernelsMismatch, SupportBound, WeightUpload,
 };
 use poot_graph_plan::{DeviceOptions, Target, multi_device::topology::DeviceId, staged::TargetSet};
 use poot_models::io::InputId;
@@ -824,8 +825,8 @@ pub struct Planner {
 impl Planner {
     /// A planner for `placement` over the devices of `targets`: the footprint it returns names the bytes
     /// each device owns, so each device's budget is checked on its own. Programs are compiled for
-    /// `targets` itself, so a set that states no peer copies ([`TargetSet::with_peer_copies`]) refuses
-    /// a placement whose stages cross devices with [`poot_graph_plan::Capability::PeerCopy`].
+    /// `targets` itself, so a placement whose stages cross two devices that are not peers in it
+    /// ([`TargetSet::peers`]) is refused with [`poot_graph_plan::Capability::PeerCopy`].
     ///
     /// `devices` are the compile facts of the devices planned for (POOT-1505): the real executor's
     /// ([`poot_executor::Executor::device_options`]), so the planned programs are the ones the served driver
@@ -957,8 +958,19 @@ impl Planner {
                     options,
                 )?
             }
+            // The planner's recording devices state no capacity for the host memory a split's staging and
+            // shared homes live in, so it could not admit a split; the real executor's budgets do.
+            Placement::ByStepWidth { .. } => {
+                return Err(
+                    DriverError::from(super::error::InvalidOptions::SplitNotPlanned).into(),
+                );
+            }
             Placement::Pipeline { .. } | Placement::Tensor { .. } => {
-                let coordinator = Coordinator::new(devices)
+                let recorders = devices
+                    .into_iter()
+                    .map(|(id, device)| CoordinatorDevice::new(id, device))
+                    .collect();
+                let coordinator = Coordinator::new(recorders)
                     .map_err(|e| DriverError::Device(ExecError::from(e)))?
                     .planning_for(&self.devices);
                 // The caller's set, not the recorders': it states whether the devices copy to one
@@ -1099,10 +1111,16 @@ impl Device for PlanningDevice {
         self.counters.snapshot_all()
     }
 
-    /// A planning device owns no memory to bound: the footprint it records is what admission checks
-    /// against the real devices' budgets, so a coordinator over planning devices is never short of room.
-    fn free_memory_bytes(&self) -> Option<u64> {
-        Some(u64::MAX)
+    /// A planning device owns no memory: the footprint it records is what the fit admits against the
+    /// real devices' budgets, so a coordinator over planning devices refuses no candidate the fit is
+    /// there to pass over.
+    fn memory_bound(&self) -> MemoryBound {
+        MemoryBound::RecordsOnly
+    }
+
+    /// A coordinator over planning devices copies between them as the planned devices do.
+    fn peering() -> Option<Peering<Self>> {
+        Some(Peering::collectives())
     }
 
     fn allocate(

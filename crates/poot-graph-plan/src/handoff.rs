@@ -26,10 +26,10 @@ use std::num::NonZeroUsize;
 
 use poot_graph_ir::analysis::{NumericsDelta, NumericsProperty};
 use poot_graph_ir::{
-    Builder, BuilderError, Graph, IndexRange, Outputs, Slot, SlotKey, StateRole, StateRows,
-    TensorType, TraceLimits, Traced,
+    Builder, BuilderError, ForwardSlotMap, Graph, IndexRange, Outputs, Slot, SlotKey, StateRole,
+    StateRows, TensorType, TraceLimits, Traced,
 };
-use poot_tensor::DType;
+use poot_tensor::{DType, HostTensor};
 
 use crate::CompileOptions;
 use crate::multi_device::{DeviceId, Home, ResidencyPlan, StateHomes};
@@ -67,16 +67,90 @@ impl HandoffIndex {
 
     /// The input that names the row each transferred row is read from: I32, one word per transferred row, each
     /// a row of the state.
-    // dead-pub: awaits POOT-1277: the driver binds a handoff entry's row indices
     pub fn read_key(self) -> SlotKey {
         SlotKey::new(Slot::Activation, Some(self.tag()))
     }
 
     /// The input that names the row each transferred row is written to: a [`Slot::WriteMap`], so a row named
     /// twice or outside the state is refused where it is bound.
-    // dead-pub: awaits POOT-1277: the driver binds a handoff entry's row indices
     pub fn write_key(self) -> SlotKey {
         SlotKey::new(Slot::WriteMap, Some(self.tag()))
+    }
+}
+
+/// Why the rows a run names cannot be bound to a handoff program.
+#[derive(Debug, thiserror::Error)]
+pub enum HandoffRowsError {
+    /// More rows than the program's entry moves in one run.
+    #[error("{ids} rows named for a {index:?} index of {count}")]
+    TooMany {
+        /// The index.
+        index: HandoffIndex,
+        /// Rows named.
+        ids: usize,
+        /// The entry's count of the index.
+        count: usize,
+    },
+    /// A row is outside the state, or named twice.
+    #[error(transparent)]
+    Rows(#[from] poot_graph_ir::SlotMapError),
+}
+
+/// The rows one run of a handoff program moves, as the two index words it binds: built from one list of row
+/// ids, so row `i` of the transfer is read from and written to the same row of every state of the index.
+/// Nothing else builds the words, so a caller cannot bind a read of one row to a write of another.
+pub struct HandoffRows {
+    index: HandoffIndex,
+    read: HostTensor,
+    write: ForwardSlotMap,
+}
+
+impl HandoffRows {
+    /// The words that move `ids`, in order, through an entry of `count` rows of `index`, over states of
+    /// `extent` rows. Words past `ids` are padding: they write nothing and read row `ids[0]` (any row serves).
+    ///
+    /// # Errors
+    ///
+    /// [`HandoffRowsError`]: more ids than `count`, an id outside `0..extent`, or an id named twice.
+    pub fn new(
+        index: HandoffIndex,
+        count: NonZeroUsize,
+        extent: usize,
+        ids: &[usize],
+    ) -> Result<Self, HandoffRowsError> {
+        if ids.len() > count.get() {
+            return Err(HandoffRowsError::TooMany {
+                index,
+                ids: ids.len(),
+                count: count.get(),
+            });
+        }
+        let word = |id: usize| i32::try_from(id).unwrap_or(i32::MAX);
+        let pad = ids.first().copied().unwrap_or(0);
+        let mut read: Vec<i32> = ids.iter().map(|&id| word(id)).collect();
+        read.resize(count.get(), word(pad));
+        let mut write: Vec<i32> = ids.iter().map(|&id| word(id)).collect();
+        write.resize(count.get(), ForwardSlotMap::PADDING);
+        Ok(Self {
+            index,
+            read: HostTensor::i32(vec![count.get()], read),
+            write: ForwardSlotMap::new(write, extent)?,
+        })
+    }
+
+    /// The index the words belong to.
+    pub fn index(&self) -> HandoffIndex {
+        self.index
+    }
+
+    /// The words of [`HandoffIndex::read_key`].
+    pub fn read(&self) -> &HostTensor {
+        &self.read
+    }
+
+    /// The write map of [`HandoffIndex::write_key`].
+    pub fn write(&self) -> &ForwardSlotMap {
+        &self.write
     }
 }
 
@@ -157,7 +231,6 @@ pub enum HandoffError {
     #[error(
         "device {device:?} compiles its stage of the handoff with {produced:?} arithmetic, not an exact copy"
     )]
-    // dead-pub: awaits POOT-1277: compile_handoff raises it, and the driver does not call that yet
     InexactStage {
         /// The stage's device.
         device: DeviceId,
@@ -189,7 +262,6 @@ struct Move<'p> {
 ///
 /// [`StagedCompileError::Handoff`] ([`HandoffError`]), [`StagedCompileError::NoStateHome`] for a device the plan
 /// gives no home, or what compiling and admitting any staged program refuses.
-// dead-pub: awaits POOT-1277: the driver prepares a handoff entry before a step reads rows another home holds
 pub fn compile_handoff(
     plan: &ResidencyPlan,
     from: DeviceId,

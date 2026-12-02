@@ -10,6 +10,19 @@ use poot_target::dram_channels::DramChannels;
 use poot_target::{MemoryDomain, MemoryTopology, Queried};
 use poot_wgpu_device::device::WgpuDevice;
 
+/// POOT-1276 SC-005: the device exports exactly the mechanisms its topology declares for export, and
+/// answers `Unsupported` for every other. It declares none until POOT-1279.
+///
+/// Mutation: declare `HostAllocation` for export in `WgpuDevice::memory_topology` without implementing
+/// `Device::export`; the row goes red.
+#[test]
+fn the_wgpu_device_exports_exactly_the_mechanisms_it_declares() {
+    let Some(mut device) = open_or_skip(DeviceBackend::Wgpu, WgpuDevice::new()) else {
+        return;
+    };
+    poot_executor::test_support::assert_shares_as_declared(&mut device);
+}
+
 /// POOT-1274: it also states the size of the host's memory, which admission holds the `Host` domain against.
 /// Mutation: make `WgpuContext::memory_topology` report `MemoryDomain::Local`; this row goes red on the iGPU.
 /// Mutation: build the topology with `MemoryTopology::unmeasured`; the memory's size is unknown and the row goes

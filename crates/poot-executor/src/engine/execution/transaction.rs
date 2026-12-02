@@ -68,7 +68,8 @@ fn check_arg_lengths<D: Device>(
 }
 
 impl<D: Device> Execution<D> {
-    /// Walk one stage into the device: every dispatch, then the state commit. Each dispatch's asserted
+    /// Walk one stage into the device: the acquire of every shared home the stage binds, every dispatch,
+    /// the state commit, then the publish of every shared home it wrote. Each dispatch's asserted
     /// lengths are checked against the buffers bound to them first ([`check_arg_lengths`]), so no device
     /// is handed a length its buffer cannot hold.
     fn walk(
@@ -81,6 +82,11 @@ impl<D: Device> Execution<D> {
         let (locals, arena) = buffers;
         let at = |loc| resolve::<D>(loc, locals, arena, held);
         let on_device = device_error(device.backend_name());
+        for &home in &stage.acquires {
+            device
+                .acquire(&held.state[home].buffer)
+                .map_err(&on_device)?;
+        }
         for step in &stage.steps {
             let arg = |bound: &Bound| Arg {
                 buffer: at(bound.loc),
@@ -116,6 +122,11 @@ impl<D: Device> Execution<D> {
         for commit in &stage.commits {
             device
                 .copy(at(commit.src), commit.src_offset, at(commit.dst))
+                .map_err(&on_device)?;
+        }
+        for &home in &stage.publishes {
+            device
+                .publish(&held.state[home].buffer)
                 .map_err(&on_device)?;
         }
         Ok(())

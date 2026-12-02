@@ -293,7 +293,7 @@ fn group(
 
 /// A group over `ordinals` of devices of kind `D`, admitted by `D`'s own capability. `backend` only
 /// labels a refusal or an open failure.
-pub(crate) fn group_of<D: Device>(
+pub(crate) fn group_of<D: Device + 'static>(
     backend: &'static str,
     ordinals: &[usize],
     timing: TimingOptions,

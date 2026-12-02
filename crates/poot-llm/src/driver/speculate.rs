@@ -545,10 +545,10 @@ impl Driver<Serving> {
         let handle = Arc::clone(handle);
         let formats = WeightFormats::from_weight_map(handle.model().weights());
         let weights = Arc::new(handle.model().weights().clone());
-        let exe = self
-            .runtime
-            .executor
-            .load_weights(handle.shared_store().clone(), weights)?;
+        let exe =
+            self.runtime
+                .executor
+                .load_weights(handle.shared_store().clone(), weights, None)?;
         self.speculation.draft = Some(DraftScope {
             handle,
             exe,

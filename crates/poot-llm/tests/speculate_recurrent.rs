@@ -886,8 +886,9 @@ impl Executor for Probed {
         &mut self,
         store: Arc<WeightStore>,
         weights: Arc<WeightMap>,
+        residency: Option<Arc<poot_graph_plan::multi_device::ResidencyPlan>>,
     ) -> Result<ExecutableId, ExecError> {
-        let exe = self.inner.load_weights(store, weights)?;
+        let exe = self.inner.load_weights(store, weights, residency)?;
         self.shared.borrow_mut().exe.get_or_insert(exe);
         Ok(exe)
     }

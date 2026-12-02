@@ -691,6 +691,7 @@ fn every_buffer_is_released_when_the_executable_is_unloaded() {
         .load_weights(
             Arc::new(fixture.store.clone()),
             poot_executor_parity::fixture_weights(fixture),
+            None,
         )
         .expect("the weights load");
     let program = poot_executor_parity::staged_on(&npu.engine, fixture, target);

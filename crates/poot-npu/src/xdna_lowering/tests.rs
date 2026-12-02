@@ -8,16 +8,19 @@ use std::path::PathBuf;
 use crate::aie_kernel_handle;
 use poot_codegen::{CodegenTarget, KernelCache};
 use poot_graph_ir::op::RedOp;
-use poot_graph_ir::{Builder, Graph, TensorType};
+use poot_graph_ir::{Builder, EditError, Eqn, Graph, TensorType};
 use poot_graph_plan::test_support::roomy_body_limits;
 use poot_graph_plan::{
-    AieAbiRefusal, Capability, KernelChoice, NpuTarget, PlanError, Planned, Target, plan_eqn_choice,
+    AieAbiRefusal, Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget,
+    Plan, PlanError, Planned, Region, Target, plan_eqn_choice,
 };
+use poot_kernelgen::{AieMultiply, ContractionTiling};
 use poot_npu_artifacts::{
-    AieAbiMismatch, AieArtifactError, AieBindError, AieBound, AieLimitRefusal, check_aie_bindings,
+    AieAbiMismatch, AieArtifactError, AieBindError, AieBound, AieLimitRefusal, RecipeFault,
+    check_aie_bindings,
 };
 use poot_target::aie::RegionLimits;
-use poot_target::{AieCaps, AieTargetId, Queried, TargetId};
+use poot_target::{AieCaps, AieTargetId, Queried, TargetId, VpuCaps};
 use poot_tensor::DType;
 
 use super::{aie_shape_abi, validate_linked_artifact};
@@ -553,9 +556,20 @@ fn a_shim_transfer_is_bounded_by_the_loops_it_has() {
 /// A matmul `[m, k] x [k, n]` of an F32 `A` and a `B` stored as `weight`, compiled for the XDNA2-like target
 /// under `policy`.
 fn compiled_matmul(
+    extents: [usize; 3],
+    weight: DType,
+    policy: poot_graph_ir::MatmulPrecision,
+) -> Result<poot_graph_plan::Program, poot_graph_plan::CompileError> {
+    compiled_matmul_with(extents, weight, policy, xdna_like_caps(), npu_lowering())
+}
+
+/// [`compiled_matmul`] for a target of `caps` whose lowering is `npu`.
+fn compiled_matmul_with(
     [m, k, n]: [usize; 3],
     weight: DType,
     policy: poot_graph_ir::MatmulPrecision,
+    caps: AieCaps,
+    npu: NpuHandle,
 ) -> Result<poot_graph_plan::Program, poot_graph_plan::CompileError> {
     let g = graph_of(|b| {
         let x = b.constant("a", TensorType::f32(vec![m, k])).unwrap();
@@ -566,17 +580,172 @@ fn compiled_matmul(
     });
     let target = Target::Npu(NpuTarget::Aie {
         target: AieTargetId::Xdna2,
-        caps: xdna_like_caps(),
+        caps,
     });
     poot_graph_plan::compile(
         &g,
         &target,
         &poot_graph_plan::CompileOptions {
-            npu: Some(npu_lowering()),
+            npu: Some(npu),
             ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
         }
         .with_matmul_precision(policy),
     )
+}
+
+/// POOT-1696: a fit refusal of the matrix unit is reported by its own cause where the matmul has no other
+/// schedule (a BF16 `B`): `AieSchedule` where no cut fits, the limit where every cut that fits is past it. The
+/// same refusal leaves an F32 `B` exact where the scalar schedule fits.
+///
+/// No tiling of the unit fits the first three shapes. `[4, 8, 8128]`: 8128 columns over at most 15 tiles leave
+/// a tile at least 1016, whose bf16 `B` and F32 output, each double buffered, are past its 64 KiB.
+/// `[1020, 8, 8]`: `M` is not cut, and its F32 `A` alone, double buffered, is past them. `[36, 520, 1000]` is a
+/// shape of the POOT-1665 review. The last case is a limit: a tile of `[4, 8, 8]` does 320 units of work and
+/// the target takes 256.
+///
+/// Mutation: drop the scalar-schedule condition in `aie_matrix_unit_runs` (fall back on every fit refusal):
+/// every BF16 case is refused as `DtypeLowering`, the old report. Mutation: fall back on `AieSchedule` alone:
+/// the F32 matmul past the work limit is refused instead of running exactly.
+#[test]
+fn a_matrix_unit_fit_refusal_is_reported_by_its_own_cause() {
+    use poot_graph_ir::MatmulPrecision;
+    for extents in [[4, 8, 8128], [1020, 8, 8], [36, 520, 1000]] {
+        assert_eq!(
+            compile_refusal(compiled_matmul(
+                extents,
+                DType::BF16,
+                MatmulPrecision::DEFAULT
+            )),
+            Capability::AieSchedule,
+            "{extents:?}"
+        );
+    }
+    let mut short = xdna_like_caps();
+    short.region.core_work_per_run = Queried::Known(256);
+    let limited = |weight| {
+        compiled_matmul_with(
+            [4, 8, 16],
+            weight,
+            MatmulPrecision::DEFAULT,
+            short,
+            npu_lowering(),
+        )
+    };
+    assert_eq!(
+        compile_refusal(limited(DType::BF16)),
+        Capability::AieLimit(AieLimitRefusal::Exceeded {
+            resource: "core work per run",
+            needed: 320,
+            available: 256,
+        })
+    );
+    // The scalar schedule cuts the 16 columns over 4 tiles of 4, under the limit, which the matrix unit's whole
+    // fragments of 8 cannot.
+    assert_eq!(
+        contraction_of(&limited(DType::F32).expect("the scalar schedule fits")),
+        (
+            poot_graph_ir::OperandPrecision::Exact,
+            AieMultiply::ScalarF32,
+            (4, 1)
+        )
+    );
+}
+
+/// The real lowering, except that the matrix unit's tiling comes back as a link recipe built wrong: the fault the
+/// real one reports as [`AieAbiRefusal::Recipe`], which no shape reaches.
+#[derive(Debug)]
+struct FaultyMatrixUnit(NpuHandle);
+
+/// The fault [`FaultyMatrixUnit`] answers with.
+fn recipe_fault() -> Capability {
+    Capability::AieAbi(AieAbiRefusal::Recipe(AieAbiMismatch::Recipe(
+        RecipeFault::HostToHost { fifo: 3 },
+    )))
+}
+
+impl NpuLowering for FaultyMatrixUnit {
+    fn finalize_serialized(&self, choice: &KernelChoice, caps: &AieCaps) -> Result<(), Capability> {
+        self.0.lowering().finalize_serialized(choice, caps)
+    }
+
+    fn tile_contraction(
+        &self,
+        extents: [usize; 3],
+        multiply: AieMultiply,
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<ContractionTiling, Capability> {
+        match multiply {
+            AieMultiply::Bf16Fragments { .. } => Err(recipe_fault()),
+            AieMultiply::ScalarF32 => self
+                .0
+                .lowering()
+                .tile_contraction(extents, multiply, target, caps),
+        }
+    }
+
+    fn region_fits(
+        &self,
+        graph: &Graph,
+        plans: &[Plan],
+        region: &Region,
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<(), Capability> {
+        self.0
+            .lowering()
+            .region_fits(graph, plans, region, target, caps)
+    }
+
+    fn narrow(&self, graph: &Graph, caps: &VpuCaps) -> Result<Graph, EditError> {
+        self.0.lowering().narrow(graph, caps)
+    }
+
+    fn supports_eqn(&self, graph: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<(), Capability> {
+        self.0.lowering().supports_eqn(graph, eqn, caps)
+    }
+
+    fn check_region(
+        &self,
+        graph: &Graph,
+        region: &Region,
+        caps: &VpuCaps,
+    ) -> Result<(), NpuRegionRefusal> {
+        self.0.lowering().check_region(graph, region, caps)
+    }
+}
+
+/// POOT-1696: a fault in the matrix unit's link recipe is a refusal of the matmul with that cause, not a reason
+/// to run it exactly: an F32 `B`, which the scalar schedule would run, and a BF16 one, which it would not, report
+/// the same fault. Under `Exact` the unit is never asked, so the F32 matmul compiles.
+///
+/// Mutation: fall back on every refusal in `aie_matrix_unit_runs` where the scalar schedule reads the operands:
+/// the F32 matmul compiles exact with no word of the fault.
+#[test]
+fn a_matrix_unit_recipe_fault_is_not_a_reason_to_run_exactly() {
+    use poot_graph_ir::MatmulPrecision;
+    let faulty = || NpuHandle::new(FaultyMatrixUnit(npu_lowering()));
+    for weight in [DType::F32, DType::BF16] {
+        assert_eq!(
+            compile_refusal(compiled_matmul_with(
+                [16, 64, 32],
+                weight,
+                MatmulPrecision::DEFAULT,
+                xdna_like_caps(),
+                faulty()
+            )),
+            recipe_fault(),
+            "{weight:?}"
+        );
+    }
+    compiled_matmul_with(
+        [16, 64, 32],
+        DType::F32,
+        MatmulPrecision::Exact,
+        xdna_like_caps(),
+        faulty(),
+    )
+    .expect("the exact matmul never asks the matrix unit");
 }
 
 /// The precision, multiply and (tiles, runs) of the one matmul of `program`.
@@ -619,11 +788,15 @@ fn compile_refusal(
 
 /// POOT-1665: under the default operand-precision policy the precision pass narrows an AIE matmul to bf16
 /// wherever the matrix unit's schedule plans it (an F32 `A` over a BF16 or an F32 `B`), and the planner puts it
-/// on the unit; under `Exact`, or where no tiling cuts into whole fragments, an F32 matmul keeps the scalar
-/// schedule, and a BF16 operand read exactly has none. A BF16 result has no AIE schedule.
+/// on the unit; under `Exact`, under `Split` (the unit reads no split operand), or where no tiling cuts into
+/// whole fragments, an F32 matmul keeps the scalar schedule. A BF16 operand has no schedule off the unit: read
+/// exactly it is refused as `DtypeLowering`, and one the unit cannot cut is refused with the unit's own
+/// refusal. A BF16 result has no AIE schedule.
 ///
 /// Mutation: answer `None` for an AIE target in `Target::fragment_units`: the BF16 weight is refused as
-/// `DtypeLowering` where the first case expects the matrix unit's schedule.
+/// `DtypeLowering` where the first case expects the matrix unit's schedule. Mutation: drop the matrix-unit
+/// schedule filter in `aie_matrix_unit_runs`: the `Split` matmul is refused as `DtypeLowering` instead of
+/// staying exact.
 #[test]
 fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
     use poot_graph_ir::{FragmentDtype, MatmulPrecision, OperandPrecision};
@@ -644,11 +817,14 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
             "{weight:?}"
         );
     }
-    let exact = compiled_matmul([16, 64, 32], DType::F32, MatmulPrecision::Exact).unwrap();
-    assert_eq!(
-        contraction_of(&exact),
-        (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1))
-    );
+    for policy in [MatmulPrecision::Exact, MatmulPrecision::Split] {
+        let program = compiled_matmul([16, 64, 32], DType::F32, policy).unwrap();
+        assert_eq!(
+            contraction_of(&program),
+            (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1)),
+            "{policy:?}"
+        );
+    }
     // Rows, `K` and columns that are not whole 4 x 8 x 8 fragments: the pass leaves each exact.
     for extents in [[6, 16, 8], [4, 12, 8], [4, 16, 12]] {
         let program = compiled_matmul(extents, DType::F32, MatmulPrecision::DEFAULT).unwrap();
@@ -663,7 +839,7 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
                 DType::BF16,
                 MatmulPrecision::DEFAULT
             )),
-            Capability::DtypeLowering,
+            Capability::AieSchedule,
             "{extents:?}"
         );
     }

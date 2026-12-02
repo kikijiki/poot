@@ -26,10 +26,8 @@ pub enum MemoryDomain {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShareMechanism {
     /// A dma-buf file descriptor.
-    // dead-pub: awaits POOT-1280: XDNA2 exports a buffer object as dma-buf and ROCm imports it
     DmaBuf,
     /// An allocation made in host memory both devices map.
-    // dead-pub: awaits POOT-1279: the Intel NPU exports its host allocation and wgpu imports it
     HostAllocation,
 }
 

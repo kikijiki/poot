@@ -159,7 +159,9 @@ fn run_once_contract_classed(
     let (bound, map) = ConstWeights::bind(g, &store);
     let program = staged(&bound, target);
     let class = program.numerics_class();
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let bytes = exec
@@ -181,7 +183,9 @@ fn run_once_contract_i32(
     let (store, slot_binds) = split_consts_and_slots(g, inputs);
     let (bound, map) = ConstWeights::bind(g, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let bytes = exec
@@ -854,7 +858,9 @@ fn i32_table_gather_is_exact_beyond_f32_cross_backend() {
     let store = builder.build();
     let (bound, map) = ConstWeights::bind(&g, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let tokens = SlotBind {
         key: g
@@ -998,7 +1004,9 @@ fn random_uniform_cross_backend() {
     let store = WeightStore::builder().build();
     let (bound, map) = ConstWeights::bind(&g, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let seed_bytes: Vec<u8> = seed_data.iter().flat_map(|v| v.to_le_bytes()).collect();
     let bind = SlotBind {
@@ -1045,7 +1053,9 @@ fn run_gumbel_family_contract(
     let store = builder.build();
     let (bound, map) = ConstWeights::bind(g, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let mut binds = Vec::new();
     if let Some((_, shape, data)) = &top_k {

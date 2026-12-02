@@ -16,12 +16,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use poot_executor::{
-    Coordinator, CoordinatorCounters, DetailedTiming, Device, DeviceCounters, DeviceGroup, Engine,
-    Executor, NoSync,
+    Coordinator, CoordinatorCounters, CoordinatorDevice, DetailedTiming, Device, DeviceCounters,
+    DeviceGroup, Engine, Executor, NoSync,
 };
 use poot_executor_parity::token_step::{TokenStep, decode_steps};
 use poot_graph_ir::analysis::Tier2Class;
 use poot_graph_ir::{IndexRange, Slot};
+use poot_graph_plan::multi_device::Route;
 use poot_graph_plan::{
     CompileLimits, CompileOptions, ShardRule, multi_device::topology::DeviceId,
     staged::DevicePlacement, staged::ExpertPlacement, staged::Partition, staged::StagedProgram,
@@ -110,7 +111,7 @@ fn single_device(mapped: &MappedModel, steps: &[TokenStep]) -> (Vec<Vec<f32>>, T
     let target = device.target();
     let mut engine = Engine::new(device);
     let exe = engine
-        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map))
+        .load_weights(Arc::clone(&mapped.store), Arc::clone(&mapped.map), None)
         .unwrap();
     let g = trace(&*mapped.model, &mapped.map, 1, CAPACITY);
     let program = poot_graph_plan::test_support::compile_single(&g, target, &options())
@@ -180,24 +181,21 @@ fn print_launch_cost(
 
 /// A tensor-parallel coordinator that has prepared the fixture's decode entry on both devices.
 struct Group {
-    coordinator: Coordinator<PtxDevice>,
+    coordinator: Coordinator,
     exe: poot_executor::ExecutableId,
     entry: poot_executor::EntryId,
     program: StagedProgram,
 }
 
+/// The coordinator over `devices`, and the fixture's program as it plans it: against the coordinator's
+/// own target set, which says which pairs copy to one another.
 fn tensor_parallel(devices: Vec<PtxDevice>, mapped: &MappedModel) -> Group {
-    let ids: Vec<DeviceId> = (0..devices.len() as u32).map(DeviceId).collect();
-    let set = TargetSet::new(
-        ids.iter()
-            .zip(&devices)
-            .map(|(&id, device)| (id, device.target(), device.memory_topology()))
-            .collect(),
-    )
-    .unwrap()
-    .with_peer_copies();
-    let program = tensor_program(mapped, &set);
-    let mut coordinator = Coordinator::new(ids.into_iter().zip(devices).collect()).unwrap();
+    let ranks = (0u32..)
+        .zip(devices)
+        .map(|(rank, device)| CoordinatorDevice::new(DeviceId(rank), device))
+        .collect();
+    let mut coordinator = Coordinator::new(ranks).unwrap();
+    let program = tensor_program(mapped, &coordinator.target_set());
     let exe = coordinator
         .load_tensor_weights(
             Arc::clone(&mapped.store),
@@ -211,6 +209,53 @@ fn tensor_parallel(devices: Vec<PtxDevice>, mapped: &MappedModel) -> Group {
         exe,
         entry,
         program,
+    }
+}
+
+/// POOT-1276 SC-006: between GPUs every transfer takes the peer route: each is a copy the sending GPU
+/// recorded, and no byte of it passes through host staging.
+///
+/// Mutation: admit every transfer as `HostStaged` in `Coordinator::plan`; staged bytes, staging
+/// buffers and host waits appear and this goes red.
+fn assert_peer_without_staging(group: &Group, counters: &CoordinatorCounters, label: &str) {
+    assert!(
+        group
+            .program
+            .transfers()
+            .iter()
+            .all(|transfer| transfer.route == Route::Peer),
+        "{label}: the planned routes are peer routes"
+    );
+    for device in &counters.devices {
+        assert_eq!(
+            (
+                device.staged_bytes,
+                device.staging_allocations,
+                device.host_waits
+            ),
+            (0, 0, 0),
+            "{label}: no transfer of {:?} is staged through the host",
+            device.device
+        );
+        assert!(
+            device.transfer_bytes > 0 && device.native.peer_copies > 0,
+            "{label}: {:?} sent by peer copy: {device:?}",
+            device.device
+        );
+    }
+    for support in group
+        .coordinator
+        .support(group.exe, group.entry)
+        .expect("the entry's support")
+    {
+        assert_eq!(
+            (
+                support.planned.host_staging_bytes,
+                support.actual.host_staging_bytes
+            ),
+            (0, 0),
+            "{label}: {support:?}"
+        );
     }
 }
 
@@ -242,6 +287,7 @@ fn assert_tensor_parallel_matches_single(
         world,
         "{label}: one counter per rank"
     );
+    assert_peer_without_staging(&group, &counters, label);
     for device in &counters.devices {
         assert!(
             device.sessions >= 1 && device.launches >= 1 && device.transfers >= 1,

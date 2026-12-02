@@ -29,15 +29,16 @@ pub enum TimingOptions {
 }
 
 impl TimingOptions {
-    /// Whether an executor over `device` may retain what these options ask for: detail needs a device
-    /// that measures it. The one check every executor makes when it is built.
-    pub(crate) fn admit<D: crate::Device>(&self, device: &D) -> Result<(), DeviceTimingUnmeasured> {
+    /// Whether an executor over a device of `backend` that `measures` its device time, or does not,
+    /// ([`crate::Device::measures_device_time`]) may retain what these options ask for: detail needs a
+    /// device that measures it. The one check every executor makes of each device when it is built.
+    pub(crate) fn admit(
+        &self,
+        measures: bool,
+        backend: &'static str,
+    ) -> Result<(), DeviceTimingUnmeasured> {
         match self {
-            TimingOptions::Detailed(_) if !device.measures_device_time() => {
-                Err(DeviceTimingUnmeasured {
-                    backend: device.backend_name(),
-                })
-            }
+            TimingOptions::Detailed(_) if !measures => Err(DeviceTimingUnmeasured { backend }),
             TimingOptions::CountersOnly | TimingOptions::Detailed(_) => Ok(()),
         }
     }

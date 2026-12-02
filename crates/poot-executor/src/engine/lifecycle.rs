@@ -3,10 +3,10 @@
 use crate::device::Device;
 use crate::engine::Engine;
 use crate::error::ExecError;
-use crate::step::{StepLifecycle, StepMeasurement};
+use crate::step::{Enqueued, StepLifecycle, StepMeasurement};
 use crate::{EntryId, ExecutableId, HostSync, LateInputs, StepInputs};
 use poot_graph_ir::SlotKey;
-use poot_profile::{HostTiming, ReplayTiming};
+use poot_profile::HostTiming;
 
 impl<D: Device> StepLifecycle for Engine<D> {
     fn bind_step(
@@ -24,23 +24,29 @@ impl<D: Device> StepLifecycle for Engine<D> {
             .bind(&mut self.executables, exe, entry, inputs, late)
     }
 
-    /// The stages share one in-order queue and every backend's `replay` only enqueues, so the engine
-    /// waits only at the completion.
+    /// The stages share one in-order queue and every backend's `replay` only enqueues, so ordering
+    /// them takes no wait and none is reported. The drain at a program's host sync point is not one:
+    /// it stays in the enqueue's time and is counted in
+    /// [`ExecutorStats::sync_wait_ns`](crate::ExecutorStats::sync_wait_ns).
     fn enqueue_step(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<ReplayTiming, ExecError> {
-        self.execution.enqueue(
+    ) -> Result<Enqueued, ExecError> {
+        let replay = self.execution.enqueue(
             &mut self.executables,
             self.kernels.loaded(),
             exe,
             entry,
             sync,
             late,
-        )
+        )?;
+        Ok(Enqueued {
+            replay,
+            waited: std::time::Duration::ZERO,
+        })
     }
 
     fn complete_step(

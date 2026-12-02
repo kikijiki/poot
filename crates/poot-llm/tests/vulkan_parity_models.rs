@@ -129,6 +129,7 @@ fn sixteen_replayed_steps_record_once() {
         .load_weights(
             Arc::new(fixture.store.clone()),
             poot_executor_parity::fixture_weights(&fixture),
+            None,
         )
         .unwrap();
     let program = poot_executor_parity::staged(&fixture, target);

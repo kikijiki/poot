@@ -48,7 +48,11 @@ pub fn run_coresident(
     let mut loaded = Vec::with_capacity(fixtures.len());
     for (i, fixture) in fixtures.iter().enumerate() {
         let exe = exec
-            .load_weights(Arc::new(fixture.store.clone()), fixture_weights(fixture))
+            .load_weights(
+                Arc::new(fixture.store.clone()),
+                fixture_weights(fixture),
+                None,
+            )
             .at(|| format!("fixture {i}: load_weights"))?;
         let entry = exec
             .add_entry(exe, &staged_on(exec, fixture, target))

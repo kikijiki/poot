@@ -151,7 +151,7 @@ fn load_consts(
     let mut weights = ConstWeights::new(&store);
     let named = weights.graph(g);
     let exe = engine
-        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()))
+        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()), None)
         .expect("load_weights");
     (exe, named)
 }

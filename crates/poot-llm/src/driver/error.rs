@@ -73,6 +73,14 @@ pub enum Unsupported {
     /// `driver::features`.
     #[error(transparent)]
     Incompatible(Incompatible),
+    /// The homes of the carried state over the devices of a width split cannot be planned.
+    #[error(transparent)]
+    Residency(Box<poot_graph_plan::multi_device::ResidencyPlanError>),
+    /// A width split needs the KV layout to plan the homes of the carried state, and none is admitted yet.
+    #[error(
+        "a width split plans the carried state's homes for the admitted KV layout, and none is admitted"
+    )]
+    NoLayoutForHomes,
 }
 
 /// Why a [`DraftPolicy`](crate::driver::DraftPolicy) is refused at `prepare`.
@@ -376,6 +384,48 @@ pub enum InvalidOptions {
     /// over zero.
     #[error("a tensor placement needs at least one device")]
     TensorWithoutDevices,
+    /// A width split names two distinct devices of the executor.
+    #[error(
+        "a width split sends wide steps to rank {wide} and narrow ones to rank {narrow}: two distinct ranks of the executor's {devices} devices"
+    )]
+    StepWidthRanks {
+        /// The rank the wide steps go to.
+        wide: usize,
+        /// The rank the narrow steps go to.
+        narrow: usize,
+        /// Devices the executor names.
+        devices: usize,
+    },
+    /// A split at one token over a wide device that declares widths sends every step to it, padded to a
+    /// declared width; the model's state or the KV layout takes no padded step.
+    #[error(
+        "a width split from one token pads every decode step to a declared width, which this model's state or KV layout does not take"
+    )]
+    WideFromOneNeedsPadding,
+    /// A wide device that declares widths counts rows times tokens, so a row bucket above one is a width of
+    /// its own; the driver feeds it the one-row entries only.
+    #[error("a wide device that declares step widths serves one row; the shapes name {rows} rows")]
+    WideDeviceOneRow {
+        /// The row count that was named.
+        rows: usize,
+    },
+    /// The capacity planner plans no width split: its recording devices state no capacity for the host
+    /// memory the split's staging and shared homes live in.
+    #[error(
+        "the capacity planner does not plan a width split: its devices state no host memory capacity"
+    )]
+    SplitNotPlanned,
+    /// The wide device compiles a step of no width the driver can feed it: its target declares none (or
+    /// none at least `wide_from` tokens, within the trace limit and a multiple of the model's granule).
+    #[error(
+        "the wide device compiles no step of at least {wide_from} tokens within the trace limit of {max_tokens}"
+    )]
+    NoStepWidth {
+        /// The smallest step the wide device is sent.
+        wide_from: usize,
+        /// The most new tokens one traced step may carry.
+        max_tokens: usize,
+    },
     /// A driver admits one KV layout, and one pool size: state avals pin one cache per driver.
     #[error("the driver already admitted a different KV layout or pool size")]
     LayoutChanged,
@@ -543,6 +593,10 @@ pub enum DriverError {
     /// The text codec could not decode the generated tokens.
     #[error("detokenization: {0}")]
     Text(#[source] Box<TextError>),
+    /// A handoff run named rows its program cannot move: the driver built them from its own tables, so
+    /// this is a defect of the driver's account of which device holds what.
+    #[error(transparent)]
+    Handoff(#[from] poot_graph_plan::handoff::HandoffRowsError),
     /// A step's write map names a pool slot twice or one outside the pool: the block table handed two
     /// tokens one slot, so the step was not run.
     #[error("the step's write map is not one owner per slot: {0}")]
@@ -584,6 +638,7 @@ impl DriverError {
             DriverError::Model(_)
             | DriverError::Device(_)
             | DriverError::Load(_)
+            | DriverError::Handoff(_)
             | DriverError::WriteMap(_)
             | DriverError::Text(_) => FailureClass::Fault,
         }

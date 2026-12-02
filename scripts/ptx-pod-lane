@@ -37,6 +37,8 @@
 # image pull). Use it for any multi-step session (a hold, an ABBA, a red/green on one pod): every step but the last needs it,
 # because a plain `exec` deletes its pod the moment its command exits, which strands a session still in progress. The kept
 # pod bills until its window ends (the last step without --keep-warm tears it down; `reap` takes it after the window).
+# Every exec runs with a kernel cache of its own (`poot-orchestrator exec` exports a new, empty POOT_KERNEL_CACHE_DIR), so a
+# kept-warm pod does not hand this lane the kernels of an earlier exec (a step compiles cold).
 # --no-device-lane runs only the checkpoint rows, speed runs or calibration (no `test-device-ptx`, kernelgen emit,
 # ptx-check or gate). It excludes --bank-case: the pod runs the bank cases after the device lane.
 #

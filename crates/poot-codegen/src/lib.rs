@@ -310,7 +310,7 @@ pub fn compile(
 }
 
 /// The external tools [`compile`] shells out to, resolved from the environment once per compile.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Toolchain {
     /// `$POOT_LLC` or `llc` on PATH: lowers SPIR-V and PTX.
     llc: String,
@@ -392,7 +392,19 @@ pub fn compile_with(
     toolchain: &Toolchain,
 ) -> Result<String, CodegenError> {
     let ir = emit::emit_llvm_ir(body, target)?;
+    lower(&ir, target, out, toolchain)?;
+    Ok(ir)
+}
 
+/// Everything [`compile_with`] does after emission: the tool lowers `ir` to the artifact for `target`, and the
+/// SPIR-V post-processing fixes it up. What an artifact is a function of is `ir`, `target`, the tool and this
+/// function, so a cache that keys on `ir` ([`KernelCache`]) is keyed on everything emission ran.
+fn lower(
+    ir: &str,
+    target: CodegenTarget,
+    out: &Path,
+    toolchain: &Toolchain,
+) -> Result<(), CodegenError> {
     // The `.ll` scratch and the object llc writes must be unique across all concurrent compiles in this
     // process. `out` is content-addressed (same `body`+arch -> same `out`), so two threads compiling the
     // same body would otherwise race on a half-written intermediate/object and publish a corrupt artifact
@@ -406,7 +418,7 @@ pub fn compile_with(
 
     // Resolve the tool before writing anything, so a missing toolchain leaves no scratch behind.
     let tool = tool_command(target, toolchain, &ll_path, &tmp_out)?;
-    std::fs::write(&ll_path, &ir)?;
+    std::fs::write(&ll_path, ir)?;
     let llc_res = run_tool(tool, target);
     // Always drop the .ll scratch so it does not accumulate.
     let _ = std::fs::remove_file(&ll_path);
@@ -422,7 +434,7 @@ pub fn compile_with(
     }
     // Atomic publish onto the content-addressed path (same directory, so the rename is atomic).
     std::fs::rename(&tmp_out, out)?;
-    Ok(ir)
+    Ok(())
 }
 
 /// Derive unique per-compile scratch paths (the `.ll` and the temp object llc writes) next to the

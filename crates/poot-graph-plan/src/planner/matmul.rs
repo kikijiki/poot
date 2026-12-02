@@ -300,6 +300,61 @@ fn aie_multiply(precision: OperandPrecision, [a, b, out]: [DType; 3]) -> Option<
     }
 }
 
+/// The dtypes of `A`, `B` and the result of the matmul `eqn`; `None` for any other equation.
+fn aie_matmul_dtypes(g: GraphTables<'_>, eqn: &Eqn) -> Option<[DType; 3]> {
+    if !matches!(eqn.op, OpKind::MatMul { .. }) {
+        return None;
+    }
+    let ids = value_ids(eqn);
+    let (&a, &b) = (ids.first()?, ids.get(1)?);
+    Some([g.aval(a).dtype, g.aval(b).dtype, g.aval(eqn.out).dtype])
+}
+
+/// Whether the AIE core's matrix unit runs `eqn`, a matmul read narrowed (POOT-1665, POOT-1696): what
+/// `select_operand_precision` asks on an AIE target. `plan` is the planner's one plan of the equation. The
+/// rule is plain: under `narrow` an F32 matmul is rounded to bf16 wherever the unit admits it, with no cost to
+/// weigh (a long chain of very small matmuls is slower than exact, which is what `exact` is for), and `exact`
+/// never asks.
+///
+/// An equation with no matrix-unit schedule at all (not a matmul, a split read, or dtypes the unit does not
+/// take) is not the unit's, and is not planned here: it stays exact, and its exact plan says what the target
+/// lacks for it. Of the unit's own refusals, only the two that say this cut does not fit the part
+/// ([`Capability::AieSchedule`] and [`Capability::AieLimit`]) leave the matmul exact, and only where the scalar
+/// schedule reads its operands. A fit refusal with no scalar schedule to fall back on (a BF16 operand) is the
+/// matmul's refusal, and so is every other one, a link recipe built wrong among them.
+///
+/// # Errors
+///
+/// The unit's refusal, with its own cause, where the matmul cannot stay exact.
+pub(super) fn aie_matrix_unit_runs(
+    g: &Graph,
+    eqn: &Eqn,
+    plan: impl FnOnce() -> Result<Planned, PlanError>,
+) -> Result<bool, PlanError> {
+    let Some(dtypes) = aie_matmul_dtypes(GraphTables::from(g), eqn) else {
+        return Ok(false);
+    };
+    let precision = eqn.op.operand_precision().unwrap_or_default();
+    if !matches!(
+        aie_multiply(precision, dtypes),
+        Some(kg::AieMultiply::Bf16Fragments { .. })
+    ) {
+        return Ok(false);
+    }
+    match plan() {
+        Ok(_) => Ok(true),
+        Err(PlanError::Refused(refusal))
+            if matches!(
+                refusal.missing,
+                Capability::AieSchedule | Capability::AieLimit(_)
+            ) && aie_multiply(OperandPrecision::Exact, dtypes).is_some() =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// An AIE target's plan of a matmul (POOT-1283, POOT-1665): a dense `[M, K] x [K, N]` product to F32, over exact
 /// F32 operands or operands narrowed to bf16, cut as the NPU's lowering says fits the part. Every other
 /// contraction is refused: a batched, broadcast, split, f16 or epilogue-carrying one, or one whose result is not
@@ -310,17 +365,15 @@ pub(super) fn plan_aie(
     caps: &AieCaps,
     npu: &dyn NpuLowering,
 ) -> Result<Planned, PlanError> {
-    let PlanCtx { g, eqn, odt, .. } = *ctx;
+    let PlanCtx { g, eqn, .. } = *ctx;
     let site = ctx.site(target);
     let OpKind::MatMul { precision, .. } = &eqn.op else {
         return Err(site.refuse(Capability::GpuOnly));
     };
-    let ids = value_ids(eqn);
-    let (Some(&a), Some(&b)) = (ids.first(), ids.get(1)) else {
-        return Err(site.refuse(Capability::DtypeLowering));
-    };
-    let multiply = aie_multiply(*precision, [g.aval(a).dtype, g.aval(b).dtype, odt])
+    let multiply = aie_matmul_dtypes(g, eqn)
+        .and_then(|dtypes| aie_multiply(*precision, dtypes))
         .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
+    let ids = value_ids(eqn);
     let shape = |position: usize| ids.get(position).map(|&id| g.aval(id).shape.as_slice());
     let (Some(&[m, k]), Some(&[bk, n])) = (shape(0), shape(1)) else {
         return Err(site.refuse(Capability::AieSchedule));

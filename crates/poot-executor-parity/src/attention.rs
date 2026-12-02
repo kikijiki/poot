@@ -805,6 +805,7 @@ pub fn assert_split_kv_pipeline_matches_the_oracle(
         .load_weights(
             std::sync::Arc::clone(&store),
             std::sync::Arc::new(weights.map()),
+            None,
         )
         .at(call("load_weights"))?;
     let entry = exec.add_entry(exe, &program).at(call("add_entry"))?;

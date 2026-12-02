@@ -49,7 +49,7 @@ PORT_POOT="${PORT_POOT:-8080}"; PORT_VLLM="${PORT_VLLM:-8000}"; PORT_LLAMA="${PO
 mkdir -p "$OUT/raw" "$OUT/logs" "$WORK"
 export PATH="/root/.local/bin:/usr/local/cuda/bin:$PATH"
 # Kernels are generated at runtime; one cache dir so the first phase pays and the rest reuse (recorded below).
-export POOT_KERNEL_CACHE_DIR="$WORK/poot-kernel-cache"
+export POOT_KERNEL_CACHE_DIR="${POOT_KERNEL_CACHE_DIR:-$WORK/poot-kernel-cache}"   # the exec's own directory when it gave one
 export VLLM_USE_FLASHINFER_SAMPLER=0 HF_HUB_DISABLE_TELEMETRY=1 HF_XET_HIGH_PERFORMANCE=1
 START=$(date +%s)
 : >"$OUT/phases.tsv"; : >"$OUT/commands.tsv"

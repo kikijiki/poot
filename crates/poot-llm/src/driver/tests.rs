@@ -842,8 +842,9 @@ impl Executor for Counting {
         &mut self,
         store: Arc<WeightStore>,
         weights: Arc<WeightMap>,
+        residency: Option<Arc<poot_graph_plan::multi_device::ResidencyPlan>>,
     ) -> Result<ExecutableId, ExecError> {
-        self.inner.load_weights(store, weights)
+        self.inner.load_weights(store, weights, residency)
     }
 
     fn add_entry(

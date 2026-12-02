@@ -480,6 +480,7 @@ fn live_shadow_bytes(state: &[Carried]) -> u64 {
         .load_weights(
             Arc::new(WeightStore::builder().build()),
             Arc::new(WeightMap::default()),
+            None,
         )
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
@@ -733,6 +734,7 @@ fn measure(backend: DeviceBackend, choice: BackendChoice) {
             .load_weights(
                 Arc::new(WeightStore::builder().build()),
                 Arc::new(WeightMap::default()),
+                None,
             )
             .unwrap();
         let arms = [

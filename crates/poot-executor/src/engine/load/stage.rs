@@ -155,12 +155,29 @@ impl<D: Device> EntryLoader<'_, D> {
             validation_sources.push((loc, source.lane_count));
         }
 
+        // The shared homes the stage binds, acquired by its recording, and those among them whose next
+        // value is not the value it read, published by it.
+        let mut acquires = Vec::new();
+        let mut publishes = Vec::new();
+        for (state_input, state_output) in g.state() {
+            if let Some((Loc::State(index), _)) = values[state_input]
+                && self.loaded.state[index].shared
+            {
+                acquires.push(index);
+                if state_output != state_input {
+                    publishes.push(index);
+                }
+            }
+        }
+
         stages.push(StageRun {
             id: stage,
             recording: None,
             recordings: 0,
             replays: 0,
             steps,
+            acquires,
+            publishes,
             commits,
             output,
             preserve_output,

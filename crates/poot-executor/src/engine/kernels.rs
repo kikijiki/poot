@@ -16,7 +16,7 @@ use std::num::NonZeroU64;
 pub(super) struct KernelTable<D: Device> {
     /// The loaded kernels; a step names one by its index.
     loaded: Vec<D::Kernel>,
-    /// Keyed by the compiled `Body`'s own content fingerprint (`KernelCache::key`, Card 656), never
+    /// Keyed by the compiled `Body`'s own content fingerprint (`KernelCache::kernel_id`, Card 656), never
     /// the planner's display `key` string: two equations can share a display key while compiling to
     /// different bodies (SC-024), and a string-keyed fast path here would alias the second one onto
     /// the first's kernel before ever reaching `cache`'s own content-keyed lookup below.
@@ -141,7 +141,7 @@ impl<D: Device> KernelTable<D> {
         max_artifact_bytes: NonZeroU64,
     ) -> Result<CompiledKernel, ExecError> {
         let cache = kernel_cache_of(&self.cache, target)?;
-        let id = cache.key(body).id();
+        let id = cache.kernel_id(body);
         let resolve = || cache.load_or_compile(body, max_artifact_bytes);
         let codegen_error = |source| DeviceLoadError::Codegen {
             key: key.to_string(),
@@ -201,7 +201,7 @@ impl<D: Device> KernelTable<D> {
 
     /// Kernel index for `body`, compiling it for this device's target on first use (Card 656: the full
     /// verified `Body` is the cache's identity, not a display key - `index` itself keys on
-    /// `KernelCache::key(body)`'s content fingerprint, so two equations sharing a planner `key`
+    /// `KernelCache::kernel_id(body)`'s content fingerprint, so two equations sharing a planner `key`
     /// string but compiling to different bodies never collide here, before `cache`'s own
     /// content-keyed lookup ever runs). `key` is used only as the device's debug label.
     pub(super) fn kernel(
@@ -212,7 +212,7 @@ impl<D: Device> KernelTable<D> {
         max_artifact_bytes: NonZeroU64,
     ) -> Result<usize, ExecError> {
         let target = device.target().id();
-        let id = kernel_cache_of(&self.cache, target)?.key(body).id();
+        let id = kernel_cache_of(&self.cache, target)?.kernel_id(body);
         if let Some(&index) = self.index.get(&id) {
             return Ok(index);
         }

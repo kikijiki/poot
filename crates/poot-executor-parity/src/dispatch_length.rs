@@ -232,7 +232,7 @@ pub fn over_length_dispatch_is_refused<D: Device + 'static>(device: D) {
     )
     .expect("the fixture compiles");
     let mut engine = Engine::new(device);
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
 
     let error = engine

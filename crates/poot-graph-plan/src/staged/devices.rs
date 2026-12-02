@@ -8,7 +8,7 @@
 use crate::refusal::RefusalDtypes;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use poot_graph_ir::{Atom, ComputedConst, Graph, Storage, TensorType, ValueId};
+use poot_graph_ir::{Atom, Graph, Storage, TensorType, ValueId};
 
 use super::{
     DeviceId, DevicePlacement, Partition, StageId, StagedCompileError, TargetSet, Transfer,
@@ -17,7 +17,7 @@ use crate::multi_device::accounting::value_bytes;
 use crate::multi_device::{AdmittedDevice, ByteCategories, DomainKey, admit_capacity};
 use crate::passes::BoundaryDescriptor;
 use crate::predicates::GraphTables;
-use crate::{Capability, Program, Refusal, Target};
+use crate::{Capability, Plan, Program, Refusal, Target};
 
 /// What the partition asked for that this slice cannot do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,15 +137,12 @@ pub(super) fn admit_peer_copies(
     placement: &Placement,
     targets: &TargetSet,
 ) -> Result<(), StagedCompileError> {
-    if targets.peer_copies() {
-        return Ok(());
-    }
     let device_of = |stage: usize| placement.stages[stage].device;
     let Some(boundary) = boundaries.iter().find(|boundary| {
-        boundary
-            .consuming_stages
-            .iter()
-            .any(|&consumer| device_of(consumer) != device_of(boundary.producing_stage))
+        let producer = device_of(boundary.producing_stage);
+        boundary.consuming_stages.iter().any(|&consumer| {
+            device_of(consumer) != producer && !targets.peers(producer, device_of(consumer))
+        })
     }) else {
         return Ok(());
     };
@@ -215,26 +212,70 @@ pub(super) fn check_shared_weights(stage_graphs: &[&Graph]) -> Result<(), Staged
     Ok(())
 }
 
-/// What two stages on one device share one buffer of: a store key, or a computed constant's payload. A
-/// constant with no key is local to its stage, so it is never merged with another stage's.
+/// What two stages on one device share one buffer of: a store key, or a carried state's name. A constant
+/// with no key is local to its stage, so it is never merged with another stage's.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SharedBuffer {
-    Key(String),
-    Computed(ComputedConst),
+    Weight(String),
+    State(String),
     Local(StageId, ValueId),
 }
 
-/// The bytes each distinct device holds for `stages` and the transfers between them: unique weights and
-/// computed constants (a store key a device's stages share is one buffer), carried state, every stage's
-/// retained arena, the stage inputs that are not boundary values, and the boundary buffers a transfer
-/// delivers.
+/// The bytes each distinct device holds for `stages` and the transfers between them: what an entry of
+/// them allocates for itself ([`entry_footprints`]), and what executables and entries share: each
+/// weight once (a store key a device's stages share is one buffer) and each carried state once.
 pub(super) fn device_footprints(
     stages: &[(StageId, DeviceId, Program)],
     transfers: &[Transfer],
     links: &[super::Link],
 ) -> BTreeMap<DeviceId, ByteCategories> {
-    let mut usage: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
+    let mut usage = entry_footprints(stages, transfers, links);
     let mut shared: HashSet<(DeviceId, SharedBuffer)> = HashSet::new();
+    for (stage, device, program) in stages {
+        let graph = program.graph();
+        let categories = usage.entry(*device).or_default();
+        for &input in graph.inputs() {
+            let meta = graph.meta(input);
+            let bytes = value_bytes(
+                &meta.aval,
+                program.storage().storage(input).buffer_storage(),
+            );
+            let (key, total) = match meta.storage {
+                Storage::Const => (
+                    match meta.name() {
+                        Some(name) => SharedBuffer::Weight(name.into_owned()),
+                        None => SharedBuffer::Local(*stage, input),
+                    },
+                    &mut categories.dense_constants,
+                ),
+                Storage::State => (
+                    match meta.name() {
+                        Some(name) => SharedBuffer::State(name.into_owned()),
+                        None => SharedBuffer::Local(*stage, input),
+                    },
+                    &mut categories.state,
+                ),
+                Storage::Computed(_) | Storage::Slot(_) | Storage::Device => continue,
+            };
+            if shared.insert((*device, key)) {
+                *total = total.saturating_add(bytes);
+            }
+        }
+    }
+    usage
+}
+
+/// The bytes one entry of `stages` allocates for itself on each distinct device, beside the weights and
+/// carried states it shares with other entries: each stage's computed constants and dispatch metadata
+/// buffers, one buffer per input slot of a device, each preserved output, the device's one activation
+/// arena, and the boundary buffers a transfer delivers. Every device with a stage has a footprint.
+pub(super) fn entry_footprints(
+    stages: &[(StageId, DeviceId, Program)],
+    transfers: &[Transfer],
+    links: &[super::Link],
+) -> BTreeMap<DeviceId, ByteCategories> {
+    let mut usage: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
+    let mut slots: HashSet<(DeviceId, poot_graph_ir::SlotKey)> = HashSet::new();
     for (stage, device, program) in stages {
         let graph = program.graph();
         let boundary_inputs: HashSet<ValueId> = links
@@ -244,39 +285,46 @@ pub(super) fn device_footprints(
             .filter(|(_, to)| to == stage)
             .filter_map(|(id, _)| program.boundary_input(id))
             .collect();
-        let mut categories = usage.get(device).copied().unwrap_or_default();
+        let bytes_of = |value: ValueId| {
+            value_bytes(
+                graph.aval(value),
+                program.storage().storage(value).buffer_storage(),
+            )
+        };
+        let categories = usage.entry(*device).or_default();
         for &input in graph.inputs() {
             let meta = graph.meta(input);
-            let bytes = value_bytes(
-                &meta.aval,
-                program.storage().storage(input).buffer_storage(),
-            );
             match meta.storage {
-                Storage::Const => {
-                    let key = match meta.name() {
-                        Some(name) => SharedBuffer::Key(name.into_owned()),
-                        None => SharedBuffer::Local(*stage, input),
-                    };
-                    if shared.insert((*device, key)) {
-                        categories.dense_constants =
-                            categories.dense_constants.saturating_add(bytes);
+                Storage::Computed(_) => {
+                    categories.dense_constants =
+                        categories.dense_constants.saturating_add(bytes_of(input));
+                }
+                Storage::Slot(_) => {
+                    let first = meta
+                        .slot_key()
+                        .is_none_or(|key| slots.insert((*device, key.clone())));
+                    if first && !boundary_inputs.contains(&input) {
+                        categories.activations =
+                            categories.activations.saturating_add(bytes_of(input));
                     }
                 }
-                Storage::Computed(computed) => {
-                    if shared.insert((*device, SharedBuffer::Computed(computed))) {
-                        categories.dense_constants =
-                            categories.dense_constants.saturating_add(bytes);
-                    }
+                Storage::Device => {
+                    categories.activations = categories.activations.saturating_add(bytes_of(input));
                 }
-                Storage::State => categories.state = categories.state.saturating_add(bytes),
-                Storage::Slot(_) | Storage::Device => {
-                    if !boundary_inputs.contains(&input) {
-                        categories.activations = categories.activations.saturating_add(bytes);
-                    }
-                }
+                Storage::Const | Storage::State => {}
             }
         }
-        usage.insert(*device, categories);
+        if program.state_commit().preserve_output {
+            categories.outputs = categories.outputs.saturating_add(bytes_of(graph.result()));
+        }
+        for (_, plan) in program.planned() {
+            let Plan::Dispatches(dispatches) = plan else {
+                continue;
+            };
+            for meta in dispatches.iter().map(|dispatch| &dispatch.launch().meta) {
+                categories.workspace = categories.workspace.saturating_add(4 * meta.len() as u64);
+            }
+        }
     }
     // One arena per device: its stages run in turn and share the buffers of values that are dead between them.
     let mut arenas: BTreeMap<DeviceId, Vec<&crate::BufferPlan>> = BTreeMap::new();

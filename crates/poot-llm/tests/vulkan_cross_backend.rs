@@ -38,6 +38,7 @@ fn memory_counters_charge_the_roles_a_decode_entry_allocates_as_wgpu_does() {
             .load_weights(
                 Arc::new(fixture.store.clone()),
                 poot_executor_parity::fixture_weights(&fixture),
+                None,
             )
             .unwrap();
         device

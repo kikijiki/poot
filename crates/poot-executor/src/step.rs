@@ -31,6 +31,17 @@ pub(crate) struct StepMeasurement {
     pub(crate) stages: Vec<StageTiming>,
 }
 
+/// What enqueueing one step cost the host.
+#[derive(Debug)]
+pub(crate) struct Enqueued {
+    /// The replay calls.
+    pub(crate) replay: ReplayTiming,
+    /// How long the host blocked on a device before everything was enqueued, to order what no device
+    /// can order itself: a coordinator's wait for the producer of a host-staged transfer. It is part
+    /// of the step's wait, not of its encode.
+    pub(crate) waited: Duration,
+}
+
 /// The moves of one step ([`run_step`]).
 pub(crate) trait StepLifecycle: OutputSource + Sized {
     /// Refuse a step this executor or executable cannot take, then validate and write the inputs. The
@@ -44,14 +55,14 @@ pub(crate) trait StepLifecycle: OutputSource + Sized {
     ) -> Result<(), ExecError>;
 
     /// Record the entry's stages if they are not recorded, then enqueue every one. Nothing waits for
-    /// the step to finish. Returns what the replay calls cost the host.
+    /// the step to finish. Returns what that cost the host.
     fn enqueue_step(
         &mut self,
         exe: ExecutableId,
         entry: EntryId,
         sync: &mut dyn HostSync,
         late: &mut dyn LateInputs,
-    ) -> Result<ReplayTiming, ExecError>;
+    ) -> Result<Enqueued, ExecError>;
 
     /// The step's one completion wait, on every device it was enqueued on. Returns the host time spent
     /// waiting.
@@ -76,9 +87,9 @@ pub(crate) trait StepLifecycle: OutputSource + Sized {
 
 /// One step of `entry`, from its inputs to its published timing. The host-wall partition is always
 /// measured (never gated by [`TimingOptions`], since `Instant::now()` costs nothing a step does not
-/// already pay). `encode` covers binding, recording and enqueueing; `wait` is the completion wait;
-/// `other` (never stored, only printed) is what the step's wall holds past those two, never a
-/// device-time subtraction.
+/// already pay). `encode` covers binding, recording and enqueueing, less the waits the enqueue reports
+/// ([`Enqueued::waited`]); `wait` is those and the completion wait; `other` (never stored, only
+/// printed) is what the step's wall holds past those two, never a device-time subtraction.
 pub(crate) fn run_step<'a, E: StepLifecycle>(
     executor: &'a mut E,
     exe: ExecutableId,
@@ -89,15 +100,15 @@ pub(crate) fn run_step<'a, E: StepLifecycle>(
 ) -> Result<StepOutputs<'a>, ExecError> {
     let started = Instant::now();
     executor.bind_step(exe, entry, inputs, late.keys())?;
-    let replay = executor.enqueue_step(exe, entry, sync, late)?;
-    let encode = started.elapsed();
-    let wait = executor.complete_step(exe, entry)?;
+    let enqueued = executor.enqueue_step(exe, entry, sync, late)?;
+    let encode = started.elapsed().saturating_sub(enqueued.waited);
+    let wait = enqueued.waited + executor.complete_step(exe, entry)?;
     let measured = executor.measure_step(exe, entry)?;
     let host = HostTiming {
         encode,
         wait,
         wall: started.elapsed(),
-        replay,
+        replay: enqueued.replay,
     };
     executor.record_step(exe, entry, host, &measured)?;
     Ok(StepOutputs::new(executor, exe, entry, measured.time))

@@ -56,7 +56,9 @@ fn setup(
     }
     let store = builder.build();
     let (g, map) = ConstWeights::bind(g, &store);
-    let exe = engine.load_weights(Arc::new(store), Arc::new(map)).ok()?;
+    let exe = engine
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .ok()?;
     let staged = poot_graph_plan::test_support::compile_single(
         &g,
         target,

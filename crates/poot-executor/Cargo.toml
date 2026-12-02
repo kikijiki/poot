@@ -41,6 +41,8 @@ poot-quant = { workspace = true, features = ["test-support"] }
 poot-weights = { workspace = true, features = ["test-support"] }
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 poot-codegen = { workspace = true, features = ["test-support"] }
+# The dispatch the fake devices of the two-device-type rows run over their real bytes.
+poot-kernel-ir = { workspace = true, features = ["test-support"] }
 # The row that reads the log of a failed `Device::abort`.
 tracing-subscriber.workspace = true
 # SC-024's two-distinct-bodies-same-display-key fixture: ready-made Body constructors, nothing else.

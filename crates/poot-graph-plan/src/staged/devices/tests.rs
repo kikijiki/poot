@@ -46,7 +46,8 @@ fn pipeline(stages: usize) -> Partition {
 
 /// One device per stage, each with `backend` and its own budget, copying values to one another.
 fn targets(backend: Backend, budgets: &[u64]) -> TargetSet {
-    unconnected(backend, budgets).with_peer_copies()
+    let all: Vec<DeviceId> = (0..budgets.len() as u32).map(DeviceId).collect();
+    unconnected(backend, budgets).with_peer_group(&all)
 }
 
 /// [`targets`] that state no peer copies.
@@ -310,7 +311,7 @@ fn host_devices(memory: u64, budgets: [u64; 3]) -> TargetSet {
             .collect(),
     )
     .expect("distinct devices")
-    .with_peer_copies()
+    .with_peer_group(&[DeviceId(0), DeviceId(1), DeviceId(2)])
 }
 
 /// What each device of the three-device fixture allocates, in device order.
@@ -504,7 +505,7 @@ fn a_device_with_an_unknown_budget_is_refused() {
         ),
     ])
     .unwrap()
-    .with_peer_copies();
+    .with_peer_group(&[DeviceId(0), DeviceId(1), DeviceId(2)]);
     match compile_on(&graph, &devices, &pipeline(3)) {
         Err(StagedCompileError::UnknownBudget(DeviceId(1))) => {}
         other => panic!("expected UnknownBudget(1), got {:?}", other.map(|_| ())),
@@ -605,7 +606,7 @@ fn crossings(graph: &Graph, after_layers: &[usize], devices: &[u32]) -> Vec<(u32
             .collect(),
     )
     .expect("distinct devices")
-    .with_peer_copies();
+    .with_peer_group(&devices.iter().copied().map(DeviceId).collect::<Vec<_>>());
     let partition = Partition {
         experts: ExpertPlacement::AllResident,
         devices: DevicePlacement::Pipeline {

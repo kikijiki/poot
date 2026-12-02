@@ -132,6 +132,37 @@ pub fn cached_pages(path: &std::path::Path) -> (usize, usize) {
     }
 }
 
+/// How many bytes of this process's own mappings of the file at `path` are resident: the sum of their `Rss`
+/// in `/proc/self/smaps`. Unlike the process's `RssFile`, it counts no page of any other file (the test
+/// binary's, a library's), so a limit on it is a limit on this file's pages.
+///
+/// # Panics
+///
+/// When the process maps the file nowhere, which would otherwise read as nothing resident.
+pub fn mapped_resident_bytes(path: &std::path::Path) -> u64 {
+    let path = path.canonicalize().expect("resolve the mapped file");
+    let path = path.to_str().expect("a UTF-8 path");
+    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("read /proc/self/smaps");
+    let (mut inside, mut mappings, mut kib) = (false, 0usize, 0u64);
+    for line in smaps.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let first = fields.next().expect("no line of smaps is blank");
+        if !first.ends_with(':') {
+            // A mapping's header: its range, permissions, offset, device and inode, then the file's path,
+            // which holds the line's first slash.
+            inside = line.find('/').is_some_and(|at| &line[at..] == path);
+            mappings += usize::from(inside);
+        } else if inside && first == "Rss:" {
+            kib += fields
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .expect("Rss is a number of KiB");
+        }
+    }
+    assert!(mappings > 0, "this process maps {path} nowhere");
+    kib * 1024
+}
+
 /// A path under the temp dir that no other test process or thread shares: `<temp>/poot-test-<pid>-<n>/<name>`.
 ///
 /// Tests that write a fixture to a fixed name under the temp dir clobber each other whenever two of them run

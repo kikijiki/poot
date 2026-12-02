@@ -2,8 +2,8 @@
 //! and a staged copy over a typed route.
 //!
 //! The answer is read from the two devices' [`MemoryTopology`]s, plus the one fact the target set states about
-//! the pair: whether its devices copy values to one another ([`TargetSet::with_peer_copies`]). Nothing comes
-//! from a backend or product name.
+//! the pair: whether they copy values to one another ([`TargetSet::peers`]). Nothing comes from a backend or
+//! product name.
 
 use poot_target::{LinkCost, MemoryDomain, MemoryTopology, Queried, ShareMechanism};
 
@@ -106,31 +106,37 @@ pub fn state_exchange(targets: &TargetSet, a: DeviceId, b: DeviceId) -> Option<S
         Some((exporter, mechanism)) => StateExchange::Shared {
             mechanism,
             exporter,
-            ordering: if targets.peer_copies() {
+            ordering: if targets.peers(a, b) {
                 ReaderOrdering::DeviceEvent
             } else {
                 ReaderOrdering::HostWait
             },
         },
         None => {
-            let (route, cost) = staged_route(targets, first, second);
+            let (route, cost) = staged_route(targets, a, b);
             StateExchange::Staged { route, cost }
         }
     })
 }
 
-/// The route and cost of a copy from a device of topology `from` to one of topology `to`: the devices' peer
-/// copy where the set has one (its cost is not measured), else through host memory at each side's staging
-/// cost.
+/// The route and cost of a copy from device `from` to device `to` of `targets`: their peer copy where the
+/// two are peers (its cost is not measured), else through host memory at each side's staging cost. A set
+/// of several devices states each one's topology, and only such a set has two devices to copy between.
 pub(crate) fn staged_route(
     targets: &TargetSet,
-    from: MemoryTopology,
-    to: MemoryTopology,
+    from: DeviceId,
+    to: DeviceId,
 ) -> (Route, RouteCost) {
-    let (route, hops) = if targets.peer_copies() {
+    let staging = |device| {
+        targets
+            .topology(device)
+            .expect("a set of several devices states each topology")
+            .staging
+    };
+    let (route, hops) = if targets.peers(from, to) {
         (Route::Peer, vec![Queried::Unknown])
     } else {
-        (Route::HostStaged, vec![from.staging, to.staging])
+        (Route::HostStaged, vec![staging(from), staging(to)])
     };
     (route, RouteCost { hops })
 }

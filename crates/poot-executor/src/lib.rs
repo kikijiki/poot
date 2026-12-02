@@ -32,21 +32,24 @@ mod kernel_registers;
 mod lanes;
 mod shared_kernels;
 mod step;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod timing;
 
 pub use coordinator::{
-    Coordinator, CoordinatorCounters, CoordinatorError, DeviceCounters, DeviceGroup, DeviceSupport,
-    GroupSupport, SupportActual, SupportPlan,
+    Coordinator, CoordinatorCounters, CoordinatorDevice, CoordinatorError, DeviceCounters,
+    DeviceGroup, DeviceSupport, GroupSupport, RouteRefusal, SupportActual, SupportPlan,
 };
 pub use device::{
     Arg, Collectives, CompiledRegion, CopyKernel, CopyKernelSink, CopyMechanism, Device,
-    DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, LaunchKind, MeasuredDeviceTime,
-    NativeCounters, RegionLoadError, RegionLoader, SupportBound, WeightUpload, write_slice,
+    DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, HostAllocation, LaunchKind,
+    MeasuredDeviceTime, MemoryBound, NativeCounters, Peering, RegionLoadError, RegionLoader,
+    ShareError, SharedMemory, SupportBound, WeightUpload, write_slice,
 };
 pub use engine::Engine;
 pub use error::{
-    BindError, ChainError, DeviceError, DeviceLoadError, DispatchError, ExecError, PlanInvalid,
-    SourceCut, StateSchema, TargetMismatch, UnsupportedProgram, ValueUse,
+    BindError, ChainError, DeviceError, DeviceLoadError, DispatchError, ExecError, HomeError,
+    PlanInvalid, SourceCut, StateSchema, TargetMismatch, UnsupportedProgram, ValueUse,
 };
 pub use handle::{EntryId, ExecutableId};
 pub use host_memory::{HostMemory, LoadMemory};
@@ -61,8 +64,8 @@ mod tests;
 
 use poot_graph_ir::{BoundaryId, ForwardSlotMap, SlotKey};
 use poot_graph_plan::{
-    CompileLimits, CompileOptions, multi_device::topology::DeviceId, staged::StageId,
-    staged::StagedProgram, staged::SyncPoint, staged::TargetSet,
+    CompileLimits, CompileOptions, multi_device::ResidencyPlan, multi_device::topology::DeviceId,
+    staged::StageId, staged::StagedProgram, staged::SyncPoint, staged::TargetSet,
 };
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
@@ -478,17 +481,31 @@ pub trait Executor {
     /// `add_entry`, through the engine's residency map keyed by (store generation, stored byte
     /// runs, planned storage), so executables over stores that share a payload share its upload
     /// and a same-named payload of another generation never aliases it.
+    ///
+    /// `residency` is the executable's residency plan, where one is made
+    /// ([`poot_graph_plan::multi_device::plan_residency`]): each home is allocated here, zeroed, once,
+    /// and a shared home is exported by its allocator and imported by the other devices that reach it.
+    /// Every entry then declares each of its states as the home its stage's device reaches
+    /// ([`HomeError::Mismatch`]). A coordinator admits the homes' bytes first.
+    ///
+    /// `None`: no two devices hold one state, so each state has the one home on the device that uses
+    /// it, allocated by the first entry that declares it. That is every one-device executable, and a
+    /// pipeline or tensor-parallel group, whose stages each hold their own layers' states or their own
+    /// rank's share ([`HomeError::SecondHome`] refuses a state a later entry puts on another
+    /// device).
     fn load_weights(
         &mut self,
         store: Arc<WeightStore>,
         weights: Arc<WeightMap>,
+        residency: Option<Arc<ResidencyPlan>>,
     ) -> Result<ExecutableId, ExecError>;
     /// Binds `program`'s consts to the store through the executable's weight map (each weight const
     /// is a [`poot_weights::WeightId::const_name`], or a packed source name over one, bound
     /// through the map's view to byte runs of store entries; a const the map does not name is
     /// unbound, even when a store key equals its name), uploads each stored byte run once per
     /// planned storage and store generation, fills each hosted gather from the step's ids (bind time) or at its host sync,
-    /// allocates or shares state by (name, aval, storage),
+    /// binds each state to its home where the executable has a residency plan, checked before any device
+    /// work ([`HomeError`]), and otherwise allocates or shares it by (name, aval, storage),
     /// and loads every plan. The entry records on its first `step`.
     fn add_entry(
         &mut self,

@@ -238,7 +238,9 @@ pub(crate) fn load_graph_entry(
 ) {
     let store = WeightStore::builder().build();
     let map = WeightMap::builder(&store).build();
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let staged = poot_graph_plan::test_support::compile_single(graph, target, &OPTIONS)
         .unwrap_or_else(|e| panic!("{label}: the graph compiles: {e}"));
     let entry = exec.add_entry(exe, &staged).unwrap();

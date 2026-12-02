@@ -2,13 +2,15 @@
 //! binding, recording with the transfers inside the transaction, replaying and completing.
 
 use crate::device::Device;
-use crate::engine::load::{EntryLoader, EntryPart};
+use crate::engine::execution::check_state_write;
+use crate::engine::load::{self, EntryLoader, EntryPart, SharedBytes};
 use crate::engine::{Engine, StageSeams};
 use crate::error::{DeviceLoadError, ExecError};
 use crate::{EntryId, ExecutableId, StepInputs};
 use poot_graph_ir::SlotKey;
 use poot_graph_plan::IndexSource;
 use poot_graph_plan::staged::TransferId;
+use std::time::Duration;
 
 impl<D: Device> Engine<D> {
     /// Load `part` as a new entry of `exe`: [`Executor::add_entry`](crate::Executor::add_entry) for the whole program, or one
@@ -67,6 +69,67 @@ impl<D: Device> Engine<D> {
         let id = loaded.entries.insert(entry);
         span.record("entry", id.raw());
         Ok(id)
+    }
+
+    /// What loading `part` as a new entry of `exe` would newly allocate of what executables and entries
+    /// share ([`SharedBytes`]), sized from the program and the store's index: nothing is read from the
+    /// checkpoint and nothing is allocated.
+    pub(crate) fn new_shared_bytes(
+        &self,
+        exe: ExecutableId,
+        part: &EntryPart<'_>,
+    ) -> Result<SharedBytes, ExecError> {
+        load::new_shared_bytes(self.executables.get(exe)?, &self.residency, part)
+    }
+
+    /// Wait for everything enqueued so far for the step of `exe` under way: the host's ordering between
+    /// a producing stage here and a consumer that shares no event with this device. Counted as a host
+    /// wait; a failure marks `exe` as needing a reset. Returns the host time spent waiting.
+    pub(crate) fn host_wait(&mut self, exe: ExecutableId) -> Result<Duration, ExecError> {
+        self.execution
+            .drain(&mut self.executables, &mut self.residency, exe)
+    }
+
+    /// Read the first `out.len()` bytes of the value transfer `transfer_id` carries from this device,
+    /// after [`Self::host_wait`] proved its stage complete and before a later stage of this device is
+    /// replayed (the stages of an entry share arena buffers).
+    pub(crate) fn read_export(
+        &mut self,
+        exe: ExecutableId,
+        entry: EntryId,
+        transfer_id: TransferId,
+        out: &mut [u8],
+    ) -> Result<(), ExecError> {
+        self.execution
+            .read_export(&mut self.executables, exe, entry, transfer_id, out)
+    }
+
+    /// Write `bytes` to the start of the buffer transfer `transfer_id` delivers into on this device,
+    /// before the consuming stage is replayed.
+    pub(crate) fn write_import(
+        &mut self,
+        exe: ExecutableId,
+        entry: EntryId,
+        transfer_id: TransferId,
+        bytes: &[u8],
+    ) -> Result<(), ExecError> {
+        self.execution
+            .write_import(&mut self.executables, exe, entry, transfer_id, bytes)
+    }
+
+    /// Whether [`Executor::write_state_range`](crate::Executor::write_state_range) of these arguments
+    /// would be accepted, without writing anything: a coordinator asks every home before it writes one.
+    pub(crate) fn check_state_write(
+        &self,
+        exe: ExecutableId,
+        name: &str,
+        row: usize,
+        from: usize,
+        values: poot_tensor::HostView<'_>,
+    ) -> Result<(), ExecError> {
+        self.execution.check_not_poisoned()?;
+        let loaded = self.executables.get(exe)?;
+        check_state_write(&loaded.state, name, row, from, values).map(drop)
     }
 
     /// Whether a step of `entry` takes an input for `key`: one of its slots, or the step input a hosted

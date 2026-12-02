@@ -195,6 +195,7 @@ fn run_fragment(fixture: &Fixture) {
         exec,
         std::sync::Arc::new(fixture.store.clone()),
         fixture_weights(fixture),
+        None,
     )
     .unwrap();
     let compile_started = Instant::now();

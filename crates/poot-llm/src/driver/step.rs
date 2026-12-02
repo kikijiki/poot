@@ -481,6 +481,7 @@ impl Driver<Serving> {
                 return Err(error);
             }
         }
+        self.admitted_to_homes(slot, reused);
         let serving = &mut self.state;
         serving.free_slots.pop();
         serving.next_seq += 1;
@@ -567,9 +568,13 @@ impl Driver<Serving> {
     /// Zero slot `slot`'s row of every executable's state.
     fn reset_row_state(&mut self, slot: usize) -> Result<(), DriverError> {
         let scope = poot_executor::StateScope::Row(slot);
-        self.runtime
-            .executor
-            .reset_state(self.runtime.exe, scope.clone())?;
+        if let Some(exe) = self.runtime.exe {
+            self.runtime.executor.reset_state(exe, scope.clone())?;
+            // Every home of the row was zeroed: both devices hold it.
+            if let Some(homes) = &mut self.runtime.homes {
+                homes.directory().reset_row(slot);
+            }
+        }
         if let Some(draft) = &self.speculation.draft {
             self.runtime
                 .executor
@@ -818,13 +823,18 @@ impl Driver<Serving> {
         let grouped = self.groups_rows_by_width();
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (i, plan) in plans.iter().enumerate() {
-            let same_width =
-                |group: &Vec<usize>| !grouped || plans[group[0]].feed.len() == plan.feed.len();
-            match groups.iter_mut().find(|group| same_width(group)) {
+            let alike = |group: &Vec<usize>| {
+                let first = &plans[group[0]];
+                (!grouped || first.feed.len() == plan.feed.len())
+                    && self.same_device(first.feed.len(), plan.feed.len())
+            };
+            match groups.iter_mut().find(|group| alike(group)) {
                 Some(group) => group.push(i),
                 None => groups.push(vec![i]),
             }
         }
+        // A width split runs the narrow group first: the rows that decode do not wait for a prompt piece.
+        groups.sort_by_key(|group| self.runs_wide(plans[group[0]].feed.len()));
         let mut parts: Vec<Option<(Lane<'_>, RowPlan)>> =
             lanes.into_iter().zip(plans.drain(..)).map(Some).collect();
         let mut readbacks = Vec::with_capacity(groups.len());
@@ -834,13 +844,21 @@ impl Driver<Serving> {
                 .iter()
                 .map(|&i| parts[i].take().expect("each row is in one group"))
                 .unzip();
-            let tokens = group_plans
+            let window = group_plans.iter().any(|plan| plan.picks > 1);
+            let fed = group_plans
                 .iter()
                 .map(|plan| plan.feed.len())
                 .max()
                 .unwrap_or(1);
+            // A wide device compiles the widths it declares: a row feeding fewer tokens is padded to one,
+            // as every row of a step is padded to its widest. A verify window is read position by position,
+            // so it keeps the width it asked for.
+            let tokens = if window {
+                fed
+            } else {
+                self.settings.chunks.entry_width(fed)
+            };
             let carried = self.carried_by(&group_lanes, &group_plans);
-            let window = group_plans.iter().any(|plan| plan.picks > 1);
             let verifies = group_plans.iter().any(|plan| !plan.drafts().is_empty());
             let ran = self
                 .step_entry(
@@ -936,6 +954,7 @@ impl Driver<Serving> {
         let EntrySuffix::Sample(spec) = key.head else {
             unreachable!("a chain runs a sampling head")
         };
+        self.hand_off_for(key, lanes, plans, depth)?;
         let keys: Vec<EntryKey> = (0..depth)
             .map(|step| EntryKey {
                 chain: u8::try_from(step).expect("a chain is shorter than 256 steps"),
@@ -1224,6 +1243,8 @@ impl Driver<Serving> {
         } = key.shape;
         let (entry_rows, width) = (entry_rows.get(), width.get());
         let _span = pass_span(&entry, plans, key).entered();
+        // A width split brings what the other device wrote to this one before anything binds or reads it.
+        self.hand_off_for(key, lanes, plans, 1)?;
         let (columns, owned) = self.step_columns(&entry, lanes, plans, key, 0)?;
         let feeds: Vec<RowFeed<'_>> = owned
             .iter()

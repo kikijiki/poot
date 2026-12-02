@@ -282,7 +282,7 @@ fn dispatch_args_carry_the_values_own_length_never_the_slots_capacity() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
     engine
         .step(exe, entry, &StepInputs::new(), &mut NoSync)
@@ -327,7 +327,7 @@ fn program_arena_bytes_equals_what_the_engine_allocates() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     engine.add_entry(exe, &staged(&g, target)).unwrap();
 
     let activation_bytes = engine
@@ -403,7 +403,7 @@ fn staged_entries_allocate_one_arena_for_the_values_their_stages_share() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: Recorder::default(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     engine.add_entry(exe, &program).unwrap();
     let activation_bytes = engine
         .stats()
@@ -441,7 +441,7 @@ fn two_retained_entries_have_a_planned_aggregate_equal_to_actual_retained_bytes(
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     engine.add_entry(exe, &staged(&g, target)).unwrap();
     engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -538,7 +538,7 @@ fn state_commit_export_keeps_its_own_slot_through_the_epilogue() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     engine.add_entry(exe, &staged(&g, target)).unwrap();
 
     let activation_allocs = recorder.activation_allocs.borrow().clone();
@@ -580,7 +580,7 @@ fn a_dispatch_longer_than_its_buffer_is_refused_before_the_device_sees_it() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&g, fake_target())).unwrap();
 
     let error = engine
@@ -620,7 +620,7 @@ fn every_arena_binding_is_a_view_of_the_values_own_storage() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&g, fake_target())).unwrap();
     engine
         .step(exe, entry, &StepInputs::new(), &mut NoSync)
@@ -671,7 +671,7 @@ fn a_view_is_bound_at_its_offset() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&g, fake_target())).unwrap();
     engine
         .step(exe, entry, &StepInputs::new(), &mut NoSync)
@@ -699,7 +699,7 @@ fn an_arg_past_its_buffer_is_refused() {
     let mut engine = Engine::new(RecordingDevice {
         recorder: recorder.clone(),
     });
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let entry = engine.add_entry(exe, &staged(&g, fake_target())).unwrap();
     let error = engine
         .step(exe, entry, &StepInputs::new(), &mut NoSync)

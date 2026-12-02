@@ -480,30 +480,14 @@ fn mb5_a_truncated_safetensors_shard_is_refused_at_the_end_of_load() {
     ));
 }
 
-/// `RssFile` of this process in bytes: the file-backed pages (a mapped checkpoint's) in its page tables.
-fn rss_file_bytes() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-    let kib: u64 = status
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("RssFile:")?
-                .split_whitespace()
-                .next()?
-                .parse()
-                .ok()
-        })
-        .expect("RssFile in /proc/self/status");
-    kib * 1024
-}
-
 /// MB-8: neither the load nor the read that stages a mapped checkpoint puts any of it in the process's
 /// resident set: the store holds the mapping, never the pages. The payload is 272 MiB of Q8_0 tensors; a
 /// load that touched their bytes through the mapping, or a read that went through it, would show all of it
-/// in `RssFile`. The bytes the positional read delivers equal the file's.
+/// in the mapping's resident size. The bytes the positional read delivers equal the file's.
 ///
-/// Mutation: have `TensorJob::run` sum the bytes of its view (`bytes.as_slice()`); `RssFile` grows by the
-/// payload after the load. For the read half, make `StoredBytes::read_at` copy from the mapping
-/// (`as_slice`); `RssFile` grows after the reads.
+/// Mutation: have `TensorJob::run` sum the bytes of its view (`bytes.as_slice()`); the mapping's resident
+/// size grows by the payload after the load. For the read half, make `StoredBytes::read_at` copy from the
+/// mapping (`as_slice`); it grows after the reads.
 #[test]
 fn mb8_a_loaded_checkpoint_is_not_resident() {
     const TENSORS: usize = 16;
@@ -532,10 +516,9 @@ fn mb8_a_loaded_checkpoint_is_not_resident() {
     }
 
     let file = map_path(&path);
-    let before = rss_file_bytes();
     let index = GgufIndex::parse(&file).unwrap();
     let store = read_gguf(&index).unwrap();
-    let resident = rss_file_bytes().saturating_sub(before);
+    let resident = poot_test_util::mapped_resident_bytes(&path);
     assert!(
         resident < payload as u64 / 8,
         "a loaded {payload}-byte checkpoint left {resident} bytes of it resident"
@@ -554,7 +537,7 @@ fn mb8_a_loaded_checkpoint_is_not_resident() {
             .unwrap();
         delivered.push(out);
     }
-    let resident = rss_file_bytes().saturating_sub(before);
+    let resident = poot_test_util::mapped_resident_bytes(&path);
     assert!(
         resident < payload as u64 / 8,
         "reading a {payload}-byte checkpoint left {resident} bytes of it resident"

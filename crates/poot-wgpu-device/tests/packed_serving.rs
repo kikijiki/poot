@@ -342,7 +342,9 @@ fn packed_decode_through_resident_serving_path_is_bit_exact() {
         let (bound, map) = ConstWeights::bind(&packed.graph, &store);
         let program = staged(&bound, target);
         assert_claims_packed_contraction(program.stages().next().unwrap().2.graph());
-        let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+        let exe = exec
+            .load_weights(Arc::new(store), Arc::new(map), None)
+            .unwrap();
         let entry = exec.add_entry(exe, &program).unwrap();
         for step in 0..STEPS {
             let k = column(step);
@@ -420,7 +422,9 @@ fn packed_prefill_through_serving_paths_is_bit_exact() {
         let (bound, map) = ConstWeights::bind(&packed.graph, &store);
         let program = staged(&bound, target);
         assert_claims_packed_contraction(program.stages().next().unwrap().2.graph());
-        let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+        let exe = exec
+            .load_weights(Arc::new(store), Arc::new(map), None)
+            .unwrap();
         let entry = exec.add_entry(exe, &program).unwrap();
         let step_in = step_inputs(&slot_binds);
         let y = f32_bytes(
@@ -705,7 +709,9 @@ fn run_indexed_case(
             contraction.op
         );
     }
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let got = f32_bytes(
@@ -918,7 +924,9 @@ fn packed_embedding_row_gather_is_bit_exact() {
                     .any(|eqn| matches!(eqn.op, poot_graph_ir::OpKind::PackedRowGather { .. })),
                 "{what}: compile claims the embedding"
             );
-            let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+            let exe = exec
+                .load_weights(Arc::new(store), Arc::new(map), None)
+                .unwrap();
             let entry = exec.add_entry(exe, &program).unwrap();
             let step_in = step_inputs(&slot_binds);
             let out = f32_bytes(
@@ -1050,7 +1058,9 @@ fn a_dense_traced_q6_k_expert_stack_binds_and_matches_the_oracle() {
     let (store, slot_binds) = split_consts_and_slots(graph, &inputs);
     let (named, map) = ConstWeights::bind(graph, &store);
     let program = staged(&named, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let got = f32_bytes(
@@ -1156,7 +1166,7 @@ fn dense_e4m3_row_gather_is_bit_exact() {
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(&graph);
         let exe = engine
-            .load_weights(Arc::clone(&store), Arc::new(weights.map()))
+            .load_weights(Arc::clone(&store), Arc::new(weights.map()), None)
             .unwrap();
         let entry = engine.add_entry(exe, &staged(&named, target)).unwrap();
         let id_bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
@@ -1223,7 +1233,9 @@ fn run_dense_activation(
     let (store, slot_binds) = split_consts_and_slots(graph, inputs);
     let (bound, map) = ConstWeights::bind(graph, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let out = f32_bytes(

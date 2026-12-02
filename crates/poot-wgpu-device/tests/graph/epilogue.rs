@@ -65,7 +65,9 @@ fn run_under(
     }
     let store = builder.build();
     let (bound, map) = ConstWeights::bind(g, &store);
-    let exe = gpu.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = gpu
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let staged = staged_replay(&bound, target);
     let entry = gpu.add_entry(exe, &staged).unwrap();
     let bytes = gpu

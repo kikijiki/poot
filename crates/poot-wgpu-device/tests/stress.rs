@@ -235,7 +235,9 @@ fn run_once_contract(
     let (store, slot_binds) = split_consts_and_slots_t(g, inputs);
     let (bound, map) = ConstWeights::bind(g, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let bytes = exec
@@ -258,7 +260,9 @@ fn run_once_contract_v(
     let (store, slot_binds) = split_consts_and_slots_v(g, inputs);
     let (bound, map) = ConstWeights::bind(g, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     let step_in = step_inputs(&slot_binds);
     let bytes = exec

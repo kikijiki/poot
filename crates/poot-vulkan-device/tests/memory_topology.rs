@@ -15,6 +15,19 @@ use poot_target::dram_channels::DramChannels;
 use poot_target::{MemoryDomain, MemoryTopology, Queried};
 use poot_vulkan_device::VulkanDevice;
 
+/// POOT-1276 SC-005: the device exports exactly the mechanisms its topology declares for export, and
+/// answers `Unsupported` for every other. It declares none yet.
+///
+/// Mutation: declare `HostAllocation` for export in `VulkanDevice::memory_topology` without implementing
+/// `Device::export`; the row goes red.
+#[test]
+fn the_vulkan_device_exports_exactly_the_mechanisms_it_declares() {
+    let Some(mut device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
+        return;
+    };
+    poot_executor::test_support::assert_shares_as_declared(&mut device);
+}
+
 /// Mutation: build the topology in `VulkanContext::memory_topology` with `MemoryTopology::unmeasured`; the
 /// memory's size is unknown and the row goes red.
 #[test]

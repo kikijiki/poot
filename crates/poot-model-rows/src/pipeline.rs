@@ -170,7 +170,7 @@ fn load_pair(
         let mut weights = ConstWeights::new(&store);
         let named = weights.graph(g);
         let map = Arc::new(weights.map());
-        let exe = exec.load_weights(store.clone(), map.clone()).unwrap();
+        let exe = exec.load_weights(store.clone(), map.clone(), None).unwrap();
         let program = match cut {
             Some(after_layers) => compile_pipeline(&named, target, after_layers),
             None => {

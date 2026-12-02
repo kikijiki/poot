@@ -23,7 +23,7 @@ use poot_graph_ir::{FragmentDtype, KeyLayout, MatmulPrecision, OperandPrecision,
 use poot_target::{AieCaps, DeviceCaps, FragmentShape, MatrixUnits};
 
 #[cfg(any(test, feature = "test-support"))]
-use crate::compile::CompileLimits;
+use crate::compile::{CompileError, CompileLimits};
 #[cfg(any(test, feature = "test-support"))]
 use crate::passes::dtype_widen::{fold_dense_bf16_row_gathers, fold_dense_contractions};
 #[cfg(any(test, feature = "test-support"))]
@@ -80,13 +80,17 @@ impl FragmentUnits {
 /// program narrowed by the planner is compared with the oracle of the narrowed ops, not of the exact ones). A
 /// target with no matrix unit, or the policy `Exact`, returns `g` unchanged. `npu` is the lowering an NPU
 /// target's planner answers with (`CompileOptions::npu`); a GPU target takes none.
+///
+/// # Errors
+///
+/// What `compile`'s precision selection refuses the graph with.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_operand_precision(
     g: &Graph,
     target: &Target,
     policy: MatmulPrecision,
     npu: Option<&NpuHandle>,
-) -> Result<Graph, EditError> {
+) -> Result<Graph, CompileError> {
     let Some(units) = target.fragment_units() else {
         return Ok(g.clone());
     };
@@ -102,6 +106,7 @@ pub fn with_operand_precision(
     let npu = npu.map(NpuHandle::lowering);
     select_operand_precision(&graph, policy, units, |graph, eqn| {
         crate::planner::runs_on_matrix_unit(graph, eqn, target, &views, &limits, npu, None)
+            .map_err(CompileError::from)
     })
 }
 
@@ -135,19 +140,23 @@ pub fn declare_operand_precision(
         Target::Gpu { .. } => exposed_readers(g)?,
         Target::Npu(NpuTarget::Aie { .. } | NpuTarget::Vpu { .. }) => g.clone(),
     };
-    select_operand_precision(&graph, policy, units, |_, _| true)
+    select_operand_precision(&graph, policy, units, |_, _| Ok(true))
 }
 
 /// `g` with every contraction and attention equation reading its operands as `policy` says, where `units` admit it
 /// and `on_matrix_unit` (the planner's answer for the equation read narrowed) says a matrix unit runs it. The policy
 /// `Exact` returns `g` unchanged. No operand is scaled: a value past f16's range rounds to infinity and the step's
 /// logits are refused (POOT-1471).
-pub(crate) fn select_operand_precision(
+///
+/// # Errors
+///
+/// `on_matrix_unit`'s own error, unchanged, and an edit the graph check refuses.
+pub(crate) fn select_operand_precision<E: From<EditError>>(
     g: &Graph,
     policy: MatmulPrecision,
     units: FragmentUnits,
-    on_matrix_unit: impl Fn(&Graph, &Eqn) -> bool,
-) -> Result<Graph, EditError> {
+    on_matrix_unit: impl Fn(&Graph, &Eqn) -> Result<bool, E>,
+) -> Result<Graph, E> {
     if policy == MatmulPrecision::Exact {
         return Ok(g.clone());
     }
@@ -166,7 +175,7 @@ pub(crate) fn select_operand_precision(
                 op: narrowed.clone(),
                 ..eqn.clone()
             };
-            if on_matrix_unit(g, &probe) {
+            if on_matrix_unit(g, &probe)? {
                 eqn.op = narrowed;
                 finite_in_f16.extend(weight_to_bound(g, &eqn, dtype));
             }
@@ -177,7 +186,7 @@ pub(crate) fn select_operand_precision(
     for weight in finite_in_f16 {
         edit.declare_bound(weight, ValueBound::FiniteIn(FragmentDtype::F16))?;
     }
-    edit.commit()
+    Ok(edit.commit()?)
 }
 
 /// The weight const of the dense contraction `eqn` when narrowing it to `fragment` can round the weight past the

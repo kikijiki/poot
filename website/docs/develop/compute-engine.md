@@ -143,8 +143,9 @@ let staged = compile_staged(
 
 let mut exec = Engine::new(device);
 // One load, reused by every entry.
-// A `Model`'s graph passes its own weight map.
-let exe = exec.load_weights(Arc::new(store), Arc::new(map))?;
+// A `Model`'s graph passes its own weight map. `None`: one device,
+// so no residency plan places its states.
+let exe = exec.load_weights(Arc::new(store), Arc::new(map), None)?;
 // binds consts, loads plans
 let entry = exec.add_entry(exe, &staged)?;
 

@@ -185,6 +185,7 @@ fn measure(fixture: &Fixture) -> Option<(f32, f32)> {
         exec,
         std::sync::Arc::new(fixture.store.clone()),
         fixture_weights(fixture),
+        None,
     )
     .unwrap();
     let program = staged_on(&*exec, fixture, target);
@@ -276,6 +277,7 @@ fn squared_state_refusal(rows: usize, width: usize) -> Option<(&'static str, usi
         &mut npu.engine,
         std::sync::Arc::new(fixture.store.clone()),
         fixture_weights(&fixture),
+        None,
     )
     .unwrap();
     let program = staged_on(&npu.engine, &fixture, target);
@@ -411,6 +413,7 @@ fn an_f32_value_outside_the_narrowing_range_is_a_typed_error() {
         &mut npu.engine,
         std::sync::Arc::new(fixture.store.clone()),
         fixture_weights(&fixture),
+        None,
     )
     .unwrap();
     let program = staged_on(&npu.engine, &fixture, target);
@@ -494,6 +497,7 @@ fn overflow_outcome(
         &mut npu.engine,
         std::sync::Arc::new(fixture.store.clone()),
         fixture_weights(&fixture),
+        None,
     )
     .unwrap();
     let program = staged_on(&npu.engine, &fixture, target);

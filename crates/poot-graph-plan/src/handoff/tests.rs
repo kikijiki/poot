@@ -21,7 +21,9 @@ use poot_tensor::float::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use poot_tensor::{DType, HostTensor};
 use poot_test_util::fill;
 
-use super::{HandoffCapacity, HandoffError, HandoffIndex, compile_handoff};
+use super::{
+    HandoffCapacity, HandoffError, HandoffIndex, HandoffRows, HandoffRowsError, compile_handoff,
+};
 use crate::multi_device::exchange::Route;
 use crate::multi_device::residency::{ResidencyPlan, plan_residency};
 use crate::multi_device::tests::fixtures::{
@@ -466,8 +468,6 @@ fn assert_transfers_follow_the_plan(
             selection.count() as u64 * planned.row_bytes,
             "{name}"
         );
-        assert_eq!(transfer.route, planned.route, "{name}");
-        assert_eq!(transfer.cost, planned.cost, "{name}");
     }
     let (_, _, writer) = program.stages().next().unwrap();
     assert!(writer.state_commit().copies.is_empty());
@@ -506,7 +506,7 @@ fn a_staged_handoff_writes_exactly_the_selected_rows_of_every_state() {
 /// Where the set's devices copy to one another, the transfers take the peer route the plan states.
 #[test]
 fn a_handoff_between_peers_takes_the_peer_route() {
-    let targets = apart(plain(), plain()).with_peer_copies();
+    let targets = apart(plain(), plain()).with_peer_group(&[A, B]);
     let plan = planned(&step_graph(DType::F32), &targets, 2, &options());
     let program = handoff(&plan, &targets, A, B).unwrap();
     assert_transfers_follow_the_plan(&plan, &program, A, B);
@@ -536,6 +536,37 @@ fn a_transfer_is_costed_between_the_devices_that_run_it() {
         assert_eq!(
             transfer.cost.hops(),
             [link(2, 1_000_000_000), link(3, 1_000_000_000)]
+        );
+    }
+}
+
+/// A staged transfer costs its planned bytes over every hop of its route: the sum of each hop's latency plus
+/// the transfer's bytes over its bandwidth. The compiled program's `Transfer` states the route and the cost of
+/// a copy; the plan's `Handoff` states neither (ADR-0118 decision 6).
+/// Mutation: in `Transfer`'s construction, cost the logical bytes instead of `bytes`; the seconds go red.
+#[test]
+fn a_staged_transfer_costs_the_planned_bytes_over_every_hop() {
+    let staging = |latency, bandwidth| MemoryTopology {
+        staging: link(latency, bandwidth),
+        ..memory(MemoryDomain::Local, &[], &[])
+    };
+    let targets = set(&[
+        (plain(), staging(500, 1_000_000_000)),
+        (camping(), staging(700, 2_000_000_000)),
+    ]);
+    let plan = planned(&step_graph(DType::F32), &targets, 2, &options());
+    let program = handoff(&plan, &targets, A, B).unwrap();
+    assert!(!program.transfers().is_empty());
+    for transfer in program.transfers() {
+        let bytes = transfer.bytes as f64;
+        let seconds = transfer
+            .cost
+            .seconds(transfer.bytes)
+            .expect("both hops measured");
+        let expected = (5e-7 + bytes / 1e9) + (7e-7 + bytes / 2e9);
+        assert!(
+            (seconds - expected).abs() < 1e-12,
+            "{seconds} != {expected}"
         );
     }
 }
@@ -943,4 +974,50 @@ fn a_missing_slot_count_and_a_device_without_homes_are_refused() {
         handoff(&plan, &targets, A, C),
         Err(StagedCompileError::NoStateHome { state, device: C }) if state == "kv.k"
     ));
+}
+
+/// F2 of the POOT-1275 review: the read index and the write map of a run are built from one list of row ids,
+/// so row `i` of the transfer is read from and written to the same row. Padding reads the first id and writes
+/// nothing. Mutation: build the write map from the ids in reverse; the words differ and the row goes red.
+#[test]
+fn the_read_words_and_the_write_map_of_a_run_name_the_same_rows() {
+    let count = NonZeroUsize::new(5).unwrap();
+    let rows = HandoffRows::new(HandoffIndex::PoolSlots, count, 16, &[7, 2, 11]).unwrap();
+    assert_eq!(rows.index(), HandoffIndex::PoolSlots);
+    assert_eq!(rows.read().shape(), [5]);
+    let read: Vec<i32> = (0..5)
+        .map(|i| rows.read().view().as_i32().expect("i32 words")[i])
+        .collect();
+    assert_eq!(read, [7, 2, 11, 7, 7], "padding reads the first row");
+    assert_eq!(
+        rows.write().as_slice(),
+        [7, 2, 11, -1, -1],
+        "padding writes nothing"
+    );
+    for (read, write) in read.iter().zip(rows.write().as_slice()) {
+        assert!(
+            *write == -1 || read == write,
+            "{read} is written to {write}"
+        );
+    }
+    let none = HandoffRows::new(HandoffIndex::Rows, count, 4, &[]).unwrap();
+    assert_eq!(none.write().as_slice(), [-1; 5]);
+}
+
+/// A run names at most the entry's count of rows, each a row of the state and none twice.
+#[test]
+fn a_run_naming_too_many_rows_or_a_row_twice_or_outside_the_state_is_refused() {
+    let count = NonZeroUsize::new(3).unwrap();
+    let refused = |ids: &[usize]| HandoffRows::new(HandoffIndex::Rows, count, 8, ids).err();
+    assert!(matches!(
+        refused(&[0, 1, 2, 3]),
+        Some(HandoffRowsError::TooMany {
+            ids: 4,
+            count: 3,
+            ..
+        })
+    ));
+    assert!(matches!(refused(&[8]), Some(HandoffRowsError::Rows(_))));
+    assert!(matches!(refused(&[1, 1]), Some(HandoffRowsError::Rows(_))));
+    assert!(refused(&[0, 7]).is_none());
 }

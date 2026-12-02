@@ -134,6 +134,8 @@ const COMPILE_STAGED_CALLERS: &[&str] = &[
     // pipeline and tensor-parallel programs for the arena, coordinator and stage rows
     "crates/poot-executor/tests/buffer_plan_arena.rs",
     "crates/poot-executor/tests/coordinator.rs",
+    // a pipeline over two device types
+    "crates/poot-executor/tests/heterogeneous.rs",
     "crates/poot-executor/tests/staged_pipeline.rs",
     // a planned residency refused on a pipeline over two devices
     "crates/poot-graph-plan/src/multi_device/tests/residency.rs",

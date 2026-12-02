@@ -14,14 +14,19 @@
 //! The model's per-layer byte sizes are not on `ModelConfig`; [`LayerBytes::of`] reads them from the
 //! model's weight map and store.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use poot_graph_plan::multi_device::{DeviceSpec, TopologyError, validate_distinct_devices};
+use poot_graph_plan::multi_device::{
+    DeviceSpec, ResidencyPlan, TopologyError, validate_distinct_devices,
+};
 use poot_graph_plan::{
     ShardRule, multi_device::topology::DeviceId, staged::DevicePlacement, staged::ExpertPlacement,
     staged::Partition, staged::TargetSet,
 };
 use poot_weights::{WeightId, WeightMap, WeightRole, WeightView};
+
+use poot_models::model::StepShape;
 
 use crate::driver::ModelHandle;
 use crate::driver::error::{DriverError, InvalidOptions};
@@ -42,6 +47,18 @@ pub enum Placement {
         /// How each weight is divided across ranks.
         rule: ShardRule,
     },
+    /// A width split: a step that feeds at least `wide_from` tokens per row runs on rank `wide`, a narrower
+    /// one on rank `narrow`. The rule reads the entry's step shape alone (ADR-0118 decision 1); it names no
+    /// phase, device kind or model family. Both are ranks of the executor's target set and differ.
+    // dead-pub: awaits POOT-1281: the binary opens an NPU and a GPU as one width split
+    ByStepWidth {
+        /// The fewest tokens per row of a step the wide device runs.
+        wide_from: NonZeroUsize,
+        /// The rank of the device that runs the wide steps.
+        wide: usize,
+        /// The rank of the device that runs the narrow steps.
+        narrow: usize,
+    },
 }
 
 /// A [`Placement`] resolved against the devices an executor drives.
@@ -49,6 +66,11 @@ pub enum Placement {
 pub(crate) struct Placed {
     targets: TargetSet,
     placement: Placement,
+    /// The two devices of a width split, read on every step: kept so a step builds nothing to find them.
+    split: Option<Split>,
+    /// The homes of the carried state, planned for a width split, whose two devices each hold every state;
+    /// `None` until the driver plans them, and for every other placement.
+    residency: Option<Arc<ResidencyPlan>>,
 }
 
 impl Placed {
@@ -72,9 +94,57 @@ impl Placed {
             Placement::Tensor { .. } if devices == 0 => {
                 return Err(InvalidOptions::TensorWithoutDevices.into());
             }
+            &Placement::ByStepWidth { wide, narrow, .. }
+                if wide == narrow || wide >= devices || narrow >= devices =>
+            {
+                return Err(InvalidOptions::StepWidthRanks {
+                    wide,
+                    narrow,
+                    devices,
+                }
+                .into());
+            }
             _ => {}
         }
-        Ok(Self { targets, placement })
+        let split = match &placement {
+            &Placement::ByStepWidth {
+                wide_from,
+                wide,
+                narrow,
+            } => {
+                let id = |rank: usize| targets.devices()[rank].0;
+                Some(Split {
+                    wide_from,
+                    wide: id(wide),
+                    narrow: id(narrow),
+                })
+            }
+            _ => None,
+        };
+        Ok(Self {
+            targets,
+            placement,
+            split,
+            residency: None,
+        })
+    }
+
+    /// This placement with the homes of its carried state planned.
+    pub(crate) fn with_residency(mut self, plan: Arc<ResidencyPlan>) -> Self {
+        self.residency = Some(plan);
+        self
+    }
+
+    /// This placement with no homes planned: the executable that held them is gone.
+    pub(crate) fn without_residency(mut self) -> Self {
+        self.residency = None;
+        self
+    }
+
+    /// The device of the width split's wide steps and the one of its narrow steps, `None` for every other
+    /// placement.
+    pub(crate) fn split(&self) -> Option<Split> {
+        self.split
     }
 
     pub(crate) fn targets(&self) -> &TargetSet {
@@ -95,10 +165,12 @@ impl Placed {
         matches!(self.placement, Placement::Tensor { .. })
     }
 
-    /// The partition `compile_staged` plans: the placement over these devices, with `weights` naming the
-    /// roles a tensor placement divides by.
+    /// The partition `compile_staged` plans for an entry of `shape`: the placement over these devices, with
+    /// `weights` naming the roles a tensor placement divides by. A width split sends the entry to the one
+    /// device its width picks, and every entry compiles against the homes the plan gave its states.
     pub(crate) fn partition(
         &self,
+        shape: StepShape,
         experts: ExpertPlacement,
         weights: &Arc<WeightMap>,
     ) -> Partition {
@@ -107,6 +179,11 @@ impl Placed {
             experts,
             devices: match &self.placement {
                 Placement::Single => DevicePlacement::Single(devices[0]),
+                Placement::ByStepWidth { .. } => DevicePlacement::Single(
+                    self.split()
+                        .expect("a width split names its two devices")
+                        .device_for(shape.tokens.get()),
+                ),
                 Placement::Pipeline { after_layers } => DevicePlacement::Pipeline {
                     after_layers: after_layers.clone(),
                     devices,
@@ -117,8 +194,30 @@ impl Placed {
                     weights: Arc::clone(weights),
                 },
             },
-            // No two devices of these placements hold one state.
-            residency: None,
+            // No two devices of the other placements hold one state.
+            residency: self.residency.clone(),
+        }
+    }
+}
+
+/// The two devices of a width split ([`Placement::ByStepWidth`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Split {
+    /// The fewest tokens per row of a step the wide device runs.
+    pub(crate) wide_from: NonZeroUsize,
+    /// The device that runs the wide steps.
+    pub(crate) wide: DeviceId,
+    /// The device that runs the narrow steps.
+    pub(crate) narrow: DeviceId,
+}
+
+impl Split {
+    /// The device that runs a step of `tokens` tokens per row.
+    pub(crate) fn device_for(&self, tokens: usize) -> DeviceId {
+        if tokens >= self.wide_from.get() {
+            self.wide
+        } else {
+            self.narrow
         }
     }
 }

@@ -61,8 +61,8 @@ pub enum Capability {
         /// The device whose home it is.
         device: crate::multi_device::DeviceId,
     },
-    /// The devices copy no values to one another. A stage cut between them needs it: the refused equation
-    /// produces a value that crosses devices ([`crate::staged::TargetSet::with_peer_copies`]), raised
+    /// Two devices copy no values to one another. A stage cut between them needs it: the refused equation
+    /// produces a value that crosses two that are not peers ([`crate::staged::TargetSet::peers`]), raised
     /// before any stage compile or device call. Opening a multi-device group over a backend whose devices
     /// have no collectives is refused with the same capability.
     PeerCopy,

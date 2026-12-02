@@ -5,6 +5,9 @@
 # missing or not 0; this script goes on after a failed step so the other results still come back.
 # A kept-warm pod keeps /root: the driver uploads every mode file each run (empty: the mode is off), and everything a
 # run writes and sends back is deleted before the run writes it, so a step that dies returns nothing.
+# The kernel cache is no exception: `poot-orchestrator exec` exports POOT_KERNEL_CACHE_DIR, a new empty directory for each
+# exec, and this script sets no cache directory, so the lane reads no kernel an earlier exec compiled (POOT-1692). A
+# script an exec runs that sets its own directory should default to this one (`${POOT_KERNEL_CACHE_DIR:-...}`).
 set -u
 cd /root || exit 1
 nvidia-smi -L

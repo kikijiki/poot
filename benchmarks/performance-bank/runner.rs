@@ -1604,7 +1604,7 @@ where
     let mut weights = ConstWeights::new(&store);
     let graphs: Vec<Graph> = prepared.graphs.iter().map(|g| weights.graph(g)).collect();
     let exe = exec
-        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()))
+        .load_weights(Arc::new(store.clone()), Arc::new(weights.map()), None)
         .map_err(|e| format!("load_weights: {e}"))?;
     let mut entries = Vec::new();
     let mut plan = Vec::new();

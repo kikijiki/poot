@@ -3,7 +3,8 @@
 //! An executable uploads nothing at `load_weights` (the planned lane of a weight is only known once
 //! an entry's program is loaded); each `add_entry` binds its consts through the engine's residency
 //! map keyed by (store generation, byte range, planned storage), so executables over stores that
-//! share a payload share its upload, allocates or shares state by (name, aval, storage),
+//! share a payload share its upload, binds each state to the home a residency plan had allocated at
+//! `load_weights` ([`homes`]) or, with no plan, allocates or shares it by (name, aval, storage),
 //! allocates one buffer per computed value, loads every plan, and resolves the state commit.
 //! A step writes the slots, checks the validation packet, and replays the entry's recording,
 //! recording it on the entry's first step.
@@ -28,6 +29,7 @@ mod alloc;
 mod chain;
 mod executables;
 mod execution;
+mod homes;
 mod kernels;
 mod lifecycle;
 mod load;
@@ -45,7 +47,7 @@ mod kernel_identity_tests;
 mod weight_source_tests;
 
 pub(crate) use execution::{Outgoing, StageSeams};
-pub(crate) use load::EntryPart;
+pub(crate) use load::{EntryPart, SharedBytes};
 
 use crate::binder::WeightBinder;
 use crate::device::Device;
@@ -54,7 +56,7 @@ use crate::engine::execution::Execution;
 use crate::engine::kernels::KernelTable;
 use crate::engine::program::Loaded;
 use crate::engine::residency::WeightResidency;
-use crate::error::{DeviceError, DeviceLoadError, ExecError, UnsupportedProgram};
+use crate::error::{DeviceError, DeviceLoadError, ExecError, HomeError, UnsupportedProgram};
 use crate::shared_kernels::{SharedKernels, SharedKernelsMismatch};
 use crate::step::{StepTimer, run_step};
 use crate::timing::TimingOptions;
@@ -64,6 +66,7 @@ use crate::{
     StepInputs, StepOutputs,
 };
 use poot_graph_plan::CompileLimits;
+use poot_graph_plan::multi_device::ResidencyPlan;
 use poot_graph_plan::multi_device::topology::DeviceId;
 use poot_graph_plan::staged::{StagedProgram, TargetSet};
 use poot_quant::weights::WeightStore;
@@ -118,7 +121,7 @@ impl<D: Device> Engine<D> {
     /// [`DeviceTimingUnmeasured`] when `timing` asks for detail and `device` does not measure device time
     /// ([`Device::measures_device_time`]).
     pub fn with_timing(device: D, timing: TimingOptions) -> Result<Self, DeviceTimingUnmeasured> {
-        timing.admit(&device)?;
+        timing.admit(device.measures_device_time(), device.backend_name())?;
         Ok(Self::assemble(device, timing))
     }
 
@@ -242,12 +245,39 @@ impl<D: Device> Executor for Engine<D> {
         &mut self,
         store: Arc<WeightStore>,
         weights: Arc<WeightMap>,
+        residency: Option<Arc<ResidencyPlan>>,
     ) -> Result<ExecutableId, ExecError> {
         self.execution.check_not_poisoned()?;
         weights.check_store(&store).map_err(DeviceLoadError::from)?;
-        Ok(self
+        // One engine drives one device: a plan with a home on any other is a coordinator's.
+        for state in residency.iter().flat_map(|plan| plan.states()) {
+            let mut devices = state
+                .homes
+                .iter()
+                .flat_map(|home| home.allocation.devices());
+            if let Some(device) = devices.find(|&device| device != self.id) {
+                return Err(HomeError::ForeignDevice {
+                    state: state.name.clone(),
+                    device,
+                }
+                .into());
+            }
+        }
+        let exe = self
             .executables
-            .insert(Loaded::new(WeightBinder::new(store, weights))))
+            .insert(Loaded::new(WeightBinder::new(store, weights)));
+        if let Some(plan) = residency {
+            for state in plan.states() {
+                for home in &state.homes {
+                    if let Err(error) = self.allocate_home(exe, state, home) {
+                        self.executables.unload(exe)?;
+                        return Err(error);
+                    }
+                }
+            }
+            self.executables.get_mut(exe)?.residency = Some(plan);
+        }
+        Ok(exe)
     }
 
     fn add_entry(
@@ -264,6 +294,9 @@ impl<D: Device> Executor for Engine<D> {
                     engine: self.id,
                 });
             }
+        }
+        if let Some(plan) = &self.executables.get(exe)?.residency {
+            plan.check_program(program).map_err(HomeError::from)?;
         }
         self.add_part(exe, &EntryPart::whole(program))
     }

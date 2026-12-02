@@ -20,7 +20,7 @@
 //! 4. cuts and stage extraction ([`split_stages`]): every crossing value becomes an export of its
 //!    producer and a keyed input of each consumer. When the stages sit on distinct devices, each hop
 //!    that crosses devices is a [`Transfer`], refused with [`Capability::PeerCopy`] before any stage is
-//!    compiled when the target set's devices carry no peer copies.
+//!    compiled when the two devices it crosses are not peers in the target set.
 //! 5. per-stage [`crate::compile`] on the stage's own target, never with LoRA again, with each carried
 //!    state in its device's home form where the partition states a [`ResidencyPlan`]; then the link and
 //!    transfer schemas are checked. Across devices a weight must be one tensor wherever it is read, and the
@@ -33,6 +33,7 @@ use crate::multi_device::exchange::staged_route;
 use crate::passes::{CutSite, StageAssignment, StageSplit, split_stages};
 use crate::passes::{HostedGather, HostedSite, IndexSource};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use poot_graph_ir::analysis::{NumericsProperty, Tier2Class};
@@ -116,8 +117,9 @@ pub struct TargetSet {
     devices: Vec<(DeviceId, Target)>,
     /// The topology of `devices[i]`, in the same order; empty for [`Self::single`].
     topologies: Vec<MemoryTopology>,
-    /// Whether the devices copy values to one another ([`Self::with_peer_copies`]).
-    peer_copies: bool,
+    /// The peer group of `devices[i]`: devices of one group copy values to one another
+    /// ([`Self::with_peer_group`]). `None` for a device that copies to none.
+    peer_groups: Vec<Option<usize>>,
 }
 
 impl TargetSet {
@@ -127,24 +129,40 @@ impl TargetSet {
         Self {
             devices: vec![(device, target)],
             topologies: Vec::new(),
-            peer_copies: false,
+            peer_groups: vec![None],
         }
     }
 
-    /// These devices copy values to one another, so a stage cut between two of them can be carried. The
-    /// executor that can run such a copy is the one that states it: a coordinator over devices with
-    /// collectives (`poot_executor::Coordinator::target_set`). Whether one particular route is open is
-    /// asked of the device when the program loads. A set that does not say so refuses every cross-device
-    /// cut with [`crate::Capability::PeerCopy`].
+    /// The devices `members` copy values to one another, so a stage cut between two of them can be carried;
+    /// a copy between a member and any other device is not one of them. A device is in one group: naming it
+    /// again moves it. The executor that can run such a copy is the one that states it: a coordinator
+    /// groups the devices of one kind that has collectives (`poot_executor::Coordinator`). Whether one
+    /// particular route is open is asked of the device when the program loads. A stage cut between two
+    /// devices of no common group is refused with [`crate::Capability::PeerCopy`], and a staged handoff
+    /// between them goes through host memory.
     #[must_use]
-    pub fn with_peer_copies(mut self) -> Self {
-        self.peer_copies = true;
+    pub fn with_peer_group(mut self, members: &[DeviceId]) -> Self {
+        let group = self
+            .peer_groups
+            .iter()
+            .flatten()
+            .max()
+            .map_or(0, |&last| last + 1);
+        for ((id, _), slot) in self.devices.iter().zip(&mut self.peer_groups) {
+            if members.contains(id) {
+                *slot = Some(group);
+            }
+        }
         self
     }
 
-    /// Whether the devices of this set copy values to one another.
-    pub fn peer_copies(&self) -> bool {
-        self.peer_copies
+    /// Whether the distinct devices `a` and `b` copy values to one another.
+    pub fn peers(&self, a: DeviceId, b: DeviceId) -> bool {
+        let group = |device| {
+            let index = self.devices.iter().position(|&(id, _)| id == device)?;
+            self.peer_groups[index]
+        };
+        a != b && group(a).is_some_and(|first| group(b) == Some(first))
     }
 
     /// Several devices, each with the target `compile` plans for it and its [`MemoryTopology`].
@@ -154,6 +172,7 @@ impl TargetSet {
                 return Err(TopologyError::DuplicateDevice(*device));
             }
         }
+        let peer_groups = vec![None; devices.len()];
         let (devices, topologies) = devices
             .into_iter()
             .map(|(device, target, topology)| ((device, target), topology))
@@ -161,7 +180,7 @@ impl TargetSet {
         Ok(Self {
             devices,
             topologies,
-            peer_copies: false,
+            peer_groups,
         })
     }
 
@@ -264,8 +283,9 @@ pub struct Link {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TransferId(pub u32);
 
-/// One boundary value crossing devices, the only thing the captured coordinator moves between them:
-/// a copy of the producer stage's export into the consumer stage's import, from the producer's device
+/// One boundary value crossing devices, the only thing the coordinator moves between them: a copy,
+/// over [`Transfer::route`], of the producer stage's export into the consumer stage's import, from the
+/// producer's device
 /// to the consumer's ([`StagedProgram::stages`] says which). Unlike a [`Link`], the consumer does not
 /// bind the producer's buffer: the transfer moves `bytes` of the exported value's planned storage into the
 /// consumer device's own buffer. A value read by two later stages is two transfers.
@@ -289,11 +309,10 @@ pub struct Transfer {
     pub storage: BufferStorage,
     /// The bytes the transfer moves: the exported value's planned storage, not its logical size.
     pub bytes: u64,
-    /// The way the bytes travel from the producer's device to the consumer's.
-    // dead-pub: awaits POOT-1276: the coordinator admits each transfer by its route
+    /// The way the bytes travel from the producer's device to the consumer's: what the executor admits and
+    /// runs.
     pub route: Route,
     /// What each hop of that way costs between those two devices.
-    // dead-pub: awaits POOT-1277: the driver reports what a handoff entry costs
     pub cost: RouteCost,
 }
 
@@ -410,6 +429,14 @@ impl StagedProgram {
     /// device. The footprint admission checked against each domain's budget at plan time; the plan tests read it back.
     pub fn footprints(&self) -> &[(DomainKey, ByteCategories)] {
         &self.footprints
+    }
+
+    /// What one entry of this program allocates for itself on each device that has a stage of it, beside
+    /// the weights and carried states it shares with other entries: computed constants, dispatch metadata,
+    /// input slots, preserved outputs, the activation arena and the boundary buffers transfers deliver. An
+    /// executor that holds several entries sums these over them.
+    pub fn entry_footprints(&self) -> BTreeMap<DeviceId, ByteCategories> {
+        devices::entry_footprints(&self.stages, &self.transfers, &self.links)
     }
 
     /// What one step of this program reads from weights and carried state, from the planned storage of
@@ -904,12 +931,7 @@ pub(crate) fn compile_split(
                 });
                 continue;
             }
-            let (Some(from_memory), Some(to_memory)) =
-                (targets.topology(producer), targets.topology(reader))
-            else {
-                unreachable!("a set of several devices states each topology");
-            };
-            let (route, cost) = staged_route(targets, from_memory, to_memory);
+            let (route, cost) = staged_route(targets, producer, reader);
             transfers.push(Transfer {
                 id: boundary.id,
                 aval: boundary.aval.clone(),

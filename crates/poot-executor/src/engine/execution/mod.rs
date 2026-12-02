@@ -11,6 +11,7 @@ mod state;
 mod sync;
 mod transaction;
 
+pub(in crate::engine) use state::check_state_write;
 pub(crate) use transaction::{Outgoing, StageSeams};
 
 use crate::device::Device;

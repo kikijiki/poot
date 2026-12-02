@@ -191,6 +191,7 @@ fn load(
         .load_weights(
             Arc::new(store),
             Arc::new(poot_weights::WeightMap::default()),
+            None,
         )
         .unwrap();
     let entry = npu

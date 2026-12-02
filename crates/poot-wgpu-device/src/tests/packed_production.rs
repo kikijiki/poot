@@ -89,7 +89,9 @@ fn packed_linear_case(
         "{format:?} K={k} N={n} M={m}: compile should claim the packed linear"
     );
 
-    let exe = engine.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = engine
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = engine.add_entry(exe, &staged).unwrap();
 
     let x_id = compiled
@@ -213,7 +215,9 @@ fn wgpu_q6k_gemv_determinism_probe() {
     let (named, map) = ConstWeights::bind(&compiled, &store);
     let staged = staged(&named, target);
 
-    let exe = engine.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = engine
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = engine.add_entry(exe, &staged).unwrap();
 
     let x_id = compiled

@@ -2444,7 +2444,7 @@ fn exec_arms_the_pod_ttl_before_anything_else() {
 
 /// An exec's setup and command see the digest of the image the pod runs in `POOT_BENCH_IMAGE_DIGEST`, so a
 /// result they record names its image. Both commands fail unless the variable holds the digest. Mutation:
-/// `with_image_digest` returns `cmd` unchanged and this goes red (`command exited non-zero`).
+/// `ExecEnvironment::command` returns `cmd` unchanged and this goes red (`command exited non-zero`).
 #[test]
 fn an_exec_passes_the_image_digest_to_its_setup_and_command() {
     let check = format!("test \"$POOT_BENCH_IMAGE_DIGEST\" = {DIGEST}");
@@ -2452,6 +2452,43 @@ fn an_exec_passes_the_image_digest_to_its_setup_and_command() {
 
     let (result, _db, _cloud) = exec_on_fake_pod(&a, &LocalPod::new(0));
 
+    result.unwrap();
+}
+
+/// A kept-warm pod does not carry one exec's kernels into the next (POOT-1692 F3). Two execs run on one pod, as the
+/// second adopts the first's pod. The first sees a kernel cache directory that exists and is empty, fills it, and
+/// leaves its path on the pod; the second sees another directory, which is empty too, so a build of poot that runs
+/// there reads no kernel another build compiled. Setup and command of one exec share their directory.
+/// Mutation: give every exec one fixed `POOT_KERNEL_CACHE_DIR` in `ExecEnvironment::command`; the second exec's
+/// directory holds the first's kernel and this goes red (`command exited non-zero`).
+#[test]
+fn every_exec_on_a_kept_warm_pod_gets_a_kernel_cache_of_its_own() {
+    let pod = LocalPod::new(0);
+    let empty =
+        r#"test -d "$POOT_KERNEL_CACHE_DIR" && test -z "$(ls -A "$POOT_KERNEL_CACHE_DIR")""#;
+    let first = exec_args_with(&[
+        "--setup",
+        &format!(r#"{empty} && echo "$POOT_KERNEL_CACHE_DIR" > /root/setup-cache"#),
+        "--cmd",
+        r#"test "$POOT_KERNEL_CACHE_DIR" = "$(cat /root/setup-cache)" \
+           && echo "a kernel" > "$POOT_KERNEL_CACHE_DIR/k0.ptx" \
+           && echo "$POOT_KERNEL_CACHE_DIR" > /root/first-cache"#,
+    ]);
+    let (result, _db, _cloud) = exec_on_fake_pod(&first, &pod);
+    result.unwrap();
+    let first_cache = std::fs::read_to_string(pod.dir.join("first-cache")).unwrap();
+    assert!(
+        std::path::Path::new(first_cache.trim())
+            .join("k0.ptx")
+            .is_file(),
+        "the first exec's kernel is in the directory it was given: {first_cache}"
+    );
+
+    let second = exec_args_with(&[
+        "--cmd",
+        &format!(r#"{empty} && test "$POOT_KERNEL_CACHE_DIR" != "$(cat /root/first-cache)""#),
+    ]);
+    let (result, _db, _cloud) = exec_on_fake_pod(&second, &pod);
     result.unwrap();
 }
 

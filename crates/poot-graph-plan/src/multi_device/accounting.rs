@@ -73,7 +73,7 @@ impl ByteCategories {
 
     /// Add every category of `other` to this one, saturating: a saturated category fails
     /// [`Self::checked_total`]'s admission against any budget below `u64::MAX`.
-    pub(crate) fn absorb(&mut self, other: &Self) {
+    pub fn absorb(&mut self, other: &Self) {
         let add = |into: &mut u64, from: u64| *into = into.saturating_add(from);
         add(&mut self.source_or_carrier, other.source_or_carrier);
         add(&mut self.transport_padding, other.transport_padding);

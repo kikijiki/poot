@@ -190,7 +190,9 @@ fn run_once_contract_v(
     let (bound, map) = ConstWeights::bind(g, &store);
     let program = staged(&bound, target);
     let class = program.numerics_class();
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     write_block_tables(exec, exe, g, inputs);
     let step_in = step_inputs(&slot_binds);
@@ -397,7 +399,7 @@ fn assert_replay_matches_cpu(g: &Graph, feeds: &[Feed], label: &str) {
         let (_, slot_binds) = split_consts_and_slots_v(g, &inputs);
         let (exe, entry) = *loaded.get_or_insert_with(|| {
             let exe = exec
-                .load_weights(Arc::clone(&store), Arc::clone(&map))
+                .load_weights(Arc::clone(&store), Arc::clone(&map), None)
                 .unwrap();
             (exe, exec.add_entry(exe, &program).unwrap())
         });
@@ -621,7 +623,9 @@ fn assert_paged_prefill_matches_contiguous(blocks: &[usize], n: usize, pool_bloc
     let (store, slot_binds) = split_consts_and_slots_v(&g_paged, &inputs);
     let (bound, map) = ConstWeights::bind(&g_paged, &store);
     let program = staged(&bound, target);
-    let exe = exec.load_weights(Arc::new(store), Arc::new(map)).unwrap();
+    let exe = exec
+        .load_weights(Arc::new(store), Arc::new(map), None)
+        .unwrap();
     let entry = exec.add_entry(exe, &program).unwrap();
     write_block_tables(&mut *exec, exe, &g_paged, &inputs);
     let paged = f32_bytes(
@@ -1101,7 +1105,7 @@ fn chunked_prefill_at_nonzero_start_matches_stepped_decode_gpu() {
 
     // --- path A: fill [0,s), then a second chunk-prefill replay fills [s, s+l) - logits_chunk. ---
     let exe_a = exec
-        .load_weights(Arc::new(merged_store()), Arc::clone(&weight_map))
+        .load_weights(Arc::new(merged_store()), Arc::clone(&weight_map), None)
         .unwrap();
     let entry_a = exec.add_entry(exe_a, &staged_prefill).unwrap();
     write_block_tables(
@@ -1137,7 +1141,7 @@ fn chunked_prefill_at_nonzero_start_matches_stepped_decode_gpu() {
     // --- path B: fill [0,s) the same way, then step a paged decode entry l times over [s, s+l),
     // sharing the pool by name with the SAME executable's prefill entry. ---
     let exe_b = exec
-        .load_weights(Arc::new(merged_store()), Arc::clone(&weight_map))
+        .load_weights(Arc::new(merged_store()), Arc::clone(&weight_map), None)
         .unwrap();
     let entry_b_prefill = exec.add_entry(exe_b, &staged_prefill).unwrap();
     write_block_tables(

@@ -237,7 +237,7 @@ fn run_projection(
     )
     .unwrap_or_else(|e| panic!("{lora_target:?}: compile_staged: {e}"));
     let exe = exec
-        .load_weights(Arc::new(store), Arc::new(map))
+        .load_weights(Arc::new(store), Arc::new(map), None)
         .unwrap_or_else(|e| panic!("{lora_target:?}: load_weights: {e}"));
     let entry = exec
         .add_entry(exe, &program)

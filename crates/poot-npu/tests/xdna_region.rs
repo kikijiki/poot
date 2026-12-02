@@ -197,6 +197,7 @@ fn a_chain_region_returns_one_value_and_allocates_nothing_for_the_rest() {
         .load_weights(
             Arc::new(fixture.store.clone()),
             poot_executor_parity::fixture_weights(&fixture),
+            None,
         )
         .expect("the weights load");
     let program = poot_executor_parity::staged_on(&npu.engine, &fixture, target);
@@ -302,6 +303,7 @@ fn a_six_equation_region_is_one_run_per_step() {
             .load_weights(
                 Arc::new(fixture.store.clone()),
                 poot_executor_parity::fixture_weights(fixture),
+                None,
             )
             .expect("the weights load");
         let program = poot_executor_parity::staged_on(&npu.engine, fixture, target);

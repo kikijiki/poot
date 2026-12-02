@@ -431,6 +431,7 @@ fn every_buffer_is_released_when_the_executable_is_unloaded() {
         .load_weights(
             Arc::new(fixture.store.clone()),
             poot_executor_parity::fixture_weights(fixture),
+            None,
         )
         .expect("the weights load");
     let program = poot_executor_parity::staged_on(&npu.engine, fixture, target);
@@ -870,6 +871,19 @@ fn a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers() {
         (3 * N * 4 + 3 * N * 4) as u64,
         "the failed run's three buffers and two arenas stay charged after every handle to them dropped"
     );
+}
+
+/// POOT-1276 SC-005: the device exports exactly the mechanisms its topology declares for export, and
+/// answers `Unsupported` for every other. It declares none until POOT-1280.
+///
+/// Mutation: declare `DmaBuf` for export in `XdnaDevice::memory_topology` without implementing
+/// `Device::export`; the row goes red.
+#[test]
+fn the_xdna_device_exports_exactly_the_mechanisms_it_declares() {
+    let Some((_lock, mut device)) = device(XdnaConfig::default()) else {
+        return;
+    };
+    poot_executor::test_support::assert_shares_as_declared(&mut device);
 }
 
 /// POOT-1273 SC-004: the XDNA device reports the `Host` memory domain (its buffers are system DRAM, the memory

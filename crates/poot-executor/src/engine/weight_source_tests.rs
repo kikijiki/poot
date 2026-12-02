@@ -256,7 +256,7 @@ fn assert_size_only_matches_bytes(weights: &Arc<WeightStore>, mapped: &Arc<Weigh
         });
         let program = compile(&engine, g);
         let exe = engine
-            .load_weights(Arc::clone(weights), Arc::clone(mapped))
+            .load_weights(Arc::clone(weights), Arc::clone(mapped), None)
             .unwrap();
         engine.add_entry(exe, &program).unwrap();
         engine
@@ -315,7 +315,7 @@ fn a_const_with_no_store_entry_and_no_step_value_is_unbound() {
         &weights,
         vec![(id(Q), WeightView::Stored(a.as_str().into()))],
     );
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     assert_eq!(
         unbound(engine.add_entry(exe, &program)),
         (missing, "b".to_string())
@@ -346,7 +346,7 @@ fn load_weights_refuses_a_store_missing_a_key_the_map_reads() {
     let mapped = map(&built, vec![(embed, WeightView::Stored("w.embed".into()))]);
     let forged = store(vec![("w.other", f32_entry(vec![N, K], 2))]);
     assert_eq!(
-        weight_map_refusal(engine.load_weights(forged, mapped)),
+        weight_map_refusal(engine.load_weights(forged, mapped, None)),
         WeightMapError::Missing {
             id: embed,
             key: "w.embed".into()
@@ -366,7 +366,7 @@ fn load_weights_refuses_a_store_entry_smaller_than_the_mapped_shape() {
     let built = store(vec![("w.embed", f32_entry(vec![N, K], 2))]);
     let mapped = map(&built, vec![(embed, WeightView::Stored("w.embed".into()))]);
     let forged = store(vec![("w.embed", f32_entry(vec![N - 1, K], 2))]);
-    let refusal = weight_map_refusal(engine.load_weights(forged, mapped));
+    let refusal = weight_map_refusal(engine.load_weights(forged, mapped, None));
     let WeightMapError::StoreMismatch { id, mapped, stored } = refusal else {
         panic!("expected StoreMismatch, got {refusal}");
     };
@@ -382,7 +382,7 @@ fn load_weights_accepts_the_store_the_map_was_built_against() {
     let embed = WeightId::model(WeightRole::Embed);
     let built = store(vec![("w.embed", f32_entry(vec![N, K], 2))]);
     let mapped = map(&built, vec![(embed, WeightView::Stored("w.embed".into()))]);
-    engine.load_weights(built, mapped).unwrap();
+    engine.load_weights(built, mapped, None).unwrap();
 }
 
 /// SC-003: under `Map`, a const whose name equals a store key but which the map does not name is
@@ -406,7 +406,9 @@ fn a_map_const_that_is_only_a_store_key_is_unbound() {
 
     let mut engine = Engine::new(Recorder::default());
     let program = compile(&engine, &g);
-    let exe = engine.load_weights(Arc::clone(&weights), mapped).unwrap();
+    let exe = engine
+        .load_weights(Arc::clone(&weights), mapped, None)
+        .unwrap();
     assert_eq!(
         unbound(engine.add_entry(exe, &program)),
         (embed, "w.embed".to_string())
@@ -420,7 +422,7 @@ fn a_map_const_that_is_only_a_store_key_is_unbound() {
             (embed_id, WeightView::Stored("w.embed".into())),
         ],
     );
-    let named = engine.load_weights(weights, both).unwrap();
+    let named = engine.load_weights(weights, both, None).unwrap();
     engine
         .add_entry(named, &program)
         .expect("once the map names it the store key binds");
@@ -447,7 +449,7 @@ fn a_store_entry_viewed_by_two_ids_uploads_once() {
     );
     let mut engine = Engine::new(Recorder::default());
     let program = compile(&engine, &g);
-    let exe = engine.load_weights(tied_store, tied).unwrap();
+    let exe = engine.load_weights(tied_store, tied, None).unwrap();
     engine.add_entry(exe, &program).unwrap();
     assert_eq!(weight_allocations(&engine), 1, "a tied head uploads once");
 
@@ -463,7 +465,7 @@ fn a_store_entry_viewed_by_two_ids_uploads_once() {
         ],
     );
     let mut engine = Engine::new(Recorder::default());
-    let exe = engine.load_weights(untied_store, untied).unwrap();
+    let exe = engine.load_weights(untied_store, untied, None).unwrap();
     engine.add_entry(exe, &program).unwrap();
     assert_eq!(weight_allocations(&engine), 2, "two entries upload twice");
 }
@@ -516,7 +518,7 @@ fn dense_row_views_upload_their_stored_rows() {
     let mut engine = Engine::new(Recorder::default());
     let program = compile(&engine, &g);
     let exe = engine
-        .load_weights(Arc::clone(&weights), Arc::clone(&mapped))
+        .load_weights(Arc::clone(&weights), Arc::clone(&mapped), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
     let writes = written(&engine);
@@ -563,7 +565,7 @@ fn a_row_order_view_uploads_its_rows_in_the_order_it_names() {
     let mut engine = Engine::new(Recorder::default());
     let program = compile(&engine, &g);
     let exe = engine
-        .load_weights(Arc::clone(&weights), Arc::clone(&mapped))
+        .load_weights(Arc::clone(&weights), Arc::clone(&mapped), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
     assert!(
@@ -611,7 +613,7 @@ fn an_i64_index_table_view_uploads_its_words_as_i32() {
     let mut engine = Engine::new(Recorder::default());
     let program = compile(&engine, &g);
     let exe = engine
-        .load_weights(Arc::clone(&weights), Arc::clone(&mapped))
+        .load_weights(Arc::clone(&weights), Arc::clone(&mapped), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
     let narrowed: Vec<u8> = words
@@ -667,7 +669,7 @@ fn a_ranged_index_table_with_a_word_outside_its_range_is_refused_at_weight_bind(
         let g = b.finish(rows).unwrap();
         let mut engine = Engine::new(Recorder::default());
         let program = compile(&engine, &g);
-        let exe = engine.load_weights(weights, mapped).unwrap();
+        let exe = engine.load_weights(weights, mapped, None).unwrap();
         engine.add_entry(exe, &program)
     };
 
@@ -782,7 +784,7 @@ fn packed_row_views_upload_whole_block_rows() {
     let mut engine = Engine::new(Recorder::default());
     let program = compile(&engine, &g);
     let exe = engine
-        .load_weights(Arc::clone(&weights), Arc::clone(&mapped))
+        .load_weights(Arc::clone(&weights), Arc::clone(&mapped), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
     // Golden, recorded from the per-candidate full-load path at 79bbd35479: Q, K and V
@@ -842,7 +844,7 @@ fn a_packed_weight_with_a_non_finite_scale_is_refused_by_the_upload_that_reads_i
         let g = projections(&[id(Q)], &WeightFormats::from_weight_map(&mapped));
         let mut engine = Engine::new(Recorder::default());
         let program = compile(&engine, &g);
-        let exe = engine.load_weights(weights, mapped).unwrap();
+        let exe = engine.load_weights(weights, mapped, None).unwrap();
         let result = engine.add_entry(exe, &program);
         (result, engine.stats().weight_bytes_read)
     };
@@ -983,7 +985,7 @@ fn a_hosted_gather_is_filled_with_the_stored_rows_of_the_ids() {
         } else {
             hosted_packed_embed(WeightFormat::Q8_0, 6, ids.len())
         };
-        let exe = engine.load_weights(weights, mapped).unwrap();
+        let exe = engine.load_weights(weights, mapped, None).unwrap();
         let entry = engine.add_entry(exe, &program).unwrap();
         step_tokens(&mut engine, exe, entry, &ids);
         assert!(
@@ -1032,7 +1034,7 @@ fn a_hosted_table_uploads_nothing_and_leaves_the_page_cache() {
         vec![(embed, WeightView::Stored(WeightKey::from("e0")))],
     );
     let (mut engine, program) = hosted_embed(ROWS, 1);
-    let exe = engine.load_weights(weights, mapping).unwrap();
+    let exe = engine.load_weights(weights, mapping, None).unwrap();
     let (cached, pages) = poot_test_util::cached_pages(&path);
     assert!(
         cached * 10 > pages * 9,
@@ -1089,7 +1091,7 @@ fn a_hosted_gather_refuses_a_row_whose_stored_scale_is_non_finite() {
         vec![(embed, WeightView::Stored(WeightKey::from("e0")))],
     );
     let (mut engine, program) = hosted_packed_embed(WeightFormat::Q8_0, 3, 2);
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     step_tokens(&mut engine, exe, entry, &[0, 2]);
     let ids = [0i32, 1];
@@ -1193,7 +1195,7 @@ fn a_device_indexed_gather_copies_the_rows_the_exported_ids_name_at_the_sync() {
             table.bytes().as_slice()[id as usize * K * 4..(id as usize + 1) * K * 4].to_vec()
         })
         .collect();
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let tokens = [3i32, 4, 5];
     let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
@@ -1226,7 +1228,7 @@ fn an_exported_id_outside_the_hosted_table_is_refused_at_the_sync() {
     let ids = [4, 6, 5];
     let (mut engine, program) = hosted_device_indexed(6, ids.len(), &ids);
     let (weights, mapped) = device_indexed_store();
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let bytes: Vec<u8> = [3i32, 4, 5].iter().flat_map(|t| t.to_le_bytes()).collect();
     let mut inputs = StepInputs::new();
@@ -1265,7 +1267,7 @@ fn a_chain_over_a_hosted_gather_is_refused_before_any_work() {
             WeightView::Stored("w.embed".into()),
         )],
     );
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let inputs = StepInputs::new();
     let steps = [ChainStep {
@@ -1321,7 +1323,9 @@ fn a_head_over_the_cap_binds_as_row_chunks_of_its_own_bytes() {
         .unwrap();
     let out = b.matmul(x, b.transpose(w, vec![1, 0]).unwrap()).unwrap();
     let program = compile(&engine, &b.finish(out).unwrap());
-    let exe = engine.load_weights(Arc::clone(&weights), mapped).unwrap();
+    let exe = engine
+        .load_weights(Arc::clone(&weights), mapped, None)
+        .unwrap();
     engine.add_entry(exe, &program).unwrap();
 
     let WeightEntry::Dense(parent) = weights.get("head").unwrap() else {
@@ -1439,7 +1443,7 @@ fn a_hosted_embed_refuses_a_file_truncated_after_the_load() {
             WeightView::Stored("w.embed".into()),
         )],
     );
-    let exe = engine.load_weights(weights, embed).unwrap();
+    let exe = engine.load_weights(weights, embed, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let writes_before = engine.device().writes.len();
     std::fs::OpenOptions::new()
@@ -1485,7 +1489,7 @@ fn an_id_outside_the_hosted_table_is_refused_before_any_write() {
             WeightView::Stored("w.embed".into()),
         )],
     );
-    let exe = engine.load_weights(weights, embed).unwrap();
+    let exe = engine.load_weights(weights, embed, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let bytes: Vec<u8> = [1i32, 6].iter().flat_map(|t| t.to_le_bytes()).collect();
     let mut inputs = StepInputs::new();
@@ -1538,7 +1542,7 @@ fn a_state_row_past_the_pool_is_a_state_row_refusal_that_zeroes_nothing() {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
 
@@ -1612,7 +1616,7 @@ fn a_row_reset_zeroes_the_recurrent_row_and_leaves_the_kv_cache_alone() {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
 
@@ -1648,7 +1652,7 @@ fn a_packed_embed_of_another_width_than_the_map_is_refused_at_load_weights() {
     );
     let step_over = |weights: Arc<WeightStore>| {
         let (mut engine, program) = hosted_packed_embed(WeightFormat::Q8_0, 6, 1);
-        let exe = engine.load_weights(weights, Arc::clone(&map))?;
+        let exe = engine.load_weights(weights, Arc::clone(&map), None)?;
         let entry = engine.add_entry(exe, &program)?;
         let bytes = 3i32.to_le_bytes();
         let mut inputs = StepInputs::new();
@@ -1696,7 +1700,7 @@ fn an_allocation_over_the_device_buffer_limit_is_a_typed_refusal() {
         let program = compile(&engine, &b.finish(out).unwrap());
         let weights = store(vec![]);
         let exe = engine
-            .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+            .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
             .unwrap();
         engine.add_entry(exe, &program).map(|_| ())
     };
@@ -1740,7 +1744,7 @@ fn a_write_map_binds_only_as_a_checked_forward_slot_map() {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
 
@@ -1840,7 +1844,7 @@ fn the_host_seeds_one_row_of_a_carried_state() {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
 
@@ -1938,7 +1942,7 @@ fn the_host_writes_a_range_of_a_block_table_row_inside_its_declared_range() {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     engine.add_entry(exe, &program).unwrap();
 
@@ -2063,7 +2067,7 @@ fn step_late_log(late_cut: bool, values: usize) -> (Result<(), ExecError>, Vec<&
     assert_eq!(program.late_after().is_some(), late_cut);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let x: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -2161,7 +2165,7 @@ fn chain_fixture() -> ChainFixture {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     let entries = [
         engine.add_entry(exe, &program).unwrap(),
@@ -2308,7 +2312,7 @@ fn a_paged_block_table_word_outside_the_pool_is_a_typed_bind_refusal() {
     let program = compile(&engine, &graph);
     let weights = store(vec![]);
     let exe = engine
-        .load_weights(Arc::clone(&weights), map(&weights, vec![]))
+        .load_weights(Arc::clone(&weights), map(&weights, vec![]), None)
         .unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
 
@@ -2530,7 +2534,7 @@ fn pooled_engine(
     });
     let program = compile_pooled(&engine, &routed_decode(layers));
     let (weights, mapped) = routed_weights(layers);
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     (engine, exe, entry, log)
 }
@@ -2743,7 +2747,7 @@ fn mapped_pooled(path: &std::path::Path) -> (Engine<Recorder>, ExecutableId, Ent
     let (entries, views) = routed_parts(1);
     let weights = mapped_store(path, &entries);
     let mapped = map(&weights, views);
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let entry = engine.add_entry(exe, &program).unwrap();
     let host = LoggingHost {
         log,
@@ -2841,7 +2845,7 @@ fn a_site_is_identified_by_its_tables_bytes_across_entries_and_owners() {
             .collect::<Vec<_>>()
     };
     let (weights, mapped) = routed_weights(2);
-    let exe = engine.load_weights(weights, mapped).unwrap();
+    let exe = engine.load_weights(weights, mapped, None).unwrap();
     let forward = compile(&engine, &routed_decode_over(&[vec![0], vec![1]]));
     let entry_a = engine.add_entry(exe, &forward).unwrap();
     let weight_allocations_after_a = weight_allocations(&engine);
@@ -2871,7 +2875,9 @@ fn a_site_is_identified_by_its_tables_bytes_across_entries_and_owners() {
 
     // A new owner of the same names: another store generation, nothing shared.
     let (other_weights, other_mapped) = routed_weights(2);
-    let other = engine.load_weights(other_weights, other_mapped).unwrap();
+    let other = engine
+        .load_weights(other_weights, other_mapped, None)
+        .unwrap();
     let entry_c = engine.add_entry(other, &forward).unwrap();
     let c = identities(&mut engine, other, entry_c);
     assert_eq!(c.len(), 2);
@@ -3046,7 +3052,7 @@ fn a_refill_that_fails_midway_publishes_no_map_and_needs_a_complete_reset() {
             .expect("the routed fixture pools")
         };
         let (weights, mapped) = routed_weights(1);
-        let exe = engine.load_weights(weights, mapped).unwrap();
+        let exe = engine.load_weights(weights, mapped, None).unwrap();
         let entry = engine.add_entry(exe, &compiled).unwrap();
         (engine, exe, entry)
     };
@@ -3368,7 +3374,7 @@ fn adapter(
     let lora = compile_resident(engine, &names.graph(&identity_of("lora")));
     let base = compile_resident(engine, &names.graph(&identity_of("base")));
     let exe = engine
-        .load_weights(Arc::clone(&store), Arc::new(names.map()))
+        .load_weights(Arc::clone(&store), Arc::new(names.map()), None)
         .unwrap();
     let lora = engine.add_entry(exe, &lora).unwrap();
     let base = engine.add_entry(exe, &base).unwrap();
@@ -3504,7 +3510,7 @@ fn distinct_row_views_of_one_payload_are_distinct_uploads_shared_across_executab
     let mut engine = Engine::new(Resident::default());
     let bind = |engine: &mut Engine<Resident>| {
         let exe = engine
-            .load_weights(Arc::clone(&weights), Arc::clone(&mapped))
+            .load_weights(Arc::clone(&weights), Arc::clone(&mapped), None)
             .unwrap();
         let entries: Vec<EntryId> = [Q, KR]
             .into_iter()

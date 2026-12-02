@@ -288,7 +288,7 @@ fn step_err(
 fn begin_failure_aborts_exactly_once_and_leaves_no_open_recording() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -318,7 +318,7 @@ fn begin_failure_aborts_exactly_once_and_leaves_no_open_recording() {
 fn a_device_failure_is_labelled_with_the_runtime_that_raised_it() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -345,7 +345,7 @@ fn a_device_failure_is_labelled_with_the_runtime_that_raised_it() {
 fn dispatch_failure_during_recording_aborts_once_and_does_not_mark_needs_reset() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -373,7 +373,7 @@ fn dispatch_failure_during_recording_aborts_once_and_does_not_mark_needs_reset()
 fn copy_failure_during_recording_aborts_once_and_does_not_mark_needs_reset() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -400,7 +400,7 @@ fn copy_failure_during_recording_aborts_once_and_does_not_mark_needs_reset() {
 fn finish_failure_during_recording_aborts_once_and_does_not_mark_needs_reset() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -429,7 +429,7 @@ fn finish_failure_during_recording_aborts_once_and_does_not_mark_needs_reset() {
 fn replay_failure_aborts_once_and_marks_needs_reset() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -472,7 +472,7 @@ fn replay_failure_aborts_once_and_marks_needs_reset() {
 fn synchronize_fault_surfaces_as_exec_error_fault_from_step_with_no_output_read() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -520,7 +520,7 @@ fn synchronize_fault_surfaces_as_exec_error_fault_from_step_with_no_output_read(
 fn non_fault_synchronize_failure_aborts_and_marks_needs_reset() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -551,7 +551,7 @@ fn non_fault_synchronize_failure_aborts_and_marks_needs_reset() {
 fn failed_abort_poisons_the_device_and_reset_cannot_clear_it() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
@@ -590,7 +590,7 @@ fn failed_abort_poisons_the_device_and_reset_cannot_clear_it() {
 fn carried_state_has_no_ping_pong_pair() {
     let (mut engine, _control) = new_engine();
     let (g, store, map) = fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
     engine
@@ -677,7 +677,7 @@ fn validated_fixture() -> (
 fn a_rejected_validation_packet_marks_needs_reset() {
     let (mut engine, control) = new_engine();
     let (g, store, map) = validated_fixture();
-    let exe = engine.load_weights(store, map).unwrap();
+    let exe = engine.load_weights(store, map, None).unwrap();
     let target = engine.device().target();
     let entry = engine.add_entry(exe, &staged(&g, target)).unwrap();
 
