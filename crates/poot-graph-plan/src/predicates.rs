@@ -1136,7 +1136,7 @@ pub(crate) fn attention_tiling(
     // POOT-1437) that is 11.6x (2048) and 13.8x (8192) slower than the f32 register tiles, where the multi-wave
     // ROCm tiling is 2.0x and 2.4x faster.
     let at_least = registers.map_or(0, |schedule| schedule.lanes());
-    // A narrowed or split attention runs only on a matrix unit (POOT-1476): the register tiles are the exact schedule,
+    // A narrowed attention runs only on a matrix unit (POOT-1476): the register tiles are the exact schedule,
     // and a narrowed read would round for no speed there.
     fragment
         .and_then(|config| attention_tiling_of(spec, caps, Some(config), at_least))

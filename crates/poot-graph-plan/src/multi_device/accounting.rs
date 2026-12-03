@@ -97,8 +97,10 @@ pub struct AdmittedDevice {
     /// ([`poot_target::MemoryTopology::host_memory_bytes`]).
     pub host_memory_bytes: Queried<u64>,
     /// The most its runtime says it can allocate: a ceiling on what the device addresses, which says nothing of
-    /// what its memory holds when that memory is the host's.
-    pub budget_bytes: u64,
+    /// what its memory holds when that memory is the host's. `None` for a device that owns no memory, which
+    /// only records (a capacity planner's stand-in): it states the host's size beside the others and nothing may
+    /// be held on it. A device that allocates and measured no budget is never admitted at all.
+    pub budget_bytes: Option<u64>,
 }
 
 impl AdmittedDevice {
@@ -112,14 +114,14 @@ impl AdmittedDevice {
             host_memory_bytes: targets
                 .topology(device)
                 .map_or(Queried::Unknown, |memory| memory.host_memory_bytes),
-            budget_bytes: target.memory_budget_bytes()?,
+            budget_bytes: Some(target.memory_budget_bytes()?),
         })
     }
 }
 
 /// The size of the memory `domain`, a fact about that memory. The `Host` memory is the host's, whose size
-/// every one of `devices` states, and states alike; a `Local` memory is its one device's, and holds what that
-/// device's budget says. `None` where no one measured figure says it.
+/// every one of `devices` states, and states alike, a device that owns no memory included; a `Local` memory is
+/// its one device's, and holds what that device's budget says. `None` where no one measured figure says it.
 fn capacity(devices: &BTreeMap<DeviceId, AdmittedDevice>, domain: DomainKey) -> Option<u64> {
     match domain {
         DomainKey::Host => {
@@ -132,7 +134,7 @@ fn capacity(devices: &BTreeMap<DeviceId, AdmittedDevice>, domain: DomainKey) -> 
         DomainKey::Device(id) => devices
             .get(&id)
             .filter(|device| device.domain == domain)
-            .map(|device| device.budget_bytes),
+            .and_then(|device| device.budget_bytes),
     }
 }
 
@@ -216,17 +218,18 @@ pub fn admit_capacity(
         }
     }
     for (&device, reached) in addressed {
-        let admitted = devices
+        let (admitted, usable) = devices
             .get(&device)
+            .and_then(|admitted| Some((admitted, admitted.budget_bytes?)))
             .ok_or(AccountingError::UnbudgetedDevice { device })?;
         let required = reached.checked_total().ok_or(AccountingError::Overflow {
             domain: admitted.domain,
         })?;
-        if required > admitted.budget_bytes {
+        if required > usable {
             return Err(AccountingError::DeviceCapacityExceeded {
                 device,
                 required,
-                usable: admitted.budget_bytes,
+                usable,
             });
         }
     }

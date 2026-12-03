@@ -31,10 +31,6 @@ pub enum OperandPrecision {
     /// Every operand not already of the dtype is rounded to it (round to nearest even, non-saturating: an f32
     /// beyond the dtype's range becomes infinity) before the products.
     Narrow(FragmentDtype),
-    /// Every operand not already of the dtype enters as `hi + lo`, two values of the dtype (`hi = rne(x)`,
-    /// `lo = rne(x - hi)`); an operand already of the dtype enters once. The product is the sum over every
-    /// pair of terms, one from each operand.
-    Split(FragmentDtype),
 }
 
 impl OperandPrecision {
@@ -42,7 +38,7 @@ impl OperandPrecision {
     pub const fn fragment_dtype(self) -> Option<FragmentDtype> {
         match self {
             Self::Exact => None,
-            Self::Narrow(dtype) | Self::Split(dtype) => Some(dtype),
+            Self::Narrow(dtype) => Some(dtype),
         }
     }
 
@@ -53,12 +49,12 @@ impl OperandPrecision {
 
     /// The dtype a contraction's activation may be stored in under this precision besides f32 (POOT-1448): the
     /// fragment dtype of a narrowed read, whose products read the activation in that dtype anyway, so a value
-    /// stored in it enters unrounded and the product is the same. `None` for an exact or split read, which needs
-    /// the f32 value (`x` itself, or `x - hi`).
+    /// stored in it enters unrounded and the product is the same. `None` for an exact read, which needs the f32
+    /// value.
     pub const fn stored_activation(self) -> Option<DType> {
         match self {
             Self::Narrow(dtype) => Some(fragment_storage_dtype(dtype)),
-            Self::Exact | Self::Split(_) => None,
+            Self::Exact => None,
         }
     }
 }
@@ -76,7 +72,6 @@ impl fmt::Display for OperandPrecision {
         match self {
             Self::Exact => f.write_str("exact"),
             Self::Narrow(dtype) => write!(f, "narrow({})", fragment_name(*dtype)),
-            Self::Split(dtype) => write!(f, "split({})", fragment_name(*dtype)),
         }
     }
 }
@@ -87,8 +82,6 @@ impl fmt::Display for OperandPrecision {
 pub enum MatmulPrecision {
     /// No op narrows.
     Exact,
-    /// Contractions and attention split where a matrix unit admits them.
-    Split,
     /// Contractions and attention narrow where a matrix unit admits them: f16 where the unit has it, no range
     /// scale. An operand past f16's range is infinity and the step's logits are refused.
     #[default]
@@ -103,7 +96,6 @@ impl MatmulPrecision {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Exact => "exact",
-            Self::Split => "split",
             Self::Narrow => "narrow",
         }
     }
@@ -112,7 +104,6 @@ impl MatmulPrecision {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "exact" => Some(Self::Exact),
-            "split" => Some(Self::Split),
             "narrow" => Some(Self::Narrow),
             _ => None,
         }
@@ -122,7 +113,6 @@ impl MatmulPrecision {
     pub const fn operand_precision(self, dtype: FragmentDtype) -> OperandPrecision {
         match self {
             Self::Exact => OperandPrecision::Exact,
-            Self::Split => OperandPrecision::Split(dtype),
             Self::Narrow => OperandPrecision::Narrow(dtype),
         }
     }

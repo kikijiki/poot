@@ -66,6 +66,10 @@
 //! `every_format_gemv_is_bit_identical_after_static_alignment` pins the interpreter output of every block format
 //! under every Gemv schedule, unchanged, and `rows_and_depth_do_not_change_a_rows_sum` pins every other geometry to
 //! it. To re-record, run the test and copy its `full table`.
+//!
+//! Re-recorded for POOT-1706 (the `split` matmul precision is gone): the 35 `fragment_tiled_split_bf16` rows are replaced
+//! by `fragment_tiled_narrow_bf16` rows, the fragment-tiled body at the precision that remains, and no other row
+//! changed, so every other format and schedule emits the kernel it did.
 
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_quant::format::WeightFormat;
@@ -205,12 +209,12 @@ fn rows() -> Vec<String> {
             ),
         );
         row(
-            "fragment_tiled_split_bf16".into(),
+            "fragment_tiled_narrow_bf16".into(),
             contraction(
                 format,
                 fragment(FragmentDtype::Bf16),
                 PackedRows::Blocks,
-                OperandPrecision::Split(FragmentDtype::Bf16),
+                OperandPrecision::Narrow(FragmentDtype::Bf16),
                 none,
             ),
         );

@@ -19,9 +19,7 @@ use poot_graph_plan::{
     CompileLimits, CompileOptions, FeedbackError, IndexedRows, RegisterFeedback, RegisterProbe,
     Target, compile,
 };
-use poot_kernelgen::{
-    RegisterTiling, StagedTerms, StagedWeight, TiledRows, TiledShape, WeightLayout,
-};
+use poot_kernelgen::{RegisterTiling, StagedWeight, TiledRows, TiledShape, WeightLayout};
 use poot_ptx_device::PtxDevice;
 use poot_ptx_runtime::ProbeError;
 use poot_quant::format::WeightFormat;
@@ -233,12 +231,9 @@ fn tiled_shape(shape: &Shape, rows: usize, narrow: bool) -> TiledShape {
     } else {
         OperandPrecision::Exact
     };
-    let (weight, stored) = match shape.kind {
-        Kind::Grouped(format, _) | Kind::PackedDense(format) => {
-            (StagedWeight::Packed(format), None)
-        }
-        Kind::Dense(DType::BF16) => (StagedWeight::Dense { bits: 16 }, Some(FragmentDtype::Bf16)),
-        Kind::Dense(_) => (StagedWeight::Dense { bits: 16 }, Some(FragmentDtype::F16)),
+    let weight = match shape.kind {
+        Kind::Grouped(format, _) | Kind::PackedDense(format) => StagedWeight::Packed(format),
+        Kind::Dense(_) => StagedWeight::Dense { bits: 16 },
     };
     TiledShape {
         blocks: 1,
@@ -247,7 +242,7 @@ fn tiled_shape(shape: &Shape, rows: usize, narrow: bool) -> TiledShape {
         k: shape.k,
         layout: WeightLayout::Nk,
         rows: TiledRows::Dense,
-        terms: StagedTerms::of(precision, None, stored),
+        narrowed: precision.fragment_dtype(),
         weight,
         activation_bits: 32,
     }

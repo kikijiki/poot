@@ -3,7 +3,7 @@
 //! raw Vulkan cooperative matrices with an opaque one) and is held to two references:
 //!
 //! - **The declared oracle** (parity rows). Operands rounded as `OperandPrecision` says (`Narrow`: round to nearest
-//!   even to the fragment dtype; `Split`: `hi + lo`), products accumulated exactly (f64). The device differs from it
+//!   even to the fragment dtype), products accumulated exactly (f64). The device differs from it
 //!   by accumulation order only, so the bound is an f32 accumulation bound, far below the narrowing error.
 //! - **The exact product** (contract rows, design section 6.2). Componentwise
 //!   `|y - y_exact| <= c * u * sum |a||w|` with the coefficient `c` the dtype's recorded `OperandNarrowing`, on the bank
@@ -302,16 +302,11 @@ fn bf16_words(values: &[f32]) -> Vec<u32> {
         .collect()
 }
 
-/// `value` as `precision` enters a product: rounded (`Narrow`), or `hi + lo` (`Split`), exactly, in f64.
+/// `value` as `precision` enters a product: rounded (`Narrow`), exactly, in f64.
 fn operand(precision: OperandPrecision, value: f32) -> f64 {
     match precision {
         OperandPrecision::Exact => f64::from(value),
         OperandPrecision::Narrow(dtype) => f64::from(round_to_fragment(dtype, value)),
-        OperandPrecision::Split(dtype) => {
-            let hi = round_to_fragment(dtype, value);
-            let lo = round_to_fragment(dtype, value - hi);
-            f64::from(hi) + f64::from(lo)
-        }
     }
 }
 
@@ -564,41 +559,37 @@ fn oracle_rows(shape: Shape, failures: &mut Vec<String>) {
     let points = sample(shape.m, shape.n, 200, 3);
     for device in devices() {
         for &dtype in &device.dtypes {
-            for precision in [
-                OperandPrecision::Narrow(dtype),
-                OperandPrecision::Split(dtype),
-            ] {
-                for kind in [WeightKind::NkF32, WeightKind::NkBf16, WeightKind::KnF32] {
-                    let weight = bound_weight(kind, shape, &w);
-                    for (i, schedule) in schedules(&device, dtype, shape).into_iter().enumerate() {
-                        let name = format!("frag_parity_{dtype:?}_{i}_{kind:?}_k{}", shape.k);
-                        let (body, launch) =
-                            generate(&device.caps, &name, shape, kind, schedule, precision)
-                                .unwrap_or_else(|e| panic!("{name}: {e}"));
-                        // A tiling the device cannot hold in workgroup memory is not one the planner offers.
-                        if lds_bytes(&body) > u64::from(device.caps.lds_bytes) {
-                            continue;
-                        }
-                        let got = (device.run)(&body, &launch, &a, &weight, shape.m * shape.n);
-                        let r = residual(
-                            &got,
-                            (&a, &w),
-                            shape,
-                            &points,
-                            |x| operand(precision, x),
-                            |x| operand(precision, x),
-                        );
-                        eprintln!(
-                            "{}: {precision} {kind:?} {schedule:?}: oracle residual {:.2e} at {:?}",
+            let precision = OperandPrecision::Narrow(dtype);
+            for kind in [WeightKind::NkF32, WeightKind::NkBf16, WeightKind::KnF32] {
+                let weight = bound_weight(kind, shape, &w);
+                for (i, schedule) in schedules(&device, dtype, shape).into_iter().enumerate() {
+                    let name = format!("frag_parity_{dtype:?}_{i}_{kind:?}_k{}", shape.k);
+                    let (body, launch) =
+                        generate(&device.caps, &name, shape, kind, schedule, precision)
+                            .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    // A tiling the device cannot hold in workgroup memory is not one the planner offers.
+                    if lds_bytes(&body) > u64::from(device.caps.lds_bytes) {
+                        continue;
+                    }
+                    let got = (device.run)(&body, &launch, &a, &weight, shape.m * shape.n);
+                    let r = residual(
+                        &got,
+                        (&a, &w),
+                        shape,
+                        &points,
+                        |x| operand(precision, x),
+                        |x| operand(precision, x),
+                    );
+                    eprintln!(
+                        "{}: {precision} {kind:?} {schedule:?}: oracle residual {:.2e} at {:?}",
+                        device.name, r.worst, r.at
+                    );
+                    if r.worst > ORACLE_BOUND {
+                        failures.push(format!(
+                            "{}: {name} ({precision}, {schedule:?}) differs from the declared \
+                             oracle by {:.3e} of sum|a||w| at {:?}",
                             device.name, r.worst, r.at
-                        );
-                        if r.worst > ORACLE_BOUND {
-                            failures.push(format!(
-                                "{}: {name} ({precision}, {schedule:?}) differs from the declared \
-                                 oracle by {:.3e} of sum|a||w| at {:?}",
-                                device.name, r.worst, r.at
-                            ));
-                        }
+                        ));
                     }
                 }
             }
@@ -606,7 +597,7 @@ fn oracle_rows(shape: Shape, failures: &mut Vec<String>) {
     }
 }
 
-/// A fragment schedule needs operands narrowed or split to its dtype, and a device that does not offer a dtype
+/// A fragment schedule needs operands narrowed to its dtype, and a device that does not offer a dtype
 /// is never handed one: an `Exact` precision, or the other dtype, is a typed refusal at generation.
 #[test]
 fn a_fragment_schedule_refuses_operands_that_are_not_narrowed_to_its_dtype() {
@@ -625,11 +616,7 @@ fn a_fragment_schedule_refuses_operands_that_are_not_narrowed_to_its_dtype() {
         k: 32,
     };
     let schedule = schedules(&device, dtype, shape)[0];
-    for precision in [
-        OperandPrecision::Exact,
-        OperandPrecision::Narrow(other),
-        OperandPrecision::Split(other),
-    ] {
+    for precision in [OperandPrecision::Exact, OperandPrecision::Narrow(other)] {
         let error = generate(
             &device.caps,
             "refused",
@@ -640,7 +627,7 @@ fn a_fragment_schedule_refuses_operands_that_are_not_narrowed_to_its_dtype() {
         )
         .expect_err("a fragment schedule over operands that are not narrowed to its dtype");
         assert!(
-            error.to_string().contains("narrowed or split to its dtype"),
+            error.to_string().contains("narrowed to its dtype"),
             "{precision}: {error}"
         );
     }
@@ -694,7 +681,7 @@ fn narrow_contractions_stay_within_the_recorded_contract_on_the_bank_shapes() {
                             k: shape.k,
                             layout: kg::WeightLayout::Nk,
                             rows: poot_kernelgen::TiledRows::Dense,
-                            terms: kg::StagedTerms::of(precision, None, Some(FragmentDtype::Bf16)),
+                            narrowed: precision.fragment_dtype(),
                             weight: kg::StagedWeight::Dense { bits: 16 },
                             activation_bits: 32,
                         },
@@ -844,28 +831,24 @@ fn fragment_contraction_spirv_validates_for_every_vulkan_environment() {
             .into_iter()
             .enumerate()
         {
-            for precision in [
-                OperandPrecision::Narrow(FragmentDtype::F16),
-                OperandPrecision::Split(FragmentDtype::F16),
-            ] {
-                let name = format!("spv_{kind:?}_{i}");
-                let (body, _) = generate(&device.caps, &name, shape, kind, schedule, precision)
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-                let out = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
-                compile(&body, CodegenTarget::SpirvVulkan, &out)
-                    .unwrap_or_else(|e| panic!("{name} {schedule:?}: {e}"));
-                for env in ["vulkan1.2", "vulkan1.3"] {
-                    let v = std::process::Command::new("spirv-val")
-                        .args(["--target-env", env, "--relax-block-layout"])
-                        .arg(&out)
-                        .output()
-                        .unwrap();
-                    assert!(
-                        v.status.success(),
-                        "{name} {precision} {schedule:?} for {env}:\n{}",
-                        String::from_utf8_lossy(&v.stderr)
-                    );
-                }
+            let precision = OperandPrecision::Narrow(FragmentDtype::F16);
+            let name = format!("spv_{kind:?}_{i}");
+            let (body, _) = generate(&device.caps, &name, shape, kind, schedule, precision)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let out = artifact_path(&dir, &name, CodegenTarget::SpirvVulkan);
+            compile(&body, CodegenTarget::SpirvVulkan, &out)
+                .unwrap_or_else(|e| panic!("{name} {schedule:?}: {e}"));
+            for env in ["vulkan1.2", "vulkan1.3"] {
+                let v = std::process::Command::new("spirv-val")
+                    .args(["--target-env", env, "--relax-block-layout"])
+                    .arg(&out)
+                    .output()
+                    .unwrap();
+                assert!(
+                    v.status.success(),
+                    "{name} {precision} {schedule:?} for {env}:\n{}",
+                    String::from_utf8_lossy(&v.stderr)
+                );
             }
         }
     }

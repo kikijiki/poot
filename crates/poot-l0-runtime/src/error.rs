@@ -83,6 +83,21 @@ pub enum L0Error {
         /// Which resource kind was foreign.
         what: &'static str,
     },
+    /// The process's own mappings, where the loaded driver and compiler are found, cannot be read.
+    #[error("cannot read /proc/self/maps: {0}")]
+    ProcessMaps(#[source] std::io::Error),
+    /// A library of the NPU user-mode stack is not mapped into this process under its expected name.
+    #[error("no `{library}` of the NPU user-mode stack is mapped into this process")]
+    StackNotMapped {
+        /// How the missing library's file name starts.
+        library: &'static str,
+    },
+    /// A library of the NPU user-mode stack was replaced on disk after this process loaded it.
+    #[error("`{}` was replaced on disk after it was loaded", path.display())]
+    StackReplaced {
+        /// The path the library was loaded from.
+        path: std::path::PathBuf,
+    },
 }
 
 /// Map a `ze_result_t` to `Ok(())` or a [`L0Error::Driver`] naming the failing call.

@@ -2,17 +2,20 @@
 //! environment variable selects a mode or a limit.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use clap::Parser;
 use poot_executor::DetailedTiming;
-use poot_llm::driver::{BackendChoice, DraftPolicy};
+use poot_llm::driver::{BackendChoice, DraftPolicy, WidthSplit};
+use poot_target::StepWidths;
 use poot_text::ChatTemplateOverride;
 
 use super::*;
 use crate::admin::{LoraAdminDenial, LoraAdminPolicyMode};
-use crate::config::ServeConfig;
+use crate::config::{PlacementSpec, ServeConfig};
 use crate::http::AuthorizationHeader;
+use crate::startup::engine_args;
 
 fn parse(flags: &[&str]) -> Result<ServeConfig, String> {
     ServeConfig::try_parse_from(["poot-serve"].into_iter().chain(flags.iter().copied()))
@@ -39,6 +42,113 @@ fn the_stall_timeout_flag_reaches_the_engine_health() {
     );
     let refused = parse(&["--stall-timeout-secs", "0"]).expect_err("zero is refused");
     assert!(refused.contains("the stall timeout"), "{refused}");
+}
+
+/// POOT-1281 SC-003: `--wide-device`, `--wide-from`, `--wide-step-widths` and `--wide-blob-cache` make the typed
+/// width split the engine plan opens, the narrow device being `--backend`'s: an Intel NPU wide device beside
+/// wgpu. A device name no backend has is refused naming it, never read as the iGPU; `auto` is no wide device,
+/// nor is `xdna`, whose NPU declares no step widths; each of the two split flags needs the other, an Intel NPU
+/// needs its step widths and its blob cache, and a split excludes `--placement`.
+///
+/// Mutations, each red: read an unknown wide device as wgpu (`parse_wide_device` falls back on an unknown
+/// name); admit `auto` or `xdna` as the wide device; drop `requires = "wide_from"`, either `requires_if("vpu",
+/// ..)` or `conflicts_with = "placement"`; give `placement_spec` a `wide_blob_cache` of `None`.
+#[test]
+fn the_split_flags_name_the_typed_width_split() {
+    let split = config(&[
+        "--backend",
+        "wgpu",
+        "--wide-device",
+        "vpu",
+        "--wide-from",
+        "2",
+        "--wide-step-widths",
+        "64,128",
+        "--wide-blob-cache",
+        "/var/cache/npu blobs",
+    ]);
+    assert_eq!(
+        engine_args(&split, DraftPolicy::Off).placement,
+        PlacementSpec::Split(WidthSplit {
+            wide: BackendChoice::Vpu,
+            wide_step_widths: StepWidths::new([64, 128]).expect("powers of two"),
+            wide_blob_cache: Some("/var/cache/npu blobs".into()),
+            narrow: BackendChoice::Wgpu,
+            wide_from: NonZeroUsize::new(2).expect("two"),
+        })
+    );
+    assert_eq!(
+        engine_args(&config(&[]), DraftPolicy::Off).placement,
+        PlacementSpec::Single
+    );
+    for (flags, expected) in [
+        (
+            &["--wide-device", "metal", "--wide-from", "2"][..],
+            "unknown backend \"metal\"",
+        ),
+        (
+            &["--wide-device", "auto", "--wide-from", "2"],
+            "auto is not one",
+        ),
+        (
+            &["--wide-device", "xdna", "--wide-from", "2"],
+            "the AMD XDNA2 NPU declares no step widths yet",
+        ),
+        (&["--wide-device", "vpu"], "--wide-from"),
+        (
+            &[
+                "--wide-device",
+                "vpu",
+                "--wide-from",
+                "2",
+                "--wide-blob-cache",
+                "blobs",
+            ],
+            "--wide-step-widths",
+        ),
+        (
+            &[
+                "--wide-device",
+                "vpu",
+                "--wide-from",
+                "2",
+                "--wide-step-widths",
+                "128",
+            ],
+            "--wide-blob-cache",
+        ),
+        (&["--wide-from", "2"], "--wide-device"),
+        (&["--wide-blob-cache", "blobs"], "--wide-device"),
+        (
+            &["--wide-device", "vpu", "--wide-from", "0"],
+            "not a positive integer",
+        ),
+        (
+            &[
+                "--wide-device",
+                "vpu",
+                "--wide-from",
+                "2",
+                "--wide-step-widths",
+                "100",
+            ],
+            "not a power of two",
+        ),
+        (
+            &[
+                "--wide-device",
+                "vpu",
+                "--wide-from",
+                "2",
+                "--placement",
+                "single",
+            ],
+            "cannot be used with",
+        ),
+    ] {
+        let refused = parse(flags).expect_err(&format!("{flags:?} is refused"));
+        assert!(refused.contains(expected), "{flags:?}: {refused}");
+    }
 }
 
 /// A scratch file holding `contents`, removed on drop.
@@ -272,6 +382,9 @@ fn an_invalid_value_for_any_field_is_a_startup_error() {
             &["--lora-admin-key-file", "/nonexistent/poot-admin-key"],
             "cannot read the key file",
         ),
+        // `split` was a third value once: it is an unknown value now, and the error lists the two that exist.
+        (&["--matmul-precision", "split"], "expected exact or narrow"),
+        (&["--matmul-precision", "fp8"], "expected exact or narrow"),
         (&["--no-such-flag"], "unexpected argument"),
     ];
     for (flags, expected) in table {

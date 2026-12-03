@@ -203,7 +203,7 @@ pub(crate) fn packed_contraction(
         epilogue.require_f32("packed_contraction")?;
         epilogue.refuse_narrow_store("packed_contraction")?;
     }
-    // A packed weight is decoded to f32 inside the nest, so a narrowed or split precision rounds it: decoded
+    // A packed weight is decoded to f32 inside the nest, so a narrowed precision rounds it: decoded
     // directly to the fragment dtype through the device's rounding (POOT-1458).
     let read = ProductRead::decoded(precision, conversions);
     match schedule {

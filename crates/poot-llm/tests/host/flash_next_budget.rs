@@ -108,6 +108,7 @@ fn observe(free: u64) -> Observation {
             free_bytes: Some(free),
             held_bytes: 0,
         }],
+        host: None,
     }
 }
 

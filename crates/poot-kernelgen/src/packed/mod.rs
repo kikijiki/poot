@@ -1071,7 +1071,6 @@ mod planar_fixtures {
     use poot_quant::test_support::formats::SAFETENSORS_FORMATS;
     use poot_quant::{PackedWeight, SourceRole};
 
-    use crate::StagedTerms;
     use crate::contraction::{RegisterTiling, Schedule};
     use crate::helpers::WeightLayout;
 
@@ -1273,7 +1272,7 @@ mod planar_fixtures {
             k,
             layout: WeightLayout::Nk,
             rows: crate::TiledRows::Dense,
-            terms: StagedTerms::ONE,
+            narrowed: None,
             weight: crate::StagedWeight::Packed(format),
             activation_bits: 32,
         };
@@ -1773,7 +1772,7 @@ mod contraction_tests {
     /// POOT-1430: a packed contraction reads its operands as the declared precision says: the activation is rounded
     /// and the weight, decoded to f32 inside the nest, is rounded after the decode (a packed weight is never
     /// stored in the fragment dtype), in the register-tiled schedule, for every block-32 and K-quant format. The decode
-    /// Gemv multiplies exact operands and refuses a narrowed precision (`a_gemv_refuses_a_narrowed_precision`). The output equals a host product over the same rounded terms (`poot_eval`'s rounding, the
+    /// Gemv multiplies exact operands and refuses a narrowed precision (`a_gemv_refuses_a_narrowed_precision`). The output equals a host product over the same rounded operands (`poot_eval`'s rounding, the
     /// oracle's definition) to the sum's own rounding error, under the integer rounding and the kept f16
     /// conversion alike (POOT-1458: the decode goes directly to the fragment dtype through the device's rounding).
     /// Mutation: in `packed_contraction` read the weight as `ProductRead::dense(.., WeightLane::Bf16Packed)` (as if
@@ -1782,21 +1781,10 @@ mod contraction_tests {
     fn a_narrowed_packed_contraction_rounds_the_decoded_weight_and_the_activation() {
         use poot_graph_ir::{FragmentDtype, OperandPrecision};
         let round = |dtype, x: f32| poot_eval::round_to_fragment(dtype, x);
-        let terms = |precision: OperandPrecision, x: f32| -> Vec<f32> {
+        let read = |precision: OperandPrecision, x: f32| -> f32 {
             match precision {
-                OperandPrecision::Exact => vec![x],
-                OperandPrecision::Narrow(d) => vec![round(d, x)],
-                OperandPrecision::Split(d) => {
-                    let hi = round(d, x);
-                    vec![
-                        hi,
-                        if hi.is_finite() {
-                            round(d, x - hi)
-                        } else {
-                            0.0
-                        },
-                    ]
-                }
+                OperandPrecision::Exact => x,
+                OperandPrecision::Narrow(d) => round(d, x),
             }
         };
         let forms = [
@@ -1806,7 +1794,6 @@ mod contraction_tests {
         for (precision, conversions) in [
             OperandPrecision::Narrow(FragmentDtype::F16),
             OperandPrecision::Narrow(FragmentDtype::Bf16),
-            OperandPrecision::Split(FragmentDtype::F16),
         ]
         .into_iter()
         .flat_map(|precision| forms.map(|conversions| (precision, conversions)))
@@ -1831,7 +1818,7 @@ mod contraction_tests {
                                 k,
                                 layout: crate::WeightLayout::Nk,
                                 rows: crate::TiledRows::Dense,
-                                terms: crate::StagedTerms::ONE,
+                                narrowed: None,
                                 weight: crate::StagedWeight::Packed(format),
                                 activation_bits: 32,
                             },
@@ -1876,12 +1863,10 @@ mod contraction_tests {
                         for col in 0..out_per_block {
                             let (mut want, mut magnitude) = (0.0f32, 0.0f32);
                             for kk in 0..k {
-                                for a in terms(precision, activation[row * k + kk]) {
-                                    for w in terms(precision, decoded[col * k + kk]) {
-                                        want += a * w;
-                                        magnitude += (a * w).abs();
-                                    }
-                                }
+                                let a = read(precision, activation[row * k + kk]);
+                                let w = read(precision, decoded[col * k + kk]);
+                                want += a * w;
+                                magnitude += (a * w).abs();
                             }
                             let got = got[row * out_per_block + col];
                             // A format whose fixture decodes a non-finite weight (MXFP4's reserved codes) makes the
@@ -1909,7 +1894,7 @@ mod contraction_tests {
         for rows in [crate::PackedRows::Blocks, crate::PackedRows::Indexed] {
             for precision in [
                 OperandPrecision::Narrow(FragmentDtype::F16),
-                OperandPrecision::Split(FragmentDtype::Bf16),
+                OperandPrecision::Narrow(FragmentDtype::Bf16),
             ] {
                 let error = packed_contraction(
                     "narrowed_gemv",
@@ -3031,7 +3016,7 @@ mod planar_contraction_tests {
                     k,
                     layout: WeightLayout::Nk,
                     rows: crate::TiledRows::Dense,
-                    terms: crate::StagedTerms::ONE,
+                    narrowed: None,
                     weight: crate::StagedWeight::Packed(format),
                     activation_bits: 32,
                 };
@@ -3421,7 +3406,7 @@ mod rocm_tests {
 
     /// POOT-1436 (device tier 2): a packed contraction on the matrix unit. The fragment schedule decodes each
     /// block format into narrow operand tiles and multiplies them on the unit; it must agree with the scalar
-    /// tiling of the same `Narrow(bf16)` and `Split(bf16)` contraction (same declared rounding, the scalar
+    /// tiling of the same `Narrow(bf16)` contraction (same declared rounding, the scalar
     /// micro-tile's FMA order) to the matrix unit's accumulation order, for every block-32 and K-quant format at
     /// ragged shapes and block-diagonal blocks. Mutation: in `MicroTile::spill`/`elements` swap a lane map
     /// (`WmmaElemRead` index `ev ^ 1`); every format goes red.
@@ -3455,38 +3440,32 @@ mod rocm_tests {
             depth: 32,
         };
         for format in block32().into_iter().chain(kquant()) {
-            for precision in [
-                OperandPrecision::Narrow(FragmentDtype::Bf16),
-                OperandPrecision::Split(FragmentDtype::Bf16),
-            ] {
-                for shape in [(1, 19, 21), (3, 7, 5)] {
-                    let (k, ..) = contraction_fixture(format, shape.0, shape.1, shape.2);
-                    let scalar =
-                        contraction_on_rocm(&ctx, format, register_tiled(2, k), precision, shape);
-                    let device = contraction_on_rocm(&ctx, format, fragment(k), precision, shape);
-                    // The same declared rounding, summed in two orders: the matrix unit's internal accumulation is
-                    // coarser than sequential f32 FMAs (the design's section 1.3 measured the same). Measured on
-                    // gfx1151: at most 5e-4 under `Narrow`, and 6e-3 under `Split` (Q6_K, one block, where a split
-                    // sum cancels to f32 accuracy and so shows the accumulation order most); the dense rows hold
-                    // the same two precisions to the declared oracle at 2e-7, so the bound here is 1e-2.
-                    let scaled = |values: &[f32]| -> Vec<f32> {
-                        values
-                            .iter()
-                            .zip(&scalar)
-                            .map(|(v, s)| v / s.abs().max(1.0))
-                            .collect()
-                    };
-                    let worst = poot_test_util::max_abs_error(&scaled(&device), &scaled(&scalar));
-                    eprintln!(
-                        "{format:?} {precision} blocks={}: fragment vs scalar {worst:.2e}",
-                        shape.0
-                    );
-                    assert!(
-                        worst <= 1e-2,
-                        "{format:?} fragment vs scalar {precision} blocks={}: {worst:.2e}",
-                        shape.0
-                    );
-                }
+            let precision = OperandPrecision::Narrow(FragmentDtype::Bf16);
+            for shape in [(1, 19, 21), (3, 7, 5)] {
+                let (k, ..) = contraction_fixture(format, shape.0, shape.1, shape.2);
+                let scalar =
+                    contraction_on_rocm(&ctx, format, register_tiled(2, k), precision, shape);
+                let device = contraction_on_rocm(&ctx, format, fragment(k), precision, shape);
+                // The same declared rounding, summed in two orders: the matrix unit's internal accumulation is
+                // coarser than sequential f32 FMAs (the design's section 1.3 measured the same). Measured on
+                // gfx1151: at most 5.0e-4 (Q4_K, one block); the bound is twice that.
+                let scaled = |values: &[f32]| -> Vec<f32> {
+                    values
+                        .iter()
+                        .zip(&scalar)
+                        .map(|(v, s)| v / s.abs().max(1.0))
+                        .collect()
+                };
+                let worst = poot_test_util::max_abs_error(&scaled(&device), &scaled(&scalar));
+                eprintln!(
+                    "{format:?} {precision} blocks={}: fragment vs scalar {worst:.2e}",
+                    shape.0
+                );
+                assert!(
+                    worst <= 1e-3,
+                    "{format:?} fragment vs scalar {precision} blocks={}: {worst:.2e}",
+                    shape.0
+                );
             }
         }
     }

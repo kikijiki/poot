@@ -96,6 +96,7 @@ impl VpuOp {
             | VpuOp::Divide
             | VpuOp::Maximum
             | VpuOp::GreaterEqual
+            | VpuOp::GreedyPick
             | VpuOp::MatMul
             | VpuOp::Gather { .. } => Some(2),
             VpuOp::DynamicUpdateSlice { .. } | VpuOp::ScatterUpdate => Some(3),
@@ -319,6 +320,46 @@ impl Emitter {
             precision,
             dims,
         }
+    }
+
+    /// A rank-0 constant of the float element type `elem` holding `value`.
+    fn float_const(&mut self, elem: VpuElem, value: f32) -> Port {
+        let scalar = match elem {
+            VpuElem::F16 => VpuScalar::F16(poot_tensor::float::f32_to_f16(value)),
+            VpuElem::F32 => VpuScalar::F32(value.to_bits()),
+            VpuElem::I32 => {
+                unreachable!("every caller has checked that the element type is a float")
+            }
+        };
+        self.const_layer(
+            scalar.elem().element_type(),
+            scalar.elem().precision(),
+            &[],
+            &scalar.le_bytes(),
+        )
+    }
+
+    /// A stable `TopK` of one over `axis` of `values`: the largest element of each lane (`out`'s type) and, as
+    /// `I32`, the index of the first element that holds it.
+    fn top_one(&mut self, name: &str, values: &Port, axis: usize, out: &VpuTensor) -> (Port, Port) {
+        let k = self.i64_const(&[1], true);
+        let id = self.layer_id();
+        let (precision, dims) = (out.elem.precision(), out.dims());
+        let _ = write!(
+            self.layers,
+            r#"<layer id="{id}" name="{name}" type="TopK" version="opset11"><data axis="{axis}" mode="max" sort="value" stable="true" index_element_type="i32"/><input><port id="0" precision="{p}">{input}</port><port id="1" precision="I64"></port></input><output><port id="2" precision="{precision}" names="{name}">{dims}</port><port id="3" precision="I32" names="{name}_index">{dims}</port></output></layer>"#,
+            p = values.precision,
+            input = values.dims,
+        );
+        self.edge(values, id, 0);
+        self.edge(&k, id, 1);
+        let port = |port, precision| Port {
+            layer: id,
+            port,
+            precision,
+            dims: dims.clone(),
+        };
+        (port(2, precision), port(3, "I32"))
     }
 
     /// A 1-D (or rank-0 for `scalar`) `i64` constant for an op's second input.
@@ -698,6 +739,19 @@ fn lower_node(e: &mut Emitter, node: &VpuNode) -> Result<(), VpuEmitError> {
             }
             lower_scatter_update(e, node, &name, &operands, &shapes, scratch_slot)
         }
+        VpuOp::GreedyPick => {
+            let (values, edge) = (&shapes[0], &shapes[1]);
+            let pairs = values.split_last().map(|(_, rows)| [rows, &[2]].concat());
+            let fits = pairs.as_ref() == Some(&node.out.shape)
+                && node.out.elem == VpuElem::I32
+                && edge.is_empty()
+                && elems[0] == elems[1]
+                && elems[0] != VpuElem::I32;
+            if !fits {
+                return Err(out_of_range());
+            }
+            lower_greedy_pick(e, node, &name, &operands, values, elems[0])
+        }
         VpuOp::Gather { axis } => {
             if *axis >= shapes[0].len() {
                 return Err(out_of_range());
@@ -819,6 +873,106 @@ fn lower_update_slice(
             (operands[1].clone(), operands[1].precision),
             (axis_const, "I64"),
         ],
+        &node.out,
+    )
+}
+
+/// Poot's greedy pick. A value is finite here when its magnitude is below the second operand (a NaN compares
+/// false against everything, so it is not); `bad` is 1 for every other value. A stable `TopK` of one keeps the
+/// first of equal elements, so it yields the lowest index of the largest value, and over `bad` the lowest index
+/// of a value that is not finite. A row with one picks token 0 and flags that index; the rest flag -1.
+/// The device rows (`vpu_greedy`, NPU4) measure ties and NaN over 151,936 values, and signed zeros, saturated
+/// overflows and logits of 65504 over fewer. An infinity is not below the edge either; no row puts one into a
+/// pick on the device.
+fn lower_greedy_pick(
+    e: &mut Emitter,
+    node: &VpuNode,
+    name: &str,
+    operands: &[Port],
+    shape: &[usize],
+    elem: VpuElem,
+) -> Port {
+    let axis = shape.len() - 1;
+    let (values, edge) = (&operands[0], &operands[1]);
+    let tensor = |elem: VpuElem, last: usize| {
+        let mut shape = shape.to_vec();
+        shape[axis] = last;
+        VpuTensor { elem, shape }
+    };
+    let every = tensor(elem, shape[axis]);
+    let one_each = tensor(elem, 1);
+    let one_index = tensor(VpuElem::I32, 1);
+    let broadcast = r#"<data auto_broadcast="numpy"/>"#;
+    let magnitude = e.op_layer(
+        &format!("{name}_magnitude"),
+        "Abs",
+        "opset1",
+        "",
+        &[(values.clone(), values.precision)],
+        &every,
+    );
+    let finite = e.op_layer_as(
+        &format!("{name}_finite"),
+        "Less",
+        "opset1",
+        broadcast,
+        &[
+            (magnitude, elem.precision()),
+            (edge.clone(), edge.precision),
+        ],
+        &Output {
+            precision: "BOOL",
+            tensor: &every,
+        },
+    );
+    let zero = e.float_const(elem, 0.0);
+    let one = e.float_const(elem, 1.0);
+    let bad = e.op_layer(
+        &format!("{name}_bad"),
+        "Select",
+        "opset1",
+        broadcast,
+        &[
+            (finite, "BOOL"),
+            (zero, elem.precision()),
+            (one, elem.precision()),
+        ],
+        &every,
+    );
+    let (_, largest) = e.top_one(&format!("{name}_largest"), values, axis, &one_each);
+    let (worst, first_bad) = e.top_one(&format!("{name}_first_bad"), &bad, axis, &one_each);
+    let half = e.float_const(elem, 0.5);
+    let flagged = e.op_layer_as(
+        &format!("{name}_flagged"),
+        "Greater",
+        "opset1",
+        broadcast,
+        &[(worst, elem.precision()), (half, elem.precision())],
+        &Output {
+            precision: "BOOL",
+            tensor: &one_index,
+        },
+    );
+    let zero_token = e.const_layer("i32", "I32", &[], &0i32.to_le_bytes());
+    let no_flag = e.const_layer("i32", "I32", &[], &(-1i32).to_le_bytes());
+    let choose = |e: &mut Emitter, what: &str, then: Port, otherwise: Port| {
+        e.op_layer(
+            &format!("{name}_{what}"),
+            "Select",
+            "opset1",
+            broadcast,
+            &[(flagged.clone(), "BOOL"), (then, "I32"), (otherwise, "I32")],
+            &one_index,
+        )
+    };
+    let token = choose(e, "token", zero_token, largest);
+    let flag = choose(e, "flag", first_bad, no_flag);
+    e.op_layer(
+        name,
+        "Concat",
+        "opset1",
+        &format!(r#"<data axis="{axis}"/>"#),
+        &[(token, "I32"), (flag, "I32")],
         &node.out,
     )
 }
@@ -1082,6 +1236,8 @@ mod tests {
             VpuOp::DynamicUpdateSlice { axis: 2 },
             // The slot map of these operands is not rank one.
             VpuOp::ScatterUpdate,
+            // The edge of these operands is not a scalar.
+            VpuOp::GreedyPick,
         ] {
             let operands = vec![0; op.arity().unwrap_or(2)];
             let error = emit_vpu(&region(
@@ -1185,6 +1341,103 @@ mod tests {
         blob.extend_from_slice(&0i32.to_le_bytes());
         blob.extend_from_slice(&4i32.to_le_bytes());
         blob.extend(i64s(&[0, 0, 4, 1, 0]));
+        assert_eq!(ir.weights, blob);
+    }
+
+    /// The greedy pick over `[2, 5]` values: the finiteness test against the edge operand, a stable `TopK` over
+    /// the values and another over the flags of the values that are not finite, and the two selects that make the
+    /// pair, concatenated on the last axis. The blob holds the edge, the 0 and 1 the flags are chosen from, one
+    /// `k` for each `TopK`, the 0.5 a row's worst flag is compared with, and the token of a flagged row and the
+    /// flag of a clean one.
+    /// Mutation: give `top_one` `stable="false"`; the pinned `TopK` text differs. Mutation: take the flag from
+    /// the largest value's index (`first_bad` to `largest` in the flag's select); the pinned edges differ.
+    #[test]
+    fn a_greedy_pick_is_two_stable_top_ones_over_the_values_and_their_non_finite_flags() {
+        let r = VpuRegion {
+            name: "pick".into(),
+            inputs: vec![VpuInput {
+                name: "a".into(),
+                tensor: tensor(VpuElem::F32, &[2, 5]),
+            }],
+            nodes: vec![
+                node(
+                    VpuOp::Scalar(VpuScalar::F32(65504.0f32.to_bits())),
+                    &[],
+                    tensor(VpuElem::F32, &[]),
+                ),
+                node(VpuOp::GreedyPick, &[0, 1], tensor(VpuElem::I32, &[2, 2])),
+            ],
+            outputs: vec![VpuValue(2)],
+        };
+        let ir = emit_vpu(&r).unwrap();
+        let layers: Vec<_> = ir
+            .xml
+            .split("<layer ")
+            .skip(1)
+            .map(|layer| {
+                let attribute = |name: &str| {
+                    let from = layer.split_once(&format!("{name}=\"")).unwrap().1;
+                    from.split_once('"').unwrap().0.to_owned()
+                };
+                (attribute("type"), attribute("name"))
+            })
+            .filter(|(kind, _)| !["Parameter", "Const", "Result"].contains(&kind.as_str()))
+            .collect();
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|(kind, name)| (kind.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            layers,
+            [
+                ("Abs", "v9_magnitude"),
+                ("Less", "v9_finite"),
+                ("Select", "v9_bad"),
+                ("TopK", "v9_largest"),
+                ("TopK", "v9_first_bad"),
+                ("Greater", "v9_flagged"),
+                ("Select", "v9_token"),
+                ("Select", "v9_flag"),
+                ("Concat", "v9"),
+            ]
+        );
+        assert_eq!(
+            ir.xml
+                .matches(r#"type="TopK" version="opset11"><data axis="1" mode="max" sort="value" stable="true" index_element_type="i32"/>"#)
+                .count(),
+            2,
+            "{}",
+            ir.xml
+        );
+        // The edges of the pick's selects: the token is the largest value's index unless flagged, the flag the
+        // first flagged index. Layer ids follow emission order.
+        let id = |name: &str| {
+            let from = ir.xml.split(&format!(r#"name="{name}""#)).next().unwrap();
+            let id = from.rsplit_once(r#"<layer id=""#).unwrap().1;
+            id.split_once('"').unwrap().0.to_owned()
+        };
+        let edge = |from: &str, port: usize, to: &str, into: usize| {
+            format!(
+                r#"<edge from-layer="{}" from-port="{port}" to-layer="{}" to-port="{into}"/>"#,
+                id(from),
+                id(to)
+            )
+        };
+        for want in [
+            edge("v9_largest", 3, "v9_token", 2),
+            edge("v9_first_bad", 3, "v9_flag", 1),
+            edge("v9_first_bad", 2, "v9_flagged", 0),
+        ] {
+            assert!(ir.xml.contains(&want), "{want} not in {}", ir.xml);
+        }
+        let mut blob = 65504.0f32.to_le_bytes().to_vec();
+        blob.extend_from_slice(&0.0f32.to_le_bytes());
+        blob.extend_from_slice(&1.0f32.to_le_bytes());
+        blob.extend_from_slice(&1i64.to_le_bytes());
+        blob.extend_from_slice(&1i64.to_le_bytes());
+        blob.extend_from_slice(&0.5f32.to_le_bytes());
+        blob.extend_from_slice(&0i32.to_le_bytes());
+        blob.extend_from_slice(&(-1i32).to_le_bytes());
         assert_eq!(ir.weights, blob);
     }
 

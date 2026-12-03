@@ -4,8 +4,8 @@
 //! - The tier-1 storage row: the narrowed value a body stages is bit-identical to the oracle's round to nearest
 //!   even (`poot_eval::round_to_fragment`), over operands that include ties, both range edges, subnormals, zeros
 //!   and infinities, so a wrong rounding mode fails whatever the data.
-//! - The product rows: the register-tiled body equals a host product over the same terms (`hi`, `lo` for a split
-//!   operand) in the order the oracle sums them; the GEMV and serial bodies equal the exact host product.
+//! - The product rows: the register-tiled body equals a host product over the same read operands in the order the
+//!   oracle sums them; the GEMV and serial bodies equal the exact host product.
 //! - The refusals: a scalar schedule (a Gemv) names no narrowed precision (POOT-1493).
 //!
 //! Every row runs under the caps of each device family (POOT-1458): SPIR-V rounds in integer arithmetic, ROCm and
@@ -17,12 +17,10 @@ use poot_kernel_ir::interp::{Buffer, run};
 use poot_kernelgen as kg;
 use poot_target::{BufferStorage, DeviceCaps};
 
-const PRECISIONS: [OperandPrecision; 5] = [
+const PRECISIONS: [OperandPrecision; 3] = [
     OperandPrecision::Exact,
     OperandPrecision::Narrow(FragmentDtype::Bf16),
     OperandPrecision::Narrow(FragmentDtype::F16),
-    OperandPrecision::Split(FragmentDtype::Bf16),
-    OperandPrecision::Split(FragmentDtype::F16),
 ];
 
 /// The `K` of one register-tiled staging round: a probe row fills exactly one, so no tail slot is masked.
@@ -72,31 +70,16 @@ fn fill(n: usize, seed: u64, scale: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The terms an f32 operand enters the products as, by the oracle's definition: one rounded value for `Narrow`,
-/// `hi` and `lo` (`0` past a non-finite `hi`) for `Split`, the value itself for `Exact`, and the value itself for an
-/// operand stored in the fragment dtype.
-fn terms(precision: OperandPrecision, stored: Option<FragmentDtype>, x: f32) -> Vec<f32> {
-    let Some(dtype) = precision.fragment_dtype() else {
-        return vec![x];
-    };
-    if stored == Some(dtype) {
-        return vec![x];
-    }
-    let hi = round_to_fragment(dtype, x);
-    match precision {
-        OperandPrecision::Split(_) => {
-            let lo = if hi.is_finite() {
-                round_to_fragment(dtype, x - hi)
-            } else {
-                0.0
-            };
-            vec![hi, lo]
-        }
-        _ => vec![hi],
+/// An f32 operand as it enters the products, by the oracle's definition: its rounded value for `Narrow`, the value
+/// itself for `Exact`, and the value itself for an operand stored in the fragment dtype.
+fn read(precision: OperandPrecision, stored: Option<FragmentDtype>, x: f32) -> f32 {
+    match precision.fragment_dtype() {
+        Some(dtype) if stored != Some(dtype) => round_to_fragment(dtype, x),
+        _ => x,
     }
 }
 
-/// `a . b` over the terms of each operand, the oracle's order: `k` ascending, `a` terms outermost.
+/// `a . b` over the operands as read, the oracle's order: `k` ascending.
 fn host_dot(
     precision: OperandPrecision,
     stored: (Option<FragmentDtype>, Option<FragmentDtype>),
@@ -105,12 +88,9 @@ fn host_dot(
 ) -> (f32, f32) {
     let (mut sum, mut magnitude) = (0.0f32, 0.0f32);
     for (x, y) in a.zip(b) {
-        for p in terms(precision, stored.0, x) {
-            for q in terms(precision, stored.1, y) {
-                sum += p * q;
-                magnitude += (p * q).abs();
-            }
-        }
+        let (p, q) = (read(precision, stored.0, x), read(precision, stored.1, y));
+        sum += p * q;
+        magnitude += (p * q).abs();
     }
     (sum, magnitude)
 }
@@ -156,9 +136,10 @@ fn probes() -> Vec<f32> {
     values
 }
 
-/// Bit-identical, or both non-finite. A split operand whose `hi` overflowed multiplies the other operand's zero `lo`
-/// term (`inf * 0`), so the product is NaN where the operand alone would be an infinity; either way the non-finite
-/// value reaches the output, where it is a fault (ADR-0101 decision 4), which is the contract.
+/// Bit-identical, or both non-finite. An operand that overflowed to infinity multiplies the other operand's zero
+/// (`inf * 0`), and a sum meets opposite infinities: the output is a NaN or an infinity whose sign and payload are the
+/// hardware's. Either way the non-finite value reaches the output, where it is a fault (ADR-0101 decision 4), which is
+/// the contract.
 fn bits_equal(got: f32, want: f32) -> bool {
     got.to_bits() == want.to_bits() || (!got.is_finite() && !want.is_finite())
 }
@@ -175,10 +156,6 @@ fn run_dense_tiled(
     storage: BufferStorage,
 ) -> Vec<f32> {
     // The interpreter runs the scalar tiling: a matrix fragment's layout is per target, so it refuses `Wmma*`.
-    let terms = kg::StagedTerms {
-        fragment: None,
-        ..kg::StagedTerms::of(precision, None, kg::stored_fragment_dtype(storage))
-    };
     let schedule = kg::RegisterTiling::choose(
         kg::TiledShape {
             blocks: 1,
@@ -187,7 +164,7 @@ fn run_dense_tiled(
             k,
             layout: kg::WeightLayout::Nk,
             rows: poot_kernelgen::TiledRows::Dense,
-            terms,
+            narrowed: None,
             weight: kg::StagedWeight::Dense {
                 bits: kg::DenseTiledWeight::Nk(storage).bits(),
             },
@@ -240,11 +217,11 @@ fn run_dense_tiled(
 
 /// The tier-1 storage row. A register-tiled body with `K = 1` against a weight of `1.0` stages each activation
 /// value rounded and multiplies it by one, so its output is the staged value: bit-identical to the oracle's round
-/// to nearest even over the probes, for each narrow dtype, and `hi + lo` for a split one. The same through the
+/// to nearest even over the probes, for each narrow dtype. The same through the
 /// weight tile: an f32 weight column against an activation of one stages the weight narrowed. A weight stored in the
 /// fragment dtype (bf16 packed under `Narrow(bf16)`) is not rounded again.
 ///
-/// Mutation: in `operand_terms` truncate a bf16 narrowing instead of casting (a `Bitcast` that clears the low 16
+/// Mutation: in `narrowed` truncate a bf16 narrowing instead of casting (a `Bitcast` that clears the low 16
 /// bits): the tie-up and neighbour probes differ in the last bit and this row goes red.
 #[test]
 fn staged_narrow_values_are_bit_identical_to_the_oracles_round_to_nearest_even() {
@@ -278,9 +255,8 @@ fn staged_narrow_values_are_bit_identical_to_the_oracles_round_to_nearest_even()
             BufferStorage::f32(),
         );
         for (i, &x) in probes.iter().enumerate() {
-            let want = terms(precision, None, x)
-                .into_iter()
-                .fold(0.0f32, |sum, term| sum + term * 1.0);
+            // The kernel accumulates from `+0.0`, so a `-0.0` product stores as `+0.0`.
+            let want = 0.0f32 + read(precision, None, x) * 1.0;
             assert!(
                 bits_equal(got[i], want),
                 "{precision} {:?} activation {x:e} ({:#010x}): staged {:e}, oracle {:e}",
@@ -309,9 +285,7 @@ fn staged_narrow_values_are_bit_identical_to_the_oracles_round_to_nearest_even()
             BufferStorage::f32(),
         );
         for (j, &x) in probes.iter().enumerate() {
-            let want = terms(precision, None, x)
-                .into_iter()
-                .fold(0.0f32, |sum, term| sum + 1.0 * term);
+            let want = 0.0f32 + 1.0 * read(precision, None, x);
             assert!(
                 bits_equal(got[j], want),
                 "{precision} {:?} weight {x:e}: staged {:e}, oracle {:e}",
@@ -323,14 +297,13 @@ fn staged_narrow_values_are_bit_identical_to_the_oracles_round_to_nearest_even()
     }
 }
 
-/// A weight already stored in the fragment dtype is exact in it and enters once: a bf16-packed weight under
-/// `Narrow(bf16)` and `Split(bf16)`, and an f16-packed one under `Narrow(f16)` and `Split(f16)`, is read as stored
-/// (the values below are exact in their dtype, so rounding them again is the identity and the check is on the term
-/// count: a split of a stored weight must not double it). On ROCm and PTX caps the f16 weight is decoded by the
-/// device's conversion (`FromLowBits` and a `Cast`, POOT-1458), elsewhere in integer arithmetic; both give its
+/// A weight already stored in the fragment dtype is read at its stored value: a bf16-packed weight under
+/// `Narrow(bf16)`, and an f16-packed one under `Narrow(f16)`. Rounding such a value again would change nothing, so
+/// no row can tell whether it is rounded; this one holds the read. On ROCm and PTX caps the f16 weight
+/// is decoded by the device's conversion (`FromLowBits` and a `Cast`, POOT-1458), elsewhere in integer arithmetic; both give its
 /// value, subnormals included (the f16 weights reach below 2^-14).
 #[test]
-fn a_weight_stored_in_the_fragment_dtype_enters_once() {
+fn a_weight_stored_in_the_fragment_dtype_is_read_at_its_stored_value() {
     let bf16: Vec<u16> = (0..12)
         .map(|i| ((i as f32 * 0.37 - 2.0).to_bits() >> 16) as u16)
         .collect();
@@ -357,42 +330,37 @@ fn a_weight_stored_in_the_fragment_dtype_enters_once() {
             .chunks(2)
             .map(|p| u32::from(p[0]) | (u32::from(p[1]) << 16))
             .collect();
-        for precision in [
-            OperandPrecision::Narrow(dtype),
-            OperandPrecision::Split(dtype),
-        ] {
-            let got = run_dense_tiled(
-                &caps,
+        let precision = OperandPrecision::Narrow(dtype);
+        let got = run_dense_tiled(
+            &caps,
+            precision,
+            (3, 12, 1),
+            &x,
+            Buffer::from_u32s(&words),
+            storage,
+        );
+        for row in 0..3 {
+            let (want, magnitude) = host_dot(
                 precision,
-                (3, 12, 1),
-                &x,
-                Buffer::from_u32s(&words),
-                storage,
+                (None, Some(dtype)),
+                x[row * 12..(row + 1) * 12].iter().copied(),
+                weights.iter().copied(),
             );
-            for row in 0..3 {
-                let (want, magnitude) = host_dot(
-                    precision,
-                    (None, Some(dtype)),
-                    x[row * 12..(row + 1) * 12].iter().copied(),
-                    weights.iter().copied(),
-                );
-                assert!(
-                    (got[row] - want).abs() <= 1e-6 * magnitude.max(1.0),
-                    "{precision} {:?} row {row}: {} vs {want}",
-                    caps.rounding_conversions,
-                    got[row]
-                );
-            }
+            assert!(
+                (got[row] - want).abs() <= 1e-6 * magnitude.max(1.0),
+                "{precision} {:?} row {row}: {} vs {want}",
+                caps.rounding_conversions,
+                got[row]
+            );
         }
     }
 }
 
 /// The product row of the matrix-unit nests. The register-tiled GEMM computes the host product over the declared
-/// terms (the planner's launch), under every precision, over data that makes the narrowing visible. Mutation: in
-/// `tiled_body` write only the `hi` part of a split activation (drop the `lo` array write); the split GEMM rows
-/// go red.
+/// operands (the planner's launch), under every precision, over data that makes the narrowing visible. Mutation: in
+/// `ProductRead::activation` return the activation unrounded; the narrow GEMM rows go red.
 #[test]
-fn the_tiled_gemm_equals_the_host_product_over_the_declared_terms() {
+fn the_tiled_gemm_equals_the_host_product_over_the_declared_operands() {
     let (m, k, n) = (13usize, 19usize, 11usize);
     let x = fill(m * k, 1, 3.0);
     let w = fill(n * k, 2, 3.0);
@@ -532,7 +500,7 @@ fn the_scalar_contraction_bodies_equal_the_exact_host_product() {
     }
 }
 
-/// A Gemv multiplies exact operands: an indexed contraction whose Gemv schedule names a narrowed or split precision
+/// A Gemv multiplies exact operands: an indexed contraction whose Gemv schedule names a narrowed precision
 /// is a typed refusal, not an unrounded kernel (the planner refuses the same, `NoMatrixUnitSchedule`). Mutation:
 /// drop the `require_exact` call in `indexed_contraction`; the narrowed Gemv generates and this row goes red.
 #[test]

@@ -217,7 +217,7 @@ struct Config {
     /// The KV cache dtype the cell asks the driver for (`--kv-dtype`); `None` takes the model's preference or
     /// the engine default. The result names the dtype the driver ran.
     kv_dtype: Option<KvDtype>,
-    /// The operand-precision policy the cell asks the driver for (`--matmul-precision exact|split|narrow`);
+    /// The operand-precision policy the cell asks the driver for (`--matmul-precision exact|narrow`);
     /// `None` takes the engine default. The result names the policy the driver ran, so a TTFT number always
     /// says which numerics produced it.
     matmul_precision: Option<MatmulPrecision>,
@@ -353,7 +353,7 @@ fn parse_args(args: &[String]) -> anyhow::Result<Invocation> {
             .get("--matmul-precision")
             .map(|name| {
                 MatmulPrecision::parse(name).with_context(|| {
-                    format!("--matmul-precision {name:?}: expected exact, narrow or split")
+                    format!("--matmul-precision {name:?}: expected exact or narrow")
                 })
             })
             .transpose()?,
@@ -2844,7 +2844,6 @@ mod tests {
         assert_eq!(defaults.matmul_precision, None);
         for (flag, want) in [
             ("exact", MatmulPrecision::Exact),
-            ("split", MatmulPrecision::Split),
             ("narrow", MatmulPrecision::Narrow),
         ] {
             assert_eq!(
@@ -2875,9 +2874,9 @@ mod tests {
         assert!(parse_error(&["--mode", "decode-curve"]).contains("non-empty --isl-list"));
         assert!(parse_error(&["--engine", "driver"]).contains("unknown argument"));
         assert!(parse_error(&["--kv-dtype", "f8"]).contains("unknown KV cache dtype"));
-        assert!(
-            parse_error(&["--matmul-precision", "fp8"]).contains("expected exact, narrow or split")
-        );
+        assert!(parse_error(&["--matmul-precision", "fp8"]).contains("expected exact or narrow"));
+        // `split` was a third value once; it is an unknown value now.
+        assert!(parse_error(&["--matmul-precision", "split"]).contains("expected exact or narrow"));
     }
 
     /// The registry decides the engine: a registered family's checkpoint opens through the driver (here

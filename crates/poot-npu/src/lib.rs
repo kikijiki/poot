@@ -25,7 +25,8 @@
 //!
 //! [`VpuDevice`] is the Intel NPU: the engine hands it one region per program, the OpenVINO IR `poot-codegen`
 //! emitted for every planned equation, and the driver's vendor graph compiler turns that into the blob the
-//! NPU runs. Compiled blobs are kept in a [`BlobCache`] keyed by the region's full identity. The Level Zero
+//! NPU runs. Compiled blobs are kept under [`VpuConfig::cache_dir`], keyed by the region, the options, the device
+//! and the driver's and compiler's files. The Level Zero
 //! loader, the NPU driver and its compiler are `dlopen`ed (through `poot-l0-runtime`), so the feature builds
 //! anywhere; a run needs `nix develop .#npu-intel`.
 //!
@@ -97,6 +98,9 @@ mod blob_cache;
 mod range_guard;
 #[cfg(feature = "vpu")]
 mod vpu;
+// The rule is pure and its rows run on every host; only the `vpu` device consumes it.
+#[cfg(any(test, feature = "vpu"))]
+mod vpu_memory;
 
 #[cfg(feature = "vpu")]
 pub use vpu::{VpuBuffer, VpuConfig, VpuDevice, VpuError, VpuKernel, VpuRecording};

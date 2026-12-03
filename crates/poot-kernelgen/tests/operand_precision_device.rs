@@ -67,10 +67,7 @@ fn staged_on_wgpu(ctx: &WgpuContext, precision: OperandPrecision, probes: &[f32]
             rows: poot_kernelgen::TiledRows::Dense,
             // The scalar tiling: this row holds the staging to the oracle; the fragment tiling has its own rows
             // (`fragment_contraction.rs`).
-            terms: kg::StagedTerms {
-                fragment: None,
-                ..kg::StagedTerms::of(precision, None, None)
-            },
+            narrowed: None,
             weight: kg::StagedWeight::Dense { bits: 32 },
             activation_bits: 32,
         },
@@ -133,9 +130,9 @@ fn staged_on_wgpu(ctx: &WgpuContext, precision: OperandPrecision, probes: &[f32]
     buffers[3].as_f32().to_vec()
 }
 
-/// The staged f16 value of every probe is the oracle's, bit for bit, on wgpu (RADV), under `Narrow(f16)`; under
-/// `Split(f16)` the product is `hi + lo`, also the oracle's. Mutation: in `crate::precision::operand_terms` skip the
-/// round trip for f16 (return `x`); every probe off the f16 grid differs and this row goes red.
+/// The staged f16 value of every probe is the oracle's, bit for bit, on wgpu (RADV), under `Narrow(f16)`. Mutation:
+/// in `crate::precision::narrowed` skip the round trip for f16 (return `x`); every probe off the f16 grid differs and
+/// this row goes red.
 #[test]
 fn staged_f16_values_on_wgpu_are_bit_identical_to_the_oracles_round_to_nearest_even() {
     let Some(ctx) = ctx() else { return };
@@ -149,21 +146,6 @@ fn staged_f16_values_on_wgpu_are_bit_identical_to_the_oracles_round_to_nearest_e
             got[i].to_bits(),
             want.to_bits(),
             "narrow(f16) {x:e} ({:#010x}): staged {:e}, oracle {:e}",
-            x.to_bits(),
-            got[i],
-            want
-        );
-    }
-    let got = staged_on_wgpu(&ctx, OperandPrecision::Split(f16), &probes);
-    for (i, &x) in probes.iter().enumerate() {
-        let hi = round_to_fragment(f16, x);
-        let lo = round_to_fragment(f16, x - hi);
-        // The weight is `1.0` (a split f32 operand: `hi` 1.0, `lo` 0): the products over the four term pairs.
-        let want = (((0.0f32 + hi * 1.0) + hi * 0.0) + lo * 1.0) + lo * 0.0;
-        assert_eq!(
-            got[i].to_bits(),
-            want.to_bits(),
-            "split(f16) {x:e} ({:#010x}): staged {:e}, oracle {:e}",
             x.to_bits(),
             got[i],
             want

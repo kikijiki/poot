@@ -1,23 +1,34 @@
 //! The one backend `match` above the executors (Card 734): [`open_executor`] turns a
 //! [`BackendChoice`] into a `Box<dyn Executor>`. Nothing below it names a backend and nothing above it
 //! branches on one: a caller parses its `--backend` flag into a [`BackendChoice`] and passes it here.
+//! [`open_split`] opens two devices, of one backend or two, as the width split over them
+//! ([`Placement::ByStepWidth`]).
+//!
+//! The NPUs are behind their features: `vpu` builds the Intel NPU (Level Zero, `nix develop .#npu-intel`) and
+//! `xdna` the AMD XDNA2 NPU (XRT, `nix develop .#npu`). Without the feature their choices parse and are refused
+//! when opened ([`InvalidOptions::BackendNotBuilt`]). `Auto` never picks an NPU.
 
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
 use poot_executor::{
-    DetailedTiming, Device, DeviceError, DeviceGroup, Engine, ExecError, Executor, TimingOptions,
+    Coordinator, CoordinatorDevice, DetailedTiming, Device, DeviceError, DeviceGroup, Engine,
+    ExecError, Executor, TimingOptions,
 };
 use poot_graph_plan::Capability;
+use poot_graph_plan::multi_device::DomainKey;
 use poot_graph_plan::multi_device::topology::DeviceId;
 use poot_ptx_device::device::PtxDevice;
 use poot_rocm_device::device::RocmDevice;
+use poot_target::StepWidths;
 use poot_vulkan_device::VulkanDevice;
 use poot_wgpu_device::device::WgpuDevice;
 
 use crate::driver::error::{DriverError, InvalidOptions, Unsupported};
+use crate::driver::placement::Placement;
 
 /// Which device executes the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,19 +43,27 @@ pub enum BackendChoice {
     /// native command-buffer replay of ADR-0043. Never chosen by [`BackendChoice::Auto`]: it is the same
     /// hardware as wgpu's Vulkan adapter, so it is asked for by name.
     Vulkan,
+    /// An Intel NPU through Level Zero and the driver's graph compiler, in a build with the `vpu` feature.
+    /// Never chosen by [`BackendChoice::Auto`].
+    Vpu,
+    /// The AMD XDNA2 NPU through XRT, in a build with the `xdna` feature. Never chosen by
+    /// [`BackendChoice::Auto`].
+    Xdna,
     /// The first device that opens, in one documented order: PTX if a CUDA device opens, else ROCm if
     /// an HSA GPU agent opens, else wgpu. Chosen by device presence only, before any program exists:
-    /// a planner refusal on the chosen device is never retried on another.
+    /// a planner refusal on the chosen device is never retried on another. It never picks an NPU.
     Auto,
 }
 
 impl BackendChoice {
     /// Every choice, in the order its flag is documented.
-    pub const ALL: [BackendChoice; 5] = [
+    pub const ALL: [BackendChoice; 7] = [
         BackendChoice::Wgpu,
         BackendChoice::Rocm,
         BackendChoice::Ptx,
         BackendChoice::Vulkan,
+        BackendChoice::Vpu,
+        BackendChoice::Xdna,
         BackendChoice::Auto,
     ];
 
@@ -55,6 +74,8 @@ impl BackendChoice {
             BackendChoice::Rocm => "rocm",
             BackendChoice::Ptx => "ptx",
             BackendChoice::Vulkan => "vulkan",
+            BackendChoice::Vpu => "vpu",
+            BackendChoice::Xdna => "xdna",
             BackendChoice::Auto => "auto",
         }
     }
@@ -68,7 +89,7 @@ impl fmt::Display for BackendChoice {
 
 /// A `--backend` value that names no [`BackendChoice`].
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown backend {0:?}: expected wgpu, rocm, ptx, vulkan or auto")]
+#[error("unknown backend {0:?}: expected wgpu, rocm, ptx, vulkan, vpu, xdna or auto")]
 pub struct UnknownBackend(pub String);
 
 /// The one parser of a backend name: every binary and the server take `--backend` through it.
@@ -81,6 +102,8 @@ impl FromStr for BackendChoice {
             "rocm" => Ok(BackendChoice::Rocm),
             "ptx" => Ok(BackendChoice::Ptx),
             "vulkan" => Ok(BackendChoice::Vulkan),
+            "vpu" => Ok(BackendChoice::Vpu),
+            "xdna" => Ok(BackendChoice::Xdna),
             "auto" => Ok(BackendChoice::Auto),
             other => Err(UnknownBackend(other.to_string())),
         }
@@ -152,33 +175,121 @@ fn engine<D: poot_executor::Device + 'static>(
     })
 }
 
-fn wgpu(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
-    let device = match timing {
-        Timing::Counters => poot_wgpu_device::device::WgpuDevice::new(),
-        Timing::Detailed(_) => {
-            poot_wgpu_device::device::WgpuDevice::new_with_device_timing(timing.queries())
-        }
-    }
-    .map_err(|e| open_failed("wgpu", e))?;
-    engine(device, timing)
+/// Where an opened device goes: its own engine, or a rank of a coordinator.
+trait Sink: Copy {
+    type Out;
+    fn take<D: Device + 'static>(self, device: D) -> Result<Self::Out, DriverError>;
 }
 
-fn ptx(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
-    let device = match timing {
-        Timing::Counters => poot_ptx_device::device::PtxDevice::new(),
-        Timing::Detailed(_) => poot_ptx_device::device::PtxDevice::new_with_device_timing(),
+/// The one engine over the device, timed as asked.
+#[derive(Clone, Copy)]
+struct Alone(Timing);
+
+impl Sink for Alone {
+    type Out = Box<dyn Executor>;
+    fn take<D: Device + 'static>(self, device: D) -> Result<Box<dyn Executor>, DriverError> {
+        engine(device, self.0)
     }
-    .map_err(|e| open_failed("ptx", e))?;
-    engine(device, timing)
 }
 
-fn vulkan(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
-    let device = match timing {
+/// A rank of a coordinator, whatever the device's type.
+#[derive(Clone, Copy)]
+struct Rank(DeviceId);
+
+impl Sink for Rank {
+    type Out = CoordinatorDevice;
+    fn take<D: Device + 'static>(self, device: D) -> Result<CoordinatorDevice, DriverError> {
+        Ok(CoordinatorDevice::new(self.0, device))
+    }
+}
+
+fn wgpu(timing: Timing) -> Result<WgpuDevice, DriverError> {
+    match timing {
+        Timing::Counters => WgpuDevice::new(),
+        Timing::Detailed(_) => WgpuDevice::new_with_device_timing(timing.queries()),
+    }
+    .map_err(|e| open_failed("wgpu", e))
+}
+
+fn ptx(timing: Timing) -> Result<PtxDevice, DriverError> {
+    match timing {
+        Timing::Counters => PtxDevice::new(),
+        Timing::Detailed(_) => PtxDevice::new_with_device_timing(),
+    }
+    .map_err(|e| open_failed("ptx", e))
+}
+
+fn vulkan(timing: Timing) -> Result<VulkanDevice, DriverError> {
+    match timing {
         Timing::Counters => VulkanDevice::new(),
         Timing::Detailed(_) => VulkanDevice::new_with_device_timing(),
     }
-    .map_err(|e| open_failed("vulkan", e))?;
-    engine(device, timing)
+    .map_err(|e| open_failed("vulkan", e))
+}
+
+/// What the operator configures an Intel NPU with. No other device takes any of it.
+#[derive(Clone, Copy)]
+struct VpuSettings<'a> {
+    /// The step widths it compiles ([`WidthSplit::wide_step_widths`]).
+    step_widths: StepWidths,
+    /// The directory it keeps its compiled blobs in ([`WidthSplit::wide_blob_cache`]).
+    blob_cache: Option<&'a Path>,
+}
+
+impl VpuSettings<'_> {
+    const NONE: VpuSettings<'static> = VpuSettings {
+        step_widths: StepWidths::NONE,
+        blob_cache: None,
+    };
+
+    /// Refuse a setting given to the device `choice` names, which takes none unless it is the Intel NPU.
+    fn check(self, choice: BackendChoice) -> Result<(), InvalidOptions> {
+        if choice == BackendChoice::Vpu {
+            return Ok(());
+        }
+        let backend = choice.name();
+        if self.step_widths != StepWidths::NONE {
+            return Err(InvalidOptions::StepWidthsNotConfigurable { backend });
+        }
+        if self.blob_cache.is_some() {
+            return Err(InvalidOptions::BlobCacheNotConfigurable { backend });
+        }
+        Ok(())
+    }
+}
+
+/// The Intel NPU, configured as `settings` says. It measures no device time, which a timed engine refuses.
+#[cfg(feature = "vpu")]
+fn vpu<S: Sink>(settings: VpuSettings, sink: S) -> Result<S::Out, DriverError> {
+    let config = poot_npu::VpuConfig {
+        step_widths: settings.step_widths,
+        cache_dir: settings.blob_cache.map(Path::to_path_buf),
+        ..poot_npu::VpuConfig::default()
+    };
+    sink.take(poot_npu::VpuDevice::open_with(config).map_err(|e| open_failed("vpu", e))?)
+}
+
+#[cfg(not(feature = "vpu"))]
+fn vpu<S: Sink>(_settings: VpuSettings, _sink: S) -> Result<S::Out, DriverError> {
+    Err(InvalidOptions::BackendNotBuilt {
+        backend: "vpu",
+        feature: "vpu",
+    }
+    .into())
+}
+
+#[cfg(feature = "xdna")]
+fn xdna<S: Sink>(sink: S) -> Result<S::Out, DriverError> {
+    sink.take(poot_npu::XdnaDevice::open().map_err(|e| open_failed("xdna", e))?)
+}
+
+#[cfg(not(feature = "xdna"))]
+fn xdna<S: Sink>(_sink: S) -> Result<S::Out, DriverError> {
+    Err(InvalidOptions::BackendNotBuilt {
+        backend: "xdna",
+        feature: "xdna",
+    }
+    .into())
 }
 
 /// How the process was launched, as its edge reported it ([`report_launch_environment`]).
@@ -209,28 +320,147 @@ pub fn report_launch_environment(lookup: impl Fn(&str) -> Option<String>) {
     let _ = LAUNCH.set(LaunchEnvironment::from_lookup(lookup));
 }
 
-fn rocm(timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
+fn rocm(timing: Timing) -> Result<RocmDevice, DriverError> {
     let ring = LAUNCH
         .get()
         .copied()
         .unwrap_or_default()
         .hsa_allocate_queue_dev_mem;
-    let device =
-        poot_rocm_device::device::RocmDevice::open(matches!(timing, Timing::Detailed(_)), ring)
-            .map_err(|e| open_failed("rocm", e))?;
-    engine(device, timing)
+    RocmDevice::open(matches!(timing, Timing::Detailed(_)), ring)
+        .map_err(|e| open_failed("rocm", e))
+}
+
+/// The one backend `match` of a device: open the device `choice` names, configured as `settings` says where it
+/// is the Intel NPU, and hand it to `sink`.
+fn open_device<S: Sink>(
+    choice: BackendChoice,
+    timing: Timing,
+    settings: VpuSettings,
+    sink: S,
+) -> Result<S::Out, DriverError> {
+    settings.check(choice)?;
+    match choice {
+        BackendChoice::Wgpu => sink.take(wgpu(timing)?),
+        BackendChoice::Rocm => sink.take(rocm(timing)?),
+        BackendChoice::Ptx => sink.take(ptx(timing)?),
+        BackendChoice::Vulkan => sink.take(vulkan(timing)?),
+        BackendChoice::Vpu => vpu(settings, sink),
+        BackendChoice::Xdna => xdna(sink),
+        BackendChoice::Auto => open_device(BackendChoice::Ptx, timing, settings, sink)
+            .or_else(|_| open_device(BackendChoice::Rocm, timing, settings, sink))
+            .or_else(|_| open_device(BackendChoice::Wgpu, timing, settings, sink)),
+    }
 }
 
 fn open(choice: BackendChoice, timing: Timing) -> Result<Box<dyn Executor>, DriverError> {
-    match choice {
-        BackendChoice::Wgpu => wgpu(timing),
-        BackendChoice::Rocm => rocm(timing),
-        BackendChoice::Ptx => ptx(timing),
-        BackendChoice::Vulkan => vulkan(timing),
-        BackendChoice::Auto => ptx(timing)
-            .or_else(|_| rocm(timing))
-            .or_else(|_| wgpu(timing)),
+    open_device(choice, timing, VpuSettings::NONE, Alone(timing))
+}
+
+/// A width split as the operator states it: two devices and the step width from which the wide one runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidthSplit {
+    /// The device of the steps of at least [`Self::wide_from`] tokens per row. Named, never
+    /// [`BackendChoice::Auto`].
+    pub wide: BackendChoice,
+    /// The step widths configured on the wide device, rows times tokens per entry: an Intel NPU compiles only
+    /// these. Empty for a device that takes no configured set.
+    pub wide_step_widths: StepWidths,
+    /// The directory a wide Intel NPU keeps the graphs its vendor compiler built in, so a later start loads
+    /// them without compiling (`VpuConfig::cache_dir`). A wide Intel NPU is not opened without one, since
+    /// every start would pay its compiles again; no other device takes one.
+    pub wide_blob_cache: Option<PathBuf>,
+    /// The device of the narrower steps.
+    pub narrow: BackendChoice,
+    /// The fewest tokens per row of a step the wide device runs.
+    pub wide_from: NonZeroUsize,
+}
+
+/// Open the two devices of `split` as ranks 0 (wide) and 1 (narrow) of one coordinator, of one backend or of
+/// two, with cumulative counters only, and return them with the placement that runs them so. The wide device
+/// opens first; one that fails to open is the error, and nothing else is tried in its place.
+///
+/// # Errors
+///
+/// [`InvalidOptions::WideDeviceUnnamed`] for an `auto` wide device and
+/// [`InvalidOptions::WideBlobCacheMissing`] for a wide Intel NPU with no [`WidthSplit::wide_blob_cache`],
+/// before any device opens; step widths or a blob cache for a wide device that is not the Intel NPU
+/// ([`InvalidOptions::StepWidthsNotConfigurable`], [`InvalidOptions::BlobCacheNotConfigurable`]); a device that
+/// fails to open, or is not in this build ([`InvalidOptions::BackendNotBuilt`]); two devices that each have
+/// memory of their own ([`InvalidOptions::SplitOverTwoOwnMemories`]).
+pub fn open_split(split: &WidthSplit) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
+    coordinate(split, Timing::Counters)
+}
+
+/// [`open_split`] with the bounded step timing [`open_timed_executor`] gives one device: both devices must
+/// measure their own time.
+pub fn open_timed_split(
+    split: &WidthSplit,
+    detail: DetailedTiming,
+) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
+    check_bounds(&detail)?;
+    coordinate(split, Timing::Detailed(detail))
+}
+
+/// The ranks of a split's devices in its coordinator.
+const WIDE: usize = 0;
+const NARROW: usize = 1;
+
+fn coordinate(
+    split: &WidthSplit,
+    timing: Timing,
+) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
+    if split.wide == BackendChoice::Auto {
+        return Err(InvalidOptions::WideDeviceUnnamed.into());
     }
+    if split.wide == BackendChoice::Vpu && split.wide_blob_cache.is_none() {
+        return Err(InvalidOptions::WideBlobCacheMissing.into());
+    }
+    let rank = |rank: usize| Rank(DeviceId(rank as u32));
+    let settings = VpuSettings {
+        step_widths: split.wide_step_widths,
+        blob_cache: split.wide_blob_cache.as_deref(),
+    };
+    let wide = open_device(split.wide, timing, settings, rank(WIDE))?;
+    let narrow = open_device(split.narrow, timing, VpuSettings::NONE, rank(NARROW))?;
+    let options = match timing {
+        Timing::Counters => TimingOptions::CountersOnly,
+        Timing::Detailed(detail) => TimingOptions::Detailed(detail),
+    };
+    assemble_split(split, [wide, narrow], options)
+}
+
+/// The coordinator over the opened devices of `split`, `[wide, narrow]`, and the placement over it.
+///
+/// # Errors
+///
+/// [`InvalidOptions::SplitOverTwoOwnMemories`] where both devices have memory of their own. Nothing a runtime
+/// reports shows two such devices to be two GPUs, and one GPU opened as both would have each rank admitted
+/// against all of its free memory.
+pub(super) fn assemble_split(
+    split: &WidthSplit,
+    devices: [CoordinatorDevice; 2],
+    options: TimingOptions,
+) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
+    let group = Coordinator::with_timing(devices.into(), options)
+        .map_err(|e| DriverError::Device(ExecError::from(e)))?;
+    let targets = group.target_set();
+    if targets
+        .devices()
+        .iter()
+        .all(|&(id, _)| targets.domain_key(id) == Some(DomainKey::Device(id)))
+    {
+        return Err(InvalidOptions::SplitOverTwoOwnMemories {
+            wide: split.wide.name(),
+            narrow: split.narrow.name(),
+        }
+        .into());
+    }
+    let placement = Placement::ByStepWidth {
+        wide_from: split.wide_from,
+        wide: WIDE,
+        narrow: NARROW,
+    };
+    Ok((Box::new(group), placement))
 }
 
 /// Open the executor `choice` names with cumulative counters only: no device timestamps and no
@@ -288,7 +518,51 @@ fn group(
         BackendChoice::Wgpu => group_of::<WgpuDevice>(choice.name(), ordinals, timing),
         BackendChoice::Rocm => group_of::<RocmDevice>(choice.name(), ordinals, timing),
         BackendChoice::Vulkan => group_of::<VulkanDevice>(choice.name(), ordinals, timing),
+        BackendChoice::Vpu => vpu_group(ordinals, timing),
+        BackendChoice::Xdna => xdna_group(ordinals, timing),
     }
+}
+
+/// A group of Intel NPUs: refused as any kind without collectives is, in a build that has the kind.
+#[cfg(feature = "vpu")]
+fn vpu_group(
+    ordinals: &[usize],
+    timing: TimingOptions,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    group_of::<poot_npu::VpuDevice>("vpu", ordinals, timing)
+}
+
+#[cfg(not(feature = "vpu"))]
+fn vpu_group(
+    _ordinals: &[usize],
+    _timing: TimingOptions,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    Err(InvalidOptions::BackendNotBuilt {
+        backend: "vpu",
+        feature: "vpu",
+    }
+    .into())
+}
+
+/// [`vpu_group`] for the AMD NPU.
+#[cfg(feature = "xdna")]
+fn xdna_group(
+    ordinals: &[usize],
+    timing: TimingOptions,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    group_of::<poot_npu::XdnaDevice>("xdna", ordinals, timing)
+}
+
+#[cfg(not(feature = "xdna"))]
+fn xdna_group(
+    _ordinals: &[usize],
+    _timing: TimingOptions,
+) -> Result<Box<dyn DeviceGroup>, DriverError> {
+    Err(InvalidOptions::BackendNotBuilt {
+        backend: "xdna",
+        feature: "xdna",
+    }
+    .into())
 }
 
 /// A group over `ordinals` of devices of kind `D`, admitted by `D`'s own capability. `backend` only
@@ -385,9 +659,11 @@ mod name_tests {
             | BackendChoice::Rocm
             | BackendChoice::Ptx
             | BackendChoice::Vulkan
+            | BackendChoice::Vpu
+            | BackendChoice::Xdna
             | BackendChoice::Auto => 1,
         };
-        assert_eq!(BackendChoice::ALL.map(count).iter().sum::<usize>(), 5);
+        assert_eq!(BackendChoice::ALL.map(count).iter().sum::<usize>(), 7);
     }
 
     /// An unknown name is refused and reported verbatim, never read as a known backend.
@@ -396,6 +672,95 @@ mod name_tests {
         let refused = "metal".parse::<BackendChoice>().unwrap_err();
         assert_eq!(refused, UnknownBackend("metal".to_string()));
         assert!(refused.to_string().contains("\"metal\""), "{refused}");
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn split(wide: BackendChoice, widths: &[usize], blob_cache: Option<&str>) -> WidthSplit {
+        WidthSplit {
+            wide,
+            wide_step_widths: StepWidths::new(widths.iter().copied()).expect("powers of two"),
+            wide_blob_cache: blob_cache.map(PathBuf::from),
+            narrow: BackendChoice::Wgpu,
+            wide_from: NonZeroUsize::new(2).expect("two"),
+        }
+    }
+
+    fn refusal(opened: Result<(Box<dyn DeviceGroup>, Placement), DriverError>) -> InvalidOptions {
+        match opened {
+            Err(DriverError::InvalidOptions(refused)) => refused,
+            Err(other) => panic!("expected a typed option refusal, got {other}"),
+            Ok(_) => panic!("the split opened"),
+        }
+    }
+
+    /// An NPU named as the wide device of a build without its feature is a typed refusal naming it, and no
+    /// other device is opened in its place.
+    ///
+    /// Mutation: open wgpu for `BackendChoice::Vpu` in `open_device`; the refusal is gone and the row goes red.
+    #[test]
+    #[cfg(not(any(feature = "vpu", feature = "xdna")))]
+    fn an_npu_this_build_lacks_is_a_typed_refusal_of_the_split() {
+        for (backend, widths, cache) in [
+            (BackendChoice::Vpu, &[128][..], Some("npu-blobs")),
+            (BackendChoice::Xdna, &[], None),
+        ] {
+            assert_eq!(
+                refusal(open_split(&split(backend, widths, cache))),
+                InvalidOptions::BackendNotBuilt {
+                    backend: backend.name(),
+                    feature: backend.name(),
+                }
+            );
+        }
+        assert!(matches!(
+            open_executor(BackendChoice::Vpu),
+            Err(DriverError::InvalidOptions(
+                InvalidOptions::BackendNotBuilt { backend: "vpu", .. }
+            ))
+        ));
+    }
+
+    /// A wide device is named, never `auto`, and only the Intel NPU takes configured step widths: both are
+    /// refused before any device opens.
+    ///
+    /// Mutations: drop the `auto` check in `coordinate`, or the step-width check in `open_device`; a device is
+    /// opened instead and the refusal is another one or none.
+    #[test]
+    fn an_auto_wide_device_and_widths_on_a_gpu_are_refused_by_name() {
+        assert_eq!(
+            refusal(open_split(&split(BackendChoice::Auto, &[], None))),
+            InvalidOptions::WideDeviceUnnamed
+        );
+        assert_eq!(
+            refusal(open_split(&split(BackendChoice::Wgpu, &[128], None))),
+            InvalidOptions::StepWidthsNotConfigurable { backend: "wgpu" }
+        );
+    }
+
+    /// A wide Intel NPU is not opened without a directory for its compiled graphs, since every start would pay
+    /// the vendor compiles again, and only the Intel NPU takes one: both are refused before any device opens, in
+    /// a build with the NPU or without it.
+    ///
+    /// Mutations, each red: drop the missing-cache check in `coordinate` (the build's `BackendNotBuilt`, or an
+    /// opened NPU, takes its place); drop the cache check in `VpuSettings::check` (the wgpu split opens).
+    #[test]
+    fn a_wide_npu_without_a_blob_cache_and_a_cache_on_a_gpu_are_refused_by_name() {
+        assert_eq!(
+            refusal(open_split(&split(BackendChoice::Vpu, &[128], None))),
+            InvalidOptions::WideBlobCacheMissing
+        );
+        assert_eq!(
+            refusal(open_split(&split(
+                BackendChoice::Wgpu,
+                &[],
+                Some("npu-blobs")
+            ))),
+            InvalidOptions::BlobCacheNotConfigurable { backend: "wgpu" }
+        );
     }
 }
 

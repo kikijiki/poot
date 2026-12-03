@@ -30,7 +30,7 @@ use crate::KernelGenError;
 use crate::emit::{Emit, bin, copy, cu, emit_read_meta};
 use crate::helpers::{Alloc, WeightLane, WeightLayout, elem, guard};
 use crate::microtile::{Acc, Elements, Geometry, MicroTile, Staged, StagedMajor, StoreAt};
-use crate::precision::{ProductRead, StagedTerms, store_value, stored_ty};
+use crate::precision::{ProductRead, store_value, stored_ty};
 
 /// The CFG [`tiled_body`] builds: the `GroupX`, `GroupY` and `LocalX` reads, the setup block, the pipelined `K`
 /// loop (its prologue and first multiply, then per round: use, write, issue, multiply), the drain (an `Opaque`
@@ -104,9 +104,9 @@ impl StagedTile {
 
 /// The workgroup-local bytes one workgroup of `shape` stages its two tiles in (and spills an `Opaque` fragment
 /// accumulator to).
-pub(super) const fn lds_bytes(shape: LaunchShape, terms: StagedTerms) -> usize {
+pub(super) const fn lds_bytes(shape: LaunchShape) -> usize {
     let [a, b] = shape.tiles();
-    let staged = a.len * terms.activation + b.len * terms.weight;
+    let staged = a.len + b.len;
     staged * shape.micro.staged_elem_bytes()
         + shape.micro.scratch_words(shape.owners.0 * shape.owners.1) * std::mem::size_of::<f32>()
 }
@@ -229,7 +229,7 @@ impl TiledLaunch {
         {
             return Err(KernelGenError::Unsupported {
                 request: GENERATOR,
-                reason: "a fragment schedule needs operands narrowed or split to its dtype",
+                reason: "a fragment schedule needs operands narrowed to its dtype",
             });
         }
         let run = run.get() as usize;
@@ -416,10 +416,7 @@ pub(crate) fn tiled_body(
     // The block past the store chain: its return, where an empty grouped tile also goes.
     let ret = STORES + 2 * micro.accumulators() as u32;
     let n_inputs = (params.len() - 1) as u32;
-    let terms = read.staged_terms();
-    let scratch = micro
-        .needs_spill()
-        .then_some((terms.activation + terms.weight) as u8);
+    let scratch = micro.needs_spill().then_some(SCRATCH_ARRAY);
     let mut al = Alloc::new(params);
     let gx = al.add(Ty::Usize, false);
     let gy = al.add(Ty::Usize, false);
@@ -522,7 +519,6 @@ pub(crate) fn tiled_body(
     };
     let mut dot = Dot {
         shape,
-        terms,
         geometry: &geometry,
         acc: &mut acc,
     };
@@ -577,7 +573,7 @@ pub(crate) fn tiled_body(
 
     let mut body = Body::new(name, n_inputs, al.locals, blocks_out);
     body.workgroup_size = [lane_count as u32, 1, 1];
-    body.workgroup_locals = workgroup_locals(shape, terms, scratch.is_some());
+    body.workgroup_locals = workgroup_locals(shape, scratch.is_some());
     body
 }
 
@@ -605,24 +601,20 @@ fn barrier(target: u32) -> Terminator {
     }
 }
 
-/// The LDS arrays, in array order: the activation, the weight, then the activation's `lo` part and the weight's,
-/// when split ([`StagedTerms`]), then the f32 scratch of an `Opaque` fragment (`spills`).
-fn workgroup_locals(
-    shape: LaunchShape,
-    terms: StagedTerms,
-    spills: bool,
-) -> Vec<WorkgroupLocalDecl> {
+/// The LDS array of the staged activation tile.
+const ACTIVATION_ARRAY: u8 = 0;
+/// The LDS array of the staged weight tile.
+const WEIGHT_ARRAY: u8 = 1;
+/// The LDS array of the f32 scratch of an `Opaque` fragment (`spills`), after the two tiles.
+const SCRATCH_ARRAY: u8 = 2;
+
+/// The LDS arrays, in array order: the activation, the weight, then the f32 scratch of an `Opaque` fragment
+/// (`spills`).
+fn workgroup_locals(shape: LaunchShape, spills: bool) -> Vec<WorkgroupLocalDecl> {
     let micro = shape.micro;
     let [a_tile, b_tile] = shape.tiles();
-    let arrays = [
-        (a_tile.len, 1),
-        (b_tile.len, 1),
-        (a_tile.len, terms.activation - 1),
-        (b_tile.len, terms.weight - 1),
-    ];
-    let mut locals: Vec<WorkgroupLocalDecl> = arrays
+    let mut locals: Vec<WorkgroupLocalDecl> = [a_tile.len, b_tile.len]
         .into_iter()
-        .flat_map(|(len, count)| std::iter::repeat_n(len, count))
         .map(|len| WorkgroupLocalDecl {
             elem_ty: micro.staged_ty(),
             len: len as u32,
@@ -1083,8 +1075,8 @@ impl Rounds {
         })
     }
 
-    /// The staged parts of one weight value, masked and narrowed to the micro-tile's staged type, written at
-    /// `slot` of each part's array.
+    /// The staged value of one weight value, masked and narrowed to the micro-tile's staged type, written at
+    /// `slot` of the weight array.
     fn stage_weight_value(
         &self,
         load: &mut Emit,
@@ -1093,30 +1085,13 @@ impl Rounds {
         slot: Local,
         writes: &mut Vec<StagedWrite>,
     ) {
-        let terms = self.read.staged_terms();
-        for (term, part) in self.read.weight_terms(load, value).into_iter().enumerate() {
-            let value = match mask {
-                Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(part), copy(mask)),
-                None => part,
-            };
-            let value = self.launch.shape.micro.stage_value(load, value);
-            writes.push((weight_array(terms, term), slot, value));
-        }
-    }
-}
-
-/// The LDS array of part `term` of the staged activation: array 0, and 2 for the `lo` part of a split one.
-fn activation_array(term: usize) -> u8 {
-    if term == 0 { 0 } else { 2 }
-}
-
-/// The LDS array of part `term` of the staged weight: array 1, and past the activation's arrays for the `lo` part
-/// of a split one.
-fn weight_array(terms: StagedTerms, term: usize) -> u8 {
-    if term == 0 {
-        1
-    } else {
-        1 + terms.activation as u8
+        let part = self.read.weight(load, value);
+        let value = match mask {
+            Some(mask) => bin(load, Ty::F32, BinOp::Mul, copy(part), copy(mask)),
+            None => part,
+        };
+        let value = self.launch.shape.micro.stage_value(load, value);
+        writes.push((WEIGHT_ARRAY, slot, value));
     }
 }
 
@@ -1184,10 +1159,9 @@ fn stage_activation(
                 copy(staged.lds_idx),
                 cu(j * a_tile.major.k_step(a_tile.stride)),
             );
-            for (term, part) in read.activation_terms(load, value).into_iter().enumerate() {
-                let part = micro.stage_value(load, part);
-                writes.push((activation_array(term), slot, part));
-            }
+            let part = read.activation(load, value);
+            let part = micro.stage_value(load, part);
+            writes.push((ACTIVATION_ARRAY, slot, part));
         }
     }
 }
@@ -1296,7 +1270,6 @@ fn write_staged(e: &mut Emit, writes: &[StagedWrite]) {
 /// A round's dot: the unrolled micro-tile steps over the two staged tiles into the lane's accumulator.
 struct Dot<'a> {
     shape: LaunchShape,
-    terms: StagedTerms,
     geometry: &'a Geometry,
     acc: &'a mut Acc,
 }
@@ -1305,23 +1278,18 @@ impl Dot<'_> {
     fn emit(&mut self, dot: &mut Emit) {
         let micro = self.shape.micro;
         let [a_tile, b_tile] = self.shape.tiles();
-        let terms = self.terms;
-        let staged_a = |term: usize| Staged {
-            array: activation_array(term),
+        let staged_a = Staged {
+            array: ACTIVATION_ARRAY,
             stride: a_tile.stride,
             major: a_tile.major,
         };
-        let staged_b = |term: usize| Staged {
-            array: weight_array(terms, term),
+        let staged_b = Staged {
+            array: WEIGHT_ARRAY,
             stride: b_tile.stride,
             major: b_tile.major,
         };
         for k in (0..self.shape.depth).step_by(micro.kappa()) {
-            // A split operand adds a product per pair of parts, `a` parts outermost: the oracle's order.
-            for (a, b) in (0..terms.activation).flat_map(|a| (0..terms.weight).map(move |b| (a, b)))
-            {
-                micro.step(dot, self.geometry, self.acc, staged_a(a), staged_b(b), k);
-            }
+            micro.step(dot, self.geometry, self.acc, staged_a, staged_b, k);
         }
     }
 }

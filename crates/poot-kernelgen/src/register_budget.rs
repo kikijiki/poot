@@ -380,7 +380,7 @@ fn the_dense_register_tiled_contraction_spills_no_register() {
             k,
             layout: WeightLayout::Nk,
             rows: crate::TiledRows::Dense,
-            terms: crate::precision::StagedTerms::ONE,
+            narrowed: None,
             weight: crate::StagedWeight::Dense { bits: 16 },
             activation_bits: 32,
         };
@@ -443,9 +443,9 @@ fn planned_fragment_contraction(
 ) -> poot_kernel_ir::Body {
     let caps = gfx1151_caps();
     let precision = poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::Bf16);
-    let (layout, stored) = match weight {
-        DenseTiledWeight::Nk(storage) => (WeightLayout::Nk, crate::stored_fragment_dtype(storage)),
-        DenseTiledWeight::KnF32 => (WeightLayout::Kn, None),
+    let layout = match weight {
+        DenseTiledWeight::Nk(_) => WeightLayout::Nk,
+        DenseTiledWeight::KnF32 => WeightLayout::Kn,
     };
     let shape = TiledShape {
         blocks: 1,
@@ -454,7 +454,7 @@ fn planned_fragment_contraction(
         k,
         layout,
         rows: crate::TiledRows::Dense,
-        terms: crate::precision::StagedTerms::of(precision, None, stored),
+        narrowed: precision.fragment_dtype(),
         weight: crate::StagedWeight::Dense {
             bits: weight.bits(),
         },
@@ -631,14 +631,13 @@ fn compiled_k_loop(body: &poot_kernel_ir::Body) -> Option<Vec<String>> {
 fn the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies() {
     let caps = gfx1151_caps();
     let precision = poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::Bf16);
-    for (label, weight, layout, stored) in [
+    for (label, weight, layout) in [
         (
             "nk_bf16",
             DenseTiledWeight::Nk(BufferStorage::bf16_packed()),
             WeightLayout::Nk,
-            Some(poot_graph_ir::FragmentDtype::Bf16),
         ),
-        ("kn_f32", DenseTiledWeight::KnF32, WeightLayout::Kn, None),
+        ("kn_f32", DenseTiledWeight::KnF32, WeightLayout::Kn),
     ] {
         let (m, n, k) = (2048usize, 3072usize, 1024usize);
         let shape = TiledShape {
@@ -648,7 +647,7 @@ fn the_pipelined_fragment_contraction_loads_ahead_of_its_multiplies() {
             k,
             layout,
             rows: crate::TiledRows::Dense,
-            terms: crate::precision::StagedTerms::of(precision, None, stored),
+            narrowed: precision.fragment_dtype(),
             weight: crate::StagedWeight::Dense {
                 bits: weight.bits(),
             },
@@ -716,11 +715,7 @@ fn bf16_nk_shape(
         k,
         layout: WeightLayout::Nk,
         rows: crate::TiledRows::Dense,
-        terms: crate::precision::StagedTerms::of(
-            precision,
-            None,
-            Some(poot_graph_ir::FragmentDtype::Bf16),
-        ),
+        narrowed: precision.fragment_dtype(),
         weight: crate::StagedWeight::Dense { bits: 16 },
         activation_bits: 32,
     }
@@ -972,11 +967,7 @@ fn packed_expert_shape(
         k,
         layout: WeightLayout::Nk,
         rows: crate::TiledRows::Grouped { groups: 513, block },
-        terms: crate::precision::StagedTerms::of(
-            poot_graph_ir::OperandPrecision::Narrow(poot_graph_ir::FragmentDtype::F16),
-            None,
-            None,
-        ),
+        narrowed: Some(poot_graph_ir::FragmentDtype::F16),
         weight: crate::StagedWeight::Packed(format),
         activation_bits: 32,
     }

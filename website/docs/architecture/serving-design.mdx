@@ -66,7 +66,7 @@ See [Tensor parallelism](../serve/tensor-parallelism.md).
 
 Every value is produced by poot itself, never read from sysfs or a vendor CLI. They cover latency histograms (TTFT, inter-token, end-to-end, queue wait), request and token counters, batching and KV-pool gauges, prefix-cache hit rate, device-memory gauges from the executor's live accounting, executor step timing, and host CPU and memory.
 
-Two series are left out when their figure is unknown, instead of being exported as `0`: `poot_gpu_vram_total_bytes`, when a device reported no memory budget, and `poot_executor_device_seconds_total`, when no device time was measured.
+Two series are left out when their figure is unknown, instead of being exported as `0`: `poot_gpu_vram_total_bytes`, when a device reported no memory budget, and `poot_executor_device_seconds_total`, when no device time was measured. Over several devices that allocate from the host's memory, `poot_gpu_vram_total_bytes` counts that memory once: those devices together no more than what the host can give.
 
 Every other series is always exported. It reads `0` when nothing has happened yet or the server has no such thing. Examples are the KV pool series on a server with no pool, such as an encoder's, the prefix hit rate before any lookup, the executor's step count and host wall before the first step, and the speculation counters with no draft policy.
 

@@ -10,8 +10,8 @@ and fails when a required case did not run, failed, or was skipped. The two list
 independently sourced, so a comparison that read its required cases from the run's own results
 passes trivially; `--self-test` proves both of the card's mutations red against fixture results.
 
-The four non-device lanes that run required-checkpoint rows by exact name (`checkpoint`, `checkpoint-large`,
-`real-dims-long`, `npu-toolchain`) are gated the same way: their required rows are the lane's rows of
+The five non-device lanes that run required-checkpoint rows by exact name (`checkpoint`, `checkpoint-large`,
+`real-dims-long`, `npu-toolchain`, `vpu-ttft`) are gated the same way: their required rows are the lane's rows of
 scripts/required-checkpoint-cases.txt (`lane<TAB>binary_id<TAB>test_name`), they run under the nextest profile
 `lane-<lane>`, and they have no unlisted or parked rows, because the lane's selection is its required list: a
 row that ran and is not required fails the gate as unclassified.
@@ -77,7 +77,7 @@ REQUIRED_DIR = ROOT / "scripts" / "required-device-cases"
 REQUIRED_CHECKPOINTS = ROOT / "scripts" / "required-checkpoint-cases.txt"
 
 # The non-device lanes whose required rows are in REQUIRED_CHECKPOINTS, and run under the profile `lane-<lane>`.
-CHECKPOINT_STYLE_LANES = ("checkpoint", "checkpoint-large", "npu-toolchain", "real-dims-long")
+CHECKPOINT_STYLE_LANES = ("checkpoint", "checkpoint-large", "npu-toolchain", "real-dims-long", "vpu-ttft")
 
 MODEL_FREE_LANE = "model-free"
 

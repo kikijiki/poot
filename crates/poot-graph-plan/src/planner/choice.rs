@@ -871,7 +871,7 @@ mod tests {
             .to_string()
     }
 
-    /// POOT-1430: every operand precision of a request is a field of its encoding, so the exact, narrowed and split
+    /// POOT-1430: every operand precision of a request is a field of its encoding, so the exact and narrowed
     /// forms (each fragment dtype) key differently.
     #[test]
     fn every_operand_precision_of_a_request_has_its_own_digest() {
@@ -903,8 +903,6 @@ mod tests {
             OperandPrecision::Exact,
             OperandPrecision::Narrow(FragmentDtype::Bf16),
             OperandPrecision::Narrow(FragmentDtype::F16),
-            OperandPrecision::Split(FragmentDtype::Bf16),
-            OperandPrecision::Split(FragmentDtype::F16),
         ]
         .into_iter()
         .map(|precision| {
@@ -1058,7 +1056,7 @@ mod tests {
                     k: 1024,
                     layout: poot_kernelgen::WeightLayout::Nk,
                     rows: poot_kernelgen::TiledRows::Dense,
-                    terms: poot_kernelgen::StagedTerms::ONE,
+                    narrowed: None,
                     weight: poot_kernelgen::StagedWeight::Dense { bits: 32 },
                     activation_bits: 32,
                 },

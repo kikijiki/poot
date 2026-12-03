@@ -99,13 +99,9 @@ impl Tier2Class {
 /// an elementwise op is float arithmetic (a real-device tier-2 class) or an exact-integer op (tier 1).
 fn implied_op_numerics(op: &OpKind, out_dtype: DType) -> NumericsProperty {
     // An op that declares its operand precision is classed by it, whatever the op itself implies: a narrowed
-    // operand moves a result by a narrow ulp when an upstream f32 ulp flips its rounding (`Tier2Class::NarrowStorage`),
-    // a split operand is compensated by its low part and only reassociates (design 6.2).
+    // operand moves a result by a narrow ulp when an upstream f32 ulp flips its rounding (`Tier2Class::NarrowStorage`).
     match op.operand_precision() {
         Some(OperandPrecision::Narrow(_)) => return NumericsProperty::Narrowing,
-        Some(OperandPrecision::Split(_)) => {
-            return NumericsProperty::Reassociating.strongest(op_baseline_numerics(op, out_dtype));
-        }
         Some(OperandPrecision::Exact) | None => {}
     }
     op_baseline_numerics(op, out_dtype)
@@ -236,7 +232,6 @@ mod operand_precision_tests {
     use crate::types::TensorType;
 
     const BF16: OperandPrecision = OperandPrecision::Narrow(FragmentDtype::Bf16);
-    const SPLIT: OperandPrecision = OperandPrecision::Split(FragmentDtype::F16);
 
     /// A graph of one f32 matmul read as `precision`.
     fn matmul(precision: OperandPrecision) -> Graph {
@@ -249,26 +244,13 @@ mod operand_precision_tests {
 
     /// The class a program publishes follows from the precision its ops declare and nothing else: an exact matmul
     /// is the unfused hardware baseline, a narrowed one is the narrow-storage class (a 1-ulp f32 difference upstream
-    /// flips one narrow rounding and moves an element by a narrow ulp), a split one only reassociates (its `lo`
-    /// part compensates a changed `hi`). Mutation: map `Narrow` to `Reassociating` in `implied_op_numerics`; the
-    /// program publishes the tighter 1e-3 tolerance and the narrow row goes red.
+    /// flips one narrow rounding and moves an element by a narrow ulp). Mutation: map `Narrow` to `Reassociating`
+    /// in `implied_op_numerics`; the program publishes the tighter 1e-3 tolerance and the narrow row goes red.
     #[test]
     fn the_published_class_follows_the_declared_precision() {
         let class = |precision| implied_numerics(&matmul(precision)).tier2_class();
         assert_eq!(class(OperandPrecision::Exact), Tier2Class::Unfused);
         assert_eq!(class(BF16), Tier2Class::NarrowStorage);
-        assert_eq!(class(SPLIT), Tier2Class::Reassociating);
-    }
-
-    /// A split op that is narrowing for another reason (a decoded packed or checkpoint weight) keeps the stronger
-    /// property: the precision only ever adds to what the op implies.
-    #[test]
-    fn a_split_op_keeps_the_stronger_property_the_op_implies() {
-        let op = OpKind::dense_contraction(DType::BF16).with_operand_precision(SPLIT);
-        assert_eq!(
-            implied_op_numerics(&op, DType::F32),
-            NumericsProperty::Narrowing
-        );
     }
 
     /// A dump names the precision only when the op narrows, so an exact program prints as it always did; the
@@ -293,7 +275,7 @@ mod operand_precision_tests {
     /// An op and its epilogue head agree on the precision, and every op without one reports none.
     #[test]
     fn a_head_carries_the_precision_of_its_op() {
-        for precision in [OperandPrecision::Exact, BF16, SPLIT] {
+        for precision in [OperandPrecision::Exact, BF16] {
             let heads = [
                 ContractionHead::MatMul { precision },
                 ContractionHead::Dense {

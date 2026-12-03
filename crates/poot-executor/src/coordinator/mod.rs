@@ -53,6 +53,7 @@ mod part;
 use poot_runtime_common::BufferRole;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -75,8 +76,8 @@ use crate::handle::Table;
 use crate::step::{Enqueued, StepLifecycle, StepMeasurement, StepTimer, coverage_of, run_step};
 use crate::{
     ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
-    ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StageStats,
-    StateScope, StepInputs, StepOutputs, TimingOptions,
+    ExecutableId, Executor, ExecutorStats, HostAdmission, HostSync, LateInputs, NoLate,
+    OutputSource, RegionLoader, StageStats, StateScope, StepInputs, StepOutputs, TimingOptions,
 };
 
 use admission::Demand;
@@ -867,6 +868,18 @@ impl Executor for Coordinator {
                 poot_graph_plan::DeviceOptions::EMPTY,
                 poot_graph_plan::DeviceOptions::union,
             )
+    }
+
+    fn region_loader(&self, device: DeviceId) -> Option<Rc<dyn RegionLoader>> {
+        let rank = self.rank_of(device)?;
+        self.parts[rank].region_loader(device)
+    }
+
+    fn host_admission(&self) -> Option<HostAdmission> {
+        Some(HostAdmission {
+            free_bytes: self.host_free_bytes(),
+            staging_bytes: self.held_staging_bytes(),
+        })
     }
 
     fn device_memory(&self) -> Vec<DeviceMemory> {

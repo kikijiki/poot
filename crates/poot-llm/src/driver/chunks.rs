@@ -37,7 +37,9 @@ pub(crate) enum Piece {
 struct WideWidths {
     /// The fewest tokens per row of a step the wide device runs.
     from: NonZeroUsize,
-    /// The widths its target declares that the driver can feed it, ascending: at least `from`, within the
+    /// Every width its target declares: rows times tokens of one entry.
+    declared: StepWidths,
+    /// The declared widths the driver can feed it one row at a time, ascending: at least `from`, within the
     /// chunk and the trace limit, and a multiple of the granule.
     widths: Vec<NonZeroUsize>,
     /// Whether the model's state takes padding: attention masks it out, a recurrent state folds it in.
@@ -118,8 +120,11 @@ impl ChunkPolicy {
             .collect();
         if widths.is_empty() {
             return Err(InvalidOptions::NoStepWidth {
+                declared,
                 wide_from: from.get(),
+                chunk: self.chunk.get(),
                 max_tokens: max_tokens.get(),
+                granule,
             });
         }
         let narrow_chunk =
@@ -127,6 +132,7 @@ impl ChunkPolicy {
         let split = Self {
             wide: Some(WideWidths {
                 from,
+                declared,
                 widths,
                 state_pads,
                 layout_pads: true,
@@ -155,9 +161,45 @@ impl ChunkPolicy {
             .is_some_and(|wide| wide.state_pads && wide.layout_pads)
     }
 
-    /// Whether the wide device declares widths, so it compiles no step of any other.
-    pub(crate) fn declares_widths(&self) -> bool {
-        self.wide.is_some()
+    /// Whether a step of `width` tokens per row runs on a wide device that declares widths, so how many rows
+    /// it runs is bound by them too: the device counts rows times tokens.
+    pub(crate) fn bounds_rows(&self, width: usize) -> bool {
+        self.wide
+            .as_ref()
+            .is_some_and(|wide| width >= wide.from.get())
+    }
+
+    /// The row counts to walk when preparing entries for the buckets `named`: those, and one row under a
+    /// split over a wide device that declares widths, which every declared width runs.
+    pub(crate) fn row_counts(&self, named: &[NonZeroUsize]) -> Vec<NonZeroUsize> {
+        let mut counts = named.to_vec();
+        if self.wide.is_some() && !counts.contains(&NonZeroUsize::MIN) {
+            counts.insert(0, NonZeroUsize::MIN);
+        }
+        counts
+    }
+
+    /// Whether the entry of `rows` rows of `width` tokens each is prepared, for the buckets `named`. Where the
+    /// wide device's widths bound the rows ([`Self::bounds_rows`]) it is one row, or a named bucket whose rows
+    /// times `width` the device declares; everywhere else it is a named bucket. A width the device declares
+    /// for no row count is left to its planner to refuse, at one row.
+    pub(crate) fn prepares(
+        &self,
+        rows: NonZeroUsize,
+        named: &[NonZeroUsize],
+        width: usize,
+    ) -> bool {
+        match &self.wide {
+            Some(wide) if width >= wide.from.get() => {
+                rows == NonZeroUsize::MIN
+                    || named.contains(&rows)
+                        && rows
+                            .get()
+                            .checked_mul(width)
+                            .is_some_and(|total| wide.declared.contains(total))
+            }
+            _ => named.contains(&rows),
+        }
     }
 
     /// A split at one token cannot leave a decode step to the narrow device: every step would reach the wide
@@ -449,22 +491,46 @@ mod tests {
             own.clone().split(nz(2), None, true, nz(1024)),
             Ok(own.clone())
         );
+        let unfed = |declared| InvalidOptions::NoStepWidth {
+            declared,
+            wide_from: 2,
+            chunk: 300,
+            max_tokens: 1024,
+            granule: 1,
+        };
         assert_eq!(
             own.clone()
                 .split(nz(2), Some(StepWidths::NONE), true, nz(1024)),
-            Err(InvalidOptions::NoStepWidth {
-                wide_from: 2,
-                max_tokens: 1024
-            })
+            Err(unfed(StepWidths::NONE))
         );
         // Widths below the split, above the chunk or above the trace limit are not feedable either.
         let declared = StepWidths::new([1, 512]).unwrap();
         assert_eq!(
             own.split(nz(2), Some(declared), true, nz(1024)),
-            Err(InvalidOptions::NoStepWidth {
-                wide_from: 2,
-                max_tokens: 1024
-            })
+            Err(unfed(declared))
+        );
+    }
+
+    /// The refusal of a wide device no width of which can be fed says what it declares and what a fed width must
+    /// be, so an operator reads whether to open it with other widths or that it declares none.
+    ///
+    /// Mutation: leave the declared widths out of the message.
+    #[test]
+    fn a_refused_wide_device_names_the_widths_it_declares_and_the_bounds() {
+        let refused = ChunkPolicy::new(nz(32), nz(1), nz(1024))
+            .unwrap()
+            .split(
+                nz(64),
+                Some(StepWidths::new([128, 256]).unwrap()),
+                true,
+                nz(1024),
+            )
+            .expect_err("no declared width fits a 32-token chunk");
+        assert_eq!(
+            refused.to_string(),
+            "the wide device declares the step widths [128, 256], and the split can feed it none of them: it needs \
+             a width of at least 64 tokens, at most the prefill chunk of 32 and the trace limit of 1024, and a \
+             multiple of 1. An Intel NPU declares the widths it is opened with; the AMD XDNA2 NPU declares none."
         );
     }
 

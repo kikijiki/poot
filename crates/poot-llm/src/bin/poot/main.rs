@@ -31,8 +31,8 @@ enum Command {
 /// The device a command runs on.
 #[derive(Debug, Args)]
 struct DeviceArgs {
-    /// The device: wgpu, rocm, ptx, vulkan, or auto (PTX if a CUDA device opens, else ROCm if an HSA GPU
-    /// agent opens, else wgpu).
+    /// The device: wgpu, rocm, ptx, vulkan, vpu or xdna (an NPU, in a build with its feature), or auto (PTX
+    /// if a CUDA device opens, else ROCm if an HSA GPU agent opens, else wgpu).
     #[arg(long, default_value_t = BackendChoice::Auto)]
     backend: BackendChoice,
 }

@@ -233,17 +233,12 @@ fn a_narrow_policy_plans_the_fragment_tiling_on_rocm() {
 
 /// Without a `Narrow` policy, or without a matrix unit for the operands, the scalar tiling plans: the policy is a
 /// permission and the device's units are the other half of it. Mutation: let `candidates` offer fragments to a
-/// contraction whose `StagedTerms::fragment` is `None`; the exact row goes red.
+/// contraction whose `TiledShape::narrowed` is `None`; the exact row goes red.
 #[test]
 fn an_exact_policy_or_a_device_without_units_plans_the_scalar_tiling() {
     for (name, target, policy) in [
         ("exact policy", rocm_wmma(), MatmulPrecision::Exact),
         ("no units", rocm_without_units(), MatmulPrecision::Narrow),
-        (
-            "no units, split",
-            rocm_without_units(),
-            MatmulPrecision::Split,
-        ),
     ] {
         let program = compiled(&dense_bf16(), &target, policy);
         let schedule = schedule_of(&program, is_dense);
@@ -252,14 +247,6 @@ fn an_exact_policy_or_a_device_without_units_plans_the_scalar_tiling() {
             "{name}: {schedule:?}"
         );
     }
-}
-
-/// A `Split` policy plans the same fragments: both products of a split operand run on the matrix unit.
-#[test]
-fn a_split_policy_plans_the_fragment_tiling_too() {
-    let program = compiled(&dense_bf16(), &rocm_wmma(), MatmulPrecision::Split);
-    let (dtype, _, _) = fragment(schedule_of(&program, is_dense));
-    assert_eq!(dtype, FragmentDtype::F16);
 }
 
 /// RADV has an opaque f16 unit, and a prefill projection does not narrow on it under the `narrow` policy: its staged

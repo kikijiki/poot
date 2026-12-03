@@ -15,16 +15,19 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
-use poot_graph_plan::{CompileLimits, CompileOptions};
+use poot_executor::Executor;
+use poot_graph_plan::{CompileLimits, CompileOptions, Target};
+use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
     AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, ModelHandle,
-    PreparedSetLimits, Serving, open_executor, program_retention,
+    PreparedSetLimits, Serving, WidthSplit, open_executor, open_split, program_retention,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::registry::Registry;
 use poot_quant::weights::WeightEntry;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
+use poot_target::{DeviceCaps, StepWidths};
 use tokenizers::Tokenizer;
 use tokenizers::models::wordlevel::WordLevel;
 use tokenizers::pre_tokenizers::whitespace::WhitespaceSplit;
@@ -189,6 +192,67 @@ fn tiny_fixture_greedy_decode_equals_wgpu_on_vulkan() {
     assert_eq!(
         on_vulkan, FIXTURE_GREEDY,
         "and the tokens recorded for the fixture"
+    );
+}
+
+/// The capabilities of the GPU at `rank` of `executor`, without the memory budget, which moves between two
+/// openings: what tells a raw Vulkan device from a wgpu one on the same GPU.
+fn caps_at(executor: &dyn Executor, rank: usize) -> DeviceCaps {
+    match executor.target_set().devices()[rank].1 {
+        Target::Gpu { caps, .. } => DeviceCaps {
+            memory_budget_bytes: None,
+            ..caps
+        },
+        other => panic!("a GPU target: {other:?}"),
+    }
+}
+
+/// POOT-1281: `open_split` opens the two named devices as ranks of one coordinator and places them as named: the
+/// placement's wide rank holds the wide device and its narrow rank the narrow one. Over raw Vulkan (wide) and wgpu
+/// (narrow) on one GPU, the prompt runs on the wide rank, which hands its row to the narrow one once, and the
+/// tokens are the recorded ones.
+///
+/// Mutation: place the narrow rank wide in the split opener (`wide: NARROW, narrow: WIDE`); the wide rank holds
+/// the wgpu device.
+#[test]
+fn open_split_places_the_named_devices_at_their_ranks() {
+    let Some(vulkan) = open_or_skip(DeviceBackend::Vulkan, open_executor(BackendChoice::Vulkan))
+    else {
+        return;
+    };
+    let Some(wgpu) = open_or_skip(DeviceBackend::Wgpu, open_executor(BackendChoice::Wgpu)) else {
+        return;
+    };
+    let (on_vulkan, on_wgpu) = (caps_at(&*vulkan, 0), caps_at(&*wgpu, 0));
+    assert_ne!(
+        on_vulkan, on_wgpu,
+        "the capabilities tell the runtimes apart"
+    );
+    drop((vulkan, wgpu));
+
+    let (group, placement) = open_split(&WidthSplit {
+        wide: BackendChoice::Vulkan,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Wgpu,
+        wide_from: NonZeroUsize::new(2).unwrap(),
+    })
+    .expect("both devices opened above");
+    let Placement::ByStepWidth { wide, narrow, .. } = placement else {
+        panic!("a width split: {placement:?}");
+    };
+    assert_eq!(caps_at(&*group, wide), on_vulkan, "the wide rank");
+    assert_eq!(caps_at(&*group, narrow), on_wgpu, "the narrow rank");
+
+    let handle = load(&fixture_checkpoint());
+    let mut driver = Driver::placed(handle, group, options(8, 64), placement)
+        .unwrap()
+        .serve(AdmittedKvLayout::Contiguous);
+    assert_eq!(greedy(&mut driver, &PROMPT, 24), FIXTURE_GREEDY);
+    assert_eq!(
+        driver.handoff_stats().runs,
+        1,
+        "the prompt ran on the wide rank and the decode steps on the narrow one"
     );
 }
 

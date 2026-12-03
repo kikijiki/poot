@@ -241,7 +241,7 @@ fn kn_f32_shape(
         k,
         layout: WeightLayout::Kn,
         rows: poot_kernelgen::TiledRows::Dense,
-        terms: kg::StagedTerms::of(precision, None, None),
+        narrowed: precision.fragment_dtype(),
         weight: kg::StagedWeight::Dense {
             bits: kg::DenseTiledWeight::KnF32.bits(),
         },
@@ -296,7 +296,7 @@ fn aie_multiply(precision: OperandPrecision, [a, b, out]: [DType; 3]) -> Option<
             a: bound(a)?,
             b: bound(b)?,
         }),
-        OperandPrecision::Narrow(FragmentDtype::F16) | OperandPrecision::Split(_) => None,
+        OperandPrecision::Narrow(FragmentDtype::F16) => None,
     }
 }
 
@@ -316,12 +316,12 @@ fn aie_matmul_dtypes(g: GraphTables<'_>, eqn: &Eqn) -> Option<[DType; 3]> {
 /// weigh (a long chain of very small matmuls is slower than exact, which is what `exact` is for), and `exact`
 /// never asks.
 ///
-/// An equation with no matrix-unit schedule at all (not a matmul, a split read, or dtypes the unit does not
-/// take) is not the unit's, and is not planned here: it stays exact, and its exact plan says what the target
-/// lacks for it. Of the unit's own refusals, only the two that say this cut does not fit the part
+/// An equation that is not a matmul is not the unit's, and is not planned here: it stays exact, and its exact plan
+/// says what the target lacks for it. Of the unit's own refusals, only the two that say this cut does not fit the part
 /// ([`Capability::AieSchedule`] and [`Capability::AieLimit`]) leave the matmul exact, and only where the scalar
 /// schedule reads its operands. A fit refusal with no scalar schedule to fall back on (a BF16 operand) is the
-/// matmul's refusal, and so is every other one, a link recipe built wrong among them.
+/// matmul's refusal, and so is every other one, a link recipe built wrong among them. A matmul the unit has no
+/// schedule for at all, BF16 by BF16 among them, is asked too and is refused with the unit's cause.
 ///
 /// # Errors
 ///
@@ -334,13 +334,6 @@ pub(super) fn aie_matrix_unit_runs(
     let Some(dtypes) = aie_matmul_dtypes(GraphTables::from(g), eqn) else {
         return Ok(false);
     };
-    let precision = eqn.op.operand_precision().unwrap_or_default();
-    if !matches!(
-        aie_multiply(precision, dtypes),
-        Some(kg::AieMultiply::Bf16Fragments { .. })
-    ) {
-        return Ok(false);
-    }
     match plan() {
         Ok(_) => Ok(true),
         Err(PlanError::Refused(refusal))
@@ -600,8 +593,8 @@ pub(super) fn register_tiled_launch(
             }));
         }
         pin
-    } else if shape.terms.fragment.is_some() {
-        // A narrowed or split read runs on a matrix unit or not at all (POOT-1476): the op is narrowed because its
+    } else if shape.narrowed.is_some() {
+        // A narrowed read runs on a matrix unit or not at all (POOT-1476): the op is narrowed because its
         // fragment tiling won the selection (`RegisterTiling::select`, POOT-1505), and a scalar tiling would round for
         // no speed. A refusal, never a silent exact plan.
         kg::RegisterTiling::tiling_of(shape, caps, site.feasibility())
@@ -662,7 +655,7 @@ pub(super) fn register_tiled_launch(
     Ok((tiling, dispatches))
 }
 
-/// The refusal of a narrowed or split read at a schedule that has no matrix unit (a serial or scalar body, a GEMV
+/// The refusal of a narrowed read at a schedule that has no matrix unit (a serial or scalar body, a GEMV
 /// with no matrix-unit alternative): it would round for no speed (POOT-1476).
 pub(super) fn refuse_unless_exact(
     site: Site<'_>,

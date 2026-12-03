@@ -167,7 +167,9 @@ fn open(choice: BackendChoice) -> Option<Box<dyn poot_executor::Executor>> {
         BackendChoice::Rocm => DeviceBackend::Rocm,
         BackendChoice::Ptx => DeviceBackend::Ptx,
         BackendChoice::Vulkan => DeviceBackend::Vulkan,
-        BackendChoice::Auto => unreachable!("rows name their backend"),
+        BackendChoice::Vpu | BackendChoice::Xdna | BackendChoice::Auto => {
+            unreachable!("rows name a GPU backend")
+        }
     };
     poot_runtime_common::device_skip::open_or_skip(backend, open_executor(choice))
 }

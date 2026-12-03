@@ -19,18 +19,14 @@ pub fn round_to_fragment(dtype: FragmentDtype, x: f32) -> f32 {
     }
 }
 
-/// The terms one operand enters the products as under `precision`, each a full-extent f32 vector: one term for an
-/// exact or narrowed operand, two (`hi`, `lo`) for a split f32 operand. An operand already stored in the
-/// fragment dtype is exact in it and enters once, whatever the precision. `precision` must not be
-/// [`OperandPrecision::Exact`]; an exact operand is read as stored, with no copy.
-///
-/// `lo` is `rne(x - hi)` for a finite `hi` and `0` for an infinite or NaN one, so an overflowing operand stays one
-/// infinity and is not turned into the NaN of `inf - inf`.
-pub(crate) fn operand_terms(
+/// One operand as it enters the products under `precision`, a full-extent f32 vector: every element rounded to the
+/// fragment dtype. An operand already stored in the fragment dtype is exact in it and enters as it is, whatever the
+/// precision. `precision` must not be [`OperandPrecision::Exact`]; an exact operand is read as stored, with no copy.
+pub(crate) fn narrowed_operand(
     values: &[f32],
     stored: DType,
     precision: OperandPrecision,
-) -> Vec<Vec<f32>> {
+) -> Vec<f32> {
     let Some(dtype) = precision.fragment_dtype() else {
         unreachable!("an exact operand is read as stored");
     };
@@ -39,27 +35,10 @@ pub(crate) fn operand_terms(
         FragmentDtype::F16 => DType::F16,
     };
     if stored == fragment {
-        return vec![values.to_vec()];
+        return values.to_vec();
     }
-    let hi: Vec<f32> = values
+    values
         .iter()
         .map(|&x| round_to_fragment(dtype, x))
-        .collect();
-    match precision {
-        OperandPrecision::Split(_) => {
-            let lo = values
-                .iter()
-                .zip(&hi)
-                .map(|(&x, &h)| {
-                    if h.is_finite() {
-                        round_to_fragment(dtype, x - h)
-                    } else {
-                        0.0
-                    }
-                })
-                .collect();
-            vec![hi, lo]
-        }
-        _ => vec![hi],
-    }
+        .collect()
 }

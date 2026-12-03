@@ -73,10 +73,12 @@ A model that ships a chat template answers the prompt as a user turn of it and p
 
 ## Backends
 
-`poot-serve` and the `poot` commands take `--backend wgpu|rocm|ptx|vulkan|auto`; the benchmark runner takes `--backend ptx|rocm|wgpu` (raw Vulkan is not benchmarked). Every backend is in every build, and a backend whose device is absent is refused when it opens. Library code selects a backend by wiring its executor crate (`poot-wgpu-device`, `poot-rocm-device`, `poot-ptx-device` or `poot-vulkan-device`). See [Develop: Backends](./index.md#backends) and [Picking a backend](../serve/choosing-a-backend.md).
+`poot-serve` and the `poot` commands take `--backend wgpu|rocm|ptx|vulkan|vpu|xdna|auto`; the benchmark runner takes `--backend ptx|rocm|wgpu` (raw Vulkan is not benchmarked). Every GPU backend is in every build, the NPUs (`vpu`, `xdna`) only in builds with those features, and a backend whose device is absent is refused when it opens. Library code selects a backend by wiring its executor crate (`poot-wgpu-device`, `poot-rocm-device`, `poot-ptx-device` or `poot-vulkan-device`). See [Develop: Backends](./index.md#backends) and [Picking a backend](../serve/choosing-a-backend.md).
 
 :::note
-The AMD XDNA2 and Intel NPUs are library devices, not serving backends.
+The AMD XDNA2 and Intel NPUs are experimental: `--backend xdna` or `vpu` opens one in a build with that feature, and no
+server or command runs a model on either yet. `poot-serve` can also split a model by step width over two devices (`--wide-device`); see
+[the width split](../architecture/npu.mdx#width-split).
 :::
 
 ## What runs where

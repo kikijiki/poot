@@ -43,7 +43,20 @@ pub(crate) struct DeviceProperties {
     pub device_type: u32,
     pub vendor_id: u32,
     pub device_id: u32,
-    tail: [u8; 340],
+    pub flags: u32,
+    /// The Linux NPU driver states the hardware revision here.
+    pub subdevice_id: u32,
+    pub core_clock_rate: u32,
+    pub max_mem_alloc_size: u64,
+    pub max_hardware_contexts: u32,
+    pub max_command_queue_priority: u32,
+    pub num_threads_per_eu: u32,
+    pub physical_eu_simd_width: u32,
+    pub num_eus_per_subslice: u32,
+    pub num_subslices_per_slice: u32,
+    /// The Linux NPU driver states the number of compute tiles here.
+    pub num_slices: u32,
+    tail: [u8; 292],
 }
 
 impl DeviceProperties {
@@ -54,7 +67,18 @@ impl DeviceProperties {
             device_type: 0,
             vendor_id: 0,
             device_id: 0,
-            tail: [0; 340],
+            flags: 0,
+            subdevice_id: 0,
+            core_clock_rate: 0,
+            max_mem_alloc_size: 0,
+            max_hardware_contexts: 0,
+            max_command_queue_priority: 0,
+            num_threads_per_eu: 0,
+            physical_eu_simd_width: 0,
+            num_eus_per_subslice: 0,
+            num_subslices_per_slice: 0,
+            num_slices: 0,
+            tail: [0; 292],
         }
     }
 }
@@ -435,6 +459,8 @@ mod tests {
     fn descriptor_layouts_match_ze_api_h() {
         assert_eq!(size_of::<DeviceProperties>(), 368);
         assert_eq!(std::mem::offset_of!(DeviceProperties, vendor_id), 20);
+        assert_eq!(std::mem::offset_of!(DeviceProperties, subdevice_id), 32);
+        assert_eq!(std::mem::offset_of!(DeviceProperties, num_slices), 72);
         assert_eq!(size_of::<QueueGroupProperties>(), 40);
         assert_eq!(size_of::<ContextDesc>(), 24);
         assert_eq!(size_of::<CommandQueueDesc>(), 40);

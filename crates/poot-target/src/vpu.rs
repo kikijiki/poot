@@ -98,6 +98,10 @@ impl VendorCompilerId {
 /// still saturate, and the result then lands anywhere (`(40000 + 40000) - 40000` returns 25504), so it is not
 /// detected (POOT-1703). Divide by a zero or very small divisor returns a wrong finite value, which no range
 /// check refuses (POOT-1704).
+///
+/// One interior value is held to the range all the same: the logits a greedy sampling pick reads never cross the
+/// boundary once the pick runs in the region, so the pick enforces the strict edge of results itself and takes a
+/// magnitude of `max_magnitude` or more, or a NaN, as not finite (POOT-1710).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NarrowingContract {
     /// The bound in parts per million of the reference result's largest magnitude. No production code reads the

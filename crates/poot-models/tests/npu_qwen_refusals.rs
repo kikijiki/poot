@@ -7,8 +7,10 @@
 //! `poot-npu`'s `vpu_qwen` rows. The caps are SYNTHETIC (an NPU4 with a made-up compiler version): the table
 //! depends on the target's arithmetic width, not on a measurement.
 
+use poot_blocks::sampling::{Adjust, SampleSpec, sample_head};
+use poot_graph_ir::op::SampleRule;
 use poot_graph_plan::staged::StagedCompileError;
-use poot_graph_plan::{CompileError, NpuTarget, PlanError, Target};
+use poot_graph_plan::{Capability, CompileError, NpuTarget, PlanError, Target};
 use poot_models::model::{KvDtype, StepShape, StepSpec};
 use poot_models::registry::{RawConfig, Registry};
 use poot_models::test_support::dense::{Dense, Family};
@@ -354,6 +356,112 @@ fn a_step_of_a_width_the_operator_did_not_configure_is_a_typed_refusal() {
             "{widths:?}: {error:?}"
         );
     }
+}
+
+/// Qwen2.5-0.5B's wide step with the suffix of `spec` a driver appends, over a history pool of one row where
+/// the suffix adjusts the logits.
+fn wide_step_with_head(spec: SampleSpec) -> poot_graph_ir::Graph {
+    use poot_graph_ir::builder::Resumed;
+    let Resumed { builder, outputs } = poot_graph_ir::Builder::resume(
+        wide_step_graph(WIDE),
+        poot_graph_ir::TraceLimits::for_tests(),
+    )
+    .unwrap();
+    let pool = (spec.adjust != Adjust::None).then_some(NonZeroUsize::MIN);
+    let head = sample_head(&builder, outputs.result, spec, pool).unwrap();
+    let mut outputs = poot_graph_ir::Outputs {
+        result: head.out,
+        ..outputs
+    };
+    if let Some(history) = head.history {
+        outputs = outputs.with_state(&[history]);
+    }
+    builder.finish(outputs).unwrap()
+}
+
+/// The typed refusal the planner raises for Qwen2.5-0.5B's wide step with the suffix of `spec`.
+fn head_refusal(spec: SampleSpec) -> poot_graph_plan::Refusal {
+    let error = compile_staged_for(wide_step_with_head(spec), wide_target(&[WIDE]))
+        .err()
+        .unwrap_or_else(|| panic!("{spec:?}: the head planned"));
+    let StagedCompileError::Compile(CompileError::Plan(plan)) = &error else {
+        panic!("{spec:?}: {error:?}")
+    };
+    let PlanError::Refused(refusal) = &**plan else {
+        panic!("{spec:?}: {error:?}")
+    };
+    (**refusal).clone()
+}
+
+/// POOT-1710: Qwen2.5-0.5B's wide step with the greedy suffix plans on the Intel NPU as one graph region, the
+/// pick included.
+///
+/// Mutation: delete the greedy `SampleToken` arm of `opset_op`; the pick is refused for want of an opset op.
+#[test]
+fn the_wide_step_with_the_greedy_head_plans_on_the_npu() {
+    let greedy = wide_step_with_head(SampleSpec::draw(SampleRule::Greedy));
+    let staged = compile_staged_for(greedy, wide_target(&[WIDE]))
+        .expect("the wide step with its pick plans");
+    let stages: Vec<_> = staged.stages().collect();
+    assert_eq!(stages.len(), 1, "one program");
+    let program = stages[0].2;
+    assert_eq!(program.regions().len(), 1, "one whole-graph region");
+    let picks = program
+        .graph()
+        .eqns()
+        .iter()
+        .filter(|eqn| matches!(eqn.op, poot_graph_ir::OpKind::SampleToken { .. }))
+        .count();
+    assert_eq!(picks, 1);
+}
+
+/// A drawing head the Intel NPU does not lower is a typed refusal naming the first op without an opset op, not an
+/// invalid graph.
+///
+/// Mutation: in `narrow_to_device_precision` leave the narrowed operands of an equation with no opset op as they
+/// are (widen back for picks only); the graph is invalid and the refusal becomes a graph edit error.
+#[test]
+fn a_wide_step_with_a_drawing_head_is_a_typed_refusal_of_the_draw() {
+    let refusal = head_refusal(SampleSpec::draw(SampleRule::Gumbel));
+    assert!(
+        matches!(refusal.op, poot_graph_ir::OpKind::RandomUniform { .. })
+            && refusal.missing == Capability::VpuOpset,
+        "{refusal:?}"
+    );
+}
+
+/// A greedy head that does more than pick is a typed refusal too. The penalties and the logit bias, and guided
+/// decoding on top of them, lower op by op until the head counts the token it picked: that `I32` is converted
+/// back to a float, and no range declares it inside FP16's exact integers. Logprobs stop at the `log` the opset
+/// table has no arm for.
+///
+/// Mutation: in `lower_eqn` take every integer-to-float `Cast` as exact; the adjusted and guided heads are not
+/// refused at the cast. Mutation: in `opset_op` give `log` the `exp` arm; the logprobs head is not refused at
+/// `log`.
+#[test]
+fn a_wide_step_with_penalties_bias_guidance_or_logprobs_is_a_typed_refusal() {
+    let greedy = SampleSpec::draw(SampleRule::Greedy);
+    for spec in [greedy.adjusted(), greedy.guided()] {
+        let refusal = head_refusal(spec);
+        assert!(
+            matches!(refusal.op, poot_graph_ir::OpKind::Cast { to: DType::F16 })
+                && refusal.missing
+                    == Capability::IntegerToFloat {
+                        to: DType::F16,
+                        exact_limit: 2048
+                    },
+            "{spec:?}: {refusal:?}"
+        );
+    }
+    let logprobs = greedy.with_logprobs(2);
+    let refusal = head_refusal(logprobs);
+    assert!(
+        matches!(
+            refusal.op,
+            poot_graph_ir::OpKind::Unary(poot_graph_ir::ElementwiseUnOp::Log)
+        ) && refusal.missing == Capability::VpuOpset,
+        "{refusal:?}"
+    );
 }
 
 /// `graph` compiled for `target` through the production entry, over one device.

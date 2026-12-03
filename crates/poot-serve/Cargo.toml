@@ -67,6 +67,11 @@ poot-weights = { workspace = true, features = ["test-support"] }
 poot-tensor.workspace = true
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 
+[features]
+# The NPUs `--backend` and `--wide-device` name, as `poot-llm` builds them.
+vpu = ["poot-llm/vpu"]
+xdna = ["poot-llm/xdna"]
+
 # A binary users run: its references are uses (scripts/dead-pub).
 [package.metadata.dead-pub]
 product-bins = ["poot-serve"]

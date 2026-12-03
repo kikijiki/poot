@@ -16,7 +16,6 @@ use super::composites::{data, evaluate, graph_over, one_equation};
 
 const BF16: OperandPrecision = OperandPrecision::Narrow(FragmentDtype::Bf16);
 const F16: OperandPrecision = OperandPrecision::Narrow(FragmentDtype::F16);
-const SPLIT_BF16: OperandPrecision = OperandPrecision::Split(FragmentDtype::Bf16);
 
 /// `[1, k] x [k, 1]` under `precision`: the dot product of `a` and `b`.
 fn dot(a: &HostTensor, b: &HostTensor, precision: OperandPrecision) -> f32 {
@@ -80,60 +79,6 @@ fn an_operand_beyond_the_f16_range_becomes_infinity_not_a_clamp() {
     );
 }
 
-/// `Split` enters an f32 operand as `hi + lo`, which recovers the f32 value to second order: against an f64
-/// product its error is orders of magnitude below `Narrow`'s, and below the 6.4e-6 componentwise bound the
-/// design records (about 0.42 u^2 of the dtype). Mutation: drop the `lo` term in `operand_terms`; the split dot
-/// equals the narrow one and this row goes red.
-#[test]
-fn split_recovers_the_f32_product_far_better_than_narrow() {
-    let k = 257;
-    let a = row(data(&[1, k], 1, 1.0).as_f32().unwrap());
-    let b = column(data(&[k, 1], 2, 1.0).as_f32().unwrap());
-    let (av, bv) = (a.as_f32().unwrap(), b.as_f32().unwrap());
-    let reference: f64 = av
-        .iter()
-        .zip(bv)
-        .map(|(&x, &y)| f64::from(x) * f64::from(y))
-        .sum();
-    let magnitude: f64 = av
-        .iter()
-        .zip(bv)
-        .map(|(&x, &y)| f64::from(x * y).abs())
-        .sum();
-    let error = |precision| (f64::from(dot(&a, &b, precision)) - reference).abs() / magnitude;
-    let (narrow, split) = (error(BF16), error(SPLIT_BF16));
-    assert!(split < 6.4e-6, "split error {split:e}");
-    assert!(
-        narrow > 1e-4,
-        "narrow error {narrow:e} must be visible at this fixture"
-    );
-    assert!(
-        narrow > 20.0 * split,
-        "narrow {narrow:e} vs split {split:e}"
-    );
-}
-
-/// An operand already stored in the fragment dtype is exact in it and enters once: two bf16 tensors read
-/// under `Narrow(bf16)` and `Split(bf16)` give the bits of the exact product.
-#[test]
-fn an_operand_stored_in_the_fragment_dtype_enters_once() {
-    let words = |values: &[f32]| -> Vec<u16> {
-        values.iter().map(|v| (v.to_bits() >> 16) as u16).collect()
-    };
-    let (av, bv) = (
-        data(&[1, 9], 5, 1.0).as_f32().unwrap().to_vec(),
-        data(&[9, 1], 6, 1.0).as_f32().unwrap().to_vec(),
-    );
-    let (a, b) = (
-        HostTensor::bf16(vec![1, 9], words(&av)),
-        HostTensor::bf16(vec![9, 1], words(&bv)),
-    );
-    let exact = dot(&a, &b, OperandPrecision::Exact).to_bits();
-    for precision in [BF16, SPLIT_BF16] {
-        assert_eq!(dot(&a, &b, precision).to_bits(), exact, "{precision}");
-    }
-}
-
 /// `IndexedMatMul` reads its activation and expert stack as declared: each row's output equals the narrow
 /// `MatMul` of that row against its own expert.
 #[test]
@@ -150,7 +95,7 @@ fn indexed_matmul_reads_its_operands_as_declared() {
     };
     let xs = x.as_f32().unwrap();
     let ws = w.as_f32().unwrap();
-    for precision in [OperandPrecision::Exact, BF16, F16, SPLIT_BF16] {
+    for precision in [OperandPrecision::Exact, BF16, F16] {
         let got = evaluate(&eval_indexed(precision)).unwrap();
         let got = got.as_f32().unwrap();
         for (row, &id) in ids.as_i32().unwrap().iter().enumerate() {
@@ -182,7 +127,7 @@ fn row_of(values: &[f32]) -> HostTensor {
 fn a_dense_contraction_reads_its_operands_as_declared() {
     let (m, k, n) = (3usize, 8usize, 4usize);
     let (x, w) = (data(&[m, k], 11, 1.0), data(&[n, k], 12, 1.0));
-    for precision in [OperandPrecision::Exact, BF16, F16, SPLIT_BF16] {
+    for precision in [OperandPrecision::Exact, BF16, F16] {
         let composite = evaluate(&one_equation(
             OpKind::dense_contraction(DType::F32).with_operand_precision(precision),
             &[x.clone(), w.clone()],
@@ -263,7 +208,7 @@ fn a_grouped_dense_contraction_reads_its_operands_as_declared() {
         )
     };
     let w = bf16_words(&w);
-    for precision in [BF16, F16, SPLIT_BF16] {
+    for precision in [BF16, F16] {
         let composite = evaluate(&one_equation(
             OpKind::grouped_dense_contraction(DType::BF16, groups)
                 .with_operand_precision(precision),
@@ -303,7 +248,7 @@ fn a_contraction_epilogue_reads_its_head_operands_as_declared() {
         output: LocalId::new(2),
         pack: Vec::new(),
     };
-    for precision in [OperandPrecision::Exact, BF16, SPLIT_BF16] {
+    for precision in [OperandPrecision::Exact, BF16] {
         let epilogue = evaluate(&one_equation(
             OpKind::ContractionEpilogue {
                 head: ContractionHead::MatMul { precision },

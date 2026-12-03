@@ -73,7 +73,7 @@ fn checkpoint_orientation_projection_matches_the_oracle_on_vulkan() {
 
 /// POOT-1430: the checkpoint-orientation projections (f32, f16 and bf16 weights, at `M = 1`, `4` and `33`) and every
 /// packed linear and indexed packed expert contraction, compiled
-/// for vulkan under the `Narrow` and the `Split` policy, match the CPU oracle of the declared semantics: the
+/// for vulkan under the `Narrow` policy, match the CPU oracle of the declared semantics: the
 /// register-tiled and decode GEMV bodies read their operands as the pass declared. Mutation: in `tiled_body` stage
 /// the activation unrounded; every `Narrow` row goes red.
 #[test]
@@ -89,18 +89,14 @@ fn narrowed_projections_match_the_declared_oracle_on_vulkan() {
     fixtures.extend(poot_executor_parity::packed::packed_linear_fixtures());
     // The packed expert fixtures are decode-sized indexed contractions (per-row ids, the Gemv rows): no matrix-unit
     // schedule exists for them, so a declared narrowing is refused; their exact numerics have their own row.
-    for policy in [
-        poot_graph_ir::MatmulPrecision::Narrow,
-        poot_graph_ir::MatmulPrecision::Split,
-    ] {
-        poot_executor_parity::precision::run_parity_declared(
-            exec.as_mut(),
-            t,
-            &fixtures,
-            poot_executor_parity::Policy::declared(policy),
-        )
-        .unwrap_or_else(|e| panic!("{policy:?}: {e}"));
-    }
+    let policy = poot_graph_ir::MatmulPrecision::Narrow;
+    poot_executor_parity::precision::run_parity_declared(
+        exec.as_mut(),
+        t,
+        &fixtures,
+        poot_executor_parity::Policy::declared(policy),
+    )
+    .unwrap_or_else(|e| panic!("{policy:?}: {e}"));
 }
 
 /// POOT-1535: a narrowed contraction rounds its BF16 checkpoint weight in staging, on vulkan. A BF16 projection whose
@@ -130,8 +126,7 @@ fn a_narrowed_bf16_weight_matches_the_declared_oracle_on_vulkan() {
 
 /// POOT-1430 and POOT-1476: an attention that declares `Narrow` over an f16 KV cache as a 160-row causal prefill
 /// matches the CPU oracle on vulkan: Q, K, V and the probabilities are read as declared by the fragment schedule the
-/// planner picks. A `Split` attention has no matrix-unit schedule (the tiled attention stages one tile per operand) and
-/// is refused by name. Mutation: in `operand_terms` return the value unrounded; the narrow rows go red.
+/// planner picks. Mutation: in `narrowed` return the value unrounded; the narrow rows go red.
 #[test]
 fn declared_attention_precision_matches_the_oracle_on_vulkan() {
     let Some(device) = open_or_skip(DeviceBackend::Vulkan, VulkanDevice::new()) else {
@@ -166,17 +161,6 @@ fn declared_attention_precision_matches_the_oracle_on_vulkan() {
         poot_graph_ir::MatmulPrecision::Exact,
     )
     .unwrap_or_else(|e| panic!("{precision}: {e}"));
-    let error = poot_executor_parity::precision::planned_fragment_attention(
-        exec.as_ref(),
-        t,
-        poot_graph_ir::OperandPrecision::Split(poot_graph_ir::FragmentDtype::F16),
-    )
-    .expect_err("a split attention was planned on a matrix unit");
-    assert_eq!(
-        error.refused_capability(),
-        Some(&poot_graph_plan::Capability::NoMatrixUnitSchedule),
-        "{error}"
-    );
 }
 
 /// Card 736: the ALiBi attention BLOOM and MPT trace (`alibi_mask_from_pos` over a

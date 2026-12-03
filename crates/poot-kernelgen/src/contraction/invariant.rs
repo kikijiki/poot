@@ -17,7 +17,7 @@
 //!
 //! A violation is a failing row that names the shape, the device and the schedule.
 
-use poot_graph_ir::{FragmentDtype, OperandPrecision};
+use poot_graph_ir::FragmentDtype;
 use poot_quant::format::WeightFormat;
 use poot_quant::test_support::formats::packed_block_formats;
 use poot_target::{Backend, DeviceCaps};
@@ -28,7 +28,6 @@ use super::{
     TiledShape, probe_body,
 };
 use crate::helpers::WeightLayout;
-use crate::precision::StagedTerms;
 
 /// A device the invariant is checked on: the planner's caps for one backend.
 struct Device {
@@ -108,7 +107,7 @@ fn dense(rows: usize, k: usize, n: usize, weight_bits: u32) -> TiledShape {
         k,
         layout: WeightLayout::Nk,
         rows: TiledRows::Dense,
-        terms: StagedTerms::ONE,
+        narrowed: None,
         weight: StagedWeight::Dense { bits: weight_bits },
         activation_bits: 32,
     }
@@ -292,7 +291,7 @@ fn selection(
 ) -> Option<(TiledShape, Selection)> {
     let dtype = fragment_dtype(caps)?;
     let narrowed = TiledShape {
-        terms: StagedTerms::of(OperandPrecision::Narrow(dtype), None, None),
+        narrowed: Some(dtype),
         ..case.shape
     };
     let chosen = RegisterTiling::select(narrowed, case.gemv, caps, feasibility)?;
@@ -305,7 +304,7 @@ fn violation(case: &Case, caps: &DeviceCaps, feasibility: Feasibility<'_>) -> Op
     let (narrowed, chosen) = selection(case, caps, feasibility)?;
 
     let exact = TiledShape {
-        terms: StagedTerms::ONE,
+        narrowed: None,
         ..narrowed
     };
     let gemv = case.gemv.map(|gemv| ContractionCost::gemv(gemv, caps));

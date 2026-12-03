@@ -10,6 +10,7 @@ use poot_graph_plan::{Refusal, staged::StagedCompileError};
 use poot_models::io::{InputError, InputId};
 use poot_models::model::{ModelError, StepShape, TraceError};
 use poot_models::registry::RegistryError;
+use poot_target::StepWidths;
 
 use crate::core::sampler::SamplerFault;
 use crate::driver::ProgramRole;
@@ -316,6 +317,49 @@ pub enum EncodeError {
 /// A [`DriverOptions`](crate::driver::DriverOptions) value the model cannot honor.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum InvalidOptions {
+    /// The device is not part of this build: its backend is compiled only with the feature.
+    #[error("backend {backend} is not in this build: build with the `{feature}` feature")]
+    BackendNotBuilt {
+        /// The backend's name, as `--backend` spells it.
+        backend: &'static str,
+        /// The cargo feature that builds it.
+        feature: &'static str,
+    },
+    /// A width split names its wide device: `auto` picks by presence and never picks an NPU.
+    #[error("a width split names its wide device; auto is not one")]
+    WideDeviceUnnamed,
+    /// Both devices of a width split have memory of their own, and nothing shows them to be two GPUs.
+    #[error(
+        "the wide device ({wide}) and the narrow device ({narrow}) each have memory of their own, and nothing shows \
+         they are two GPUs: one GPU opened as both would be admitted against all its free memory twice. A width \
+         split takes at most one such device."
+    )]
+    SplitOverTwoOwnMemories {
+        /// The wide device's backend, as `--backend` spells it.
+        wide: &'static str,
+        /// The narrow device's backend, as `--backend` spells it.
+        narrow: &'static str,
+    },
+    /// Step widths were configured for a device that takes no configured set.
+    #[error("backend {backend} takes no configured step widths")]
+    StepWidthsNotConfigurable {
+        /// The backend's name, as `--backend` spells it.
+        backend: &'static str,
+    },
+    /// A blob cache was configured for a device that keeps no compiled blobs there.
+    #[error(
+        "backend {backend} takes no blob cache: only the Intel NPU's compiled graphs are kept in one"
+    )]
+    BlobCacheNotConfigurable {
+        /// The backend's name, as `--backend` spells it.
+        backend: &'static str,
+    },
+    /// A width split's wide Intel NPU was given no blob cache.
+    #[error(
+        "a width split over an Intel NPU needs a directory for its compiled graphs (a blob cache): without one \
+         every start pays the NPU's vendor compiles again"
+    )]
+    WideBlobCacheMissing,
     /// A chain of 256 or more steps: a step of a chain is numbered in a byte.
     #[error("a chained dispatch is at most 255 steps")]
     ChainTooLong,
@@ -402,29 +446,26 @@ pub enum InvalidOptions {
         "a width split from one token pads every decode step to a declared width, which this model's state or KV layout does not take"
     )]
     WideFromOneNeedsPadding,
-    /// A wide device that declares widths counts rows times tokens, so a row bucket above one is a width of
-    /// its own; the driver feeds it the one-row entries only.
-    #[error("a wide device that declares step widths serves one row; the shapes name {rows} rows")]
-    WideDeviceOneRow {
-        /// The row count that was named.
-        rows: usize,
-    },
-    /// The capacity planner plans no width split: its recording devices state no capacity for the host
-    /// memory the split's staging and shared homes live in.
-    #[error(
-        "the capacity planner does not plan a width split: its devices state no host memory capacity"
-    )]
-    SplitNotPlanned,
     /// The wide device compiles a step of no width the driver can feed it: its target declares none (or
-    /// none at least `wide_from` tokens, within the trace limit and a multiple of the model's granule).
+    /// none at least `wide_from` tokens, at most the prefill chunk and the trace limit, in a multiple of the
+    /// model's granule).
     #[error(
-        "the wide device compiles no step of at least {wide_from} tokens within the trace limit of {max_tokens}"
+        "the wide device declares the step widths {declared:?}, and the split can feed it none of them: it needs a \
+         width of at least {wide_from} tokens, at most the prefill chunk of {chunk} and the trace limit of \
+         {max_tokens}, and a multiple of {granule}. An Intel NPU declares the widths it is opened with; the AMD \
+         XDNA2 NPU declares none."
     )]
     NoStepWidth {
+        /// The widths the wide device declares.
+        declared: StepWidths,
         /// The smallest step the wide device is sent.
         wide_from: usize,
+        /// The prefill chunk of the driver's options.
+        chunk: usize,
         /// The most new tokens one traced step may carry.
         max_tokens: usize,
+        /// The model's prefill granule.
+        granule: usize,
     },
     /// A driver admits one KV layout, and one pool size: state avals pin one cache per driver.
     #[error("the driver already admitted a different KV layout or pool size")]

@@ -46,7 +46,8 @@ Each lane needs its device. A lane fails before any test runs when the device is
 | `just test-device-ptx` | PTX (NVIDIA GPU) |
 | `just test-device-kernels` | The kernel suites that `just test` does not run, on wgpu |
 | `just test-device-npu` | The AMD XDNA2 NPU |
-| `just test-device-vpu` | The Intel NPU, through the driver's own interface |
+| `just test-device-vpu` | The Intel NPU, through the driver's own interface, and its split with the Arc iGPU |
+| `just test-vpu-ttft` | A measurement, not a check: that split's time to first token, on a first and a second start, in release |
 | `just test-device-l0` | The Intel NPU, through Level Zero graph compilation |
 | `just test-device-ptx-2gpu` | Two NVIDIA GPUs: pipeline and tensor-parallel decode, and the server over both placements |
 | `just test-device-ptx-4gpu` | Four NVIDIA GPUs: a tensor-parallel decode of world size four |

@@ -220,6 +220,11 @@ pub(crate) struct DeviceBytes {
 pub(crate) struct BudgetReport {
     /// Each device's own figures, in rank order: a budget is per device.
     pub(crate) devices: Vec<DeviceBytes>,
+    /// What the devices may take together once prepared ([`Budget::together`]): the host's memory counted once,
+    /// however many devices allocate from it.
+    pub(crate) together_bytes: Option<u64>,
+    /// The host staging the fitted plan holds between two devices that share no runtime; zero otherwise.
+    pub(crate) planned_host_staging_bytes: u64,
     /// Bytes of the weight store every planned candidate read together: zero, because planning sizes
     /// weights and the one real read is the prepared driver's own (POOT-1066).
     pub(crate) planning_weight_bytes_read: u64,
@@ -228,20 +233,11 @@ pub(crate) struct BudgetReport {
     pub(crate) planning_kernels_resolved: u64,
 }
 
-impl BudgetReport {
-    /// The budget the devices have together once prepared: the sum of what each reports.
-    pub(crate) fn available_bytes(&self) -> Option<u64> {
-        self.devices
-            .iter()
-            .map(|device| device.available_bytes)
-            .try_fold(0u64, |total, bytes| Some(total.saturating_add(bytes?)))
-    }
-}
-
 /// The plan the server runs: computed once, read by the gauges and `/health`.
 #[derive(Debug)]
 pub(crate) struct EnginePlan {
-    pub(crate) backend: TargetId,
+    /// Each device's resolved target, in rank order.
+    pub(crate) backends: Vec<TargetId>,
     /// The devices the model runs on, in rank order.
     pub(crate) devices: Vec<DeviceId>,
     /// How the model is placed over them.
@@ -262,9 +258,17 @@ impl EnginePlan {
         self.workload.rows().get()
     }
 
-    /// The label the gauges and `/health` report for the resolved backend.
+    /// The label the gauges and `/health` report for the resolved backends: one name for devices of one
+    /// kind, and each distinct name joined by `+` for two.
     pub(crate) fn backend_label(&self) -> String {
-        backend_label(self.backend)
+        let mut labels: Vec<String> = Vec::new();
+        for &target in &self.backends {
+            let label = backend_label(target);
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
+        }
+        labels.join("+")
     }
 }
 
@@ -444,9 +448,17 @@ impl EngineHealth {
 /// Why the server cannot start. Every variant exits non-zero before the listener binds.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StartupError {
-    #[error("open the {choice:?} device: {source}")]
+    #[error("open the {choice} device: {source}")]
     Device {
         choice: BackendChoice,
+        #[source]
+        source: DriverError,
+    },
+    /// A width split did not open: one of its two devices, which the source names, or the options themselves.
+    #[error("open the width split (--wide-device {wide}, --backend {narrow}): {source}")]
+    Split {
+        wide: BackendChoice,
+        narrow: BackendChoice,
         #[source]
         source: DriverError,
     },
@@ -456,7 +468,7 @@ pub(crate) enum StartupError {
     Unsupported { refusal: Box<Refusal> },
     /// No candidate of the declared shape domain fits the device memory.
     #[error("the workload does not fit the device memory: {0}")]
-    Capacity(#[source] FitError<Candidate, CandidatePlanError>),
+    Capacity(#[source] FitError<Candidate>),
     /// The prepared engine holds more than its plan, or more than the budget observed now.
     #[error("the prepared engine is not admitted: {0}")]
     Admission(#[source] CapacityRefusal),
@@ -623,6 +635,12 @@ pub(crate) enum Opened {
     Pipeline(Box<dyn DeviceGroup>),
     /// Several devices under one coordinator, run as a tensor-parallel group.
     Tensor(Box<dyn DeviceGroup>),
+    /// Two devices under one coordinator, run as the width split the opener placed over them
+    /// ([`poot_llm::driver::open_split`]).
+    Split {
+        group: Box<dyn DeviceGroup>,
+        placement: Placement,
+    },
 }
 
 /// An opened executor with the placement it runs, resolved: the one thing the driver is built from.
@@ -657,6 +675,7 @@ fn place(
 ) -> Result<(Placement, Launch), StartupError> {
     match opened {
         Opened::One(executor) => Ok((Placement::Single, Launch::One(executor))),
+        Opened::Split { group, placement } => Ok((placement, Launch::Group(group))),
         Opened::Tensor(group) => Ok((
             Placement::Tensor {
                 rule: ShardRule::Megatron,
@@ -708,24 +727,40 @@ impl EnginePlan {
         let max_seq = NonZeroUsize::new(args.max_seq.get().min(config.max_positions))
             .expect("a model has positions");
         let workload = Workload::of(handle.schema(), args.rows, max_seq);
-        let opened = open(args).map_err(|source| StartupError::Device {
-            choice: args.backend,
-            source,
+        let opened = open(args).map_err(|source| match &args.placement {
+            PlacementSpec::Split(split) => StartupError::Split {
+                wide: split.wide,
+                narrow: split.narrow,
+                source,
+            },
+            PlacementSpec::Single
+            | PlacementSpec::Pipeline { .. }
+            | PlacementSpec::Tensor { .. } => StartupError::Device {
+                choice: args.backend,
+                source,
+            },
         })?;
         let opened_executor: &dyn Executor = match &opened {
             Opened::One(executor) => &**executor,
-            Opened::Pipeline(group) | Opened::Tensor(group) => &**group,
+            Opened::Pipeline(group) | Opened::Tensor(group) | Opened::Split { group, .. } => {
+                &**group
+            }
         };
         let device = opened_executor.device_identity();
         let discovered = observe(&Observation::of(opened_executor));
         let (placement, launch) = place(opened, handle, &discovered)?;
         let targets = launch.executor().target_set();
         let devices: Vec<DeviceId> = targets.devices().iter().map(|&(id, _)| id).collect();
-        let backend = targets.devices()[0].1.id();
+        let backends = targets
+            .devices()
+            .iter()
+            .map(|(_, target)| target.id())
+            .collect();
         let Fitted {
             candidate,
             driver,
             planned,
+            planned_host_staging_bytes,
             planning_weight_bytes_read,
             planning_kernels_resolved,
         } = fit_and_prepare(
@@ -745,6 +780,7 @@ impl EnginePlan {
         let observed = observe(&driver.observation());
         let workload = workload.fitted(&candidate);
         let budget = BudgetReport {
+            together_bytes: observed.together(&devices),
             devices: planned
                 .into_iter()
                 .map(|(device, planned_bytes)| DeviceBytes {
@@ -754,11 +790,12 @@ impl EnginePlan {
                     available_bytes: observed.available(device),
                 })
                 .collect(),
+            planned_host_staging_bytes,
             planning_weight_bytes_read,
             planning_kernels_resolved,
         };
         let plan = EnginePlan {
-            backend,
+            backends,
             devices,
             placement,
             model: config.family.to_string(),
@@ -778,12 +815,12 @@ struct Fitted {
     driver: Driver<Serving>,
     /// The bytes the chosen plan allocates on each device, in rank order.
     planned: Vec<(DeviceId, u64)>,
+    /// The host staging the chosen plan holds.
+    planned_host_staging_bytes: u64,
     planning_weight_bytes_read: u64,
     planning_kernels_resolved: u64,
 }
 
-/// Fit the workload to the devices, then prepare the chosen shapes on the real executor and check what
-/// it allocated.
 /// The request inputs the deployment serves beyond a token prompt: every carriable input of the
 /// model's `step` program when a front end supplies them (`args.embeds`), none for a text-only server.
 fn carried_inputs(args: &EngineArgs, handle: &ModelHandle) -> Vec<poot_models::io::InputId> {
@@ -794,6 +831,8 @@ fn carried_inputs(args: &EngineArgs, handle: &ModelHandle) -> Vec<poot_models::i
     }
 }
 
+/// Fit the workload to the devices, then prepare the chosen shapes on the real executor and check what
+/// it allocated.
 fn fit_and_prepare(
     args: &EngineArgs,
     handle: &Arc<ModelHandle>,
@@ -803,12 +842,15 @@ fn fit_and_prepare(
     workload: Workload,
     observe: &mut impl FnMut(&Observation) -> Budget,
 ) -> Result<Fitted, StartupError> {
-    // The planner plans with the real devices' compile facts, so the fitted footprint and kernels are the ones the
-    // served driver compiles (POOT-1505); the serving options compile under the standard limits.
-    let devices = launch
-        .executor()
-        .device_options(poot_graph_plan::CompileLimits::STANDARD);
-    let mut planner = Planner::new(Arc::clone(handle), targets, placement.clone(), devices)?;
+    // The planner plans with the real devices' compile facts and region loaders, so the fitted footprint and
+    // kernels are the ones the served driver compiles (POOT-1505); the serving options compile under the standard
+    // limits.
+    let mut planner = Planner::for_executor(
+        Arc::clone(handle),
+        launch.executor(),
+        placement.clone(),
+        poot_graph_plan::CompileLimits::STANDARD,
+    )?;
     if let Some(slots) = args.expert_pool {
         planner = planner.with_expert_pool(slots);
     }
@@ -923,6 +965,7 @@ fn fit_and_prepare(
     verify_prepared(
         &footprint,
         &driver.live_device_bytes(),
+        driver.live_host_staging(),
         &observe(&driver.observation()),
         &ledger,
     )
@@ -931,6 +974,7 @@ fn fit_and_prepare(
         candidate: chosen,
         driver,
         planned,
+        planned_host_staging_bytes: footprint.host_staging(),
         planning_weight_bytes_read,
         planning_kernels_resolved,
     })

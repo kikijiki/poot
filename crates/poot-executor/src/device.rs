@@ -8,6 +8,7 @@ use std::any::Any;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -90,7 +91,9 @@ pub enum MemoryBound {
     Budget(Option<u64>),
     /// The device owns no memory: it records what it is asked to allocate, as a planner's stand-in
     /// does. Admission holds nothing of it to a memory, a budget or a free figure; what it recorded is
-    /// for whoever opened it to hold to the real devices.
+    /// for whoever opened it to hold to the real devices. Its topology still states the size of the host's
+    /// memory ([`MemoryTopology::host_memory_bytes`]), which what a coordinator itself holds there (host
+    /// staging) is admitted against.
     RecordsOnly,
 }
 
@@ -471,7 +474,9 @@ pub trait Device {
 
     /// How this device compiles the regions of a program whose artifacts are regions (an NPU). `None` for a
     /// device that runs per-equation kernels: the engine then refuses a region program as a typed load error.
-    fn region_loader(&self) -> Option<&dyn RegionLoader> {
+    /// It is shared: a capacity planner's stand-in for this device compiles its regions with it
+    /// ([`crate::Executor::region_loader`]), so a region the device's loader refuses is refused in planning.
+    fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
         None
     }
 

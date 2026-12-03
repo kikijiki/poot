@@ -69,6 +69,7 @@ use poot_graph_plan::{
 };
 use poot_quant::weights::WeightStore;
 use poot_weights::WeightMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Which carried state [`Executor::reset_state`] zeroes.
@@ -451,6 +452,18 @@ pub struct DeviceMemory {
     pub live: Vec<(BufferRole, MemoryCounterSnapshot)>,
 }
 
+/// What a load of an executor over several devices is held to in the host's memory, read now: what the host
+/// can still give, and what the executor's own staging buffers take of it. The devices that allocate from the
+/// host's memory are the ones of its target set's `Host` domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostAdmission {
+    /// The least any of the devices says the host could still give ([`Device::host_free_memory_bytes`]); `None`
+    /// where one cannot say.
+    pub free_bytes: Option<u64>,
+    /// The bytes of the host staging buffers the executor holds for its loaded entries' transfers.
+    pub staging_bytes: u64,
+}
+
 /// The object-safe executor the driver holds as `Box<dyn Executor>`.
 pub trait Executor {
     /// The devices and targets this executor drives.
@@ -462,6 +475,17 @@ pub trait Executor {
     /// read live; `None` where the runtime cannot say. Admission asks again at each decision instead of
     /// trusting the figure the device reported when it opened.
     fn free_memory_bytes(&self) -> Option<u64>;
+    /// What a load is held to in the host's memory beyond each device's own figures: `None` for an executor over
+    /// one device, whose loads no host admission holds.
+    fn host_admission(&self) -> Option<HostAdmission> {
+        None
+    }
+    /// The region loader of `device`, shared ([`Device::region_loader`]): what a capacity planner's stand-in for
+    /// that device compiles its regions with. `None` for a device that runs per-equation kernels, and for a
+    /// device this executor does not drive.
+    fn region_loader(&self, _device: DeviceId) -> Option<Rc<dyn RegionLoader>> {
+        None
+    }
     /// The adapter and driver the executor's device runs on ([`Device::identity`]); `None` where the runtime
     /// cannot say, and for an executor over several devices, which has no single one.
     fn device_identity(&self) -> Option<DeviceIdentity> {

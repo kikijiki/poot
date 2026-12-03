@@ -132,8 +132,8 @@ use ledger::{Held, Reservation};
 pub use lora::{AdapterRef, AdapterSet, AdapterSource, AdapterSpec, GenerationId, LoraIdx};
 pub use oneshot::{ChatOptions, ChatSession, OneShotError, Sampling, TextRequest, generate_text};
 pub use open::{
-    BackendChoice, open_executor, open_group, open_timed_executor, open_timed_group,
-    report_launch_environment,
+    BackendChoice, UnknownBackend, WidthSplit, open_executor, open_group, open_split,
+    open_timed_executor, open_timed_group, open_timed_split, report_launch_environment,
 };
 use placement::{Placed, Placement};
 pub use prefix_cache::{PrefixOutcome, PrefixSkip};
@@ -670,11 +670,21 @@ impl Driver<Unprepared> {
             },
         )?;
         self.settings.options.prefill_chunk = chunk;
-        self.settings.chunks = ChunkPolicy::new(
+        let chunks = ChunkPolicy::new(
             chunk,
             self.handle.config().prefill_granule,
             self.settings.options.trace.max_tokens,
         )?;
+        // A width split feeds its wide device only the widths it declares, within the shrunk chunk too.
+        self.settings.chunks = match self.runtime.placed.split() {
+            Some(_) => Self::split_chunks(
+                &self.handle,
+                &self.settings.options,
+                &self.runtime.placed,
+                chunks,
+            )?,
+            None => chunks,
+        };
         self.runtime.pool = Some(ExpertPool {
             slots: slots_per_layer,
             managers: HashMap::new(),

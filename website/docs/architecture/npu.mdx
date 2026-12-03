@@ -9,15 +9,86 @@ sidebar_position: 13
 This page states what the two experimental NPU devices run, with their numerical contracts and refusals.
 
 :::note[Experimental, correctness-scoped]
-AMD's XDNA2 and Intel's NPU4 (Lunar Lake) each run a narrow set of programs through the ordinary pipeline. Neither is a
-serving backend or a `--backend` option. Each is a library `Device` in `poot-npu`:
+AMD's XDNA2 and Intel's NPU4 (Lunar Lake) each run a narrow set of programs through the ordinary pipeline. No model is
+served on either. Each is a `Device` in `poot-npu`, which `--backend` names in a build with its feature:
 
-- XDNA2: the `xdna` feature, under `nix develop .#npu`.
-- Intel: the `vpu` feature, under `nix develop .#npu-intel`.
+- XDNA2: `--backend xdna`, the `xdna` feature, under `nix develop .#npu`.
+- Intel: `--backend vpu`, the `vpu` feature, under `nix develop .#npu-intel`.
 
-Planned: prefill on an NPU, with another device decoding from its KV cache. That handoff is not implemented. The generated
+Prefill on an NPU with another device decoding from its KV cache is the [width split](#width-split). Over the Intel NPU
+it generates tokens through the library driver; no server starts it over either NPU. The generated
 [XDNA2 table](../develop/supported-models.md#xdna2-npu) lists the ops the planner admits.
 :::
+
+## Width split
+
+Experimental. `poot-serve --wide-device DEVICE --wide-from N` splits one model over two devices by step width: a step
+that feeds at least `N` tokens per sequence runs on `DEVICE`, a narrower one on `--backend`'s device. For an Intel NPU
+prefill with an iGPU decode:
+
+```sh
+poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
+    --wide-step-widths 128 --wide-blob-cache DIR MODEL
+```
+
+- `DEVICE` is `wgpu`, `rocm`, `ptx`, `vulkan` or `vpu`. The XDNA2 NPU declares no step widths yet, so it cannot be the
+  wide device.
+- At most one of the two devices may have memory of its own, as a discrete GPU does. Nothing a runtime reports shows
+  two such devices to be two GPUs, and one GPU opened as both would be admitted against its free memory twice. The
+  check relies on the memory a runtime reports: a discrete AMD card that ROCm reports as host memory is not caught.
+- Each device holds the carried state in a home of its own, and a planned handoff copies the rows a step reads from the
+  other one through host memory. No device shares memory with another yet.
+- An Intel NPU compiles only the step widths it is configured with (`--wide-step-widths`), counted as rows times tokens.
+  The driver feeds it those widths alone, and batches rows on it only where the product is one of them.
+- An Intel NPU keeps the graphs its compiler builds in the directory `--wide-blob-cache` names, so a later start loads
+  them instead of compiling ([blob cache](#blob-cache)). The split is refused without one, from the server or the
+  library.
+- The server fits a split like any placement: a candidate shape that planning or admission cannot hold is passed over
+  for a smaller one. It holds the host's memory to what the devices in it and the host staging take together.
+- A split serves generation only: no embedding request, no draft model and no adapter.
+- A model either device refuses fails startup with the planner's typed refusal. Nothing runs elsewhere instead.
+
+A split over two GPU backends serves. It was checked on one AMD iGPU (Strix Halo), with `--wide-device vulkan` beside
+`--backend wgpu`: a greedy completion of a 185-token prompt gave the same 32 tokens as the one-device wgpu server.
+
+**No server starts a split over the Intel NPU yet.** The server prepares a paged KV cache, whose block addresses are
+`I32` arithmetic the NPU lowers none of, and sampling heads past the [greedy pick](#greedy-pick).
+
+### Over the Intel NPU
+
+The library driver runs the split over the Intel NPU and an iGPU with a contiguous KV cache and greedy sampling. It was
+checked on one Lunar Lake laptop, the NPU as the wide device and the Arc iGPU over wgpu as the narrow one, with
+Qwen2.5-0.5B (its F16 GGUF).
+
+Two prompts of 192 tokens are tested, one of prose and one that counts. Each runs on the NPU in pieces of 128 and 64
+tokens, one handoff brings the sequence's row to the iGPU, and the 32 greedy tokens equal the all-iGPU run's. On the
+prose prompt the handed-over KV cache is within 2.1e-2 of the iGPU's own prefill, relative to the largest value of
+each head in each tensor (tested to 4e-2).
+
+Equal tokens are a result on those prompts, not a promise. The NPU computes in FP16, so where two logits nearly tie,
+its first pick, or a later iGPU pick over the KV cache it wrote, can differ from the all-iGPU run's
+([greedy pick](#greedy-pick)). A wider trial ran 42 prompts of 192 tokens, overlapping windows of 12 texts, with 64
+new tokens each:
+
+- The NPU's first pick was the iGPU's on all 42. The two devices' logits at that pick differed by at most 0.31.
+- 41 prompts gave all 64 tokens. One diverged at the 30th, where the two largest logits were 0.016 apart: a near tie,
+  which poot's numerical rules allow to break either way.
+
+Time to first token, in a release build, one run on a shared laptop, a cache of 1088 positions:
+
+| Prompt tokens | All-iGPU, warm | Split, warm | Split, first request |
+| --- | --- | --- | --- |
+| 128 | 225 ms | 55 ms | 604 s, the NPU compiling |
+| 512 | 0.80 s | 0.13 s | 1.3 s, from cached NPU blobs |
+| 1024 | 1.8 s | 0.24 s | 1.4 s, from cached NPU blobs |
+
+- The all-iGPU run prefills in batched pieces of 128 tokens. Its first request at each length took 2.0 to 3.0 s.
+- A first start pays the NPU's compiles once. Two starts were timed, each a process of its own that opened the split
+  with the same blob cache directory and gave it a 128-token prompt, from before the open to the first token, model
+  loading apart. Over an empty directory (and an empty iGPU kernel cache) it took 606 s, nearly all of it in the NPU's
+  compiler. The second start loaded the three blobs the first left (27 MB), compiled nothing on the NPU and took 1.3 s.
+- A handoff moves the sequence's whole row, 15.2 MB at this cache length, and took 5.9 to 6.7 ms warm (18 to 21 ms on a
+  driver's first one).
 
 ## AMD XDNA2
 
@@ -272,7 +343,8 @@ Intel NPUs have no public core ISA, so a program's artifact is one **graph** bui
 
 Lowered ops: `add`, `subtract`, `multiply`, `divide`, `maximum`, `greater-equal`, `exp`, `negative`, `sqrt`, `reduce-sum`,
 `reduce-max`, `matmul`, `gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`, `iota` (a constant range),
-`dynamic_update_slice` and `scatter_update` (both row writes). A scalar literal becomes a constant.
+`dynamic_update_slice` and `scatter_update` (both row writes), and the [greedy pick](#greedy-pick) of a sampling head. A
+scalar literal becomes a constant.
 
 A `scatter_update` takes a slot map the graph declares inside the rows it writes, because the vendor graph checks no index.
 The vendor's scatter has no index that writes nothing, so padding rows go to a scratch row that is then dropped.
@@ -284,6 +356,12 @@ query states for them, which on the verified driver is the system's RAM. It is a
 memory that is free: the CPU, the GPU and other processes use the same RAM. If the driver states no total, the budget is
 unknown, and planning a split across the NPU and another device refuses the NPU. If the query itself fails, the device
 does not open.
+
+What the device could still allocate is read when asked: the lesser of the driver's total less what the device already
+holds, and what the host can still give (`MemAvailable`, within the process's cgroup limits). It is an upper bound, not a
+promise of fit: other processes use the same RAM, `MemAvailable` counts memory the kernel has yet to reclaim, and nothing
+is kept back for the host. Where either figure is unknown, so is the free memory, and a load over several devices that
+puts bytes on the NPU is refused.
 
 ### FP16 narrowing
 
@@ -350,10 +428,48 @@ An additive literal (an add or subtract operand) with a recorded contract satura
 infinity. Multiplicative use stays refused, except the scale of an attention mask (a factor that comparisons alone fix to
 -1, 0 or 1, whose product is 0 or the sentinel). Infinite literals stay infinite, and NaN literals are refused.
 
+### Greedy pick
+
+A step that picks its token on the device runs the greedy pick in the vendor graph. It picks the lowest index among the
+largest logits, and publishes the pick with a flag naming the lowest index of a logit that is not finite; a flagged row
+picks nothing and faults its request.
+
+- The logits are the ones the NPU computed in FP16. Two logits closer than the narrowing error can order differently
+  than on a device that computes in F32, so the NPU's pick there can differ from an F32 device's.
+- The logits are interior to the graph, so no range check reads them. The pick itself takes a magnitude of 65504 or more
+  as not finite, because the NPU saturates some overflows to it.
+- F32 logits the graph does not compute (a constant or an input) are narrowed to FP16 for the pick, like every other
+  value the graph computes on.
+- Temperature, top-k, top-p and min-p draws are refused.
+- So is a greedy head that does more than pick. With penalties, a logit bias or guided decoding, the logits are
+  adjusted by ops the NPU lowers, but the head then counts the picked token, and converting that integer back to a
+  float is refused: the graph declares no range that FP16 holds exactly. Logprobs are refused at `log`.
+
+Verified on the NPU: ties within and across large runs of logits and NaN at a vocabulary of 151936; signed zeros,
+overflows the NPU saturated to exactly 65504 and input logits of 65504 at smaller ones.
+
 ### Blob cache
 
-Blobs are cached on disk under the region's full identity: part, vendor compiler version, options, and the IR with constants. A
-repeat run never invokes the compiler. A damaged, truncated, foreign or driver-refused entry is recompiled and replaced.
+The NPU's compiled graphs are cached on disk in a directory the caller names: `--wide-blob-cache` for a server's width
+split, `VpuConfig::cache_dir` in the library. There is no default directory, and a device opened without one compiles on
+every start. An entry is loaded only for the same:
+
+- region: the part, the OpenVINO text and constants poot emitted (a build of poot that emits anything else compiles
+  again) and the compiler's options;
+- device: its PCI id, revision and number of compute tiles;
+- compiler and driver: the compiler's interface version, and the contents of the driver, compiler loader and compiler
+  files, which a device with a cache reads as it opens. The interface version alone stays the same across compiler
+  builds.
+
+A repeat run never invokes the compiler. A damaged, truncated, foreign or driver-refused entry is recompiled and
+replaced. The firmware is not part of the key; a blob it no longer loads is compiled again.
+
+- A device does not open with a directory it cannot create a file in, so no compile is made for a cache that cannot
+  keep it.
+- A compiled graph is kept only while the driver and compiler files are still the ones the device read as it opened. If
+  one is replaced under a running process, as by a package upgrade, the graph runs but is not kept, and a warning says
+  which file changed.
+- Entries are never removed. The directory holds code the device runs, so let no one else write to it.
 
 ### Verified and refused
 
@@ -371,6 +487,7 @@ Verified on an Intel Core Ultra (Lunar Lake) NPU, driver and compiler 1.38.0:
   the second writing its KV at positions 128 to 255 over what the first wrote. Against the F32 CPU oracle the worst KV state
   is within 2e-2 and the last position's logits within 1e-2 of the tensor's largest value, and the greedy token agrees. This
   is a test of the device, not a serving path.
+- **A model's prompt runs split with an iGPU,** see [over the Intel NPU](#over-the-intel-npu).
 - **Arguments are checked** against the program's (names, order, direction, extents, precision) before anything runs.
 
 Refused with a typed capability (performance is not a goal):
@@ -382,6 +499,9 @@ Refused with a typed capability (performance is not a goal):
 - Converts through BF16 or an integer; integer to float is `IntegerToFloat`, since FP16 holds integers exactly only to 2048,
   unless the graph declares the integer inside that range (a position declared below a short cache is).
 - Softmax, attention and collectives.
+- Sampling heads past the [greedy pick](#greedy-pick): the draws and `ArgTopK`; penalties, logit bias and guided
+  decoding, at the conversion of the picked token from an integer to a float; logprobs, at `log`.
+- `I32` arithmetic, which the block addresses of a paged KV cache are.
 - A layer the vendor compiler rejects, with the compiler's log.
 
 The index of a runtime `dynamic_update_slice` must select a window that fits. The CPU oracle rejects an out-of-range index; the

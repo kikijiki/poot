@@ -125,6 +125,11 @@ path = "results.xml"
 report-name = "lane-npu-toolchain"
 store-success-output = true
 
+[profile.lane-vpu-ttft.junit]
+path = "results.xml"
+report-name = "lane-vpu-ttft"
+store-success-output = true
+
 # A checkpoint row that outlives its budget is killed: the box-wide GPU lock is held for the whole lane, so a row
 # stuck on a CPU oracle or a hung device would block every other lane (POOT-1406: one row held it for ~80 min).
 # The budget is `period x terminate-after`: an hour for a checkpoint row, two for a large one.

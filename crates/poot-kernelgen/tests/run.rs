@@ -747,7 +747,7 @@ fn indexed_tiling((m, k, n, experts): (usize, usize, usize, usize)) -> kg::Sched
             groups: experts + 1,
             block,
         },
-        terms: poot_kernelgen::StagedTerms::ONE,
+        narrowed: None,
         weight: kg::StagedWeight::Dense { bits: 32 },
         activation_bits: 32,
     };
@@ -1363,7 +1363,7 @@ fn batched_dense_tiled_epilogue_is_bit_exact_against_the_unfused_chain() {
             k,
             layout: kg::WeightLayout::Kn,
             rows: poot_kernelgen::TiledRows::Dense,
-            terms: poot_kernelgen::StagedTerms::ONE,
+            narrowed: None,
             weight: kg::StagedWeight::Dense {
                 bits: kg::DenseTiledWeight::KnF32.bits(),
             },
@@ -2113,7 +2113,7 @@ fn dense_tiled(
             k,
             layout,
             rows: poot_kernelgen::TiledRows::Dense,
-            terms: poot_kernelgen::StagedTerms::ONE,
+            narrowed: None,
             weight: kg::StagedWeight::Dense {
                 bits: weight.bits(),
             },

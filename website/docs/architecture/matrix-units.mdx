@@ -64,7 +64,7 @@ A grouped contraction is priced at the block of rows its grouping will use, chos
 A tie goes to an exact schedule: a narrowing rounds, so it must win. No fixed row count switches between the Gemv and the tiled schedule, and the criterion never
 mentions a model, a shape or a benchmark.
 
-The precision is the selection's output. `narrow` and `split` permit narrowing and `exact` forbids it, but a contraction reads its operands
+The precision is the selection's output. `narrow` permits narrowing and `exact` forbids it, but a contraction reads its operands
 narrowed only when a fragment tiling is the cheapest candidate. The precision pass and the final plan ask the same question of the same shape, so they cannot disagree.
 
 ## Register budget

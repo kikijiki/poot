@@ -274,7 +274,9 @@ fn backend_of(choice: BackendChoice) -> DeviceBackend {
         BackendChoice::Rocm => DeviceBackend::Rocm,
         BackendChoice::Ptx => DeviceBackend::Ptx,
         BackendChoice::Vulkan => DeviceBackend::Vulkan,
-        BackendChoice::Auto => unreachable!("rows name their backend"),
+        BackendChoice::Vpu | BackendChoice::Xdna | BackendChoice::Auto => {
+            unreachable!("rows name a GPU backend")
+        }
     }
 }
 
@@ -285,7 +287,9 @@ fn flag_of(choice: BackendChoice) -> &'static str {
         BackendChoice::Rocm => "rocm",
         BackendChoice::Ptx => "ptx",
         BackendChoice::Vulkan => "vulkan",
-        BackendChoice::Auto => unreachable!("rows name their backend"),
+        BackendChoice::Vpu | BackendChoice::Xdna | BackendChoice::Auto => {
+            unreachable!("rows name a GPU backend")
+        }
     }
 }
 

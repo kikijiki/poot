@@ -378,7 +378,7 @@ pub struct XdnaDevice {
     device: XrtDevice,
     caps: AieCaps,
     /// Links this device's regions for the engine (see [`RegionLoader`]).
-    loader: AieRegionLoader,
+    loader: Rc<dyn RegionLoader>,
     counters: MemoryCounters,
     run_timeout: Duration,
     /// The time every run so far spent waiting for its command ([`Device::blocked_time`]).
@@ -439,7 +439,7 @@ impl XdnaDevice {
         Ok(Self {
             device,
             caps,
-            loader: AieRegionLoader::new(caps),
+            loader: Rc::new(AieRegionLoader::new(caps)),
             counters: MemoryCounters::new(),
             run_timeout: config.run_timeout,
             blocked: Duration::ZERO,
@@ -618,7 +618,7 @@ impl Device for XdnaDevice {
         })
     }
 
-    fn region_loader(&self) -> Option<&dyn RegionLoader> {
+    fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
         Some(&self.loader)
     }
 

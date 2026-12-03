@@ -6,11 +6,12 @@
 //! (completions and chat, `n` choices as `n` concurrent jobs), `Encode` steps (embeddings and rerank) and
 //! LoRA administration. Pure std HTTP, serde JSON. Accept/parse/shape run on per-connection threads.
 //!
-//! Usage: `poot-serve [--backend wgpu|rocm|ptx|vulkan|auto] [OPTIONS] [MODEL_DIR] [ADDR]` (defaults: `auto`, the
-//! local Qwen2.5-0.5B dir, `127.0.0.1:8080`). Every setting is a flag (`--help`); the process reads no
-//! environment variable that selects a mode or a limit. Startup computes one typed engine plan (`engine_plan`): it opens the
-//! chosen device once, fits the workload to its memory and prepares it; `GET /health` is `503` until then. Logs go through `tracing` (`RUST_LOG`, default `info`). SIGINT/SIGTERM stop accepting
-//! connections and let in-flight requests drain.
+//! Usage: `poot-serve [--backend wgpu|rocm|ptx|vulkan|vpu|xdna|auto] [--wide-device DEVICE --wide-from N]
+//! [OPTIONS] [MODEL_DIR] [ADDR]` (defaults: `auto`, the local Qwen2.5-0.5B dir, `127.0.0.1:8080`). Every
+//! setting is a flag (`--help`); the process reads no environment variable that selects a mode or a limit.
+//! Startup computes one typed engine plan (`engine_plan`): it opens the chosen devices once, fits the workload
+//! to their memory and prepares it; `GET /health` is `503` until then. Logs go through `tracing` (`RUST_LOG`,
+//! default `info`). SIGINT/SIGTERM stop accepting connections and let in-flight requests drain.
 //!
 //! Endpoints: `POST /v1/completions` and `POST /v1/chat/completions` (parsed, bounded, then run by the loop);
 //! `POST /v1/embeddings` and `POST /v1/rerank` (hidden states pooled on the host, or a cross-encoder's

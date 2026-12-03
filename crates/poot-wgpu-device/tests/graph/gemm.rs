@@ -78,7 +78,7 @@ fn planned_tile(m: usize, k: usize, n: usize) -> (usize, usize) {
             k,
             layout: poot_kernelgen::WeightLayout::Kn,
             rows: poot_kernelgen::TiledRows::Dense,
-            terms: poot_kernelgen::StagedTerms::ONE,
+            narrowed: None,
             weight: poot_kernelgen::StagedWeight::Dense { bits: 32 },
             activation_bits: 32,
         },

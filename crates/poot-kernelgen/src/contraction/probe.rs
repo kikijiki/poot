@@ -38,13 +38,10 @@ impl std::fmt::Debug for Feasibility<'_> {
     }
 }
 
-/// The precision `shape`'s terms stage: exact, narrowed, or split (two tiles of an operand) to their fragment dtype.
+/// The precision `shape`'s operands are read at: exact, or narrowed to their fragment dtype.
 fn precision_of(shape: TiledShape) -> OperandPrecision {
-    match shape.terms.fragment {
+    match shape.narrowed {
         None => OperandPrecision::Exact,
-        Some(dtype) if shape.terms.activation > 1 || shape.terms.weight > 1 => {
-            OperandPrecision::Split(dtype)
-        }
         Some(dtype) => OperandPrecision::Narrow(dtype),
     }
 }
@@ -128,7 +125,7 @@ pub fn probe_body(
                     super::TiledRead {
                         precision,
                         activation_stored: (shape.activation_bits == 16)
-                            .then(|| shape.terms.fragment.unwrap_or(FragmentDtype::F16)),
+                            .then(|| shape.narrowed.unwrap_or(FragmentDtype::F16)),
                         conversions,
                     },
                 )

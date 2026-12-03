@@ -283,7 +283,8 @@ impl Driver<Serving> {
             return Err(InvalidOptions::ContiguousServesOneRow.into());
         }
         self.check_draft()?;
-        self.check_split_shapes(shapes.rows)?;
+        // A split from one token over a wide device that declares widths needs a layout that pads.
+        self.settings.chunks.check()?;
         self.plan_hidden_carry();
         let kv = match shapes.layout {
             AdmittedKvLayout::Contiguous => KvLayout::Contiguous,
@@ -300,20 +301,18 @@ impl Driver<Serving> {
         let mut seen = HashSet::new();
         pieces.retain(|piece| seen.insert(*piece));
 
+        let row_counts = self.settings.chunks.row_counts(shapes.rows);
         let adapters = std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some));
         for adapters in adapters {
-            for &rows in shapes.rows {
+            for &rows in &row_counts {
                 for &head in shapes.heads {
                     for &piece in &pieces {
+                        let key = self.piece_key(piece);
+                        if !self.settings.chunks.prepares(rows, shapes.rows, key.0) {
+                            continue;
+                        }
                         let target = ModelRole::Target;
-                        self.prepare_entry(
-                            target,
-                            kv,
-                            self.piece_key(piece),
-                            rows,
-                            head,
-                            adapters,
-                        )?;
+                        self.prepare_entry(target, kv, key, rows, head, adapters)?;
                     }
                 }
             }
@@ -323,8 +322,15 @@ impl Driver<Serving> {
         self.compose(FeatureSet::NONE.with_if(!shapes.windows.is_empty(), Feature::VerifyWindows))?;
         let adapters = std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some));
         for adapters in adapters {
-            for &rows in shapes.rows {
+            for &rows in &row_counts {
                 for &width in shapes.windows {
+                    if !self
+                        .settings
+                        .chunks
+                        .prepares(rows, shapes.rows, width.get())
+                    {
+                        continue;
+                    }
                     let key = (width.get(), LogitRows::All);
                     self.prepare_entry(
                         ModelRole::Target,
@@ -352,9 +358,13 @@ impl Driver<Serving> {
         kv: KvLayout,
         depth: NonZeroUsize,
     ) -> Result<(), DriverError> {
+        let decode = self.piece_key(Piece::Decode);
         let adapters = std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some));
         for adapters in adapters {
-            for &rows in shapes.rows {
+            for rows in self.settings.chunks.row_counts(shapes.rows) {
+                if !self.settings.chunks.prepares(rows, shapes.rows, decode.0) {
+                    continue;
+                }
                 for &head in shapes.heads {
                     let EntrySuffix::Sample(spec) = head else {
                         continue;
@@ -366,7 +376,7 @@ impl Driver<Serving> {
                         let key = self.step_key(
                             ModelRole::Target,
                             kv,
-                            self.piece_key(Piece::Decode),
+                            decode,
                             rows,
                             head,
                             adapters,
@@ -489,7 +499,10 @@ impl Driver<Serving> {
         };
         let window = (speculation.window.get(), LogitRows::All);
         for adapters in std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some)) {
-            for &rows in shapes.rows {
+            for rows in self.settings.chunks.row_counts(shapes.rows) {
+                if !self.settings.chunks.prepares(rows, shapes.rows, window.0) {
+                    continue;
+                }
                 for &head in heads {
                     self.prepare_entry(ModelRole::Target, kv, window, rows, head, adapters)?;
                 }
@@ -531,26 +544,12 @@ impl Driver<Serving> {
 impl<S: State> Driver<S> {
     /// The width and logit rows of the entry that runs `piece`: the piece's own tokens, except where the
     /// device that runs it compiles only the widths it declares ([`ChunkPolicy::entry_width`]).
-    fn piece_key(&self, piece: Piece) -> (usize, LogitRows) {
+    pub(super) fn piece_key(&self, piece: Piece) -> (usize, LogitRows) {
         let fed = match piece {
             Piece::Prefill(n) => n.get(),
             Piece::Decode => 1,
         };
         (self.settings.chunks.entry_width(fed), LogitRows::Last)
-    }
-
-    /// What a width split over a wide device that declares widths needs of the shapes: one row per entry (the
-    /// device counts rows times tokens, so a row bucket above one is a width of its own, which the chunk
-    /// planner does not feed), and a layout that lets every decode step pad when the split starts at one token.
-    fn check_split_shapes(&self, rows: &[NonZeroUsize]) -> Result<(), DriverError> {
-        let chunks = &self.settings.chunks;
-        chunks.check()?;
-        if chunks.declares_widths()
-            && let Some(rows) = rows.iter().find(|rows| rows.get() > 1)
-        {
-            return Err(InvalidOptions::WideDeviceOneRow { rows: rows.get() }.into());
-        }
-        Ok(())
     }
 
     fn prepare_entry(
@@ -669,7 +668,6 @@ impl Driver<Serving> {
         if self.state.layout() != shapes.layout {
             return Err(InvalidOptions::LayoutChanged.into());
         }
-        self.check_split_shapes(shapes.rows)?;
         let schema = self.handle.model().schema();
         let carriable = schema
             .step()
@@ -712,24 +710,22 @@ impl Driver<Serving> {
         };
         let mut seen = HashSet::new();
         for piece in pieces {
-            let Piece::Prefill(tokens) = piece else {
+            let Piece::Prefill(_) = piece else {
                 continue;
             };
-            if !seen.insert(tokens) {
+            // The width the step asks for: a padded piece runs at the width its device declares.
+            let width = self.piece_key(piece);
+            if !seen.insert(width) {
                 continue;
             }
-            for &rows in shapes.rows {
+            for rows in self.settings.chunks.row_counts(shapes.rows) {
+                if !self.settings.chunks.prepares(rows, shapes.rows, width.0) {
+                    continue;
+                }
                 for &head in shapes.heads {
                     for &carried in &combinations {
-                        let key = self.step_key(
-                            ModelRole::Target,
-                            kv,
-                            (tokens.get(), LogitRows::Last),
-                            rows,
-                            head,
-                            None,
-                            carried,
-                        );
+                        let key =
+                            self.step_key(ModelRole::Target, kv, width, rows, head, None, carried);
                         self.prepared(key)?;
                     }
                 }

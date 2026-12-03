@@ -12,8 +12,8 @@ use poot_executor::DeviceGroup;
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::identity::RunIdentity;
 use poot_llm::driver::{
-    BackendChoice, DraftPolicy, LoadOptions, ModelHandle, open_executor, open_group,
-    open_timed_executor, open_timed_group,
+    BackendChoice, DraftPolicy, LoadOptions, ModelHandle, ResidencyReport, open_executor,
+    open_group, open_split, open_timed_executor, open_timed_group, open_timed_split,
 };
 use poot_llm::encoders::Pooling;
 use poot_models::registry::Registry;
@@ -84,7 +84,7 @@ impl Transport {
 pub(crate) fn engine_args(config: &ServeConfig, draft: DraftPolicy) -> EngineArgs {
     EngineArgs::new(config.backend, draft)
         .with_shape(config.rows, config.max_seq)
-        .with_placement(config.placement.clone())
+        .with_placement(config.placement_spec())
         .with_expert_pool(config.expert_pool)
         .with_kv_dtype(config.kv_dtype)
         .with_matmul_precision(config.matmul_precision)
@@ -304,6 +304,13 @@ fn spawn_engine(
                         ordinals,
                         telemetry,
                     )?)),
+                    PlacementSpec::Split(split) => {
+                        let (group, placement) = match telemetry {
+                            TelemetryConfig::CountersOnly => open_split(split),
+                            TelemetryConfig::Detailed(detail) => open_timed_split(split, detail),
+                        }?;
+                        Ok(Opened::Split { group, placement })
+                    }
                 }
             };
             let started = EnginePlan::build(&args, &model, open, device_budget, &health);
@@ -322,8 +329,12 @@ fn spawn_engine(
                 rows = plan.rows(),
                 workload = ?plan.workload,
                 budget = ?plan.budget.devices,
+                host_staging_bytes = plan.budget.planned_host_staging_bytes,
                 "engine plan"
             );
+            if let Some(report) = driver.residency_report() {
+                log_residency(&report);
+            }
             let metrics = Arc::new(new_metrics(
                 model_name,
                 &plan,
@@ -346,6 +357,7 @@ fn spawn_engine(
                 &metrics,
                 &health,
             );
+            engine.log_handoffs();
             retain_dead_engine(engine, &health);
         })
         .context("spawn the engine thread")?;
@@ -353,6 +365,28 @@ fn spawn_engine(
         .recv()
         .context("the engine thread ended during startup")?
         .context("start the engine")
+}
+
+/// How a width split homes the carried state, and what a handoff each way carries and costs.
+pub(crate) fn log_residency(report: &ResidencyReport) {
+    for state in &report.states {
+        tracing::info!(
+            state = %state.name,
+            homes = state.homes,
+            staged_because = ?state.staged_because,
+            "width split state"
+        );
+    }
+    for handoff in &report.handoffs {
+        tracing::info!(
+            from = ?handoff.from,
+            to = ?handoff.to,
+            route = ?handoff.route,
+            bytes_per_run = handoff.bytes_per_run,
+            seconds_per_run = ?handoff.seconds_per_run,
+            "width split handoff"
+        );
+    }
 }
 
 /// A dead engine's device buffers stay owned until the process shuts down: the device may still be
@@ -402,7 +436,7 @@ pub(crate) fn new_metrics(
             gpu_weight_bytes: AtomicU64::new(live(poot_runtime_common::BufferRole::Weight)),
             gpu_kv_bytes: AtomicU64::new(live(poot_runtime_common::BufferRole::State)),
             kv_total_blocks: AtomicU64::new(plan.caps.kv_blocks as u64),
-            gpu_vram_total_bytes: plan.budget.available_bytes(),
+            gpu_vram_total_bytes: plan.budget.together_bytes,
             ..CacheMetrics::default()
         },
         speculative: SpeculativeMetrics::default(),

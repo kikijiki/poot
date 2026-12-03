@@ -14,9 +14,11 @@
 //!   without compiling again (`unsafe`: the driver does not validate a blob). [`L0Graph::arguments`] is what
 //!   the compiler produced, for a caller to check.
 //! - [`L0Context::alloc_host`] allocates host memory the NPU addresses ([`L0HostBuffer`]);
-//!   [`L0Context::memory_total_bytes`] is the driver's total for the memory it comes from.
+//!   [`L0Context::memory`] is the driver's total for the memory it comes from and what the context holds of it.
 //! - [`L0Context::begin_recording`] opens a command list of graph executions and copies; the closed
 //!   [`L0Recording`] replays through [`L0Context::execute`] with a timeout.
+//! - [`L0Context::compiler_device`] and [`L0Context::user_mode_libraries`] say which device the compiler builds
+//!   for and which driver and compiler files build, for a caller that keeps blobs.
 //!
 //! On NixOS the loader finds the drivers, IGC and the NPU compiler only through `LD_LIBRARY_PATH`;
 //! `nix develop .#npu-intel` puts them there.
@@ -28,11 +30,12 @@ mod context;
 mod error;
 mod ffi;
 mod graph;
+mod user_mode;
 
 pub use buffer::L0HostBuffer;
-pub use context::L0Context;
+pub use context::{CompilerDevice, L0Context};
 pub use error::L0Error;
 pub use graph::{
-    GraphArgument, GraphDeviceProperties, GraphDirection, GraphIr, GraphPrecision, L0Graph,
-    L0Recording, L0RecordingBuilder,
+    ContextMemory, GraphArgument, GraphDeviceProperties, GraphDirection, GraphIr, GraphPrecision,
+    L0Graph, L0Recording, L0RecordingBuilder,
 };

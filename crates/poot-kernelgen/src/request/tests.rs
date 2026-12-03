@@ -160,7 +160,7 @@ fn dense_tiled(
             k,
             layout: weight.layout(),
             rows: crate::TiledRows::Dense,
-            terms: crate::precision::StagedTerms::ONE,
+            narrowed: None,
             weight: crate::StagedWeight::Dense {
                 bits: weight.bits(),
             },

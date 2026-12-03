@@ -62,8 +62,8 @@ use crate::step::{StepTimer, run_step};
 use crate::timing::TimingOptions;
 use crate::{
     ChainFeed, ChainOutputs, ChainStep, DeviceMemory, DeviceTimingUnmeasured, EntryId,
-    ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource, StateScope,
-    StepInputs, StepOutputs,
+    ExecutableId, Executor, ExecutorStats, HostSync, LateInputs, NoLate, OutputSource,
+    RegionLoader, StateScope, StepInputs, StepOutputs,
 };
 use poot_graph_plan::CompileLimits;
 use poot_graph_plan::multi_device::ResidencyPlan;
@@ -73,6 +73,7 @@ use poot_quant::weights::WeightStore;
 use poot_runtime_common::DeviceIdentity;
 use poot_tensor::DType;
 use poot_weights::WeightMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The one executor over every backend: it owns one [`Device`], the executables loaded onto it, and
@@ -235,6 +236,12 @@ impl<D: Device> Executor for Engine<D> {
 
     fn device_identity(&self) -> Option<DeviceIdentity> {
         self.device().identity()
+    }
+
+    fn region_loader(&self, device: DeviceId) -> Option<Rc<dyn RegionLoader>> {
+        (device == self.id)
+            .then(|| self.device().region_loader().cloned())
+            .flatten()
     }
 
     fn device_options(&self, limits: CompileLimits) -> poot_graph_plan::DeviceOptions {

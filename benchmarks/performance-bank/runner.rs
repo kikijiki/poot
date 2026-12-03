@@ -1491,7 +1491,7 @@ pub(crate) fn staged(
     compile_single(g, target, &options).map_err(|e| format!("compile_staged: {e}"))
 }
 
-/// Whether any equation of `program` reads its operands narrowed or split: the planner's choice under the `narrow`
+/// Whether any equation of `program` reads its operands narrowed: the planner's choice under the `narrow`
 /// policy, which keeps an op exact where a matrix unit does not win (POOT-1476).
 fn reads_narrowed(program: &StagedProgram) -> bool {
     program

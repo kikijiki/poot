@@ -808,12 +808,65 @@ impl Driver<Serving> {
         Ok(results)
     }
 
+    /// The rows of a group that runs on a wide device whose declared widths bound the rows it takes, split
+    /// by the width each runs at and into no more rows than a prepared entry of that width holds
+    /// ([`super::chunks::ChunkPolicy::prepares`]). Any other group is returned as it is.
+    fn fit_row_buckets(&self, group: Vec<usize>, plans: &[RowPlan]) -> Vec<Vec<usize>> {
+        let chunks = &self.settings.chunks;
+        let width = |&row: &usize| {
+            let plan = &plans[row];
+            if plan.picks > 1 {
+                (plan.feed.len(), LogitRows::All)
+            } else {
+                (chunks.entry_width(plan.feed.len()), LogitRows::Last)
+            }
+        };
+        if !group.iter().any(|row| chunks.bounds_rows(width(row).0)) {
+            return vec![group];
+        }
+        let mut widths: Vec<((usize, LogitRows), Vec<usize>)> = Vec::new();
+        for row in group {
+            let key = width(&row);
+            match widths.iter_mut().find(|(held, _)| *held == key) {
+                Some((_, rows)) => rows.push(row),
+                None => widths.push((key, vec![row])),
+            }
+        }
+        widths
+            .into_iter()
+            .flat_map(|((tokens, logits), rows)| {
+                let most = self.widest_bucket(tokens, logits);
+                rows.chunks(most).map(<[usize]>::to_vec).collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The most rows a prepared target step entry of `tokens` tokens per row and `logits` holds, at least
+    /// one: with none prepared the step is refused when its entry is looked up.
+    fn widest_bucket(&self, tokens: usize, logits: LogitRows) -> usize {
+        self.ledger
+            .entries
+            .keys()
+            .filter(|key| {
+                key.role == ModelRole::Target
+                    && key.program == ProgramRole::Step
+                    && key.chain == 0
+                    && key.shape.kv == self.state.kv()
+                    && key.shape.tokens.get() == tokens
+                    && key.shape.logits == logits
+            })
+            .map(|key| key.shape.rows.get())
+            .max()
+            .unwrap_or(1)
+    }
+
     /// Run `lanes` once per feed width and merge what the runs return into one readback in lane order.
     /// A row feeding fewer tokens than the step's widest is left-padded, which is harmless to attention
     /// (the padding is masked) and fatal to recurrent state (the padding would fold into it): a
     /// recurrent model's rows are grouped by the tokens they feed and each group runs its own entry,
     /// reading every position only when one of its rows verifies a window. Every other model runs all
-    /// its rows as one.
+    /// its rows as one, except across a width split's two devices and, on a wide device that counts rows
+    /// times tokens, in the row counts its declared widths take.
     fn run_rows(
         &mut self,
         lanes: Vec<Lane<'_>>,
@@ -835,6 +888,10 @@ impl Driver<Serving> {
         }
         // A width split runs the narrow group first: the rows that decode do not wait for a prompt piece.
         groups.sort_by_key(|group| self.runs_wide(plans[group[0]].feed.len()));
+        let groups: Vec<Vec<usize>> = groups
+            .into_iter()
+            .flat_map(|group| self.fit_row_buckets(group, plans))
+            .collect();
         let mut parts: Vec<Option<(Lane<'_>, RowPlan)>> =
             lanes.into_iter().zip(plans.drain(..)).map(Some).collect();
         let mut readbacks = Vec::with_capacity(groups.len());

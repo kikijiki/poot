@@ -14,7 +14,8 @@
 //!
 //! A device that only records ([`MemoryBound::RecordsOnly`]) owns no memory, so none of what it is asked
 //! to allocate enters any of the three. The coordinator's own staging buffers are real whatever its
-//! devices are, and are always admitted.
+//! devices are, and are always admitted: against the size of the host's memory, which a recording device
+//! states in its topology as every other does, and against what the host can still give.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,6 +78,25 @@ fn total(categories: &ByteCategories) -> u64 {
 }
 
 impl Coordinator {
+    /// The bytes of the host staging buffers the loaded entries' host-staged transfers hold.
+    pub(super) fn held_staging_bytes(&self) -> u64 {
+        self.executables
+            .iter()
+            .flat_map(|(_, executable)| executable.entries.iter())
+            .flat_map(|(_, entry)| &entry.hops)
+            .map(|hop| hop.staging_bytes())
+            .fold(0, u64::saturating_add)
+    }
+
+    /// What the host could still give now: one host, asked through each device, the least answer; `None` where
+    /// a device cannot say.
+    pub(super) fn host_free_bytes(&self) -> Option<u64> {
+        self.parts
+            .iter()
+            .map(|part| part.host_free_memory_bytes())
+            .try_fold(u64::MAX, |least, free| Some(least.min(free?)))
+    }
+
     /// Admit `demand` beside everything the coordinator already holds (the module doc).
     pub(super) fn admit_memory(&self, demand: &Demand) -> Result<(), ExecError> {
         let targets = self.targets();
@@ -90,10 +110,17 @@ impl Coordinator {
         let mut domains: BTreeMap<DomainKey, ByteCategories> = BTreeMap::new();
         let mut addressed: BTreeMap<DeviceId, ByteCategories> = BTreeMap::new();
         for (rank, part) in self.parts.iter().enumerate() {
+            let device = self.devices[rank];
+            let states = |budget_bytes| AdmittedDevice {
+                domain: domain_of(rank),
+                host_memory_bytes: part.memory_topology().host_memory_bytes,
+                budget_bytes,
+            };
             let MemoryBound::Budget(budget) = bounds[rank] else {
+                // It owns no memory and states the host's size, which the staging is admitted against.
+                admitted.insert(device, states(None));
                 continue;
             };
-            let device = self.devices[rank];
             let mut owned = held_of(&part.memory());
             owned.absorb(&demand.allocated[rank]);
             let imported: u64 = self
@@ -105,14 +132,7 @@ impl Coordinator {
             reached.state = reached.state.saturating_add(imported);
             match budget {
                 Some(budget_bytes) => {
-                    admitted.insert(
-                        device,
-                        AdmittedDevice {
-                            domain: domain_of(rank),
-                            host_memory_bytes: part.memory_topology().host_memory_bytes,
-                            budget_bytes,
-                        },
-                    );
+                    admitted.insert(device, states(Some(budget_bytes)));
                 }
                 None if total(&reached) > 0 => {
                     return Err(CoordinatorError::UnknownBudget { device }.into());
@@ -126,13 +146,7 @@ impl Coordinator {
                 addressed.insert(device, reached);
             }
         }
-        let staging = self
-            .executables
-            .iter()
-            .flat_map(|(_, executable)| executable.entries.iter())
-            .flat_map(|(_, entry)| &entry.hops)
-            .map(|hop| hop.staging_bytes())
-            .fold(demand.staging, u64::saturating_add);
+        let staging = self.held_staging_bytes().saturating_add(demand.staging);
         if staging > 0 {
             let host = domains.entry(DomainKey::Host).or_default();
             host.communication = host.communication.saturating_add(staging);
@@ -145,12 +159,8 @@ impl Coordinator {
             .map(|rank| total(&demand.allocated[rank]))
             .fold(demand.staging, u64::saturating_add);
         if new_in_host > 0 {
-            // One host, asked through each device: the least answer, and an unknown one refuses.
             let free = self
-                .parts
-                .iter()
-                .map(|part| part.host_free_memory_bytes())
-                .try_fold(u64::MAX, |least, free| Some(least.min(free?)))
+                .host_free_bytes()
                 .ok_or(CoordinatorError::UnknownHostMemory { need: new_in_host })?;
             if new_in_host > free {
                 return Err(CoordinatorError::HostMemory {

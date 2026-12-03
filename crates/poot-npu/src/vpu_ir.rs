@@ -140,6 +140,12 @@ pub enum VpuOp {
     /// nothing. The other slots must be distinct rows of the first operand: the device checks none of them, and
     /// its result for any other word is undefined.
     ScatterUpdate,
+    /// Poot's greedy `SampleToken` over the last axis of the first operand: one `(token, non_finite_index)` `I32`
+    /// pair per row. The second operand is a rank-0 constant of the first's element type, the magnitude from
+    /// which a value counts as not finite: a NaN, an infinity, and a value at or past it (where the device
+    /// saturates an overflow). A row with such a value flags the lowest of their indices and picks token `0`; any
+    /// other row flags `-1` and picks the lowest index among its largest values.
+    GreedyPick,
     /// A rank-0 `Const`. No operands.
     Scalar(VpuScalar),
 }

@@ -253,7 +253,7 @@ fn an_invalid_expert_id_is_a_nan_row_and_never_an_out_of_range_read() {
                         groups: EXPERTS + 1,
                         block: 16,
                     },
-                    terms: poot_kernelgen::StagedTerms::ONE,
+                    narrowed: None,
                     weight: kg::StagedWeight::Dense {
                         bits: kg::DenseTiledWeight::Nk(weight).bits(),
                     },

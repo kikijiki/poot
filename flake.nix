@@ -214,9 +214,11 @@
             export CLANG_HLSL="${llvm.clang-unwrapped}/bin/clang"   # unwrapped clang for HLSL->SPIR-V
 
             # ---- Real-GPU Vulkan ICD discovery from this flake's own pinned Mesa ----
-            # Pin a hardware ICD (avoiding the lavapipe/llvmpipe software fallback). Prefer AMD RADV (this
-            # dev box is a Ryzen AI Max+ 395 / Radeon 8060S, Strix Halo); fall back to Intel ANV (the
-            # Lunar Lake Arc box) when RADV is absent.
+            # Pin the hardware ICDs (avoiding the lavapipe/llvmpipe software fallback): both AMD RADV (the dev
+            # box, a Ryzen AI Max+ 395 / Radeon 8060S) and Intel ANV (the Lunar Lake laptop, an Arc 140V). The
+            # loader lists the devices of every manifest named, and a driver with no device of its vendor on the
+            # machine lists none, so each machine sees its own GPU. Naming one manifest hid the Arc: `pkgs.mesa`
+            # ships both, so the RADV one was always found and named alone.
             #
             # Deliberately NOT /run/opengl-driver (the host's NixOS `hardware.graphics` Mesa): that one
             # tracks the host's own nixpkgs channel, independent of this flake's pin. A host rebuild moved
@@ -226,11 +228,14 @@
             # `pkgs.mesa` instead keeps loader, driver and glibc all from the same pinned closure; each ICD
             # json's `library_path` is an absolute store path, and the driver .so resolves its own deps
             # (libLLVM, libdrm, ...) via its own RUNPATH, so no LD_LIBRARY_PATH entry is needed for it.
-            hw_icd="$(ls ${pkgs.mesa}/share/vulkan/icd.d/radeon_icd*.json 2>/dev/null | head -1)"
-            [ -z "$hw_icd" ] && hw_icd="$(ls ${pkgs.mesa}/share/vulkan/icd.d/intel_icd*.json 2>/dev/null | head -1)"
-            if [ -n "$hw_icd" ]; then
-              export VK_ICD_FILENAMES="$hw_icd"
-              export VK_DRIVER_FILES="$hw_icd"
+            hw_icds=""
+            for vendor in radeon intel; do
+              icd="$(ls ${pkgs.mesa}/share/vulkan/icd.d/"$vendor"_icd*.json 2>/dev/null | head -1)"
+              [ -n "$icd" ] && hw_icds="''${hw_icds:+$hw_icds:}$icd"
+            done
+            if [ -n "$hw_icds" ]; then
+              export VK_ICD_FILENAMES="$hw_icds"
+              export VK_DRIVER_FILES="$hw_icds"
             else
               echo "poot: WARN no RADV/ANV Vulkan ICD found under ${pkgs.mesa}/share/vulkan/icd.d"
             fi

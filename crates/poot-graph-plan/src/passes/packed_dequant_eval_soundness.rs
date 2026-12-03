@@ -520,10 +520,10 @@ fn packed_indexed_linear_matches_the_per_row_expert_product() {
 }
 
 /// POOT-1430: the indexed packed contraction is an oracle primitive (it decodes only the experts the ids select), so
-/// it reads its operands as its precision says itself: under `Narrow(f16)` and `Split(f16)` each row's output is the
-/// sequential sum over the activation's terms and the decoded expert weight's terms, bit for bit, and it differs from
-/// the exact output (the rounding is applied).
-/// Mutation: in `evaluate_packed_indexed` read the weight unrounded; the narrow and split rows go red.
+/// it reads its operands as its precision says itself: under `Narrow(f16)` each row's output is the sequential sum
+/// over the rounded activation and the rounded decoded expert weight, bit for bit, and it differs from the exact
+/// output (the rounding is applied).
+/// Mutation: in `evaluate_packed_indexed` read the weight unrounded; the narrow row goes red.
 #[test]
 fn a_narrowed_packed_indexed_contraction_reads_its_operands_as_declared() {
     use poot_graph_ir::{FragmentDtype, OperandPrecision};
@@ -585,44 +585,28 @@ fn a_narrowed_packed_indexed_contraction_reads_its_operands_as_declared() {
         };
         got.as_f32().unwrap().to_vec()
     };
-    let terms = |split: bool, x: f32| -> Vec<f32> {
-        let hi = poot_eval::round_to_fragment(f16, x);
-        if split {
-            vec![hi, poot_eval::round_to_fragment(f16, x - hi)]
-        } else {
-            vec![hi]
-        }
-    };
     let exact = run(OperandPrecision::Exact);
-    for (policy, split) in [
-        (OperandPrecision::Narrow(f16), false),
-        (OperandPrecision::Split(f16), true),
-    ] {
-        let got = run(policy);
-        for (row, &expert) in route.iter().enumerate() {
-            for o in 0..out {
-                let mut acc = 0.0f32;
-                for column in 0..k {
-                    for a in terms(split, x_data[row * k + column]) {
-                        for w in terms(split, weights[expert][o * k + column]) {
-                            acc += a * w;
-                        }
-                    }
-                }
-                assert_eq!(
-                    got[row * out + o].to_bits(),
-                    acc.to_bits(),
-                    "{policy:?} row {row} output {o}"
-                );
+    let policy = OperandPrecision::Narrow(f16);
+    let got = run(policy);
+    for (row, &expert) in route.iter().enumerate() {
+        for o in 0..out {
+            let mut acc = 0.0f32;
+            for column in 0..k {
+                let a = poot_eval::round_to_fragment(f16, x_data[row * k + column]);
+                let w = poot_eval::round_to_fragment(f16, weights[expert][o * k + column]);
+                acc += a * w;
             }
-        }
-        if !split {
-            assert_ne!(
-                got, exact,
-                "{policy:?}: the rounding must be visible on this fixture"
+            assert_eq!(
+                got[row * out + o].to_bits(),
+                acc.to_bits(),
+                "{policy:?} row {row} output {o}"
             );
         }
     }
+    assert_ne!(
+        got, exact,
+        "{policy:?}: the rounding must be visible on this fixture"
+    );
 }
 
 /// An observer counting the allocations an evaluation charges, by size.

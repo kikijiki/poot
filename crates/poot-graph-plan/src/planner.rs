@@ -498,7 +498,7 @@ pub(crate) fn plan_eqn_compiled(
     plan_eqn_policy(g, eqn, target, views, policy, npu, true)
 }
 
-/// Whether `select_operand_precision` narrows `eqn`, an op that reads its operands narrowed or split (POOT-1476): the
+/// Whether `select_operand_precision` narrows `eqn`, an op that reads its operands narrowed (POOT-1476): the
 /// planner can run it on a matrix unit (`plan_eqn_compiled` succeeds, and it plans a narrowed op only on one, a
 /// GEMV, a scalar tiling or a streaming attention being a typed refusal) and, on a GPU, for a contraction the one
 /// selection over its exact and narrowed schedules chooses a fragment tiling (`RegisterTiling::select`, POOT-1505):

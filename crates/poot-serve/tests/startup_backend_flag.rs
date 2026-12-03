@@ -79,7 +79,7 @@ fn run_with(args: &[&str]) -> (Option<i32>, String) {
 fn a_named_backend_the_host_cannot_open_is_refused_by_name() {
     let (code, output) = run_with(&["--backend", "rocm"]);
     assert_ne!(code, Some(0), "{output}");
-    assert!(output.contains("open the Rocm device"), "{output}");
+    assert!(output.contains("open the rocm device"), "{output}");
     assert!(
         !output.contains("listening"),
         "the listener must not bind: {output}"
@@ -92,7 +92,7 @@ fn an_unknown_backend_name_is_rejected_by_the_parser() {
     let (code, output) = run_with(&["--backend", "cuda"]);
     assert_eq!(code, Some(2), "{output}");
     assert!(
-        output.contains("expected wgpu, rocm, ptx, vulkan or auto"),
+        output.contains("expected wgpu, rocm, ptx, vulkan, vpu, xdna or auto"),
         "{output}"
     );
 }

@@ -6,7 +6,7 @@
 //!
 //! - allocates host memory the NPU addresses (`zeMemAllocHost`) for every buffer,
 //! - loads a region by compiling its IR, or by loading the blob an earlier compile left in the blob cache
-//!   ([`crate::BlobCache`]), and checks the compiled graph's own argument list against the region's ABI
+//!   ([`VpuConfig::cache_dir`]), and checks the compiled graph's own argument list against the region's ABI
 //!   before anything runs,
 //! - records the engine's dispatches and copies into one command list (a graph execution binds its arguments
 //!   when it is appended) and closes it: the closed list is the recording, and replay executes it again,
@@ -43,7 +43,7 @@ use poot_target::{
     VpuCaps, VpuTargetId,
 };
 
-use crate::blob_cache::{BlobCache, BlobKey};
+use crate::blob_cache::{BlobCache, BlobOrigin, Put};
 use crate::range_guard::{Direction, GuardArg, RangeCheck, RangeGuard, RangeViolation};
 use crate::region_loader::VpuRegionLoader;
 
@@ -72,7 +72,10 @@ pub struct VpuConfig {
     /// How long one replay may take before it is a failure. A graph is a finite program; one that does not
     /// finish in this time is hung, and the device is poisoned.
     pub run_timeout: Duration,
-    /// Where compiled blobs are cached between runs. `None` compiles every region every time.
+    /// Where compiled blobs are cached between runs, keyed by the region, the options, the device and the
+    /// driver's and compiler's files. `None` compiles every region every time. A device with a directory reads
+    /// those files once as it opens, and does not open where it cannot find them or the directory takes no new
+    /// file. A graph compiled after one of them changed is run and not cached.
     pub cache_dir: Option<PathBuf>,
     /// The step widths the operator configured this device for (POOT-1278): the device prepares a model step of
     /// one of these widths and refuses any other before a vendor compile. A set is the operator's, never a
@@ -283,9 +286,17 @@ pub enum VpuError {
         /// The offending byte offset.
         offset: u64,
     },
-    /// The blob cache failed on disk.
-    #[error("blob cache: {0}")]
-    Cache(#[from] std::io::Error),
+    /// The blob cache's directory cannot be used: at the open, one that takes no new file.
+    #[error("the blob cache directory {} cannot be used: {source}", dir.display())]
+    CacheDirectory {
+        /// The directory ([`VpuConfig::cache_dir`]).
+        dir: PathBuf,
+        /// What the filesystem reported.
+        source: std::io::Error,
+    },
+    /// A file of the driver or compiler cannot be read for the blob cache's keys.
+    #[error("blob cache key: {0}")]
+    CacheKey(#[source] std::io::Error),
     /// `dispatch`, `copy` or `finish` outside a `begin`..`finish` transaction.
     #[error("no recording is open")]
     NotRecording,
@@ -397,12 +408,11 @@ pub struct VpuDevice {
     context: L0Context,
     caps: VpuCaps,
     /// Builds this device's graph artifacts for the engine (see [`RegionLoader`]).
-    loader: VpuRegionLoader,
+    loader: Rc<dyn RegionLoader>,
     counters: MemoryCounters,
     config: VpuConfig,
-    cache: BlobCache,
-    /// The vendor compiler's version, part of every blob's identity.
-    compiler: VendorCompilerId,
+    /// The blob cache under [`VpuConfig::cache_dir`]; `None` compiles every region.
+    cache: Option<BlobCache>,
     open: Option<L0RecordingBuilder>,
     /// The narrowing contract's range guard; `None` when the device records no contract.
     guard: Option<RangeGuard<VpuBuffer>>,
@@ -434,12 +444,13 @@ impl VpuDevice {
     /// driver.
     ///
     /// The budget is the total the driver's memory query states for the DDR this device's buffers come from
-    /// ([`L0Context::memory_total_bytes`]). The Level Zero core API gives no such figure here:
+    /// ([`L0Context::memory`]). The Level Zero core API gives no such figure here:
     /// the driver leaves `zeDeviceGetMemoryProperties`' total at 0, and `maxMemAllocSize` bounds one
     /// allocation. The NPU's buffers are pages of system memory, so on the pinned driver the figure is the
     /// system's RAM. It bounds what this device addresses and is no promise of fit: the CPU, the GPU and every
     /// process share that memory, and admission bounds the `Host` memory as a whole beside it (ADR-0118
     /// decision 5). Where the driver states no total the budget stays unknown, and admission refuses the device.
+    /// What the device could still allocate is read when asked ([`Device::free_memory_bytes`]).
     pub fn open_with(config: VpuConfig) -> Result<Self, VpuError> {
         let context = L0Context::open().map_err(l0("device open"))?;
         if context.vendor_id() != INTEL_VENDOR_ID {
@@ -455,9 +466,11 @@ impl VpuDevice {
             minor: u32::from(properties.compiler_version.1),
         };
         let memory_budget_bytes = context
-            .memory_total_bytes()
+            .memory()
             .map_err(l0("memory query"))?
-            .map_or(Queried::Unknown, Queried::Known);
+            .map_or(Queried::Unknown, |memory| {
+                Queried::Known(memory.total_bytes)
+            });
         let caps = VpuCaps {
             target: VpuTargetId::Npu4,
             compiler: Queried::Known(compiler),
@@ -465,15 +478,24 @@ impl VpuDevice {
             narrowing: Some(NPU4_F32_NARROWING),
             step_widths: config.step_widths,
         };
-        let cache = BlobCache::new(config.cache_dir.clone());
+        let cache = match &config.cache_dir {
+            Some(dir) => {
+                let libraries = context
+                    .user_mode_libraries()
+                    .map_err(l0("user-mode stack"))?;
+                let origin = BlobOrigin::new(compiler, context.compiler_device(), &libraries)
+                    .map_err(VpuError::CacheKey)?;
+                Some(BlobCache::open(dir.clone(), origin)?)
+            }
+            None => None,
+        };
         Ok(Self {
             context,
             caps,
-            loader: VpuRegionLoader::new(caps.target),
+            loader: Rc::new(VpuRegionLoader::new(caps.target)),
             counters: MemoryCounters::new(),
             config,
             cache,
-            compiler,
             open: None,
             guard: caps.narrowing.map(RangeGuard::new),
             poisoned: false,
@@ -490,6 +512,13 @@ impl VpuDevice {
     /// The capabilities plans are admitted against.
     pub const fn caps(&self) -> VpuCaps {
         self.caps
+    }
+
+    /// What the driver counts this device's context to hold of its DDR now, in bytes: the term of
+    /// [`Device::free_memory_bytes`] a device row watches move. `None` where the query fails or states nothing.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn driver_allocated_bytes(&self) -> Option<u64> {
+        Some(self.context.memory().ok()??.allocated_bytes)
     }
 
     /// How many replays this device has started: one per [`Device::replay`], whatever the number of graphs the
@@ -509,6 +538,14 @@ impl VpuDevice {
     #[cfg(any(test, feature = "test-support"))]
     pub const fn cache_hits(&self) -> u64 {
         self.cache_hits
+    }
+
+    /// The files of the driver and compiler, which a blob cache's keys digest.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn user_mode_libraries(&self) -> Result<Vec<PathBuf>, VpuError> {
+        self.context
+            .user_mode_libraries()
+            .map_err(l0("user-mode stack"))
     }
 
     /// How many constant uploads the range guard checked. A weight is checked once, as it is written.
@@ -536,14 +573,20 @@ impl VpuDevice {
         self.open.as_mut().ok_or(VpuError::NotRecording)
     }
 
-    /// The compiled graph of `artifact`: from the blob cache when it holds this exact region for this exact
-    /// compiler, else compiled by the vendor compiler (and cached).
+    /// The compiled graph of `artifact`: from the blob cache when it holds this exact region as this device's
+    /// driver and compiler build it, else compiled by the vendor compiler (and cached).
     fn graph_of(&mut self, key: &str, artifact: &VpuGraphArtifact) -> Result<L0Graph, VpuError> {
         let options = build_flags(key, artifact)?;
-        let blob_key = BlobKey::new(artifact, self.compiler, &options);
-        if let Some(blob) = self.cache.get(&blob_key)? {
-            // SAFETY: `blob` is what the cache returned for this exact region, compiler version and options; it
-            // stores only `native_binary` output and returns it only when its stored digest matches.
+        let entry = self
+            .cache
+            .as_ref()
+            .map(|cache| (cache, cache.key(artifact, &options)));
+        if let Some((cache, blob_key)) = &entry
+            && let Some(blob) = cache.get(blob_key)?
+        {
+            // SAFETY: `blob` is what the cache returned for this exact region, options, device, driver and
+            // compiler; it stores only `native_binary` output and returns it only when its stored digest
+            // matches.
             match unsafe { self.context.load_native_graph(&blob) } {
                 Ok(graph) => {
                     #[cfg(any(test, feature = "test-support"))]
@@ -552,8 +595,8 @@ impl VpuDevice {
                     }
                     return Ok(graph);
                 }
-                // A cached blob the driver no longer accepts (a firmware or driver update that kept the
-                // compiler version) is a miss: it is recompiled and overwritten below.
+                // A cached blob the driver does not accept (after a firmware update, which the key does not
+                // cover) is a miss: it is recompiled and overwritten below.
                 Err(error) => tracing::warn!(key, %error, "discarding an unloadable cached blob"),
             }
         }
@@ -588,8 +631,19 @@ impl VpuDevice {
         {
             self.compiles += 1;
         }
-        let blob = graph.native_binary().map_err(l0("native binary"))?;
-        self.cache.put(&blob_key, &blob)?;
+        if let Some((cache, blob_key)) = &entry {
+            let blob = graph.native_binary().map_err(l0("native binary"))?;
+            // Asked after the compile, which is what loads the compiler.
+            if let Put::Withheld(changed) =
+                cache.put(blob_key, &blob, self.context.user_mode_libraries())?
+            {
+                tracing::warn!(
+                    key,
+                    %changed,
+                    "the compiled graph is not cached: the driver or compiler changed under this process"
+                );
+            }
+        }
         Ok(graph)
     }
 
@@ -672,12 +726,30 @@ impl Device for VpuDevice {
         })
     }
 
-    fn region_loader(&self) -> Option<&dyn RegionLoader> {
+    fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
         Some(&self.loader)
     }
 
     fn memory(&self) -> Vec<(BufferRole, MemoryCounterSnapshot)> {
         self.counters.snapshot_all()
+    }
+
+    /// The lesser of the driver's headroom (its per-process total less what this context holds) and what the
+    /// host can still give, both read now. An upper bound, not a promise of fit, and unknown where either side
+    /// is, a failed driver query included ([`crate::vpu_memory::free_bytes`]).
+    fn free_memory_bytes(&self) -> Option<u64> {
+        let driver = match self.context.memory() {
+            Ok(memory) => memory,
+            Err(error) => {
+                tracing::warn!(%error, "the Intel NPU memory query failed; its free memory is unknown");
+                None
+            }
+        };
+        crate::vpu_memory::free_bytes(
+            driver.map(|memory| memory.total_bytes),
+            driver.map(|memory| memory.allocated_bytes),
+            poot_runtime_common::host_memory::available_bytes(),
+        )
     }
 
     fn allocate(
@@ -1159,50 +1231,5 @@ mod tests {
         assert_eq!(padded_dims(&[2, 3]), [2, 3, 1, 1, 1]);
         assert_eq!(padded_dims(&[]), [1, 1, 1, 1, 1]);
         assert_eq!(padded_dims(&[1, 2, 3, 4, 5]), [1, 2, 3, 4, 5]);
-    }
-
-    /// Every cache key input changes the blob's identity: the region's IR, its constants, the compiler version and
-    /// the option string.
-    ///
-    /// Mutation: leave the compiler version out of `BlobKey::new`; the compiler row goes red.
-    #[test]
-    fn the_blob_key_covers_the_region_the_compiler_and_the_options() {
-        let artifact = |xml: &str, weights: &[u8]| {
-            VpuGraphArtifact::new(
-                VpuTargetId::Npu4,
-                xml.as_bytes().to_vec(),
-                weights.to_vec(),
-                vec![VpuBinding::new("a", BufferStorage::f16(), vec![4])],
-                vec![VpuBinding::new("v1", BufferStorage::f16(), vec![4])],
-                vec![VpuLayer::new("v1", 1)],
-            )
-            .unwrap()
-        };
-        let compiler = VendorCompilerId { major: 8, minor: 3 };
-        let base = BlobKey::new(&artifact("<net/>", &[1]), compiler, "--opts");
-        assert_eq!(
-            base,
-            BlobKey::new(&artifact("<net/>", &[1]), compiler, "--opts")
-        );
-        assert_ne!(
-            base,
-            BlobKey::new(&artifact("<net />", &[1]), compiler, "--opts")
-        );
-        assert_ne!(
-            base,
-            BlobKey::new(&artifact("<net/>", &[2]), compiler, "--opts")
-        );
-        assert_ne!(
-            base,
-            BlobKey::new(
-                &artifact("<net/>", &[1]),
-                VendorCompilerId { major: 8, minor: 4 },
-                "--opts"
-            )
-        );
-        assert_ne!(
-            base,
-            BlobKey::new(&artifact("<net/>", &[1]), compiler, "--other")
-        );
     }
 }

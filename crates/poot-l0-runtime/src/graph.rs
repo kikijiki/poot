@@ -30,6 +30,17 @@ pub struct GraphIr<'a> {
     pub weights: &'a [u8],
 }
 
+/// What [`L0Context::memory`] states of a context's DDR, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextMemory {
+    /// The total memory the driver allows one process. It is not what is free: other contexts, processes and
+    /// the OS use the same memory. The Linux NPU driver (1.38.0) states the system's RAM here (`sysinfo`'s
+    /// `totalram`), because the NPU's buffers are pages of system memory. Never zero.
+    pub total_bytes: u64,
+    /// What this context holds of that DDR: its host allocations and the driver's own buffers for it.
+    pub allocated_bytes: u64,
+}
+
 /// What the driver's graph compiler reports for the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GraphDeviceProperties {
@@ -154,30 +165,16 @@ impl L0Context {
         })
     }
 
-    /// The total memory the driver allows one process in the DDR this context's allocations come from, in bytes
-    /// (`ze_graph_memory_query_t::total` of `ZE_GRAPH_QUERY_MEMORY_DDR`). It is not what is free: other
-    /// contexts, processes and the OS use the same memory. The Linux NPU driver (1.38.0) states the system's RAM
-    /// here (`sysinfo`'s `totalram`), because the NPU's buffers are pages of system memory. `None` where the
-    /// driver states no figure: it has no memory query, or it answers it without a total (the Linux driver leaves
-    /// the total alone when it cannot read the system's memory).
+    /// What the driver's memory query states now of the DDR this context's allocations come from
+    /// (`ze_graph_memory_query_t` of `ZE_GRAPH_QUERY_MEMORY_DDR`): the total the driver allows one process and
+    /// what this context holds of it. `None` where the driver states no figure: it has no memory query, or it
+    /// answers it without a total (the Linux driver leaves the total alone when it cannot read the system's
+    /// memory).
     ///
     /// # Errors
     ///
     /// [`L0Error::Driver`] when the query itself fails.
-    pub fn memory_total_bytes(&self) -> Result<Option<u64>, L0Error> {
-        let total = self.memory_query()?.map(|answer| answer.total);
-        Ok(total.filter(|&total| total != 0))
-    }
-
-    /// What this context holds of that DDR, in bytes, as the same query counts it: its host allocations and the
-    /// driver's own buffers for it. `None` where the driver has no memory query. The device row that shows
-    /// [`L0Context::memory_total_bytes`] is about the memory the context allocates from reads it.
-    #[cfg(feature = "test-support")]
-    pub fn memory_allocated_bytes(&self) -> Result<Option<u64>, L0Error> {
-        Ok(self.memory_query()?.map(|answer| answer.allocated))
-    }
-
-    fn memory_query(&self) -> Result<Option<GraphMemoryQuery>, L0Error> {
+    pub fn memory(&self) -> Result<Option<ContextMemory>, L0Error> {
         let Some(query) = self.graph_table().query_context_memory else {
             return Ok(None);
         };
@@ -186,7 +183,10 @@ impl L0Context {
         check("zeGraphQueryContextMemory", unsafe {
             query(self.handle(), ZE_GRAPH_QUERY_MEMORY_DDR, &mut answer)
         })?;
-        Ok(Some(answer))
+        Ok((answer.total != 0).then_some(ContextMemory {
+            total_bytes: answer.total,
+            allocated_bytes: answer.allocated,
+        }))
     }
 
     /// Compile `ir` with the driver's graph compiler under `build_flags` (the compiler's option string) and

@@ -83,6 +83,7 @@ CHECKPOINT_LANES = {
     "npu-toolchain",
     "real-dims-long",
     "regen-kernel-assets",
+    "vpu-ttft",
 }
 
 

@@ -313,11 +313,11 @@ pub(crate) fn evaluate_packed_indexed(
     let [out, k] = stack.weight().shape();
     let m = x.shape()[0];
     let x_view = x.to_f32()?;
-    // The activation's terms, read once; each decoded expert's weight is read through the same precision below.
-    let x_terms = if precision.is_exact() {
-        vec![x_view.to_vec()]
+    // The activation as the products read it, once; each decoded expert's weight is read through the same precision below.
+    let x_read = if precision.is_exact() {
+        x_view.to_vec()
     } else {
-        super::precision::operand_terms(&x_view, x.dtype(), precision)
+        super::precision::narrowed_operand(&x_view, x.dtype(), precision)
     };
     let selected = super::index::row_experts(ids, select, m, stack.experts(), eqn)?;
     let mut by_expert: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
@@ -337,20 +337,16 @@ pub(crate) fn evaluate_packed_indexed(
             })?;
         }
         // A decoded packed weight is f32, never stored in the fragment dtype, so a non-exact precision rounds it.
-        let weight_terms = if precision.is_exact() {
-            vec![weight.clone()]
+        let weight_read = if precision.is_exact() {
+            weight.clone()
         } else {
-            super::precision::operand_terms(&weight, DType::F32, precision)
+            super::precision::narrowed_operand(&weight, DType::F32, precision)
         };
         for mm in rows {
             for nn in 0..out {
                 let mut acc = 0.0f32;
                 for kk in 0..k {
-                    for xt in &x_terms {
-                        for wt in &weight_terms {
-                            acc += xt[mm * k + kk] * wt[nn * k + kk];
-                        }
-                    }
+                    acc += x_read[mm * k + kk] * weight_read[nn * k + kk];
                 }
                 data[mm * out + nn] = acc;
             }

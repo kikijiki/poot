@@ -18,6 +18,8 @@
 #   npu-toolchain        `just test-npu-toolchain`: the rows that need the pinned Peano llc and the IRON driver.
 #   real-dims-long       `just test-real-dims-long`: real-dimension rows too slow for `just test-real-dims`.
 #   regen-kernel-assets  `just regen-kernel-assets`: the generator that rewrites the committed kernel assets.
+#   vpu-ttft             `just test-vpu-ttft`: the width split's time-to-first-token receipt on the Intel NPU
+#                        laptop, in release; the NPU's vendor compile makes it too slow for `just test-device-vpu`.
 #
 # The device lanes' rows (wgpu, ROCm, PTX, Vulkan, and the large-checkpoint twins) are the `checkpoint-<backend>`
 # and `checkpoint-large-<backend>` lists in scripts/required-device-cases/, which the required-case gate reads.
@@ -66,3 +68,5 @@ npu-toolchain	poot-npu::npu_artifact	a_real_peano_and_iron_toolchain_links_a_loa
 real-dims-long	poot-eval	tests::selected_attention::the_definition_attends_over_the_selected_keys_at_32k_and_128k_real_dims
 real-dims-long	poot-models	architectures::qwen38::qsa::tests::the_32k_selection_matches_a_full_repool_real_dims
 regen-kernel-assets	pootc::import_run	regen_kernel_assets
+vpu-ttft	poot-npu-rows::vpu_split	the_splits_first_and_second_starts_are_timed_at_1088_positions
+vpu-ttft	poot-npu-rows::vpu_split	the_splits_time_to_first_token_and_handoff_are_recorded_beside_the_all_igpu_runs

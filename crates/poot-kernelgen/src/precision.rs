@@ -1,12 +1,11 @@
 //! Operand precision in generated bodies (POOT-1430): the one place a kernel turns a value it read into the
-//! terms its products multiply.
+//! value its products multiply.
 //!
-//! Only a matrix-unit schedule multiplies narrowed or split operands (the planner refuses every other
+//! Only a matrix-unit schedule multiplies narrowed operands (the planner refuses every other
 //! schedule a narrowed precision, POOT-1476): the fragment-tiled contraction nests and the fragment attention
-//! read each operand through [`operand_terms`]. A Gemv, a scalar micro-tile, the serial matmul and the
+//! read each operand through [`narrowed`]. A Gemv, a scalar micro-tile, the serial matmul and the
 //! streaming attention multiply exact operands and refuse any other precision ([`require_exact`]). The
-//! definition is `poot-eval`'s: round to nearest even, non-saturating, `lo = rne(x - hi)` for a finite `hi` and
-//! `0` for an infinite or NaN one.
+//! definition is `poot-eval`'s: round to nearest even, non-saturating.
 
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_kernel_ir::{BinOp, Constant, Local, Operand, Rvalue, Ty};
@@ -17,7 +16,7 @@ use crate::emit::{Emit, bin, c32, copy};
 use crate::helpers::{Alloc, WeightLane};
 
 /// How a body reads its two operands: the declared precision, the fragment dtype each operand is already stored
-/// in, if it is (an operand stored in the fragment dtype is exact in it and enters once), and how the device rounds
+/// in, if it is (an operand stored in the fragment dtype is exact in it and enters as it is), and how the device rounds
 /// to a fragment dtype ([`round_to_fragment`]). The activation of a generated contraction is f32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProductRead {
@@ -27,58 +26,15 @@ pub(crate) struct ProductRead {
     pub(crate) conversions: RoundingConversions,
 }
 
-/// What a register-tiled contraction stages for each operand: one tile, or two (`hi` and `lo`) for a split operand,
-/// and the fragment dtype the operands narrow to, if they do (a matrix unit multiplies them in it). What the
-/// tiling's LDS budget is sized for, and whether a fragment tiling is offered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StagedTerms {
-    /// Tiles of the activation.
-    pub activation: usize,
-    /// Tiles of the weight.
-    pub weight: usize,
-    /// The fragment dtype of a narrowed or split precision, `None` for an exact one.
-    pub fragment: Option<FragmentDtype>,
-}
-
-impl StagedTerms {
-    /// One tile per operand, exact operands.
-    pub const ONE: Self = Self {
-        activation: 1,
-        weight: 1,
-        fragment: None,
-    };
-
-    /// The Kernel IR operations a staged f32 value takes to become the operand a tile stores: the rounding to the
-    /// fragment dtype ([`round_to_fragment`] under `conversions`, counted from the statements it emits), once more
-    /// for each extra part of a split operand, `0` for exact operands. What a tiling's cost model adds to every
-    /// staged value, so a tile that stages many values per multiply (a small one) pays for the narrowing it repeats.
-    pub(crate) fn rounding_ops(self, conversions: RoundingConversions) -> usize {
-        let Some(dtype) = self.fragment else {
-            return 0;
-        };
-        rounding_statements(conversions, dtype) * (self.activation + self.weight) / 2
-    }
-
-    /// The tiles `precision` stages for a weight held as `weight_stored` (a weight stored in the fragment dtype is
-    /// exact in it and stages once; an activation is f32 and splits).
-    pub fn of(
-        precision: OperandPrecision,
-        activation_stored: Option<FragmentDtype>,
-        weight_stored: Option<FragmentDtype>,
-    ) -> Self {
-        if precision.is_exact() {
-            return Self::ONE;
-        }
-        let split = |stored: Option<FragmentDtype>| match precision {
-            OperandPrecision::Split(dtype) if stored != Some(dtype) => 2,
-            _ => 1,
-        };
-        Self {
-            activation: split(activation_stored),
-            weight: split(weight_stored),
-            fragment: precision.fragment_dtype(),
-        }
-    }
+/// The Kernel IR operations a staged f32 value takes to become the operand a tile stores when the operands narrow
+/// to `narrowed`: the rounding to the fragment dtype ([`round_to_fragment`] under `conversions`, counted from the
+/// statements it emits), `0` for exact operands. What a tiling's cost model adds to every staged value, so a tile
+/// that stages many values per multiply (a small one) pays for the narrowing it repeats.
+pub(crate) fn rounding_ops(
+    narrowed: Option<FragmentDtype>,
+    conversions: RoundingConversions,
+) -> usize {
+    narrowed.map_or(0, |dtype| rounding_statements(conversions, dtype))
 }
 
 /// The bits one value of a dense weight held in `storage` occupies in global memory
@@ -112,7 +68,7 @@ pub fn stored_fragment_dtype(storage: poot_target::BufferStorage) -> Option<Frag
 }
 
 /// The typed refusal of a schedule that multiplies its operands as read (a Gemv, a register-tiled scalar micro-tile)
-/// when `precision` is narrowed or split: only a matrix unit multiplies narrowed operands (the planner's
+/// when `precision` is narrowed: only a matrix unit multiplies narrowed operands (the planner's
 /// `NoMatrixUnitSchedule` refusal), so no scalar body rounds them.
 pub(crate) fn require_exact(
     precision: OperandPrecision,
@@ -123,19 +79,14 @@ pub(crate) fn require_exact(
     } else {
         Err(KernelGenError::Unsupported {
             request,
-            reason: "a narrowed or split precision is a matrix-unit schedule's: a scalar schedule multiplies exact operands",
+            reason: "a narrowed precision is a matrix-unit schedule's: a scalar schedule multiplies exact operands",
         })
     }
 }
 
 impl ProductRead {
-    /// The tiles this read stages.
-    pub(crate) fn staged_terms(self) -> StagedTerms {
-        StagedTerms::of(self.precision, self.activation_stored, self.weight_stored)
-    }
-
     /// A read of a weight decoded to f32 from a packed format or held as f32 words: never stored in the
-    /// fragment dtype, so a narrowed or split precision rounds it.
+    /// fragment dtype, so a narrowed precision rounds it.
     pub(crate) const fn decoded(
         precision: OperandPrecision,
         conversions: RoundingConversions,
@@ -166,9 +117,9 @@ impl ProductRead {
         }
     }
 
-    /// The terms of an activation value.
-    pub(crate) fn activation_terms(self, e: &mut Emit, x: Local) -> Vec<Local> {
-        operand_terms(
+    /// An activation value as the products read it.
+    pub(crate) fn activation(self, e: &mut Emit, x: Local) -> Local {
+        narrowed(
             e,
             self.precision,
             self.activation_stored,
@@ -177,9 +128,9 @@ impl ProductRead {
         )
     }
 
-    /// The terms of a decoded weight value.
-    pub(crate) fn weight_terms(self, e: &mut Emit, x: Local) -> Vec<Local> {
-        operand_terms(e, self.precision, self.weight_stored, self.conversions, x)
+    /// A decoded weight value as the products read it.
+    pub(crate) fn weight(self, e: &mut Emit, x: Local) -> Local {
+        narrowed(e, self.precision, self.weight_stored, self.conversions, x)
     }
 }
 
@@ -412,50 +363,9 @@ fn round_f16_magnitude(e: &mut Emit, magnitude: Local) -> Local {
     pick(e, is_nan, nan, finite)
 }
 
-/// The terms the f32 value `x` enters the products as under `precision`: `x` itself when the precision is exact or
-/// the operand is stored in the fragment dtype (`stored`), its rounded value for a narrowed operand, and `hi`, `lo`
-/// for a split one, each rounded as `conversions` says.
-pub(crate) fn operand_terms(
-    e: &mut Emit,
-    precision: OperandPrecision,
-    stored: Option<FragmentDtype>,
-    conversions: RoundingConversions,
-    x: Local,
-) -> Vec<Local> {
-    let Some(dtype) = precision.fragment_dtype() else {
-        return vec![x];
-    };
-    if stored == Some(dtype) {
-        return vec![x];
-    }
-    let hi = round_to_fragment(e, conversions, dtype, x);
-    let OperandPrecision::Split(_) = precision else {
-        return vec![hi];
-    };
-    // `lo` is zero for a non-finite `hi`: `hi - hi` is `0` exactly when `hi` is finite.
-    let residual = bin(e, Ty::F32, BinOp::Sub, copy(x), copy(hi));
-    let lo_raw = round_to_fragment(e, conversions, dtype, residual);
-    let spread = bin(e, Ty::F32, BinOp::Sub, copy(hi), copy(hi));
-    let finite = bin(
-        e,
-        Ty::Bool,
-        BinOp::Eq,
-        copy(spread),
-        Operand::Const(Constant::F32(0.0)),
-    );
-    let lo = e.let_(
-        Ty::F32,
-        Rvalue::Select {
-            condition: copy(finite),
-            if_true: copy(lo_raw),
-            if_false: Operand::Const(Constant::F32(0.0)),
-        },
-    );
-    vec![hi, lo]
-}
-
-/// The one narrowed term of an operand a staging step writes as a single tile. A split operand has two terms and
-/// cannot be staged this way; a schedule that stages one tile per operand refuses `Split` before it calls this.
+/// The f32 value `x` as the products read it under `precision`: `x` itself when the precision is exact or the
+/// operand is stored in the fragment dtype (`stored`), its value rounded as `conversions` says for a narrowed
+/// operand.
 pub(crate) fn narrowed(
     e: &mut Emit,
     precision: OperandPrecision,
@@ -463,11 +373,13 @@ pub(crate) fn narrowed(
     conversions: RoundingConversions,
     x: Local,
 ) -> Local {
-    debug_assert!(
-        !matches!(precision, OperandPrecision::Split(_)),
-        "a single staged tile has no lo part"
-    );
-    operand_terms(e, precision, stored, conversions, x)[0]
+    let Some(dtype) = precision.fragment_dtype() else {
+        return x;
+    };
+    if stored == Some(dtype) {
+        return x;
+    }
+    round_to_fragment(e, conversions, dtype, x)
 }
 
 #[cfg(test)]

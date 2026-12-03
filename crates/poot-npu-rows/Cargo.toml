@@ -1,6 +1,6 @@
 [package]
 name = "poot-npu-rows"
-description = "Device rows that run a real model's step on the Intel NPU: they need the model crate and the NPU device together, which no lower crate may (dependency ranks)"
+description = "Device rows that run a real model on the Intel NPU: its steps, and its width split with an iGPU through the driver. They need the driver, the models and the NPU device together, which no lower crate may (dependency ranks)"
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -13,11 +13,13 @@ publish = false
 # in `scripts/test-model-free.sh`): its `poot-npu/vpu` edge then never unifies into that lane's builds. It runs in
 # `just test-device-vpu`.
 [dev-dependencies]
+poot-codegen.workspace = true
 poot-eval = { workspace = true, features = ["test-support"] }
 poot-executor.workspace = true
 poot-executor-parity.workspace = true
-poot-graph-ir.workspace = true
-poot-graph-plan.workspace = true
+poot-graph-ir = { workspace = true, features = ["test-support"] }
+poot-graph-plan = { workspace = true, features = ["test-support"] }
+poot-llm = { workspace = true, features = ["vpu"] }
 poot-load.workspace = true
 poot-models = { workspace = true, features = ["test-support"] }
 poot-npu = { workspace = true, features = ["vpu", "test-support"] }
@@ -26,6 +28,7 @@ poot-runtime-common = { workspace = true, features = ["test-support"] }
 poot-target.workspace = true
 poot-tensor.workspace = true
 poot-test-util.workspace = true
+poot-wgpu-device.workspace = true
 
 [lints]
 workspace = true

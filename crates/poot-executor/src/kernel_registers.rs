@@ -126,7 +126,7 @@ pub fn device_facts<D: crate::Device + ?Sized>(
         ))
     });
     poot_graph_plan::DeviceFacts {
-        npu: device.region_loader().map(crate::RegionLoader::lowering),
+        npu: device.region_loader().map(|loader| loader.lowering()),
         register_feedback,
     }
 }

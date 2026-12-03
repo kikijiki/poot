@@ -723,14 +723,7 @@ pub(super) fn tiled_body(
         kv,
         precision,
     } = *spec;
-    // One staged tile per operand: a narrowed operand is rounded as it is staged (Q, K, V and P), and a split one,
-    // which has a `lo` tile as well, is the streaming schedule's.
-    if let OperandPrecision::Split(_) = precision {
-        return Err(KernelGenError::Unsupported {
-            request: "attention_tiled",
-            reason: "a split operand precision has no tiled schedule",
-        });
-    }
+    // One staged tile per operand: a narrowed operand is rounded as it is staged (Q, K, V and P).
     let tiles = layout.tiles(dk, dv);
     let scratch = layout.scratch_array();
     let hkv = hq / n_rep;

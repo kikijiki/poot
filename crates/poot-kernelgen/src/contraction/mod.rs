@@ -52,7 +52,6 @@ use poot_target::FragmentLayout;
 use crate::KernelGenError;
 use crate::helpers::WeightLayout;
 use crate::microtile::{FRAGMENT_LANES, FragmentTile, LaneRows, MicroCols, MicroTile};
-use crate::precision::StagedTerms;
 
 /// How a [`Schedule::Gemv`] lane reads the `unroll` activation values of a full run. Both read the same values
 /// and feed them to the same products in the same order, so the output is bit-identical; they differ only in the
@@ -218,7 +217,7 @@ pub enum Schedule {
     /// `M > 1` on matrix units (POOT-1436): the [`Schedule::RegisterTiled`] loop nest with a [`MicroTile::Fragment`].
     /// A workgroup of `waves_m x waves_n` waves of 32 lanes computes the [`Schedule::output_tile`] its waves
     /// interleave, each wave accumulating `tile.rows x tile.cols` fragments of 16x16 outputs from narrow operand
-    /// tiles in workgroup memory. The request's operand precision must narrow or split to `tile.dtype`
+    /// tiles in workgroup memory. The request's operand precision must narrow to `tile.dtype`
     /// ([`TiledLaunch::of`]). `run` is as for `RegisterTiled`. [`RegisterTiling::choose`] picks it where the
     /// device has a matrix unit for the operands.
     FragmentTiled {
@@ -503,8 +502,9 @@ pub struct TiledShape {
     pub layout: WeightLayout,
     /// How the rows meet the tiles.
     pub rows: TiledRows,
-    /// The f32 tiles staged per operand: more than one for a split operand, which stages its `hi` and `lo` parts.
-    pub terms: StagedTerms,
+    /// The fragment dtype the operands narrow to (a matrix unit multiplies them in it), `None` for exact operands.
+    /// Whether a fragment tiling is offered, and the rounding the cost model charges every staged value.
+    pub narrowed: Option<FragmentDtype>,
     /// What the weight's staged values are read from: a dense element of some bits, or a packed format's decode.
     /// Its bits decide how deep a fragment round must be to read whole requests of a weight row, and its read
     /// decides the registers a round holds ([`StagedWeight::run_registers`]).
@@ -637,7 +637,7 @@ pub enum Selection {
     Exact(RegisterTiling),
     /// The per-row Gemv of the exact read.
     Gemv,
-    /// A fragment tiling of the narrowed or split read (for grouped rows, its output-tile rows are the block).
+    /// A fragment tiling of the narrowed read (for grouped rows, its output-tile rows are the block).
     Narrowed(RegisterTiling),
 }
 
@@ -654,7 +654,7 @@ impl RegisterTiling {
     /// - Scalar: the narrow and wide lane grids of `caps.gemm_launch()`, each with every register tile of
     ///   [`LANE_ROWS`] x [`LANE_COLS`].
     /// - Fragment, where the operands narrow to a dtype the device has a matrix unit for
-    ///   ([`StagedTerms::fragment`]): every wave grid of [`WAVE_GRIDS`] with every [`WAVE_FRAGMENTS`] tile. Its
+    ///   ([`TiledShape::narrowed`]): every wave grid of [`WAVE_GRIDS`] with every [`WAVE_FRAGMENTS`] tile. Its
     ///   round depth is the
     ///   shallowest of [`FRAGMENT_DEPTHS`] at which one round's segment of every operand row is a whole global
     ///   request ([`GLOBAL_REQUEST_BYTES`]; the deepest when none is), or the deepest shallower one it runs
@@ -833,8 +833,7 @@ impl RegisterTiling {
         // Every fragment geometry the device runs, its depth chosen by `fragment_depth` (or, for the fallback below, set).
         let geometries = move || {
             shape
-                .terms
-                .fragment
+                .narrowed
                 .and_then(|dtype| Some((dtype, Self::fragment_config(dtype, caps)?)))
                 .into_iter()
                 .flat_map(move |(dtype, (layout, waves))| {
@@ -890,9 +889,9 @@ impl RegisterTiling {
                 .filter(admitted)
                 .collect();
         }
-        // The units follow the precision (POOT-1476): an exact shape runs on lanes, a narrowed or split one on a
+        // The units follow the precision (POOT-1476): an exact shape runs on lanes, a narrowed one on a
         // matrix unit. A narrowed op never has a scalar tiling, which would round for no speed.
-        let narrowed = shape.terms.fragment.is_some();
+        let narrowed = shape.narrowed.is_some();
         scalar
             .filter(move |_| !narrowed)
             .filter(admitted)
@@ -907,7 +906,7 @@ impl RegisterTiling {
     }
 
     /// The cheapest tiling of `shape` at its own precision and rows (the scalar tilings of an exact shape, the
-    /// fragment tilings of a narrowed or split one), or `None` when the device runs none. What the planner plans a
+    /// fragment tilings of a narrowed one), or `None` when the device runs none. What the planner plans a
     /// contraction with once [`Self::select`] has chosen its precision: the precision is that choice's output, so a
     /// narrowed contraction is one whose fragment tiling won.
     pub fn tiling_of(
@@ -922,7 +921,7 @@ impl RegisterTiling {
     /// one [`ContractionCost`] model, of every candidate the device runs:
     /// - the scalar tilings of `shape` read exactly;
     /// - the per-row Gemv `gemv`, where the planner has one;
-    /// - the fragment tilings of `shape` at its narrowed or split precision, where `shape.terms` permits one.
+    /// - the fragment tilings of `shape` at its narrowed precision, where `shape.narrowed` permits one.
     ///
     /// Every tiling passes the one feasibility rule, `feasibility` (the register model, or the device's compiler on
     /// the candidate's probe, [`Feasibility`]). Each is costed over `shape`'s rows as
@@ -939,13 +938,13 @@ impl RegisterTiling {
         feasibility: Feasibility<'_>,
     ) -> Option<Selection> {
         let exact = TiledShape {
-            terms: StagedTerms::ONE,
+            narrowed: None,
             ..shape
         };
         let tiled = Self::cheapest_grouping(exact, caps, feasibility)
             .map(|(cost, tiling)| (cost, Selection::Exact(tiling)));
         let gemv = gemv.map(|gemv| (ContractionCost::gemv(gemv, caps), Selection::Gemv));
-        let narrowed = shape.terms.fragment.and_then(|_| {
+        let narrowed = shape.narrowed.and_then(|_| {
             Self::cheapest_grouping(shape, caps, feasibility)
                 .map(|(cost, tiling)| (cost, Selection::Narrowed(tiling)))
         });
@@ -1109,7 +1108,7 @@ impl RegisterTiling {
             Bound::Lane => self.loop_registers(runs) <= budget.lane_registers(lanes),
         }) && lane_count <= caps.max_workgroup_invocations as usize
             && lane_count <= caps.max_workgroup_size[0] as usize
-            && tiled::lds_bytes(self.launch_shape(), shape.terms) <= caps.lds_bytes as usize
+            && tiled::lds_bytes(self.launch_shape()) <= caps.lds_bytes as usize
             && tiled::stages_evenly(
                 self.launch_shape(),
                 self.run.get() as usize,
@@ -1201,7 +1200,7 @@ mod tests {
             k,
             layout: WeightLayout::Nk,
             rows: crate::TiledRows::Dense,
-            terms: crate::precision::StagedTerms::ONE,
+            narrowed: None,
             weight: crate::StagedWeight::Dense { bits: 32 },
             activation_bits: 32,
         }
@@ -1238,10 +1237,7 @@ mod tests {
             (262_144, 2048),
         ] {
             let narrow = TiledShape {
-                terms: crate::precision::StagedTerms {
-                    fragment: Some(FragmentDtype::F16),
-                    ..crate::precision::StagedTerms::ONE
-                },
+                narrowed: Some(FragmentDtype::F16),
                 weight: crate::StagedWeight::Dense { bits: 16 },
                 ..shape(1, k, n)
             };
@@ -1312,7 +1308,7 @@ mod tests {
                 groups: experts + 1,
                 block: 0,
             },
-            terms: crate::precision::StagedTerms::ONE,
+            narrowed: None,
             weight: crate::StagedWeight::Dense { bits: 16 },
             activation_bits: 32,
         };
@@ -1464,10 +1460,7 @@ mod tests {
             ..poot_test_util::device_caps::wgpu_rdna3_igpu()
         };
         let narrow = TiledShape {
-            terms: crate::precision::StagedTerms {
-                fragment: Some(FragmentDtype::F16),
-                ..crate::precision::StagedTerms::ONE
-            },
+            narrowed: Some(FragmentDtype::F16),
             ..shape(2048, 1024, 3072)
         };
         assert!(!narrows(narrow, None, &device(1)));
@@ -1497,10 +1490,7 @@ mod tests {
             ..poot_target::DeviceCaps::rocm_default()
         };
         let narrow = |m| TiledShape {
-            terms: crate::precision::StagedTerms {
-                fragment: Some(FragmentDtype::F16),
-                ..crate::precision::StagedTerms::ONE
-            },
+            narrowed: Some(FragmentDtype::F16),
             weight: crate::StagedWeight::Dense { bits: 16 },
             ..shape(m, 2048, 2048)
         };
@@ -1541,10 +1531,7 @@ mod tests {
             ..poot_target::DeviceCaps::rocm_default()
         };
         let narrow = TiledShape {
-            terms: crate::precision::StagedTerms {
-                fragment: Some(FragmentDtype::Bf16),
-                ..crate::precision::StagedTerms::ONE
-            },
+            narrowed: Some(FragmentDtype::Bf16),
             ..shape(2048, 1024, 3072)
         };
         let fragment_fma = |rate, caps: &poot_target::DeviceCaps| {
@@ -1591,32 +1578,24 @@ mod tests {
             matrix_units: poot_target::Queried::Known(poot_target::MatrixUnits::amd("gfx1151", 32)),
             ..poot_target::DeviceCaps::rocm_default()
         };
-        let narrow = |stored| {
-            crate::precision::StagedTerms::of(
-                poot_graph_ir::OperandPrecision::Narrow(FragmentDtype::Bf16),
-                None,
-                stored,
+        let planned = |layout, (weight_bits, activation_bits), caps: &poot_target::DeviceCaps| {
+            RegisterTiling::choose(
+                TiledShape {
+                    layout,
+                    narrowed: Some(FragmentDtype::Bf16),
+                    weight: StagedWeight::Dense { bits: weight_bits },
+                    activation_bits,
+                    ..shape(2048, 1024, 3072)
+                },
+                caps,
             )
         };
-        let planned =
-            |layout, (weight_bits, activation_bits), stored, caps: &poot_target::DeviceCaps| {
-                RegisterTiling::choose(
-                    TiledShape {
-                        layout,
-                        terms: narrow(stored),
-                        weight: StagedWeight::Dense { bits: weight_bits },
-                        activation_bits,
-                        ..shape(2048, 1024, 3072)
-                    },
-                    caps,
-                )
-            };
-        for (layout, bits, stored, depth) in [
-            (WeightLayout::Nk, (16, 32), Some(FragmentDtype::Bf16), 64),
-            (WeightLayout::Kn, (32, 32), None, 32),
-            (WeightLayout::Nk, (32, 16), None, 64),
+        for (layout, bits, depth) in [
+            (WeightLayout::Nk, (16, 32), 64),
+            (WeightLayout::Kn, (32, 32), 32),
+            (WeightLayout::Nk, (32, 16), 64),
         ] {
-            let tiling = planned(layout, bits, stored, &caps);
+            let tiling = planned(layout, bits, &caps);
             let MicroTile::Fragment(tile) = tiling.micro else {
                 panic!("{layout:?}: {tiling:?}");
             };
@@ -1635,12 +1614,7 @@ mod tests {
             lds_bytes: 32 * 1024,
             ..caps
         };
-        let tiling = planned(
-            WeightLayout::Nk,
-            (16, 32),
-            Some(FragmentDtype::Bf16),
-            &small_lds,
-        );
+        let tiling = planned(WeightLayout::Nk, (16, 32), &small_lds);
         assert!(
             matches!(tiling.micro, MicroTile::Fragment(_)) && tiling.depth() == 32,
             "{tiling:?}"
@@ -1670,7 +1644,7 @@ mod tests {
         assert!(!offered.is_empty());
         for tiling in offered {
             assert!(
-                tiled::lds_bytes(tiling.launch_shape(), StagedTerms::ONE) <= 8 * 1024,
+                tiled::lds_bytes(tiling.launch_shape()) <= 8 * 1024,
                 "{tiling:?}"
             );
         }
@@ -1700,7 +1674,7 @@ mod tests {
                 groups: 513,
                 block: 16,
             },
-            terms: crate::precision::StagedTerms::of(precision, None, None),
+            narrowed: precision.fragment_dtype(),
             weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Iq2_Xs),
             activation_bits: 32,
         };
@@ -1750,11 +1724,7 @@ mod tests {
             k: 256,
             layout: WeightLayout::Nk,
             rows: TiledRows::Dense,
-            terms: crate::precision::StagedTerms::of(
-                poot_graph_ir::OperandPrecision::Narrow(FragmentDtype::F16),
-                None,
-                None,
-            ),
+            narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Packed(format),
             activation_bits: 32,
         };
@@ -1800,11 +1770,7 @@ mod tests {
             k: 2560,
             layout: WeightLayout::Nk,
             rows: TiledRows::Grouped { groups: 513, block },
-            terms: crate::precision::StagedTerms::of(
-                poot_graph_ir::OperandPrecision::Narrow(FragmentDtype::F16),
-                None,
-                None,
-            ),
+            narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Iq2_Xs),
             activation_bits: 32,
         };
@@ -1851,10 +1817,7 @@ mod tests {
     /// The narrowed bf16 prefill projection of the bank (2048 rows of a 3072 x 1024 weight).
     fn narrowed_prefill() -> TiledShape {
         TiledShape {
-            terms: crate::precision::StagedTerms {
-                fragment: Some(FragmentDtype::F16),
-                ..crate::precision::StagedTerms::ONE
-            },
+            narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Dense { bits: 16 },
             ..shape(2048, 1024, 3072)
         }
@@ -1925,11 +1888,7 @@ mod tests {
                 groups: 513,
                 block: 16,
             },
-            terms: crate::precision::StagedTerms::of(
-                poot_graph_ir::OperandPrecision::Narrow(FragmentDtype::F16),
-                None,
-                None,
-            ),
+            narrowed: Some(FragmentDtype::F16),
             weight: StagedWeight::Packed(poot_quant::format::WeightFormat::Iq2_Xs),
             activation_bits: 32,
         };

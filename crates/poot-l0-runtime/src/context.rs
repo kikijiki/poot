@@ -12,6 +12,17 @@ use crate::ffi::{
 /// Cache-line alignment for allocations.
 pub(crate) const ALLOC_ALIGNMENT: usize = 64;
 
+/// The device the driver's compiler builds graphs for, as `zeDeviceGetProperties` states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompilerDevice {
+    /// The PCI device id.
+    pub device_id: u32,
+    /// The hardware revision.
+    pub revision: u32,
+    /// The compute tiles the device has.
+    pub tiles: u32,
+}
+
 /// What a context owns. Dropping the last [`L0Context`] handle destroys the queue and context; the loader
 /// library, the last field, closes after that.
 struct Inner {
@@ -22,6 +33,8 @@ struct Inner {
     ordinal: u32,
     /// The PCI vendor id the device reports (`0x8086` for Intel).
     vendor_id: u32,
+    /// What the compiler is told to build for ([`L0Context::compiler_device`]).
+    compiler_device: CompilerDevice,
     /// The time spent waiting on the queue ([`L0Context::blocked_time`]).
     blocked: std::cell::Cell<std::time::Duration>,
     /// The driver's graph extension table. The driver owns it for as long as the loader stays loaded, which is
@@ -81,6 +94,11 @@ impl L0Context {
             queue,
             ordinal,
             vendor_id: properties.vendor_id,
+            compiler_device: CompilerDevice {
+                device_id: properties.device_id,
+                revision: properties.subdevice_id,
+                tiles: properties.num_slices,
+            },
             blocked: std::cell::Cell::new(std::time::Duration::ZERO),
             graph,
             loader,
@@ -126,6 +144,11 @@ impl L0Context {
     /// The PCI vendor id the device reports: `0x8086` for an Intel device.
     pub fn vendor_id(&self) -> u32 {
         self.0.vendor_id
+    }
+
+    /// What the driver's compiler is told to build a graph for.
+    pub fn compiler_device(&self) -> CompilerDevice {
+        self.0.compiler_device
     }
 
     pub(crate) fn funcs(&self) -> &Funcs {

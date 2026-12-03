@@ -693,7 +693,7 @@ impl Driver<Serving> {
             }
             let (capacity, kv_dtype) = (self.settings.options.capacity, self.settings.kv_dtype);
             let hidden = self.hidden_of(ModelRole::Target);
-            for &rows in shapes.rows {
+            for rows in self.settings.chunks.row_counts(shapes.rows) {
                 let key = |width: usize, logits: LogitRows, head: EntrySuffix| EntryKey {
                     chain: 0,
                     role: ModelRole::Target,
@@ -711,23 +711,29 @@ impl Driver<Serving> {
                     adapters,
                     carried: InputSet::EMPTY,
                 };
+                // A replay or window width on a wide device that declares widths and not that one is refused
+                // by its planner: a recurrent state takes no padding to a declared one.
                 if recurrent {
                     for width in 1..=speculation.k.get() {
-                        self.prepared(key(width, LogitRows::Last, EntrySuffix::GREEDY))?;
+                        if self.settings.chunks.prepares(rows, shapes.rows, width) {
+                            self.prepared(key(width, LogitRows::Last, EntrySuffix::GREEDY))?;
+                        }
                     }
                     for width in 2..=speculation.k.get() {
-                        for &head in heads {
-                            self.prepared(key(width, LogitRows::All, head))?;
+                        if self.settings.chunks.prepares(rows, shapes.rows, width) {
+                            for &head in heads {
+                                self.prepared(key(width, LogitRows::All, head))?;
+                            }
                         }
                     }
                 }
                 for &piece in pieces {
-                    let width = match piece {
-                        Piece::Prefill(n) => n.get(),
-                        Piece::Decode => 1,
-                    };
-                    for &head in heads {
-                        self.prepared(key(width, LogitRows::Last, head))?;
+                    // The width the step asks for, as every other entry of the piece.
+                    let (width, logits) = self.piece_key(piece);
+                    if self.settings.chunks.prepares(rows, shapes.rows, width) {
+                        for &head in heads {
+                            self.prepared(key(width, logits, head))?;
+                        }
                     }
                 }
             }

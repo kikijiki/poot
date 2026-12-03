@@ -19,10 +19,10 @@ use poot_executor::{
 use poot_graph_plan::{
     Capability, Target, multi_device::ResidencyPlan, staged::StagedProgram, staged::TargetSet,
 };
-use poot_llm::driver::{BackendChoice, DraftPolicy, ModelHandle};
+use poot_llm::driver::{BackendChoice, DraftPolicy, ModelHandle, WidthSplit};
 use poot_quant::weights::WeightStore;
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot, MemoryCounters};
-use poot_target::{AmdArch, Backend, DeviceCaps, TargetId};
+use poot_target::{AmdArch, Backend, DeviceCaps, StepWidths, TargetId};
 use poot_weights::WeightMap;
 
 use super::*;
@@ -32,11 +32,13 @@ mod exported_metrics;
 mod on_the_loop;
 
 use crate::admin::LoraAdminPolicy;
-use crate::config::ServeConfig;
+use crate::batch::engine::DriverEngine;
+use crate::config::{ServeConfig, TelemetryConfig};
 use crate::http::handle;
 use crate::tests::{load_handle, test_metrics, write_tiny_gguf};
 use poot_graph_plan::test_support::gpu_caps_mut;
 use poot_llm::driver::capacity::{CapacityRefusal, FitError, Observation};
+use poot_llm::driver::error::InvalidOptions;
 
 /// The production budget reader (`device_budget`) over a group whose devices hold exactly
 /// `capacity[rank]` bytes: the synthetic per-device budget of the admission rows below.
@@ -215,8 +217,8 @@ fn a_tensor_rank_whose_live_state_exceeds_its_plan_is_refused_and_named() {
 struct FixtureError;
 
 /// A device that counts what the engine allocates on it, like a runtime's own counters, and keeps every
-/// buffer live for its life.
-struct FixtureDevice {
+/// buffer live for its life. `SIDE` makes two of them two device kinds, which no peer copy joins.
+struct FixtureDevice<const SIDE: u8 = 0> {
     target: Target,
     memory: MemoryCounters,
     /// Extra bytes charged to the `State` role per allocation, for a runtime that holds more than the
@@ -235,7 +237,7 @@ struct FixtureDevice {
     answers_picks: bool,
 }
 
-impl Device for FixtureDevice {
+impl<const SIDE: u8> Device for FixtureDevice<SIDE> {
     type Buffer = ();
     type Kernel = ();
     type Recording = ();
@@ -1044,7 +1046,7 @@ fn startup_reads_the_weights_once_however_many_candidates_it_plans() {
 /// `candidate` loads on a recording device.
 fn loaded_kernels(handle: &Arc<ModelHandle>, candidate: &Candidate) -> HashSet<u64> {
     let loaded = Arc::new(Mutex::new(HashSet::new()));
-    let executor = Engine::new(FixtureDevice {
+    let executor = Engine::new(FixtureDevice::<0> {
         target: spirv_target(),
         memory: MemoryCounters::new(),
         inflate_state: 0,
@@ -1917,7 +1919,7 @@ fn a_recurrent_family_plans_many_rows_and_its_state_bytes_grow_with_the_sequence
 
 /// The fixture device takes part in a group: nothing it exchanges is real, but the coordinator admits its
 /// routes, events and copies as it would a runtime's.
-impl Collectives for FixtureDevice {
+impl<const SIDE: u8> Collectives for FixtureDevice<SIDE> {
     type Event = ();
 
     fn native_counters(&self) -> NativeCounters {
@@ -1970,6 +1972,33 @@ fn group_inflating(loaded: &Arc<Mutex<HashSet<u64>>>, inflate: [u64; 2]) -> Coor
     group_of(loaded, inflate, [None, None])
 }
 
+/// [`group`] over two device kinds, which no peer copy joins: what one hands the other is staged through the
+/// host.
+fn host_staged_group(loaded: &Arc<Mutex<HashSet<u64>>>) -> Coordinator {
+    Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), group_member::<0>(loaded, 0, None)),
+        CoordinatorDevice::new(DeviceId(1), group_member::<1>(loaded, 0, None)),
+    ])
+    .expect("two distinct devices")
+}
+
+/// A device of a group, of kind `SIDE`.
+fn group_member<const SIDE: u8>(
+    loaded: &Arc<Mutex<HashSet<u64>>>,
+    inflate_state: u64,
+    capacity_bytes: Option<u64>,
+) -> FixtureDevice<SIDE> {
+    FixtureDevice {
+        target: ptx_target(),
+        memory: MemoryCounters::new(),
+        inflate_state,
+        loaded_kernels: Some(Arc::clone(loaded)),
+        free_bytes: Some(u64::MAX / 2),
+        capacity_bytes,
+        answers_picks: false,
+    }
+}
+
 /// [`group`] whose device `rank` holds `capacity[rank]` bytes in all and reports the rest as free, with
 /// `inflate[rank]` extra `State` bytes per allocation.
 fn group_of(
@@ -1980,18 +2009,9 @@ fn group_of(
     Coordinator::new(
         (0..2)
             .map(|index| {
-                CoordinatorDevice::new(
-                    DeviceId(index),
-                    FixtureDevice {
-                        target: ptx_target(),
-                        memory: MemoryCounters::new(),
-                        inflate_state: inflate[index as usize],
-                        loaded_kernels: Some(Arc::clone(loaded)),
-                        free_bytes: Some(u64::MAX / 2),
-                        capacity_bytes: capacity[index as usize],
-                        answers_picks: false,
-                    },
-                )
+                let rank = index as usize;
+                let device = group_member::<0>(loaded, inflate[rank], capacity[rank]);
+                CoordinatorDevice::new(DeviceId(index), device)
             })
             .collect(),
     )
@@ -2035,9 +2055,17 @@ fn build_group(
         handle,
         |args| {
             let group = Box::new(group.take().expect("opened once"));
-            Ok(match args.placement {
+            Ok(match &args.placement {
                 PlacementSpec::Tensor { .. } => Opened::Tensor(group),
                 PlacementSpec::Pipeline { .. } | PlacementSpec::Single => Opened::Pipeline(group),
+                PlacementSpec::Split(split) => Opened::Split {
+                    group,
+                    placement: Placement::ByStepWidth {
+                        wide_from: split.wide_from,
+                        wide: 0,
+                        narrow: 1,
+                    },
+                },
             })
         },
         observe,
@@ -2186,6 +2214,227 @@ fn a_stage_that_cannot_hold_its_layers_is_refused_by_the_balance() {
     };
     assert_eq!(device, DeviceId(1));
     assert!(matches!(health.state(), EngineState::Starting));
+}
+
+/// POOT-1281: a width split that does not open is refused naming both of its devices, with the opener's typed
+/// refusal as the source, and nothing is planned.
+///
+/// Mutation: report it as the one-device open error of `--backend` (the wide device goes unnamed).
+#[test]
+fn a_width_split_that_does_not_open_is_refused_naming_both_devices() {
+    let args = group_args(PlacementSpec::Split(WidthSplit {
+        wide: BackendChoice::Vpu,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Wgpu,
+        wide_from: NonZeroUsize::new(2).expect("two"),
+    }));
+    let health = EngineHealth::starting();
+    let result = EnginePlan::build(
+        &args,
+        &dense_model(),
+        |_| {
+            Err(DriverError::InvalidOptions(
+                InvalidOptions::BackendNotBuilt {
+                    backend: "vpu",
+                    feature: "vpu",
+                },
+            ))
+        },
+        |_| Budget::new(),
+        &health,
+    );
+    let Err(error @ StartupError::Split { .. }) = result else {
+        panic!("expected the split's open refusal, got {:?}", result.err());
+    };
+    assert_eq!(
+        error.to_string(),
+        "open the width split (--wide-device vpu, --backend wgpu): backend vpu is not in this build: build with \
+         the `vpu` feature"
+    );
+    assert!(matches!(health.state(), EngineState::Starting));
+}
+
+/// POOT-1281: serve checks the prepared split against the host with the staging the executor holds now: a host
+/// that, once the split is prepared, can give one byte less than what its devices hold there and that staging
+/// refuses the server.
+///
+/// Mutation: pass `verify_prepared` no live staging; the server starts.
+#[test]
+fn the_prepared_splits_live_staging_is_held_to_the_host() {
+    let handle = dense_model();
+    let args = group_args(PlacementSpec::Split(WidthSplit {
+        wide: BackendChoice::Ptx,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Ptx,
+        wide_from: NonZeroUsize::new(2).expect("two"),
+    }));
+    // Before prepare the executor holds no staging and the host is roomy.
+    let observe = |observation: &Observation| {
+        let host = observation.host.as_ref().expect("a coordinator");
+        let held: u64 = observation
+            .devices
+            .iter()
+            .filter(|device| host.devices.contains(&device.device))
+            .map(|device| device.held_bytes)
+            .sum();
+        let gives = match host.staging_bytes {
+            0 => u64::MAX / 2,
+            staging => held + staging - 1,
+        };
+        known_pair(u64::MAX / 2, u64::MAX / 2).with_host(&host.devices, Some(gives))
+    };
+    let loaded = Arc::new(Mutex::new(HashSet::new()));
+    let health = EngineHealth::starting();
+    let result = build_group(&args, &handle, host_staged_group(&loaded), observe, &health);
+    let Err(StartupError::Admission(CapacityRefusal::OverHost {
+        required,
+        available,
+        ..
+    })) = result
+    else {
+        panic!(
+            "expected the prepared split refused, got {:?}",
+            result.err()
+        );
+    };
+    assert_eq!(required, available + 1);
+}
+
+/// POOT-1281: the server's memory gauge counts the host's memory once: over two devices that allocate from it,
+/// it reads no more than the host's figure, which each of their figures is a share of.
+///
+/// Mutation: report the sum of the devices' figures; the gauge reads past the host.
+#[test]
+fn the_memory_gauge_counts_a_shared_host_memory_once() {
+    const HOST: u64 = 3 << 40;
+    let handle = dense_model();
+    let args = group_args(PlacementSpec::Split(WidthSplit {
+        wide: BackendChoice::Ptx,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Ptx,
+        wide_from: NonZeroUsize::new(2).expect("two"),
+    }));
+    let observe = |observation: &Observation| {
+        let host = observation.host.as_ref().expect("a coordinator");
+        known_pair(1 << 42, 1 << 42).with_host(&host.devices, Some(HOST))
+    };
+    let loaded = Arc::new(Mutex::new(HashSet::new()));
+    let health = EngineHealth::starting();
+    let started = build_group(&args, &handle, group(&loaded), observe, &health)
+        .unwrap_or_else(|error| panic!("the split starts: {error}"));
+    let metrics = crate::startup::new_metrics(
+        "m".to_string(),
+        &started.plan,
+        &[],
+        TelemetryConfig::CountersOnly,
+    );
+    assert_eq!(metrics.cache.gpu_vram_total_bytes, Some(HOST));
+}
+
+/// What a log subscriber over [`Captured`] wrote.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// POOT-1281: serve fits a width split like any other placement, over the host's memory too: with a host of one
+/// byte every candidate is refused and nothing is prepared; with room, the split of a decoder whose family traces
+/// an embedding pass is planned, prepared and published over both devices, answering no embedding request (a
+/// split runs generation only), and the residency of its carried state and its handoffs are logged.
+///
+/// Mutations, each red: leave the host's memory out of `Budget::admit` (the short host starts); drop a log line
+/// of `log_residency` or `DriverEngine::log_handoffs`.
+#[test]
+fn a_width_split_is_fitted_with_the_hosts_memory_and_published() {
+    let handle = dense_model();
+    let args = group_args(PlacementSpec::Split(WidthSplit {
+        wide: BackendChoice::Ptx,
+        wide_step_widths: StepWidths::NONE,
+        wide_blob_cache: None,
+        narrow: BackendChoice::Ptx,
+        wide_from: NonZeroUsize::new(2).expect("two"),
+    }));
+    let with_host = |host: u64| {
+        move |observation: &Observation| {
+            let devices = &observation.host.as_ref().expect("a coordinator").devices;
+            assert_eq!(devices, &[DeviceId(0), DeviceId(1)]);
+            known_pair(u64::MAX / 2, u64::MAX / 2).with_host(devices, Some(host))
+        }
+    };
+    let health = EngineHealth::starting();
+    let loaded = Arc::new(Mutex::new(HashSet::new()));
+    let result = build_group(&args, &handle, group(&loaded), with_host(1), &health);
+    let Err(StartupError::Capacity(FitError::NoCandidateFits { rejected })) = result else {
+        panic!("expected every candidate refused, got {:?}", result.err());
+    };
+    assert_eq!(rejected.len(), candidates(&handle, &args).len());
+    assert!(
+        rejected
+            .iter()
+            .all(|r| matches!(r.why, CapacityRefusal::OverHost { available: 1, .. })),
+        "{rejected:?}"
+    );
+    assert!(
+        loaded.lock().unwrap().is_empty(),
+        "nothing was prepared on the real devices"
+    );
+
+    let started = build_group(
+        &args,
+        &handle,
+        group(&loaded),
+        with_host(u64::MAX / 2),
+        &health,
+    )
+    .unwrap_or_else(|error| panic!("the split starts: {error}"));
+    let plan = &started.plan;
+    assert_eq!(plan.devices, [DeviceId(0), DeviceId(1)]);
+    assert!(
+        matches!(plan.placement, Placement::ByStepWidth { .. }),
+        "{:?}",
+        plan.placement
+    );
+    assert!(plan.caps.encode.is_none(), "a split runs generation only");
+    assert!(plan.budget.devices.iter().all(|d| d.planned_bytes > 0));
+    assert!(matches!(health.state(), EngineState::Serving { .. }));
+
+    let log = Captured::default();
+    let writer = {
+        let log = log.clone();
+        move || log.clone()
+    };
+    let subscriber =
+        crate::startup::log_subscriber(tracing_subscriber::EnvFilter::new("info"), false, writer);
+    tracing::subscriber::with_default(subscriber, || {
+        let report = started
+            .driver
+            .residency_report()
+            .expect("a split has homes");
+        assert_eq!(report.handoffs.len(), 2, "each direction");
+        crate::startup::log_residency(&report);
+        let view = crate::types::EngineView::new(plan.caps.clone());
+        DriverEngine::new(started.driver, Arc::clone(&handle), view, &health).log_handoffs();
+    });
+    let logged = String::from_utf8(log.0.lock().unwrap().clone()).expect("text");
+    for line in [
+        "width split state",
+        "width split handoff ",
+        "width split handoffs",
+    ] {
+        assert!(logged.contains(line), "{line:?} in {logged}");
+    }
 }
 
 /// An unknown budget on one device of a pipeline is a typed refusal, never room.

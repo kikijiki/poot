@@ -8,8 +8,7 @@ use poot_graph_plan::{
     Target, compile,
 };
 use poot_kernelgen::{
-    ContractionSpec, KernelRequest, RegisterTiling, Schedule, StagedTerms, TiledRows, TiledShape,
-    WeightLayout,
+    ContractionSpec, KernelRequest, RegisterTiling, Schedule, TiledRows, TiledShape, WeightLayout,
 };
 use poot_target::Backend;
 use poot_tensor::DType;
@@ -57,7 +56,7 @@ fn shape() -> TiledShape {
         k: K,
         layout: WeightLayout::Nk,
         rows: TiledRows::Dense,
-        terms: StagedTerms::ONE,
+        narrowed: None,
         weight: poot_kernelgen::StagedWeight::Dense { bits: 16 },
         activation_bits: 32,
     }

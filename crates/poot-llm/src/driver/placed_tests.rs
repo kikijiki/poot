@@ -18,17 +18,22 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use poot_blocks::sampling::SampleSpec;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Collectives, Coordinator, CoordinatorDevice, DetailedTiming, Device, DeviceDispatch,
-    DeviceGroup, DeviceTime, DispatchDeviceTime, Engine, GroupSupport, HostAllocation,
-    MeasuredDeviceTime, NativeCounters, ShareError, SharedMemory, SupportBound, TimingOptions,
+    DeviceGroup, DeviceTime, DispatchDeviceTime, Engine, Executor, GroupSupport, HostAllocation,
+    MeasuredDeviceTime, NativeCounters, RegionLoader, ShareError, SharedMemory, SupportBound,
+    TimingOptions,
 };
+use poot_graph_ir::op::SampleRule;
 use poot_graph_ir::{ElementwiseBinOp, Graph};
 use poot_graph_plan::Capability;
+use poot_graph_plan::test_support::gpu_caps_mut;
 use poot_graph_plan::{
-    CompileOptions, NpuTarget, ShardRule, Target, multi_device::topology::DeviceId,
-    staged::StagedCompileError, staged::StagedProgram, staged::TargetSet,
+    CompileOptions, NpuTarget, Refusal, ShardRule, Target, multi_device::AccountingError,
+    multi_device::DomainKey, multi_device::topology::DeviceId, staged::StagedCompileError,
+    staged::StagedProgram, staged::TargetSet,
 };
 use poot_kernel_ir::Body;
 use poot_kernel_ir::test_support::dispatch::{BoundBytes, run_over_bytes};
@@ -41,19 +46,27 @@ use poot_models::model::{
     StepSpec, TraceError,
 };
 use poot_models::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig, Registry};
+use poot_models::test_support::dense::{Dense, Family};
+use poot_models::test_support::weight_map::Projections;
+use poot_npu::VpuRegionLoader;
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightKey, WeightStore};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::{
-    AieCaps, AieTargetId, Backend, BufferStorage, DeviceCaps, Queried, ShareMechanism, StepWidths,
+    AieCaps, AieTargetId, Backend, BufferStorage, DeviceCaps, MemoryDomain, MemoryTopology,
+    NarrowingContract, Queried, ShareMechanism, StepWidths, VendorCompilerId, VpuCaps, VpuTargetId,
 };
 use poot_tensor::DType;
 use poot_text::{ChatFormat, HermesToolCodec};
 use poot_weights::{AttnRole, FfnRole, WeightId, WeightMap, WeightRole, WeightView};
 
-use super::capacity::{AllocationOwner, CandidatePlanError, Footprint, Planner};
+use super::capacity::{
+    AllocationOwner, Budget, CandidatePlan, CandidatePlanError, CapacityRefusal, DeviceBudget,
+    Footprint, Ledger, Observation, Planner, fit, verify_prepared,
+};
+use super::device_tests::{mixtral_handle, options as device_options};
 use super::error::{DriverError, InvalidOptions, Unsupported};
-use super::open::{BackendChoice, group_of, open_group};
+use super::open::{BackendChoice, WidthSplit, assemble_split, group_of, open_group};
 use super::placement::{Placed, Placement};
 use super::tests::tiny_text;
 use super::{
@@ -596,6 +609,8 @@ struct Interp<const SIDE: u8 = 0> {
     index: usize,
     /// Whether the device exports and imports a host allocation, so it shares a home with a device that does.
     shares: bool,
+    /// Whether the device has memory of its own, as a discrete GPU does, rather than allocating from the host's.
+    local: bool,
     /// The target the device declares in place of the interpreter's own, for a row that needs a device kind
     /// the planner treats differently.
     declared: Option<Target>,
@@ -611,6 +626,9 @@ struct Interp<const SIDE: u8 = 0> {
     timed: bool,
     /// Dispatches replayed since the step began: what a timed device measured.
     replayed: usize,
+    /// The region loader of a device declaring a target whose artifacts are regions, for the rows that plan
+    /// for it: they never execute.
+    loader: Option<Rc<dyn RegionLoader>>,
 }
 
 fn interp(world: &Rc<World>, index: usize) -> Interp {
@@ -630,6 +648,7 @@ impl<const SIDE: u8> Interp<SIDE> {
         Interp {
             index,
             shares: false,
+            local: false,
             declared: None,
             loads_before_refusing: None,
             loaded: 0,
@@ -639,6 +658,7 @@ impl<const SIDE: u8> Interp<SIDE> {
             free_bytes: 1 << 30,
             timed: false,
             replayed: 0,
+            loader: None,
         }
     }
 }
@@ -711,7 +731,12 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
     /// allocation.
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         const HOST_ALLOCATION: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
-        let topology = poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+        let domain = if self.local {
+            MemoryDomain::Local
+        } else {
+            MemoryDomain::Host
+        };
+        let topology = poot_target::MemoryTopology::unmeasured(domain)
             .on_host_of(poot_target::Queried::Known(1 << 40));
         match self.shares {
             true => poot_target::MemoryTopology {
@@ -764,6 +789,10 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
 
     fn target(&self) -> Target {
         self.declared.unwrap_or_else(target)
+    }
+
+    fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
+        self.loader.as_ref()
     }
 
     fn memory(&self) -> Vec<(BufferRole, MemoryCounterSnapshot)> {
@@ -1647,7 +1676,7 @@ fn every_planned_owner_names_a_device_of_the_placement() {
 /// the roomy one and the refusal row goes red.
 #[test]
 fn the_fit_refuses_a_short_rank_of_either_placement_naming_it() {
-    use super::capacity::{Budget, CapacityRefusal, DeviceBudget, FitError, fit};
+    use super::capacity::FitError;
 
     let handle = handle();
     let targets = TargetSet::new(vec![
@@ -2810,25 +2839,148 @@ fn a_split_from_one_token_is_refused_where_the_layout_cannot_pad() {
     );
 }
 
-/// F3: a wide device that declares widths counts rows times tokens, so a row bucket above one is refused at
-/// `prepare`, typed, before an entry compiles. Mutation: leave the rows unchecked (`check_split_shapes`
-/// returns after the policy check); the second bucket prepares and the row goes red.
+/// POOT-1281: a wide device that declares widths counts rows times tokens, so a row bucket takes a width on it
+/// only where their product is declared, and one row always, named or not; a step's prompt rows run on it in
+/// the buckets that were prepared, and each row's result equals the rows stepped alone on one device. The shapes
+/// name two rows only. Two sequences feed their 8-token prompts together in two pieces of four: over widths {4}
+/// each piece is two one-row entries on the wide device, over {4, 8} one two-row entry.
+///
+/// Mutations, each red: prepare every named bucket on the wide device (`ChunkPolicy::prepares` ignores the
+/// declared widths): over {4} the two-row entry runs and the replay counts differ. Do not split a wide group
+/// (`fit_row_buckets` returns it whole): over {4} the step asks for the unprepared two-row entry and is refused.
+/// Walk only the named buckets (`ChunkPolicy::row_counts` adds no one-row bucket): over {4} no wide entry is
+/// prepared at all and the step is refused.
 #[test]
-fn a_wide_device_declaring_widths_is_prepared_for_one_row_only() {
+fn a_wide_device_declaring_widths_runs_its_rows_in_the_buckets_its_widths_take() {
     let handle = by_token_handle();
-    let (driver, _) = split_driver(&handle, false).expect("the split opens");
-    let refused = declaring_widths(driver, 2, &[4])
-        .prepare(&shapes_of(paged_two()))
-        .expect_err("two rows over a declared width are refused");
-    assert!(
-        matches!(
-            refused.error,
-            DriverError::InvalidOptions(InvalidOptions::WideDeviceOneRow { rows: 2 })
-        ),
-        "{}",
-        refused.error
-    );
-    assert_eq!(refused.driver.prepared_entries(), 0, "nothing compiled");
+    let layout = paged_two();
+    let prompts = [long_prompt(8), long_prompt(9)[1..].to_vec()];
+    // Both sequences step their prompts together, or one at a time: the rows each step returned, and the
+    // devices its entries replayed on, in order.
+    let drive = |driver: &mut Driver<Serving>, together: bool, world: &World| {
+        let seqs = prompts
+            .each_ref()
+            .map(|prompt| open_seq(driver, prompt, 4).0);
+        let mut samplers = [Sampler::greedy(), Sampler::greedy()];
+        let mut results = Vec::new();
+        let mut orders = Vec::new();
+        for upto in [4, 8] {
+            let before = world.order.borrow().len();
+            let [first, second] = &mut samplers;
+            let work = RowWork::Prefill { upto };
+            let ran = if together {
+                let mut rows = [
+                    StepRow {
+                        seq: seqs[0],
+                        work,
+                        sampler: first,
+                    },
+                    StepRow {
+                        seq: seqs[1],
+                        work,
+                        sampler: second,
+                    },
+                ];
+                driver.step(&mut rows).expect("the joint step runs")
+            } else {
+                vec![
+                    step_alone(driver, seqs[0], work, first),
+                    step_alone(driver, seqs[1], work, second),
+                ]
+            };
+            results.extend(
+                ran.into_iter()
+                    .map(|result| (result.consumed, result.tokens)),
+            );
+            orders.push(world.order.borrow()[before..].to_vec());
+        }
+        (results, orders)
+    };
+    static TWO: [NonZeroUsize; 1] = [NonZeroUsize::MIN.saturating_add(1)];
+    let two_rows = || ServingShapes {
+        rows: &TWO,
+        ..shapes_of(layout)
+    };
+    let (reference, reference_world) = whole_in(&handle);
+    let mut reference = reference.prepare(&two_rows()).unwrap();
+    let (want, _) = drive(&mut reference, false, &reference_world);
+
+    for (widths, wide_entries) in [(&[4][..], 2), (&[4, 8], 1)] {
+        let (driver, world) = split_driver(&handle, false).expect("the split opens");
+        let mut driver = declaring_widths(driver, 2, widths)
+            .prepare(&two_rows())
+            .expect("the split over declared widths prepares");
+        let (got, orders) = drive(&mut driver, true, &world);
+        assert_eq!(got, want, "{widths:?}: each row as stepped alone");
+        for order in orders {
+            assert_eq!(order, vec![0; wide_entries], "{widths:?}: the wide entries");
+        }
+    }
+}
+
+/// The verify windows `driver` admits, as (rows, width), in order.
+fn windows_of(driver: &Driver<Serving>) -> Vec<(usize, usize)> {
+    let mut windows: Vec<(usize, usize)> = driver
+        .caps()
+        .expect("the driver published its capabilities")
+        .windows
+        .iter()
+        .map(|window| (window.rows.get(), window.width.get()))
+        .collect();
+    windows.sort_unstable();
+    windows
+}
+
+/// POOT-1281: a verify window a split's wide device runs is prepared, like any step, only for the row counts its
+/// declared widths take, and for one row whether or not it is named: both the windows a caller names and the
+/// window a prompt-lookup policy verifies in. The shapes name two rows and a window of four positions, so over
+/// widths {4} only the one-row window exists and over {4, 8} the two-row one too.
+///
+/// Mutations, each red: walk the named rows alone for the named windows (`Driver::extend`); walk them alone for
+/// the policy's window (`prepare_speculation`). Over {4} each admits a two-row window the wide device cannot run
+/// and no one-row window.
+#[test]
+fn a_split_prepares_its_verify_windows_for_the_rows_the_wide_devices_widths_take() {
+    static TWO: [NonZeroUsize; 1] = [NonZeroUsize::MIN.saturating_add(1)];
+    static FOUR: [NonZeroUsize; 1] = [NonZeroUsize::MIN.saturating_add(3)];
+    let handle = by_token_handle();
+    let prepared = |draft: DraftPolicy, windows: &'static [NonZeroUsize], widths: &[usize]| {
+        let world = Rc::new(World::default());
+        let driver = Driver::placed(
+            Arc::clone(&handle),
+            Box::new(coordinator_of_two_types(&world, false)),
+            DriverOptions {
+                draft,
+                ..split_options()
+            },
+            split(),
+        )
+        .expect("the split opens");
+        let driver = declaring_widths(driver, 2, widths)
+            .prepare(&ServingShapes {
+                rows: &TWO,
+                windows,
+                ..shapes_of(paged_two())
+            })
+            .expect("the split over declared widths prepares");
+        windows_of(&driver)
+    };
+    for (widths, windows) in [(&[4][..], &[(1, 4)][..]), (&[4, 8], &[(1, 4), (2, 4)])] {
+        assert_eq!(
+            prepared(DraftPolicy::Off, &FOUR, widths),
+            windows,
+            "the named windows over {widths:?}"
+        );
+        let lookup = DraftPolicy::PromptLookup {
+            ngram: nz(2),
+            k: nz(3),
+        };
+        assert_eq!(
+            prepared(lookup, &[], widths),
+            windows,
+            "the policy's window over {widths:?}"
+        );
+    }
 }
 
 /// F4: when the second direction's handoff entry fails to load, the first direction's retention is dropped
@@ -2954,5 +3106,573 @@ fn a_sequence_opened_in_a_used_slot_runs_no_handoff_for_the_old_rows() {
         driver.handoff_stats().runs,
         before,
         "the wide device starts a fresh sequence from rows both devices hold"
+    );
+}
+
+/// POOT-1281: a prompt piece padded to a declared width is prepared at that width for a request that carries
+/// inputs too, since that is the width its step asks for. A two-token prompt over widths {4} is one piece padded
+/// to four.
+///
+/// Mutation: key the carried entries by the piece's own tokens (`prepare_carried` without `piece_key`); the
+/// carried entry is prepared at width 2, which no step asks for.
+#[test]
+fn a_padded_piece_with_carried_inputs_is_prepared_at_the_width_its_step_runs() {
+    let handle = qwen2_handle();
+    let carried = handle.carriable_inputs();
+    assert!(!carried.is_empty(), "the fixture reads carriable inputs");
+    let (driver, _) = split_driver(&handle, false).expect("the split opens");
+    let shapes = ServingShapes {
+        warm: Warm::Prompts(&[2]),
+        ..paged_serving()
+    };
+    let mut driver = declaring_widths(driver, 2, &[4])
+        .prepare(&shapes)
+        .expect("the split prepares");
+    driver
+        .prepare_carried(&shapes, &carried)
+        .expect("the carried entries prepare");
+    let widths: BTreeSet<usize> = driver
+        .ledger
+        .entries
+        .keys()
+        .filter(|key| !key.carried.is_empty())
+        .map(|key| key.shape.tokens.get())
+        .collect();
+    assert_eq!(widths, BTreeSet::from([4]));
+}
+
+/// POOT-1281: a routed-expert pool that shrinks the prefill chunk keeps the wide device's declared widths: a
+/// Mixtral whose pool serves one token a step cannot feed a wide device that declares width 4 alone, and says
+/// so.
+///
+/// Mutation: rebuild the chunk policy without the split (`with_expert_pool` keeps `ChunkPolicy::new`'s); the pool
+/// is accepted and the wide device would be fed a width it does not compile.
+#[test]
+fn an_expert_pool_under_a_split_keeps_the_wide_devices_declared_widths() {
+    let handle = mixtral_handle();
+    let world = Rc::new(World::default());
+    let driver = Driver::placed(
+        handle,
+        Box::new(coordinator_with_wide(&world, vpu_declaring(&[4]))),
+        device_options(8, 32),
+        split(),
+    )
+    .expect("the split opens");
+    let Err(refused) = driver.with_expert_pool(nz(3)) else {
+        panic!("no declared width fits a one-token chunk");
+    };
+    assert!(
+        matches!(
+            refused,
+            DriverError::InvalidOptions(InvalidOptions::NoStepWidth { wide_from: 2, .. })
+        ),
+        "{refused}"
+    );
+}
+
+/// A planner for the split rows' placement over `coordinator`'s own devices.
+fn split_planner(handle: &Arc<ModelHandle>, coordinator: &Coordinator) -> Planner {
+    Planner::for_executor(
+        Arc::clone(handle),
+        coordinator,
+        split(),
+        poot_graph_plan::CompileLimits::STANDARD,
+    )
+    .expect("a split planner")
+}
+
+/// POOT-1281: the capacity planner plans a width split. Its footprint holds on each device what the prepared
+/// split holds there, and the host staging of the handoffs between the two devices, which the recording devices
+/// state the host's capacity for; the fit holds the host's memory to what the devices allocate there and the
+/// staging together.
+///
+/// Mutations, each red: admit no recording device in `Coordinator::admit_memory` (the planned handoff's staging
+/// has no host capacity and planning is refused); give the planning device no host size in its topology (the
+/// same); leave the staging out of the planned footprint.
+#[test]
+fn the_planner_plans_a_width_split_with_its_host_staging() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let coordinator = coordinator_of_two_types(&world, false);
+    let planned = split_planner(&handle, &coordinator)
+        .plan(split_options(), &serving(), &[])
+        .expect("the split plans");
+    let real = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator),
+        split_options(),
+        split(),
+    )
+    .expect("the split opens")
+    .prepare(&serving())
+    .expect("the split prepares");
+    let staging = real.live_host_staging();
+    assert!(staging > 0, "the handoffs stage through the host");
+    assert_eq!(planned.footprint.host_staging(), staging);
+    let owned = |role: &(BufferRole, u64)| role.0 != BufferRole::Staging && role.1 > 0;
+    for (device, live) in real.live_device_bytes() {
+        let mut live: Vec<_> = live.into_iter().filter(owned).collect();
+        let mut plan: Vec<_> = planned
+            .footprint
+            .role_bytes(device)
+            .expect("bytes")
+            .into_iter()
+            .filter(owned)
+            .collect();
+        live.sort_by_key(|&(role, _)| format!("{role:?}"));
+        plan.sort_by_key(|&(role, _)| format!("{role:?}"));
+        assert_eq!(plan, live, "{device:?}: planned against prepared");
+    }
+    let ledger = Ledger::default();
+    assert_eq!(
+        verify_prepared(
+            &planned.footprint,
+            &real.live_device_bytes(),
+            staging,
+            &Budget::observed(&real.observation(), 0),
+            &ledger
+        ),
+        Ok(())
+    );
+    // Both devices are in the host's memory, which must hold their bytes and the staging.
+    let devices = [DeviceId(0), DeviceId(1)];
+    let need = devices.iter().fold(staging, |sum, &device| {
+        sum + planned.footprint.device_bytes(device).expect("bytes")
+    });
+    let roomy = DeviceBudget::Known {
+        bytes: u64::MAX,
+        reserve: 0,
+    };
+    let budget = |host| {
+        Budget::new()
+            .with(devices[0], roomy)
+            .with(devices[1], roomy)
+            .with_host(&devices, Some(host))
+    };
+    assert_eq!(budget(need).admit(&planned.footprint, &ledger), Ok(()));
+    assert_eq!(
+        budget(need - 1).admit(&planned.footprint, &ledger),
+        Err(CapacityRefusal::OverHost {
+            required: need,
+            charged: 0,
+            available: need - 1,
+        })
+    );
+}
+
+/// Two devices of `domain` on a host of `host` bytes, rank `r` stating a budget of `budgets[r]` bytes.
+fn two_budgeted(domain: MemoryDomain, host: u64, budgets: [u64; 2]) -> TargetSet {
+    let device = |rank: u32| {
+        let mut device = target();
+        gpu_caps_mut(&mut device).memory_budget_bytes = Some(budgets[rank as usize]);
+        let topology = MemoryTopology::unmeasured(domain).on_host_of(Queried::Known(host));
+        (DeviceId(rank), device, topology)
+    };
+    TargetSet::new(vec![device(0), device(1)]).expect("two devices")
+}
+
+/// Fit the candidates `domain`, each the options `options` makes of it, over a planner of `placement` on
+/// `targets`, with a budget that admits any footprint: only planning refuses. Returns the candidate chosen and why
+/// each before it was passed over.
+fn fitted_past_planning(
+    handle: &Arc<ModelHandle>,
+    targets: &TargetSet,
+    placement: Placement,
+    domain: &[usize],
+    options: impl Fn(usize) -> DriverOptions,
+) -> (usize, Vec<CapacityRefusal>) {
+    let planner = Planner::new(
+        Arc::clone(handle),
+        targets,
+        placement,
+        poot_graph_plan::DeviceOptions::none_for(targets),
+    )
+    .expect("a planner");
+    let roomy = DeviceBudget::Known {
+        bytes: u64::MAX,
+        reserve: 0,
+    };
+    let fitted = fit(
+        domain,
+        |&candidate| planner.plan(options(candidate), &serving(), &[]),
+        || {
+            Budget::new()
+                .with(DeviceId(0), roomy)
+                .with(DeviceId(1), roomy)
+                .with_host(&[], Some(u64::MAX))
+        },
+    )
+    .unwrap_or_else(|error| panic!("a smaller candidate fits: {error:?}"));
+    (
+        fitted.chosen,
+        fitted
+            .rejected
+            .into_iter()
+            .map(|rejected| rejected.why)
+            .collect(),
+    )
+}
+
+/// The split options at `capacity` positions.
+fn at_capacity(capacity: usize) -> DriverOptions {
+    DriverOptions {
+        capacity: nz(capacity),
+        ..split_options()
+    }
+}
+
+/// POOT-1281: a candidate of a width split that planning cannot hold, in the host's memory or within one device's
+/// budget, is passed over and a smaller one fits. At 64 positions the split's state homes alone pass a 2000-byte
+/// host; at 32 the homes pass nothing and a compiled entry does.
+///
+/// Mutations, each red: end the search at the homes' refusal; end it at a compiled entry's.
+#[test]
+fn a_split_candidate_planning_cannot_hold_is_passed_over() {
+    let handle = by_token_handle();
+    let small_host = two_budgeted(MemoryDomain::Host, 2000, [1 << 30, 1 << 30]);
+    let (chosen, refused) =
+        fitted_past_planning(&handle, &small_host, split(), &[64, 32, 8], at_capacity);
+    assert_eq!(chosen, 8, "{refused:?}");
+    assert!(
+        matches!(
+            refused[..],
+            [
+                CapacityRefusal::Planning(AccountingError::CapacityExceeded {
+                    domain: DomainKey::Host,
+                    capacity: 2000,
+                    ..
+                }),
+                CapacityRefusal::Planning(AccountingError::CapacityExceeded {
+                    domain: DomainKey::Host,
+                    capacity: 2000,
+                    ..
+                }),
+            ]
+        ),
+        "{refused:?}"
+    );
+
+    let small_narrow = two_budgeted(MemoryDomain::Host, 1 << 40, [1 << 30, 2000]);
+    let (chosen, refused) =
+        fitted_past_planning(&handle, &small_narrow, split(), &[64, 32], at_capacity);
+    assert_eq!(chosen, 32, "{refused:?}");
+    assert!(
+        matches!(
+            refused[..],
+            [CapacityRefusal::Planning(
+                AccountingError::DeviceCapacityExceeded {
+                    device: DeviceId(1),
+                    usable: 2000,
+                    ..
+                }
+            )]
+        ),
+        "{refused:?}"
+    );
+}
+
+/// POOT-1281: a pipeline candidate whose stage passes its device's budget at planning is passed over: a prefill
+/// chunk of eight tokens does not fit the first device, one of one token does.
+///
+/// Mutation: end the search at a compiled entry's refusal.
+#[test]
+fn a_pipeline_candidate_planning_cannot_hold_is_passed_over() {
+    let targets = two_budgeted(MemoryDomain::Local, 1 << 40, [320, 1 << 30])
+        .with_peer_group(&[DeviceId(0), DeviceId(1)]);
+    let (chosen, refused) =
+        fitted_past_planning(&handle(), &targets, pipeline(), &[8, 1], |chunk| {
+            DriverOptions {
+                prefill_chunk: nz(chunk),
+                ..options()
+            }
+        });
+    assert_eq!(chosen, 1, "{refused:?}");
+    assert!(
+        matches!(
+            refused[..],
+            [CapacityRefusal::Planning(
+                AccountingError::CapacityExceeded {
+                    domain: DomainKey::Device(DeviceId(0)),
+                    capacity: 320,
+                    ..
+                }
+            )]
+        ),
+        "{refused:?}"
+    );
+}
+
+/// POOT-1281: a tensor-parallel candidate whose rank passes its device's budget at planning is passed over.
+///
+/// Mutation: end the search at a compiled entry's refusal.
+#[test]
+fn a_tensor_candidate_planning_cannot_hold_is_passed_over() {
+    let targets = two_budgeted(MemoryDomain::Local, 1 << 40, [1 << 30, 1200])
+        .with_peer_group(&[DeviceId(0), DeviceId(1)]);
+    let (chosen, refused) = fitted_past_planning(
+        &by_token_handle(),
+        &targets,
+        tensor(),
+        &[64, 8],
+        at_capacity,
+    );
+    assert_eq!(chosen, 8, "{refused:?}");
+    assert!(
+        matches!(
+            refused[..],
+            [CapacityRefusal::Planning(
+                AccountingError::CapacityExceeded {
+                    domain: DomainKey::Device(DeviceId(1)),
+                    capacity: 1200,
+                    ..
+                }
+            )]
+        ),
+        "{refused:?}"
+    );
+}
+
+/// POOT-1281: over a split with a discrete GPU, the host's memory is held to what the devices in it put there and
+/// the staging, never to what the discrete one holds in memory of its own: a host that can give exactly that much
+/// admits the planned split.
+///
+/// Mutation: observe every device as in the host's memory (`Observation::of` drops the domain filter); the discrete
+/// device's bytes are held to the host and the split is refused.
+#[test]
+fn a_discrete_devices_own_bytes_are_not_held_to_the_hosts_memory() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let discrete = Interp {
+        local: true,
+        ..other_interp(&world, 1, false)
+    };
+    let coordinator = Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), interp(&world, 0)),
+        CoordinatorDevice::new(DeviceId(1), discrete),
+    ])
+    .expect("the two devices form a coordinator");
+    let planned = split_planner(&handle, &coordinator)
+        .plan(split_options(), &serving(), &[])
+        .expect("the split plans");
+    let bytes = |device| planned.footprint.device_bytes(device).expect("bytes");
+    assert!(bytes(DeviceId(1)) > 0, "the discrete device holds bytes");
+    let mut observed = Observation::of(&coordinator);
+    let host = observed.host.as_mut().expect("a coordinator");
+    host.free_bytes = Some(bytes(DeviceId(0)) + planned.footprint.host_staging());
+    assert_eq!(
+        Budget::observed(&observed, 0).admit(&planned.footprint, &Ledger::default()),
+        Ok(())
+    );
+}
+
+/// POOT-1281: the opener refuses a split whose two devices each have memory of their own, which nothing shows to
+/// be two GPUs, naming both; with one of them in the host's memory the split is assembled.
+///
+/// Mutation: assemble whatever the devices' memories are; the two-discrete split opens.
+#[test]
+fn a_split_over_two_devices_with_memory_of_their_own_is_refused_by_name() {
+    let assembled = |wide_local: bool| {
+        let world = Rc::new(World::default());
+        let wide = Interp {
+            local: wide_local,
+            ..interp(&world, 0)
+        };
+        let narrow = Interp {
+            local: true,
+            ..other_interp(&world, 1, false)
+        };
+        assemble_split(
+            &WidthSplit {
+                wide: BackendChoice::Ptx,
+                wide_step_widths: StepWidths::NONE,
+                wide_blob_cache: None,
+                narrow: BackendChoice::Vulkan,
+                wide_from: nz(2),
+            },
+            [
+                CoordinatorDevice::new(DeviceId(0), wide),
+                CoordinatorDevice::new(DeviceId(1), narrow),
+            ],
+            TimingOptions::CountersOnly,
+        )
+        .map(|(_, placement)| placement)
+    };
+    match assembled(true) {
+        Err(DriverError::InvalidOptions(refused)) => assert_eq!(
+            refused,
+            InvalidOptions::SplitOverTwoOwnMemories {
+                wide: "ptx",
+                narrow: "vulkan",
+            }
+        ),
+        other => panic!("expected the split refused, got {other:?}"),
+    }
+    assert_eq!(
+        assembled(false).expect("one device in the host's memory"),
+        split()
+    );
+}
+
+/// An Intel NPU (NPU4) configured for steps of `widths`, under a narrowing contract. SYNTHETIC: a made-up
+/// compiler version and budget, not a device measurement.
+fn vpu_declaring(widths: &[usize]) -> Target {
+    let caps = VpuCaps {
+        target: VpuTargetId::Npu4,
+        compiler: Queried::Known(VendorCompilerId { major: 8, minor: 3 }),
+        memory_budget_bytes: Queried::Known(1 << 30),
+        narrowing: Some(NarrowingContract::new(10_000, 65_504)),
+        step_widths: StepWidths::new(widths.iter().copied()).expect("powers of two"),
+    };
+    Target::Npu(NpuTarget::Vpu {
+        target: caps.target,
+        caps,
+    })
+}
+
+/// A one-layer Qwen2 of the shipped tracer over F32 weights: a model whose step the Intel NPU lowers under a
+/// narrowing contract, with a vocabulary the fake family's text services cover.
+fn qwen2_handle() -> Arc<ModelHandle> {
+    let dense = Dense::new(Family::Qwen2)
+        .vocab(VOCAB)
+        .dims(64, 128, 1)
+        .heads(4, 2)
+        .max_positions(64);
+    let store = dense.store(
+        Projections::Bf16,
+        DType::F32,
+        Some(&|_, shape| vec![0.01; shape.iter().product()]),
+    );
+    let config = dense.config();
+    let raw = RawConfig::HfJson {
+        config: &config,
+        generation: None,
+        preprocessor: None,
+    };
+    let registry = Registry::builtin().expect("the built-in families");
+    Arc::new(
+        ModelHandle::from_checkpoint(&raw, store, &registry, |_| Ok(tiny_text()))
+            .expect("the Qwen2 fixture loads"),
+    )
+}
+
+/// `shapes` of a width split over an Intel NPU configured for steps of 4 as the wide device, planned: the
+/// NPU's programs its own lowering and region loader compile; without `loaders` the planner is given none.
+fn planned_over_npu(
+    shapes: &ServingShapes<'_>,
+    loaders: bool,
+) -> Result<CandidatePlan, CandidatePlanError> {
+    let handle = qwen2_handle();
+    let world = Rc::new(World::default());
+    let npu = Interp {
+        declared: Some(vpu_declaring(&[4])),
+        loader: Some(Rc::new(VpuRegionLoader::new(VpuTargetId::Npu4))),
+        ..interp(&world, 0)
+    };
+    let coordinator = Coordinator::new(vec![
+        CoordinatorDevice::new(DeviceId(0), npu),
+        CoordinatorDevice::new(DeviceId(1), other_interp(&world, 1, false)),
+    ])
+    .expect("the two devices form a coordinator");
+    let planner = if loaders {
+        split_planner(&handle, &coordinator)
+    } else {
+        // The set and compile facts alone, as a caller with no executor to take loaders from states them.
+        Planner::new(
+            Arc::clone(&handle),
+            &coordinator.target_set(),
+            split(),
+            coordinator.device_options(poot_graph_plan::CompileLimits::STANDARD),
+        )
+        .expect("a split planner")
+    };
+    planner.plan(split_options(), shapes, &[])
+}
+
+/// The split rows' contiguous shapes with the full logits head.
+fn npu_shapes() -> ServingShapes<'static> {
+    ServingShapes {
+        heads: &[EntrySuffix::Logits],
+        ..serving()
+    }
+}
+
+/// The planner's refusal of an equation `refused` carries, as the driver states it.
+fn plan_refusal(refused: &CandidatePlanError) -> &Refusal {
+    let CandidatePlanError::Driver(DriverError::Unsupported(Unsupported::Plan(refusal))) = refused
+    else {
+        panic!("{refused:?}")
+    };
+    refusal
+}
+
+/// POOT-1281: over a real Intel NPU target, which compiles only the step widths it is configured for and
+/// refuses any other with `StepWidth`, a split feeds it those widths alone and plans: its prompt pieces at 4, its
+/// narrower ones on the other device, and the handoffs between them staged through the host. The NPU's programs
+/// are compiled by its own lowering and region loader.
+///
+/// Mutations, each red: feed the wide device the driver's own pieces (`ChunkPolicy::admitted_pieces` ignores
+/// `wide`), and a width of 2 reaches the NPU, which refuses it with `StepWidth`; plan an executor's devices without
+/// their region loaders (`Planner::for_executor` records none), and the NPU's regions are refused for want of one.
+#[test]
+fn a_split_over_the_intel_npu_feeds_it_only_the_widths_it_compiles() {
+    let planned = planned_over_npu(&npu_shapes(), true).expect("the NPU split plans");
+    assert!(planned.footprint.host_staging() > 0);
+    assert!(planned.footprint.device_bytes(DeviceId(0)).expect("bytes") > 0);
+}
+
+/// POOT-1710: the Intel NPU lowers the greedy head, so a split that prepares it plans the wide entries with their
+/// pick on the NPU, under the same widths as the logits head.
+///
+/// Mutation: delete the greedy `SampleToken` arm of `opset_op`; the plan is refused at `SampleToken`.
+#[test]
+fn a_split_whose_wide_npu_runs_the_greedy_head_plans_both_devices() {
+    let greedy = ServingShapes {
+        heads: &[EntrySuffix::GREEDY],
+        ..npu_shapes()
+    };
+    let planned = planned_over_npu(&greedy, true).expect("the NPU lowers the greedy head");
+    assert!(planned.footprint.host_staging() > 0);
+    assert!(planned.footprint.device_bytes(DeviceId(0)).expect("bytes") > 0);
+}
+
+/// POOT-1281: a model the Intel NPU refuses is the planner's typed refusal, naming the equation and what the
+/// NPU lacks; nothing runs the wide step elsewhere. It lowers the greedy pick only, so a split that prepares a
+/// drawing head on it is refused at its first op without a lowering; and no `I32` arithmetic, which the paged KV
+/// layout's block addresses are, so the paged split is refused too. A stand-in with no region loader for the NPU
+/// is refused as the engine refuses one.
+///
+/// Mutation: in `narrow_to_device_precision` leave the narrowed operands of an equation with no opset op as they
+/// are (widen back for picks only); the first refusal becomes an invalid graph edit.
+#[test]
+fn a_split_whose_wide_npu_refuses_the_model_is_the_planners_typed_refusal() {
+    let drawing = ServingShapes {
+        heads: &[EntrySuffix::Sample(SampleSpec::draw(SampleRule::Gumbel))],
+        ..npu_shapes()
+    };
+    let refused = planned_over_npu(&drawing, true).expect_err("the NPU lowers no draw");
+    let refusal = plan_refusal(&refused);
+    assert!(
+        matches!(refusal.op, poot_graph_ir::OpKind::RandomUniform { .. })
+            && refusal.missing == Capability::VpuOpset,
+        "{refused:?}"
+    );
+    let paged = ServingShapes {
+        heads: &[EntrySuffix::Logits],
+        ..paged_serving()
+    };
+    let refused = planned_over_npu(&paged, true).expect_err("the NPU lowers no I32 arithmetic");
+    let refusal = plan_refusal(&refused);
+    assert!(
+        matches!(
+            refusal.op,
+            poot_graph_ir::OpKind::Binary(ElementwiseBinOp::Mul)
+        ) && refusal.missing == Capability::DtypeLowering,
+        "{refused:?}"
+    );
+    let unloadable =
+        planned_over_npu(&npu_shapes(), false).expect_err("no loader compiles the NPU's regions");
+    assert!(
+        format!("{unloadable:?}").contains("NoRegionLoader"),
+        "{unloadable:?}"
     );
 }

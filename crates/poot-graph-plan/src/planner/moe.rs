@@ -170,7 +170,7 @@ fn indexed_tiled_shape(
         k,
         layout,
         rows,
-        terms: kg::StagedTerms::of(precision, None, kg::stored_fragment_dtype(weight)),
+        narrowed: precision.fragment_dtype(),
         weight: kg::StagedWeight::Dense {
             bits: kg::dense_value_bits(weight),
         },

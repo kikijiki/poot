@@ -1045,9 +1045,9 @@ fn evaluate_bf16_weight_matmul(
     if precision.is_exact() {
         ops::contraction::matmul_accumulate(
             activation.shape(),
-            &[&|flat| activation_values[flat]],
+            &|flat| activation_values[flat],
             weight_shape,
-            &[&value],
+            &value,
             out_shape,
             out,
         );

@@ -1,6 +1,6 @@
 //! The kernels an engine loaded on its device, how it compiles them, and what its device brings to a compile.
 
-use crate::device::{CopyKernel, CopyMechanism, Device, LaunchKind, RegionLoader};
+use crate::device::{CopyKernel, CopyMechanism, Device, LaunchKind};
 use crate::engine::device_error;
 use crate::error::{DeviceLoadError, ExecError, TargetMismatch};
 use crate::shared_kernels::{SharedKernels, SharedKernelsMismatch};
@@ -21,7 +21,7 @@ pub(super) struct KernelTable<D: Device> {
     /// different bodies (SC-024), and a string-keyed fast path here would alias the second one onto
     /// the first's kernel before ever reaching `cache`'s own content-keyed lookup below.
     index: HashMap<poot_codegen::KernelId, usize>,
-    /// The regions this table loaded, by the identity the device's [`RegionLoader`] gave each artifact, with
+    /// The regions this table loaded, by the identity the device's [`crate::RegionLoader`] gave each artifact, with
     /// the loaded index and the launch its dispatches carry. Empty for a device that runs per-equation
     /// kernels.
     regions: HashMap<String, (usize, LaunchKind)>,
@@ -126,7 +126,7 @@ impl<D: Device> KernelTable<D> {
             return facts.clone();
         }
         poot_graph_plan::DeviceFacts {
-            npu: device.region_loader().map(RegionLoader::lowering),
+            npu: device.region_loader().map(|loader| loader.lowering()),
             register_feedback: self.register_feedback(device, limits.max_artifact_bytes),
         }
     }
@@ -227,7 +227,7 @@ impl<D: Device> KernelTable<D> {
         Ok(index)
     }
 
-    /// Kernel index and launch for `region` of `program`, compiled by the device's [`RegionLoader`] and loaded
+    /// Kernel index and launch for `region` of `program`, compiled by the device's [`crate::RegionLoader`] and loaded
     /// on first use. Every refusal is a typed [`DeviceLoadError`] naming the region; nothing is loaded on any of
     /// them.
     pub(super) fn region_kernel(

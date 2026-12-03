@@ -231,9 +231,9 @@ dead-pub:
 aie-link-driver:
     python3 crates/poot-npu/aie-link/poot-aie-link.py --self-test
 
-# Build and lint poot-npu with its `xdna` feature (XRT shim, device, device rows) against the current workspace APIs.
-# The default build compiles the crate to its documentation only, so without this recipe the device code can rot
-# unseen (it did, 2026-10-12 to 2026-10-17, POOT-1158). The feature needs `nix develop .#npu`; where that shell
+# Build and lint poot-npu with its `xdna` feature (XRT shim, device, device rows), and the driver and server that open
+# it, against the current workspace APIs. The default build compiles the crate to its documentation only, so without
+# this recipe the device code can rot unseen (it did, 2026-10-12 to 2026-10-17, POOT-1158). The feature needs `nix develop .#npu`; where that shell
 # cannot be entered the recipe FAILS, unless POOT_ALLOW_NO_NPU_SHELL=1 says that this host has none (the laptop):
 # then it says so and builds nothing. It builds only: the device rows run in `test-device-npu`.
 npu-build:
@@ -247,14 +247,14 @@ npu-build:
         echo "npu-build: nix develop .#npu cannot be entered; poot-npu --features xdna was not built (set POOT_ALLOW_NO_NPU_SHELL=1 on a host that has no NPU shell)" >&2
         exit 1
     fi
-    nix develop .#npu -c cargo clippy -p poot-npu --features xdna --all-targets -- -D warnings
+    nix develop .#npu -c cargo clippy -p poot-npu -p poot-llm -p poot-serve --features poot-npu/xdna,poot-llm/xdna,poot-serve/xdna --all-targets -- -D warnings
 
 # Build and lint poot-npu with its `vpu` feature (the Intel NPU device over Level Zero, the blob cache, the device
-# rows) against the current workspace APIs. The Level Zero loader, the NPU driver and its compiler are `dlopen`ed,
-# so this builds in the default shell; only running the rows needs `nix develop .#npu-intel`. It builds only: the
-# rows run in `test-device-vpu`.
+# rows), and the driver and server that open it, against the current workspace APIs. The Level Zero loader, the NPU
+# driver and its compiler are `dlopen`ed, so this builds in the default shell; only running the rows needs
+# `nix develop .#npu-intel`. It builds only: the rows run in `test-device-vpu`.
 vpu-build:
-    cargo clippy -p poot-npu --features vpu --all-targets -- -D warnings
+    cargo clippy -p poot-npu -p poot-llm -p poot-serve --features poot-npu/vpu,poot-llm/vpu,poot-serve/vpu --all-targets -- -D warnings
 
 # each workspace library builds alone (`cargo check --workspace` unifies features and hides a gated import: POOT-1296)
 crates-standalone:
@@ -605,15 +605,31 @@ test-device-npu:
 # in `nix develop .#npu-intel` (the Level Zero loader, the NPU driver and its compiler on LD_LIBRARY_PATH). Each
 # row takes `/tmp/poot-vpu.lock` itself, so the recipe does not. POOT_REQUIRE_INTEL_NPU=1 is set by the backend
 # wrapper: an absent device or driver stack fails the lane, it never skips; the required-case gate then checks
-# every row ran.
+# every row ran. The width split rows (POOT-1710) also drive the laptop's Arc iGPU over wgpu, which the lane
+# requires too.
 test-device-vpu:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin vpu {{results}}/device-vpu/results.xml
     status=0; \
     nix develop .#npu-intel -c scripts/with-required-backend.sh POOT_REQUIRE_INTEL_NPU \
-        env POOT_REQUIRE_MODELS=1 \
+        env POOT_REQUIRE_MODELS=1 POOT_REQUIRE_WGPU=1 \
         {{nextest}} --profile device-vpu --test-threads=1 {{vpu_lane}} || status=$?; \
     scripts/check-required-cases.py check vpu {{results}}/device-vpu/results.xml || status=$?; \
+    exit $status
+
+# The width split's time-to-first-token receipts, in release, on the Lunar Lake laptop: the Intel NPU prefill and
+# the Arc iGPU decode of Qwen2.5-0.5B against the all-iGPU run, with the handoff (POOT-1710), and the split's first
+# and second starts, each a process of its own (POOT-1714). They print the figures. Each of the two pays the NPU's
+# vendor compiles at its cache length once, about ten minutes each. Then the required-case gate.
+test-vpu-ttft:
+    scripts/check-required-cases.py --self-test
+    scripts/check-required-cases.py begin vpu-ttft {{results}}/lane-vpu-ttft/results.xml
+    status=0; \
+    nix develop .#npu-intel -c scripts/with-required-backend.sh POOT_REQUIRE_INTEL_NPU \
+        env POOT_REQUIRE_MODELS=1 POOT_REQUIRE_WGPU=1 \
+        {{nextest}} --profile lane-vpu-ttft --release --test-threads=1 --run-ignored all --no-capture \
+        -p poot-npu-rows --features poot-npu/vpu -E "$(scripts/check-lane-coverage.py --lane-filter vpu-ttft)" || status=$?; \
+    scripts/check-required-cases.py check vpu-ttft {{results}}/lane-vpu-ttft/results.xml || status=$?; \
     exit $status
 
 # Level Zero device rows (POOT-1164) through poot-l0-runtime: the Intel NPU's graph extension (IR compiled by the

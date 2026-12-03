@@ -788,15 +788,14 @@ fn compile_refusal(
 
 /// POOT-1665: under the default operand-precision policy the precision pass narrows an AIE matmul to bf16
 /// wherever the matrix unit's schedule plans it (an F32 `A` over a BF16 or an F32 `B`), and the planner puts it
-/// on the unit; under `Exact`, under `Split` (the unit reads no split operand), or where no tiling cuts into
-/// whole fragments, an F32 matmul keeps the scalar schedule. A BF16 operand has no schedule off the unit: read
-/// exactly it is refused as `DtypeLowering`, and one the unit cannot cut is refused with the unit's own
-/// refusal. A BF16 result has no AIE schedule.
+/// on the unit; under `Exact`, or where no tiling cuts into whole fragments, an F32 matmul keeps the scalar
+/// schedule. A BF16 operand has no schedule off the unit: read exactly it is refused as `DtypeLowering`, and one
+/// the unit cannot cut is refused with the unit's own refusal. A BF16 result has no AIE schedule.
 ///
 /// Mutation: answer `None` for an AIE target in `Target::fragment_units`: the BF16 weight is refused as
-/// `DtypeLowering` where the first case expects the matrix unit's schedule. Mutation: drop the matrix-unit
-/// schedule filter in `aie_matrix_unit_runs`: the `Split` matmul is refused as `DtypeLowering` instead of
-/// staying exact.
+/// `DtypeLowering` where the first case expects the matrix unit's schedule. Mutation: answer `Ok(true)` in
+/// `aie_matrix_unit_runs` without planning: the 6 x 16 x 8 F32 matmul is narrowed and refused as `AieSchedule`
+/// instead of staying exact.
 #[test]
 fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
     use poot_graph_ir::{FragmentDtype, MatmulPrecision, OperandPrecision};
@@ -817,14 +816,11 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
             "{weight:?}"
         );
     }
-    for policy in [MatmulPrecision::Exact, MatmulPrecision::Split] {
-        let program = compiled_matmul([16, 64, 32], DType::F32, policy).unwrap();
-        assert_eq!(
-            contraction_of(&program),
-            (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1)),
-            "{policy:?}"
-        );
-    }
+    let program = compiled_matmul([16, 64, 32], DType::F32, MatmulPrecision::Exact).unwrap();
+    assert_eq!(
+        contraction_of(&program),
+        (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1)),
+    );
     // Rows, `K` and columns that are not whole 4 x 8 x 8 fragments: the pass leaves each exact.
     for extents in [[6, 16, 8], [4, 12, 8], [4, 16, 12]] {
         let program = compiled_matmul(extents, DType::F32, MatmulPrecision::DEFAULT).unwrap();

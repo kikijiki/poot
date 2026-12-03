@@ -20,7 +20,8 @@
 //! POOT_MODELS_DIR=$HOME/models nix develop .#npu-intel -c cargo nextest run -p poot-npu-rows --test vpu_qwen_prompt --test-threads=1 --no-capture
 //! ```
 
-use std::fs::File;
+mod common;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,11 +32,8 @@ use poot_executor_parity::token_step::TokenStep;
 use poot_graph_ir::{Builder, Graph};
 use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileLimits, WeightFormats, bind_packed_weights, staged::StagedProgram};
-use poot_load::gguf::{GgufIndex, read_gguf};
 use poot_models::model::{KvDtype, StepShape, StepSpec};
-use poot_models::registry::{RawConfig, Registry};
 use poot_npu::{VpuConfig, VpuDevice};
-use poot_quant::StoredBytes;
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_target::{Queried, StepWidths, VendorCompilerId};
@@ -129,13 +127,7 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
         return;
     };
     // The lock first: two runs never share the device.
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open("/tmp/poot-vpu.lock")
-        .expect("open the NPU lock file");
-    lock.lock().expect("take the NPU lock");
+    let lock = common::lock();
     let config = VpuConfig {
         run_timeout: Duration::from_secs(120),
         cache_dir: Some(std::env::temp_dir().join("poot-vpu-qwen-prompt-cache")),
@@ -154,14 +146,7 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
     );
     let mut engine = Engine::new(device);
 
-    // The checkpoint, mapped once; the family builds the model over it.
-    let bytes = StoredBytes::map(File::open(&path).unwrap()).unwrap();
-    let index = GgufIndex::parse_shards(&[bytes]).unwrap();
-    let raw = RawConfig::Gguf(&index);
-    let store = read_gguf(&index).unwrap();
-    let parts = Registry::builtin().unwrap().build(&raw, &store).unwrap();
-    let model = parts.model;
-    let store = Arc::new(parts.store.unwrap_or(store));
+    let (model, store) = common::model(&path);
     let map = Arc::new(model.weights().clone());
 
     let shape = StepShape::new(

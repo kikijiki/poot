@@ -13,8 +13,7 @@ use crate::predicates::{
 use crate::refusal::Site;
 use crate::types::ScratchDecl;
 use poot_graph_ir::{
-    AttentionAttrs, KeyLayout, KvBound, MaskOperand, OperandPrecision, SelectedAttentionAttrs,
-    SinkOperand,
+    AttentionAttrs, KeyLayout, KvBound, MaskOperand, SelectedAttentionAttrs, SinkOperand,
 };
 use poot_kernelgen::{
     AttentionCombineSpec, AttentionRows, AttentionSchedule, AttentionSink, AttentionSpec, KeyBound,
@@ -131,20 +130,14 @@ pub(super) fn plan(
     // This is the GPU planner: an AIE target never reaches it (an NPU target plans through its own schedule).
     // A multi-row attention whose rows can share staged key blocks takes the tiled schedule; a decode row may
     // split its keys instead.
-    // The tiled schedule stages one tile per operand, so a split operand (which has a `lo` tile as well) runs the
-    // streaming schedules, which read every operand through the same declared rounding.
-    let tiling = match precision {
-        OperandPrecision::Split(_) => None,
-        _ => attention_tiling(&streaming, caps),
-    };
-    if let Some(schedule) = tiling {
+    if let Some(schedule) = attention_tiling(&streaming, caps) {
         let tiled = AttentionSpec {
             schedule,
             ..streaming
         };
         return row_runs(site, tiled, backend, caps);
     }
-    // The streaming and split-KV schedules are exact: a narrowed or split read with no matrix-unit tiling is refused.
+    // The streaming and split-KV schedules are exact: a narrowed read with no matrix-unit tiling is refused.
     super::matmul::refuse_unless_exact(site, *precision)?;
     match attention_splits(&streaming, caps) {
         None => row_runs(site, streaming, backend, caps),

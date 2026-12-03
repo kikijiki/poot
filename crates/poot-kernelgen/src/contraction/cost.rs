@@ -22,6 +22,7 @@ use poot_target::calibration::CostRatios;
 use super::{RegisterTiling, TiledRows, TiledShape};
 use crate::data_movement::expert_group_scan_steps;
 use crate::microtile::{FRAGMENT_LANES, MicroTile};
+use crate::precision::rounding_ops;
 
 /// The issue cost, in FMAs, of what one lane does per staged `K` value: an FMA per accumulator (the unit), an LDS
 /// read per operand value of the step and a staged value (a global load, its LDS write and its share of the round's
@@ -162,9 +163,9 @@ impl ContractionCost {
             }
         };
         // A staged value of a narrowed operand also takes its rounding (and, into a fragment tile, the narrowing cast).
-        let rounding = shape.terms.rounding_ops(caps.rounding_conversions) as f64
+        let rounding = rounding_ops(shape.narrowed, caps.rounding_conversions) as f64
             + f64::from(u8::from(
-                matches!(tiling.micro, MicroTile::Fragment(_)) && shape.terms.fragment.is_some(),
+                matches!(tiling.micro, MicroTile::Fragment(_)) && shape.narrowed.is_some(),
             ));
         let tiles = shape.blocks
             * shape.working_row_tiles(tile_rows)

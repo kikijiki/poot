@@ -325,7 +325,6 @@ pub struct StateReport {
     /// Its homes: one when both devices address one allocation.
     pub homes: usize,
     /// Why the state has two homes, when it does.
-    // dead-pub: awaits POOT-1281: the binary prints how its width split homes the carried state
     pub staged_because: Option<ExchangeReason>,
 }
 
@@ -339,10 +338,8 @@ pub struct HandoffReport {
     /// The way the bytes travel.
     pub route: Route,
     /// The bytes the run's transfers carry, padding included.
-    // dead-pub: awaits POOT-1281: the binary prints how its width split homes the carried state
     pub bytes_per_run: u64,
     /// Seconds the transfers take over every hop of the route; `None` where a link's cost is not measured.
-    // dead-pub: awaits POOT-1281: the binary prints how its width split homes the carried state
     pub seconds_per_run: Option<f64>,
 }
 
@@ -352,10 +349,8 @@ pub struct HandoffReport {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidencyReport {
     /// Every carried state.
-    // dead-pub: awaits POOT-1281: the binary prints how its width split homes the carried state
     pub states: Vec<StateReport>,
     /// One entry per direction a handoff runs in; none when every home is shared.
-    // dead-pub: awaits POOT-1281: the binary prints how its width split homes the carried state
     pub handoffs: Vec<HandoffReport>,
 }
 
@@ -754,7 +749,6 @@ fn handoff_rows_error(error: poot_graph_plan::handoff::HandoffRowsError) -> Driv
 
 impl<S: super::State> Driver<S> {
     /// What the driver has handed between the two devices of a width split; all zero for any other placement.
-    // dead-pub: awaits POOT-1281: the binary prints what its width split handed between the devices
     pub fn handoff_stats(&self) -> HandoffStats {
         self.runtime
             .homes
@@ -764,7 +758,6 @@ impl<S: super::State> Driver<S> {
 
     /// How a width split homes the carried state and what a handoff run carries and costs; `None` before
     /// the first entry is prepared (the homes wait for the KV layout) and for any other placement.
-    // dead-pub: awaits POOT-1281: the binary prints how its width split homes the carried state
     pub fn residency_report(&self) -> Option<ResidencyReport> {
         self.runtime.homes.as_ref().map(Homes::report)
     }

@@ -13,8 +13,9 @@ use std::time::Duration;
 use clap::Parser;
 use poot_executor::DetailedTiming;
 use poot_llm::driver::MatmulPrecision;
-use poot_llm::driver::{BackendChoice, LoadOptions};
+use poot_llm::driver::{BackendChoice, LoadOptions, UnknownBackend, WidthSplit};
 use poot_models::model::{KvDtype, UnknownKvDtype};
+use poot_target::{NotAPowerOfTwo, StepWidths};
 use poot_text::ChatTemplateOverride;
 
 use crate::admin::{AdminKey, LoraAdminPolicy};
@@ -94,6 +95,8 @@ pub(crate) enum PlacementSpec {
     Pipeline { ordinals: Vec<usize> },
     /// Every GPU is one rank of a tensor-parallel group.
     Tensor { ordinals: Vec<usize> },
+    /// A width split over two devices: the wide one `--wide-device` names and `--backend`'s.
+    Split(WidthSplit),
 }
 
 /// The command line, parsed into typed values. Every field's parser is strict.
@@ -110,9 +113,9 @@ pub(crate) struct ServeConfig {
     /// the port, since it cannot know which names reach the machine.
     #[arg(default_value = "127.0.0.1:8080")]
     pub(crate) addr: String,
-    /// The device backend: wgpu, rocm, ptx, vulkan, or auto (PTX if a CUDA device opens, else ROCm if an
-    /// HSA GPU agent opens, else wgpu). A model the chosen backend refuses fails startup; no other
-    /// backend is tried.
+    /// The device backend: wgpu, rocm, ptx, vulkan, vpu or xdna (an NPU, in a build with its feature), or auto
+    /// (PTX if a CUDA device opens, else ROCm if an HSA GPU agent opens, else wgpu). A model the chosen
+    /// backend refuses fails startup; no other backend is tried.
     #[arg(long, default_value_t = BackendChoice::Auto)]
     pub(crate) backend: BackendChoice,
     /// Where the model runs: `single` (the backend's default device), `pipeline:ORD,ORD,...` (one layer
@@ -121,6 +124,40 @@ pub(crate) struct ServeConfig {
     /// fails startup.
     #[arg(long, default_value = "single", value_name = "PLACEMENT", value_parser = parse_placement)]
     pub(crate) placement: PlacementSpec,
+    /// Split the model by step width over a second device (experimental): steps of at least `--wide-from`
+    /// tokens per row run on DEVICE, narrower ones on `--backend`'s device, which hands the sequence's KV
+    /// across. DEVICE is wgpu, rocm, ptx, vulkan or vpu (an Intel NPU, in a build with the `vpu` feature,
+    /// with `--wide-step-widths` and `--wide-blob-cache`); not `auto`, and not yet `xdna`, whose NPU declares
+    /// no step widths. A split serves generation only: no embedding request, no draft model and no adapter. A
+    /// model either device refuses fails startup.
+    #[arg(
+        long,
+        value_name = "DEVICE",
+        value_parser = parse_wide_device,
+        requires = "wide_from",
+        requires_if("vpu", "wide_step_widths"),
+        requires_if("vpu", "wide_blob_cache"),
+        conflicts_with = "placement"
+    )]
+    pub(crate) wide_device: Option<BackendChoice>,
+    /// With `--wide-device`: the fewest tokens per row of a step the wide device runs. At least 1.
+    #[arg(long, value_name = "TOKENS", value_parser = parse_wide_from, requires = "wide_device")]
+    pub(crate) wide_from: Option<NonZeroUsize>,
+    /// With `--wide-device vpu`: the step widths the Intel NPU is configured for, in tokens times rows, each a
+    /// power of two (`64,128`). It compiles no other width.
+    #[arg(
+        long,
+        value_name = "W,...",
+        value_parser = parse_step_widths,
+        requires = "wide_device"
+    )]
+    pub(crate) wide_step_widths: Option<StepWidths>,
+    /// With `--wide-device vpu`: the directory the Intel NPU keeps its compiled graphs in, so a later start
+    /// loads them instead of compiling again. An entry is loaded only for the same graph, options, device,
+    /// driver and compiler. A directory that takes no new file fails startup. The directory holds code the
+    /// device runs: give it to no one else to write.
+    #[arg(long, value_name = "DIR", requires = "wide_device")]
+    pub(crate) wide_blob_cache: Option<PathBuf>,
     /// Rows the engine is fitted for: concurrent sequences of a generative model (default 4), texts per
     /// request of an embedding or rerank model (default 32; a generative model's embeddings take the
     /// same rows). The memory fit may reduce it. At least 1.
@@ -164,13 +201,13 @@ pub(crate) struct ServeConfig {
     /// model's own preference applies, else f16. Attention computes in f32 whichever is stored.
     #[arg(long, value_name = "DTYPE", value_parser = parse_kv_dtype)]
     pub(crate) kv_dtype: Option<KvDtype>,
-    /// How contraction and attention operands are read: `exact` (as the graph declares them), `narrow` (rounded
-    /// to the target's matrix-unit dtype where it has one, accumulated in f32) or `split` (hi + lo parts of that
-    /// dtype, near-f32 accuracy). Without it the engine default (`narrow`) applies. A target with no matrix unit runs
-    /// `exact` whichever is asked.
+    /// How contraction and attention operands are read: `exact` (as the graph declares them) or `narrow` (a
+    /// permission to round them to the target's matrix-unit dtype where the planner uses a matrix-unit schedule,
+    /// accumulated in f32). Without it the engine default
+    /// (`narrow`) applies. A target with no matrix unit runs `exact` whichever is asked.
     #[arg(long, value_name = "POLICY", value_parser = parse_matmul_precision)]
     pub(crate) matmul_precision: Option<MatmulPrecision>,
-    /// Debug aid: find where a narrowed run leaves f16's range. Every operand a `narrow` or `split` op rounds to
+    /// Debug aid: find where a narrowed run leaves f16's range. Every operand a `narrow` op rounds to
     /// f16 gets a witness, and a step with an element past f16's range fails with a validation fault naming the
     /// first op, its layer and the operand's role, instead of a non-finite logit. Costs a row reduction per
     /// watched value and a validation readback per step; off by default, when programs carry no witness.
@@ -315,6 +352,22 @@ pub(crate) struct ServeConfig {
 }
 
 impl ServeConfig {
+    /// Where the model runs: the width split `--wide-device` names beside `--backend`'s device, else what
+    /// `--placement` says.
+    pub(crate) fn placement_spec(&self) -> PlacementSpec {
+        match (self.wide_device, self.wide_from) {
+            (Some(wide), Some(wide_from)) => PlacementSpec::Split(WidthSplit {
+                wide,
+                wide_step_widths: self.wide_step_widths.unwrap_or(StepWidths::NONE),
+                wide_blob_cache: self.wide_blob_cache.clone(),
+                narrow: self.backend,
+                wide_from,
+            }),
+            // The command line requires each of the two with the other.
+            _ => self.placement.clone(),
+        }
+    }
+
     /// The load options the flags name: the chat template override, when given.
     pub(crate) fn load_options(&self) -> LoadOptions {
         LoadOptions {
@@ -389,7 +442,7 @@ pub(crate) enum ConfigError {
     DrainTimeout(#[from] DrainTimeoutError),
     #[error("{what} {raw:?} is not a positive integer")]
     NotPositive { what: &'static str, raw: String },
-    #[error("{raw:?}: expected exact, narrow or split")]
+    #[error("{raw:?}: expected exact or narrow")]
     MatmulPrecision { raw: String },
     #[error(transparent)]
     KvDtype(#[from] UnknownKvDtype),
@@ -408,6 +461,39 @@ pub(crate) enum ConfigError {
     },
     #[error("the LoRA admin key must be one non-empty RFC 6750 b64token")]
     KeyShape,
+    #[error(transparent)]
+    Backend(#[from] UnknownBackend),
+    #[error("the wide device of a split is named: auto is not one")]
+    AutoWideDevice,
+    /// The AMD XDNA2 NPU declares no step width, so no step of a split could be fed to it.
+    #[error(
+        "the AMD XDNA2 NPU declares no step widths yet, so it cannot be the wide device of a split"
+    )]
+    XdnaWideDevice,
+    #[error(transparent)]
+    StepWidth(#[from] NotAPowerOfTwo),
+}
+
+/// The wide device of a width split: a backend by name, never `auto`, and never one that can take no step.
+fn parse_wide_device(raw: &str) -> Result<BackendChoice, ConfigError> {
+    match raw.parse::<BackendChoice>()? {
+        BackendChoice::Auto => Err(ConfigError::AutoWideDevice),
+        BackendChoice::Xdna => Err(ConfigError::XdnaWideDevice),
+        named => Ok(named),
+    }
+}
+
+fn parse_wide_from(raw: &str) -> Result<NonZeroUsize, ConfigError> {
+    positive(raw, "the split's step width")
+}
+
+/// A comma list of step widths, each a power of two.
+fn parse_step_widths(raw: &str) -> Result<StepWidths, ConfigError> {
+    let widths = raw
+        .split(',')
+        .map(|width| positive(width, "a step width").map(NonZeroUsize::get))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(StepWidths::new(widths)?)
 }
 
 fn parse_placement(spec: &str) -> Result<PlacementSpec, ConfigError> {

@@ -20,6 +20,12 @@
 //! [`Capability::NarrowingContract`], and BF16 or F64 arithmetic, which no contract covers, with
 //! [`Capability::Arithmetic`].
 //!
+//! The greedy `SampleToken` lowers to [`VpuOp::GreedyPick`] (POOT-1710); the draws are refused. It picks from
+//! the values the device computed, so its token is exact over those and can differ from an F32 device's where
+//! two logits are closer than the narrowing error. Because the logits are not published once the pick reads
+//! them, the range check of results never sees them: the pick itself takes a magnitude at the contract's range
+//! edge or past it as not finite, so a saturated overflow faults the request instead of winning.
+//!
 //! Data movement is bit exact (POOT-1694): a value the graph only moves is never narrowed, contract or not. For
 //! F32 that takes more than leaving its dtype alone, because the vendor compiler converts FP32 tensors it only
 //! moves too, so such a value crosses the device as I32 words ([`plan_vpu_region`]).
@@ -27,10 +33,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuScalar, VpuTensor, VpuValue};
-use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp};
+use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp, SampleRule};
 use poot_graph_ir::{
-    Atom, EditError, Eqn, ForwardSlotMap, Graph, IndexRange, OpKind, Scalar, Slot, Storage,
-    TensorType, ValueId, ValueMeta,
+    Atom, EditError, Eqn, ForwardSlotMap, Graph, GraphEdit, IndexRange, LayerIndex, OpKind, Scalar,
+    Slot, Storage, TensorType, ValueId, ValueMeta,
 };
 use poot_graph_plan::{Capability, NpuRegionRefusal, Region, StorageGap};
 use poot_target::{VpuCaps, VpuTargetId};
@@ -264,6 +270,27 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
     match class {
         OpClass::Arithmetic => arithmetic(op),
         OpClass::Movement => movement(op),
+        OpClass::Pick => {
+            // The device compares in its arithmetic width, so an F32 operand is picked from only under the
+            // contract, as the widening of the value `narrow_to_device_precision` narrowed. The contract's
+            // range is the magnitude from which the pick takes a value as not finite: the device saturates
+            // overflows to it.
+            let Some(contract) = caps.narrowing else {
+                return Err(Capability::NarrowingContract { dtype: DType::F32 });
+            };
+            let &[Atom::Value(logits)] = eqn.inputs.as_slice() else {
+                return Err(Capability::DtypeLowering);
+            };
+            if g.aval(logits).dtype != DType::F32 {
+                return Err(Capability::DtypeLowering);
+            }
+            let edge = VpuScalar::F32((contract.max_magnitude as f32).to_bits());
+            Ok(Lowered {
+                op,
+                operands: vec![LoweredOperand::Value(logits), LoweredOperand::Scalar(edge)],
+                out: tensor(out_elem)?,
+            })
+        }
         OpClass::Write => {
             // The update is stored as it is: a write that narrows on the store is not a movement.
             if operand_dtype(&eqn.inputs[0]) != operand_dtype(&eqn.inputs[1]) {
@@ -334,6 +361,8 @@ enum OpClass {
     Write,
     /// A `Convert`: between F16 and F32.
     Convert,
+    /// A pick of an index from float values: its operand keeps its declared dtype, and its result is `I32`.
+    Pick,
 }
 
 /// The one opset op `op` lowers to, if the table has one. The ops are the design's primitive list; anything
@@ -391,6 +420,9 @@ fn opset_op(op: &OpKind) -> Option<(VpuOp, OpClass)> {
         ),
         OpKind::Concat { axis } => (VpuOp::Concat { axis: *axis }, OpClass::Movement),
         OpKind::Cast { .. } => (VpuOp::Convert, OpClass::Convert),
+        OpKind::SampleToken {
+            rule: SampleRule::Greedy,
+        } => (VpuOp::GreedyPick, OpClass::Pick),
         _ => return None,
     })
 }
@@ -567,7 +599,7 @@ fn moves(graph: &Graph, eqn: &Eqn) -> bool {
         Some((VpuOp::Iota { .. }, _)) => false,
         Some((_, OpClass::Movement)) => true,
         Some((_, OpClass::Write)) => dtype(eqn.inputs.first()) == dtype(eqn.inputs.get(1)),
-        Some((_, OpClass::Convert | OpClass::Arithmetic)) | None => false,
+        Some((_, OpClass::Convert | OpClass::Arithmetic | OpClass::Pick)) | None => false,
     }
 }
 
@@ -625,6 +657,15 @@ fn moved_values(graph: &Graph) -> HashSet<ValueId> {
 /// keeps its declared dtype and every bit of what it was read from: [`plan_vpu_region`] carries it through the
 /// device as words.
 ///
+/// An equation the opset has no op for is left as the graph states it: its output is not narrowed, and a narrowed
+/// value it reads is converted back by a `Cast` to F32 before it. An op may require its operands' declared
+/// dtypes, and narrowing them would make the graph invalid instead of letting the planner refuse the equation by
+/// its op and the missing capability.
+///
+/// A pick (`SampleToken`) reads F32 logits by its own rule and defines an `I32` result, so its operand stays
+/// F32: a narrowed one is widened back as for an op with no opset op, and any other F32 value it reads is
+/// narrowed and widened for it. What the pick compares is therefore always a value the device's width holds.
+///
 /// A graph for a target with no contract is returned as it is: its F32 arithmetic is refused by the planner.
 ///
 /// [`implied_numerics`]: poot_graph_ir::analysis::implied_numerics
@@ -639,13 +680,15 @@ pub(crate) fn narrow_to_device_precision(
         VpuArithmetic::F16 => DType::F16,
     };
     let moved = moved_values(graph);
+    let class = |eqn: &Eqn| opset_op(&eqn.op).map(|(_, class)| class);
+    let lowers = |eqn: &Eqn| class(eqn).is_some();
     // The F32 values the region narrows. An F32 `Iota` is not one: its range is its dtype's, so a reader that
     // computes on it takes it through an entry conversion like a value from outside.
     let narrowed: HashSet<ValueId> = graph
         .eqns()
         .iter()
         .filter(|eqn| graph.aval(eqn.out).dtype == DType::F32 && !moved.contains(&eqn.out))
-        .filter(|eqn| !matches!(eqn.op, OpKind::Iota { .. }))
+        .filter(|eqn| !matches!(eqn.op, OpKind::Iota { .. }) && lowers(eqn))
         .map(|eqn| eqn.out)
         .collect();
     let is_f32 = |id: ValueId| graph.aval(id).dtype == DType::F32;
@@ -661,30 +704,52 @@ pub(crate) fn narrow_to_device_precision(
     let mut eqns = Vec::with_capacity(graph.eqns().len());
     let mut entries: HashMap<ValueId, ValueId> = HashMap::new();
     let mut exits: HashMap<ValueId, ValueId> = HashMap::new();
+    // The F32 values from outside the narrowed set that a pick reads, each narrowed and widened once.
+    let mut round_trips: HashMap<ValueId, ValueId> = HashMap::new();
     for eqn in graph.eqns() {
         let mut eqn = eqn.clone();
+        let class = class(&eqn);
+        let picks = matches!(class, Some(OpClass::Pick));
         // A move of moved values reads its operands as they are.
         let converts_operands = !moved.contains(&eqn.out);
         for operand in &mut eqn.inputs {
             let Atom::Value(id) = operand else {
                 continue;
             };
+            // A pick and an equation with no opset op read what the graph declares: a narrowed operand is
+            // converted back to F32 once, like a published value.
+            if class.is_none() || picks {
+                if narrowed.contains(id) {
+                    let widened = *exits.entry(*id).or_insert_with(|| {
+                        cast(&mut edit, &mut eqns, graph, *id, *id, DType::F32, eqn.layer)
+                    });
+                    *operand = Atom::Value(widened);
+                } else if picks && is_f32(*id) {
+                    // The device compares in its own width, so what a pick reads is narrowed to it first,
+                    // in the graph like every other narrowing.
+                    let widened = *round_trips.entry(*id).or_insert_with(|| {
+                        let entry = *entries.entry(*id).or_insert_with(|| {
+                            cast(&mut edit, &mut eqns, graph, *id, *id, narrower, eqn.layer)
+                        });
+                        cast(
+                            &mut edit,
+                            &mut eqns,
+                            graph,
+                            entry,
+                            *id,
+                            DType::F32,
+                            eqn.layer,
+                        )
+                    });
+                    *operand = Atom::Value(widened);
+                }
+                continue;
+            }
             if !converts_operands || !is_f32(*id) || narrowed.contains(id) {
                 continue;
             }
             let entry = *entries.entry(*id).or_insert_with(|| {
-                let narrowed = edit.values_mut().push(ValueMeta::new(
-                    TensorType::new(graph.aval(*id).shape.clone(), narrower),
-                    Storage::Device,
-                    None,
-                ));
-                eqns.push(Eqn {
-                    op: OpKind::Cast { to: narrower },
-                    inputs: vec![Atom::Value(*id)],
-                    out: narrowed,
-                    layer: eqn.layer,
-                });
-                narrowed
+                cast(&mut edit, &mut eqns, graph, *id, *id, narrower, eqn.layer)
             });
             *operand = Atom::Value(entry);
         }
@@ -725,23 +790,38 @@ pub(crate) fn narrow_to_device_precision(
         let (out, layer) = (eqn.out, eqn.layer);
         eqns.push(eqn);
         if published.contains(&out) {
-            let widened = edit.values_mut().push(ValueMeta::new(
-                TensorType::new(graph.aval(out).shape.clone(), DType::F32),
-                Storage::Device,
-                None,
-            ));
-            eqns.push(Eqn {
-                op: OpKind::Cast { to: DType::F32 },
-                inputs: vec![Atom::Value(out)],
-                out: widened,
-                layer,
-            });
+            let widened = cast(&mut edit, &mut eqns, graph, out, out, DType::F32, layer);
             exits.insert(out, widened);
         }
     }
     *edit.eqns_mut() = eqns;
     edit.remap_results(|value| exits.get(&value).copied().unwrap_or(value));
     edit.commit()
+}
+
+/// A `Cast` of `source`, which holds the elements of `graph`'s value `of`, to `to`, appended to `eqns`: the
+/// narrowing of `of` to the device's width, or the widening of its narrowed value back to what `graph` declares.
+fn cast(
+    edit: &mut GraphEdit,
+    eqns: &mut Vec<Eqn>,
+    graph: &Graph,
+    source: ValueId,
+    of: ValueId,
+    to: DType,
+    layer: Option<LayerIndex>,
+) -> ValueId {
+    let out = edit.values_mut().push(ValueMeta::new(
+        TensorType::new(graph.aval(of).shape.clone(), to),
+        Storage::Device,
+        None,
+    ));
+    eqns.push(Eqn {
+        op: OpKind::Cast { to },
+        inputs: vec![Atom::Value(source)],
+        out,
+        layer,
+    });
+    out
 }
 
 /// The values `id` can take when comparisons and literals alone determine it, or `None` when anything else
@@ -2113,6 +2193,134 @@ mod tests {
         assert_eq!(reads, [vec![0, 0], vec![1], vec![3], vec![2, 4]]);
         assert_eq!(region.outputs, [crate::VpuValue(5)]);
         assert!(emit_vpu(&region).is_ok());
+    }
+
+    /// A greedy pick over logits the graph computes reads the narrowed logits widened back to the F32 the pick
+    /// declares: the matrix product computes in F16 between its entry casts, one cast widens it, and the pick's
+    /// `I32` pairs are not converted. In the region the pick's second operand is the edge of the contract's range,
+    /// and the whole graph compiles for the NPU.
+    /// Mutation: in `narrow_to_device_precision` leave a pick's narrowed operand as it is (take the branch only
+    /// for an equation with no opset op); the narrowed graph is invalid, the pick's logits being F16.
+    #[test]
+    fn a_greedy_pick_reads_the_narrowed_logits_widened_back() {
+        let g = graph_of(|b| {
+            let x = b.constant("x", f(DType::F32, &[1, 4])).unwrap();
+            let w = b.constant("w", f(DType::F32, &[4, 8])).unwrap();
+            let logits = b.matmul(x, w).unwrap();
+            b.sample_token(SampleRule::Greedy, logits, None, None, None)
+                .unwrap()
+        });
+        let to = |to| OpKind::Cast { to };
+        let pick = OpKind::SampleToken {
+            rule: SampleRule::Greedy,
+        };
+        let eqns = narrowed_eqns(&g);
+        assert_eq!(eqns.len(), 5, "{eqns:?}");
+        assert_eq!(eqns[0], (to(DType::F16), DType::F16));
+        assert_eq!(eqns[1], (to(DType::F16), DType::F16));
+        assert!(matches!(eqns[2], (OpKind::MatMul { .. }, DType::F16)));
+        assert_eq!(eqns[3], (to(DType::F32), DType::F32));
+        assert_eq!(eqns[4], (pick, DType::I32));
+
+        let region = narrowed_region(&g, &narrowing_caps()).unwrap();
+        let ops: Vec<_> = region.nodes.iter().map(|node| node.op.clone()).collect();
+        assert_eq!(
+            ops,
+            [
+                VpuOp::Convert,
+                VpuOp::Convert,
+                VpuOp::MatMul,
+                VpuOp::Convert,
+                VpuOp::Scalar(VpuScalar::F32(65504.0f32.to_bits())),
+                VpuOp::GreedyPick,
+            ]
+        );
+        let pick = region.nodes.last().unwrap();
+        assert_eq!(
+            (pick.out.elem, pick.out.shape.as_slice()),
+            (VpuElem::I32, [1, 2].as_slice())
+        );
+        assert!(emit_vpu(&region).is_ok());
+
+        let options = CompileOptions {
+            npu: Some(npu_lowering()),
+            ..CompileOptions::new(CompileLimits::STANDARD)
+        };
+        let target = Target::Npu(NpuTarget::Vpu {
+            target: VpuTargetId::Npu4,
+            caps: narrowing_caps(),
+        });
+        let program = compile(&g, &target, &options).unwrap();
+        assert_eq!(program.numerics_class(), Tier2Class::NarrowStorage);
+    }
+
+    /// F32 logits the graph does not compute are narrowed and widened for the pick, once however many picks
+    /// read them: what a pick compares is a value the device's width holds, and that narrowing is in the graph.
+    /// Mutation: drop the round trip in `narrow_to_device_precision`; the pick reads the F32 constant.
+    #[test]
+    fn a_pick_over_logits_the_graph_does_not_compute_narrows_them_first() {
+        let g = graph_of(|b| {
+            let logits = b.constant("logits", f(DType::F32, &[2, 5])).unwrap();
+            let first = b
+                .sample_token(SampleRule::Greedy, logits, None, None, None)
+                .unwrap();
+            let second = b
+                .sample_token(SampleRule::Greedy, logits, None, None, None)
+                .unwrap();
+            b.concat(0, &[first, second]).unwrap()
+        });
+        let to = |to| OpKind::Cast { to };
+        let pick = OpKind::SampleToken {
+            rule: SampleRule::Greedy,
+        };
+        let eqns = narrowed_eqns(&g);
+        assert_eq!(
+            eqns,
+            [
+                (to(DType::F16), DType::F16),
+                (to(DType::F32), DType::F32),
+                (pick.clone(), DType::I32),
+                (pick, DType::I32),
+                (OpKind::Concat { axis: 0 }, DType::I32),
+            ]
+        );
+        let region = narrowed_region(&g, &narrowing_caps()).unwrap();
+        assert_eq!(
+            region.inputs[0].tensor.elem,
+            VpuElem::F32,
+            "the constant is bound as it is stored"
+        );
+    }
+
+    /// Only the greedy pick lowers, and only under a contract: the device compares in FP16, so without one the
+    /// F32 pick is refused for want of it, and a draw is refused by the op whatever the target records.
+    /// Mutation: let `opset_op` give the Gumbel draw the pick's arm too; the draw is refused for its dtype, not
+    /// for want of a lowering.
+    #[test]
+    fn only_a_greedy_pick_under_a_contract_lowers() {
+        let sampled = |rule: SampleRule| {
+            graph_of(|b| {
+                let logits = b.constant("logits", f(DType::F32, &[2, 5])).unwrap();
+                match rule {
+                    SampleRule::Greedy => b.sample_token(rule, logits, None, None, None),
+                    _ => {
+                        let noise = b.constant("noise", f(DType::F32, &[2, 5])).unwrap();
+                        let params = b.constant("params", f(DType::F32, &[2, 3])).unwrap();
+                        b.sample_token(rule, logits, Some(noise), Some(params), None)
+                    }
+                }
+                .unwrap()
+            })
+        };
+        let pick = refusal(narrowed_region(&sampled(SampleRule::Greedy), &caps()));
+        assert_eq!(
+            pick.missing,
+            Capability::NarrowingContract { dtype: DType::F32 }
+        );
+        let drawn = sampled(SampleRule::Gumbel);
+        let draw = refusal(narrowed_region(&drawn, &narrowing_caps()));
+        assert_eq!(draw.missing, Capability::VpuOpset);
+        assert_eq!(draw.eqn, drawn.eqns()[0].out);
     }
 
     /// The production entry: `compile` for an Intel NPU target that records a contract plans the F32 graph that the

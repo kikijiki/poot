@@ -50,7 +50,7 @@ fn checkpoint_orientation_projection_matches_the_oracle_on_wgpu() {
 
 /// POOT-1430: the checkpoint-orientation projections (f32, f16 and bf16 weights, at `M = 1`, `4` and `33`) and every
 /// packed linear and indexed packed expert contraction, compiled
-/// for wgpu under the `Narrow` and the `Split` policy, match the CPU oracle of the declared semantics: the f16
+/// for wgpu under the `Narrow` policy, match the CPU oracle of the declared semantics: the f16
 /// fragment dtype wgpu's cooperative matrix takes, operands rounded by the register-tiled and decode GEMV bodies.
 /// Mutation: in `tiled_body` stage the activation unrounded; every `Narrow` row goes red.
 #[test]
@@ -66,18 +66,14 @@ fn narrowed_projections_match_the_declared_oracle_on_wgpu() {
     fixtures.extend(poot_executor_parity::packed::packed_linear_fixtures());
     // The packed expert fixtures are decode-sized indexed contractions (per-row ids, the Gemv rows): no matrix-unit
     // schedule exists for them, so a declared narrowing is refused; their exact numerics have their own row.
-    for policy in [
-        poot_graph_ir::MatmulPrecision::Narrow,
-        poot_graph_ir::MatmulPrecision::Split,
-    ] {
-        poot_executor_parity::precision::run_parity_declared(
-            exec.as_mut(),
-            t,
-            &fixtures,
-            poot_executor_parity::Policy::declared(policy),
-        )
-        .unwrap_or_else(|e| panic!("{policy:?}: {e}"));
-    }
+    let policy = poot_graph_ir::MatmulPrecision::Narrow;
+    poot_executor_parity::precision::run_parity_declared(
+        exec.as_mut(),
+        t,
+        &fixtures,
+        poot_executor_parity::Policy::declared(policy),
+    )
+    .unwrap_or_else(|e| panic!("{policy:?}: {e}"));
 }
 
 /// POOT-1535: a narrowed contraction rounds its BF16 checkpoint weight in staging, on wgpu. A BF16 projection whose

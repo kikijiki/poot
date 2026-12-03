@@ -276,7 +276,6 @@ mod tests {
     use poot_target::{BufferStorage, DeviceCaps};
 
     use super::{DenseTiledWeight, dense_tiled_contraction};
-    use crate::StagedTerms;
     use crate::contraction::{RegisterTiling, TiledShape};
     use crate::helpers::WeightLayout;
 
@@ -357,7 +356,7 @@ mod tests {
                     k,
                     layout: weight.layout(),
                     rows: crate::TiledRows::Dense,
-                    terms: StagedTerms::ONE,
+                    narrowed: None,
                     weight: crate::StagedWeight::Dense {
                         bits: weight.bits(),
                     },
@@ -445,7 +444,7 @@ mod tests {
                 k,
                 layout: weight.layout(),
                 rows: crate::TiledRows::Dense,
-                terms: StagedTerms::of(precision, None, Some(FragmentDtype::Bf16)),
+                narrowed: precision.fragment_dtype(),
                 weight: crate::StagedWeight::Dense {
                     bits: weight.bits(),
                 },

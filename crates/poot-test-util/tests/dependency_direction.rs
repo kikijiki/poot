@@ -107,10 +107,11 @@ const RANKS: &[(&str, u8)] = &[
     ("poot-models", 12),
     // 13: the dev-only executor rows over traced models (the driver's device tests dev-depend on them)
     ("poot-model-rows", 13),
-    // 14: the driver, and the device rows that need the model crate and an NPU device together (no lower crate
-    // may hold both); 15: products
+    // 14: the driver
     ("poot-llm", 14),
-    ("poot-npu-rows", 14),
+    // 15: products, and the device rows that drive the driver and an NPU device together (no lower crate may
+    // hold both)
+    ("poot-npu-rows", 15),
     ("poot-serve", 15),
     ("poot-bench-runner", 15),
 ];

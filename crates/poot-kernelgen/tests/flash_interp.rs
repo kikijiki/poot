@@ -2351,7 +2351,7 @@ fn a_streaming_or_split_attention_refuses_a_narrowed_precision() {
     for spec in [streaming, split] {
         for precision in [
             OperandPrecision::Narrow(FragmentDtype::F16),
-            OperandPrecision::Split(FragmentDtype::Bf16),
+            OperandPrecision::Narrow(FragmentDtype::Bf16),
         ] {
             let narrowed = kg::AttentionSpec {
                 precision,
@@ -2379,7 +2379,7 @@ fn a_streaming_or_split_attention_refuses_a_narrowed_precision() {
 /// narrow dtype it lands within the dtype's bound of the textbook attention over operands rounded as declared (what
 /// is left is the probabilities' own rounding, half an ulp of the dtype times the value range), and off the exact
 /// kernel's output by more than that rounding alone could hide, so the rounding is applied and the row is not
-/// inert. Mutation: in `operand_terms` return the value unrounded; the tiled output equals the exact kernel's and
+/// inert. Mutation: in `narrowed` return the value unrounded; the tiled output equals the exact kernel's and
 /// this row goes red ("only 0e0 from the exact kernel, the rounding is not applied"). One operand's omission alone
 /// stays inside the bound, so the staged-value rows of `operand_precision_interp` pin each operand's rounding.
 #[test]
@@ -2440,41 +2440,5 @@ fn a_narrowed_attention_rounds_its_operands() {
                 case.name
             );
         }
-        // A split operand recovers the f32 values: the streaming schedules land far nearer the exact output
-        // than the narrow ones. (The tiled schedule stages one tile per operand and takes no split precision.)
-        if !matches!(case.spec.schedule, kg::AttentionSchedule::Tiled { .. }) {
-            let narrow = kg::AttentionSpec {
-                precision: OperandPrecision::Narrow(FragmentDtype::F16),
-                ..case.spec.clone()
-            };
-            let split = kg::AttentionSpec {
-                precision: OperandPrecision::Split(FragmentDtype::F16),
-                ..case.spec.clone()
-            };
-            let (narrow_err, split_err) = (
-                distance(&run(case, &narrow), &exact),
-                distance(&run(case, &split), &exact),
-            );
-            assert!(
-                split_err < narrow_err / 10.0,
-                "{}: split {split_err:e} vs narrow {narrow_err:e}",
-                case.name
-            );
-        }
     }
-}
-
-/// The tiled schedule stages one tile per operand, so a split precision on it is a typed refusal by name, not a
-/// body that drops the `lo` part.
-#[test]
-fn a_split_precision_has_no_tiled_schedule() {
-    use poot_graph_ir::{FragmentDtype, OperandPrecision};
-    let base = causal(spec(1, 4, 2, 13, 13, 8), None);
-    let tiled = kg::AttentionSpec {
-        precision: OperandPrecision::Split(FragmentDtype::F16),
-        ..small_tiled(base)
-    };
-    let error = kg::generate(&kg::KernelRequest::Attention(tiled), &caps(), &LIMITS)
-        .expect_err("a split tiled attention has no body");
-    assert!(error.to_string().contains("split"), "{error}");
 }

@@ -11,7 +11,9 @@
 
 use std::time::Duration;
 
-use poot_l0_runtime::{GraphDirection, GraphIr, GraphPrecision, L0Context, L0Error};
+use poot_l0_runtime::{
+    CompilerDevice, GraphDirection, GraphIr, GraphPrecision, L0Context, L0Error,
+};
 use poot_tensor::float::f32_to_f16;
 
 const N: usize = 16;
@@ -236,21 +238,18 @@ fn a_recording_replays_over_new_inputs_and_refuses_what_is_not_its_own() {
 fn the_memory_query_counts_this_contexts_allocations_against_the_systems_ram() {
     const BYTES: usize = 64 << 20;
     let context = npu();
-    let allocated = || {
+    let memory = || {
         context
-            .memory_allocated_bytes()
+            .memory()
             .expect("the query runs")
-            .expect("the driver has the query")
+            .expect("the driver states the figures")
     };
-    let before = allocated();
+    let before = memory().allocated_bytes;
     let buffer = context.alloc_host(BYTES).unwrap();
-    let during = allocated();
+    let during = memory().allocated_bytes;
     drop(buffer);
-    let after = allocated();
-    let total = context
-        .memory_total_bytes()
-        .expect("the query runs")
-        .expect("the driver states a total");
+    let after = memory().allocated_bytes;
+    let total = memory().total_bytes;
     eprintln!("NPU memory: {total} total; allocated {before}, with {BYTES} more {during}");
     assert!(
         during >= before + BYTES as u64,
@@ -262,6 +261,39 @@ fn the_memory_query_counts_this_contexts_allocations_against_the_systems_ram() {
     let ram = poot_runtime_common::host_memory::meminfo_bytes(&meminfo, "MemTotal")
         .expect("Linux reports MemTotal");
     assert_eq!(total, ram);
+}
+
+/// What the driver states of the device its compiler builds for, which a blob cache's key holds, is what the
+/// kernel states of the NPU: the PCI device id and revision in sysfs, and the part's compute tiles (the Lunar
+/// Lake NPU4 of the Core Ultra 7 258V this lane runs on has six; sysfs states no count).
+///
+/// Mutations, each red: read the revision from `flags`, or the tiles from `num_threads_per_eu`, in
+/// `L0Context::open`.
+#[test]
+#[ignore = "needs the Intel NPU with its Level Zero driver and graph compiler (the Lunar Lake laptop)"]
+fn the_compiler_device_is_the_npu_the_kernel_states() {
+    const NPU4_TILES: u32 = 6;
+    let context = npu();
+    let npu = std::fs::read_dir("/sys/class/accel")
+        .expect("the kernel lists its accelerators")
+        .map(|entry| entry.expect("an accelerator").path().join("device"))
+        .find(|device| read_hex(device, "vendor") == context.vendor_id())
+        .expect("an Intel accelerator");
+    assert_eq!(
+        context.compiler_device(),
+        CompilerDevice {
+            device_id: read_hex(&npu, "device"),
+            revision: read_hex(&npu, "revision"),
+            tiles: NPU4_TILES,
+        }
+    );
+}
+
+/// A `0x..` value of a sysfs file.
+fn read_hex(device: &std::path::Path, file: &str) -> u32 {
+    let text = std::fs::read_to_string(device.join(file)).expect("a sysfs file");
+    let digits = text.trim().strip_prefix("0x").expect("a hex value");
+    u32::from_str_radix(digits, 16).expect("a hex value")
 }
 
 /// The compiler lists the layers it takes, and a graph it cannot parse fails with its own log naming the layer.

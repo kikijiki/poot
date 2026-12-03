@@ -91,8 +91,9 @@ podman pull docker.io/nvidia/cuda:12.6.3-cudnn-devel-ubuntu24.04
     and neither flag combines with `--no-chat-template`.
 - **Conversation.** `--conversation` reads one user turn per line of stdin and keeps the conversation's K/V between
   turns (`-p`/`-f` is the first turn; `--single-turn` ends after one; no `-cnv`/`-st` short forms).
-- **Device.** `--backend wgpu|rocm|ptx|vulkan` (default `auto`). wgpu and vulkan need a Vulkan device, PTX an
-  NVIDIA GPU, and ROCm an AMD GPU.
+- **Device.** `--backend wgpu|rocm|ptx|vulkan|vpu|xdna` (default `auto`). wgpu and vulkan need a Vulkan device, PTX
+  an NVIDIA GPU, and ROCm an AMD GPU. `vpu` (Intel NPU) and `xdna` (AMD XDNA2) exist only in builds with that
+  feature, `auto` never picks them, and no server or command runs a model on either yet.
 
 ### Serving
 

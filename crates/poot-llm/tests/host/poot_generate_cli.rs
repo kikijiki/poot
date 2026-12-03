@@ -194,7 +194,7 @@ fn an_unknown_backend_is_refused_naming_the_accepted_ones() {
     let output = poot_generate(&["-m", "/nonexistent", "-p", "hi", "--backend", "cuda"]);
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("expected wgpu, rocm, ptx, vulkan or auto"),
+        stderr(&output).contains("expected wgpu, rocm, ptx, vulkan, vpu, xdna or auto"),
         "{}",
         stderr(&output)
     );

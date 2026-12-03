@@ -152,7 +152,7 @@ fn run_grouped(x: &[f32], ids: &[i32]) -> Vec<f32> {
             groups: EXPERTS + 1,
             block,
         },
-        terms: kg::StagedTerms::ONE,
+        narrowed: None,
         weight: kg::StagedWeight::Dense { bits: 32 },
         activation_bits: 32,
     };

@@ -50,7 +50,6 @@ pub enum Placement {
     /// A width split: a step that feeds at least `wide_from` tokens per row runs on rank `wide`, a narrower
     /// one on rank `narrow`. The rule reads the entry's step shape alone (ADR-0118 decision 1); it names no
     /// phase, device kind or model family. Both are ranks of the executor's target set and differ.
-    // dead-pub: awaits POOT-1281: the binary opens an NPU and a GPU as one width split
     ByStepWidth {
         /// The fewest tokens per row of a step the wide device runs.
         wide_from: NonZeroUsize,

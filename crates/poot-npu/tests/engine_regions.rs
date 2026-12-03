@@ -11,6 +11,7 @@ use poot_weights::{AttnRole, FfnRole, WeightId, WeightMap, WeightRole, WeightVie
 
 mod aie_engine {
     use std::num::NonZeroU32;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use super::*;
@@ -42,7 +43,7 @@ mod aie_engine {
 
     struct AieRecorder {
         caps: AieCaps,
-        loader: AieRegionLoader,
+        loader: Rc<dyn RegionLoader>,
         seen: Seen,
         buffers: usize,
         /// The role of every buffer the engine allocated, in order.
@@ -74,7 +75,7 @@ mod aie_engine {
             })
         }
 
-        fn region_loader(&self) -> Option<&dyn RegionLoader> {
+        fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
             Some(&self.loader)
         }
         fn memory(&self) -> Vec<(BufferRole, poot_runtime_common::MemoryCounterSnapshot)> {
@@ -246,11 +247,11 @@ mod aie_engine {
     fn engine(caps: AieCaps, with_iron: bool, dir: &std::path::Path) -> Engine<AieRecorder> {
         Engine::new(AieRecorder {
             caps,
-            loader: AieRegionLoader::with_toolchain(
+            loader: Rc::new(AieRegionLoader::with_toolchain(
                 caps,
                 scripted_toolchain(dir, with_iron),
                 KernelCache::at(dir.join("cache"), CodegenTarget::AieCore),
-            ),
+            )),
             seen: Seen::default(),
             buffers: 0,
             roles: Vec::new(),
@@ -414,6 +415,7 @@ mod aie_engine {
 /// Intel NPU target; there is no NPU in this process, so no row here claims execution (the device lane's rows
 /// do).
 mod vpu_engine {
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use super::*;
@@ -444,7 +446,7 @@ mod vpu_engine {
     }
 
     struct VpuRecorder {
-        loader: VpuRegionLoader,
+        loader: Rc<dyn RegionLoader>,
         seen: Seen,
         buffers: usize,
         roles: Vec<BufferRole>,
@@ -482,7 +484,7 @@ mod vpu_engine {
             })
         }
 
-        fn region_loader(&self) -> Option<&dyn RegionLoader> {
+        fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
             Some(&self.loader)
         }
         fn memory(&self) -> Vec<(BufferRole, poot_runtime_common::MemoryCounterSnapshot)> {
@@ -622,7 +624,7 @@ mod vpu_engine {
     fn engine() -> Engine<VpuRecorder> {
         // `Engine::new` over an Intel NPU device must not need a kernel-body compiler.
         Engine::new(VpuRecorder {
-            loader: VpuRegionLoader::new(VpuTargetId::Npu4),
+            loader: Rc::new(VpuRegionLoader::new(VpuTargetId::Npu4)),
             seen: Seen::default(),
             buffers: 0,
             roles: Vec::new(),

@@ -758,10 +758,25 @@ fn only_blob(dir: &std::path::Path) -> std::path::PathBuf {
 /// Run the scale-and-shift fixture on a fresh engine over a device opened with `cache_dir`, comparing every
 /// step with the oracle, and return `(compiles, cache_hits)`.
 fn run_scale_shift_with_cache(cache_dir: &std::path::Path) -> Option<(u64, u64)> {
+    run_scale_shift_over_stack(cache_dir, |_| {}).map(|(counts, _)| counts)
+}
+
+/// [`run_scale_shift_with_cache`], with the driver and compiler files of the process that ran it.
+/// `before_the_run` is given those files as the device opened, before anything is compiled.
+fn run_scale_shift_over_stack(
+    cache_dir: &std::path::Path,
+    before_the_run: impl FnOnce(&[std::path::PathBuf]),
+) -> Option<((u64, u64), Vec<std::path::PathBuf>)> {
     let mut npu = vpu_common::npu_with(poot_npu::VpuConfig {
         cache_dir: Some(cache_dir.to_owned()),
         ..poot_npu::VpuConfig::default()
     })?;
+    let opened = npu
+        .engine
+        .device()
+        .user_mode_libraries()
+        .expect("the stack is found");
+    before_the_run(&opened);
     let target = npu.engine.device().target();
     let row = scale_shift_slot();
     let fixture = &row.fixture;
@@ -772,7 +787,321 @@ fn run_scale_shift_with_cache(cache_dir: &std::path::Path) -> Option<(u64, u64)>
         assert_matches(fixture.name, i, got, &oracle(step), true);
     }
     let device = npu.engine.device();
-    Some((device.compiles(), device.cache_hits()))
+    let stack = device
+        .user_mode_libraries()
+        .expect("the loaded stack is found");
+    Some(((device.compiles(), device.cache_hits()), stack))
+}
+
+/// Set in the processes the rows over a copied user-mode stack start: the blob cache each runs over.
+const STACK_CHILD_CACHE: &str = "POOT_VPU_TEST_STACK_CHILD_CACHE";
+/// The line such a process reports with.
+const STACK_CHILD: &str = "STACK-CHILD";
+
+/// Run `row` in a process of its own, as the child [`STACK_CHILD_CACHE`] makes it, over `cache`, its loader
+/// finding the user-mode stack in `stack` first; fail where it fails, and return what it reports.
+fn run_row_under(row: &str, cache: &std::path::Path, stack: &std::path::Path) -> String {
+    let mut path = stack.as_os_str().to_owned();
+    if let Some(rest) = std::env::var_os("LD_LIBRARY_PATH") {
+        path.push(":");
+        path.push(rest);
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([row, "--exact", "--nocapture", "--test-threads=1"])
+        .env(STACK_CHILD_CACHE, cache)
+        .env("LD_LIBRARY_PATH", path)
+        .output()
+        .expect("the process starts");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let report = text
+        .lines()
+        .find_map(|line| line.split_once(STACK_CHILD))
+        .unwrap_or_else(|| {
+            panic!(
+                "no report from the process: {text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .1;
+    println!("RECEIPT under {}:{report}", stack.display());
+    assert!(
+        output.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    report.to_owned()
+}
+
+/// The child of a row over a copied stack: [`run_scale_shift_over_stack`] over `cache`, reported as its counts
+/// and the stack's files; returns the files.
+fn report_stack_child(
+    cache: &std::path::Path,
+    before_the_run: impl FnOnce(&[std::path::PathBuf]),
+) -> Vec<std::path::PathBuf> {
+    let ((compiles, hits), stack) = run_scale_shift_over_stack(cache, before_the_run)
+        .expect("the device the row's first process opened");
+    let words: Vec<_> = stack.iter().map(|p| p.to_str().unwrap()).collect();
+    println!("{STACK_CHILD} {compiles} {hits} {}", words.join(" "));
+    stack
+}
+
+/// The counts of [`report_stack_child`] run as `row` under `stack`. Fails if the process names any of the
+/// stack's files elsewhere.
+fn run_scale_shift_under(
+    row: &str,
+    cache: &std::path::Path,
+    stack: &std::path::Path,
+) -> (u64, u64) {
+    let report = run_row_under(row, cache, stack);
+    let mut words = report.split_whitespace();
+    let mut count = || words.next().unwrap().parse().unwrap();
+    let counts = (count(), count());
+    let loaded: Vec<_> = words.collect();
+    assert!(
+        !loaded.is_empty()
+            && loaded
+                .iter()
+                .all(|library| std::path::Path::new(library).parent() == Some(stack)),
+        "the process loads the stack under test: {loaded:?}"
+    );
+    counts
+}
+
+/// A copy of the user-mode stack `libraries` in a fresh directory, the compiler's file grown by `grown` bytes:
+/// the loader still maps it, and it still reports the compiler version it did.
+fn copy_stack(name: &str, libraries: &[std::path::PathBuf], grown: usize) -> std::path::PathBuf {
+    let dir = vpu_common::fresh_cache_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for library in libraries {
+        let file = library.file_name().unwrap().to_str().unwrap();
+        let mut bytes = std::fs::read(library).unwrap();
+        if file.starts_with("libopenvino_intel_npu_compiler.so") {
+            bytes.resize(bytes.len() + grown, 0);
+        }
+        std::fs::write(dir.join(file), bytes).unwrap();
+        // The Level Zero loader asks for the driver by its soname.
+        if let Some(version) = file.strip_prefix("libze_intel_npu.so.")
+            && version != "1"
+        {
+            std::os::unix::fs::symlink(file, dir.join("libze_intel_npu.so.1")).unwrap();
+        }
+    }
+    dir
+}
+
+/// The cache is keyed on the loaded driver and compiler files, not on the version the compiler reports: a
+/// process that loads a copy of the stack from another directory loads the blob, and one whose copy of the
+/// compiler differs by one appended byte, the same compiler version to Level Zero, compiles again.
+///
+/// Mutation: leave the `library=` lines out of `BlobOrigin::new`; the changed compiler loads the cached blob.
+#[test]
+fn a_blob_is_loaded_only_by_the_driver_and_compiler_files_that_built_it() {
+    const ROW: &str = "a_blob_is_loaded_only_by_the_driver_and_compiler_files_that_built_it";
+    if let Some(cache) = std::env::var_os(STACK_CHILD_CACHE) {
+        report_stack_child(std::path::Path::new(&cache), |_| {});
+        return;
+    }
+    let cache = vpu_common::fresh_cache_dir("stack");
+    let Some((first, libraries)) = run_scale_shift_over_stack(&cache, |_| {}) else {
+        return;
+    };
+    assert_eq!(first, (1, 0));
+    println!("RECEIPT the user-mode stack: {libraries:?}");
+    // The key was made before the compiler was loaded: what the compile then loaded is the file it names.
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    assert_eq!(libraries.len(), 3, "{libraries:?}");
+    for library in &libraries {
+        assert!(
+            maps.contains(library.to_str().unwrap()),
+            "{} is mapped after a compile",
+            library.display()
+        );
+    }
+    let same = copy_stack("stack-copy", &libraries, 0);
+    let changed = copy_stack("stack-changed", &libraries, 1);
+    assert_eq!(
+        run_scale_shift_under(ROW, &cache, &same),
+        (0, 1),
+        "the same files elsewhere are the same compiler"
+    );
+    assert_eq!(
+        run_scale_shift_under(ROW, &cache, &changed),
+        (1, 0),
+        "a compiler of other bytes compiles for itself"
+    );
+    assert_eq!(
+        run_scale_shift_with_cache(&cache).unwrap(),
+        (0, 1),
+        "the first compiler's blob is still its own"
+    );
+    for dir in [cache, same, changed] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The files of the user-mode stack as a device opened here names them; `None` (a printed SKIP) without it.
+fn stack_of_this_process() -> Option<Vec<std::path::PathBuf>> {
+    let (_lock, device) = vpu_common::device(poot_npu::VpuConfig::default())?;
+    Some(device.user_mode_libraries().expect("the stack is found"))
+}
+
+/// The compiler among a stack's files.
+fn compiler_of(stack: &[std::path::PathBuf]) -> &std::path::Path {
+    stack
+        .iter()
+        .find(|library| {
+            let name = library.file_name().unwrap().to_str().unwrap();
+            name.starts_with("libopenvino_intel_npu_compiler.so")
+        })
+        .expect("the stack has a compiler")
+}
+
+/// The inode this process maps `path` from, if it maps it.
+fn mapped_inode(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string("/proc/self/maps")
+        .unwrap()
+        .lines()
+        .find(|line| line.ends_with(path.to_str().unwrap()))
+        .map(|line| line.split_whitespace().nth(4).unwrap().parse().unwrap())
+}
+
+/// The compiled regions a cache directory holds.
+fn blobs_in(cache: &std::path::Path) -> usize {
+    std::fs::read_dir(cache).map_or(0, |entries| {
+        entries
+            .filter(|entry| {
+                let path = entry.as_ref().unwrap().path();
+                path.extension().is_some_and(|ext| ext == "blob")
+            })
+            .count()
+    })
+}
+
+/// A blob is not kept once a file its key names is no longer the one the key was made from. A process opens over
+/// a copy of the stack, and a compiler of other bytes is renamed over its compiler before the first compile
+/// loads it (a package upgrade in that window): the region is compiled by the new file, runs, and is not stored.
+/// The stack that was there then compiles for itself.
+///
+/// Mutation: `BlobCache::put` stores without asking its origin whether it still builds: the new compiler's blob
+/// is filed under the old one's key, and the old one loads it.
+#[test]
+fn a_blob_built_after_its_compiler_was_replaced_is_not_stored() {
+    use std::os::unix::fs::MetadataExt;
+    const ROW: &str = "a_blob_built_after_its_compiler_was_replaced_is_not_stored";
+    if let Some(cache) = std::env::var_os(STACK_CHILD_CACHE) {
+        let stack = report_stack_child(std::path::Path::new(&cache), |stack| {
+            let compiler = compiler_of(stack);
+            assert_eq!(mapped_inode(compiler), None, "no compiler is loaded yet");
+            let mut bytes = std::fs::read(compiler).unwrap();
+            bytes.push(0);
+            let upgrade = compiler.with_file_name("upgrade");
+            std::fs::write(&upgrade, bytes).unwrap();
+            std::fs::rename(&upgrade, compiler).unwrap();
+        });
+        let compiler = compiler_of(&stack);
+        assert_eq!(
+            mapped_inode(compiler),
+            Some(std::fs::metadata(compiler).unwrap().ino()),
+            "the compile loaded the new file"
+        );
+        return;
+    }
+    let Some(libraries) = stack_of_this_process() else {
+        return;
+    };
+    let cache = vpu_common::fresh_cache_dir("replaced");
+    let copy = copy_stack("stack-replaced", &libraries, 0);
+    assert_eq!(run_scale_shift_under(ROW, &cache, &copy), (1, 0));
+    assert_eq!(
+        blobs_in(&cache),
+        0,
+        "the blob of a compiler the key does not name is not stored"
+    );
+    assert_eq!(
+        run_scale_shift_with_cache(&cache).unwrap(),
+        (1, 0),
+        "the compiler that was there compiles for itself"
+    );
+    assert_eq!(blobs_in(&cache), 1);
+    for dir in [cache, copy] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A compiler beside its loader that is a symlink to a file elsewhere is one compiler: after a process has
+/// compiled with it, a second device of that process loads the blob.
+///
+/// Mutation: list the compiler beside the loader by the link's own path (do not resolve it): after the first
+/// compile the stack holds the link and its target, the key differs, and the second device compiles again.
+#[test]
+fn a_linked_compiler_loads_its_own_blob_in_the_process_that_compiled_it() {
+    const ROW: &str = "a_linked_compiler_loads_its_own_blob_in_the_process_that_compiled_it";
+    if let Some(cache) = std::env::var_os(STACK_CHILD_CACHE) {
+        let cache = std::path::Path::new(&cache);
+        let (first, before) = run_scale_shift_over_stack(cache, |_| {}).expect("the device opens");
+        let (second, after) = run_scale_shift_over_stack(cache, |_| {}).expect("it opens again");
+        println!("{STACK_CHILD} {first:?} {second:?} {before:?}");
+        assert_eq!(
+            (first, second),
+            ((1, 0), (0, 1)),
+            "{before:?} then {after:?}"
+        );
+        assert_eq!(before, after);
+        assert!(
+            mapped_inode(compiler_of(&after)).is_some(),
+            "the compiler named is the one mapped: {after:?}"
+        );
+        return;
+    }
+    let Some(libraries) = stack_of_this_process() else {
+        return;
+    };
+    let cache = vpu_common::fresh_cache_dir("linked");
+    // A compiler of other bytes than this process's, so the first device under it compiles.
+    let copy = copy_stack("stack-linked", &libraries, 1);
+    let elsewhere = copy.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let beside = copy.join(compiler_of(&libraries).file_name().unwrap());
+    let target = elsewhere.join(beside.file_name().unwrap());
+    std::fs::rename(&beside, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &beside).unwrap();
+    run_row_under(ROW, &cache, &copy);
+    for dir in [cache, copy] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A cache directory that cannot be written is refused as the device opens, by its path: nothing is compiled
+/// first and then thrown away.
+///
+/// Mutation: drop the write probe of `BlobCache::open`; the device opens.
+#[test]
+fn a_cache_directory_that_cannot_be_written_is_refused_as_the_device_opens() {
+    use std::os::unix::fs::PermissionsExt;
+    if stack_of_this_process().is_none() {
+        return;
+    }
+    let dir = vpu_common::fresh_cache_dir("read-only");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _lock = vpu_common::lock();
+    let opened = poot_npu::VpuDevice::open_with(poot_npu::VpuConfig {
+        cache_dir: Some(dir.clone()),
+        ..poot_npu::VpuConfig::default()
+    });
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let Err(refused) = opened else {
+        panic!("the device opened over a directory it cannot write");
+    };
+    assert!(
+        matches!(&refused, poot_npu::VpuError::CacheDirectory { dir: named, .. } if *named == dir),
+        "{refused}"
+    );
+    assert!(
+        refused.to_string().contains(dir.to_str().unwrap()),
+        "{refused}"
+    );
 }
 
 /// The blob cache: the first device compiles the region and leaves its blob on disk; a second device over the
@@ -814,7 +1143,7 @@ fn a_cache_entry_that_is_not_this_regions_blob_is_recompiled_and_replaced() {
     }
     let blob = only_blob(&dir);
     let valid = std::fs::read(&blob).unwrap();
-    const MAGIC_LEN: usize = "poot-vpu-blob-v1\n".len();
+    const MAGIC_LEN: usize = "poot-vpu-blob-v2\n".len();
     let key_len = u64::from_le_bytes(valid[MAGIC_LEN..MAGIC_LEN + 8].try_into().unwrap()) as usize;
     let key_at = MAGIC_LEN + 8;
 
@@ -858,7 +1187,7 @@ fn a_cached_blob_the_driver_rejects_is_recompiled_and_replaced() {
     }
     let blob = only_blob(&dir);
     let valid = std::fs::read(&blob).unwrap();
-    const MAGIC_LEN: usize = "poot-vpu-blob-v1\n".len();
+    const MAGIC_LEN: usize = "poot-vpu-blob-v2\n".len();
     let key_len = u64::from_le_bytes(valid[MAGIC_LEN..MAGIC_LEN + 8].try_into().unwrap()) as usize;
     let header = MAGIC_LEN + 8 + key_len;
     let mut garbage = valid[..header].to_vec();
@@ -956,5 +1285,69 @@ fn a_step_of_a_width_the_operator_did_not_configure_is_refused_before_any_vendor
         npu.engine.device().compiles(),
         1,
         "the 128-token step is one vendor compile"
+    );
+}
+
+/// POOT-1281: the NPU states what it could still allocate, so admission over several devices can hold a load to
+/// it. The figure is no more than the driver's headroom, which moves with what this context holds, and no more
+/// than what the host can still give.
+///
+/// Mutation: delete `VpuDevice::free_memory_bytes`; the device states none and the row goes red. Mutation: drop
+/// the context's allocated bytes from `vpu_memory::free_bytes`; the figure passes the driver's headroom (red only
+/// where the driver's headroom binds; the model-free rows of `vpu_memory` hold both terms everywhere).
+#[test]
+fn the_npu_states_free_memory_that_follows_what_the_context_holds() {
+    use poot_runtime_common::BufferRole;
+    use poot_runtime_common::host_memory::available_bytes;
+    use poot_target::BufferStorage;
+
+    const ELEMS: usize = 64 << 20;
+    const BYTES: u64 = 4 * ELEMS as u64;
+    // `MemAvailable` moves with every process on the machine, so the host's term is compared with this slack.
+    const SLACK: u64 = 1 << 30;
+
+    let Some((_lock, mut device)) = vpu_common::device(poot_npu::VpuConfig::default()) else {
+        return;
+    };
+    let total = device
+        .target()
+        .memory_budget_bytes()
+        .expect("the driver states a total");
+    let figures = |device: &poot_npu::VpuDevice| {
+        let free = device
+            .free_memory_bytes()
+            .expect("both figures are known on this machine");
+        let allocated = device
+            .driver_allocated_bytes()
+            .expect("the driver answers the query");
+        let host = available_bytes().expect("the host states what is available");
+        assert!(
+            free <= total - allocated,
+            "free {free} passes the driver's headroom {total} - {allocated}"
+        );
+        assert!(
+            free <= host + SLACK,
+            "free {free} passes what the host can still give, {host}"
+        );
+        (free, allocated, host)
+    };
+    let before = figures(&device);
+    let buffer = device
+        .allocate(BufferRole::State, BufferStorage::f32(), ELEMS)
+        .expect("a 256 MiB allocation");
+    let during = figures(&device);
+    drop(buffer);
+    let after = figures(&device);
+    eprintln!(
+        "NPU free memory (free, allocated, host available): before {before:?}, holding {BYTES} {during:?}, \
+         after {after:?}; driver total {total}"
+    );
+    assert!(
+        during.1 >= before.1 + BYTES,
+        "the allocation does not show in the driver's allocated bytes: {before:?}, {during:?}"
+    );
+    assert_eq!(
+        after.1, before.1,
+        "the allocated bytes return when it drops"
     );
 }

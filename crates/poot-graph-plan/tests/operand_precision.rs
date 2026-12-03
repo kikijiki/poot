@@ -299,17 +299,16 @@ fn a_decode_attention_stays_exact_under_the_narrow_policy() {
 /// speed. Mutation: let `FragmentUnits::of_gpu` admit f16 for `MatrixUnits::NONE`; this row goes red.
 #[test]
 fn caps_without_a_matrix_unit_give_exact() {
-    for policy in [MatmulPrecision::Narrow, MatmulPrecision::Split] {
-        for graph in [projection(), attention(DType::F16)] {
-            let program = compiled(&graph, &rocm_without_units(), policy);
-            assert!(
-                summary(&program)
-                    .iter()
-                    .all(|(precision, _)| precision.is_exact()),
-                "{policy:?}: {:?}",
-                summary(&program)
-            );
-        }
+    let policy = MatmulPrecision::Narrow;
+    for graph in [projection(), attention(DType::F16)] {
+        let program = compiled(&graph, &rocm_without_units(), policy);
+        assert!(
+            summary(&program)
+                .iter()
+                .all(|(precision, _)| precision.is_exact()),
+            "{policy:?}: {:?}",
+            summary(&program)
+        );
     }
 }
 
@@ -348,19 +347,6 @@ fn bf16_fragments_alone_give_bf16() {
         let program = compile(&attention(kv), &rocm_wmma(), &options).expect("the graph compiles");
         assert_eq!(precision_of(&program, is_attention), BF16, "{kv}");
     }
-}
-
-/// A `Split` policy gives `Split` contractions on a matrix unit. The tiled attention stages one tile per operand, so
-/// a split operand has no matrix-unit attention schedule and the attention stays `Exact` (the streaming schedule is
-/// exact only). Mutation: let `attention_tiling` offer the register tiles to a split spec; the declared row below
-/// plans a scalar split attention and goes red.
-#[test]
-fn a_split_policy_splits_contractions_and_leaves_attention_exact() {
-    let split = OperandPrecision::Split(FragmentDtype::F16);
-    let dense = compiled(&projection(), &rocm_wmma(), MatmulPrecision::Split);
-    assert_eq!(precision_of(&dense, is_dense), split);
-    let attention = compiled(&attention(DType::F16), &rocm_wmma(), MatmulPrecision::Split);
-    assert!(precision_of(&attention, is_attention).is_exact());
 }
 
 /// The planner hands the declared precision to the kernel request of the matrix-unit schedule it picks: the
@@ -408,7 +394,7 @@ fn a_declared_precision_stands_under_any_policy() {
     let b = Builder::for_tests();
     let x = b.constant("x", TensorType::f32(vec![2048, 1024])).unwrap();
     let w = b.constant("w", TensorType::f32(vec![1024, 3072])).unwrap();
-    let declared = OperandPrecision::Split(FragmentDtype::Bf16);
+    let declared = OperandPrecision::Narrow(FragmentDtype::Bf16);
     let out = b.matmul_as(x, w, declared).unwrap();
     let out = b
         .binary_scalar(ElementwiseBinOp::Mul, out, poot_graph_ir::Scalar::F32(2.0))

@@ -14,14 +14,7 @@ poot-runtime-common.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-[features]
-# What the context holds of the NPU's memory, which only this crate's device row reads (ADR-0113): it has no
-# production caller.
-test-support = []
-
 [dev-dependencies]
-# The self edge that turns `test-support` on for this crate's rows.
-poot-l0-runtime = { path = ".", features = ["test-support"] }
 # `f32_to_f16`, the narrow float codec.
 poot-tensor.workspace = true
 # The NPU rows build the F16 inputs of their graphs with poot-quant.

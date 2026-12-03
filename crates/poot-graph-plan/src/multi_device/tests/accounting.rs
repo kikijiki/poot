@@ -25,7 +25,7 @@ fn local(id: u32, budget_bytes: u64) -> (DeviceId, AdmittedDevice) {
     let admitted = AdmittedDevice {
         domain: DomainKey::Device(DeviceId(id)),
         host_memory_bytes: Queried::Known(1_000),
-        budget_bytes,
+        budget_bytes: Some(budget_bytes),
     };
     (DeviceId(id), admitted)
 }
@@ -35,9 +35,59 @@ fn host(id: u32, budget_bytes: u64, memory: Queried<u64>) -> (DeviceId, Admitted
     let admitted = AdmittedDevice {
         domain: DomainKey::Host,
         host_memory_bytes: memory,
-        budget_bytes,
+        budget_bytes: Some(budget_bytes),
     };
     (DeviceId(id), admitted)
+}
+
+/// A device that only records, which says the host's memory holds `memory` bytes.
+fn recorder(id: u32, memory: Queried<u64>) -> (DeviceId, AdmittedDevice) {
+    let admitted = AdmittedDevice {
+        domain: DomainKey::Host,
+        host_memory_bytes: memory,
+        budget_bytes: None,
+    };
+    (DeviceId(id), admitted)
+}
+
+/// A device that owns no memory states the host's size, so what the host holds beside it (a coordinator's
+/// staging) is admitted against that size, and nothing may be held on the device itself.
+///
+/// Mutation: let `capacity` drop devices with no budget from the `Host` figures; the first case is of unknown
+/// capacity.
+#[test]
+fn a_device_that_owns_no_memory_states_the_hosts_size_and_holds_nothing() {
+    let recorders = devices([
+        recorder(0, Queried::Known(1_000)),
+        recorder(1, Queried::Known(1_000)),
+    ]);
+    let staging = held([(DomainKey::Host, 1_000)]);
+    assert_eq!(admit_capacity(&recorders, &staging, &addressed([])), Ok(()));
+    assert_eq!(
+        admit_capacity(
+            &recorders,
+            &held([(DomainKey::Host, 1_001)]),
+            &addressed([])
+        ),
+        Err(AccountingError::CapacityExceeded {
+            domain: DomainKey::Host,
+            required: 1_001,
+            capacity: 1_000,
+        })
+    );
+    let unknown = devices([recorder(0, Queried::Unknown)]);
+    assert_eq!(
+        admit_capacity(&unknown, &staging, &addressed([])),
+        Err(AccountingError::UnknownCapacity {
+            domain: DomainKey::Host
+        })
+    );
+    assert_eq!(
+        admit_capacity(&recorders, &staging, &addressed([(0, 1)])),
+        Err(AccountingError::UnbudgetedDevice {
+            device: DeviceId(0)
+        })
+    );
 }
 
 fn devices<const N: usize>(

@@ -21,6 +21,8 @@ poot-wgpu-device.workspace = true
 poot-ptx-device.workspace = true
 poot-vulkan-device.workspace = true
 poot-rocm-device.workspace = true
+# The NPUs of `driver::open`, built with the `vpu` and `xdna` features.
+poot-npu = { workspace = true, optional = true }
 # Tokenization, chat templates and guided constraints: the checkpoint's text services.
 poot-text.workspace = true
 # The multimodal front end loads its own tokenizer for the mrope special tokens.
@@ -71,6 +73,9 @@ poot-runtime-common = { workspace = true, features = ["test-support"] }
 poot-eval = { workspace = true, features = ["test-support"] }
 poot-quant = { workspace = true, features = ["test-support"] }
 poot-weights = { workspace = true, features = ["test-support"] }
+# The Intel NPU's lowering and region loader: the width-split planning rows compile a real NPU target's
+# programs, with no device.
+poot-npu.workspace = true
 # The `cli` feature for this package's own tests: it builds the `poot` binary, which the
 # `tests/poot_generate_cli.rs` rows spawn (`CARGO_BIN_EXE_poot`), in every lane that builds the tests.
 poot-llm = { workspace = true, features = ["cli"] }
@@ -98,6 +103,10 @@ poot-rocm-runtime.workspace = true
 [features]
 # `anyhow`, `clap` and `tracing-subscriber` for the `poot` binary (a bin cannot carry its own dependency).
 cli = ["dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
+# The Intel NPU (Level Zero, `nix develop .#npu-intel` to run) and the AMD XDNA2 NPU (XRT, built and run in
+# `nix develop .#npu`) as devices of `driver::open`.
+vpu = ["dep:poot-npu", "poot-npu/vpu"]
+xdna = ["dep:poot-npu", "poot-npu/xdna"]
 # ADR-0113: `Budget::with`, the budget builder poot-serve's engine-plan tests assemble device budgets with;
 # no production caller (the production budget is observed from the device). Enabled only from
 # `[dev-dependencies]` edges.

@@ -1,8 +1,7 @@
 //! Contractions: `MatMul` (every contraction composite decomposes into it) and `IndexedMatMul`.
 //!
-//! Both read their operands as the equation's [`OperandPrecision`] says: each operand enters the products as one
-//! term (exact, or narrowed once) or two (a split f32 operand), and a product is summed for every pair of terms,
-//! one from each operand, into one f32 accumulator in `k` order.
+//! Both read their operands as the equation's [`OperandPrecision`] says: each operand enters the products exact
+//! or narrowed once, and the products are summed into one f32 accumulator in `k` order.
 //!
 //! Output rows are independent, so they are spread over a bounded thread pool; each output element is still
 //! accumulated by one thread, in `k` order, with a separate multiply and add (no FMA, no split of `k` across
@@ -16,15 +15,15 @@ use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use super::index::row_experts;
-use super::precision::operand_terms;
+use super::precision::narrowed_operand;
 use crate::{EvalError, broadcast_flat, strides, unravel};
 
 /// The most threads the oracle's contractions use: the box is shared, and a row-parallel loop gains little past
 /// the memory bandwidth of a few cores.
 const MAX_ORACLE_THREADS: usize = 16;
 
-/// A reader of one term of an operand: the value at a row-major logical flat index.
-pub(crate) type TermReader<'a> = dyn Fn(usize) -> f32 + Sync + 'a;
+/// A reader of an operand: the value at a row-major logical flat index.
+pub(crate) type OperandReader<'a> = dyn Fn(usize) -> f32 + Sync + 'a;
 
 /// The pool every contraction runs on (shared by the whole process, built on first use).
 fn oracle_pool() -> &'static ThreadPool {
@@ -70,12 +69,12 @@ pub(crate) fn indexed_matmul(
     let experts = w.shape()[0];
     let idx_rows = row_experts(operand, select, m, experts, eqn)?;
     let (x_view, w_view) = (x.to_f32()?, w.to_f32()?);
-    let (x_terms, w_terms) = if precision.is_exact() {
-        (vec![x_view.to_vec()], vec![w_view.to_vec()])
+    let (x_read, w_read) = if precision.is_exact() {
+        (x_view.to_vec(), w_view.to_vec())
     } else {
         (
-            operand_terms(&x_view, x.dtype(), precision),
-            operand_terms(&w_view, w.dtype(), precision),
+            narrowed_operand(&x_view, x.dtype(), precision),
+            narrowed_operand(&w_view, w.dtype(), precision),
         )
     };
     let mut data = vec![0.0f32; m * n];
@@ -86,11 +85,7 @@ pub(crate) fn indexed_matmul(
                 for (nn, out) in row.iter_mut().enumerate() {
                     let mut acc = 0.0f32;
                     for kk in 0..k {
-                        for xt in &x_terms {
-                            for wt in &w_terms {
-                                acc += xt[mm * k + kk] * wt[ebase + kk * n + nn];
-                            }
-                        }
+                        acc += x_read[mm * k + kk] * w_read[ebase + kk * n + nn];
                     }
                     *out = acc;
                 }
@@ -111,9 +106,9 @@ pub(crate) fn matmul(
     if precision.is_exact() {
         matmul_accumulate(
             a.shape(),
-            &[&|flat| av[flat]],
+            &|flat| av[flat],
             b.shape(),
-            &[&|flat| bv[flat]],
+            &|flat| bv[flat],
             out_shape,
             &mut data,
         );
@@ -130,7 +125,7 @@ pub(crate) fn matmul(
 }
 
 /// [`matmul_accumulate`] over operands read as a non-exact `precision` says. Each operand is its shape, its f32
-/// reading and the dtype it is stored in (an operand already stored in the fragment dtype enters once).
+/// reading and the dtype it is stored in (an operand already stored in the fragment dtype enters as it is).
 pub(crate) fn matmul_narrowed(
     (a_shape, a_values, a_stored): (&[usize], &[f32], DType),
     (b_shape, b_values, b_stored): (&[usize], &[f32], DType),
@@ -138,48 +133,40 @@ pub(crate) fn matmul_narrowed(
     data: &mut [f32],
     precision: OperandPrecision,
 ) {
-    let (a_terms, b_terms) = (
-        operand_terms(a_values, a_stored, precision),
-        operand_terms(b_values, b_stored, precision),
+    let (a, b) = (
+        narrowed_operand(a_values, a_stored, precision),
+        narrowed_operand(b_values, b_stored, precision),
     );
-    let a_reads: Vec<_> = a_terms.iter().map(|t| move |flat: usize| t[flat]).collect();
-    let b_reads: Vec<_> = b_terms.iter().map(|t| move |flat: usize| t[flat]).collect();
     matmul_accumulate(
         a_shape,
-        &a_reads.iter().map(|r| r as &TermReader).collect::<Vec<_>>(),
+        &|flat| a[flat],
         b_shape,
-        &b_reads.iter().map(|r| r as &TermReader).collect::<Vec<_>>(),
+        &|flat| b[flat],
         out_shape,
         data,
     );
 }
 
-/// The eager matmul definition. Each of `a_terms` and `b_terms` reads row-major logical elements of one term of an
-/// operand shaped `a_shape` and `b_shape` (one term unless the operand is split); every `k` step adds the product of
-/// each pair of terms, `a` terms outermost. `data` is the zeroed row-major output of `out_shape`.
+/// The eager matmul definition. `a` and `b` read row-major logical elements of the operands shaped `a_shape` and
+/// `b_shape`; every `k` step adds the product of one element of each. `data` is the zeroed row-major output of
+/// `out_shape`.
 pub(crate) fn matmul_accumulate(
     a_shape: &[usize],
-    a_terms: &[&TermReader],
+    a: &OperandReader,
     b_shape: &[usize],
-    b_terms: &[&TermReader],
+    b: &OperandReader,
     out_shape: &[usize],
     data: &mut [f32],
 ) {
-    matmul_accumulate_on(
-        oracle_pool(),
-        (a_shape, a_terms),
-        (b_shape, b_terms),
-        out_shape,
-        data,
-    );
+    matmul_accumulate_on(oracle_pool(), (a_shape, a), (b_shape, b), out_shape, data);
 }
 
 /// [`matmul_accumulate`] on `pool`. The output rows (`batch x m`) are the unit of parallelism: a row is
 /// written by exactly one thread, which accumulates each of its elements over `k` in order.
 fn matmul_accumulate_on(
     pool: &ThreadPool,
-    (a_shape, a_terms): (&[usize], &[&TermReader]),
-    (b_shape, b_terms): (&[usize], &[&TermReader]),
+    (a_shape, a_at): (&[usize], &OperandReader),
+    (b_shape, b_at): (&[usize], &OperandReader),
     out_shape: &[usize],
     data: &mut [f32],
 ) {
@@ -211,13 +198,9 @@ fn matmul_accumulate_on(
             for ki in 0..k {
                 // Every product is computed: `0 * inf` and `0 * NaN` are NaN, never a skipped 0 (ADR-0101).
                 let b_row = b_base + ki * b_rs;
-                for a_at in a_terms {
-                    let av = a_at(a_base + mi * a_rs + ki * a_cs);
-                    for b_at in b_terms {
-                        for (ni, acc) in out.iter_mut().enumerate() {
-                            *acc += av * b_at(b_row + ni * b_cs);
-                        }
-                    }
+                let av = a_at(a_base + mi * a_rs + ki * a_cs);
+                for (ni, acc) in out.iter_mut().enumerate() {
+                    *acc += av * b_at(b_row + ni * b_cs);
                 }
             }
         });
@@ -262,11 +245,11 @@ mod tests {
             .collect()
     }
 
-    /// The definition, one output element at a time: the products of every pair of terms (`a` outermost) added
-    /// to one f32 accumulator in `k` order, with a separate multiply and add.
+    /// The definition, one output element at a time: the products added to one f32 accumulator in `k` order, with a
+    /// separate multiply and add.
     fn serial(
-        (a_shape, a_terms): (&[usize], &[Vec<f32>]),
-        (b_shape, b_terms): (&[usize], &[Vec<f32>]),
+        (a_shape, a): (&[usize], &[f32]),
+        (b_shape, b): (&[usize], &[f32]),
         out_shape: &[usize],
     ) -> Vec<f32> {
         let (ra, rb, ro) = (a_shape.len(), b_shape.len(), out_shape.len());
@@ -283,13 +266,9 @@ mod tests {
                 );
                 let mut acc = 0.0f32;
                 for ki in 0..k {
-                    for a in a_terms {
-                        for b in b_terms {
-                            let ai = a_base + at[ro - 2] * a_st[ra - 2] + ki * a_st[ra - 1];
-                            let bi = b_base + ki * b_st[rb - 2] + at[ro - 1] * b_st[rb - 1];
-                            acc += a[ai] * b[bi];
-                        }
-                    }
+                    let ai = a_base + at[ro - 2] * a_st[ra - 2] + ki * a_st[ra - 1];
+                    let bi = b_base + ki * b_st[rb - 2] + at[ro - 1] * b_st[rb - 1];
+                    acc += a[ai] * b[bi];
                 }
                 acc
             })
@@ -309,27 +288,19 @@ mod tests {
 
     fn on_pool(
         threads: usize,
-        (a_shape, a_terms): (&[usize], &[Vec<f32>]),
-        (b_shape, b_terms): (&[usize], &[Vec<f32>]),
+        (a_shape, a): (&[usize], &[f32]),
+        (b_shape, b): (&[usize], &[f32]),
         out_shape: &[usize],
     ) -> Vec<f32> {
         let pool = ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
             .unwrap();
-        let a_reads: Vec<_> = a_terms.iter().map(|t| move |flat: usize| t[flat]).collect();
-        let b_reads: Vec<_> = b_terms.iter().map(|t| move |flat: usize| t[flat]).collect();
         let mut data = vec![0.0f32; out_shape.iter().product()];
         matmul_accumulate_on(
             &pool,
-            (
-                a_shape,
-                &a_reads.iter().map(|r| r as &TermReader).collect::<Vec<_>>(),
-            ),
-            (
-                b_shape,
-                &b_reads.iter().map(|r| r as &TermReader).collect::<Vec<_>>(),
-            ),
+            (a_shape, &|flat| a[flat]),
+            (b_shape, &|flat| b[flat]),
             out_shape,
             &mut data,
         );
@@ -337,8 +308,7 @@ mod tests {
     }
 
     /// The row-parallel matmul is bit-identical to the serial definition on every operand class, shape (plain,
-    /// batched, a broadcast batch, one row, one column, `k` of one and of zero) and thread count, with one term
-    /// per operand and with split operands of two.
+    /// batched, a broadcast batch, one row, one column, `k` of one and of zero) and thread count.
     #[test]
     fn parallel_matmul_is_bit_identical_to_the_serial_loop() {
         let shapes: [(&[usize], &[usize], &[usize]); 7] = [
@@ -353,26 +323,20 @@ mod tests {
         for (case, (a_shape, b_shape, out_shape)) in shapes.into_iter().enumerate() {
             let (a_len, b_len) = (a_shape.iter().product(), b_shape.iter().product());
             for special in [false, true] {
-                for terms in [1u64, 2] {
-                    let seed = 100 * case as u64 + 10 * u64::from(special) + terms;
-                    let a: Vec<_> = (0..terms)
-                        .map(|t| operand(a_len, seed + 7 * t, special))
-                        .collect();
-                    let b: Vec<_> = (0..terms)
-                        .map(|t| operand(b_len, seed + 31 * t + 1, special))
-                        .collect();
-                    let want = serial((a_shape, &a), (b_shape, &b), out_shape);
-                    for threads in [1, 2, 3, 8] {
-                        let got = on_pool(threads, (a_shape, &a), (b_shape, &b), out_shape);
-                        let (got, want): (Vec<_>, Vec<_>) = (
-                            got.iter().copied().map(identity_bits).collect(),
-                            want.iter().copied().map(identity_bits).collect(),
-                        );
-                        assert_eq!(
-                            got, want,
-                            "{a_shape:?} x {b_shape:?}, special={special}, {terms} term(s), {threads} thread(s)"
-                        );
-                    }
+                let seed = 100 * case as u64 + 10 * u64::from(special);
+                let a = operand(a_len, seed, special);
+                let b = operand(b_len, seed + 1, special);
+                let want = serial((a_shape, &a), (b_shape, &b), out_shape);
+                for threads in [1, 2, 3, 8] {
+                    let got = on_pool(threads, (a_shape, &a), (b_shape, &b), out_shape);
+                    let (got, want): (Vec<_>, Vec<_>) = (
+                        got.iter().copied().map(identity_bits).collect(),
+                        want.iter().copied().map(identity_bits).collect(),
+                    );
+                    assert_eq!(
+                        got, want,
+                        "{a_shape:?} x {b_shape:?}, special={special}, {threads} thread(s)"
+                    );
                 }
             }
         }
@@ -385,14 +349,14 @@ mod tests {
         let (a_shape, b_shape, out_shape): (&[usize], &[usize], &[usize]) =
             (&[5, 7], &[7, 3], &[5, 3]);
         let special = serial(
-            (a_shape, &[operand(35, 1, true)]),
-            (b_shape, &[operand(21, 2, true)]),
+            (a_shape, &operand(35, 1, true)),
+            (b_shape, &operand(21, 2, true)),
             out_shape,
         );
         assert!(special.iter().any(|v| v.is_nan()), "{special:?}");
         let plain = serial(
-            (a_shape, &[operand(35, 1, false)]),
-            (b_shape, &[operand(21, 2, false)]),
+            (a_shape, &operand(35, 1, false)),
+            (b_shape, &operand(21, 2, false)),
             out_shape,
         );
         assert!(plain.iter().all(|v| v.is_finite()), "{plain:?}");

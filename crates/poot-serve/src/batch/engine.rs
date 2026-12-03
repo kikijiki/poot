@@ -278,6 +278,22 @@ impl DriverEngine {
         }
     }
 
+    /// Log what a width split handed between its two devices while it served; nothing for any other
+    /// placement.
+    pub(crate) fn log_handoffs(&self) {
+        if self.driver.residency_report().is_none() {
+            return;
+        }
+        let stats = self.driver.handoff_stats();
+        tracing::info!(
+            runs = stats.runs,
+            rows = stats.rows,
+            blocks = stats.blocks,
+            bytes = stats.bytes,
+            "width split handoffs"
+        );
+    }
+
     fn caps(&self) -> &poot_llm::driver::DriverCaps {
         self.driver
             .caps()

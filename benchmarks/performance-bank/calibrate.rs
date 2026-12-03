@@ -73,9 +73,7 @@ use poot_kernelgen::{ContractionSpec, GemvShape, KernelRequest, Schedule};
 
 use crate::runner::{Operands, facts_of, measure, prepare, staged};
 use poot_graph_plan::Target;
-use poot_kernelgen::{
-    CostTerms, RegisterTiling, StagedTerms, TiledRows, TiledShape, fit_cost_ratios,
-};
+use poot_kernelgen::{CostTerms, RegisterTiling, TiledRows, TiledShape, fit_cost_ratios};
 use poot_target::calibration::{Calibrated, CostRatios};
 use serde_json::Value;
 
@@ -94,7 +92,7 @@ fn tiled_shape((m, k, n): (usize, usize, usize)) -> TiledShape {
         k,
         layout: poot_kernelgen::WeightLayout::Nk,
         rows: TiledRows::Dense,
-        terms: StagedTerms::ONE,
+        narrowed: None,
         weight: poot_kernelgen::StagedWeight::Dense { bits: 16 },
         activation_bits: 32,
     }
@@ -498,7 +496,7 @@ fn indexed_terms(
                     groups: e + 1,
                     block: tiling.output_tile().0,
                 },
-                terms: StagedTerms::ONE,
+                narrowed: None,
                 weight: poot_kernelgen::StagedWeight::Dense { bits: 16 },
                 activation_bits: 32,
             };
@@ -1384,7 +1382,7 @@ fn packed_grouped_shape(
             groups: dim("experts")? + 1,
             block,
         },
-        terms: StagedTerms::of(precision, None, None),
+        narrowed: precision.fragment_dtype(),
         weight: poot_kernelgen::StagedWeight::Packed(format),
         activation_bits: poot_kernelgen::activation_bits(None),
     })
@@ -1659,7 +1657,7 @@ fn dense_shape(shape: (usize, usize, usize), ops: Operands) -> TiledShape {
         Some(dtype) => poot_graph_ir::OperandPrecision::Narrow(dtype),
     };
     TiledShape {
-        terms: StagedTerms::of(precision, None, None),
+        narrowed: precision.fragment_dtype(),
         ..tiled_shape(shape)
     }
 }

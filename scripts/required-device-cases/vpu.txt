@@ -10,20 +10,35 @@
 # literal and a runtime index, movement, rank four, F32 at the boundary, carried state), one compiled graph and one replay per step,
 # the planner's typed refusals for the NPU target, unload releasing every buffer, capture and replay. The blob
 # cache: a second device loading the cached blob without the compiler, a damaged or foreign entry recompiled,
-# a blob the driver rejects recompiled. The device's own contract: the compiled graph against the region's
+# a blob the driver rejects recompiled, a blob loaded only under the driver and compiler files that built it, none
+# stored once a file its key names changed, a linked compiler's blob loaded again in one process, a directory that
+# cannot be written refused at the open, and a second start of the width split compiling nothing. The device's own
+# contract: the compiled graph against the region's
 # ABI (name, count, direction, extents, precision), the rank bound, the vendor compiler's log, dispatch
 # refusals, and the failed replay's poison. The prefill handoff's two stages on the NPU, bit for bit, and a
 # split planned against the budget the driver states. The Qwen2.5-0.5B-dimension block (POOT-1175): its
 # attention core and MLP in F16 against the oracle (its refusal table is a model-free row in poot-models).
+# The greedy pick (POOT-1710): over logits computed in the graph, over overflows and the range's edge, and over
+# constant logits.
+# The width split over the NPU and the iGPU on Qwen2.5-0.5B: tokens against the all-iGPU run on a prose and a
+# counting prompt, handed KV head by head, the two devices' pick at the prompt's end. Its time-to-first-token
+# receipt is `just test-vpu-ttft`.
 # Hardware-free unit rows ride along (the layer rejection, the
 # padded dimensions, the cache key, the cache write, the precision refusal).
+poot-npu	blob_cache::tests::a_blob_is_stored_only_while_the_files_its_key_names_are_the_ones_read
+poot-npu	blob_cache::tests::a_directory_that_takes_no_file_is_refused_by_its_path
 poot-npu	blob_cache::tests::a_failed_put_removes_its_temporary_file
 poot-npu	blob_cache::tests::concurrent_puts_of_one_key_leave_one_whole_entry
+poot-npu	blob_cache::tests::the_blob_key_covers_the_region_the_options_the_device_and_the_compiler_build
 poot-npu	vpu::tests::a_layer_missing_from_the_supported_set_is_reported_with_its_equation
 poot-npu	vpu::tests::an_element_kind_the_boundary_does_not_carry_is_refused_not_widened
 poot-npu	vpu::tests::dimensions_are_padded_to_five_on_the_right
-poot-npu	vpu::tests::the_blob_key_covers_the_region_the_compiler_and_the_options
 poot-npu-rows::vpu_qwen_prompt	two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu
+poot-npu-rows::vpu_split	a_second_start_of_the_split_compiles_nothing_on_the_npu
+poot-npu-rows::vpu_split	after_the_handoff_the_igpu_holds_the_all_igpu_prefills_kv
+poot-npu-rows::vpu_split	the_npu_picks_the_igpus_greedy_token_at_the_split_prompts_end
+poot-npu-rows::vpu_split	the_split_gives_the_all_igpu_runs_tokens_after_a_counting_prompt
+poot-npu-rows::vpu_split	the_split_over_the_intel_npu_and_the_igpu_gives_the_all_igpu_runs_tokens
 poot-npu::vpu_contract	a_compiled_graph_that_disagrees_with_the_regions_abi_is_refused_before_it_runs
 poot-npu::vpu_contract	a_constant_is_range_checked_at_its_upload_and_not_on_every_replay
 poot-npu::vpu_contract	a_dispatch_that_is_not_the_graphs_abi_is_refused_before_it_runs
@@ -37,9 +52,13 @@ poot-npu::vpu_contract	a_vendor_compile_failure_is_a_typed_error_with_the_compil
 poot-npu::vpu_contract	an_argument_a_recorded_execution_writes_is_range_checked_as_its_result
 poot-npu::vpu_contract	an_argument_read_by_the_graph_but_declared_an_output_is_refused_for_its_direction
 poot-npu::vpu_contract	what_a_result_buffer_held_before_the_replay_is_never_refused
+poot-npu::vpu_device	a_blob_built_after_its_compiler_was_replaced_is_not_stored
+poot-npu::vpu_device	a_blob_is_loaded_only_by_the_driver_and_compiler_files_that_built_it
+poot-npu::vpu_device	a_cache_directory_that_cannot_be_written_is_refused_as_the_device_opens
 poot-npu::vpu_device	a_cache_entry_that_is_not_this_regions_blob_is_recompiled_and_replaced
 poot-npu::vpu_device	a_cached_blob_the_driver_rejects_is_recompiled_and_replaced
 poot-npu::vpu_device	a_gather_by_i32_indices_returns_its_rows_on_the_npu
+poot-npu::vpu_device	a_linked_compiler_loads_its_own_blob_in_the_process_that_compiled_it
 poot-npu::vpu_device	a_program_is_one_compiled_graph_and_one_replay_per_step
 poot-npu::vpu_device	a_second_device_loads_the_cached_blob_without_compiling
 poot-npu::vpu_device	a_step_of_a_width_the_operator_did_not_configure_is_refused_before_any_vendor_compile
@@ -47,7 +66,11 @@ poot-npu::vpu_device	equations_the_npu_cannot_lower_are_refused_with_typed_capab
 poot-npu::vpu_device	every_buffer_is_released_when_the_executable_is_unloaded
 poot-npu::vpu_device	replaying_a_recording_over_reset_state_is_bit_identical
 poot-npu::vpu_device	the_fixture_bank_matches_the_oracle_on_the_npu
+poot-npu::vpu_device	the_npu_states_free_memory_that_follows_what_the_context_holds
 poot-npu::vpu_device	vpu_replays_report_their_host_cost_without_their_executions
+poot-npu::vpu_greedy	an_overflow_or_a_logit_at_the_range_edge_is_flagged_and_never_picked
+poot-npu::vpu_greedy	constant_logits_pick_exactly_or_are_refused_at_their_upload
+poot-npu::vpu_greedy	the_greedy_pick_over_computed_logits_is_the_contracts_pick_on_the_npu
 poot-npu::vpu_handoff	a_handoff_into_the_npu_writes_the_source_rows_bit_for_bit
 poot-npu::vpu_handoff	a_handoff_out_of_the_npu_returns_the_source_rows_bit_for_bit
 poot-npu::vpu_handoff	an_intel_npu_and_gpu_split_is_planned_against_the_measured_budget
