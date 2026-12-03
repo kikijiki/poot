@@ -1,10 +1,11 @@
 //! Acquiring a pod: placement, price cap, CUDA floor and capacity retries.
 
 use super::{
-    Cancelled, CatalogPrice, Clock, CloudChoice, CloudType, CreateError, CreateSpec, CudaVersion,
-    Db, Duration, GpuCatalog, HashMap, ImageLabels, Instant, Pod, PodApi, PodCreate,
-    PodOwnerPrefix, PodStatus, RegistryV2Resolver, Result, RunArgs, SpendRefusal, SystemTime,
-    UNIX_EPOCH, Unrecoverable, anyhow, delete_pod_confirmed, image_min_cuda, log,
+    Cancelled, CatalogPrice, Clock, CloudChoice, CloudType, CreateError, CreateHold, CreateSpec,
+    CudaVersion, Db, Duration, GpuCatalog, HashMap, ImageLabels, Instant, IntentOutcome, Pod,
+    PodApi, PodCreate, PodOwnerPrefix, PodSsh, PodStatus, RegistryV2Resolver, Result, RunArgs,
+    SpendRefusal, SystemTime, UNIX_EPOCH, Unrecoverable, anyhow, delete_pod_confirmed, gpu_class,
+    image_min_cuda, log, unresolved_create_warning,
 };
 
 /// Provision settings shared by the bench sweep (`run`) and `exec`, both of which call `provision_pod`.
@@ -293,9 +294,123 @@ pub(super) fn created_pod_price<P: PodApi + ?Sized>(
 /// What `--max-price-per-hour` needs besides the config: the catalog (when it could be read), the pods an
 /// over-cap delete failed on, and the clock the delete backoff sleeps on.
 pub(super) struct PriceCheck<'a> {
-    catalog: Option<&'a GpuCatalog>,
-    strays: &'a mut Vec<String>,
-    clock: &'a dyn Clock,
+    pub(super) catalog: Option<&'a GpuCatalog>,
+    pub(super) strays: &'a mut Vec<String>,
+    pub(super) clock: &'a dyn Clock,
+}
+
+/// How often provisioning asks where an open create intent stands.
+pub(super) const INTENT_POLL: Duration = Duration::from_secs(15);
+
+/// Wait until create intent `intent`, of the pod `pod_name`, has an outcome, ticking meanwhile (the tick
+/// resolves due intents, and so may the ticker or another process). While the pod list cannot be read the
+/// intent stays open, so only `give_up_after` bounds the wait; the intent then stays open, the error says the
+/// pod may be billing, and it resolves at the next start.
+pub(super) fn await_intent<P: PodCreate + ?Sized>(
+    pods: &P,
+    intent: i64,
+    pod_name: &str,
+    clock: &dyn Clock,
+    give_up_after: Option<Duration>,
+) -> Result<IntentOutcome> {
+    loop {
+        pods.tick()?;
+        match pods.intent_outcome(intent)? {
+            IntentOutcome::Open => {}
+            resolved => return Ok(resolved),
+        }
+        if give_up_after.is_some_and(|limit| clock.elapsed() >= limit) {
+            return Err(Cancelled(format!(
+                "gave up waiting for create intent i{intent}: it stays open and resolves at the next start. {}",
+                unresolved_create_warning(pod_name)
+            ))
+            .into());
+        }
+        clock.sleep(INTENT_POLL);
+    }
+}
+
+/// Resolve every open create intent before a command spends anything (design 5.7): a command that went ahead
+/// while a pod's fate was unknown could buy a second one beside it.
+pub(super) fn resolve_open_intents<P: PodCreate + ?Sized>(
+    db: &Db,
+    pods: &P,
+    clock: &dyn Clock,
+    give_up_after: Option<Duration>,
+) -> Result<()> {
+    let owner = db.pod_owner_prefix()?;
+    for intent in db.open_intents()? {
+        let pod_name = owner.intent_name(intent.id);
+        log(format!(
+            "create intent i{} of {} is unresolved (pod {pod_name} may exist); waiting for the pod list to \
+             resolve it",
+            intent.id, intent.plan_id
+        ));
+        await_intent(pods, intent.id, &pod_name, clock, give_up_after)?;
+    }
+    Ok(())
+}
+
+/// Send one create and see it through to a known outcome. An ambiguous answer waits for the intent to resolve:
+/// the pod it rented is this call's pod, and one that rented nothing is a miss. An earlier unresolved create
+/// of the class is waited out before this one is sent. A wait that fails ends provisioning (it is
+/// [`Cancelled`] or [`Unrecoverable`], never a capacity miss): going on without the outcome could buy a second
+/// pod.
+fn rent<P: PodCreate + ?Sized>(
+    pods: &P,
+    spec: &CreateSpec<'_>,
+    clock: &dyn Clock,
+    give_up_after: Option<Duration>,
+) -> Result<Pod> {
+    let wait = |intent: i64| {
+        let pod_name = spec.owner.intent_name(intent);
+        await_intent(pods, intent, &pod_name, clock, give_up_after).map_err(|e| {
+            if e.downcast_ref::<Cancelled>().is_some() {
+                e
+            } else {
+                Unrecoverable(format!(
+                    "the outcome of create intent i{intent} could not be followed: {e:#}"
+                ))
+                .into()
+            }
+        })
+    };
+    loop {
+        let error = match pods.create_pod(spec) {
+            Ok(pod) => return Ok(pod),
+            Err(error) => error,
+        };
+        match error.downcast_ref::<CreateHold>() {
+            None => return Err(error),
+            Some(CreateHold::Blocked { intent }) => {
+                log(format!("  {error}"));
+                wait(*intent)?;
+            }
+            Some(CreateHold::Ambiguous { intent, .. }) => {
+                let intent = *intent;
+                log(format!("  {error}"));
+                return match wait(intent)? {
+                    IntentOutcome::Created {
+                        pod_id,
+                        price_per_hr,
+                    } => Ok(Pod {
+                        id: pod_id,
+                        name: spec.owner.intent_name(intent),
+                        status: PodStatus::Provisioning,
+                        ssh: PodSsh::default(),
+                        cuda_version: None,
+                        cost_per_hr: Some(price_per_hr),
+                    }),
+                    IntentOutcome::Deleted { pod_id } => Err(anyhow!(
+                        "pod {pod_id}, rented by intent i{intent}, is already deleted"
+                    )),
+                    IntentOutcome::Open | IntentOutcome::Absent | IntentOutcome::Refused => {
+                        Err(anyhow!("the create of intent i{intent} rented nothing"))
+                    }
+                };
+            }
+        }
+    }
 }
 
 /// Create the pod of one attempt in the first of `cfg.cloud`'s clouds that accepts it, and return it
@@ -312,9 +427,9 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
     gpu: &str,
-    attempt: u32,
     checks: &mut PriceCheck<'_>,
 ) -> Result<(Pod, Placement)> {
+    let class = gpu_class(cfg.gpu_types);
     let mut last = anyhow!("no cloud to rent from");
     let mut refused_for_good = true;
     for &cloud_type in cfg.cloud.tiers() {
@@ -343,7 +458,7 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
         let spec = CreateSpec {
             owner: cfg.owner,
             run_id: cfg.run_id,
-            attempt,
+            class: &class,
             image: cfg.image,
             gpu_type_id: gpu,
             cloud_type,
@@ -354,7 +469,9 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
             network_volume_id: cfg.network_volume_id,
             data_center_ids: cfg.data_center_ids,
         };
-        match pods.create_pod(&spec) {
+        match rent(pods, &spec, checks.clock, cfg.give_up_after) {
+            // A wait for an unresolved create ended without its outcome: no other cloud is tried.
+            Err(e) if ends_provisioning(&e) => return Err(e),
             Ok(pod) => {
                 let placement = Placement {
                     cloud: cloud_type,
@@ -400,8 +517,14 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
     Err(last)
 }
 
+/// An error no further attempt may follow.
+fn ends_provisioning(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Unrecoverable>().is_some() || error.downcast_ref::<Cancelled>().is_some()
+}
+
 /// Can waiting fix this create failure? A refusal that is not a capacity one (bad GPU type, cloud value, auth,
-/// image) never can; a transport failure and a capacity refusal can.
+/// image) never can; a capacity refusal, an unresolved create that rented nothing and a failed read before the
+/// create can.
 pub(super) fn is_capacity_error(error: &anyhow::Error) -> bool {
     if error.downcast_ref::<SpendRefusal>().is_some() {
         return false;
@@ -429,23 +552,33 @@ pub(super) fn jittered(base: u64) -> Duration {
     Duration::from_millis(base * 1000 + nanos % (base * 100 + 1))
 }
 
-/// Provision one GPU pod and return its SSH endpoint. It cycles over `cfg.gpu_types` (each tried in `cfg.cloud`'s
-/// clouds, cheapest first) and, while the only trouble is capacity (a refusal, or a pod that does not boot in time), waits
-/// ([`capacity_backoff_secs`]) and cycles again, for as long as it takes or until `cfg.give_up_after`. A refusal
-/// that waiting cannot fix fails at once as [`Unrecoverable`]. `on_create` gets the pod id right after creation
-/// (before the SSH wait) so callers can persist it and never leak a pod on a crash; a pod that does not boot in
-/// time is deleted before the next try. `waiting` is told the pass number whenever it starts waiting.
+/// A pod that is up: where it landed and its SSH endpoint.
+#[derive(Debug)]
+pub(super) struct Provisioned {
+    pub(super) pod_id: String,
+    pub(super) host: String,
+    pub(super) port: u16,
+    pub(super) placement: Placement,
+}
+
+/// Provision one GPU pod and return it with its SSH endpoint. It cycles over `cfg.gpu_types` (each tried in
+/// `cfg.cloud`'s clouds, cheapest first) and, while the only trouble is capacity (a refusal, or a pod that does
+/// not boot in time), waits ([`capacity_backoff_secs`]) and cycles again, for as long as it takes or until
+/// `cfg.give_up_after`. A refusal that waiting cannot fix fails at once as [`Unrecoverable`]. A pod that does
+/// not boot in time is deleted before the next try. `waiting` is told the pass number whenever it starts
+/// waiting.
+///
+/// It records nothing: the commit that records a create's outcome (the guard's, or the list that adopts the
+/// pod) is the one writer of the pod record and of the run's pod, so no crash can leave a rented pod unrecorded.
 pub(super) fn provision_pod<P: PodCreate + ?Sized>(
     pods: &P,
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
-    // Called with (pod_id, gpu_type, placement) right after creation; all are the attempt's actual values.
-    on_create: impl Fn(&str, &str, Placement) -> Result<()>,
     waiting: impl Fn(u32),
     clock: &dyn Clock,
-) -> Result<(String, String, u16)> {
+) -> Result<Provisioned> {
     let mut strays = Vec::new();
-    let result = provision_attempts(pods, cfg, env, on_create, waiting, clock, &mut strays);
+    let result = provision_attempts(pods, cfg, env, waiting, clock, &mut strays);
     retry_strays(pods, &mut strays);
     for id in &strays {
         log(format!(
@@ -482,11 +615,10 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
     pods: &P,
     cfg: &ProvisionCfg,
     env: &HashMap<String, String>,
-    on_create: impl Fn(&str, &str, Placement) -> Result<()>,
     waiting: impl Fn(u32),
     clock: &dyn Clock,
     strays: &mut Vec<String>,
-) -> Result<(String, String, u16)> {
+) -> Result<Provisioned> {
     // The catalog prices a cloud before anything is created. It only matters under a cap, and a catalog that
     // cannot be read leaves the post-create check to enforce the cap.
     let catalog = match cfg.max_price_per_hour {
@@ -526,10 +658,8 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                 strays: &mut *strays,
                 clock,
             };
-            match create_in_first_cloud(pods, cfg, env, gpu, attempt, &mut checks) {
+            match create_in_first_cloud(pods, cfg, env, gpu, &mut checks) {
                 Ok((pod, placement)) => {
-                    // Hand the id to the caller immediately so a crash cannot leak the pod.
-                    on_create(&pod.id, gpu, placement)?;
                     // What the API says about the pod it just created: logged on every create, and held
                     // against the CUDA floor when there is one.
                     let mut verdict = pod_cuda_verdict(pods, &pod.id, gpu, cfg.min_cuda);
@@ -562,7 +692,12 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                                     continue;
                                 }
                             }
-                            return Ok((pod.id, h, p));
+                            return Ok(Provisioned {
+                                pod_id: pod.id,
+                                host: h,
+                                port: p,
+                                placement,
+                            });
                         }
                         Err(e) => {
                             last = e;
@@ -575,7 +710,7 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                         }
                     }
                 }
-                Err(e) if e.downcast_ref::<Unrecoverable>().is_some() => return Err(e),
+                Err(e) if ends_provisioning(&e) => return Err(e),
                 Err(e) => {
                     log(format!("  create failed: {e}"));
                     last = e;
@@ -632,22 +767,11 @@ pub(super) fn provision<P: PodCreate + ?Sized>(
         run_id,
         min_cuda,
     };
-    // Persist the pod id right away so reap can find it after a crash, and record it in the `pods` table
-    // as `provisioning` (spec 030); run_phases promotes it to `busy`.
-    provision_pod(
+    // The pod's record is `provisioning` (spec 030); run_phases promotes it to `busy`.
+    let pod = provision_pod(
         rp,
         &cfg,
         &env,
-        |id, gpu, placement| {
-            db.create_pod_record(
-                id,
-                gpu,
-                &placement.cloud.to_string(),
-                placement.cost_per_hr,
-                &a.image,
-            )?;
-            db.set_pod(run_id, id, None, None)
-        },
         |pass| {
             let _ = db.set_status(
                 run_id,
@@ -655,5 +779,6 @@ pub(super) fn provision<P: PodCreate + ?Sized>(
             );
         },
         clock,
-    )
+    )?;
+    Ok((pod.pod_id, pod.host, pod.port))
 }

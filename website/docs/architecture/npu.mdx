@@ -36,8 +36,11 @@ poot-serve --backend wgpu --wide-device vpu --wide-from 2 \
 - At most one of the two devices may have memory of its own, as a discrete GPU does. Nothing a runtime reports shows
   two such devices to be two GPUs, and one GPU opened as both would be admitted against its free memory twice. The
   check relies on the memory a runtime reports: a discrete AMD card that ROCm reports as host memory is not caught.
-- Each device holds the carried state in a home of its own, and a planned handoff copies the rows a step reads from the
-  other one through host memory. No device shares memory with another yet.
+- Where one device can export an allocation of the host's memory and the other import it, each carried state has one
+  home that both address: nothing is copied and no handoff runs. Today that is the Intel NPU beside an iGPU over
+  wgpu on the same chip ([shared state](#shared-state)).
+- Otherwise each device holds the carried state in a home of its own, and a planned handoff copies the rows a step reads
+  from the other one through host memory.
 - An Intel NPU compiles only the step widths it is configured with (`--wide-step-widths`), counted as rows times tokens.
   The driver feeds it those widths alone, and batches rows on it only where the product is one of them.
 - An Intel NPU keeps the graphs its compiler builds in the directory `--wide-blob-cache` names, so a later start loads
@@ -61,9 +64,9 @@ checked on one Lunar Lake laptop, the NPU as the wide device and the Arc iGPU ov
 Qwen2.5-0.5B (its F16 GGUF).
 
 Two prompts of 192 tokens are tested, one of prose and one that counts. Each runs on the NPU in pieces of 128 and 64
-tokens, one handoff brings the sequence's row to the iGPU, and the 32 greedy tokens equal the all-iGPU run's. On the
-prose prompt the handed-over KV cache is within 2.1e-2 of the iGPU's own prefill, relative to the largest value of
-each head in each tensor (tested to 4e-2).
+tokens, the iGPU decodes from the KV cache the NPU wrote with nothing copied, and the 32 greedy tokens equal the
+all-iGPU run's. On the prose prompt the KV cache the iGPU reads is within 2.1e-2 of the iGPU's own prefill, relative to
+the largest value of each head in each tensor (tested to 4e-2).
 
 Equal tokens are a result on those prompts, not a promise. The NPU computes in FP16, so where two logits nearly tie,
 its first pick, or a later iGPU pick over the KV cache it wrote, can differ from the all-iGPU run's
@@ -78,17 +81,34 @@ Time to first token, in a release build, one run on a shared laptop, a cache of 
 
 | Prompt tokens | All-iGPU, warm | Split, warm | Split, first request |
 | --- | --- | --- | --- |
-| 128 | 225 ms | 55 ms | 604 s, the NPU compiling |
-| 512 | 0.80 s | 0.13 s | 1.3 s, from cached NPU blobs |
+| 128 | 227 ms | 54 ms | 599 s, the NPU compiling |
+| 512 | 0.91 s | 0.13 s | 1.3 s, from cached NPU blobs |
 | 1024 | 1.8 s | 0.24 s | 1.4 s, from cached NPU blobs |
 
-- The all-iGPU run prefills in batched pieces of 128 tokens. Its first request at each length took 2.0 to 3.0 s.
+- The all-iGPU run prefills in batched pieces of 128 tokens. Its first request at each length took 2.0 to 2.9 s.
 - A first start pays the NPU's compiles once. Two starts were timed, each a process of its own that opened the split
   with the same blob cache directory and gave it a 128-token prompt, from before the open to the first token, model
-  loading apart. Over an empty directory (and an empty iGPU kernel cache) it took 606 s, nearly all of it in the NPU's
-  compiler. The second start loaded the three blobs the first left (27 MB), compiled nothing on the NPU and took 1.3 s.
-- A handoff moves the sequence's whole row, 15.2 MB at this cache length, and took 5.9 to 6.7 ms warm (18 to 21 ms on a
-  driver's first one).
+  loading apart. Over an empty directory (and an empty iGPU kernel cache) it took 607 s, nearly all of it in the NPU's
+  compiler. The second start loaded the one blob the first left (23 MB), compiled nothing on the NPU and took 1.3 s.
+- Nothing is copied between the devices. Warm, the second token followed the first by 23 ms at 128 and 512 prompt tokens
+  and 28 to 29 ms at 1024, and the third followed the second by 23 to 25 ms, against about 23 ms on the all-iGPU run.
+
+### Shared state
+
+On Lunar Lake the NPU and the Arc iGPU share one copy of the KV cache.
+
+- The NPU allocates it in the host's memory (`zeMemAllocHost`) and exports it as a dma-buf, which the iGPU imports
+  through Vulkan. Importing the NPU's pointer itself is not possible: it is a mapping of the NPU driver's device file,
+  which the GPU driver cannot pin, and Vulkan loses the device on trying.
+- Every step of the iGPU takes the cache from the other drivers of the memory and gives it back, with the explicit
+  transfer to and from a foreign queue family that Vulkan requires of memory shared with another API. The transfers
+  travel with submissions the step makes anyway. The NPU's caches are snooped, so it does nothing.
+- The two drivers share no event, so the host waits for the writing device before it submits the reading one.
+- The allocation lives until the last buffer or recording over it, on either device, is dropped, and is counted once, by
+  the NPU.
+- Both devices time their links as they open, and the planner states what an exchange costs from those figures: the
+  writer's and the reader's transfers and the host's wait. The server logs it. On the test laptop an exchange from the
+  NPU to the iGPU was about 0.1 ms, and the other way about 0.4 ms.
 
 ## AMD XDNA2
 
@@ -464,12 +484,26 @@ every start. An entry is loaded only for the same:
 A repeat run never invokes the compiler. A damaged, truncated, foreign or driver-refused entry is recompiled and
 replaced. The firmware is not part of the key; a blob it no longer loads is compiled again.
 
+Nor is `ZE_INTEL_NPU_COMPILER_EXTRA_BUILD_FLAGS` part of the key. The verified release driver ignores it. A driver
+built with its compile-flag override appends it to every compile, so give such a driver a cache directory per value.
+
+- The directory holds code the device runs, so it must be yours alone. A device creates it with mode `0700` if it is
+  absent. It does not open with one that is a symlink, that another user owns, or that gives anyone else any
+  permission; it changes nothing there.
+- If such a directory of yours was only readable by others, `chmod 700` is enough. If anyone else could write it,
+  delete it and let the device create it.
+- A device keeps using the directory it opened, even if another is put at its path. It loads only a regular file that
+  you own and nobody else can write; any other file under an entry's name is compiled again. A directory removed
+  while a device is open is not made again: loaded graphs keep running, and preparing one that must be compiled fails
+  until the device is reopened.
 - A device does not open with a directory it cannot create a file in, so no compile is made for a cache that cannot
   keep it.
-- A compiled graph is kept only while the driver and compiler files are still the ones the device read as it opened. If
-  one is replaced under a running process, as by a package upgrade, the graph runs but is not kept, and a warning says
-  which file changed.
-- Entries are never removed. The directory holds code the device runs, so let no one else write to it.
+- A compiled graph is kept only if it was built by the files the device read as it opened. If the driver or compiler is
+  replaced or renamed under a running process, as by a package upgrade, the graph runs but is not kept, and a warning
+  says why.
+- An entry is removed when a device opens the cache 30 days or more after the entry's last recorded use (a load is
+  recorded at most once a day). After a longer
+  pause the cache is emptied, and the first start compiles again.
 
 ### Verified and refused
 

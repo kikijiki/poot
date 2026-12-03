@@ -2,17 +2,23 @@
 
 use super::{
     Cancelled, Context, Db, DigestResolver, Duration, ExecArgs, ExecOwner, HashMap, Instant,
-    PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodCreate, PodState, ProvisionCfg,
-    RegistryV2Resolver, Remote, Result, Run, RunArgs, RunPod, SpendGuard, SpendLimits, SpendPolicy,
-    SystemClock, SystemTime, TICK_INTERVAL, Ticker, UNIX_EPOCH, WarmExec, Write, anyhow, bail,
-    build_exec_create_env, cuda_floor, delete_pod_confirmed, expand_tilde, iso_in_minutes, log,
-    logs_dir, new_exec_run_id, now_iso, now_secs, pin_image, pinned_digest, pod_state,
-    provision_pod, reap, runpod_api_key, set_log_sink, sh, ssh, warm_pod_over_cap,
+    PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodClaim, PodCreate, PodState, ProvisionCfg,
+    Provisioned, RegistryV2Resolver, Remote, Result, Run, RunArgs, RunPod, SpendGuard, SpendLimits,
+    SpendPolicy, SystemClock, SystemTime, TICK_INTERVAL, Ticker, UNIX_EPOCH, WarmExec, Write,
+    anyhow, bail, build_exec_create_env, cuda_floor, delete_pod_confirmed, expand_tilde,
+    iso_from_secs, log, log_taken_from, logs_dir, new_exec_run_id, now_iso, now_secs, pin_image,
+    pinned_digest, pod_state, provision_pod, reap, resolve_open_intents, runpod_api_key,
+    set_log_sink, sh, ssh, warm_pod_over_cap, warn_unresolved_creates,
 };
 
 /// Margin on top of `--max-cmd` and `--keep-warm` in the default pod TTL: the upload, patch and setup
 /// steps that run before the command's own deadline starts.
 pub(super) const POD_TTL_MARGIN: Duration = Duration::from_secs(30 * 60);
+
+/// How long after a keep-warm window ends the pod removes itself: an `exec` that adopts it inside the window has at
+/// least this long to arm its own removal over the window's (POOT-ADR-0121, design 4.5). While this machine runs,
+/// [`reconcile`](super::reconcile) deletes the pod at its first pass after the window.
+pub(super) const WARM_REMOVAL_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// Budget for the short fixed remote steps (arming the TTL, patching the binary), which run before the
 /// command's own `--max-cmd` deadline starts.
@@ -44,9 +50,9 @@ pub(super) fn pod_ttl(a: &ExecArgs) -> Duration {
 /// The remote command that makes the pod remove itself after `ttl`, independent of this machine: a
 /// detached sleeper that runs `runpodctl remove pod` with the pod's own credentials (RunPod's REST
 /// DELETE refuses the pod's key). An ssh session does not inherit the container's environment, so the
-/// sleeper reads the pod id and key from the container's init process. It replaces a sleeper an earlier
-/// `exec` left on an adopted pod, and the command fails unless `runpodctl` exists and the new sleeper
-/// has started.
+/// sleeper reads the pod id and key from the container's init process. It replaces an earlier sleeper
+/// (this `exec`'s own when it keeps the pod warm, an earlier `exec`'s on an adopted pod), and the command
+/// fails unless `runpodctl` exists and the new sleeper has started.
 pub(super) fn pod_ttl_command(ttl: Duration) -> String {
     let secs = ttl.as_secs();
     format!(
@@ -159,7 +165,14 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
         policy,
         TICK_INTERVAL,
     )?;
-    // Finalize and reap any killed prior exec (stale row, leaked pod) first.
+    // A pod whose create has no known outcome is found or ruled out before anything else is done.
+    resolve_open_intents(
+        db,
+        &rp,
+        &SystemClock::start(),
+        a.give_up_after_min.map(|m| Duration::from_secs(m * 60)),
+    )?;
+    // Finalize and reap any killed prior exec (stale row, leaked pod) next.
     reap(db, &rp, false)?;
     let ssh_key = expand_tilde(&a.ssh_key);
     let pubkey = std::fs::read_to_string(expand_tilde(&format!("{}.pub", a.ssh_key)))
@@ -217,10 +230,13 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
         PROVISION_POLL_INTERVAL,
     )?;
     let remote = ssh::Endpoint::new(pod.host.clone(), pod.port, ssh_key, scratch.known_hosts());
-    let result = exec_on_pod(db, &rp, &remote, &a, &run_id, &logpath, &pod);
+    let end = exec_on_pod(db, &rp, &remote, &a, &run_id, &logpath, &pod);
     drop(ticker);
     settle_spend(&rp);
-    result
+    if let Some(line) = end.pod_left {
+        log(line);
+    }
+    end.result
 }
 
 /// What every spending command runs under: the one guard that creates pods and the ticker that keeps looking at the
@@ -284,6 +300,7 @@ pub(super) fn exec_signal_teardown<P: PodApi + ?Sized>(
     run_id: &str,
     keep: bool,
 ) -> Result<()> {
+    let unresolved = warn_unresolved_creates(db, run_id);
     match (db.pod_id_for_run(run_id)?, keep) {
         (Some(pod_id), false) => {
             log(format!(
@@ -298,10 +315,19 @@ pub(super) fn exec_signal_teardown<P: PodApi + ?Sized>(
             db.set_status(run_id, "aborted")
         }
         (None, _) => {
-            log("signal received: no pod to tear down (not yet provisioned)");
+            if !unresolved {
+                log("signal received: no pod to tear down (not yet provisioned)");
+            }
             db.set_status(run_id, "aborted")
         }
     }
+}
+
+/// How [`exec_on_pod`] ended.
+pub(super) struct ExecEnd {
+    pub(super) result: Result<()>,
+    /// For a pod the exec left alive on purpose: what removes it, and when. The command prints it last.
+    pub(super) pod_left: Option<String>,
 }
 
 /// Everything `exec` does on the pod once it has one: arm the pod-side TTL, upload, set up, run the
@@ -314,14 +340,26 @@ pub(super) fn exec_on_pod<P: PodApi + ?Sized, R: Remote + ?Sized>(
     run_id: &str,
     logpath: &Path,
     pod: &ExecPod,
-) -> Result<()> {
+) -> ExecEnd {
     let pod_id = pod.pod_id.as_str();
-    // Run the body, capturing the result so the pod is always torn down (unless --keep).
-    // `Ok(bool)` means the command ran over SSH (so the pod's control plane is healthy) and the bool is
-    // its exit status; `Err` is a transport/environment failure (`wait_ssh`, `scp_up`, a failed
+    // The pod's own removal is armed before anything else runs on it.
+    let armed = ready_pod(
+        db,
+        pod_id,
+        remote,
+        Duration::from_secs(a.ssh_timeout_s),
+        pod_ttl(a),
+    );
+    let lifetime_end = armed.as_ref().ok().copied();
+    // Run the body, capturing the result so the pod is always torn down (unless kept).
+    // `Ok((bool, _))` means the command ran over SSH (so the pod's control plane is healthy) and the bool
+    // is its exit status; `Err` is a transport/environment failure (`wait_ssh`, `scp_up`, a failed
     // remote step, the `--max-cmd` timeout) before the command's result was known, i.e. a possibly
     // half-broken pod. Card 407.
-    let result = exec_body(remote, a, logpath, &pod.image_digest);
+    let result = armed.and_then(|lifetime_end| {
+        let command_ok = exec_body(remote, a, logpath, &pod.image_digest)?;
+        Ok((command_ok, lifetime_end))
+    });
 
     // Cap on keep-warm minutes after a non-zero exit: callers are likelier to abandon a red run than
     // come back and adopt the pod. An unmeasured guess (card 407).
@@ -331,66 +369,60 @@ pub(super) fn exec_on_pod<P: PodApi + ?Sized, R: Remote + ?Sized>(
     // `Ok(_)` (clean or non-zero exit) proves the control plane is healthy, so it is eligible for
     // `--keep-warm`. `Err` always tears the pod down unless `--keep`.
     let mut teardown: Result<()> = Ok(());
+    let mut not_kept: Option<anyhow::Error> = None;
+    let mut pod_left = None;
     match &result {
-        Ok(command_ok) => {
-            // Status handling differs per branch on purpose: the keep-warm path never calls `set_status`
-            // (`set_warm` tracks the row), while `keep` and teardown set "done"/"failed".
+        Ok((command_ok, lifetime_end)) => {
+            let status = if *command_ok { "done" } else { "failed" };
+            // Status handling differs per branch on purpose: a pod kept warm never calls `set_status`
+            // (`set_warm` tracks the row), while `keep` and teardown set "done"/"failed". Card 437: a
+            // 'failed' row with `warm_until` in the future would be unadoptable and reapable. A red
+            // command's result stays visible via EXEC_EXIT.
             if let Some(m) = a.keep_warm {
                 let minutes = if *command_ok {
                     m
                 } else {
                     m.min(KEEP_WARM_RED_CEILING_MINUTES)
                 };
-                let until = iso_in_minutes(minutes as i64);
-                db.set_warm(run_id, &until).ok();
-                if *command_ok {
-                    log(format!(
-                        "--keep-warm: pod {pod_id} kept warm until {until} ({minutes} min); the next exec with image {} adopts it. \
-                         The next exec or reap deletes it after that time even if you are still using it by ssh",
-                        a.image
-                    ));
-                } else {
-                    log(format!(
-                        "--keep-warm: command exited non-zero, but the pod's control plane answered - \
-                         pod {pod_id} kept warm until {until} ({minutes} min, capped from {m}); the next \
-                         exec with image {} adopts it. The next exec or reap deletes it after that time \
-                         even if you are still using it by ssh",
-                        a.image
-                    ));
-                    // Card 437: do not set_status("failed") here. `set_warm` stores warm-ness in `status`,
-                    // so that would leave a 'failed' row with `warm_until` in the future, unadoptable and
-                    // reapable. The result stays visible via EXEC_EXIT; an expired warm row is finalized
-                    // as 'aborted' by `abort_stale_execs`.
+                let window = Duration::from_secs(minutes * 60);
+                match keep_pod_warm(db, remote, run_id, window, *lifetime_end) {
+                    Ok(kept) => {
+                        if !*command_ok {
+                            log(format!(
+                                "--keep-warm: command exited non-zero, but the pod's control plane answered, \
+                                 so it is kept warm for at most {minutes} min, capped from {m}"
+                            ));
+                        }
+                        pod_left = Some(kept.line(pod_id, &a.image));
+                    }
+                    Err(e) => {
+                        log(format!(
+                            "KEEP_WARM_FAILED: pod {pod_id} could not be kept warm, so it is torn down now: {e:#}"
+                        ));
+                        teardown = finish_exec_pod(db, pods, run_id, pod_id, status);
+                        // A pod that stayed gets a window that has ended: every `reconcile` and `reap` tries
+                        // its delete again, and a failure there latches the halt.
+                        if teardown.is_err()
+                            && let Err(e) = db.set_warm(run_id, &now_iso())
+                        {
+                            log(format!("pod {pod_id} is left to `reap`: {e:#}"));
+                        }
+                        not_kept = Some(e);
+                    }
                 }
             } else if a.keep {
-                log(format!(
-                    "--keep: leaving pod {pod_id} alive{} (reaped on the next run)",
-                    if *command_ok {
-                        ""
-                    } else {
-                        " despite the command's non-zero exit"
-                    }
-                ));
-                db.set_status(run_id, if *command_ok { "done" } else { "failed" })
-                    .ok();
+                db.set_status(run_id, status).ok();
+                pod_left = Some(debug_pod_line(pod_id, Some(*lifetime_end)));
             } else {
                 log(format!("tearing down pod {pod_id}"));
-                teardown = finish_exec_pod(
-                    db,
-                    pods,
-                    run_id,
-                    pod_id,
-                    if *command_ok { "done" } else { "failed" },
-                );
+                teardown = finish_exec_pod(db, pods, run_id, pod_id, status);
             }
             log(format!("EXEC_EXIT={}", if *command_ok { 0 } else { 1 }));
         }
         Err(e) => {
             if a.keep {
-                log(format!(
-                    "--keep: leaving pod {pod_id} alive despite failure (reaped on the next run)"
-                ));
                 db.set_status(run_id, "failed").ok();
+                pod_left = Some(debug_pod_line(pod_id, lifetime_end));
             } else {
                 log(format!("tearing down pod {pod_id}"));
                 teardown = finish_exec_pod(db, pods, run_id, pod_id, "failed");
@@ -399,42 +431,140 @@ pub(super) fn exec_on_pod<P: PodApi + ?Sized, R: Remote + ?Sized>(
         }
     }
 
-    // A pod that could not be deleted is the louder failure: it keeps billing.
-    if let Err(teardown_error) = teardown {
-        log(format!("TEARDOWN_FAILED: {teardown_error:#}"));
-        return Err(match result {
-            Ok(true) => teardown_error,
-            Ok(false) => teardown_error.context("the command also exited non-zero"),
-            Err(e) => teardown_error.context(format!("the command also failed: {e:#}")),
-        });
-    }
     // A non-zero remote command still makes `exec` return `Err` (the CLI exit code).
-    match result {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(anyhow!("command exited non-zero")),
+    let command = match result {
+        Ok((true, _)) => Ok(()),
+        Ok((false, _)) => Err(anyhow!("command exited non-zero")),
         Err(e) => Err(e),
+    };
+    let result = match (teardown, command) {
+        // A pod that could not be deleted is the louder failure: it keeps billing.
+        (Err(teardown_error), command) => {
+            log(format!("TEARDOWN_FAILED: {teardown_error:#}"));
+            Err(match command {
+                Ok(()) => teardown_error,
+                Err(e) => teardown_error.context(format!("the command also failed: {e:#}")),
+            })
+        }
+        (Ok(()), Ok(())) => match not_kept {
+            Some(e) => Err(e.context("the command succeeded, but the pod could not be kept warm")),
+            None => Ok(()),
+        },
+        (Ok(()), command) => command,
+    };
+    ExecEnd { result, pod_left }
+}
+
+/// A pod kept warm: for how long it may be adopted, until when, and when it removes itself (unix seconds).
+struct KeptWarm {
+    window: Duration,
+    until: i64,
+    removal: i64,
+}
+
+impl KeptWarm {
+    /// What removes the pod, and when.
+    fn line(&self, pod_id: &str, image: &str) -> String {
+        let until = iso_from_secs(self.until);
+        format!(
+            "--keep-warm: pod {pod_id} is kept warm until {until} ({} min) and the next exec with image {image} \
+             adopts it before then. It is removed without any session, even if you are still using it by ssh: \
+             `poot-orchestrator reconcile` (the timer's pass, while this machine is up and has RUNPOD_API_KEY), \
+             `reap` or the next `exec` delete it at their first run after {until}; the pod's own timer removes it \
+             at {} whether or not this machine is running",
+            self.window.as_secs().div_ceil(60),
+            iso_from_secs(self.removal)
+        )
     }
 }
 
+/// Keep the pod of `run_id` warm for `window`: move the pod's own removal to [`WARM_REMOVAL_GRACE`] after the
+/// window, then record the window. The removal is never moved past `lifetime_end`, the one armed when this exec
+/// started, which `--pod-ttl` and the plan's budget bound: a window that does not fit is cut short, and one that
+/// leaves no time at all is an error.
+fn keep_pod_warm<R: Remote + ?Sized>(
+    db: &Db,
+    remote: &R,
+    run_id: &str,
+    window: Duration,
+    lifetime_end: Instant,
+) -> Result<KeptWarm> {
+    let left = lifetime_end.saturating_duration_since(Instant::now());
+    let lifetime = (window + WARM_REMOVAL_GRACE).min(left);
+    let window = lifetime.saturating_sub(WARM_REMOVAL_GRACE);
+    if window.as_secs() == 0 {
+        bail!(
+            "the pod removes itself in {} s (`--pod-ttl`), and a warm window ends {} s before that",
+            left.as_secs(),
+            WARM_REMOVAL_GRACE.as_secs()
+        );
+    }
+    // Read before the pod is told, so the pod never removes itself sooner than the grace after the window.
+    let from = now_secs();
+    arm_pod_ttl(remote, lifetime)?;
+    let until = from + window.as_secs() as i64;
+    db.set_warm(run_id, &iso_from_secs(until))?;
+    Ok(KeptWarm {
+        window,
+        until,
+        removal: from + lifetime.as_secs() as i64,
+    })
+}
+
+/// What removes a pod `--keep` left alive, and when; `lifetime_end` is `None` when arming its own timer failed.
+fn debug_pod_line(pod_id: &str, lifetime_end: Option<Instant>) -> String {
+    let own = match lifetime_end {
+        Some(end) => {
+            let left = end.saturating_duration_since(Instant::now()).as_secs() as i64;
+            format!(
+                "its own timer removes it at {}",
+                iso_from_secs(now_secs() + left)
+            )
+        }
+        None => "its own timer could not be armed".to_string(),
+    };
+    format!(
+        "--keep: pod {pod_id} is left alive and bills until it is removed: {own}, and the next `run`, `exec` or \
+         `reap` deletes it"
+    )
+}
+
 /// Wait for ssh, then arm the pod-side TTL before anything else runs, so every later failure (and this
-/// process dying) is bounded by it. Shared by `exec` and the sweep.
+/// process dying) is bounded by it. Shared by `exec` and the sweep. The timer is `ttl`, cut to what is left of the
+/// pod's limit in the ledger, so the pod is never told to live past the instant every process deletes it at, also
+/// when ssh was slow to come up or an attempt arms it again. Returns when the pod removes itself.
 pub(super) fn ready_pod<R: Remote + ?Sized>(
+    db: &Db,
+    pod_id: &str,
     remote: &R,
     ssh_timeout: Duration,
     ttl: Duration,
-) -> Result<()> {
+) -> Result<Instant> {
     remote.wait_ssh(ssh_timeout)?;
+    let ttl = match db.spend_live_pod(pod_id)? {
+        Some(pod) => ttl.min(Duration::from_secs(
+            (pod.expires_at - now_secs()).max(0).unsigned_abs(),
+        )),
+        None => ttl,
+    };
+    arm_pod_ttl(remote, ttl)
+}
+
+/// Make the pod remove itself `ttl` from now, replacing the timer armed before. Returns that time by this
+/// machine's clock, read before the pod is told, so the pod's timer never fires earlier.
+fn arm_pod_ttl<R: Remote + ?Sized>(remote: &R, ttl: Duration) -> Result<Instant> {
     log(format!(
         "pod removes itself after {} min",
         ttl.as_secs() / 60
     ));
+    let removal = Instant::now() + ttl;
     remote_checked(
         remote,
         &pod_ttl_command(ttl),
         Instant::now() + REMOTE_STEP_BUDGET,
         "pod TTL",
     )?;
-    Ok(())
+    Ok(removal)
 }
 
 /// How long a sweep pod lives: every model's repeats at the full `--sweep-timeout-s`, plus the margin
@@ -443,15 +573,14 @@ pub(super) fn sweep_pod_ttl(a: &RunArgs, models: usize) -> Duration {
     Duration::from_secs(a.sweep_timeout_s) * (a.repeats * models as u32) + POD_TTL_MARGIN
 }
 
-/// The remote half of `exec`. Setup and `--cmd` share one `--max-cmd` budget; the steps before it have a
-/// fixed one. Returns whether `--cmd` exited zero.
+/// The remote half of `exec`, on a pod [`ready_pod`] has readied. Setup and `--cmd` share one `--max-cmd`
+/// budget; the steps before it have a fixed one. Returns whether `--cmd` exited zero.
 pub(super) fn exec_body<R: Remote + ?Sized>(
     remote: &R,
     a: &ExecArgs,
     logpath: &Path,
     image_digest: &str,
 ) -> Result<bool> {
-    ready_pod(remote, Duration::from_secs(a.ssh_timeout_s), pod_ttl(a))?;
     if let Some(bin) = &a.bin {
         let base = std::path::Path::new(bin)
             .file_name()
@@ -558,8 +687,8 @@ pub(super) enum WarmVerdict {
     Reachable,
     /// RunPod says the pod no longer exists: only its record is left to close.
     Gone,
-    /// RunPod lists the pod running but publishes no ssh endpoint for it, so it cannot be adopted. Its record is
-    /// closed; the pod itself is left for `reap`.
+    /// RunPod lists the pod running but publishes no ssh endpoint for it, so it cannot be adopted. It is left
+    /// alone, like an unresponsive one: its window ends it.
     NoEndpoint,
     /// RunPod lists the pod but ssh did not answer in any attempt. Whoever holds it may be busy with it, so it
     /// is left alone: never adopted, never deleted, not probed again for [`WARM_MISS_MINUTES`].
@@ -606,10 +735,12 @@ pub(super) fn missed_recently(db: &Db, pod_id: &str) -> Result<bool> {
 
 /// Try to adopt a kept-warm pod (a prior `--keep-warm` exec with the same image); it already has the image
 /// pulled. Candidates are tried newest first, so one stuck pod does not hide an older reachable one. Adoption moves
-/// the pod claim in one DB transaction, so two concurrent execs cannot take the same pod. A pod past its window is
-/// reaped; a pod RunPod no longer lists only has its record closed; a listed pod that does not answer is left
-/// alone and not probed again for a while. Pods of running jobs are never candidates.
-pub(super) fn adopt_warm_pod<P: PodApi + ?Sized>(
+/// the pod claim in one DB transaction, so two concurrent execs cannot take the same pod, and that claim gives the
+/// pod this exec's own time to live ([`PodCreate::claim_admission`]). Nothing is deleted here: a pod past its
+/// window is [`delete_expired_warm_pods`](super::delete_expired_warm_pods)'s; a pod RunPod no longer lists only has
+/// its record closed; a listed pod that cannot be reached is left alone until its window ends, and one that did not
+/// answer ssh is not probed again for a while. Pods of running jobs are never candidates.
+pub(super) fn adopt_warm_pod<P: PodCreate + ?Sized>(
     db: &Db,
     pods: &P,
     a: &ExecArgs,
@@ -621,17 +752,9 @@ pub(super) fn adopt_warm_pod<P: PodApi + ?Sized>(
     for w in db.find_warm_execs(image)? {
         if w.warm_until.as_str() <= now_iso().as_str() {
             log(format!(
-                "warm pod {} (kept by {}) expired (until {}); reaping it",
+                "warm pod {} (kept by {}) is past its window (until {}); not adopting it",
                 w.pod_id, w.run_id, w.warm_until
             ));
-            if db.try_abort_warm_exec(&w)? {
-                delete_pod_confirmed(pods, &w.pod_id)?;
-            } else {
-                log(format!(
-                    "warm pod {} changed before expired cleanup; not deleting it",
-                    w.pod_id
-                ));
-            }
             continue;
         }
         if warm_pod_over_cap(db, &w.pod_id, a.max_price_per_hour)? {
@@ -650,23 +773,37 @@ pub(super) fn adopt_warm_pod<P: PodApi + ?Sized>(
         }
         match judge_warm_pod(pods, &w, warm) {
             WarmVerdict::Reachable => {
-                if db.try_adopt_warm_exec(&w, run_id, owner)? {
-                    db.set_pod_status(&w.pod_id, "busy")?;
-                    log(format!(
-                        "reusing warm pod {} at {}:{} (warm until {}) - skipping provision + image pull",
-                        w.pod_id, w.host, w.port, w.warm_until
-                    ));
-                    if !a.env.is_empty() {
-                        log("note: --env is create-time only; ignored when adopting a warm pod");
+                let claim = PodClaim {
+                    run_id,
+                    recorded: owner,
+                    owner,
+                    pod_id: &w.pod_id,
+                    endpoint: Some((&w.host, w.port)),
+                    warm: Some(&w),
+                };
+                match db.claim_pod(&claim, pods.claim_admission())? {
+                    Ok(aborted) => {
+                        log_taken_from(&aborted, &w.pod_id, run_id);
+                        log(format!(
+                            "reusing warm pod {} at {}:{} (warm until {}) - skipping provision + image pull",
+                            w.pod_id, w.host, w.port, w.warm_until
+                        ));
+                        if !a.env.is_empty() {
+                            log(
+                                "note: --env is create-time only; ignored when adopting a warm pod",
+                            );
+                        }
+                        return Ok(Some(ExecPod {
+                            pod_id: w.pod_id,
+                            host: w.host,
+                            port: w.port,
+                            image_digest: pinned_digest(image)?.to_string(),
+                        }));
                     }
-                    return Ok(Some(ExecPod {
-                        pod_id: w.pod_id,
-                        host: w.host,
-                        port: w.port,
-                        image_digest: pinned_digest(image)?.to_string(),
-                    }));
+                    Err(refused) => {
+                        log(format!("warm pod {} not adopted: {refused}", w.pod_id));
+                    }
                 }
-                log(format!("warm pod {} changed before adoption", w.pod_id));
             }
             WarmVerdict::Gone => {
                 log(format!(
@@ -679,12 +816,10 @@ pub(super) fn adopt_warm_pod<P: PodApi + ?Sized>(
             }
             WarmVerdict::NoEndpoint => {
                 log(format!(
-                    "warm pod {} (kept by {}) is running on RunPod but publishes no ssh endpoint; it cannot be adopted, closing its record (reap takes the pod)",
-                    w.pod_id, w.run_id
+                    "warm pod {} (kept by {}) is running on RunPod but publishes no ssh endpoint, so it cannot be \
+                     adopted; leaving it until its window ends ({})",
+                    w.pod_id, w.run_id, w.warm_until
                 ));
-                if db.try_abort_warm_exec(&w)? {
-                    db.set_pod_status(&w.pod_id, "terminated")?;
-                }
             }
             WarmVerdict::Unresponsive => {
                 log(format!(
@@ -768,8 +903,7 @@ pub(super) fn acquire_exec_pod<P: PodCreate + ?Sized>(
     if let Some(pod) = adopted {
         return Ok(pod);
     }
-    // Same provisioning as the sweep. The on-create hook records the pod id first,
-    // so a crash cannot leak the pod.
+    // Same provisioning as the sweep.
     let min_cuda = cuda_floor(a.min_cuda_version, &image);
     let data_center_ids: Vec<&str> = a.data_center.iter().map(String::as_str).collect();
     let owner_prefix = db.pod_owner_prefix()?;
@@ -789,24 +923,13 @@ pub(super) fn acquire_exec_pod<P: PodCreate + ?Sized>(
         run_id,
         min_cuda,
     };
-    let (pod_id, host, port) = match provision_pod(
-        pods,
-        &cfg,
-        env,
-        |pid, gpu, placement| {
-            db.create_pod_record(
-                pid,
-                gpu,
-                &placement.cloud.to_string(),
-                placement.cost_per_hr,
-                &image,
-            )?;
-            db.set_pod(run_id, pid, None, None)
-        },
-        |_| {},
-        &SystemClock::start(),
-    ) {
-        Ok(v) => v,
+    let Provisioned {
+        pod_id,
+        host,
+        port,
+        placement,
+    } = match provision_pod(pods, &cfg, env, |_| {}, &SystemClock::start()) {
+        Ok(pod) => pod,
         Err(e) => {
             let status = if e.downcast_ref::<Cancelled>().is_some() {
                 "cancelled"
@@ -822,7 +945,9 @@ pub(super) fn acquire_exec_pod<P: PodCreate + ?Sized>(
     db.set_pod_endpoint(&pod_id, &host, port).ok();
     db.assign_pod(&pod_id, run_id).ok();
     db.set_status(run_id, "running").ok();
-    log(format!("endpoint up: {host}:{port} (pod {pod_id})"));
+    log(format!(
+        "endpoint up: {host}:{port} (pod {pod_id}, {placement})"
+    ));
     Ok(ExecPod {
         pod_id,
         host,

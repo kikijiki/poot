@@ -1,5 +1,5 @@
 use crate::pipeline::next_buffer_id;
-use crate::{DeviceLoss, WgpuBuffer, WgpuContext, WgpuError};
+use crate::{DeviceLoss, Ownership, WgpuBuffer, WgpuContext, WgpuError};
 use poot_runtime_common::checked_byte_range;
 use poot_target::BufferStorage;
 #[cfg(any(test, feature = "test-support"))]
@@ -95,10 +95,11 @@ impl WgpuContext {
             elem_count: data.len(),
             id: next_buffer_id(),
             storage: BufferStorage::f32(),
-            _guard: self.tag_alloc(
+            imported: None,
+            _guard: Some(self.tag_alloc(
                 poot_runtime_common::BufferRole::Weight,
                 std::mem::size_of_val(data),
-            ),
+            )),
         }
     }
 
@@ -119,10 +120,11 @@ impl WgpuContext {
             elem_count: data.len(),
             id: next_buffer_id(),
             storage: BufferStorage::i32(),
-            _guard: self.tag_alloc(
+            imported: None,
+            _guard: Some(self.tag_alloc(
                 poot_runtime_common::BufferRole::Weight,
                 std::mem::size_of_val(data),
-            ),
+            )),
         }
     }
 
@@ -145,10 +147,11 @@ impl WgpuContext {
             elem_count: data.len(),
             id: next_buffer_id(),
             storage: BufferStorage::f16(),
-            _guard: self.tag_alloc(
+            imported: None,
+            _guard: Some(self.tag_alloc(
                 poot_runtime_common::BufferRole::Weight,
                 std::mem::size_of_val(data),
-            ),
+            )),
         }
     }
 
@@ -170,10 +173,11 @@ impl WgpuContext {
             // No fixed tensor dtype: this generic word buffer serves dims metadata, seeds, scratch
             // and packed rows alike, each named by the caller, not this allocation (card 527).
             storage: BufferStorage::dense(ElementKind::I32, LogicalDType::RawBytes),
-            _guard: self.tag_alloc(
+            imported: None,
+            _guard: Some(self.tag_alloc(
                 poot_runtime_common::BufferRole::Meta,
                 std::mem::size_of_val(data),
-            ),
+            )),
         }
     }
 
@@ -209,7 +213,26 @@ impl WgpuContext {
             elem_count: elems,
             id: next_buffer_id(),
             storage: BufferStorage::f32(),
-            _guard: self.tag_alloc(poot_runtime_common::BufferRole::Output, elems * 4),
+            imported: None,
+            _guard: Some(self.tag_alloc(poot_runtime_common::BufferRole::Output, elems * 4)),
+        }
+    }
+
+    /// Submit `work` to the queue, behind the ownership transfers queued to go ahead of it
+    /// ([`Self::transfer_ownership`]), in one `queue.submit`. Every submission of the context goes through
+    /// here.
+    pub(crate) fn submit_queue(
+        &self,
+        work: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    ) -> wgpu::SubmissionIndex {
+        self.queue.submit(self.ahead.take().into_iter().chain(work))
+    }
+
+    /// Submit the ownership transfers queued to go ahead of the next submission, if any, by themselves.
+    pub(crate) fn submit_ahead(&self) {
+        if !self.ahead.borrow().is_empty() {
+            self.native_submits.set(self.native_submits.get() + 1);
+            self.submit_queue(None);
         }
     }
 
@@ -234,6 +257,8 @@ impl WgpuContext {
     /// [`WgpuError::DeviceLost`]. Every later call is refused as [`WgpuError::Poisoned`].
     fn wait(&self, submission: Option<wgpu::SubmissionIndex>) -> Result<(), WgpuError> {
         self.health.check_live("wait")?;
+        self.submit_ahead();
+        let drains = submission.is_none();
         let started = std::time::Instant::now();
         let polled = self.device.poll(wgpu::PollType::Wait {
             submission_index: submission,
@@ -241,7 +266,12 @@ impl WgpuContext {
         });
         self.blocked.set(self.blocked.get() + started.elapsed());
         match polled {
-            Ok(_) => self.health.check_not_lost(),
+            Ok(_) => {
+                if drains {
+                    self.transferred.borrow_mut().clear();
+                }
+                self.health.check_not_lost()
+            }
             Err(wgpu::PollError::Timeout) => {
                 self.health.poison();
                 Err(WgpuError::WaitTimeout {
@@ -293,7 +323,8 @@ impl WgpuContext {
             elem_count: elems.max(1),
             id: next_buffer_id(),
             storage,
-            _guard: self.tag_alloc(role, bytes),
+            imported: None,
+            _guard: Some(self.tag_alloc(role, bytes)),
         })
     }
 
@@ -315,8 +346,31 @@ impl WgpuContext {
     /// mid-word (its last word is zero-padded). After [`PENDING_STAGING_BYTES`] of staging a write submits
     /// an empty command buffer, which starts the queued transfers and lets wgpu release their staging, so
     /// a large upload holds a bounded amount of it. Asynchronous: ordered before the next submitted work
-    /// by the queue.
+    /// by the queue. A write to an imported buffer is acquired and released around it and waited for, so the
+    /// other drivers of its memory see it as this returns.
     pub fn write_with(
+        &self,
+        buf: &WgpuBuffer,
+        offset: usize,
+        len: usize,
+        fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
+    ) -> Result<(), WgpuError> {
+        if !buf.is_imported() {
+            return self.queue_writes(buf, offset, len, fill);
+        }
+        checked_byte_range("write_with", buf, offset, len)?;
+        self.transfer_ownership([buf], Ownership::Acquire)?;
+        // wgpu puts queued writes ahead of a submission's command buffers, so the acquire goes by itself.
+        self.submit_ahead();
+        let written = self.queue_writes(buf, offset, len, fill);
+        // The queued writes go ahead of the release, in the submission the wait makes.
+        self.transfer_ownership([buf], Ownership::Release)?;
+        self.wait_idle()?;
+        written
+    }
+
+    /// The writes of [`Self::write_with`], queued.
+    fn queue_writes(
         &self,
         buf: &WgpuBuffer,
         offset: usize,
@@ -360,7 +414,7 @@ impl WgpuContext {
             pending += padded;
             if pending >= PENDING_STAGING_BYTES && done < len {
                 // Not a compute submission: it carries no work, so no submit counter moves.
-                self.queue.submit([]);
+                self.submit_queue(None);
                 pending = 0;
             }
         }
@@ -415,10 +469,11 @@ pub(crate) mod test_only {
                 // Card 527: E4M3FN packed rows are this function's documented caller; other packed or
                 // metadata payloads may reuse it too, so the logical dtype stays opaque here as well.
                 storage: BufferStorage::dense(ElementKind::I32, LogicalDType::RawBytes),
-                _guard: self.tag_alloc(
+                imported: None,
+                _guard: Some(self.tag_alloc(
                     poot_runtime_common::BufferRole::Weight,
                     std::mem::size_of_val(data),
-                ),
+                )),
             }
         }
 
@@ -440,10 +495,11 @@ pub(crate) mod test_only {
                 elem_count: data.len(),
                 id: next_buffer_id(),
                 storage: BufferStorage::i32(),
-                _guard: self.tag_alloc(
+                imported: None,
+                _guard: Some(self.tag_alloc(
                     poot_runtime_common::BufferRole::Input,
                     std::mem::size_of_val(data),
-                ),
+                )),
             }
         }
 
@@ -481,7 +537,7 @@ pub(crate) mod test_only {
         /// pre-contract executor.
         pub(crate) fn flush_uploads_and_wait(&self) -> Result<(), WgpuError> {
             self.native_submits.set(self.native_submits.get() + 1);
-            self.queue.submit([]);
+            self.submit_queue(None);
             self.poll_wait()
         }
     }

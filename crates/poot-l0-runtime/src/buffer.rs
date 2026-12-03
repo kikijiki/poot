@@ -1,8 +1,10 @@
 use std::ffi::c_void;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::rc::Rc;
 
 use crate::context::L0Context;
 use crate::error::{L0Error, check};
+use crate::ffi::{ExternalMemoryExportFd, MemoryAllocationProperties};
 
 /// A host-memory allocation the device can address (`zeMemAllocHost`), freed on drop. The CPU reads and writes
 /// it directly, so a transfer is a `memcpy`, and the buffer keeps its context alive.
@@ -45,6 +47,36 @@ impl L0HostBuffer {
     /// The address the device is handed for this buffer.
     pub(crate) fn address(&self) -> *const c_void {
         self.0.ptr
+    }
+
+    /// A new descriptor of a dma-buf of the whole allocation, which another driver imports
+    /// (`zeMemGetAllocProperties` with `ze_external_memory_export_fd_t`). It is the caller's: the dma-buf's
+    /// pages live while it, or any import of it, does, past this buffer.
+    pub fn export_dma_buf(&self) -> Result<OwnedFd, L0Error> {
+        let mut export = ExternalMemoryExportFd::dma_buf();
+        let mut properties = MemoryAllocationProperties::exporting(&mut export);
+        let mut device = std::ptr::null_mut();
+        let allocation = &self.0;
+        // SAFETY: the context is live, `ptr` is a live allocation of it, and `properties` and the `export` it
+        // chains outlive the call, which writes into both.
+        let result = unsafe {
+            (allocation.context.funcs().mem_get_alloc_properties)(
+                allocation.context.handle(),
+                allocation.ptr,
+                &mut properties,
+                &mut device,
+            )
+        };
+        check("zeMemGetAllocProperties", result)?;
+        if export.fd < 0 {
+            return Err(L0Error::NoDescriptor);
+        }
+        // SAFETY: the driver made the descriptor for this query. `ze_api.h` says the driver owns it, but the
+        // NPU driver neither keeps nor closes it, so it is this caller's one owner
+        // (`an_exported_allocation_gives_the_caller_a_descriptor_that_outlives_it` holds the driver to it).
+        let exported = unsafe { OwnedFd::from_raw_fd(export.fd) };
+        // The driver's descriptor is inherited by a child process; the duplicate is not.
+        exported.try_clone().map_err(L0Error::Descriptor)
     }
 
     /// Whether this buffer was allocated on `context`.

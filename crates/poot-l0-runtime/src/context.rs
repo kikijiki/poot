@@ -5,8 +5,9 @@ use std::rc::Rc;
 use crate::buffer::L0HostBuffer;
 use crate::error::{L0Error, check};
 use crate::ffi::{
-    CommandQueueDesc, ContextDesc, DeviceProperties, Funcs, GraphTable, Handle, HostMemAllocDesc,
-    Loader, QueueGroupProperties, ZE_INIT_FLAG_VPU_ONLY, ZE_QUEUE_GROUP_FLAG_COMPUTE,
+    CommandQueueDesc, ContextDesc, DeviceProperties, ExternalMemoryExportDesc, Funcs, GraphTable,
+    Handle, HostMemAllocDesc, Loader, QueueGroupProperties, ZE_INIT_FLAG_VPU_ONLY,
+    ZE_QUEUE_GROUP_FLAG_COMPUTE,
 };
 
 /// Cache-line alignment for allocations.
@@ -129,11 +130,13 @@ impl L0Context {
     }
 
     /// Allocate `len` bytes of host memory the device can address (`zeMemAllocHost`), zero-initialized by the
-    /// driver's page allocator.
+    /// driver's page allocator. Every allocation can be exported ([`L0HostBuffer::export_dma_buf`]): the
+    /// driver exports only one allocated so.
     pub fn alloc_host(&self, len: usize) -> Result<L0HostBuffer, L0Error> {
-        let desc = HostMemAllocDesc::new();
+        let export = ExternalMemoryExportDesc::dma_buf();
+        let desc = HostMemAllocDesc::exportable(&export);
         let mut ptr: *mut c_void = null_mut();
-        // SAFETY: the context is live and `desc` outlives the call.
+        // SAFETY: the context is live, and `desc` and the `export` it chains outlive the call.
         let result = unsafe {
             (self.funcs().mem_alloc_host)(self.0.context, &desc, len, ALLOC_ALIGNMENT, &mut ptr)
         };

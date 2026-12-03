@@ -1564,11 +1564,13 @@ mod tests {
             .finish(Outputs::new(written).with_state(&[(cache, written)]))
             .unwrap();
 
-        const SHARE: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
+        const SHARE: &[ShareMechanism] = &[ShareMechanism::DmaBuf];
         let memory = |export, import| MemoryTopology {
             domain: MemoryDomain::Host,
             share: ShareMechanisms { export, import },
             staging: Queried::Unknown,
+            visibility_ns: Queried::Unknown,
+            completion_wait_ns: Queried::Unknown,
             host_memory_bytes: Queried::Known(64 << 30),
         };
         let gpu = |dram_channels| Target::Gpu {
@@ -1657,6 +1659,8 @@ mod tests {
                 import: &[],
             },
             staging: Queried::Unknown,
+            visibility_ns: Queried::Unknown,
+            completion_wait_ns: Queried::Unknown,
             host_memory_bytes: Queried::Known(64 << 30),
         };
         let gpu = Target::Gpu {

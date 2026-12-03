@@ -426,7 +426,7 @@ impl VulkanContext {
 
     /// The memory topology of the selected physical device (POOT-1273): its domain, read from the adapter's
     /// memory heaps and device type ([`poot_runtime_common::vulkan_probe::memory_domain`]), on a host of this
-    /// machine's memory; no share mechanism and an unmeasured staging cost until POOT-1279 and POOT-1280.
+    /// machine's memory; no share mechanism and no measured cost.
     pub fn memory_topology(&self) -> poot_target::MemoryTopology {
         // SAFETY: `self.physical_device` is valid for `self.instance`'s whole lifetime.
         let (props, memory) = unsafe {

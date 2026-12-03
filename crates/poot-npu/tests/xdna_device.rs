@@ -887,9 +887,9 @@ fn the_xdna_device_exports_exactly_the_mechanisms_it_declares() {
 }
 
 /// POOT-1273 SC-004: the XDNA device reports the `Host` memory domain (its buffers are system DRAM, the memory
-/// the iGPU shares), with no share mechanism and an unmeasured staging cost until POOT-1279 and POOT-1280, so a
-/// target set that holds it keys it with a `Host` GPU. The GPU side of that claim is the ROCm and wgpu
-/// `memory_topology` rows, which assert the same `Host` topology of the iGPU. POOT-1274: it states the size of
+/// the iGPU shares), with no share mechanism and no measured cost until POOT-1280, so a target set that holds it
+/// keys it with a `Host` GPU. The GPU side of that claim is the ROCm and wgpu `memory_topology` rows, which
+/// assert a `Host` topology of the iGPU. POOT-1274: it states the size of
 /// the host's memory, which admission holds the `Host` domain against: its own budget is a locked-memory ceiling,
 /// not that size.
 /// Mutation: make `XdnaDevice::memory_topology` report `Local`; both assertions go red.
@@ -912,7 +912,7 @@ fn the_xdna_device_reports_the_host_domain_and_keys_with_a_host_gpu() {
 
     let set = TargetSet::new(vec![
         (DeviceId(0), device.target(), device.memory_topology()),
-        // The iGPU of the same box: its rocm and wgpu rows assert this topology.
+        // The iGPU of the same box: its rocm row asserts this topology.
         (DeviceId(1), device.target(), host),
     ])
     .expect("distinct devices");

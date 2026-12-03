@@ -2,7 +2,7 @@
 
 use super::{
     Context, Db, Duration, ImageArgs, LogsArgs, Result, RunPod, anyhow, bail, list_logs, log,
-    logs_dir, read_log_tail, reconcile, repo_root, run_streaming, set_log_sink,
+    logs_dir, read_log_tail, record_gone_pods, repo_root, run_streaming, set_log_sink,
 };
 
 /// Build (and optionally push) the bench image with podman, logging to stdout and
@@ -112,12 +112,13 @@ pub(crate) fn runpod_api_key() -> Result<String> {
         .ok_or_else(|| anyhow!("RUNPOD_API_KEY is not set"))
 }
 
-/// `status` shows the DB, so first bring it in line with RunPod when that can be asked. Best effort: no API key
-/// or a failed list is logged and the DB is shown as it is (nothing is marked on a failed list).
+/// `status` shows the DB, so first record the pods RunPod no longer lists when that can be asked. It deletes
+/// nothing. Best effort: no API key or a failed list is logged and the DB is shown as it is (nothing is marked on a
+/// failed list).
 pub(crate) fn reconcile_for_status(db: &Db) {
     let outcome = runpod_api_key()
         .and_then(RunPod::new)
-        .and_then(|rp| reconcile(db, &rp));
+        .and_then(|rp| record_gone_pods(db, &rp));
     if let Err(e) = outcome {
         log(format!("status shows the DB unreconciled: {e:#}"));
     }

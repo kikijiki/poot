@@ -1,6 +1,6 @@
 //! POOT-1274: on a unified-memory box (Strix Halo) the raw Vulkan device reports, through
 //! `Device::memory_topology`, the `Host` memory domain on this host's memory, whose size admission holds that
-//! domain against, with no share mechanism and an unmeasured staging cost until POOT-1279 and POOT-1280.
+//! domain against, with no share mechanism and no measured cost (POOT-1280).
 
 #![allow(
     missing_docs,
@@ -18,7 +18,7 @@ use poot_vulkan_device::VulkanDevice;
 /// POOT-1276 SC-005: the device exports exactly the mechanisms its topology declares for export, and
 /// answers `Unsupported` for every other. It declares none yet.
 ///
-/// Mutation: declare `HostAllocation` for export in `VulkanDevice::memory_topology` without implementing
+/// Mutation: declare `DmaBuf` for export in `VulkanDevice::memory_topology` without implementing
 /// `Device::export`; the row goes red.
 #[test]
 fn the_vulkan_device_exports_exactly_the_mechanisms_it_declares() {
@@ -46,6 +46,6 @@ fn the_unified_memory_adapter_reports_the_host_domain_on_vulkan() {
         device.memory_topology(),
         MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total)),
         "{adapter}: a unified-memory adapter is Host on this host's memory, shares nothing and has no measured \
-         staging cost"
+         cost"
     );
 }

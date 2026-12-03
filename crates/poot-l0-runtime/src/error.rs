@@ -83,6 +83,12 @@ pub enum L0Error {
         /// Which resource kind was foreign.
         what: &'static str,
     },
+    /// The driver answered an export query without a descriptor.
+    #[error("zeMemGetAllocProperties exported no descriptor")]
+    NoDescriptor,
+    /// The exported descriptor could not be duplicated.
+    #[error("cannot duplicate the exported descriptor: {0}")]
+    Descriptor(#[source] std::io::Error),
     /// The process's own mappings, where the loaded driver and compiler are found, cannot be read.
     #[error("cannot read /proc/self/maps: {0}")]
     ProcessMaps(#[source] std::io::Error),
@@ -96,6 +102,13 @@ pub enum L0Error {
     #[error("`{}` was replaced on disk after it was loaded", path.display())]
     StackReplaced {
         /// The path the library was loaded from.
+        path: std::path::PathBuf,
+    },
+    /// The compiler beside the compiler's loader is not one this process has loaded: it compiles with another,
+    /// loaded before the file there was renamed or the link there was pointed elsewhere.
+    #[error("`{}` is not the compiler this process has loaded", path.display())]
+    CompilerNotLoaded {
+        /// The compiler beside the loader.
         path: std::path::PathBuf,
     },
 }

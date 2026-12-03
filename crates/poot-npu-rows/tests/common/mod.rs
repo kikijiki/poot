@@ -15,7 +15,7 @@ use std::time::Instant;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Arg, CopyMechanism, Device, DeviceDispatch, DeviceTime, KernelRegisters, MemoryBound,
-    RegionLoader, WeightUpload,
+    RegionLoader, ShareError, SharedMemory, WeightUpload,
 };
 use poot_graph_plan::Target;
 use poot_llm::driver::{LoadOptions, ModelHandle};
@@ -25,7 +25,7 @@ use poot_models::registry::{RawConfig, Registry};
 use poot_quant::StoredBytes;
 use poot_quant::weights::WeightStore;
 use poot_runtime_common::{BufferRole, MemoryCounterSnapshot};
-use poot_target::{BufferStorage, MemoryTopology};
+use poot_target::{BufferStorage, MemoryTopology, ShareMechanism};
 
 /// Qwen2.5-0.5B-Instruct from its official F16 GGUF, or `None` (a printed SKIP) without it.
 pub(crate) fn checkpoint() -> Option<PathBuf> {
@@ -108,6 +108,9 @@ pub(crate) struct Seen {
     /// The bytes of every carried state of the device whose states are kept, by its name, as the last
     /// synchronize left them.
     pub(crate) states: BTreeMap<String, Vec<u8>>,
+    /// The name of the state last exported, which the import that follows it receives: the coordinator exports
+    /// each shared home right after allocating it, and hands it to its importers right after.
+    exported: Option<String>,
 }
 
 impl Seen {
@@ -119,15 +122,17 @@ impl Seen {
     }
 }
 
-/// `D` itself, with every replay logged and, when its states are kept, every carried state read after each
-/// synchronize. It forwards everything a staged split asks of a device and none of the sharing hooks, so it is
-/// no stand-in under a shared exchange; the rows that read it are the only users.
+/// `D` itself, with every replay logged and, when its states are kept, every carried state, its own or
+/// imported, read after each synchronize. It forwards everything a split asks of a device; the rows that read
+/// it are the only users.
 pub(crate) struct Counted<D: Device> {
     inner: D,
     name: &'static str,
     seen: Rc<RefCell<Seen>>,
     keep_states: bool,
     states: Vec<(String, D::Buffer, usize)>,
+    /// The name of the state allocated last, which an export names.
+    allocated: Option<String>,
 }
 
 impl<D: Device> Counted<D>
@@ -146,6 +151,7 @@ where
             seen: Rc::clone(seen),
             keep_states,
             states: Vec::new(),
+            allocated: None,
         }
     }
 
@@ -231,11 +237,52 @@ where
         elems: usize,
     ) -> Result<Self::Buffer, Self::Error> {
         let buffer = self.inner.allocate_named(name, role, storage, elems)?;
-        if self.keep_states && role == BufferRole::State {
-            let bytes = elems * storage.element().byte_width();
-            self.states.push((name.to_owned(), buffer.clone(), bytes));
+        if role == BufferRole::State {
+            self.allocated = Some(name.to_owned());
+            if self.keep_states {
+                let bytes = elems * storage.element().byte_width();
+                self.states.push((name.to_owned(), buffer.clone(), bytes));
+            }
         }
         Ok(buffer)
+    }
+
+    fn export(
+        &mut self,
+        buffer: &Self::Buffer,
+        mechanism: ShareMechanism,
+    ) -> Result<SharedMemory, ShareError> {
+        let memory = self.inner.export(buffer, mechanism)?;
+        self.seen.borrow_mut().exported = self.allocated.clone();
+        Ok(memory)
+    }
+
+    fn import(
+        &mut self,
+        memory: &SharedMemory,
+        storage: BufferStorage,
+        elems: usize,
+    ) -> Result<Self::Buffer, ShareError> {
+        let buffer = self.inner.import(memory, storage, elems)?;
+        if self.keep_states {
+            let name = self
+                .seen
+                .borrow()
+                .exported
+                .clone()
+                .expect("an import follows the export of its home");
+            let bytes = elems * storage.element().byte_width();
+            self.states.push((name, buffer.clone(), bytes));
+        }
+        Ok(buffer)
+    }
+
+    fn publish(&mut self, buffer: &Self::Buffer) -> Result<(), Self::Error> {
+        self.inner.publish(buffer)
+    }
+
+    fn acquire(&mut self, buffer: &Self::Buffer) -> Result<(), Self::Error> {
+        self.inner.acquire(buffer)
     }
 
     fn view(

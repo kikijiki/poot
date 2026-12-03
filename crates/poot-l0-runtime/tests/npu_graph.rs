@@ -325,3 +325,38 @@ fn the_compiler_lists_its_layers_and_names_what_it_cannot_parse() {
     };
     assert!(log.contains("Bucketize"), "{log}");
 }
+
+/// The open descriptors of this process.
+fn descriptors() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("/proc/self/fd")
+        .count()
+}
+
+/// POOT-1279: an exported allocation gives the caller a descriptor of its own, of a dma-buf of the whole
+/// allocation, which outlives the buffer, and the driver keeps none: it neither closes the caller's at the free,
+/// nor a descriptor the process opened since, nor leaves one open once the caller's drops.
+///
+/// Mutation: leak the driver's descriptor (`std::mem::forget(exported)` after the duplicate in
+/// `L0HostBuffer::export_dma_buf`): the count does not come back.
+#[test]
+#[ignore = "needs the Intel NPU with its Level Zero driver (the Lunar Lake laptop)"]
+fn an_exported_allocation_gives_the_caller_a_descriptor_that_outlives_it() {
+    use std::io::{Seek, SeekFrom};
+
+    const LEN: usize = 1 << 20;
+    let context = npu();
+    let before = descriptors();
+    let buffer = context.alloc_host(LEN).unwrap();
+    let exported = buffer.export_dma_buf().unwrap();
+    // Opened after the export, it takes the lowest free descriptor.
+    let opened = std::fs::File::open("/dev/null").unwrap();
+    drop(buffer);
+    opened
+        .metadata()
+        .expect("the driver closes nothing at the free");
+    let mut dma_buf = std::fs::File::from(exported);
+    assert_eq!(dma_buf.seek(SeekFrom::End(0)).unwrap(), LEN as u64);
+    drop((dma_buf, opened));
+    assert_eq!(descriptors(), before, "the driver keeps no descriptor");
+}

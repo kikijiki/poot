@@ -143,7 +143,7 @@ fn devices_whose_extents_intersect_share_one_home_legal_on_both() {
             Allocation::Shared {
                 exporter: A,
                 importers: vec![B],
-                mechanism: poot_target::ShareMechanism::HostAllocation,
+                mechanism: ShareMechanism::DmaBuf,
             },
             "{name}"
         );
@@ -224,6 +224,41 @@ fn devices_with_disjoint_cache_extents_stage_the_caches_and_share_the_rest() {
     }
 }
 
+/// The plan states what an exchange through its shared homes costs: each ordered pair of devices once, however
+/// many states they share, and none where every device holds homes of its own.
+///
+/// Mutations, each red: list an exchange for every home (drop the `seen` test in `shared_exchanges`); cost the
+/// reader's wait for the writer's.
+#[test]
+fn a_plan_states_the_cost_of_each_shared_exchange_once() {
+    let measured = |mut memory: MemoryTopology, visibility, wait| {
+        memory.visibility_ns = Queried::Known(visibility);
+        memory.completion_wait_ns = Queried::Known(wait);
+        memory
+    };
+    let targets = set(&[
+        (plain(), measured(exporter(), 1_000, 10_000)),
+        (plain(), measured(importer(), 2_000, 30_000)),
+    ]);
+    let planned = plan(&targets, 2).expect("the devices share");
+    let listed: Vec<_> = planned
+        .exchanges()
+        .iter()
+        .map(|exchange| {
+            let seconds = exchange.cost.seconds().expect("every term measured");
+            (
+                exchange.writer,
+                exchange.reader,
+                (seconds * 1e9).round() as u64,
+            )
+        })
+        .collect();
+    assert_eq!(listed, [(A, B, 13_000), (B, A, 33_000)]);
+
+    let apart = set(&[(plain(), unshared()), (plain(), unshared())]);
+    assert_eq!(plan(&apart, 2).expect("the devices stage").exchanges(), []);
+}
+
 /// Devices that can share nothing hold a home each, whatever their forms, and the handoffs say the topology
 /// is why.
 #[test]
@@ -259,46 +294,29 @@ fn three_device_allocations(memory: [MemoryTopology; 3]) -> Vec<Allocation> {
     allocations("mix")
 }
 
-/// The one allocation `exporter` shares with `importers` through `mechanism`.
-fn shared_by(exporter: u32, importers: [u32; 2], mechanism: ShareMechanism) -> Allocation {
+/// The one allocation `exporter` shares with `importers`.
+fn shared_by(exporter: u32, importers: [u32; 2]) -> Allocation {
     Allocation::Shared {
         exporter: DeviceId(exporter),
         importers: importers.map(DeviceId).to_vec(),
-        mechanism,
+        mechanism: ShareMechanism::DmaBuf,
     }
 }
 
-const BOTH: &[ShareMechanism] = &[ShareMechanism::DmaBuf, ShareMechanism::HostAllocation];
-
-/// A third device that imports the mechanism of a shared home joins it, though the exporter also offers it
-/// another mechanism first.
+/// A third device that imports what the home's exporter offers joins it.
 ///
-/// Mutation: join a later device only if the exporter's first mechanism it imports is the home's; the third
-/// device takes a home of its own.
+/// Mutation: let only the first two devices share a home (join a home of one device only); the third takes a
+/// home of its own.
 #[test]
-fn a_third_device_that_imports_the_homes_mechanism_joins_it() {
-    let host = |export, import| memory(MemoryDomain::Host, export, import);
+fn a_third_device_that_imports_joins_the_home() {
     assert_eq!(
-        three_device_allocations([host(BOTH, &[]), host(&[], HOST_ALLOCATION), host(&[], BOTH),]),
-        [shared_by(0, [1, 2], ShareMechanism::HostAllocation)]
+        three_device_allocations([exporter(), importer(), importer()]),
+        [shared_by(0, [1, 2])]
     );
 }
 
-/// The mechanism is one every importer of the home imports, not the one the first two devices would have taken
-/// alone.
-///
-/// Mutation: keep the mechanism the first two devices chose; the third device takes a home of its own.
-#[test]
-fn a_home_takes_a_mechanism_all_its_importers_import() {
-    let host = |export, import| memory(MemoryDomain::Host, export, import);
-    assert_eq!(
-        three_device_allocations([host(BOTH, &[]), host(&[], BOTH), host(&[], HOST_ALLOCATION),]),
-        [shared_by(0, [1, 2], ShareMechanism::HostAllocation)]
-    );
-}
-
-/// The exporter is a device all the others can import from: where the first two could share either way and the
-/// third imports only from the second, the second exports.
+/// The exporter is a device all the others import from: where the first two could share either way and the
+/// third cannot import, the third exports.
 ///
 /// Mutation: keep the exporter the first two devices chose; the third device takes a home of its own.
 #[test]
@@ -306,11 +324,11 @@ fn a_home_takes_an_exporter_all_its_devices_import_from() {
     let host = |export, import| memory(MemoryDomain::Host, export, import);
     assert_eq!(
         three_device_allocations([
-            host(HOST_ALLOCATION, BOTH),
-            host(DMA_BUF, HOST_ALLOCATION),
-            host(&[], DMA_BUF),
+            host(DMA_BUF, DMA_BUF),
+            host(DMA_BUF, DMA_BUF),
+            host(DMA_BUF, &[]),
         ]),
-        [shared_by(1, [0, 2], ShareMechanism::DmaBuf)]
+        [shared_by(2, [0, 1])]
     );
 }
 
@@ -327,7 +345,7 @@ fn a_third_device_that_can_share_nothing_holds_its_own_home() {
             Allocation::Shared {
                 exporter: A,
                 importers: vec![B],
-                mechanism: ShareMechanism::HostAllocation,
+                mechanism: ShareMechanism::DmaBuf,
             },
             Allocation::Own(DeviceId(2)),
         ]

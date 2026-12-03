@@ -13,6 +13,10 @@ publish = false
 # in `scripts/test-model-free.sh`): its `poot-npu/vpu` edge then never unifies into that lane's builds. It runs in
 # `just test-device-vpu`.
 [dev-dependencies]
+# The shared-memory rows ask the Vulkan loader for the validation layer, and read what it reported through
+# wgpu-hal's canary (POOT-1279).
+ash.workspace = true
+wgpu-hal = { workspace = true, features = ["validation_canary"] }
 poot-codegen.workspace = true
 poot-eval = { workspace = true, features = ["test-support"] }
 poot-executor.workspace = true
@@ -29,6 +33,7 @@ poot-target.workspace = true
 poot-tensor.workspace = true
 poot-test-util.workspace = true
 poot-wgpu-device.workspace = true
+poot-weights.workspace = true
 
 [lints]
 workspace = true

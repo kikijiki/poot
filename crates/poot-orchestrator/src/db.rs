@@ -1,12 +1,13 @@
 //! Durable run-state in SQLite. Every phase transition and per-model flag is committed, so a later
 //! invocation can resume a sweep or reap the pod it recorded.
 //!
-//! Tables: `runs` (one row per sweep or exec, its pod, its phase), `model_runs` (per-model progress) and
-//! `pods` (worker records). The pod id is persisted first thing after the create call returns, so a
-//! crash cannot leak a pod.
+//! Tables: `runs` (one row per sweep or exec, its pod, its phase), `model_runs` (per-model progress),
+//! `pods` (worker records), `create_intents`, `ledger` and `halts` (the spend side). A create intent is
+//! committed before the create call, so a pod can always be found again by its name.
 //!
-//! Ownership is split by semantic area (ADR 0096): `core` owns the `Db` handle and schema open path,
-//! `runs` the sweep/exec run lifecycle and `pods` the worker records.
+//! Ownership is split by semantic area (ADR 0096): `core` owns the `Db` handle, the schema and the version
+//! gate, `reset` the one way to change schema, `runs` the sweep/exec run lifecycle, `pods` the worker records,
+//! `intents` the create intents and `spend` the ledger and the halts.
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,26 +16,35 @@ use std::io::ErrorKind;
 use crate::clock::now_iso;
 
 mod core;
+mod intents;
 mod pods;
+mod reset;
 pub(crate) mod runs;
 mod spend;
 
-pub(crate) use core::Db;
+pub(crate) use core::{Db, SchemaFound};
+pub(crate) use intents::{IntentOutcome, NewIntent, OpenIntent};
 pub(crate) use pods::{Pod, pick_idle_pod};
-pub(crate) use runs::{ExecOwner, ExecReapReport, ReapProtection, Run, WarmExec};
-pub(crate) use spend::{Halt, HaltKind, LedgerPod};
+pub(crate) use reset::{ResetFacts, ResetSource, Unanswered, stored_schema};
+pub(crate) use runs::{
+    ClaimAdmission, ClaimRefused, ExecOwner, ExecReapReport, ExpiredWarm, PodClaim, ReapProtection,
+    Run, WarmExec,
+};
+pub(crate) use spend::{Halt, HaltKind, LedgerPod, PodStop};
 
-/// Every pod this orchestrator creates is named `poot-orch-<state id>-<run id>-a<attempt>`.
+/// Every pod this orchestrator creates is named `poot-orch-<state id>-i<create intent id>`.
 const POD_NAME_PREFIX: &str = "poot-orch-";
 
-/// The schema version this build writes. A database with another version is rejected (no migrations).
-const SCHEMA_VERSION: i64 = 4;
+/// The schema version this build writes. A database with another version is refused (no migrations):
+/// `state reset` is the only way to change it.
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 
 /// The name prefix of every pod created against one state database: the only thing `reap` selects by.
 ///
-/// Its field is private to this module and [`Db::pod_owner_prefix`] is the only constructor, so a pod
-/// name cannot be built under a prefix the state database did not mint. A pod created under any other
-/// name (the old `poot-batch-` pods were) is invisible to `reap` and leaks.
+/// Its field is private to this module and it is built only from a state database's own id
+/// ([`Db::pod_owner_prefix`], or `state reset` reading the id it is about to carry over), so a pod name
+/// cannot be built under a prefix no state database minted. A pod created under any other name (the old
+/// `poot-batch-` pods were) is invisible to `reap` and leaks.
 ///
 /// A string is not a prefix:
 ///
@@ -53,7 +63,7 @@ const SCHEMA_VERSION: i64 = 4;
 /// let _ = CreateSpec {
 ///     owner: &"poot-batch-",
 ///     run_id: "run-1",
-///     attempt: 1,
+///     class: "NVIDIA L40S",
 ///     image: "ghcr.io/kikijiki/poot-bench:latest",
 ///     gpu_type_id: "NVIDIA L40S",
 ///     cloud_type: CloudType::Secure,
@@ -74,14 +84,13 @@ impl PodOwnerPrefix {
         pod_name.starts_with(&self.0)
     }
 
-    /// The prefix of the pods one run creates (one pod per provisioning attempt).
-    pub fn run_prefix(&self, run_id: &str) -> String {
-        format!("{}{run_id}-", self.0)
+    /// The cloud name of the pod create intent `intent` asks for: unique in this database and never reused.
+    pub fn intent_name(&self, intent: i64) -> String {
+        format!("{}i{intent}", self.0)
     }
 
-    /// The cloud name of the pod one provisioning `attempt` of `run_id` creates.
-    pub fn pod_name(&self, run_id: &str, attempt: u32) -> String {
-        format!("{}a{attempt}", self.run_prefix(run_id))
+    fn of_state_id(state_id: &str) -> PodOwnerPrefix {
+        PodOwnerPrefix(format!("{POD_NAME_PREFIX}{state_id}-"))
     }
 }
 
@@ -93,12 +102,6 @@ impl Db {
     /// Every pod the orchestrator creates carries it in its cloud name, so `reap` can tell this
     /// database's pods from another database's (worktrees and tests each have their own).
     fn state_id(&self) -> Result<String> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS state_meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            )",
-        )?;
         // INSERT OR IGNORE then SELECT: two processes minting at once converge on the row that won.
         self.conn.execute(
             "INSERT OR IGNORE INTO state_meta (key, value) VALUES ('state_id', ?1)",
@@ -117,10 +120,7 @@ impl Db {
     /// the first create call, so a pod created and then lost to a crash is still named under a prefix
     /// `reap` can find.
     pub(crate) fn pod_owner_prefix(&self) -> Result<PodOwnerPrefix> {
-        Ok(PodOwnerPrefix(format!(
-            "{POD_NAME_PREFIX}{}-",
-            self.state_id()?
-        )))
+        Ok(PodOwnerPrefix::of_state_id(&self.state_id()?))
     }
 }
 

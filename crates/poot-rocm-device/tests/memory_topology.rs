@@ -1,6 +1,6 @@
 //! POOT-1273 SC-004: on a unified-memory box (Strix Halo) the ROCm device reports the `Host` memory domain
 //! through `Device::memory_topology`, derived from the HSA pool its buffers live in, with no share mechanism and
-//! an unmeasured staging cost until POOT-1279 and POOT-1280.
+//! no measured cost until POOT-1280.
 
 use poot_executor::Device;
 use poot_rocm_device::device::RocmDevice;
@@ -41,6 +41,6 @@ fn the_apu_reports_the_host_domain_on_rocm() {
     assert_eq!(
         device.memory_topology(),
         MemoryTopology::unmeasured(MemoryDomain::Host).on_host_of(Queried::Known(total)),
-        "an APU is Host on this host's memory, shares nothing and has no measured staging cost"
+        "an APU is Host on this host's memory, shares nothing and has no measured cost"
     );
 }

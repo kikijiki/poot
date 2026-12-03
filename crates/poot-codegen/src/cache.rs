@@ -18,6 +18,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use poot_kernel_ir::Body;
+use poot_runtime_common::{PrivateDir, PrivateDirError};
 
 use crate::{
     CodegenError, CodegenTarget, CompiledArtifact, EmitError, Toolchain, capability,
@@ -398,38 +399,18 @@ impl CacheEnv {
     }
 }
 
-/// The user id this process runs as: the owner of its own `/proc/self`. `None` where that cannot be read,
-/// and a cache directory is then not trusted.
-fn current_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").ok().map(|m| m.uid())
-}
-
-/// Make `path` a directory only this user can use: created `0700` when absent, and when present a real
-/// directory (never a symlink) owned by `uid`, tightened to `0700` if it was wider. Cached kernels are
+/// Make `path`, a directory of the kernel cache's own layout, the user's alone ([`PrivateDir`]): one of the
+/// user's own that others can use is tightened to `0700`, since the cache alone names it. Cached kernels are
 /// loaded into GPU drivers, so a directory another user can write into is a code-injection point.
-fn ensure_private_dir(path: &Path, uid: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+fn ensure_private_dir(path: &Path) -> Result<(), PrivateDirError> {
+    use std::os::unix::fs::PermissionsExt;
+    match PrivateDir::open(path) {
+        Err(PrivateDirError::Shared { .. }) => {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        opened => opened.map(drop),
     }
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_dir() {
-        return Err(std::io::Error::other(format!(
-            "{path:?} is not a real directory"
-        )));
-    }
-    if meta.uid() != uid {
-        return Err(std::io::Error::other(format!(
-            "{path:?} is owned by another user"
-        )));
-    }
-    if meta.mode() & 0o077 != 0 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 /// Resolve the on-disk root for a persistent, epoch-scoped kernel artifact cache and ensure it exists, or
@@ -461,10 +442,6 @@ fn kernel_cache_root(
         );
         return None;
     };
-    let Some(uid) = current_uid() else {
-        tracing::warn!("cannot tell which user owns the kernel cache; the cache is disabled");
-        return None;
-    };
 
     let epoch_hex = epoch_with(target, toolchain);
     let arch_component = match target {
@@ -475,11 +452,9 @@ fn kernel_cache_root(
     let epoch_dir = base.join(&epoch_hex);
     let dir = epoch_dir.join(&arch_component);
 
-    let created = std::fs::create_dir_all(&base_dir).and_then(|()| {
-        [&base, &epoch_dir, &dir]
-            .into_iter()
-            .try_for_each(|path| ensure_private_dir(path, uid))
-    });
+    let created = [&base, &epoch_dir, &dir]
+        .into_iter()
+        .try_for_each(|path| ensure_private_dir(path));
     if let Err(error) = created {
         tracing::warn!(?dir, %error, "kernel cache directory is unusable; the cache is disabled");
         return None;

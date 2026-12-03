@@ -36,7 +36,9 @@ pub use matrix::{
     CooperativeMatrixConfig, FragmentConfig, FragmentDtype, FragmentLayout, FragmentShape, LaneMap,
     MatrixUnits, OperandNarrowing, RoundingConversions,
 };
-pub use memory::{LinkCost, MemoryDomain, MemoryTopology, ShareMechanism, ShareMechanisms};
+pub use memory::{
+    LinkCalibration, LinkCost, MemoryDomain, MemoryTopology, ShareMechanism, ShareMechanisms,
+};
 pub use register_file::{RegisterBudget, RegisterFile};
 pub use step_widths::{NotAPowerOfTwo, StepWidths};
 pub use storage::{BufferStorage, ElementKind, LogicalDType, StorageLayout, ViewError};

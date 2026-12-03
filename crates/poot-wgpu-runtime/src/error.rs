@@ -52,6 +52,72 @@ pub enum WgpuError {
     /// A readback's wait returned but a staging map had not completed.
     #[error("a readback map had not completed when the wait returned")]
     MapNotCompleted,
+    /// The device was asked for features the adapter does not offer.
+    #[error("the adapter does not offer {0:?}")]
+    MissingFeatures(wgpu::Features),
+    /// The device was asked for experimental features without their opt-in token.
+    #[error("experimental features {0:?} are not enabled")]
+    ExperimentalFeaturesNotEnabled(wgpu::Features),
+    /// The device was asked for a limit past the adapter's.
+    #[error("limit {name} of {requested} exceeds the adapter's {allowed}")]
+    LimitExceeded {
+        /// The limit's name.
+        name: &'static str,
+        /// What was asked for.
+        requested: u64,
+        /// What the adapter allows.
+        allowed: u64,
+    },
+    /// The adapter's wgpu-hal device could not be opened with the extension shared memory takes.
+    #[error("cannot open the Vulkan device: {0}")]
+    HalDeviceInit(#[source] wgpu_hal::DeviceError),
+    /// A raw Vulkan call over shared memory failed.
+    #[error("{call} failed: {result}")]
+    Vulkan {
+        /// The Vulkan command.
+        call: &'static str,
+        /// Its result.
+        result: ash::vk::Result,
+    },
+    /// The device cannot import a dma-buf: it is not a Vulkan one with the external-memory and foreign queue
+    /// family extensions.
+    #[error("the device cannot import a dma-buf")]
+    NoDmaBufImport,
+    /// A dma-buf's descriptor could not be duplicated or sized.
+    #[error("cannot use the dma-buf descriptor: {0}")]
+    DmaBufDescriptor(#[source] std::io::Error),
+    /// The dma-buf holds fewer bytes than the buffer imported over it needs.
+    #[error("the dma-buf holds {held} bytes and the buffer over it needs {need}")]
+    DmaBufTooSmall {
+        /// The bytes the buffer needs.
+        need: u64,
+        /// The bytes the dma-buf holds.
+        held: u64,
+    },
+    /// No memory type of the device takes the buffer and the dma-buf alike.
+    #[error(
+        "no memory type takes the buffer (types {buffer:#x}) and the dma-buf (types {dma_buf:#x})"
+    )]
+    DmaBufMemory {
+        /// The memory types the buffer takes.
+        buffer: u32,
+        /// The memory types the dma-buf can be imported as.
+        dma_buf: u32,
+    },
+    /// An imported buffer would be larger than the device's largest buffer.
+    #[error("an imported buffer of {bytes} bytes exceeds the device's limit of {limit}")]
+    ImportTooLarge {
+        /// The buffer's bytes.
+        bytes: usize,
+        /// The device's largest buffer.
+        limit: u64,
+    },
+    /// No memory type of the device takes a buffer.
+    #[error("no memory type of the device is among {0:#x}")]
+    NoMemoryType(u32),
+    /// Timing the device's links at its open found a wait that did not finish.
+    #[error("the wait while timing the device's links failed: {0}")]
+    Calibration(#[source] wgpu::PollError),
     /// A bounded wait for the device found work still unfinished when the configured bound passed, so
     /// the device may be hung. The context is poisoned by this error.
     #[error("a device wait timed out after {secs}s; the wgpu context is poisoned")]

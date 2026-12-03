@@ -2,7 +2,7 @@
 
 #![expect(
     unsafe_code,
-    reason = "dlopen of device libraries and the raw Vulkan probe"
+    reason = "dlopen of device libraries, the raw Vulkan probe and the libc calls of a private directory"
 )]
 
 #[cfg(any(test, feature = "test-support"))]
@@ -10,13 +10,16 @@ pub mod device_skip;
 mod dl;
 pub mod host_memory;
 mod identity;
+pub mod link_calibration;
 mod memory;
+mod private_dir;
 mod ring;
 pub mod vulkan_probe;
 pub use dl::{DlError, Library, LoadScope};
 pub use identity::DeviceIdentity;
 pub use memory::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::BufferStorage;
+pub use private_dir::{FileRefusal, PrivateDir, PrivateDirError, PrivateFile};
 pub use ring::{RING_SLOTS, RingCursor, UPLOAD_CHUNK_BYTES, chunks, overlaps, slot_bytes};
 
 /// Failure while converting a logical element count into a native buffer layout.

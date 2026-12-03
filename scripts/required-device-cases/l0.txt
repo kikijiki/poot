@@ -7,8 +7,9 @@
 # The Level Zero device rows, on the Intel NPU (graph extension): an IR graph compiled by the driver's compiler,
 # run, and its blob reloaded; a recording replayed over new inputs with its refusals; the compiler's layer
 # listing and its build log; the driver's memory query over this context's allocations; and the device the
-# compiler builds for against what the kernel states.
+# compiler builds for against what the kernel states; and an allocation's exported dma-buf.
 poot-l0-runtime::npu_graph	a_recording_replays_over_new_inputs_and_refuses_what_is_not_its_own
+poot-l0-runtime::npu_graph	an_exported_allocation_gives_the_caller_a_descriptor_that_outlives_it
 poot-l0-runtime::npu_graph	an_ir_graph_compiles_runs_and_its_blob_reloads_to_the_same_answer
 poot-l0-runtime::npu_graph	the_compiler_device_is_the_npu_the_kernel_states
 poot-l0-runtime::npu_graph	the_compiler_lists_its_layers_and_names_what_it_cannot_parse

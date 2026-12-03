@@ -35,8 +35,13 @@
 # --keep-warm MINUTES (at most 240) passes `exec --keep-warm` to the orchestrator: the pod is NOT torn down when this run's
 # command ends but kept for that many minutes, and the next `exec` with the same image adopts it (no provision, no 30 GB
 # image pull). Use it for any multi-step session (a hold, an ABBA, a red/green on one pod): every step but the last needs it,
-# because a plain `exec` deletes its pod the moment its command exits, which strands a session still in progress. The kept
-# pod bills until its window ends (the last step without --keep-warm tears it down; `reap` takes it after the window).
+# because a plain `exec` deletes its pod the moment its command exits, which strands a session still in progress. The last
+# step without --keep-warm tears the pod down at once. Otherwise the kept pod bills until it is removed, which needs no
+# session: once the window ends, `poot-orchestrator reconcile` (this box: poot-reconcile.timer, every 10 minutes, while the
+# box is up and the user manager holds RUNPOD_API_KEY), `reap` or the next `exec` delete it, and the pod's own timer
+# removes it 5 minutes after the window even with the box off. After a command that failed the window is at most 5 minutes.
+# A delete that fails latches a spend halt that refuses new pods until the owner clears it. The exec's last line (above
+# this script's own) gives both times.
 # Every exec runs with a kernel cache of its own (`poot-orchestrator exec` exports a new, empty POOT_KERNEL_CACHE_DIR), so a
 # kept-warm pod does not hand this lane the kernels of an earlier exec (a step compiles cold).
 # --no-device-lane runs only the checkpoint rows, speed runs or calibration (no `test-device-ptx`, kernelgen emit,
@@ -66,7 +71,8 @@
 # PTX_POD_GPU_TYPES (tried in order), PTX_POD_MAX_PRICE (USD/h, default 1.0), PTX_POD_MAX_CMD (default 3h),
 # PTX_POD_WORK (default target/ptx-pod-lane), PTX_POD_DISK_GB (container disk, default 40; checkpoints need more),
 # PTX_POD_TTL_MINUTES (see "Pod lifetime").
-# Pod lifetime: the pod removes itself after this many minutes, counted from BEFORE the uploads. Unset, outside
+# Pod lifetime: the pod removes itself after this many minutes, counted from BEFORE the uploads (with --keep-warm the
+# command's end moves that to 5 minutes after the window, never later). Unset, outside
 # --checkpoint-lane: the orchestrator's default, --max-cmd + --keep-warm + 30 min. With --checkpoint-lane the default is
 # --max-cmd + --keep-warm + 120 min (30 for setup, 90 for the upload of about 9 GB at 2 MB/s or better), at least 300.
 # A PTX_POD_TTL_MINUTES shorter than --max-cmd + --keep-warm + 30 min (120 with --checkpoint-lane) is refused. The

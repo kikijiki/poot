@@ -4,7 +4,8 @@
 //! NPU has no kernel ISA: a loaded kernel is a graph the driver's vendor compiler built from the OpenVINO IR
 //! `poot-codegen` emitted for the program's region. The device
 //!
-//! - allocates host memory the NPU addresses (`zeMemAllocHost`) for every buffer,
+//! - allocates host memory the NPU addresses (`zeMemAllocHost`) for every buffer, which it exports to another
+//!   device of the host's memory as a dma-buf (POOT-1279),
 //! - loads a region by compiling its IR, or by loading the blob an earlier compile left in the blob cache
 //!   ([`VpuConfig::cache_dir`]), and checks the compiled graph's own argument list against the region's ABI
 //!   before anything runs,
@@ -30,17 +31,25 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use poot_codegen::{CompiledKernel, KernelCode};
-use poot_executor::{Arg, Device, DeviceDispatch, DeviceTime, LaunchKind, RegionLoader};
+use poot_executor::{
+    Arg, Device, DeviceDispatch, DeviceTime, DmaBuf, LaunchKind, RegionLoader, ShareError,
+    SharedMemory,
+};
 use poot_graph_plan::{NpuTarget, Target};
 use poot_l0_runtime::{
     GraphDirection, GraphIr, GraphPrecision, L0Context, L0Error, L0Graph, L0HostBuffer,
     L0Recording, L0RecordingBuilder,
 };
 use poot_npu_artifacts::{VpuBinding, VpuGraphArtifact, VpuInvocation, VpuLayer};
-use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
+use poot_runtime_common::link_calibration::{
+    CALIBRATION_TIMEOUT, LARGE_TRANSFER_BYTES, median_time, staging_cost,
+};
+use poot_runtime_common::{
+    AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters, PrivateDirError,
+};
 use poot_target::{
-    BufferStorage, ElementKind, NarrowingContract, Queried, StepWidths, TargetId, VendorCompilerId,
-    VpuCaps, VpuTargetId,
+    BufferStorage, ElementKind, LinkCalibration, MemoryDomain, MemoryTopology, NarrowingContract,
+    Queried, ShareMechanism, StepWidths, TargetId, VendorCompilerId, VpuCaps, VpuTargetId,
 };
 
 use crate::blob_cache::{BlobCache, BlobOrigin, Put};
@@ -62,6 +71,9 @@ const INTEL_VENDOR_ID: u32 = 0x8086;
 /// is FP16's: the largest finite value, 65504.
 const NPU4_F32_NARROWING: NarrowingContract = NarrowingContract::new(5_000, 65_504);
 
+/// The bytes of the copy the completion wait is timed over.
+const CACHE_LINE_BYTES: usize = 64;
+
 /// The graph compiler reads inputs and results in rank at most this many dimensions (the driver reports every
 /// argument padded to five).
 const MAX_RANK: usize = 5;
@@ -73,9 +85,15 @@ pub struct VpuConfig {
     /// finish in this time is hung, and the device is poisoned.
     pub run_timeout: Duration,
     /// Where compiled blobs are cached between runs, keyed by the region, the options, the device and the
-    /// driver's and compiler's files. `None` compiles every region every time. A device with a directory reads
-    /// those files once as it opens, and does not open where it cannot find them or the directory takes no new
-    /// file. A graph compiled after one of them changed is run and not cached.
+    /// driver's and compiler's files. `None` compiles every region every time. The directory holds code the
+    /// device runs, so it must be the running user's alone: absent, it is created with mode 0700; present, it
+    /// must be a real directory the user owns with no permission for anyone else. The device holds the directory
+    /// it opened, whatever comes to be at the path, and loads from it only a file nobody else can have written.
+    /// A device with a directory reads the stack's files once as it opens, and does not open where it cannot
+    /// find them, or the directory is not private or takes no new file. A graph compiled after one of the files
+    /// changed, or by a compiler that is no longer the file read, is run and not cached. An entry nothing has
+    /// loaded or written for 30 days is removed as a device opens, so a start after a longer pause compiles
+    /// again.
     pub cache_dir: Option<PathBuf>,
     /// The step widths the operator configured this device for (POOT-1278): the device prepares a model step of
     /// one of these widths and refuses any other before a vendor compile. A set is the operator's, never a
@@ -286,13 +304,14 @@ pub enum VpuError {
         /// The offending byte offset.
         offset: u64,
     },
-    /// The blob cache's directory cannot be used: at the open, one that takes no new file.
+    /// The blob cache's directory cannot be used: at the open, one that is not the running user's alone or takes
+    /// no new file; later, one the filesystem fails in, as one removed since.
     #[error("the blob cache directory {} cannot be used: {source}", dir.display())]
     CacheDirectory {
         /// The directory ([`VpuConfig::cache_dir`]).
         dir: PathBuf,
-        /// What the filesystem reported.
-        source: std::io::Error,
+        /// What is wrong with it, or what the filesystem reported.
+        source: PrivateDirError,
     },
     /// A file of the driver or compiler cannot be read for the blob cache's keys.
     #[error("blob cache key: {0}")]
@@ -407,6 +426,8 @@ pub struct VpuRecording {
 pub struct VpuDevice {
     context: L0Context,
     caps: VpuCaps,
+    /// The memory the buffers come from, how they are shared, and what that costs, timed at the open.
+    topology: MemoryTopology,
     /// Builds this device's graph artifacts for the engine (see [`RegionLoader`]).
     loader: Rc<dyn RegionLoader>,
     counters: MemoryCounters,
@@ -450,7 +471,8 @@ impl VpuDevice {
     /// system's RAM. It bounds what this device addresses and is no promise of fit: the CPU, the GPU and every
     /// process share that memory, and admission bounds the `Host` memory as a whole beside it (ADR-0118
     /// decision 5). Where the driver states no total the budget stays unknown, and admission refuses the device.
-    /// What the device could still allocate is read when asked ([`Device::free_memory_bytes`]).
+    /// What the device could still allocate is read when asked ([`Device::free_memory_bytes`]). What its
+    /// memory costs to use with another device is timed here ([`calibrate`]).
     pub fn open_with(config: VpuConfig) -> Result<Self, VpuError> {
         let context = L0Context::open().map_err(l0("device open"))?;
         if context.vendor_id() != INTEL_VENDOR_ID {
@@ -489,9 +511,13 @@ impl VpuDevice {
             }
             None => None,
         };
+        let mut topology = poot_runtime_common::host_memory::memory_topology(MemoryDomain::Host)
+            .calibrated(calibrate(&context).map_err(l0("calibration"))?);
+        topology.share.export = &[ShareMechanism::DmaBuf];
         Ok(Self {
             context,
             caps,
+            topology,
             loader: Rc::new(VpuRegionLoader::new(caps.target)),
             counters: MemoryCounters::new(),
             config,
@@ -635,7 +661,7 @@ impl VpuDevice {
             let blob = graph.native_binary().map_err(l0("native binary"))?;
             // Asked after the compile, which is what loads the compiler.
             if let Put::Withheld(changed) =
-                cache.put(blob_key, &blob, self.context.user_mode_libraries())?
+                cache.put(blob_key, &blob, self.context.libraries_that_compiled())?
             {
                 tracing::warn!(
                     key,
@@ -652,6 +678,33 @@ impl VpuDevice {
         self.poisoned = true;
         self.quarantine.push(recording.clone());
     }
+}
+
+/// What the NPU's memory costs to use with another device, timed now. Its buffers are host pages it addresses,
+/// so staging a copy is the CPU's copy into and out of one; the host's wait for the device is the submission of
+/// the least work it runs, one copy of a cache line, and its completion (an empty command list is never
+/// submitted); and sharing costs it nothing more: its host allocations are cached and snooped, so it records no
+/// publish or acquire.
+fn calibrate(context: &L0Context) -> Result<LinkCalibration, L0Error> {
+    let mut resident = context.alloc_host(LARGE_TRANSFER_BYTES)?;
+    let mut host = vec![0u8; LARGE_TRANSFER_BYTES];
+    let staging = staging_cost(|bytes| {
+        resident.write(0..bytes, |pages| pages.copy_from_slice(&host[..bytes]))?;
+        resident.read(0, &mut host[..bytes])
+    })?;
+    let (source, target) = (
+        context.alloc_host(CACHE_LINE_BYTES)?,
+        context.alloc_host(CACHE_LINE_BYTES)?,
+    );
+    let mut least = context.begin_recording()?;
+    least.copy(&target, &source)?;
+    let least = least.finish()?;
+    let completion = median_time(|| context.execute(&least, CALIBRATION_TIMEOUT))?;
+    Ok(LinkCalibration {
+        staging,
+        visibility_ns: Queried::Known(0),
+        completion_wait_ns: u64::try_from(completion.as_nanos()).unwrap_or(u64::MAX),
+    })
 }
 
 /// The layers of a region the compiler's `supported` set leaves out.
@@ -707,9 +760,38 @@ impl Device for VpuDevice {
     type Recording = VpuRecording;
     type Error = VpuError;
 
-    /// `Host`: the Intel NPU allocates its buffers through Level Zero host allocations (`alloc_host`) in system memory, the memory the CPU and the iGPU address too.
-    fn memory_topology(&self) -> poot_target::MemoryTopology {
-        poot_runtime_common::host_memory::memory_topology(poot_target::MemoryDomain::Host)
+    /// `Host`: the Intel NPU allocates its buffers through Level Zero host allocations (`alloc_host`) in system
+    /// memory, the memory the CPU and the iGPU address too, and exports them as dma-bufs. It imports nothing.
+    fn memory_topology(&self) -> MemoryTopology {
+        self.topology
+    }
+
+    /// A dma-buf of the buffer's whole allocation, which keeps the allocation, and this device's charge for it,
+    /// while any importer holds it. Another driver of the host's memory sees the NPU's writes once the replay
+    /// that made them returned: the NPU's host allocations are cached and snooped, so the device publishes and
+    /// acquires nothing.
+    fn export(
+        &mut self,
+        buffer: &VpuBuffer,
+        mechanism: ShareMechanism,
+    ) -> Result<SharedMemory, ShareError> {
+        match mechanism {
+            ShareMechanism::DmaBuf => {}
+        }
+        let refused = |error: VpuError| ShareError::Device(Box::new(error));
+        self.healthy().map_err(refused)?;
+        let fd = buffer
+            .0
+            .host
+            .borrow()
+            .export_dma_buf()
+            .map_err(l0("export"))
+            .map_err(refused)?;
+        Ok(SharedMemory::DmaBuf(DmaBuf {
+            fd,
+            bytes: buffer.bytes() as u64,
+            exporter: Rc::new(Rc::clone(&buffer.0)),
+        }))
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {

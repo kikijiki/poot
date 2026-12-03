@@ -30,28 +30,21 @@ pub(crate) fn pick_idle_pod<'a>(pods: &'a [Pod], image: &str) -> Option<&'a Pod>
 
 // --- pods (spec 030): workers with a lifecycle independent of runs. ---
 impl Db {
-    /// Record a freshly created pod (status `provisioning`), called as soon as RunPod returns the id.
-    pub(crate) fn create_pod_record(
-        &self,
-        id: &str,
-        gpu_type: &str,
-        cloud: &str,
-        cost_per_hr: Option<f64>,
-        image: &str,
-    ) -> Result<()> {
-        let now = now_iso();
-        self.conn.execute(
-            "INSERT OR REPLACE INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'provisioning', ?6, ?6)",
-            params![id, gpu_type, cloud, cost_per_hr, image, now],
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn set_pod_status(&self, id: &str, status: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE pods SET status=?2, updated_at=?3 WHERE id=?1",
             params![id, status, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Runpod confirmed the delete of `id`: the ledger stops accruing it, and its record, if it has one, is
+    /// `terminated`.
+    pub(crate) fn pod_confirmed_deleted(&self, id: &str, at: i64) -> Result<()> {
+        self.spend_pod_deleted(id, at)?;
+        self.conn.execute(
+            "UPDATE pods SET status='terminated', updated_at=?2 WHERE id=?1 AND status != 'terminated'",
+            params![id, now_iso()],
         )?;
         Ok(())
     }

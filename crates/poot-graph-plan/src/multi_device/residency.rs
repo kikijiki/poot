@@ -20,7 +20,9 @@ use crate::compile::state_forms;
 use crate::multi_device::accounting::{
     AccountingError, AdmittedDevice, ByteCategories, admit_capacity, value_bytes,
 };
-use crate::multi_device::exchange::{StateExchange, sharing, state_exchange};
+use crate::multi_device::exchange::{
+    SharedCost, StateExchange, shared_cost, sharing, state_exchange,
+};
 use crate::multi_device::topology::{DeviceId, DomainKey};
 use crate::staged::{StagedCompileError, StagedProgram, TargetSet, Uncut, uncut_graph};
 use crate::{CompileError, CompileOptions};
@@ -183,11 +185,24 @@ pub struct Handoff {
     pub reason: ExchangeReason,
 }
 
+/// Two devices that reach one allocation of some state, in one direction: what the reader pays to read what the
+/// writer wrote there. No byte moves between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedExchange {
+    /// The device that writes.
+    pub writer: DeviceId,
+    /// The device that reads.
+    pub reader: DeviceId,
+    /// What the exchange costs.
+    pub cost: SharedCost,
+}
+
 /// The homes of every carried state of one executable over the devices of its placement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidencyPlan {
     states: Vec<StateHomes>,
     handoffs: Vec<Handoff>,
+    exchanges: Vec<SharedExchange>,
     footprints: Vec<(DomainKey, ByteCategories)>,
 }
 
@@ -201,6 +216,12 @@ impl ResidencyPlan {
     /// neither has a state only the host writes ([`poot_graph_ir::StatePolicy::host_written`]).
     pub fn handoffs(&self) -> &[Handoff] {
         &self.handoffs
+    }
+
+    /// Every ordered pair of devices that reach one shared home, once, with what the exchange through it
+    /// costs.
+    pub fn exchanges(&self) -> &[SharedExchange] {
+        &self.exchanges
     }
 
     /// What each memory domain holds for the states, each allocation counted once.
@@ -349,9 +370,9 @@ pub enum ResidencyPlanError {
 ///
 /// A device that is alone reaches one home per state, in its own choice of form. Devices share a home when
 /// their topologies let one export an allocation the others import and some form is legal on all of them; the
-/// home takes the one the first of them prefers. Each state is homed on its own: caches one attention reads
-/// together get homes alike, because every device offers both the same extents, and a stage compile checks it
-/// again. When the placement uses more than one device, each memory domain's homes are admitted against its
+/// home takes the one the first of them prefers. Each state is homed on its own. The two caches one attention
+/// reads are declared with one dtype and every device offers both the same extents, so their homes are alike;
+/// a stage compile checks it again. When the placement uses more than one device, each memory domain's homes are admitted against its
 /// capacity.
 ///
 /// # Errors
@@ -480,11 +501,35 @@ pub fn plan_residency(
         });
     }
     let footprints = admit_homes(targets, &devices, &states)?;
+    let exchanges = shared_exchanges(targets, &states);
     Ok(ResidencyPlan {
         states,
         handoffs,
+        exchanges,
         footprints,
     })
+}
+
+/// The exchange through every shared home of `states`, in each direction, each pair of devices once.
+fn shared_exchanges(targets: &TargetSet, states: &[StateHomes]) -> Vec<SharedExchange> {
+    let mut found: Vec<SharedExchange> = Vec::new();
+    for home in states.iter().flat_map(|state| &state.homes) {
+        for writer in home.allocation.devices() {
+            for reader in home.allocation.devices() {
+                let seen = found
+                    .iter()
+                    .any(|known| known.writer == writer && known.reader == reader);
+                if writer != reader && !seen {
+                    found.push(SharedExchange {
+                        writer,
+                        reader,
+                        cost: shared_cost(targets, writer, reader),
+                    });
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A home being formed for one state.

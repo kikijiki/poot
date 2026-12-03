@@ -793,7 +793,8 @@ fn run_scale_shift_over_stack(
     Some(((device.compiles(), device.cache_hits()), stack))
 }
 
-/// Set in the processes the rows over a copied user-mode stack start: the blob cache each runs over.
+/// Set in the processes a row starts as its children (over a copied user-mode stack, or under an environment):
+/// the blob cache each runs over.
 const STACK_CHILD_CACHE: &str = "POOT_VPU_TEST_STACK_CHILD_CACHE";
 /// The line such a process reports with.
 const STACK_CHILD: &str = "STACK-CHILD";
@@ -806,10 +807,23 @@ fn run_row_under(row: &str, cache: &std::path::Path, stack: &std::path::Path) ->
         path.push(":");
         path.push(rest);
     }
+    let report = run_row_with(row, cache, "LD_LIBRARY_PATH", &path);
+    println!("RECEIPT under {}:{report}", stack.display());
+    report
+}
+
+/// Run `row` in a process of its own, as the child [`STACK_CHILD_CACHE`] makes it, over `cache`, with the
+/// environment variable `name` set to `value`; fail where it fails, and return what it reports.
+fn run_row_with(
+    row: &str,
+    cache: &std::path::Path,
+    name: &str,
+    value: impl AsRef<std::ffi::OsStr>,
+) -> String {
     let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args([row, "--exact", "--nocapture", "--test-threads=1"])
         .env(STACK_CHILD_CACHE, cache)
-        .env("LD_LIBRARY_PATH", path)
+        .env(name, value)
         .output()
         .expect("the process starts");
     let text = String::from_utf8_lossy(&output.stdout);
@@ -823,7 +837,6 @@ fn run_row_under(row: &str, cache: &std::path::Path, stack: &std::path::Path) ->
             )
         })
         .1;
-    println!("RECEIPT under {}:{report}", stack.display());
     assert!(
         output.status.success(),
         "{text}\n{}",
@@ -1102,6 +1115,161 @@ fn a_cache_directory_that_cannot_be_written_is_refused_as_the_device_opens() {
         refused.to_string().contains(dir.to_str().unwrap()),
         "{refused}"
     );
+}
+
+/// A compiler renamed, to any name, while a process has it loaded keeps compiling for that process: what a second
+/// device of the process then compiles is not kept under the key of the new file at the compiler's path, so a
+/// process holding only that file does not load the old compiler's work.
+///
+/// Mutation: keep a blob without requiring the listed compiler to be the loaded one (`graph_of` asks `put` with
+/// `user_mode_libraries`): the second device files the old compiler's blob under the new file's digest, and the
+/// new compiler's process loads it.
+#[test]
+fn a_blob_built_by_a_renamed_compiler_is_not_the_new_files() {
+    const ROW: &str = "a_blob_built_by_a_renamed_compiler_is_not_the_new_files";
+    /// The cache of the child that renames; any other child reports what a device over its cache does.
+    const RENAMING: &str = "renaming";
+    if let Some(cache) = std::env::var_os(STACK_CHILD_CACHE) {
+        let cache = std::path::Path::new(&cache);
+        if !cache.ends_with(RENAMING) {
+            report_stack_child(cache, |_| {});
+            return;
+        }
+        let (first, stack) =
+            run_scale_shift_over_stack(&cache.join("first"), |_| {}).expect("the device opens");
+        assert_eq!(first, (1, 0), "the compiler is loaded");
+        let compiler = compiler_of(&stack);
+        let loaded = mapped_inode(compiler).expect("the compiler is mapped");
+        // A name that says nothing of what the file is.
+        let kept = compiler.with_file_name("kept-aside");
+        let mut bytes = std::fs::read(compiler).unwrap();
+        bytes.push(0);
+        std::fs::rename(compiler, &kept).unwrap();
+        std::fs::write(compiler, bytes).unwrap();
+        let (second, stack) = run_scale_shift_over_stack(&cache.join("second"), |_| {})
+            .expect("a second device opens");
+        println!("{STACK_CHILD} {second:?} {stack:?}");
+        assert_eq!(second, (1, 0));
+        assert_eq!(
+            (mapped_inode(&kept), mapped_inode(compiler)),
+            (Some(loaded), None),
+            "the process still compiles with the file now kept aside"
+        );
+        return;
+    }
+    let Some(libraries) = stack_of_this_process() else {
+        return;
+    };
+    let caches = vpu_common::fresh_cache_dir("renamed");
+    let renaming = caches.join(RENAMING);
+    // A compiler of other bytes than this process's.
+    let copy = copy_stack("stack-renamed", &libraries, 1);
+    run_row_under(ROW, &renaming, &copy);
+    assert_eq!(
+        run_scale_shift_under(ROW, &renaming.join("second"), &copy),
+        (1, 0),
+        "the new file compiles for itself"
+    );
+    for dir in [caches, copy] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The pinned release driver appends no build flags from the environment, which the blob cache's key does not
+/// cover: a region compiles under a value that names an option no compiler has. A driver built to take it would
+/// hand that option to its compiler.
+///
+/// Mutation: append the same option to what `build_flags` returns in `poot-npu/src/vpu.rs`; the compiler refuses
+/// it.
+#[test]
+fn the_pinned_driver_takes_no_build_flags_from_the_environment() {
+    const ROW: &str = "the_pinned_driver_takes_no_build_flags_from_the_environment";
+    if let Some(cache) = std::env::var_os(STACK_CHILD_CACHE) {
+        report_stack_child(std::path::Path::new(&cache), |_| {});
+        return;
+    }
+    if stack_of_this_process().is_none() {
+        return;
+    }
+    let cache = vpu_common::fresh_cache_dir("flags");
+    let report = run_row_with(
+        ROW,
+        &cache,
+        "ZE_INTEL_NPU_COMPILER_EXTRA_BUILD_FLAGS",
+        "POOT_NO_SUCH_OPTION=\"YES\"",
+    );
+    println!("RECEIPT under extra build flags:{report}");
+    assert!(report.trim_start().starts_with("1 0 "), "{report}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// The driver's platform override cannot change what is compiled behind the blob cache's key: the pinned release
+/// driver is built without the null device the variable asks for, and opens none under it. A driver built with
+/// that device states the overridden PCI id, revision and tiles as the device's own, which are what it hands its
+/// compiler (`umd/level_zero_driver/source/{device.cpp,ext/compiler.cpp}` of `intel/linux-npu-driver` at
+/// v1.38.0, retrieved 2026-12-03; external text), and all three are in the key
+/// (`the_blob_key_covers_the_region_the_options_the_device_and_the_compiler_build`).
+///
+/// Mutation: give the child a variable of another name; it opens.
+#[test]
+fn the_platform_override_leaves_the_pinned_driver_without_a_device() {
+    const ROW: &str = "the_platform_override_leaves_the_pinned_driver_without_a_device";
+    /// `ZE_RESULT_ERROR_UNINITIALIZED`: what `zeInit` answers where no driver initializes.
+    const NO_DRIVER: u32 = 0x7800_0001;
+    if std::env::var_os(STACK_CHILD_CACHE).is_some() {
+        match poot_npu::VpuDevice::open() {
+            Ok(_) => println!("{STACK_CHILD} opened"),
+            Err(poot_npu::VpuError::L0 {
+                source:
+                    poot_l0_runtime::L0Error::Driver {
+                        call: "zeInit",
+                        result: NO_DRIVER,
+                    },
+                ..
+            }) => println!("{STACK_CHILD} no driver"),
+            Err(error) => println!("{STACK_CHILD} refused otherwise: {error}"),
+        }
+        return;
+    }
+    // The lock is held while the child tries the device.
+    let Some((_lock, _device)) = vpu_common::device(poot_npu::VpuConfig::default()) else {
+        return;
+    };
+    let unused = vpu_common::fresh_cache_dir("override");
+    let report = run_row_with(ROW, &unused, "ZE_INTEL_NPU_PLATFORM_OVERRIDE", "LUNARLAKE");
+    println!("RECEIPT under the platform override:{report}");
+    assert_eq!(report.trim(), "no driver");
+}
+
+/// A cache directory that others can use is refused as the device opens, by its path, and left as it was: what
+/// they could write there would run on the device.
+///
+/// Mutation: tighten the directory in `BlobCache::open` instead of refusing it, as the kernel cache does its
+/// own.
+#[test]
+fn a_cache_directory_others_can_use_is_refused_as_the_device_opens() {
+    use std::os::unix::fs::PermissionsExt;
+    if stack_of_this_process().is_none() {
+        return;
+    }
+    let dir = vpu_common::fresh_cache_dir("shared");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _lock = vpu_common::lock();
+    let opened = poot_npu::VpuDevice::open_with(poot_npu::VpuConfig {
+        cache_dir: Some(dir.clone()),
+        ..poot_npu::VpuConfig::default()
+    });
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+    let _ = std::fs::remove_dir_all(&dir);
+    let Err(refused) = opened else {
+        panic!("the device opened over a directory others can use");
+    };
+    assert!(
+        matches!(&refused, poot_npu::VpuError::CacheDirectory { dir: named, .. } if *named == dir),
+        "{refused}"
+    );
+    assert_eq!(mode, 0o755, "the directory is left as it was");
 }
 
 /// The blob cache: the first device compiles the region and leaves its blob on disk; a second device over the

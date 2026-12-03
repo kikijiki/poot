@@ -1,8 +1,9 @@
 //! The pod operations the workflow needs, and pod-state decisions shared by every command.
 
 use super::{
-    Context, CreateSpec, Db, GpuCatalog, HashMap, PathBuf, Pod, PodNotFound, PodOwnerPrefix,
-    PodStatus, ReapProtection, Result, Run, RunPod, anyhow, bail, now_secs,
+    ClaimAdmission, Context, CreateSpec, Db, GpuCatalog, HashMap, IntentOutcome, PathBuf, Pod,
+    PodNotFound, PodOwnerPrefix, PodStatus, ReapProtection, Result, Run, RunPod, anyhow, bail, log,
+    now_secs,
 };
 
 /// The RunPod operations that never spend: reads and deletes. Production is [`RunPod`]; tests fake it.
@@ -15,12 +16,19 @@ pub(crate) trait PodApi {
     fn delete_pod(&self, id: &str) -> Result<()>;
 }
 
-/// The one operation that spends. Production is the [`SpendGuard`](crate::runpod::SpendGuard) (no other type can reach Runpod's create);
-/// tests fake it.
+/// The operations that spend: renting a pod, and taking over one another run left. Production is the
+/// [`SpendGuard`](crate::runpod::SpendGuard) (no other type can reach Runpod's create); tests fake it.
 pub(crate) trait PodCreate: PodApi {
+    /// Rent a pod. A [`CreateHold`](crate::runpod::CreateHold) error is a wait: an open create intent, this
+    /// call's own or an earlier one of its GPU class, stands in the way.
     fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod>;
-    /// One look at the account between polls: spend rate, pod ages, the hard stop of a latched halt.
+    /// One look at the account between polls: spend rate, due create intents, pod ages, the hard stop of a
+    /// latched halt.
     fn tick(&self) -> Result<()>;
+    /// Where create intent `intent` stands, after resolving whatever a pod list can resolve now.
+    fn intent_outcome(&self, intent: i64) -> Result<IntentOutcome>;
+    /// The spend half of one [`Db::claim_pod`], built right before it.
+    fn claim_admission(&self) -> ClaimAdmission<'_>;
 }
 
 impl PodApi for RunPod {
@@ -46,8 +54,8 @@ pub(super) const POD_PATH: &str =
 
 /// Which pods to terminate from one cloud snapshot: those named under `owner` (this state
 /// database's pods), minus the ones the DB protection snapshot covers. Normal reap excludes recorded pod
-/// ids and run-specific names; an unrecorded live claim suppresses deletion for the pass. `force`
-/// ignores all protection but still only selects this database's pods.
+/// ids and the names of open create intents. `force` ignores all protection but still only selects this
+/// database's pods.
 pub(crate) fn reap_targets(
     pods: &[Pod],
     owner: &PodOwnerPrefix,
@@ -58,15 +66,55 @@ pub(crate) fn reap_targets(
         .filter(|p| owner.owns(&p.name))
         .filter(|p| {
             force
-                || (!protection.has_unrecorded
-                    && !protection.pod_ids.iter().any(|id| id == &p.id)
-                    && !protection
-                        .run_ids
-                        .iter()
-                        .any(|run_id| p.name.starts_with(&owner.run_prefix(run_id))))
+                || (!protection.pod_ids.iter().any(|id| id == &p.id)
+                    && !protection.open_intent_names.contains(&p.name))
         })
         .map(|p| p.id.clone())
         .collect()
+}
+
+/// What to say when a command ends while the create of pod `pod_name` has no known outcome: the pod may exist,
+/// and nothing is armed on it that would remove it.
+pub(super) fn unresolved_create_warning(pod_name: &str) -> String {
+    format!(
+        "WARNING: pod {pod_name} may be billing: its create has no known outcome, so it has no pod-side TTL. Run \
+         `poot-orchestrator reap` 2 minutes from now or later; it finds the pod and deletes it once its run has \
+         ended"
+    )
+}
+
+/// Say [`unresolved_create_warning`] for every open create intent of `run_id`. Returns whether there may be
+/// one. It cannot fail: it runs ahead of a signal's teardown, which must happen whatever this finds.
+pub(super) fn warn_unresolved_creates(db: &Db, run_id: &str) -> bool {
+    let read = db
+        .pod_owner_prefix()
+        .and_then(|owner| Ok((owner, db.open_intents()?)));
+    match read {
+        Ok((owner, open)) => {
+            let mut warned = false;
+            for intent in open.iter().filter(|intent| intent.plan_id == run_id) {
+                log(unresolved_create_warning(&owner.intent_name(intent.id)));
+                warned = true;
+            }
+            warned
+        }
+        Err(e) => {
+            log(format!(
+                "WARNING: could not look for an unresolved create of {run_id} ({e:#}): a pod of it may be \
+                 billing. Run `poot-orchestrator reap` 2 minutes from now or later"
+            ));
+            true
+        }
+    }
+}
+
+/// Say which runs of gone processes a claim of `pod_id` by `taker` ended ([`Db::claim_pod`]).
+pub(super) fn log_taken_from(aborted: &[String], pod_id: &str, taker: &str) {
+    for run in aborted {
+        log(format!(
+            "run {run}, whose process is gone, is aborted: its pod {pod_id} is run {taker}'s now"
+        ));
+    }
 }
 
 /// Delete a pod through the API. Callers record the pod as gone only after this returns `Ok`.
@@ -99,19 +147,21 @@ pub(super) fn terminate_recorded_pod<P: PodApi + ?Sized>(
     pod_id: &str,
 ) -> Result<()> {
     delete_pod_confirmed(pods, pod_id)?;
-    db.spend_pod_deleted(pod_id, now_secs())?;
-    db.set_pod_status(pod_id, "terminated")
+    db.pod_confirmed_deleted(pod_id, now_secs())
 }
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Resume {
     /// reuse this run; its pod is alive at (host, port).
     Reattach(String, u16),
+    /// reuse this run once its pod publishes its endpoint: the pod is still booting, and a second one beside it
+    /// would be paid for twice.
+    AwaitBoot,
     /// reuse this run; it never provisioned a (live) pod - start the pod phase fresh.
     Reprovision,
     /// the run had a pod that RunPod says is gone; the in-flight sweep is lost - abort it and go on.
     AbortStale,
-    /// the pod is booting, or RunPod could not say: it is not gone, so the run and its pod are left alone.
+    /// RunPod could not say: the pod is not known to be gone, so the run and its pod are left alone.
     Leave,
 }
 
@@ -154,7 +204,8 @@ pub(crate) fn resume_decision(run: &Run, pod: PodState) -> Resume {
     match (&run.pod_id, pod) {
         (Some(_), PodState::Ready(h, p)) => Resume::Reattach(h, p),
         (Some(_), PodState::Gone) => Resume::AbortStale,
-        (Some(_), PodState::Booting | PodState::Unknown) => Resume::Leave,
+        (Some(_), PodState::Booting) => Resume::AwaitBoot,
+        (Some(_), PodState::Unknown) => Resume::Leave,
         (None, _) => Resume::Reprovision,
     }
 }

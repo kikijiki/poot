@@ -1,4 +1,4 @@
-use crate::{WgpuBuffer, WgpuContext, WgpuError};
+use crate::{Ownership, WgpuBuffer, WgpuContext, WgpuError};
 use poot_runtime_common::BufferRole;
 use poot_runtime_common::checked_byte_range;
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,43 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 pub(crate) struct MapSet {
     results: Vec<MapResult>,
+}
+
+/// One device buffer a host readback reads: `bytes` from its start, into the readback's staging at `at`.
+pub(crate) struct HostCopy<'a> {
+    pub(crate) source: &'a WgpuBuffer,
+    pub(crate) at: u64,
+    pub(crate) bytes: u64,
+}
+
+/// The pending kernel faults a readback staged beside its copies, for
+/// [`WgpuContext::check_staged_faults`] after its wait.
+type StagedFaults = Vec<(Arc<str>, wgpu::Buffer, Arc<poot_runtime_common::AllocGuard>)>;
+
+impl WgpuContext {
+    /// Submit the copies of a host readback into `staging`, with the pending kernel faults staged beside them:
+    /// the one way the host reads device buffers. An imported source is this queue's only between ownership
+    /// transfers, so each is acquired ahead of the copies and released behind them.
+    pub(crate) fn submit_readback(
+        &self,
+        staging: &wgpu::Buffer,
+        copies: &[HostCopy<'_>],
+    ) -> Result<StagedFaults, WgpuError> {
+        let sources = || copies.iter().map(|copy| copy.source);
+        self.transfer_ownership(sources(), Ownership::Acquire)?;
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for copy in copies.iter().filter(|copy| copy.bytes != 0) {
+            enc.copy_buffer_to_buffer(&copy.source.buf, 0, staging, copy.at, copy.bytes);
+        }
+        let staged_faults = self.stage_pending_faults(&mut enc);
+        // Its own `queue.submit`, not counted by `submits` (only `submit_encoded` bumps it).
+        self.native_submits.set(self.native_submits.get() + 1);
+        self.submit_queue(Some(enc.finish()));
+        self.transfer_ownership(sources(), Ownership::Release)?;
+        Ok(staged_faults)
+    }
 }
 
 /// What a map callback delivered; `None` until it has run.
@@ -65,17 +102,14 @@ impl WgpuContext {
         });
         // Card 547a: direct result/validation readback staging, held for `staging`'s lifetime.
         let _staging_guard = self.tag_alloc(BufferRole::Staging, size as usize);
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&b.buf, 0, &staging, 0, size);
-        let staged_faults = self.stage_pending_faults(&mut enc);
-        // NOTE (G6): this is its own `queue.submit`, separate from a preceding `submit_encoded`, and
-        // not counted by `self.submits` (only `submit_encoded` bumps it). A cached decode step is
-        // therefore at least 2 real wgpu submits (compute batch + this readback copy), not the 1 the
-        // "SC-002" doc comments describe.
-        self.native_submits.set(self.native_submits.get() + 1);
-        self.queue.submit(Some(enc.finish()));
+        let staged_faults = self.submit_readback(
+            &staging,
+            &[HostCopy {
+                source: b,
+                at: 0,
+                bytes: size,
+            }],
+        )?;
         let mut maps = MapSet::default();
         maps.read(staging.slice(..));
         for (_, fs, _) in &staged_faults {
@@ -122,13 +156,14 @@ impl WgpuContext {
         });
         // Card 547a: direct result/validation readback staging, held for `staging`'s lifetime.
         let _staging_guard = self.tag_alloc(BufferRole::Staging, size as usize);
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&b.buf, 0, &staging, 0, size);
-        let staged_faults = self.stage_pending_faults(&mut enc);
-        self.native_submits.set(self.native_submits.get() + 1);
-        self.queue.submit(Some(enc.finish()));
+        let staged_faults = self.submit_readback(
+            &staging,
+            &[HostCopy {
+                source: b,
+                at: 0,
+                bytes: size,
+            }],
+        )?;
         let mut maps = MapSet::default();
         maps.read(staging.slice(..));
         for (_, fs, _) in &staged_faults {
@@ -154,7 +189,7 @@ impl WgpuContext {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let staged_faults = self.stage_pending_faults(&mut enc);
         self.native_submits.set(self.native_submits.get() + 1);
-        self.queue.submit(Some(enc.finish()));
+        self.submit_queue(Some(enc.finish()));
         let mut maps = MapSet::default();
         for (_, fs, _) in &staged_faults {
             maps.read(fs.slice(..));
@@ -214,7 +249,7 @@ impl WgpuContext {
         // Not a compute submit, so it stays out of `submits` (the launch-tax signal), like the readback and
         // upload submits around it.
         self.native_submits.set(self.native_submits.get() + 1);
-        self.queue.submit(Some(enc.finish()));
+        self.submit_queue(Some(enc.finish()));
         Ok(())
     }
 }
@@ -267,23 +302,16 @@ pub(crate) mod test_only {
             });
             // Card 547a: direct result/validation readback staging, held for `staging`'s lifetime.
             let _staging_guard = self.tag_alloc(BufferRole::Staging, size as usize);
-            let mut enc = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            for (segment, &offset) in segments.iter().zip(&offsets) {
-                if segment.words != 0 {
-                    enc.copy_buffer_to_buffer(
-                        &segment.buffer.buf,
-                        0,
-                        &staging,
-                        offset,
-                        segment.words as u64 * 4,
-                    );
-                }
-            }
-            let staged_faults = self.stage_pending_faults(&mut enc);
-            self.native_submits.set(self.native_submits.get() + 1);
-            self.queue.submit(Some(enc.finish()));
+            let copies: Vec<_> = segments
+                .iter()
+                .zip(&offsets)
+                .map(|(segment, &offset)| HostCopy {
+                    source: segment.buffer,
+                    at: offset,
+                    bytes: segment.words as u64 * 4,
+                })
+                .collect();
+            let staged_faults = self.submit_readback(&staging, &copies)?;
             let mut maps = MapSet::default();
             maps.read(staging.slice(..));
             for (_, fs, _) in &staged_faults {

@@ -618,9 +618,10 @@ test-device-vpu:
     exit $status
 
 # The width split's time-to-first-token receipts, in release, on the Lunar Lake laptop: the Intel NPU prefill and
-# the Arc iGPU decode of Qwen2.5-0.5B against the all-iGPU run, with the handoff (POOT-1710), and the split's first
-# and second starts, each a process of its own (POOT-1714). They print the figures. Each of the two pays the NPU's
-# vendor compiles at its cache length once, about ten minutes each. Then the required-case gate.
+# the Arc iGPU decode of Qwen2.5-0.5B over their shared homes (POOT-1279) against the all-iGPU run (POOT-1710), and
+# the split's first and second starts, each a process of its own (POOT-1714). They print the figures. Each of the
+# two pays the NPU's vendor compiles at its cache length once, about ten minutes each. Then the required-case
+# gate.
 test-vpu-ttft:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin vpu-ttft {{results}}/lane-vpu-ttft/results.xml

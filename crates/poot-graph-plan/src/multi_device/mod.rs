@@ -15,10 +15,12 @@ pub mod residency;
 pub mod topology;
 
 pub use accounting::{AccountingError, AdmittedDevice, ByteCategories, admit_capacity};
-pub use exchange::{ReaderOrdering, Route, RouteCost, StateExchange, UnknownCost, state_exchange};
+pub use exchange::{
+    ReaderOrdering, Route, RouteCost, SharedCost, StateExchange, UnknownCost, state_exchange,
+};
 pub use residency::{
     Allocation, ExchangeReason, Handoff, Home, HomeId, HomeMismatch, ResidencyPlan,
-    ResidencyPlanError, StateForm, StateHomes, StoredState, plan_residency,
+    ResidencyPlanError, SharedExchange, StateForm, StateHomes, StoredState, plan_residency,
 };
 pub use topology::{DeviceId, DeviceSpec, DomainKey, TopologyError, validate_distinct_devices};
 

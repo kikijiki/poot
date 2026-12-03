@@ -75,9 +75,9 @@ fn cgroup_headroom(root: &Path, membership: &str) -> Option<u64> {
     Some(headroom)
 }
 
-/// The memory topology a runtime reports for a device in `domain`: no share mechanism and no measured staging
-/// cost until POOT-1279 and POOT-1280, on a host of the memory this machine has. Every runtime builds its
-/// topology here, so the `Host` devices of one machine state one figure.
+/// The memory topology of a device in `domain` on a host of the memory this machine has, sharing nothing and
+/// with nothing measured. Every runtime builds its topology here, so the `Host` devices of one machine state
+/// one figure, and a runtime that shares memory or has measured its links states that over it.
 pub fn memory_topology(domain: MemoryDomain) -> MemoryTopology {
     let total = std::fs::read_to_string("/proc/meminfo")
         .map_or(Queried::Unknown, |meminfo| total_of(&meminfo));

@@ -19,6 +19,7 @@ test-support = ["dep:tracing-subscriber"]
 ash.workspace = true
 libc.workspace = true
 poot-target.workspace = true
+thiserror.workspace = true
 # `device_skip` only (`test-support`): the subscriber that writes a device row's log into its captured output.
 tracing-subscriber = { workspace = true, optional = true }
 

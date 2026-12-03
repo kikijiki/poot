@@ -1,3 +1,4 @@
+use super::external;
 use crate::timestamps::storage_entry;
 use crate::{
     CachedPipeline, DeviceHealth, DeviceLoss, DeviceTimingAccumulator, WgpuContext,
@@ -79,10 +80,17 @@ impl WgpuContext {
     }
 
     /// The memory topology of the adapter this context opened (POOT-1273): its domain, read from the adapter's
-    /// memory heaps and device type, on a host of this machine's memory; no share mechanism and an unmeasured
-    /// staging cost until POOT-1279 and POOT-1280.
+    /// memory heaps and device type, on a host of this machine's memory; an import of dma-bufs where the device
+    /// can take one and hand it to and from the other drivers of the memory; and the costs timed as it opened.
+    /// It exports nothing.
     pub fn memory_topology(&self) -> poot_target::MemoryTopology {
-        poot_runtime_common::host_memory::memory_topology(adapter_memory_domain(&self._adapter))
+        let mut topology = poot_runtime_common::host_memory::memory_topology(
+            adapter_memory_domain(&self._adapter),
+        );
+        if self.imports_dma_buf {
+            topology.share.import = &[poot_target::ShareMechanism::DmaBuf];
+        }
+        topology.calibrated(self.links)
     }
 
     /// The device-capability descriptor the planner reads (card 522): the buffer, LDS and grid limits, the
@@ -157,7 +165,7 @@ impl WgpuContext {
         // PASSTHROUGH_SHADERS is required for raw SPIR-V; the rest are enabled only if available.
         // SHADER_I16 and SHADER_INT64 are required too: the codegen's SPIR-V may declare the Int16 and
         // Int64 capabilities and `DeviceCaps` has no field to plan around their absence, so an adapter
-        // without them is refused at open (`DeviceInit`) instead of running modules that declare a
+        // without them is refused at open (`MissingFeatures`) instead of running modules that declare a
         // capability the device never enabled. `shaderInt16`/`shaderInt64` are reported by every
         // Vulkan driver this backend targets (RADV, NVIDIA, Intel, lavapipe), and `poot-vulkan-runtime`
         // enables both wherever they exist.
@@ -200,17 +208,18 @@ impl WgpuContext {
             } else {
                 wgpu::ExperimentalFeatures::default()
             };
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
+        let (device, queue) = external::open_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
                 label: Some("poot-wgpu-runtime"),
                 required_features: features,
                 required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
                 experimental_features,
                 trace: wgpu::Trace::Off,
-            })
-            .await
-            .map_err(WgpuError::DeviceInit)?;
+            },
+        )
+        .await?;
         // The granted device limit (source of truth for dispatch folding), not a hardcoded 65535.
         let max_workgroups = device.limits().max_compute_workgroups_per_dimension;
         // Card 453 D1: raw largest single buffer this device accepts (queried, not hardcoded).
@@ -304,6 +313,9 @@ impl WgpuContext {
                 driver_message,
             });
         });
+        let imports_dma_buf = external::imports_dma_buf(&device);
+        // Timed over the queue directly, so no counter of the context moves.
+        let links = external::calibrate(&device, &queue, imports_dma_buf)?;
         let mut context = WgpuContext {
             health,
             wait_timeout: options.wait_timeout,
@@ -335,6 +347,8 @@ impl WgpuContext {
             waits: Default::default(),
             dispatches: Default::default(),
             compute_passes: Default::default(),
+            ownership_acquires: Default::default(),
+            ownership_releases: Default::default(),
 
             buffer_allocs: Default::default(),
             bind_group_creates: Default::default(),
@@ -344,6 +358,10 @@ impl WgpuContext {
             memory: poot_runtime_common::MemoryCounters::new(),
             blocked: Cell::new(std::time::Duration::ZERO),
             pending_faults: RefCell::new(Vec::new()),
+            imports_dma_buf,
+            links,
+            ahead: RefCell::new(Vec::new()),
+            transferred: RefCell::new(Vec::new()),
         };
         context.memory_budget_bytes = context.vram_budget_bytes();
         Ok(context)

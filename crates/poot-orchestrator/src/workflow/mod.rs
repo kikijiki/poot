@@ -12,11 +12,14 @@ use crate::cli::CloudChoice;
 use crate::cli::{ExecArgs, ImageArgs, LogsArgs, RunArgs};
 use crate::clock::{
     Clock, LISTING_GRACE_SECS, SystemClock, created_within_listing_grace, iso_from_secs,
-    iso_in_minutes, new_exec_run_id, now_iso, now_secs,
+    new_exec_run_id, now_iso, now_secs,
 };
 use crate::cuda::CudaVersion;
 use crate::db::runs::OwnerLiveness;
-use crate::db::{Db, ExecOwner, ExecReapReport, PodOwnerPrefix, ReapProtection, Run, WarmExec};
+use crate::db::{
+    ClaimAdmission, ClaimRefused, Db, ExecOwner, ExecReapReport, ExpiredWarm, HaltKind,
+    IntentOutcome, PodClaim, PodOwnerPrefix, ReapProtection, Run, WarmExec,
+};
 use crate::gather;
 use crate::hardware;
 use crate::heal::{
@@ -30,8 +33,9 @@ use crate::image_resolve::{
 use crate::logging::{list_logs, log, logs_dir, read_log_tail, run_streaming, set_log_sink};
 use crate::manifest::{Model, parse_manifest_models, select_models};
 use crate::runpod::{
-    CatalogPrice, CloudType, CreateError, CreateSpec, GpuCatalog, Pod, PodNotFound, PodStatus,
-    RunPod, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL, Ticker,
+    CatalogPrice, CloudType, CreateError, CreateHold, CreateSpec, GpuCatalog, Pod, PodNotFound,
+    PodSsh, PodStatus, RunPod, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL,
+    Ticker, gpu_class, resolve_intents,
 };
 use crate::ssh::{self, Remote, SSH_UNREACHABLE};
 
@@ -43,6 +47,7 @@ mod provision;
 mod reconcile;
 mod run;
 mod setup;
+mod state_reset;
 mod sweep;
 
 use build::{build_poot_runner, patchelf_for_pod};
@@ -53,6 +58,7 @@ pub(crate) use provision::*;
 pub(crate) use reconcile::*;
 pub(crate) use run::*;
 pub(crate) use setup::*;
+pub(crate) use state_reset::cmd_state_reset;
 use sweep::{SSH_GRACE, Watch, gather, postprocess, stop_sweep_command, sweep};
 
 #[cfg(test)]

@@ -541,18 +541,20 @@ fn a_transfer_is_costed_between_the_devices_that_run_it() {
 }
 
 /// A staged transfer costs its planned bytes over every hop of its route: the sum of each hop's latency plus
-/// the transfer's bytes over its bandwidth. The compiled program's `Transfer` states the route and the cost of
-/// a copy; the plan's `Handoff` states neither (ADR-0118 decision 6).
+/// the transfer's bytes over its bandwidth, after the host's wait for the producer. The compiled program's
+/// `Transfer` states the route and the cost of a copy; the plan's `Handoff` states neither (ADR-0118 decision
+/// 6).
 /// Mutation: in `Transfer`'s construction, cost the logical bytes instead of `bytes`; the seconds go red.
 #[test]
 fn a_staged_transfer_costs_the_planned_bytes_over_every_hop() {
-    let staging = |latency, bandwidth| MemoryTopology {
+    let staging = |latency, bandwidth, wait| MemoryTopology {
         staging: link(latency, bandwidth),
+        completion_wait_ns: Queried::Known(wait),
         ..memory(MemoryDomain::Local, &[], &[])
     };
     let targets = set(&[
-        (plain(), staging(500, 1_000_000_000)),
-        (camping(), staging(700, 2_000_000_000)),
+        (plain(), staging(500, 1_000_000_000, 900)),
+        (camping(), staging(700, 2_000_000_000, 1_100_000)),
     ]);
     let plan = planned(&step_graph(DType::F32), &targets, 2, &options());
     let program = handoff(&plan, &targets, A, B).unwrap();
@@ -562,8 +564,8 @@ fn a_staged_transfer_costs_the_planned_bytes_over_every_hop() {
         let seconds = transfer
             .cost
             .seconds(transfer.bytes)
-            .expect("both hops measured");
-        let expected = (5e-7 + bytes / 1e9) + (7e-7 + bytes / 2e9);
+            .expect("both hops and the wait measured");
+        let expected = 9e-7 + (5e-7 + bytes / 1e9) + (7e-7 + bytes / 2e9);
         assert!(
             (seconds - expected).abs() < 1e-12,
             "{seconds} != {expected}"

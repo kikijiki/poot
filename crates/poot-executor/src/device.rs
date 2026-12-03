@@ -9,7 +9,6 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::coordinator::GroupSupport;
@@ -19,41 +18,48 @@ use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieInvocation, VpuInvocation};
 use poot_target::{BufferStorage, MemoryTopology, ShareMechanism};
 
-/// An allocation in host memory that the devices of one memory map. Dropping the last handle frees it.
-pub trait HostAllocation: Send + Sync + 'static {
-    /// The allocation's size in bytes.
-    fn bytes(&self) -> u64;
-    /// The allocating runtime's own type, which an importer that knows it downcasts to.
-    fn as_any(&self) -> &dyn Any;
-}
-
-/// An owned handle to a buffer one device allocated, which another device of the same memory imports
+/// A handle to an allocation one device exported, which another device of the same memory imports
 /// ([`Device::export`], [`Device::import`]). The handle keeps the allocation alive: the exporter's buffer,
 /// every importer's buffer and every recording that binds one of them hold it, and the allocation is freed
 /// when the last of them drops (ADR-0112 decision 8).
 pub enum SharedMemory {
-    /// A dma-buf file descriptor and the bytes of the buffer behind it.
-    // dead-pub: awaits POOT-1280: the XDNA device exports a buffer object as dma-buf
-    DmaBuf(OwnedFd, u64),
-    /// An allocation in host memory both devices map.
-    // dead-pub: awaits POOT-1279: the Intel NPU device exports its host allocation
-    HostAllocation(Arc<dyn HostAllocation>),
+    /// A dma-buf of the allocation.
+    DmaBuf(DmaBuf),
+    /// What a device that only records ([`MemoryBound::RecordsOnly`]) exports: an allocation of `bytes` it
+    /// records and holds no memory for. Only such a device imports it.
+    Recorded {
+        /// The mechanism it stands for.
+        mechanism: ShareMechanism,
+        /// The size of the exported buffer.
+        bytes: u64,
+    },
+}
+
+/// A dma-buf of one allocation, with the exporter's hold on it.
+pub struct DmaBuf {
+    /// A descriptor of the allocation's dma-buf. Its pages live while any descriptor or import of it does.
+    pub fd: OwnedFd,
+    /// The size of the exported buffer.
+    pub bytes: u64,
+    /// The exporter's hold on its allocation, which every importer keeps with its buffer: the exporter's
+    /// allocation stays allocated, and counted by the exporter, while any buffer or recording over it does.
+    pub exporter: Rc<dyn Any>,
 }
 
 impl SharedMemory {
     /// The mechanism the handle is shared through.
     pub fn mechanism(&self) -> ShareMechanism {
         match self {
-            SharedMemory::DmaBuf(..) => ShareMechanism::DmaBuf,
-            SharedMemory::HostAllocation(_) => ShareMechanism::HostAllocation,
+            SharedMemory::DmaBuf(_) => ShareMechanism::DmaBuf,
+            SharedMemory::Recorded { mechanism, .. } => *mechanism,
         }
     }
 
     /// The size in bytes of the shared buffer.
     pub fn bytes(&self) -> u64 {
         match self {
-            SharedMemory::DmaBuf(_, bytes) => *bytes,
-            SharedMemory::HostAllocation(allocation) => allocation.bytes(),
+            SharedMemory::DmaBuf(dma_buf) => dma_buf.bytes,
+            SharedMemory::Recorded { bytes, .. } => *bytes,
         }
     }
 }
@@ -74,9 +80,11 @@ pub enum ShareError {
     /// [`Device::memory_topology`] declares none such.
     #[error("the device does not share memory through {0:?}")]
     Unsupported(ShareMechanism),
+    /// The handle is a recording-only device's, which holds no memory to import.
+    #[error("the handle was exported by a device that only records and holds no memory")]
+    NoMemory,
     /// The device's runtime failed to export or import: its own typed error.
     #[error(transparent)]
-    // dead-pub: awaits POOT-1279: the first device that shares memory reports its runtime's failure
     Device(Box<dyn std::error::Error + Send + Sync>),
 }
 
@@ -430,7 +438,8 @@ pub trait Device {
     /// recording that binds it keeps that handle (ADR-0112 decision 8). It allocates nothing, so it adds
     /// nothing to [`Self::memory`]: the exporter counts the allocation once. A mechanism
     /// [`Self::memory_topology`] does not declare in `share.import` is [`ShareError::Unsupported`], which
-    /// is all the default answers.
+    /// is all the default answers; a handle with no memory behind it ([`SharedMemory::Recorded`]) is
+    /// [`ShareError::NoMemory`] to a device that executes.
     fn import(
         &mut self,
         memory: &SharedMemory,
@@ -452,8 +461,9 @@ pub trait Device {
 
     /// Record, into the open recording before its first access to the shared buffer `buffer`, what makes
     /// the writes other devices of the memory published visible to this one. The engine records it at the
-    /// start of every recording that binds a shared buffer. The default records nothing, as for
-    /// [`Self::publish`].
+    /// start of every recording that binds a shared buffer, and the recording keeps the buffer's handle. A
+    /// device whose runtime hands the buffer back to the other devices does so as that recording ends,
+    /// whether it wrote the buffer or not. The default records nothing, as for [`Self::publish`].
     fn acquire(&mut self, buffer: &Self::Buffer) -> Result<(), Self::Error> {
         let _ = buffer;
         Ok(())

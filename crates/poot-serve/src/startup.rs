@@ -367,7 +367,8 @@ fn spawn_engine(
         .context("start the engine")
 }
 
-/// How a width split homes the carried state, and what a handoff each way carries and costs.
+/// How a width split homes the carried state, what a handoff each way carries and costs, and what an exchange
+/// through a shared home costs.
 pub(crate) fn log_residency(report: &ResidencyReport) {
     for state in &report.states {
         tracing::info!(
@@ -385,6 +386,14 @@ pub(crate) fn log_residency(report: &ResidencyReport) {
             bytes_per_run = handoff.bytes_per_run,
             seconds_per_run = ?handoff.seconds_per_run,
             "width split handoff"
+        );
+    }
+    for exchange in &report.shared {
+        tracing::info!(
+            from = ?exchange.from,
+            to = ?exchange.to,
+            seconds_per_exchange = ?exchange.seconds_per_exchange,
+            "width split shared exchange"
         );
     }
 }

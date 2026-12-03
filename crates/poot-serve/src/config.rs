@@ -154,8 +154,10 @@ pub(crate) struct ServeConfig {
     pub(crate) wide_step_widths: Option<StepWidths>,
     /// With `--wide-device vpu`: the directory the Intel NPU keeps its compiled graphs in, so a later start
     /// loads them instead of compiling again. An entry is loaded only for the same graph, options, device,
-    /// driver and compiler. A directory that takes no new file fails startup. The directory holds code the
-    /// device runs: give it to no one else to write.
+    /// driver and compiler. The directory holds code the device runs, so it must be the user's alone: it is
+    /// created with mode 0700 if absent, and a symlink, another user's directory, one that gives anyone else
+    /// any permission or one that takes no new file fails startup. An entry is removed 30 days after its last
+    /// recorded use, so a start after a longer pause compiles again.
     #[arg(long, value_name = "DIR", requires = "wide_device")]
     pub(crate) wide_blob_cache: Option<PathBuf>,
     /// Rows the engine is fitted for: concurrent sequences of a generative model (default 4), texts per

@@ -16,6 +16,8 @@ publish = false
 test-support = []
 
 [dependencies]
+# Raw Vulkan for the dma-buf imports and ownership transfers wgpu has no API for (POOT-1279).
+ash.workspace = true
 # `CompiledKernel`, the one handle a dispatch takes, and the compiler its tests build fixture kernels with.
 poot-codegen.workspace = true
 poot-runtime-common.workspace = true

@@ -13,12 +13,14 @@
 //!   [`L0Graph::native_binary`] returns the compiled blob and [`L0Context::load_native_graph`] loads one
 //!   without compiling again (`unsafe`: the driver does not validate a blob). [`L0Graph::arguments`] is what
 //!   the compiler produced, for a caller to check.
-//! - [`L0Context::alloc_host`] allocates host memory the NPU addresses ([`L0HostBuffer`]);
+//! - [`L0Context::alloc_host`] allocates host memory the NPU addresses ([`L0HostBuffer`]), which another
+//!   driver imports through the dma-buf [`L0HostBuffer::export_dma_buf`] hands out;
 //!   [`L0Context::memory`] is the driver's total for the memory it comes from and what the context holds of it.
 //! - [`L0Context::begin_recording`] opens a command list of graph executions and copies; the closed
 //!   [`L0Recording`] replays through [`L0Context::execute`] with a timeout.
-//! - [`L0Context::compiler_device`] and [`L0Context::user_mode_libraries`] say which device the compiler builds
-//!   for and which driver and compiler files build, for a caller that keeps blobs.
+//! - [`L0Context::compiler_device`], [`L0Context::user_mode_libraries`] and
+//!   [`L0Context::libraries_that_compiled`] say which device the compiler builds for, which driver and compiler
+//!   files build, and whether a compile was built with them, for a caller that keeps blobs.
 //!
 //! On NixOS the loader finds the drivers, IGC and the NPU compiler only through `LD_LIBRARY_PATH`;
 //! `nix develop .#npu-intel` puts them there.

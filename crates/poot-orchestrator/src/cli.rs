@@ -141,8 +141,9 @@ pub(crate) enum Command {
     Run(RunArgs),
     /// Terminate orphaned pods (our name prefix) not tied to an in-progress run. Safe to run anytime.
     Reap(ReapArgs),
-    /// Record pods RunPod no longer lists as terminated, and finalize expired warm runs whose pod is gone. State
-    /// DB only: nothing is deleted at RunPod. A failed list changes nothing.
+    /// The periodic pass, safe for a timer: delete the kept-warm pods whose window has ended (only pods the spend
+    /// ledger shows this database created; a delete that fails latches a `teardown` halt, which refuses creates),
+    /// then record pods RunPod no longer lists as terminated. It deletes no other pod. A failed list records nothing.
     Reconcile,
     /// Show recent runs and their phase (first reconciling the DB with RunPod when an API key is set).
     Status,
@@ -156,15 +157,36 @@ pub(crate) enum Command {
     /// not the bench sweep.
     Exec(ExecArgs),
     /// Latch a halt in the state database: every create is refused until `--clear`. Works with no scheduler and no
-    /// network (`--now` also deletes the pods, which needs `RUNPOD_API_KEY`).
+    /// network (`--now` also deletes the pods, which needs `RUNPOD_API_KEY`). `--list` prints every halt.
     Halt(HaltArgs),
+    /// Operations on the state database itself.
+    State(StateArgs),
+}
+
+#[derive(Args)]
+pub(crate) struct StateArgs {
+    #[command(subcommand)]
+    pub(crate) command: StateCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum StateCommand {
+    /// Switch an older state database to this build's schema, the only way to change schema. No run history is
+    /// carried over; the owner prefix, any latched halt and the create numbering are. Refused while Runpod
+    /// lists an owned pod, a create intent is open or a run's process is alive (needs `RUNPOD_API_KEY`). A
+    /// create of schema 4 that got no answer is resolved here, by two lists a minute apart that do not show it.
+    /// The old file is backed up beside it. Start no other orchestrator process, of any build, while it runs. For the machine's default database it also stops the dashboard
+    /// units, installs this binary as the dashboard's copy and starts them again.
+    Reset,
 }
 
 /// What a plan may spend. Mandatory: there is no default budget.
 #[derive(Args, Debug, Clone, Copy)]
 pub(crate) struct SpendArgs {
-    /// the most this run may spend in total (USD), counting every pod it creates at its price over the pod's
-    /// maximum age. It never renews: the next run needs its own budget.
+    /// the most this run may spend on the pods it creates (USD), counting each at its price over the pod's maximum
+    /// age. Taking over a pod another run left, for longer than that pod may live, is checked against it once, at
+    /// the takeover, and not counted after: the run can spend that pod's cost beyond this figure. It never renews:
+    /// the next run needs its own budget.
     #[arg(long, value_name = "USD", value_parser = parse_usd)]
     pub(crate) budget_usd: f64,
     /// latch a halt (no more creates) when the account's spend rate, which includes storage and pods made
@@ -229,9 +251,11 @@ enum UsdError {
 
 /// `halt`: stop spending, durably.
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("mode").required(true).args(["drain", "now", "clear"])))]
+#[command(group(clap::ArgGroup::new("mode").required(true).args(["drain", "now", "clear", "list"])))]
 pub(crate) struct HaltArgs {
-    /// stop every create; pods that are running finish their work and tear down as usual.
+    /// stop every create, and every claim that would move a pod's limit later (an adoption or reuse of a pod, or the
+    /// resume of a dead run, that needs it longer than it may live); pods that are running finish their work and
+    /// tear down as usual.
     #[arg(long)]
     pub(crate) drain: bool,
     /// stop every create and delete every pod this state database owns, now (gathering is not waited for).
@@ -240,6 +264,9 @@ pub(crate) struct HaltArgs {
     /// lift the latch. Only a human does this, once the cause is understood.
     #[arg(long)]
     pub(crate) clear: bool,
+    /// print every halt ever latched: when, why, and when it was cleared.
+    #[arg(long)]
+    pub(crate) list: bool,
 }
 
 #[derive(Args)]
@@ -254,7 +281,9 @@ pub(crate) struct ExecArgs {
     #[arg(long, default_value = "2h", value_parser = parse_max_cmd)]
     pub(crate) max_cmd: Duration,
     /// minutes after which the pod removes itself, whether or not this machine is still running.
-    /// Default: `--max-cmd` plus `--keep-warm` plus a 30 minute margin for upload and setup.
+    /// Default: `--max-cmd` plus `--keep-warm` plus a 30 minute margin for upload and setup; never later than the
+    /// pod's limit. With `--keep-warm` the removal is moved earlier when the command ends, to 5 minutes after the
+    /// window.
     #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) pod_ttl: Option<u64>,
     /// a local binary to scp to /root/ before running (patchelf'd to the stock glibc loader).
@@ -272,8 +301,8 @@ pub(crate) struct ExecArgs {
         default_value = "NVIDIA L40S,NVIDIA A100 80GB PCIe,NVIDIA RTX A5000,NVIDIA GeForce RTX 4090"
     )]
     pub(crate) gpu_types: String,
-    /// GPUs per pod, for multi-GPU work (e.g. tensor-parallel: `--gpu-count 2`).
-    #[arg(long, default_value_t = 1)]
+    /// GPUs per pod, at least 1, for multi-GPU work (e.g. tensor-parallel: `--gpu-count 2`).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     pub(crate) gpu_count: u32,
     /// RunPod data-center ids to pin the pod to (`dataCenterIds`), e.g. EU-RO-1. Repeatable or
     /// comma-separated. Empty: no pin (RunPod picks any data center with stock).
@@ -327,7 +356,9 @@ pub(crate) struct ExecArgs {
     #[arg(long)]
     pub(crate) keep: bool,
     /// keep the pod warm for this many minutes so the next `exec` with the same image adopts it (skipping
-    /// provision and the image pull). Reaped once the window passes. Supersedes `--keep`. At most 240.
+    /// provision and the image pull). Once the window ends, `reconcile` (a timer's pass), `reap` or the next
+    /// `exec` delete it, and the pod removes itself 5 minutes after the window even with this machine off; never
+    /// later than `--pod-ttl` allows, which then cuts the window short. Supersedes `--keep`. At most 240.
     #[arg(
         long,
         value_name = "MINUTES",
@@ -424,8 +455,12 @@ pub(crate) struct RunArgs {
     /// as it takes; a run only ends when it is done, cancelled, or hits an error waiting cannot fix).
     #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) give_up_after_min: Option<u64>,
-    /// run on this existing pod (one of this state database's, alive, not driven by a live run) instead of
-    /// provisioning: the upload and setup still run, models already on its disk are not fetched again.
+    /// run on this existing pod (one of this state database's, alive, not driven by a live run, inside the time it
+    /// may live, and if kept warm still inside its window) instead of provisioning: the upload and setup still run,
+    /// models already on its disk are not fetched again. The run then holds the pod for its own maximum pod age; if
+    /// that is longer than the pod had, it needs no latched halt, a budget that covers it (checked once) and the
+    /// balance reserve. The command takes this pod or fails, also when it resumes a dead run of the same request;
+    /// an unfinished run of a gone process that held the pod is aborted.
     #[arg(long, value_name = "POD_ID")]
     pub(crate) reuse_pod: Option<String>,
     /// add repeats to the result sets of an earlier run, named by its set id (`run-<epoch>-<pid>`, the prefix of
@@ -446,7 +481,9 @@ pub(crate) struct RunArgs {
     pub(crate) provision_timeout_s: u64,
     #[arg(long, default_value_t = 300)]
     pub(crate) ssh_timeout_s: u64,
-    /// seconds to wait for one repeat of a model's sweep; the wait for the model is this times `--repeats`.
+    /// seconds to wait for one repeat of a model's sweep; the wait for the model is this times `--repeats`. It sizes
+    /// how long the run holds its pod: a resume that needs a dead run's pod longer than that pod may live is
+    /// admitted like any claim of a pod, or refused.
     #[arg(long, default_value_t = 4 * 3600)]
     pub(crate) sweep_timeout_s: u64,
     /// runs of the whole matrix per model, one results directory each. 1 records a snapshot; a
@@ -545,7 +582,7 @@ mod tests {
     fn halt_takes_one_mode() {
         assert!(Cli::try_parse_from(["poot-orchestrator", "halt"]).is_err());
         assert!(Cli::try_parse_from(["poot-orchestrator", "halt", "--drain", "--now"]).is_err());
-        for mode in ["--drain", "--now", "--clear"] {
+        for mode in ["--drain", "--now", "--clear", "--list"] {
             assert!(Cli::try_parse_from(["poot-orchestrator", "halt", mode]).is_ok());
         }
     }
@@ -626,6 +663,29 @@ mod tests {
             err.to_string().contains("data-center id"),
             "parse error should carry the typed message: {err}"
         );
+    }
+
+    /// A pod has at least one GPU: `--gpu-count 0` is refused at parse time, so nothing is built or rented for it.
+    /// Mutation: take the range off the value parser.
+    #[test]
+    fn exec_refuses_a_gpu_count_of_zero() {
+        let parse = |count: &str| {
+            Cli::try_parse_from([
+                "poot-orchestrator",
+                "exec",
+                "--budget-usd",
+                "5",
+                "--cmd",
+                "true",
+                "--gpu-count",
+                count,
+            ])
+        };
+        let Err(err) = parse("0") else {
+            panic!("--gpu-count 0 must be refused");
+        };
+        assert!(err.to_string().contains("--gpu-count"), "{err}");
+        assert!(parse("1").is_ok());
     }
 
     /// SC-003: `--keep-warm` above the cap is refused at parse time; the cap itself is accepted.

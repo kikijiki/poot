@@ -313,7 +313,21 @@ impl Homes {
             })
             .collect();
         handoffs.sort_by_key(|handoff| handoff.from);
-        ResidencyReport { states, handoffs }
+        let shared = self
+            .plan
+            .exchanges()
+            .iter()
+            .map(|exchange| SharedReport {
+                from: exchange.writer,
+                to: exchange.reader,
+                seconds_per_exchange: exchange.cost.seconds().ok(),
+            })
+            .collect();
+        ResidencyReport {
+            states,
+            handoffs,
+            shared,
+        }
     }
 }
 
@@ -343,15 +357,29 @@ pub struct HandoffReport {
     pub seconds_per_run: Option<f64>,
 }
 
-/// How the driver homes the carried state of a width split, and what bringing a row to the other device costs.
-/// The handoff figures are the compiled programs' own: the [`StagedProgram::transfers`] each states its route
-/// and cost between the two devices that run it.
+/// What reading the other device's writes to a shared home costs: no byte moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharedReport {
+    /// The device that writes.
+    pub from: DeviceId,
+    /// The device that reads.
+    pub to: DeviceId,
+    /// Seconds one exchange takes: both devices' visibility and the host's wait for the writer; `None` where
+    /// one of them is not measured.
+    pub seconds_per_exchange: Option<f64>,
+}
+
+/// How the driver homes the carried state of a width split, and what bringing what one device wrote to the
+/// other costs. The handoff figures are the compiled programs' own: the [`StagedProgram::transfers`] each states
+/// its route and cost between the two devices that run it. The shared figures are the plan's of the homes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResidencyReport {
     /// Every carried state.
     pub states: Vec<StateReport>,
     /// One entry per direction a handoff runs in; none when every home is shared.
     pub handoffs: Vec<HandoffReport>,
+    /// One entry per direction between two devices of a shared home; none when no home is shared.
+    pub shared: Vec<SharedReport>,
 }
 
 impl<S: super::State> Driver<S> {

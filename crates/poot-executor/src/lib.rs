@@ -42,7 +42,7 @@ pub use coordinator::{
 };
 pub use device::{
     Arg, Collectives, CompiledRegion, CopyKernel, CopyKernelSink, CopyMechanism, Device,
-    DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, HostAllocation, LaunchKind,
+    DeviceDispatch, DeviceTime, DispatchDeviceTime, DmaBuf, FlushPolicy, LaunchKind,
     MeasuredDeviceTime, MemoryBound, NativeCounters, Peering, RegionLoadError, RegionLoader,
     ShareError, SharedMemory, SupportBound, WeightUpload, write_slice,
 };

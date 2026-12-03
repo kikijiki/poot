@@ -2,7 +2,10 @@ use crate::WgpuError;
 use poot_codegen::CompiledKernel;
 use poot_target::{BufferStorage, ElementKind, LogicalDType, StorageLayout};
 
+use std::rc::Rc;
 use std::sync::Arc;
+
+use crate::context::external::Imported;
 
 pub(crate) fn workgroup_count(threads: u32, wg: u32) -> u32 {
     threads.div_ceil(wg.max(1))
@@ -90,14 +93,24 @@ pub struct WgpuBuffer {
     /// Element kind, logical dtype and layout, set at allocation (card 527, R471-009/R484-001): before
     /// this field, a wgpu buffer carried no element kind at all (unlike ROCm/PTX's `BufferElement`).
     pub(crate) storage: BufferStorage,
-    /// This allocation's role-tagged live-bytes guard (Card 547a: the one memory service). Shared via
-    /// `Arc` so every clone aliases the same guard, exactly as every clone aliases the same
-    /// `wgpu::Buffer`: the role's live bytes decrement once, when the last clone drops. Never read:
-    /// its only purpose is the decrement its `Drop` runs.
-    pub(crate) _guard: Arc<poot_runtime_common::AllocGuard>,
+    /// The other driver's allocation this buffer is over, where it is imported (POOT-1279), with the
+    /// exporter's hold on it: kept by every clone, so by every recording that holds one.
+    pub(crate) imported: Option<Rc<Imported>>,
+    /// This allocation's role-tagged live-bytes guard (Card 547a: the one memory service); `None` for an
+    /// imported buffer, which allocates nothing (its exporter counts it). Shared via `Arc` so every clone
+    /// aliases the same guard, exactly as every clone aliases the same `wgpu::Buffer`: the role's live bytes
+    /// decrement once, when the last clone drops. Never read: its only purpose is the decrement its `Drop`
+    /// runs.
+    pub(crate) _guard: Option<Arc<poot_runtime_common::AllocGuard>>,
 }
 
 impl WgpuBuffer {
+    /// Whether this buffer is over another driver's allocation ([`crate::WgpuContext::import_dma_buf`]),
+    /// whose bytes it reads and writes only between ownership transfers.
+    pub fn is_imported(&self) -> bool {
+        self.imported.is_some()
+    }
+
     /// This buffer's identity tag (see the `id` field doc). Clones of one `WgpuBuffer` (sharing the
     /// `wgpu::Buffer`) compare equal; independently allocated buffers of identical size never do.
     pub fn id(&self) -> u64 {
@@ -148,7 +161,8 @@ impl WgpuBuffer {
             elem_count: self.storage.view_elems(self.elem_count, storage)?,
             id: self.id,
             storage,
-            _guard: Arc::clone(&self._guard),
+            imported: self.imported.clone(),
+            _guard: self._guard.clone(),
         })
     }
 }

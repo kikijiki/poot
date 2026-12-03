@@ -1071,6 +1071,29 @@ mod device_timing_tests {
         );
     }
 
+    /// The link calibration a context times as it opens has its own time limit: a context whose configured wait
+    /// bound no wait could meet still opens, with its links timed.
+    ///
+    /// Mutation: wait in `external::calibrate` under the context's `wait_timeout`; the open fails with
+    /// `WgpuError::Calibration`.
+    #[test]
+    fn a_context_opens_and_times_its_links_whatever_its_wait_bound() {
+        if open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()).is_none() {
+            return;
+        }
+        let context = WgpuContext::new_with_options(crate::WgpuContextOptions {
+            wait_timeout: std::time::Duration::ZERO,
+            ..crate::WgpuContextOptions::default()
+        })
+        .expect("the open is not bound by the wait bound");
+        let topology = context.memory_topology();
+        assert!(topology.staging.known().is_some(), "{topology:?}");
+        assert!(
+            topology.completion_wait_ns.known().is_some(),
+            "{topology:?}"
+        );
+    }
+
     /// Card 552: the one `submit_encoded` path - a counters-only context and a detailed-
     /// timing context running the identical batch produce bit-identical output and the same
     /// `submits()` delta (one `queue.submit` per `submit_cached` call either way); only the compute-

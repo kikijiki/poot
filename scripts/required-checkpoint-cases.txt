@@ -69,4 +69,4 @@ real-dims-long	poot-eval	tests::selected_attention::the_definition_attends_over_
 real-dims-long	poot-models	architectures::qwen38::qsa::tests::the_32k_selection_matches_a_full_repool_real_dims
 regen-kernel-assets	pootc::import_run	regen_kernel_assets
 vpu-ttft	poot-npu-rows::vpu_split	the_splits_first_and_second_starts_are_timed_at_1088_positions
-vpu-ttft	poot-npu-rows::vpu_split	the_splits_time_to_first_token_and_handoff_are_recorded_beside_the_all_igpu_runs
+vpu-ttft	poot-npu-rows::vpu_split	the_splits_time_to_first_token_is_recorded_beside_the_all_igpu_runs

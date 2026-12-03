@@ -42,8 +42,8 @@ use db::Db;
 use logging::{log, state_dir};
 use runpod::RunPod;
 use workflow::{
-    cmd_exec, cmd_image, cmd_logs, cmd_run, cmd_status, reap, reconcile, reconcile_for_status,
-    runpod_api_key,
+    cmd_exec, cmd_image, cmd_logs, cmd_reconcile, cmd_run, cmd_state_reset, cmd_status, halt_now,
+    reap, reconcile_for_status, runpod_api_key,
 };
 
 pub use db::PodOwnerPrefix;
@@ -59,18 +59,15 @@ fn run(cli: Cli) -> Result<()> {
     let state_db = cli
         .state_db
         .unwrap_or_else(|| state_dir().join("state.db").to_string_lossy().into_owned());
+    // `state reset` is run on a database of another schema, which nothing else opens.
+    if let Command::State(a) = &cli.command {
+        return match a.command {
+            cli::StateCommand::Reset => cmd_state_reset(&state_db),
+        };
+    }
     let db = Db::open(&state_db)?;
     match cli.command {
-        Command::Reconcile => {
-            let rp = RunPod::new(runpod_api_key()?)?;
-            let report = reconcile(&db, &rp)?;
-            log(format!(
-                "reconciled: {} pod(s) recorded gone, {} expired warm run(s) aborted",
-                report.pods_gone.len(),
-                report.warm_runs_aborted.len()
-            ));
-            Ok(())
-        }
+        Command::Reconcile => cmd_reconcile(&db, runpod_api_key().and_then(RunPod::new)),
         Command::Status => {
             workflow::gc_zombies(&db);
             reconcile_for_status(&db);
@@ -91,6 +88,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Logs(a) => cmd_logs(&a),
         Command::Exec(a) => cmd_exec(&db, &state_db, a),
         Command::Halt(a) => halt(&db, &a),
+        Command::State(_) => unreachable!("`state` is dispatched before the database is opened"),
     }
 }
 
@@ -98,8 +96,28 @@ fn run(cli: Cli) -> Result<()> {
 /// needs the API key; the latch itself needs nothing but the state database.
 fn halt(db: &Db, args: &cli::HaltArgs) -> Result<()> {
     use db::HaltKind;
+    if args.list {
+        let history = db.halt_history()?;
+        if history.is_empty() {
+            log("no halt was ever latched");
+        }
+        for record in history {
+            let state = record.cleared_at.map_or_else(
+                || "LATCHED".to_string(),
+                |at| format!("cleared {}", clock::iso_from_secs(at)),
+            );
+            println!(
+                "{}  {:8}  set {}  {state}  {}",
+                record.id,
+                record.halt.kind.as_str(),
+                clock::iso_from_secs(record.halt.at),
+                record.halt.reason
+            );
+        }
+        return Ok(());
+    }
     if args.clear {
-        let was_latched = db.clear_halt()?;
+        let was_latched = db.clear_halt(clock::now_secs())?;
         log(if was_latched {
             "halt cleared: creates are allowed again"
         } else {
@@ -118,7 +136,7 @@ fn halt(db: &Db, args: &cli::HaltArgs) -> Result<()> {
     ));
     if args.now {
         let rp = RunPod::new(runpod_api_key()?)?;
-        let n = reap(db, &rp, true)?;
+        let n = halt_now(db, &rp, &clock::SystemClock::start())?;
         log(format!("deleted {n} pod(s)"));
     }
     Ok(())
@@ -162,6 +180,10 @@ mod tests {
         assert_eq!(db.spend_halt().unwrap().unwrap().at, latched.at);
         halt(&db, &args("--clear")).unwrap();
         assert!(db.spend_halt().unwrap().is_none());
+        halt(&db, &args("--list")).unwrap();
+        let history = db.halt_history().unwrap();
+        assert_eq!(history.len(), 1, "listing keeps the cleared halt");
+        assert!(history[0].cleared_at.is_some());
     }
 
     /// SC-001: the `verify-batch` subcommand no longer exists, so the parser refuses it as an unknown
@@ -342,7 +364,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
         let spec = CreateSpec {
             owner: &owner,
             run_id: "exec-test",
-            attempt: 1,
+            class: "NVIDIA RTX A5000",
             image: "ghcr.io/kikijiki/poot-bench:latest",
             gpu_type_id: "NVIDIA RTX A5000",
             cloud_type: CloudType::Secure,
@@ -353,7 +375,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
             network_volume_id: None,
             data_center_ids: &[],
         };
-        let body = create_pod_body(&spec);
+        let body = create_pod_body(&spec, "n");
         let env_val = &body["env"];
         assert!(
             env_val.is_object(),
@@ -478,9 +500,9 @@ frameworks.transformers = { support = true, precision = "bf16" }
     fn reap_targets_kills_prefixed_orphans_only() {
         let prefix = Db::open(":memory:").unwrap().pod_owner_prefix().unwrap();
         let pods = vec![
-            pod("a", &prefix.pod_name("run1", 1), None, None), // orphan (prefixed, not live)
-            pod("b", &prefix.pod_name("run2", 1), None, None), // live
-            pod("c", "someones-other-pod", None, None),        // not ours - never touch
+            pod("a", &prefix.intent_name(1), None, None), // orphan (prefixed, not live)
+            pod("b", &prefix.intent_name(2), None, None), // live
+            pod("c", "someones-other-pod", None, None),   // not ours - never touch
         ];
         let protection = ReapProtection {
             pod_ids: vec!["b".to_string()],
@@ -496,34 +518,64 @@ frameworks.transformers = { support = true, precision = "bf16" }
         assert_eq!(forced, vec!["a".to_string(), "b".to_string()]);
     }
 
+    /// A cloud-visible pod is protected at every moment from its create on: by its open intent while the
+    /// create has no answer, and by its run once the answer closes the intent (one transaction). Mutations: drop `open_intent_names` from `reap_targets`, or the run attach from
+    /// `intent_created`, and a live run's pod is reaped.
     #[test]
-    fn reap_protects_cloud_visible_pod_before_on_create_records_id() {
+    fn reap_protects_a_cloud_visible_pod_before_and_after_its_create_answers() {
+        let db = Db::open(":memory:").unwrap();
         let run_id = "exec-1788530213-892720615-3077622-0";
-        let prefix = Db::open(":memory:").unwrap().pod_owner_prefix().unwrap();
+        let exec = provisioning_exec(run_id);
+        db.create_run_with_owner(&exec, Some(&ExecOwner::current().unwrap()))
+            .unwrap();
+        let intent = exec_intent(&db, run_id);
+        let prefix = db.pod_owner_prefix().unwrap();
         let pods = vec![pod(
             "4dmn0aykzpftwj",
-            &prefix.pod_name(run_id, 1),
+            &prefix.intent_name(intent),
             None,
             None,
         )];
-        let protection = ReapProtection {
-            run_ids: vec![run_id.to_string()],
-            ..ReapProtection::default()
-        };
-        assert!(
-            reap_targets(&pods, &prefix, &protection, false).is_empty(),
-            "the run-specific name protects a cloud-visible pod before its id callback"
-        );
+        let targets = |db: &Db| reap_targets(&pods, &prefix, &db.reap_protection().unwrap(), false);
+        assert!(targets(&db).is_empty(), "the open intent names the pod");
 
-        let old_binary_pod = vec![pod("old-pod", &prefix.pod_name("exec", 1), None, None)];
-        let old_binary_protection = ReapProtection {
-            has_unrecorded: true,
-            ..protection
-        };
+        db.intent_created(intent, "4dmn0aykzpftwj", 0.22, 100)
+            .unwrap();
+        assert!(db.open_intents().unwrap().is_empty());
         assert!(
-            reap_targets(&old_binary_pod, &prefix, &old_binary_protection, false).is_empty(),
-            "an unrecorded live claim conservatively protects a generic old-binary pod"
+            targets(&db).is_empty(),
+            "the closed intent made the pod its run's"
         );
+    }
+
+    fn provisioning_exec(run_id: &str) -> Run {
+        Run {
+            id: run_id.into(),
+            kind: "exec".into(),
+            git_ref: "abc".into(),
+            scenario: "provisioning regression".into(),
+            repeats: 1,
+            models: vec![],
+            gpu_types: "NVIDIA L40S".into(),
+            image: "img".into(),
+            status: "new".into(),
+            pod_id: None,
+        }
+    }
+
+    fn exec_intent(db: &Db, run_id: &str) -> i64 {
+        db.insert_intent(
+            &db::NewIntent {
+                plan_id: run_id,
+                class: "NVIDIA L40S",
+                gpu: "NVIDIA L40S",
+                cloud: "SECURE",
+                rate: 0.22,
+                liability: 0.66,
+            },
+            90,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -545,26 +597,21 @@ frameworks.transformers = { support = true, precision = "bf16" }
         db.create_run_with_owner(&exec, Some(&ExecOwner::current().unwrap()))
             .unwrap();
 
-        // Stale pre-list snapshot (the old ID-only implementation): the live row exists but the create
-        // callback has not stored its pod id yet.
+        // Stale pre-list snapshot (the old ID-only implementation): the live row exists but the run does not
+        // record its pod yet.
         let stale = ReapProtection {
             pod_ids: db.live_pod_ids().unwrap(),
             ..ReapProtection::default()
         };
         let prefix = db.pod_owner_prefix().unwrap();
-        let cloud = vec![pod(
-            "4dmn0aykzpftwj",
-            &prefix.pod_name("exec", 1),
-            None,
-            None,
-        )];
+        let cloud = vec![pod("4dmn0aykzpftwj", &prefix.intent_name(1), None, None)];
         assert_eq!(
             reap_targets(&cloud, &prefix, &stale, false),
             vec!["4dmn0aykzpftwj".to_string()],
             "the old ID-only snapshot deterministically reproduces the wrongful target"
         );
 
-        // The callback commits after the cloud snapshot; current reap reads protection afterwards.
+        // The run records its pod after the cloud snapshot; current reap reads protection afterwards.
         db.set_pod(run_id, "4dmn0aykzpftwj", None, None).unwrap();
         let current = db.reap_protection().unwrap();
         assert!(reap_targets(&cloud, &prefix, &current, false).is_empty());
@@ -590,8 +637,8 @@ frameworks.transformers = { support = true, precision = "bf16" }
             Resume::Reattach("h".into(), 22)
         );
         assert_eq!(resume_decision(&r, PodState::Gone), Resume::AbortStale);
-        // Booting or unknowable is not gone.
-        assert_eq!(resume_decision(&r, PodState::Booting), Resume::Leave);
+        // Booting or unknowable is not gone: a booting pod is waited for.
+        assert_eq!(resume_decision(&r, PodState::Booting), Resume::AwaitBoot);
         assert_eq!(resume_decision(&r, PodState::Unknown), Resume::Leave);
         r.pod_id = None;
         assert_eq!(resume_decision(&r, PodState::Gone), Resume::Reprovision);
@@ -608,6 +655,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
         db.resumable_runs(&asker, |_| db::runs::OwnerLiveness::Dead)
             .unwrap()
             .into_iter()
+            .map(|(run, _)| run)
             .next()
     }
 
@@ -780,7 +828,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
     }
 
     #[test]
-    fn keep_warm_exec_pod_is_adoptable_then_reaped_when_expired() {
+    fn an_expired_warm_exec_row_stays_until_its_pod_is_deleted() {
         let tmp = std::env::temp_dir().join(format!("pbo-warm-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         let db = Db::open(tmp.to_str().unwrap()).unwrap();
@@ -825,16 +873,22 @@ frameworks.transformers = { support = true, precision = "bf16" }
         // A different image must not adopt this warm pod.
         assert!(db.find_warm_execs("other-img").unwrap().is_empty());
 
-        // Expired warm: abort_stale_execs finalizes it, freeing its pod for reaping.
+        // Expired warm: no longer adoptable, but a dead owner does not finalize it. Only the delete of its pod
+        // closes the row, so a refused delete is tried again.
         db.set_warm("exec-warm", &iso_in_minutes(0)).unwrap(); // warm_until == ~now, not strictly > now
         assert_eq!(
             db.abort_stale_execs_with(false, |_| db::runs::OwnerLiveness::Dead)
                 .unwrap()
                 .aborted,
-            1,
-            "expired warm row is stale"
+            0,
+            "an expired warm row is not a stale exec"
         );
-        assert!(db.live_pod_ids().unwrap().is_empty());
+        assert_eq!(db.live_pod_ids().unwrap(), vec!["pod-warm".to_string()]);
+        let due = db.expired_warm_execs(&now_iso()).unwrap();
+        assert_eq!(
+            due.iter().map(|w| w.pod_id.as_str()).collect::<Vec<_>>(),
+            ["pod-warm"]
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -951,9 +1005,10 @@ frameworks.transformers = { support = true, precision = "bf16" }
         };
         let owner = ExecOwner::current().unwrap();
         db.create_run_with_owner(&exec, Some(&owner)).unwrap();
+        exec_intent(&db, &exec.id);
         assert!(
             db.live_pod_ids().unwrap().is_empty(),
-            "reproduce the interval before on_create records the pod id"
+            "reproduce the interval before the create answered"
         );
 
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1001,12 +1056,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
         let db = Db::open(&path).unwrap();
         let report = db.abort_stale_execs(false).unwrap();
         let prefix = db.pod_owner_prefix().unwrap();
-        let cloud = vec![pod(
-            "4dmn0aykzpftwj",
-            &prefix.pod_name("exec-1788530213-892720615-3077622-0", 1),
-            None,
-            None,
-        )];
+        let cloud = vec![pod("4dmn0aykzpftwj", &prefix.intent_name(1), None, None)];
         let protection = db.reap_protection().unwrap();
         let targets = reap_targets(&cloud, &prefix, &protection, false);
         println!("child pid: {}", std::process::id());

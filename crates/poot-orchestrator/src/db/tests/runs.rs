@@ -1,6 +1,7 @@
 use super::*;
 use crate::db::runs::OwnerLiveness;
 use crate::db::runs::process_start_liveness;
+use crate::db::runs::{ClaimRefused, PodClaim, WarmExec};
 
 #[test]
 fn exec_owner_roundtrips_on_create_and_update() {
@@ -287,6 +288,21 @@ fn warm_exec_policy_and_force_semantics_are_explicit() {
     assert!(db.live_pod_ids().unwrap().is_empty());
 }
 
+/// `run_id`'s claim on the warm pod it saw as `warm`, as `exec` makes it.
+fn adopt(db: &Db, warm: &WarmExec, run_id: &str, owner: &ExecOwner) -> Result<(), ClaimRefused> {
+    let claim = PodClaim {
+        run_id,
+        recorded: owner,
+        owner,
+        pod_id: &warm.pod_id,
+        endpoint: Some((&warm.host, warm.port)),
+        warm: Some(warm),
+    };
+    db.claim_pod(&claim, Box::new(|_| Ok(Ok(()))))
+        .unwrap()
+        .map(drop)
+}
+
 #[test]
 fn warm_exec_adoption_is_single_winner() {
     let db = Db::open(":memory:").unwrap();
@@ -303,13 +319,12 @@ fn warm_exec_adoption_is_single_winner() {
 
     let observed_by_a = db.find_warm_execs("img").unwrap().remove(0);
     let observed_by_b = observed_by_a.clone();
-    assert!(
-        db.try_adopt_warm_exec(&observed_by_a, "exec-new-a", &owner(2, "20"))
-            .unwrap()
+    assert_eq!(
+        adopt(&db, &observed_by_a, "exec-new-a", &owner(2, "20")),
+        Ok(())
     );
     assert!(
-        !db.try_adopt_warm_exec(&observed_by_b, "exec-new-b", &owner(3, "30"))
-            .unwrap(),
+        adopt(&db, &observed_by_b, "exec-new-b", &owner(3, "30")).is_err(),
         "a stale warm observation must not adopt a pod already claimed by another exec"
     );
     assert_eq!(db.run_status("exec-warm").unwrap().as_deref(), Some("done"));
@@ -338,9 +353,9 @@ fn warm_exec_cleanup_is_cas_protected() {
         .unwrap();
 
     let stale_cleanup_view = db.find_warm_execs("img").unwrap().remove(0);
-    assert!(
-        db.try_adopt_warm_exec(&stale_cleanup_view, "exec-new", &owner(2, "20"))
-            .unwrap()
+    assert_eq!(
+        adopt(&db, &stale_cleanup_view, "exec-new", &owner(2, "20")),
+        Ok(())
     );
     assert!(
         !db.try_abort_warm_exec(&stale_cleanup_view).unwrap(),

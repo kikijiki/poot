@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::PodOwnerPrefix;
 
+mod intents;
 #[cfg(test)]
 pub(crate) mod mock;
 mod spend;
+pub(crate) use intents::{CreateHold, MISS_SPACING_SECS, RESOLVE_AFTER_SECS, resolve_intents};
 pub(crate) use spend::{SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL, Ticker};
 
 pub(crate) const BASE: &str = "https://api.runpod.io/v2";
@@ -124,18 +126,25 @@ pub(crate) struct CreateError {
 }
 
 impl CreateError {
-    /// Whether waiting could fix this refusal: a server error, a rate limit, or the 400 Runpod answers when no
-    /// machine matches (a 400 carries no machine-readable code, only that text). Any other 4xx (a rule
-    /// violation, an unknown GPU type, auth, balance) never fixes itself.
+    /// Whether this answer proves that nothing was rented: the statuses v2 documents as a refusal of the
+    /// create. Anything else (a 5xx above all: a 500 "no instances" has rented a pod before) leaves the outcome
+    /// unknown, like no answer at all.
+    pub(crate) fn refused_for_certain(&self) -> bool {
+        matches!(self.status, 400 | 401 | 402 | 403 | 413 | 422 | 429)
+    }
+
+    /// Whether waiting could fix this refusal: a rate limit, or the 400 Runpod answers when no machine matches
+    /// (a 400 carries no machine-readable code, only that text). Any other refusal (a rule violation, an
+    /// unknown GPU type, auth, balance) never fixes itself. A 5xx is not a refusal at all.
     pub(crate) fn is_capacity(&self) -> bool {
         const NO_CAPACITY: [&str; 2] = [
             "instances available with the requested specifications",
             "does not have the resources to deploy your pod",
         ];
         let body = self.body.to_lowercase();
-        self.status >= 500
-            || self.status == 429
-            || NO_CAPACITY.iter().any(|message| body.contains(message))
+        self.status == 429
+            || (self.refused_for_certain()
+                && NO_CAPACITY.iter().any(|message| body.contains(message)))
     }
 }
 
@@ -166,13 +175,14 @@ impl std::fmt::Display for CloudType {
 
 /// Fields for a create request.
 pub struct CreateSpec<'a> {
-    /// The state database's pod prefix. The pod's cloud name is built from it, so `reap` finds every pod
-    /// this create call makes.
+    /// The state database's pod prefix. The pod's cloud name is built from it and the create intent's id, so
+    /// `reap` finds every pod this create call makes.
     pub owner: &'a PodOwnerPrefix,
-    /// The orchestrator run this pod serves; part of the pod's cloud name.
+    /// The orchestrator run this pod serves: the plan whose budget pays for it.
     pub run_id: &'a str,
-    /// The provisioning attempt of `run_id` this pod is.
-    pub attempt: u32,
+    /// The plan's GPU class ([`gpu_class`] of its candidate list): while a create of a class has no known
+    /// outcome, no other create of that class is sent.
+    pub class: &'a str,
     /// The container image the pod boots.
     pub image: &'a str,
     /// The Runpod GPU type id to rent. One type per request: the caller retries across types.
@@ -218,14 +228,31 @@ pub(crate) fn normalize_gpu_type_id(token: &str) -> &str {
         .unwrap_or(token)
 }
 
-/// Build the `POST /v2/pods` JSON body for [`RunPod::create_pod`].
+/// The GPU class of a `--gpu-types` list, which an unresolved create blocks. Until the manifest names classes,
+/// the rule is **the same set**: the list's GPUs, with the order, repeats and the underscore spelling ignored.
+/// Lists that only overlap (`A` and `A,B`) are two classes and do not block each other, and a catalog display
+/// name (`RTX 3090`) and its id make two classes. Only concurrent plans can meet that: every `run` and `exec`
+/// resolves all open intents, of every class, before it creates anything.
+pub(crate) fn gpu_class(gpu_types: &str) -> String {
+    let mut ids: Vec<&str> = gpu_types
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(normalize_gpu_type_id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.join(",")
+}
+
+/// Build the `POST /v2/pods` JSON body of a pod named `name`.
 ///
 /// v2 nests the compute (`gpu: {id, count}`, one GPU type only), takes `env` as a JSON object, expresses
 /// storage only through `mounts` (no `mounts` means no persistent storage) and rejects unknown fields with a 422.
 /// Separate function so tests can assert the wire shape without a live API.
-pub(crate) fn create_pod_body(spec: &CreateSpec<'_>) -> serde_json::Value {
+pub(crate) fn create_pod_body(spec: &CreateSpec<'_>, name: &str) -> serde_json::Value {
     let mut body = serde_json::json!({
-        "name": spec.owner.pod_name(spec.run_id, spec.attempt),
+        "name": name,
         "image": spec.image,
         "gpu": { "id": normalize_gpu_type_id(spec.gpu_type_id), "count": spec.gpu_count },
         "cloud": spec.cloud_type,
@@ -294,8 +321,13 @@ impl GpuCatalog {
             CloudType::Community => (entry.community, entry.price.community),
             CloudType::Secure => (entry.secure, entry.price.secure),
         };
-        match per_gpu.filter(|price| offered && *price > 0.0) {
-            Some(price) => CatalogPrice::PerHour(price * f64::from(gpu_count)),
+        // The pod's price is what must be positive: nothing priced at zero can be budgeted or given a limit.
+        match per_gpu
+            .filter(|_| offered)
+            .map(|price| price * f64::from(gpu_count))
+            .filter(|price| *price > 0.0)
+        {
+            Some(price) => CatalogPrice::PerHour(price),
             None => CatalogPrice::NotOffered,
         }
     }
@@ -399,10 +431,10 @@ impl RunPod {
         rb.bearer_auth(&self.key)
     }
 
-    /// Create a pod. Visible only inside the `runpod` module tree: the one caller is [`spend::SpendGuard`], so no
-    /// create can bypass the spend checks.
-    pub(super) fn create_pod(&self, spec: &CreateSpec) -> Result<Pod> {
-        let body = create_pod_body(spec);
+    /// `POST /v2/pods`: rent a pod named `name`. Private, so only this module and its children can call it: the
+    /// one production caller is [`spend::SpendGuard`], and no create can bypass the spend checks.
+    fn post_pod(&self, spec: &CreateSpec, name: &str) -> Result<Pod> {
+        let body = create_pod_body(spec, name);
         let resp = self
             .auth(self.client.post(format!("{}/pods", self.base)))
             .json(&body)
@@ -565,7 +597,7 @@ mod tests {
         CreateSpec {
             owner,
             run_id: "run-1",
-            attempt: 2,
+            class: "NVIDIA L40S",
             image: "ghcr.io/kikijiki/poot-bench:latest",
             gpu_type_id: gpu,
             cloud_type: CloudType::Secure,
@@ -754,11 +786,14 @@ mod tests {
         );
         env.insert("PUBLIC_KEY".to_string(), "ssh-ed25519 AAAA".to_string());
         let owner = owner();
-        let body = create_pod_body(&spec(&owner, &env, "NVIDIA RTX A5000"));
+        let body = create_pod_body(
+            &spec(&owner, &env, "NVIDIA RTX A5000"),
+            &owner.intent_name(7),
+        );
         assert_eq!(
             body["name"],
-            owner.pod_name("run-1", 2),
-            "the wire name is built from the owner prefix"
+            owner.intent_name(7),
+            "the wire name is the one given"
         );
         assert!(
             owner.owns(body["name"].as_str().unwrap()),
@@ -809,7 +844,7 @@ mod tests {
         with.network_volume_id = Some("vol-1");
         with.data_center_ids = &["EU-RO-1", "US-CA-2", "AP-IN-1"];
         with.cloud_type = CloudType::Community;
-        let body = create_pod_body(&with);
+        let body = create_pod_body(&with, "n");
         assert_eq!(
             body["mounts"],
             serde_json::json!({"network": [{"volumeId": "vol-1", "path": "/workspace"}]})
@@ -822,12 +857,12 @@ mod tests {
         assert!(body.get("allowedCudaVersions").is_none());
         assert!(body["gpu"].get("allowedCudaVersions").is_none());
 
-        let none = create_pod_body(&spec(&owner, &env, "NVIDIA GeForce RTX 3090"));
+        let none = create_pod_body(&spec(&owner, &env, "NVIDIA GeForce RTX 3090"), "n");
         assert!(none.get("dataCenterIds").is_none());
         let one_dc = {
             let mut s = spec(&owner, &env, "NVIDIA GeForce RTX 3090");
             s.data_center_ids = &["EU-RO-1"];
-            create_pod_body(&s)
+            create_pod_body(&s, "n")
         };
         assert_eq!(one_dc["dataCenterIds"], serde_json::json!(["EU-RO-1"]));
     }
@@ -850,8 +885,56 @@ mod tests {
         );
         let env = HashMap::new();
         let owner = owner();
-        let body = create_pod_body(&spec(&owner, &env, "AMD_Instinct_MI300X_OAM"));
+        let body = create_pod_body(&spec(&owner, &env, "AMD_Instinct_MI300X_OAM"), "n");
         assert_eq!(body["gpu"]["id"], "AMD Instinct MI300X OAM");
+    }
+
+    /// The order and the spelling of a `--gpu-types` list do not make another class; another set of GPUs does.
+    #[test]
+    fn a_gpu_class_is_the_set_of_catalog_ids() {
+        assert_eq!(
+            gpu_class("NVIDIA_RTX_A5000, NVIDIA GeForce RTX 3090"),
+            gpu_class("NVIDIA GeForce RTX 3090,NVIDIA RTX A5000,NVIDIA_RTX_A5000,")
+        );
+        assert_ne!(
+            gpu_class("NVIDIA RTX A5000"),
+            gpu_class("NVIDIA GeForce RTX 3090")
+        );
+    }
+
+    /// SC-001: the guard is the only door to billing. The raw create is private to the `runpod` module tree,
+    /// and no file outside that tree names it. Mutation: make `post_pod` `pub(crate)` and call it from
+    /// `workflow`: the crate still compiles and this is red.
+    #[test]
+    fn only_the_runpod_tree_names_the_raw_create() {
+        // Read at run time: a cached test binary must scan this worktree, not the one that compiled it.
+        let src =
+            std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("src");
+        let mut stack = vec![src.clone()];
+        let mut outside = Vec::new();
+        let mut scanned = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let relative = path.strip_prefix(&src).unwrap().to_path_buf();
+                if relative.starts_with("runpod") || relative == std::path::Path::new("runpod.rs") {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    scanned += 1;
+                    if std::fs::read_to_string(&path).unwrap().contains("post_pod") {
+                        outside.push(relative);
+                    }
+                }
+            }
+        }
+        assert!(scanned > 20, "the scan found the crate: {scanned} files");
+        assert!(
+            outside.is_empty(),
+            "the raw create is named outside runpod: {outside:?}"
+        );
     }
 
     /// An error is a problem document: its title, detail and validation errors are the text; a body that is
@@ -875,8 +958,10 @@ mod tests {
         );
     }
 
-    /// Only a server error, a rate limit or Runpod's no-machine 400 can be waited out; a rule violation (also a
-    /// 400), an unknown GPU type (422), a refused balance (402) and a bad key never fix themselves.
+    /// Only a rate limit or Runpod's no-machine 400 can be waited out; a rule violation (also a 400), an
+    /// unknown GPU type (422), a refused balance (402) and a bad key never fix themselves. A 5xx proves
+    /// nothing about the pod, even one that says "no instances": it is neither a refusal nor capacity.
+    /// Mutation: count `status >= 500` as capacity again and the 500 assertions are red.
     #[test]
     fn only_no_capacity_answers_are_capacity() {
         let err = |status, body: &str| CreateError {
@@ -888,7 +973,17 @@ mod tests {
             "Bad Request: There are no longer any instances available with the requested specifications. Please refresh and try again."
         )
         .is_capacity());
-        assert!(err(500, "Internal Server Error: boom").is_capacity());
+        for unknown in [500, 502, 503, 408, 404] {
+            let answer = err(
+                unknown,
+                "There are no instances available with the requested specifications",
+            );
+            assert!(!answer.is_capacity(), "{unknown}");
+            assert!(!answer.refused_for_certain(), "{unknown}");
+        }
+        for refusal in [400, 401, 402, 403, 413, 422, 429] {
+            assert!(err(refusal, "x").refused_for_certain(), "{refusal}");
+        }
         assert!(err(429, "Too Many Requests: slow down").is_capacity());
         assert!(
             !err(
@@ -902,9 +997,9 @@ mod tests {
         assert!(!err(401, "Unauthorized: bad key").is_capacity());
     }
 
-    /// `create_pod` POSTs `/v2/pods` with the nested body and parses the 201 pod, price included.
+    /// `post_pod` POSTs `/v2/pods` with the nested body and parses the 201 pod, price included.
     #[test]
-    fn create_pod_posts_the_v2_body_to_pods() {
+    fn post_pod_posts_the_v2_body_to_pods() {
         let (base, requests) = serve(vec![(
             201,
             r#"{"id":"new1","name":"n","status":"PROVISIONING","cost":0.89}"#,
@@ -913,7 +1008,7 @@ mod tests {
         let env = HashMap::new();
         let owner = owner();
         let pod = rp
-            .create_pod(&spec(&owner, &env, "NVIDIA GeForce RTX 4090"))
+            .post_pod(&spec(&owner, &env, "NVIDIA GeForce RTX 4090"), "n")
             .unwrap();
         assert_eq!((pod.id.as_str(), pod.cost_per_hr), ("new1", Some(0.89)));
         let request = requests.recv().unwrap();
@@ -935,7 +1030,7 @@ mod tests {
         let env = HashMap::new();
         let owner = owner();
         let err = rp
-            .create_pod(&spec(&owner, &env, "NVIDIA GeForce RTX 4090"))
+            .post_pod(&spec(&owner, &env, "NVIDIA GeForce RTX 4090"), "n")
             .unwrap_err();
         let refusal = err.downcast_ref::<CreateError>().expect("a CreateError");
         assert_eq!(refusal.status, 400);

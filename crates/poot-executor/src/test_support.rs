@@ -9,8 +9,7 @@ use crate::{Device, ShareError};
 /// Every share mechanism: the match stops compiling when one is added.
 fn mechanisms() -> impl Iterator<Item = ShareMechanism> {
     std::iter::successors(Some(ShareMechanism::DmaBuf), |previous| match previous {
-        ShareMechanism::DmaBuf => Some(ShareMechanism::HostAllocation),
-        ShareMechanism::HostAllocation => None,
+        ShareMechanism::DmaBuf => None,
     })
 }
 

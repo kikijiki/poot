@@ -145,6 +145,10 @@ pub struct RuntimeCounterSnapshot {
     pub dispatches: usize,
     /// Actual calls beginning a compute pass, independent of its dispatch count.
     pub compute_passes: usize,
+    /// Imported buffers taken from the other drivers of their memory, one per buffer per transfer queued.
+    pub ownership_acquires: usize,
+    /// Imported buffers given back to them, counted alike.
+    pub ownership_releases: usize,
 }
 
 /// Read-only handle usable inside a generation callback while the executor is mutably borrowed.
@@ -161,6 +165,8 @@ pub struct RuntimeCounters {
     waits: Counter,
     dispatches: Counter,
     compute_passes: Counter,
+    ownership_acquires: Counter,
+    ownership_releases: Counter,
 }
 
 impl RuntimeCounters {
@@ -178,6 +184,8 @@ impl RuntimeCounters {
             waits: self.waits.get(),
             dispatches: self.dispatches.get(),
             compute_passes: self.compute_passes.get(),
+            ownership_acquires: self.ownership_acquires.get(),
+            ownership_releases: self.ownership_releases.get(),
         }
     }
 }
@@ -197,6 +205,8 @@ impl WgpuContext {
             waits: self.waits.clone(),
             dispatches: self.dispatches.clone(),
             compute_passes: self.compute_passes.clone(),
+            ownership_acquires: self.ownership_acquires.clone(),
+            ownership_releases: self.ownership_releases.clone(),
         }
     }
 }

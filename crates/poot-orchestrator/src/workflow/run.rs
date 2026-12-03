@@ -1,15 +1,16 @@
 //! `run`: one sweep from resolving the run to finalizing it.
 
 use super::{
-    Context, Cursor, Db, DigestResolver, Duration, ExecOwner, Healing, LocalFault, Model, Outcome,
-    OwnerLiveness, PROVISION_POLL_INTERVAL, Path, PodApi, PodState, RegistryV2Resolver,
-    Replacement, Result, Resume, Run, RunArgs, RunPod, SSH_GRACE, Scratch, SpendGuard, SystemClock,
-    SystemTime, TICK_INTERVAL, UNIX_EPOCH, Unrecoverable, Watch, bail, build_poot_runner,
-    expand_tilde, gather, hardware, heal, iso_from_secs, log, logs_dir, over_price_cap,
-    parse_manifest_models, patchelf_for_pod, pin_image, pod_state, postprocess, provision,
-    ready_pod, reap, repo_root, results_dir, resume_decision, runpod_api_key, select_models,
-    set_log_sink, settle_spend, setup_pod, sh, spend_session, ssh, stop_sweep_command, sweep,
-    sweep_pod_ttl, sweep_run_id, terminate_recorded_pod,
+    ClaimRefused, Context, Cursor, Db, DigestResolver, Duration, ExecOwner, Healing, LocalFault,
+    Model, Outcome, OwnerLiveness, PROVISION_POLL_INTERVAL, Path, PodApi, PodClaim, PodCreate,
+    PodState, RegistryV2Resolver, Replacement, Result, Resume, Run, RunArgs, RunPod, SSH_GRACE,
+    Scratch, SpendGuard, SystemClock, SystemTime, TICK_INTERVAL, UNIX_EPOCH, Unrecoverable, Watch,
+    bail, build_poot_runner, expand_tilde, gather, hardware, heal, iso_from_secs, log,
+    log_taken_from, logs_dir, over_price_cap, parse_manifest_models, patchelf_for_pod, pin_image,
+    pod_state, postprocess, provision, ready_pod, reap, repo_root, resolve_open_intents,
+    results_dir, resume_decision, runpod_api_key, select_models, set_log_sink, settle_spend,
+    setup_pod, sh, spend_session, ssh, stop_sweep_command, sweep, sweep_pod_ttl, sweep_run_id,
+    terminate_recorded_pod, wait_for_ssh_endpoint, warn_unresolved_creates,
 };
 
 pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
@@ -79,11 +80,18 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
         policy,
         TICK_INTERVAL,
     )?;
+    // A pod whose create has no known outcome is found or ruled out before anything else is done.
+    resolve_open_intents(
+        &db,
+        &rp,
+        &SystemClock::start(),
+        a.give_up_after_min.map(|m| Duration::from_secs(m * 60)),
+    )?;
     // Reap orphans from a previous dead run (also finalizes killed exec rows).
     reap(&db, &rp, false)?;
 
     // Resume an in-progress run or create a new one.
-    let (run, endpoint) = resolve_run(&db, &rp, &a, &models, &sha)?;
+    let (run, endpoint) = resolve_run(&db, &rp, &a, &models, &sha, PROVISION_POLL_INTERVAL)?;
     // Tee progress to a log file for the dashboard and `logs`.
     set_log_sink(&logs_dir().join(format!("{}.log", run.id)));
 
@@ -249,6 +257,7 @@ pub(crate) fn finalize_on_signal<P: PodApi + ?Sized>(
     run_id: &str,
     keep_pod: bool,
 ) -> Result<()> {
+    warn_unresolved_creates(db, run_id);
     if let Some(pid) = db.pod_id_for_run(run_id)? {
         if keep_pod {
             db.release_pod(&pid)?;
@@ -398,7 +407,6 @@ pub(super) fn abort_stale_run<P: PodApi + ?Sized>(db: &Db, pods: &P, run: &Run) 
     db.set_status(&run.id, "aborted")
 }
 
-/// Resolve which run to operate on (resume or new), plus the live SSH endpoint if reattaching.
 /// How long after a failed run's start a new run of the same request continues its result set.
 pub(super) const RESUME_WINDOW_S: u64 = 24 * 3600;
 
@@ -449,12 +457,17 @@ pub(super) fn requested_run(a: &RunArgs, models: &[Model], sha: &str, id: String
     }
 }
 
-pub(super) fn resolve_run<P: PodApi + ?Sized>(
+/// Resolve which run this `run` operates on, a resumed one or a new one, with the ssh endpoint of the pod it
+/// already has, if it has one. Every pod another process left is taken through [`Db::claim_pod`], so it is held for
+/// this run's own time. `--reuse-pod` binds a resumed run as much as a new one: this returns that pod or fails,
+/// and never a run left to provision. A new run this fails to resolve is closed, so no later `run` resumes it.
+pub(super) fn resolve_run<P: PodCreate + ?Sized>(
     db: &Db,
     rp: &P,
     a: &RunArgs,
     models: &[Model],
     sha: &str,
+    poll_interval: Duration,
 ) -> Result<(Run, Option<(String, u16)>)> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -466,7 +479,7 @@ pub(super) fn resolve_run<P: PodApi + ?Sized>(
     // is gone is resumed. A different request, or a live owner, gets this process its own run.
     let provision_window = a.provision_timeout_s.saturating_add(a.ssh_timeout_s);
     let cutoff = iso_from_secs(i64::try_from(now.saturating_sub(provision_window)).unwrap_or(0));
-    for candidate in db.resumable_runs(&run, |o| o.local_liveness())? {
+    for (candidate, gone) in db.resumable_runs(&run, |o| o.local_liveness())? {
         let state = match &candidate.pod_id {
             Some(pid) => {
                 let within = db
@@ -476,6 +489,22 @@ pub(super) fn resolve_run<P: PodApi + ?Sized>(
             }
             None => PodState::Unknown,
         };
+        if let (Some(named), Some(held)) = (&a.reuse_pod, &candidate.pod_id)
+            && named != held
+            && state != PodState::Gone
+        {
+            log(format!(
+                "run {} holds pod {held}, not the {named} that --reuse-pod names; leaving it alone",
+                candidate.id
+            ));
+            continue;
+        }
+        let takeover = Takeover {
+            db,
+            rp,
+            a,
+            owner: &owner,
+        };
         match resume_decision(&candidate, state) {
             Resume::Reattach(h, p) => {
                 log(format!(
@@ -483,15 +512,27 @@ pub(super) fn resolve_run<P: PodApi + ?Sized>(
                     candidate.id,
                     candidate.pod_id.as_deref().unwrap_or("?")
                 ));
-                db.set_owner(&candidate.id, &owner)?;
-                return Ok((candidate, Some((h, p))));
+                if takeover.resume_on_its_pod(&candidate, &gone, Some((&h, p)))? {
+                    return Ok((candidate, Some((h, p))));
+                }
+            }
+            Resume::Reprovision if a.reuse_pod.is_some() => {
+                log(format!("resuming run {} (it has no pod yet)", candidate.id));
+                return takeover.take_left_pod(candidate, &gone);
             }
             Resume::Reprovision => {
                 log(format!(
                     "resuming run {} (no live pod yet; will provision)",
                     candidate.id
                 ));
-                db.set_owner(&candidate.id, &owner)?;
+                if !db.take_podless_run(&candidate.id, &gone, &owner)? {
+                    return Err(Unrecoverable(format!(
+                        "resuming run {}: {}; nothing is rented, run the same command again",
+                        candidate.id,
+                        ClaimRefused::Changed
+                    ))
+                    .into());
+                }
                 return Ok((candidate, None));
             }
             Resume::AbortStale => {
@@ -501,100 +542,210 @@ pub(super) fn resolve_run<P: PodApi + ?Sized>(
                 ));
                 abort_stale_run(db, rp, &candidate)?;
             }
+            Resume::AwaitBoot => {
+                let pid = candidate.pod_id.as_deref().unwrap_or_default();
+                log(format!(
+                    "resuming run {}: its pod {pid} is still booting, waiting up to {}s for it",
+                    candidate.id, a.provision_timeout_s
+                ));
+                // Claimed before the wait, so no second process resumes the same run.
+                if !takeover.resume_on_its_pod(&candidate, &gone, None)? {
+                    continue;
+                }
+                match wait_for_ssh_endpoint(
+                    |id| rp.get_pod(id),
+                    pid,
+                    Duration::from_secs(a.provision_timeout_s),
+                    poll_interval,
+                ) {
+                    Ok(endpoint) => return Ok((candidate, Some(endpoint))),
+                    Err(e) => {
+                        log(format!("  {e}; aborting run {}", candidate.id));
+                        abort_stale_run(db, rp, &candidate)?;
+                    }
+                }
+            }
             Resume::Leave => log(format!(
-                "run {}'s pod is booting or RunPod could not be asked; leaving it alone",
+                "RunPod could not be asked about run {}'s pod; leaving it alone",
                 candidate.id
             )),
         }
     }
     db.create_run_with_owner(&run, Some(&owner))?;
     log(format!("created run {}", run.id));
-    // A failed or aborted run of the same request in the last day is the one this resumes: its result sets and
-    // this run's are one set (`<set>-<model>-rN`), and the repeats already gathered are not run again.
-    // `--extend-set` names the sets instead: a finished run's, to which this run adds repeats.
-    let set = match a.extend_set.as_deref() {
-        Some(set) => Some(extension_set(&results_dir()?, set, models)?),
-        None => db.resumable_set_id(&run, now, RESUME_WINDOW_S)?,
+    let id = run.id.clone();
+    let takeover = Takeover {
+        db,
+        rp,
+        a,
+        owner: &owner,
     };
-    if let Some(set) = set {
-        db.set_set_id(&run.id, &set)?;
-        log(format!(
-            "continuing result set {set}: repeats already gathered are skipped"
-        ));
+    takeover.start_new_run(run, models, now).inspect_err(|_| {
+        // Left unfinished, the row would be resumed by the next `run` of the request, which would provision.
+        if let Err(e) = db.set_status(&id, "failed") {
+            log(format!("  run {id} could not be closed: {e:#}"));
+        }
+    })
+}
+
+/// What [`resolve_run`] takes pods for: this process, running `a`.
+struct Takeover<'a, P: ?Sized> {
+    db: &'a Db,
+    rp: &'a P,
+    a: &'a RunArgs,
+    owner: &'a ExecOwner,
+}
+
+impl<P: PodCreate + ?Sized> Takeover<'_, P> {
+    /// Finish a run [`resolve_run`] just recorded: name its result set and take it a pod.
+    fn start_new_run(
+        &self,
+        run: Run,
+        models: &[Model],
+        now: u64,
+    ) -> Result<(Run, Option<(String, u16)>)> {
+        // A failed or aborted run of the same request in the last day is the one this resumes: its result sets and
+        // this run's are one set (`<set>-<model>-rN`), and the repeats already gathered are not run again.
+        // `--extend-set` names the sets instead: a finished run's, to which this run adds repeats.
+        let set = match self.a.extend_set.as_deref() {
+            Some(set) => Some(extension_set(&results_dir()?, set, models)?),
+            None => self.db.resumable_set_id(&run, now, RESUME_WINDOW_S)?,
+        };
+        if let Some(set) = set {
+            self.db.set_set_id(&run.id, &set)?;
+            log(format!(
+                "continuing result set {set}: repeats already gathered are skipped"
+            ));
+        }
+        self.take_left_pod(run, self.owner)
     }
-    // Adopt a live idle pod with the same image instead of provisioning (spec 030); this skips the image
-    // pull and model download. If RunPod no longer has it, mark the record terminated and provision.
-    let live = db.live_pods()?;
-    // `--reuse-pod ID` names the pod instead: one of this database's, alive, and not driven by a live run.
-    let wanted = match a.reuse_pod.as_deref() {
-        Some(id) => {
-            let pod = live.iter().find(|p| p.id == id).ok_or_else(|| {
+
+    /// Give `run`, recorded with the owner `recorded`, the pod `--reuse-pod` names, or without it the idle pod of
+    /// the run's image if there is one: this skips the image pull and model download (spec 030). With
+    /// `--reuse-pod` anything but taking that pod is an error; without it a pod that cannot be taken is passed over
+    /// and the run provisions, and an idle pod RunPod no longer has is recorded terminated.
+    fn take_left_pod(
+        &self,
+        mut run: Run,
+        recorded: &ExecOwner,
+    ) -> Result<(Run, Option<(String, u16)>)> {
+        let (db, a) = (self.db, self.a);
+        let named = a.reuse_pod.as_deref();
+        let live = db.live_pods()?;
+        let pod = match named {
+            Some(id) => live.iter().find(|p| p.id == id).ok_or_else(|| {
                 Unrecoverable(format!(
                     "--reuse-pod {id}: this state database has no such live pod"
                 ))
-            })?;
-            if let Some(user) = pod.current_run.as_deref().filter(|_| pod.status == "busy") {
-                let driven = db
-                    .run_owner(user)?
-                    .is_none_or(|o| o.local_liveness() != OwnerLiveness::Dead);
-                if driven {
-                    return Err(Unrecoverable(format!(
-                        "--reuse-pod {id}: run {user} is still driving it"
-                    ))
-                    .into());
-                }
+            })?,
+            None => match crate::db::pick_idle_pod(&live, &run.image) {
+                Some(pod) => pod,
+                None => return Ok((run, None)),
+            },
+        };
+        let passed_over = |why: String| -> Result<()> {
+            if named.is_some() {
+                return Err(Unrecoverable(format!("--reuse-pod {}: {why}", pod.id)).into());
             }
-            Some(pod)
-        }
-        None => crate::db::pick_idle_pod(&live, &run.image),
-    };
-    let wanted = match wanted {
-        Some(pod) if over_price_cap(pod.cost_per_hr, a.max_price_per_hour).is_some() => {
-            let (cost, max) = (
+            log(format!("idle pod {} not adopted: {why}", pod.id));
+            Ok(())
+        };
+        if over_price_cap(pod.cost_per_hr, a.max_price_per_hour).is_some() {
+            passed_over(format!(
+                "it bills {:.2} per hour, over --max-price-per-hour {}",
                 pod.cost_per_hr.unwrap_or_default(),
-                a.max_price_per_hour.unwrap_or_default(),
-            );
-            if a.reuse_pod.is_some() {
-                return Err(Unrecoverable(format!(
-                    "--reuse-pod {}: it bills {cost:.2} per hour, over --max-price-per-hour {max}",
-                    pod.id
-                ))
-                .into());
-            }
-            log(format!(
-                "idle pod {} bills {cost:.2} per hour, over --max-price-per-hour {max}; not adopting it",
-                pod.id
-            ));
-            None
+                a.max_price_per_hour.unwrap_or_default()
+            ))?;
+            return Ok((run, None));
         }
-        wanted => wanted,
-    };
-    if let Some(pod) = wanted {
-        match rp.get_pod(&pod.id).ok().and_then(|x| x.ssh_endpoint()) {
-            Some((h, p)) => {
+        let Some((host, port)) = self.rp.get_pod(&pod.id).ok().and_then(|x| x.ssh_endpoint())
+        else {
+            passed_over("RunPod has no running pod with an SSH endpoint under that id".into())?;
+            let _ = db.set_pod_status(&pod.id, "terminated");
+            return Ok((run, None));
+        };
+        let claim = PodClaim {
+            run_id: &run.id,
+            recorded,
+            owner: self.owner,
+            pod_id: &pod.id,
+            endpoint: Some((&host, port)),
+            warm: None,
+        };
+        match db.claim_pod(&claim, self.rp.claim_admission())? {
+            Ok(aborted) => {
+                log_taken_from(&aborted, &pod.id, &run.id);
                 log(format!(
-                    "adopting idle pod {} for run {} ({h}:{p})",
+                    "adopting pod {} for run {} ({host}:{port})",
                     pod.id, run.id
                 ));
-                db.set_pod(&run.id, &pod.id, Some(&h), Some(p))?;
-                let mut adopted = run;
-                adopted.pod_id = Some(pod.id.clone());
-                return Ok((adopted, Some((h, p))));
+                run.pod_id = Some(pod.id.clone());
+                Ok((run, Some((host, port))))
             }
-            None if a.reuse_pod.is_some() => {
-                return Err(Unrecoverable(format!(
-                    "--reuse-pod {}: RunPod has no running pod with an SSH endpoint under that id",
-                    pod.id
-                ))
-                .into());
-            }
-            None => {
-                log(format!("idle pod {} is gone; dropping it", pod.id));
-                let _ = db.set_pod_status(&pod.id, "terminated");
+            Err(refused) => {
+                passed_over(refused.to_string())?;
+                Ok((run, None))
             }
         }
     }
-    Ok((run, None))
+
+    /// Take a dead sweep and its pod over for this process, through the claim that holds the pod for this run's
+    /// time. False when the pod is past its limit: it is deleted, as any tick would delete it, and the run aborted.
+    /// Every other refusal is the error, and leaves the run, its owner and its pod as they were.
+    fn resume_on_its_pod(
+        &self,
+        run: &Run,
+        gone: &ExecOwner,
+        endpoint: Option<(&str, u16)>,
+    ) -> Result<bool> {
+        let pod_id = run
+            .pod_id
+            .as_deref()
+            .with_context(|| format!("run {} has no pod to resume on", run.id))?;
+        let claim = PodClaim {
+            run_id: &run.id,
+            recorded: gone,
+            owner: self.owner,
+            pod_id,
+            endpoint,
+            warm: None,
+        };
+        match self.db.claim_pod(&claim, self.rp.claim_admission())? {
+            Ok(aborted) => {
+                log_taken_from(&aborted, pod_id, &run.id);
+                Ok(true)
+            }
+            Err(ClaimRefused::PastLimit) => {
+                log(format!(
+                    "run {}'s pod {pod_id} is past the time it may live to: deleting it and aborting the run",
+                    run.id
+                ));
+                abort_stale_run(self.db, self.rp, run)?;
+                Ok(false)
+            }
+            Err(refused) => {
+                let held = match self.db.spend_live_pod(pod_id)? {
+                    Some(pod) => format!(
+                        "may live to {}, after which any `run` or `exec` deletes it",
+                        iso_from_secs(pod.expires_at)
+                    ),
+                    None => "has no limit here: delete it on the RunPod dashboard".to_string(),
+                };
+                let at = endpoint.map_or_else(String::new, |(host, port)| {
+                    format!(" Results not gathered yet are on it at {host}:{port}.")
+                });
+                Err(Unrecoverable(format!(
+                    "resuming run {}: it may not take its pod {pod_id}: {refused}. The run and the pod are left as \
+                     they are and nothing is rented; the pod {held}.{at} Remove the cause and run the same command \
+                     again. A resume asks for its whole time anew (every repeat's --sweep-timeout-s plus 30 minutes, \
+                     plus --provision-timeout-s); only if all of that fits what the pod has left does it ask for no \
+                     more time",
+                    run.id
+                ))
+                .into())
+            }
+        }
+    }
 }
 
 pub(super) fn run_phases(live: &mut LiveRun<'_>) -> Result<()> {
@@ -627,16 +778,18 @@ pub(super) fn run_phases(live: &mut LiveRun<'_>) -> Result<()> {
         db.set_pod(&run.id, &pid, Some(&host), Some(port))?;
         *endpoint = Some((host, port));
     }
-    let pod_id = db.pod_id_for_run(&run.id)?;
+    let pod_id = db
+        .pod_id_for_run(&run.id)?
+        .with_context(|| format!("run {} has a pod endpoint but records no pod", run.id))?;
     let (host, port) = endpoint.clone().unwrap();
     // This run now holds the pod: record its endpoint and mark it busy (from `provisioning` or `idle`).
-    if let Some(pid) = &pod_id {
-        let _ = db.set_pod_endpoint(pid, &host, port);
-        let _ = db.assign_pod(pid, &run.id);
-    }
+    let _ = db.set_pod_endpoint(&pod_id, &host, port);
+    let _ = db.assign_pod(&pod_id, &run.id);
     let ep = ssh::Endpoint::new(host, port, ssh_key, scratch.known_hosts());
     cursor.set(None, "ready");
     ready_pod(
+        db,
+        &pod_id,
         &ep,
         Duration::from_secs(a.ssh_timeout_s),
         sweep_pod_ttl(a, models.len()),
@@ -656,7 +809,7 @@ pub(super) fn run_phases(live: &mut LiveRun<'_>) -> Result<()> {
 
     db.set_status(&run.id, "sweeping")?;
     let watch = Watch {
-        pod_id: pod_id.as_deref(),
+        pod_id: Some(&pod_id),
         cursor,
     };
     sweep(db, rp, run, models, &ep, a, &watch)?;

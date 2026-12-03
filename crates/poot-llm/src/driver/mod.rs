@@ -53,7 +53,7 @@ pub mod placement;
 pub mod prefix_cache;
 mod programs;
 mod residency;
-pub use residency::{HandoffReport, HandoffStats, ResidencyReport, StateReport};
+pub use residency::{HandoffReport, HandoffStats, ResidencyReport, SharedReport, StateReport};
 mod sequences;
 pub use sequences::Serving;
 mod snapshot;

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# POOT-1319 launcher (LOCAL). Starts ONE secure-cloud pod, runs pod.sh on it detached, keeps the pod for follow-ups.
+# POOT-1319 launcher (LOCAL). Starts ONE secure-cloud pod, runs pod.sh on it detached, keeps the pod for follow-ups
+# until its keep-warm window ends (poot-orchestrator README).
 #   launch.sh print | start | extract LOG DEST       (state the hourly price first; tear down BY ID afterwards)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"

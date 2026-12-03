@@ -58,9 +58,9 @@ mod timestamps;
 use crate::context::counters::Counter;
 use crate::pipeline::{CachedPipeline, DeviceTimingAccumulator, PendingDeviceTiming, PendingFault};
 pub use buffer::{WgpuBuffer, WgpuKernelArg};
-pub use context::CachedDispatchRequest;
 #[cfg(any(test, feature = "test-support"))]
 pub use context::KernelBuffer;
+pub use context::{CachedDispatchRequest, Ownership};
 pub use error::{DeviceLoss, WgpuError};
 pub use pipeline::{CachedDispatch, DeviceTimingResult};
 use std::cell::{Cell, RefCell};
@@ -160,6 +160,9 @@ pub struct WgpuContext {
     waits: Counter,
     dispatches: Counter,
     compute_passes: Counter,
+    /// Imported buffers transferred each way ([`WgpuContext::transfer_ownership`]).
+    ownership_acquires: Counter,
+    ownership_releases: Counter,
 
     /// Card 156 phase 3/4: count of `create_buffer` (`alloc_f32`), `create_buffer_init` (length/meta
     /// buffers), and `create_bind_group` calls, so a test can assert the cached decode path makes none
@@ -184,6 +187,14 @@ pub struct WgpuContext {
     pub(crate) memory: poot_runtime_common::MemoryCounters,
     /// The time spent inside the context's waits for the device ([`WgpuContext::blocked_time`]).
     blocked: Cell<std::time::Duration>,
+    /// Whether the device imports dma-bufs another driver allocated ([`WgpuContext::import_dma_buf`]).
+    imports_dma_buf: bool,
+    /// What the device's memory costs to use with another device, timed as it opened.
+    links: poot_target::LinkCalibration,
+    /// The ownership transfers that go ahead of the next submission ([`WgpuContext::transfer_ownership`]).
+    ahead: RefCell<Vec<wgpu::CommandBuffer>>,
+    /// The imported buffers ownership transfers have named since the queue was last drained.
+    transferred: RefCell<Vec<wgpu::Buffer>>,
     /// Card 531c: `submit_cached` makes no
     /// per-dispatch sync, so an asserting dispatch's error word is staged here instead of read back
     /// immediately. `WgpuContext::stage_pending_faults` drains this and copies every entry into a small

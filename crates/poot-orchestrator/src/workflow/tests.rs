@@ -2,11 +2,17 @@ use super::build::{RUNNER_BIN, build_runner_artifact};
 use super::sweep::{gather_and_probe, start_sweep, sweep_command};
 use super::*;
 use crate::cli::{Cli, Command};
+use crate::clock::iso_in_minutes;
+use crate::db::NewIntent;
 use crate::image_resolve::ImageResolveError;
 use crate::runpod::{PodSsh, SshEndpoint};
 use clap::Parser as _;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+
+mod pod_limits;
+mod takeover;
+mod warm_window;
 
 /// A machine that records what is uploaded to it.
 #[derive(Default)]
@@ -248,6 +254,8 @@ struct FakePods {
     /// (id, name, has an SSH endpoint)
     cloud: RefCell<Vec<(String, String, bool)>>,
     refuse_delete: Cell<bool>,
+    /// Refuse this many delete calls, then accept.
+    refuse_next_deletes: Cell<u32>,
     /// Makes `list_pods` fail the way an outage or a revoked key does.
     refuse_list: Cell<bool>,
     created: Cell<u32>,
@@ -286,6 +294,8 @@ struct FakePods {
     late_cuda: RefCell<std::collections::VecDeque<Option<String>>>,
     late_reported: RefCell<HashMap<String, String>>,
     reads: RefCell<HashMap<String, u32>>,
+    /// A pod seeded without an SSH endpoint publishes it from this read of the pod on.
+    publishes_ssh_at_read: Cell<Option<u32>>,
 }
 
 impl FakePods {
@@ -339,7 +349,15 @@ impl PodApi for FakePods {
                         .then(|| self.late_reported.borrow().get(id).cloned())
                         .flatten()
                 }),
-                ..Self::to_pod(entry)
+                ..Self::to_pod(&(
+                    entry.0.clone(),
+                    entry.1.clone(),
+                    entry.2
+                        || self
+                            .publishes_ssh_at_read
+                            .get()
+                            .is_some_and(|at| reads >= at),
+                ))
             })
             .ok_or_else(|| PodNotFound(id.to_string()).into())
     }
@@ -360,7 +378,9 @@ impl PodApi for FakePods {
     }
 
     fn delete_pod(&self, id: &str) -> Result<()> {
-        if self.refuse_delete.get() {
+        if self.refuse_delete.get() || self.refuse_next_deletes.get() > 0 {
+            self.refuse_next_deletes
+                .set(self.refuse_next_deletes.get().saturating_sub(1));
             return Err(anyhow!("delete_pod {id} failed (500): refused"));
         }
         self.cloud.borrow_mut().retain(|p| p.0 != id);
@@ -373,10 +393,11 @@ impl PodCreate for FakePods {
     fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
         let n = self.created.get() + 1;
         self.created.set(n);
+        let name = spec.owner.intent_name(i64::from(n));
         self.images.borrow_mut().push(spec.image.to_string());
         self.bodies
             .borrow_mut()
-            .push(crate::runpod::create_pod_body(spec));
+            .push(crate::runpod::create_pod_body(spec, &name));
         self.creates.set(self.creates.get() + 1);
         if let Some((status, body)) = self.refuse_with.borrow().clone() {
             return Err(CreateError { status, body }.into());
@@ -394,23 +415,19 @@ impl PodCreate for FakePods {
         if self.refuse_creates.get() > 0 {
             self.refuse_creates.set(self.refuse_creates.get() - 1);
             return Err(CreateError {
-                status: 500,
-                body: "There are no instances currently available".into(),
+                status: 400,
+                body: NO_CAPACITY.into(),
             }
             .into());
         }
         if self.refuse_secure.get() && spec.cloud_type == CloudType::Secure {
             return Err(CreateError {
-                status: 500,
-                body: "no SECURE capacity".into(),
+                status: 400,
+                body: format!("no SECURE capacity: {NO_CAPACITY}"),
             }
             .into());
         }
-        let entry = (
-            format!("fake-pod-{n}"),
-            spec.owner.pod_name(spec.run_id, spec.attempt),
-            true,
-        );
+        let entry = (format!("fake-pod-{n}"), name, true);
         let pod = Pod {
             cost_per_hr: match spec.cloud_type {
                 CloudType::Secure => self.secure_cost.get(),
@@ -434,7 +451,85 @@ impl PodCreate for FakePods {
     fn tick(&self) -> Result<()> {
         Ok(())
     }
+    fn intent_outcome(&self, _intent: i64) -> Result<IntentOutcome> {
+        unimplemented!("the fake makes no create intents")
+    }
+    fn claim_admission(&self) -> ClaimAdmission<'_> {
+        unbudgeted()
+    }
 }
+
+/// The admission of a fake, which budgets nothing: every claim the database accepts goes through. The guard's own
+/// admission is tested against the Runpod mock (`pod_limits`).
+fn unbudgeted() -> ClaimAdmission<'static> {
+    Box::new(|_| Ok(Ok(())))
+}
+
+/// [`FakePods`] that records its creates in a state database the way the guard does: an intent before the
+/// create, closed by `intent_created`, which writes the ledger row, the pod record and the run's pod. For a
+/// test of what a command does with those records.
+struct Recorded<'a> {
+    pods: &'a FakePods,
+    db: &'a Db,
+}
+
+impl PodApi for Recorded<'_> {
+    fn get_pod(&self, id: &str) -> Result<Pod> {
+        self.pods.get_pod(id)
+    }
+    fn list_pods(&self) -> Result<Vec<Pod>> {
+        self.pods.list_pods()
+    }
+    fn gpu_catalog(&self) -> Result<GpuCatalog> {
+        self.pods.gpu_catalog()
+    }
+    fn delete_pod(&self, id: &str) -> Result<()> {
+        self.pods.delete_pod(id)?;
+        self.db.pod_confirmed_deleted(id, now_secs())
+    }
+}
+
+impl PodCreate for Recorded<'_> {
+    fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
+        let cloud = spec.cloud_type.to_string();
+        let intent = self.db.insert_intent(
+            &NewIntent {
+                plan_id: spec.run_id,
+                class: spec.class,
+                gpu: spec.gpu_type_id,
+                cloud: &cloud,
+                rate: 1.0,
+                // A pod held for 1000 h: longer than any timer a test arms on it.
+                liability: 1_000.0,
+            },
+            now_secs(),
+        )?;
+        match self.pods.create_pod(spec) {
+            Ok(pod) => {
+                let price = pod.cost_per_hr.expect("the guard keeps only priced pods");
+                self.db.intent_created(intent, &pod.id, price, now_secs())?;
+                Ok(pod)
+            }
+            Err(e) => {
+                self.db.intent_refused(intent, now_secs())?;
+                Err(e)
+            }
+        }
+    }
+    fn tick(&self) -> Result<()> {
+        self.pods.tick()
+    }
+    fn intent_outcome(&self, intent: i64) -> Result<IntentOutcome> {
+        self.pods.intent_outcome(intent)
+    }
+    fn claim_admission(&self) -> ClaimAdmission<'_> {
+        self.pods.claim_admission()
+    }
+}
+
+/// How Runpod's 400 says no machine matches.
+const NO_CAPACITY: &str =
+    "Bad Request: There are no longer any instances available with the requested specifications.";
 
 /// A scratch directory and, inside it, an empty `results` directory. Failed sets live beside `results`
 /// (`gather::failed_dir`), so keeping `results` one level down keeps them out of the shared temp dir, where a
@@ -535,7 +630,7 @@ fn reconcile_keeps_a_pod_too_young_to_be_listed() {
     assert_eq!(pod_status(&db, "old"), "terminated");
 }
 
-/// POOT-1638 (c): a pod RunPod still lists is never touched, and reconcile never deletes at RunPod.
+/// POOT-1638 (c): a pod RunPod still lists, with no warm window over, is never touched.
 /// Mutation: invert the `listed.contains` test and the listed pod is recorded terminated.
 #[test]
 fn reconcile_never_touches_a_pod_runpod_still_lists() {
@@ -549,33 +644,6 @@ fn reconcile_never_touches_a_pod_runpod_still_lists() {
     assert_eq!(pod_status(&db, "listed"), "busy");
     assert_eq!(cloud.ids(), vec!["listed".to_string()]);
     assert!(cloud.deleted.borrow().is_empty());
-}
-
-/// POOT-1638 (d): an expired warm run whose pod is gone is aborted; one still inside its window is kept,
-/// and so is an expired one whose pod RunPod still lists (the next exec or reap owns that pod). Mutation:
-/// skip the abort loop, or drop the `warm_until <= now` filter in `expired_warm_execs`.
-#[test]
-fn reconcile_aborts_an_expired_warm_run_with_a_gone_pod_only() {
-    let db = Db::open(":memory:").unwrap();
-    let warm = |id: &str, pod: &str, until: String| {
-        let mut run = exec_run(id);
-        run.pod_id = Some(pod.into());
-        db.create_run_with_owner(&run, Some(&ExecOwner::current().unwrap()))
-            .unwrap();
-        db.set_pod(id, pod, Some("1.2.3.4"), Some(40000)).unwrap();
-        db.set_warm(id, &until).unwrap();
-    };
-    warm("expired-gone", "pod-a", iso_in_minutes(-5));
-    warm("expired-listed", "pod-b", iso_in_minutes(-5));
-    warm("inside-window", "pod-c", iso_in_minutes(30));
-    let cloud = FakePods::default();
-    cloud.seed("pod-b", "poot-orch-x", true);
-    let report = reconcile(&db, &cloud).unwrap();
-    assert_eq!(report.warm_runs_aborted, vec!["expired-gone".to_string()]);
-    let status = |id: &str| db.run_status(id).unwrap().unwrap();
-    assert_eq!(status("expired-gone"), "aborted");
-    assert_eq!(status("expired-listed"), "warm");
-    assert_eq!(status("inside-window"), "warm");
 }
 
 /// The production create path is the guard: `provision_pod` over a [`SpendGuard`] with a halt latched stops at
@@ -600,15 +668,8 @@ fn provisioning_through_the_guard_stops_on_a_latched_halt() {
     let owner = db.pod_owner_prefix().unwrap();
     let mut cfg = provision_cfg(&owner, "run-1");
     cfg.gpu_types = "NVIDIA GeForce RTX 3090";
-    let error = provision_pod(
-        &guard,
-        &cfg,
-        &HashMap::new(),
-        |_, _, _| Ok(()),
-        |_| {},
-        &FakeClock::default(),
-    )
-    .unwrap_err();
+    let error =
+        provision_pod(&guard, &cfg, &HashMap::new(), |_| {}, &FakeClock::default()).unwrap_err();
     assert!(error.downcast_ref::<Unrecoverable>().is_some(), "{error:#}");
     assert!(
         format!("{error:#}").contains("spend halt latched"),
@@ -653,6 +714,817 @@ fn a_spend_session_starts_its_ticker() {
     );
 }
 
+/// The wall clock the spend guard reads and the provisioning clock, one time: a provisioning wait is time
+/// passing for the guard.
+struct WallClock {
+    now: std::rc::Rc<Cell<i64>>,
+    started: i64,
+}
+
+impl WallClock {
+    fn start() -> WallClock {
+        WallClock::starting_at(now_secs())
+    }
+
+    fn starting_at(started: i64) -> WallClock {
+        WallClock {
+            now: std::rc::Rc::new(Cell::new(started)),
+            started,
+        }
+    }
+
+    fn guard<'a>(&self, mock: &crate::runpod::mock::Mock, db: &'a Db) -> SpendGuard<'a> {
+        let now = std::rc::Rc::clone(&self.now);
+        SpendGuard::new(
+            RunPod::with_base("key".into(), mock.base.clone()).unwrap(),
+            db,
+            run_args(&[])
+                .spend
+                .policy(None, Duration::from_secs(3600))
+                .unwrap(),
+            SpendLimits::STANDARD,
+            move || now.get(),
+        )
+    }
+}
+
+impl Clock for WallClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_secs((self.now.get() - self.started).unsigned_abs())
+    }
+    fn sleep(&self, d: Duration) {
+        assert!(self.elapsed() < Duration::from_secs(3600), "runaway wait");
+        self.now.set(self.now.get() + d.as_secs() as i64);
+    }
+}
+
+/// The arguments of a `run` that rents one 3090 without asking a registry for a CUDA floor.
+fn run_args_3090(extra: &[&str]) -> RunArgs {
+    let mut argv = vec![
+        "--gpu-types",
+        "NVIDIA GeForce RTX 3090",
+        "--min-cuda-version",
+        "12.0",
+    ];
+    argv.extend_from_slice(extra);
+    run_args(&argv)
+}
+
+/// The pod record's only writer is the commit that records the create's outcome, so a sweep's record keeps the
+/// time of the POST (here an hour before this test's own clock). Mutation: write the record again once the
+/// create returns and its `created_at` is the time of that second write.
+#[test]
+fn a_sweeps_pod_record_keeps_the_time_of_its_create() {
+    let mock = crate::runpod::mock::Mock::start();
+    mock.state.lock().unwrap().rented = Some(Vec::new());
+    let db = Db::open(":memory:").unwrap();
+    let args = run_args_3090(&[]);
+    stored_sweep(&db, "run-1", &args, &[], &live_owner(), None);
+    let clock = WallClock::starting_at(now_secs() - 3600);
+    let guard = clock.guard(&mock, &db);
+
+    let (pod_id, _, _) = provision(
+        &guard,
+        &args,
+        "ssh-ed25519 AAAA",
+        "run-1",
+        &db,
+        &clock,
+        Duration::ZERO,
+    )
+    .unwrap();
+
+    let record = db.pod_record(&pod_id).unwrap().unwrap();
+    assert_eq!(record.created_at, iso_from_secs(clock.started));
+    assert_eq!(record.status, "provisioning");
+    assert_eq!(db.pod_id_for_run("run-1").unwrap(), Some(pod_id));
+}
+
+/// The same for `exec`.
+#[test]
+fn an_execs_pod_record_keeps_the_time_of_its_create() {
+    let mock = crate::runpod::mock::Mock::start();
+    mock.state.lock().unwrap().rented = Some(Vec::new());
+    let db = Db::open(":memory:").unwrap();
+    let clock = WallClock::starting_at(now_secs() - 3600);
+    let guard = clock.guard(&mock, &db);
+
+    let pod = acquire_exec_pod(
+        &db,
+        &guard,
+        &MockRegistry::resolving_to(DIGEST),
+        &exec_args_with(&[
+            "--cmd",
+            "true",
+            "--gpu-types",
+            "NVIDIA GeForce RTX 3090",
+            "--min-cuda-version",
+            "12.0",
+        ]),
+        "exec-1",
+        &no_warm_probe(),
+        &HashMap::new(),
+        Duration::ZERO,
+    )
+    .unwrap();
+
+    let record = db.pod_record(&pod.pod_id).unwrap().unwrap();
+    assert_eq!(record.created_at, iso_from_secs(clock.started));
+    assert_eq!(record.status, "busy");
+    assert_eq!(record.current_run.as_deref(), Some("exec-1"));
+}
+
+/// A provisioning clock during whose first wait a human types `halt --now`.
+struct HaltedWhileWaiting<'a> {
+    wall: &'a WallClock,
+    db: &'a Db,
+}
+
+impl Clock for HaltedWhileWaiting<'_> {
+    fn elapsed(&self) -> Duration {
+        self.wall.elapsed()
+    }
+    fn sleep(&self, d: Duration) {
+        self.db
+            .latch_halt(crate::db::HaltKind::Now, "test", self.wall.now.get())
+            .unwrap();
+        self.wall.sleep(d);
+    }
+}
+
+/// The tick that adopts a pod may delete it in the same step (a `halt --now`, a hard stop, the maximum age).
+/// Provisioning treats that pod as gone: it never waits for its endpoint, and its record stays `terminated`.
+/// Mutation: report the adopted pod as live whatever the ledger says and it is polled until the provision
+/// timeout.
+#[test]
+fn an_adopted_pod_that_was_already_deleted_is_not_waited_for() {
+    let mock = rents_but_answers(&[(500, "boom")]);
+    let db = Db::open(":memory:").unwrap();
+    let args = run_args_3090(&["--provision-timeout-s", "1"]);
+    stored_sweep(&db, "run-1", &args, &[], &live_owner(), None);
+    let wall = WallClock::start();
+    let guard = wall.guard(&mock, &db);
+    let clock = HaltedWhileWaiting {
+        wall: &wall,
+        db: &db,
+    };
+
+    let error = provision(
+        &guard,
+        &args,
+        "ssh-ed25519 AAAA",
+        "run-1",
+        &db,
+        &clock,
+        Duration::ZERO,
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("spend halt latched"),
+        "{error:#}"
+    );
+    assert_eq!(
+        mock.count("GET /v2/pods/pod-1"),
+        0,
+        "the deleted pod was never asked for"
+    );
+    assert_eq!(mock.count("DELETE /v2/pods/pod-1"), 1);
+    assert_eq!(pod_status(&db, "pod-1"), "terminated");
+    assert_eq!(mock.count("POST /v2/pods"), 1);
+}
+
+/// A mock whose creates rent a pod even when the answer is lost, and a 3090 provision over the real guard.
+fn rents_but_answers(answers: &[(u16, &str)]) -> crate::runpod::mock::Mock {
+    let mock = crate::runpod::mock::Mock::start();
+    {
+        let mut state = mock.state.lock().unwrap();
+        state.rented = Some(Vec::new());
+        state.next_creates = answers
+            .iter()
+            .map(|(status, detail)| {
+                (
+                    *status,
+                    format!(r#"{{"title":"t","status":{status},"detail":"{detail}"}}"#),
+                )
+            })
+            .collect();
+    }
+    mock
+}
+
+fn cfg_3090<'a>(owner: &'a PodOwnerPrefix, run_id: &'a str) -> ProvisionCfg<'a> {
+    ProvisionCfg {
+        gpu_types: "NVIDIA GeForce RTX 3090",
+        cloud: CloudChoice::All,
+        ..provision_cfg(owner, run_id)
+    }
+}
+
+/// SC-006, end to end through the production provision loop: Runpod answers 500 "no instances" and rents the
+/// pod anyway (witnessed 2026-10-04). No second create is sent; the loop waits for the list that resolves
+/// the intent and takes that pod, so exactly one pod exists. Mutation: classify 5xx as capacity again (`500`
+/// in `refused_for_certain` and `status >= 500` in `is_capacity`) and the SECURE create rents a second pod.
+#[test]
+fn an_ambiguous_create_is_adopted_and_no_second_pod_is_bought() {
+    let mock = rents_but_answers(&[(
+        500,
+        "There are no longer any instances available with the requested specifications.",
+    )]);
+    let db = Db::open(":memory:").unwrap();
+    db.create_run(&exec_run("exec-1")).unwrap();
+    let clock = WallClock::start();
+    let guard = clock.guard(&mock, &db);
+    let owner = db.pod_owner_prefix().unwrap();
+
+    let pod = provision_pod(
+        &guard,
+        &cfg_3090(&owner, "exec-1"),
+        &HashMap::new(),
+        |_| {},
+        &clock,
+    )
+    .unwrap();
+
+    assert_eq!(mock.rented().len(), 1, "exactly one pod exists");
+    assert_eq!(mock.count("POST /v2/pods"), 1);
+    assert_eq!(
+        (pod.pod_id.as_str(), pod.host.as_str()),
+        ("pod-1", "1.2.3.4")
+    );
+    assert_eq!(
+        pod.placement,
+        Placement {
+            cloud: CloudType::Community,
+            cost_per_hr: Some(0.25)
+        }
+    );
+    assert!(
+        clock.elapsed() >= Duration::from_secs(120),
+        "no list before twice the listing grace judges the create: {:?}",
+        clock.elapsed()
+    );
+    assert!(db.open_intents().unwrap().is_empty());
+    assert_eq!(
+        db.pod_id_for_run("exec-1").unwrap().as_deref(),
+        Some("pod-1")
+    );
+}
+
+/// An ambiguous create that rented nothing costs one wait: two lists without it, then the next cloud is tried.
+#[test]
+fn an_ambiguous_create_that_rented_nothing_lets_provisioning_go_on() {
+    let mock = crate::runpod::mock::Mock::start();
+    mock.state
+        .lock()
+        .unwrap()
+        .next_creates
+        .push_back((502, "bad gateway".into()));
+    let db = Db::open(":memory:").unwrap();
+    let clock = WallClock::start();
+    let guard = clock.guard(&mock, &db);
+    let owner = db.pod_owner_prefix().unwrap();
+    let cfg = cfg_3090(&owner, "run-1");
+    let mut strays = Vec::new();
+    let mut checks = PriceCheck {
+        catalog: None,
+        strays: &mut strays,
+        clock: &clock,
+    };
+
+    let (pod, placement) = create_in_first_cloud(
+        &guard,
+        &cfg,
+        &HashMap::new(),
+        "NVIDIA GeForce RTX 3090",
+        &mut checks,
+    )
+    .unwrap();
+
+    assert_eq!(
+        (pod.id.as_str(), placement.cloud),
+        ("pod-1", CloudType::Secure)
+    );
+    assert_eq!(mock.count("POST /v2/pods"), 2);
+    assert_eq!(db.intent_outcome(1).unwrap(), IntentOutcome::Absent);
+    assert!(
+        clock.elapsed() >= Duration::from_secs(180),
+        "two lists, a minute apart"
+    );
+}
+
+/// While the list cannot be read nothing is sent, and `--give-up-after-min` ends the wait as `Cancelled` with
+/// the intent still open. Mutation: let the wait's `Cancelled` count as a capacity miss and the SECURE cloud
+/// is tried: the guard reads the balance for a second create before it finds the class blocked.
+#[test]
+fn a_wait_for_an_unresolved_create_ends_at_give_up_and_leaves_it_open() {
+    let mock = rents_but_answers(&[(500, "boom")]);
+    mock.state.lock().unwrap().list_fails = true;
+    let db = Db::open(":memory:").unwrap();
+    let clock = WallClock::start();
+    let guard = clock.guard(&mock, &db);
+    let owner = db.pod_owner_prefix().unwrap();
+    let cfg = ProvisionCfg {
+        give_up_after: Some(Duration::from_secs(600)),
+        ..cfg_3090(&owner, "run-1")
+    };
+
+    let error = provision_pod(&guard, &cfg, &HashMap::new(), |_| {}, &clock).unwrap_err();
+
+    assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
+    assert_may_be_billing(&format!("{error:#}"), &owner.intent_name(1));
+    assert_eq!(db.open_intents().unwrap().len(), 1);
+    assert_eq!(mock.count("POST /v2/pods"), 1);
+    assert_eq!(
+        mock.count("GET /v2/billing/balance"),
+        1,
+        "no second create was attempted"
+    );
+    assert!(
+        clock.elapsed() < Duration::from_secs(660),
+        "{:?}",
+        clock.elapsed()
+    );
+}
+
+/// What a command that ends over a create with no known outcome has to say: which pod, that it may bill, and
+/// what deletes it.
+fn assert_may_be_billing(text: &str, pod_name: &str) {
+    for part in [
+        pod_name,
+        "may be billing",
+        "`poot-orchestrator reap`",
+        "2 minutes",
+    ] {
+        assert!(text.contains(part), "no {part:?} in: {text}");
+    }
+}
+
+/// A signal that ends an `exec` or a sweep while a create has no known outcome says that its pod may be
+/// billing, under its name, instead of saying there is none. Mutation: drop the warning from either path.
+#[test]
+fn a_signal_with_an_unresolved_create_says_its_pod_may_be_billing() {
+    let logpath = unique_temp_dir("signal-warning").join("log");
+    set_log_sink(&logpath);
+    let db = Db::open(":memory:").unwrap();
+    let owner = db.pod_owner_prefix().unwrap();
+    db.create_run(&exec_run("exec-1")).unwrap();
+    db.create_run(&sweep_run("run-1", "provisioning", None))
+        .unwrap();
+    let of_exec = ledger_intent(&db, "exec-1", now_secs());
+    let of_sweep = ledger_intent(&db, "run-1", now_secs());
+    let new_lines = |seen: &mut usize| {
+        let log = std::fs::read_to_string(&logpath).unwrap();
+        let new = log[*seen..].to_string();
+        *seen = log.len();
+        new
+    };
+    let mut seen = 0;
+
+    exec_signal_teardown(&db, &FakePods::default(), "exec-1", false).unwrap();
+    let said = new_lines(&mut seen);
+    assert_may_be_billing(&said, &owner.intent_name(of_exec));
+    assert!(!said.contains("no pod to tear down"), "{said}");
+    assert!(!said.contains(&owner.intent_name(of_sweep)), "{said}");
+
+    finalize_on_signal(&db, &FakePods::default(), "run-1", false).unwrap();
+    assert_may_be_billing(&new_lines(&mut seen), &owner.intent_name(of_sweep));
+}
+
+/// The warning never stands between a signal and the teardown: when the create intents cannot be read, the
+/// run's pod is still deleted, and nothing claims there is no unresolved create. Mutation: return the read's
+/// error before the teardown and both pods stay.
+#[test]
+fn a_signal_tears_the_pod_down_even_when_the_intents_cannot_be_read() {
+    let db = Db::open(":memory:").unwrap();
+    db.pod_owner_prefix().unwrap();
+    let cloud = FakePods::default();
+    for (run, pod) in [("exec-1", "pod-exec"), ("run-1", "pod-sweep")] {
+        let record = if run == "exec-1" {
+            exec_run(run)
+        } else {
+            sweep_run(run, "provisioning", None)
+        };
+        db.create_run(&record).unwrap();
+        db.set_pod(run, pod, None, None).unwrap();
+        cloud.seed(pod, "n", true);
+    }
+    db.break_intent_reads();
+
+    exec_signal_teardown(&db, &cloud, "exec-1", false).unwrap();
+    finalize_on_signal(&db, &cloud, "run-1", false).unwrap();
+
+    assert_eq!(*cloud.deleted.borrow(), ["pod-exec", "pod-sweep"]);
+}
+
+/// A process died while its create had no answer. The next start resolves the intent before it does anything
+/// else: the adopted pod becomes its run's, the opening reap keeps it, and the same request resumes onto it.
+/// Mutations: drop the run attach from `intent_created` and the reap deletes the pod, leaving the request to
+/// buy another; drop `resolve_open_intents` and the run has no pod to resume onto.
+#[test]
+fn a_crash_with_an_unresolved_create_resumes_onto_its_pod() {
+    let mock = crate::runpod::mock::Mock::start();
+    mock.state.lock().unwrap().rented = Some(Vec::new());
+    let db = Db::open(":memory:").unwrap();
+    let args = run_args(&[]);
+    stored_sweep(&db, "run-1", &args, &[], &dead_owner(), None);
+    let clock = WallClock::start();
+    let intent = ledger_intent(&db, "run-1", clock.started - 5);
+    let name = db.pod_owner_prefix().unwrap().intent_name(intent);
+    mock.state.lock().unwrap().rented = Some(vec![("pod-1".into(), name)]);
+    let guard = clock.guard(&mock, &db);
+
+    resolve_open_intents(&db, &guard, &clock, None).unwrap();
+    reap(&db, &guard, false).unwrap();
+    let (resumed, endpoint) = resolve_run(&db, &guard, &args, &[], "abc", Duration::ZERO).unwrap();
+
+    assert_eq!(resumed.id, "run-1");
+    assert_eq!(resumed.pod_id.as_deref(), Some("pod-1"));
+    assert!(endpoint.is_some());
+    assert_eq!(mock.rented().len(), 1, "the pod was kept");
+    assert_eq!(mock.count("POST /v2/pods"), 0, "none was bought");
+    assert_eq!(pod_status(&db, "pod-1"), "busy", "the resume claimed it");
+}
+
+/// A clock whose first sleep makes a late pod appear in the cloud.
+struct AppearsLate<'a> {
+    cloud: &'a FakePods,
+    name: String,
+}
+
+impl Clock for AppearsLate<'_> {
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn sleep(&self, _d: Duration) {
+        assert!(
+            self.cloud.deleted.borrow().is_empty(),
+            "looked on after the delete"
+        );
+        self.cloud.seed("late-pod", &self.name, true);
+    }
+}
+
+/// `halt --now` does not stop while a create has no known outcome: the pod that shows up in a later list is
+/// deleted too, and it goes through the ledger. Mutation: reap once and return and the late pod stays.
+#[test]
+fn halt_now_waits_for_the_pod_of_an_unresolved_create_and_deletes_it() {
+    let db = Db::open(":memory:").unwrap();
+    let intent = ledger_intent(&db, "run-1", now_secs());
+    let cloud = FakePods::default();
+    let clock = AppearsLate {
+        cloud: &cloud,
+        name: db.pod_owner_prefix().unwrap().intent_name(intent),
+    };
+
+    assert_eq!(halt_now(&db, &cloud, &clock).unwrap(), 1);
+
+    assert_eq!(*cloud.deleted.borrow(), ["late-pod"]);
+    assert!(db.open_intents().unwrap().is_empty());
+    let billed = db.spend_pods(None, 0).unwrap();
+    assert_eq!(billed.len(), 1);
+    assert!(billed[0].deleted_at.is_some());
+}
+
+/// A clock that makes a pod appear in the cloud during the first wait, and gives up on a loop that never ends.
+struct AppearsOnce<'a> {
+    cloud: &'a FakePods,
+    name: String,
+    sleeps: Cell<u32>,
+}
+
+impl Clock for AppearsOnce<'_> {
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn sleep(&self, _d: Duration) {
+        assert!(self.sleeps.get() < 50, "runaway halt loop");
+        if self.sleeps.get() == 0 {
+            self.cloud.seed("late-pod", &self.name, true);
+        }
+        self.sleeps.set(self.sleeps.get() + 1);
+    }
+}
+
+/// A refused delete in the first pass does not end `halt --now`: it goes on to retry that pod and to wait for
+/// the pod of a create with no known outcome. Mutation: return the first pass's delete error and the late pod
+/// is never looked for.
+#[test]
+fn halt_now_goes_on_after_a_refused_delete_while_a_create_is_unresolved() {
+    let db = Db::open(":memory:").unwrap();
+    let intent = ledger_intent(&db, "run-1", now_secs());
+    let owner = db.pod_owner_prefix().unwrap();
+    let cloud = FakePods::default();
+    cloud.seed("orphan", &owner.intent_name(99), true);
+    cloud.refuse_next_deletes.set(1);
+    let clock = AppearsOnce {
+        cloud: &cloud,
+        name: owner.intent_name(intent),
+        sleeps: Cell::new(0),
+    };
+
+    assert_eq!(halt_now(&db, &cloud, &clock).unwrap(), 2);
+
+    assert_eq!(*cloud.deleted.borrow(), ["orphan", "late-pod"]);
+    assert!(db.open_intents().unwrap().is_empty());
+}
+
+/// With nothing unresolved and nothing in the ledger, a listed pod whose delete was refused still keeps
+/// `halt --now` going: it never reports success over a pod it could not delete. Mutation: judge it done by the
+/// ledger and the intents alone.
+#[test]
+fn halt_now_does_not_succeed_over_a_pod_it_could_not_delete() {
+    let db = Db::open(":memory:").unwrap();
+    let owner = db.pod_owner_prefix().unwrap();
+    let cloud = FakePods::default();
+    cloud.seed("orphan", &owner.intent_name(99), true);
+    cloud.refuse_next_deletes.set(3);
+
+    assert_eq!(halt_now(&db, &cloud, &FakeClock::default()).unwrap(), 1);
+
+    assert!(cloud.ids().is_empty());
+}
+
+/// A ledger pod `pod_id` known for 100 seconds: past the listing grace, so a list without it makes
+/// `reconcile_listed` record it gone.
+fn pod_known_past_the_grace(db: &Db, pod_id: &str) {
+    let intent = ledger_intent(db, "run-1", now_secs() - 300);
+    db.intent_created(intent, pod_id, 0.22, now_secs() - 100)
+        .unwrap();
+}
+
+/// `halt --now` sends a DELETE for every pod the ledger has live, even when a list no longer shows a pod known
+/// past the grace: a list that omits a live pod must not stand in for its delete. Mutation: delete by id only
+/// what the ledger still has live after the list was reconciled, and no DELETE is sent.
+#[test]
+fn halt_now_sends_a_delete_for_a_ledger_pod_the_list_omits_past_the_grace() {
+    let db = Db::open(":memory:").unwrap();
+    pod_known_past_the_grace(&db, "omitted-pod");
+    let cloud = FakePods::default();
+
+    assert_eq!(halt_now(&db, &cloud, &FakeClock::default()).unwrap(), 1);
+
+    assert_eq!(*cloud.deleted.borrow(), ["omitted-pod"]);
+}
+
+/// While that DELETE is refused, `halt --now` does not return: neither the list that omits the pod nor the
+/// ledger that then records it gone is a confirmation. Mutations: only move the by-id deletes ahead of the
+/// list, taking the ids from the ledger each time, and the reconcile drops the pod and the command succeeds
+/// with no delete accepted.
+#[test]
+fn halt_now_does_not_succeed_until_the_delete_of_an_omitted_ledger_pod_does() {
+    let db = Db::open(":memory:").unwrap();
+    pod_known_past_the_grace(&db, "omitted-pod");
+    let cloud = FakePods::default();
+    cloud.refuse_next_deletes.set(4);
+    let clock = FakeClock::default();
+
+    assert_eq!(halt_now(&db, &cloud, &clock).unwrap(), 1);
+
+    assert_eq!(*cloud.deleted.borrow(), ["omitted-pod"]);
+    assert_eq!(cloud.refuse_next_deletes.get(), 0, "every refusal was met");
+    assert_eq!(
+        clock.sleeps.borrow().len(),
+        4,
+        "one try before each list, and a wait after each refusal"
+    );
+}
+
+/// A cloud in which a second pod, already past the listing grace, enters the ledger while the first DELETE is
+/// in flight.
+struct RecordsDuringDelete<'a> {
+    db: &'a Db,
+    cloud: &'a FakePods,
+    recorded: Cell<bool>,
+}
+
+impl PodApi for RecordsDuringDelete<'_> {
+    fn get_pod(&self, id: &str) -> Result<Pod> {
+        self.cloud.get_pod(id)
+    }
+    fn list_pods(&self) -> Result<Vec<Pod>> {
+        self.cloud.list_pods()
+    }
+    fn gpu_catalog(&self) -> Result<GpuCatalog> {
+        self.cloud.gpu_catalog()
+    }
+    fn delete_pod(&self, id: &str) -> Result<()> {
+        if !self.recorded.replace(true) {
+            pod_known_past_the_grace(self.db, "recorded-meanwhile");
+        }
+        self.cloud.delete_pod(id)
+    }
+}
+
+/// A pod that enters the ledger while the deletes by id are running gets its DELETE too, although the next list
+/// omits it and the ledger then records it gone. Mutation: reconcile the list before remembering what the
+/// ledger has live, and the command succeeds with one pod never sent a DELETE.
+#[test]
+fn halt_now_deletes_a_pod_recorded_while_its_first_deletes_run() {
+    let db = Db::open(":memory:").unwrap();
+    pod_known_past_the_grace(&db, "omitted-pod");
+    let cloud = FakePods::default();
+    let racing = RecordsDuringDelete {
+        db: &db,
+        cloud: &cloud,
+        recorded: Cell::new(false),
+    };
+
+    assert_eq!(halt_now(&db, &racing, &FakeClock::default()).unwrap(), 2);
+
+    assert_eq!(
+        *cloud.deleted.borrow(),
+        ["omitted-pod", "recorded-meanwhile"]
+    );
+}
+
+/// The pods the ledger knows are deleted before the first list is read, so a list that fails does not keep
+/// them alive; the command still fails with the list's error, naming any pod whose delete was not accepted.
+#[test]
+fn halt_now_deletes_the_known_pods_before_a_first_list_that_fails() {
+    let db = Db::open(":memory:").unwrap();
+    pod_known_past_the_grace(&db, "known-pod");
+    let cloud = FakePods::default();
+    cloud.refuse_list.set(true);
+
+    let error = halt_now(&db, &cloud, &FakeClock::default()).unwrap_err();
+
+    assert_eq!(*cloud.deleted.borrow(), ["known-pod"]);
+    assert!(format!("{error:#}").contains("503"), "{error:#}");
+    assert!(!format!("{error:#}").contains("known-pod"), "{error:#}");
+
+    pod_known_past_the_grace(&db, "stuck-pod");
+    cloud.refuse_delete.set(true);
+    let error = halt_now(&db, &cloud, &FakeClock::default()).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("stuck-pod") && text.contains("not confirmed deleted"),
+        "{text}"
+    );
+}
+
+/// A clock that notes what had been deleted by its first wait, then lets the runs be read again.
+struct HealsRunReads<'a> {
+    db: &'a Db,
+    cloud: &'a FakePods,
+    deleted_by_the_first_wait: RefCell<Option<Vec<String>>>,
+}
+
+impl Clock for HealsRunReads<'_> {
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn sleep(&self, _d: Duration) {
+        let mut first = self.deleted_by_the_first_wait.borrow_mut();
+        assert!(first.is_none(), "it healed after one wait");
+        *first = Some(self.cloud.deleted.borrow().clone());
+        self.db.break_run_reads(false);
+    }
+}
+
+/// Bookkeeping that fails does not hold back the deletes by id: they need only the ledger. Mutation: run the
+/// stale-claim and list passes, which read the runs, ahead of the deletes and give up on their error.
+#[test]
+fn halt_now_deletes_by_id_while_other_bookkeeping_fails() {
+    let db = Db::open(":memory:").unwrap();
+    pod_known_past_the_grace(&db, "known-pod");
+    let cloud = FakePods::default();
+    db.break_run_reads(true);
+    let clock = HealsRunReads {
+        db: &db,
+        cloud: &cloud,
+        deleted_by_the_first_wait: RefCell::new(None),
+    };
+
+    assert_eq!(halt_now(&db, &cloud, &clock).unwrap(), 1);
+
+    assert_eq!(
+        clock.deleted_by_the_first_wait.into_inner(),
+        Some(vec!["known-pod".to_string()])
+    );
+}
+
+/// `halt --now` deletes only what is this database's: the pods of its ledger, by id, and listed pods under its
+/// owner prefix. A pod of another database, an unrelated pod and a pod record the ledger does not have are
+/// left alone. Mutation: seed the deletes by id from the pod records and the recorded stranger is deleted.
+#[test]
+fn halt_now_deletes_only_its_ledgers_pods_and_its_prefix() {
+    let db = Db::open(":memory:").unwrap();
+    pod_known_past_the_grace(&db, "ledger-pod");
+    db.create_pod_record("recorded-stranger", "L40S", "SECURE", None, "img")
+        .unwrap();
+    let other = Db::open(":memory:").unwrap().pod_owner_prefix().unwrap();
+    let cloud = FakePods::default();
+    cloud.seed("other-databases-pod", &other.intent_name(1), true);
+    cloud.seed("unrelated-pod", "someones-other-pod", true);
+    cloud.seed("recorded-stranger", "someones-recorded-pod", true);
+    cloud.seed(
+        "prefixed-orphan",
+        &db.pod_owner_prefix().unwrap().intent_name(99),
+        true,
+    );
+
+    assert_eq!(halt_now(&db, &cloud, &FakeClock::default()).unwrap(), 2);
+
+    assert_eq!(*cloud.deleted.borrow(), ["ledger-pod", "prefixed-orphan"]);
+    assert_eq!(
+        cloud.ids(),
+        ["other-databases-pod", "unrelated-pod", "recorded-stranger"]
+    );
+}
+
+/// A first list that fails ends `halt --now` at once with its error (a missing or revoked key shows at once).
+#[test]
+fn halt_now_returns_the_error_of_a_first_list_that_fails() {
+    let db = Db::open(":memory:").unwrap();
+    let cloud = FakePods::default();
+    cloud.refuse_list.set(true);
+    let clock = FakeClock::default();
+
+    let error = halt_now(&db, &cloud, &clock).unwrap_err();
+
+    assert!(format!("{error:#}").contains("503"), "{error:#}");
+    assert!(clock.sleeps.borrow().is_empty());
+}
+
+/// `halt --now` deletes a pod the ledger knows even when the list does not show it yet. Mutation: delete only
+/// what is listed and the young ledger pod stays.
+#[test]
+fn halt_now_deletes_a_ledger_pod_the_list_does_not_show_yet() {
+    let db = Db::open(":memory:").unwrap();
+    let intent = ledger_intent(&db, "run-1", now_secs());
+    db.intent_created(intent, "unlisted-pod", 0.22, now_secs())
+        .unwrap();
+    let cloud = FakePods::default();
+
+    assert_eq!(halt_now(&db, &cloud, &FakeClock::default()).unwrap(), 1);
+
+    assert_eq!(*cloud.deleted.borrow(), ["unlisted-pod"]);
+    assert!(db.spend_live_pods().unwrap().is_empty());
+}
+
+/// A pod list or tick that fails while an unresolved create is waited for ends provisioning: nothing says
+/// whether a pod was rented, so no other cloud is tried. Mutation: pass the wait's error through as it is and
+/// the loop counts it as a capacity miss.
+#[test]
+fn a_wait_that_fails_ends_provisioning() {
+    struct Broken(Cell<u32>);
+    impl PodApi for Broken {
+        fn get_pod(&self, _id: &str) -> Result<Pod> {
+            unimplemented!("no pod is made")
+        }
+        fn list_pods(&self) -> Result<Vec<Pod>> {
+            unimplemented!("no pod is made")
+        }
+        fn gpu_catalog(&self) -> Result<GpuCatalog> {
+            unimplemented!("no price cap")
+        }
+        fn delete_pod(&self, _id: &str) -> Result<()> {
+            unimplemented!("no pod is made")
+        }
+    }
+    impl PodCreate for Broken {
+        fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
+            self.0.set(self.0.get() + 1);
+            Err(CreateHold::Ambiguous {
+                intent: 1,
+                cause: "timeout".into(),
+            }
+            .into())
+        }
+        fn tick(&self) -> Result<()> {
+            if self.0.get() > 0 {
+                bail!("database is locked");
+            }
+            Ok(())
+        }
+        fn intent_outcome(&self, _intent: i64) -> Result<IntentOutcome> {
+            unimplemented!("the tick fails first")
+        }
+        fn claim_admission(&self) -> ClaimAdmission<'_> {
+            unimplemented!("no pod is taken over")
+        }
+    }
+    let owner = Db::open(":memory:").unwrap().pod_owner_prefix().unwrap();
+    let pods = Broken(Cell::new(0));
+
+    let error = provision_pod(
+        &pods,
+        &cfg_3090(&owner, "run-1"),
+        &HashMap::new(),
+        |_| {},
+        &FakeClock::default(),
+    )
+    .unwrap_err();
+
+    assert!(error.downcast_ref::<Unrecoverable>().is_some(), "{error:#}");
+    assert_eq!(
+        pods.0.get(),
+        1,
+        "one create, no other cloud and no other pass"
+    );
+}
+
 /// The spend ledger follows reconcile: a pod a successful list no longer shows stops accruing, and a young one
 /// stays. Mutation: drop the ledger loop in `reconcile_listed` and the old pod stays live.
 #[test]
@@ -660,17 +1532,65 @@ fn reconcile_closes_ledger_pods_runpod_no_longer_lists() {
     let db = Db::open(":memory:").unwrap();
     let now = now_secs();
     for (pod, age) in [("old", 3600), ("young", 5)] {
-        let intent = db.spend_intent("run-1", pod, 0.22, now - age).unwrap();
-        db.spend_intent_created(intent, pod, 0.22).unwrap();
+        let intent = ledger_intent(&db, "run-1", now - age);
+        db.intent_created(intent, pod, 0.22, now - age).unwrap();
     }
     reconcile_listed(&db, &[], now).unwrap();
     let live: Vec<String> = db
         .spend_live_pods()
         .unwrap()
         .into_iter()
-        .filter_map(|p| p.pod_id)
+        .map(|p| p.pod_id)
         .collect();
     assert_eq!(live, ["young"]);
+}
+
+/// An adopted pod is first known long after its create, so the listing grace counts from when it was
+/// recorded: a list requested before another observer adopted it, or soon after, does not make it gone, in
+/// the ledger or in its record. Once it has been known for the grace, a list without it does. Mutations:
+/// anchor the grace on the create (`created_at`) in either loop of `reconcile_listed`.
+#[test]
+fn a_pod_adopted_moments_ago_survives_a_list_that_does_not_show_it() {
+    let db = Db::open(":memory:").unwrap();
+    db.create_run(&exec_run("exec-1")).unwrap();
+    let adopted_at = now_secs();
+    let intent = ledger_intent(&db, "exec-1", adopted_at - 200);
+    db.intent_created(intent, "pod-1", 0.22, adopted_at)
+        .unwrap();
+    let live = |db: &Db| -> Vec<String> {
+        let rows = db.spend_live_pods().unwrap();
+        rows.into_iter().map(|p| p.pod_id).collect()
+    };
+
+    for after in [-1, 0, LISTING_GRACE_SECS - 1] {
+        reconcile_listed(&db, &[], adopted_at + after).unwrap();
+        assert_eq!(live(&db), ["pod-1"], "the ledger, list at {after} s");
+        assert_eq!(
+            pod_status(&db, "pod-1"),
+            "provisioning",
+            "the record, list at {after} s"
+        );
+    }
+
+    reconcile_listed(&db, &[], adopted_at + LISTING_GRACE_SECS).unwrap();
+    assert!(live(&db).is_empty());
+    assert_eq!(pod_status(&db, "pod-1"), "terminated");
+}
+
+/// An open create intent of `plan`, sent at `sent_at`.
+fn ledger_intent(db: &Db, plan: &str, sent_at: i64) -> i64 {
+    db.insert_intent(
+        &NewIntent {
+            plan_id: plan,
+            class: "NVIDIA GeForce RTX 3090",
+            gpu: "NVIDIA GeForce RTX 3090",
+            cloud: "SECURE",
+            rate: 0.22,
+            liability: 0.66,
+        },
+        sent_at,
+    )
+    .unwrap()
 }
 
 /// POOT-1638 (e): the pod's `updated_at` is unchanged by being recorded gone (the dashboard ends its billing
@@ -694,33 +1614,38 @@ fn reap_records_gone_pods_from_its_own_list() {
     assert_eq!(pod_status(&db, "p1"), "terminated");
 }
 
-/// SC-001: `provision_pod` creates a pod and the process dies before it is recorded (`on_create`
-/// fails). The pod exists in the cloud with no DB record, and `reap_targets` still selects it, by
-/// the state database's prefix. Selecting by the old `poot-bench-` prefix (or any prefix the
-/// created name does not carry) leaves it running.
+/// SC-001: a pod exists in the cloud with no DB record (here the fake creates it and records nothing), and
+/// `reap_targets` still selects it, by the state database's prefix. Selecting by the old `poot-bench-` prefix
+/// (or any prefix the created name does not carry) leaves it running.
 #[test]
 fn reap_selects_a_pod_whose_creation_crashed_before_it_was_recorded() {
     let db = Db::open(":memory:").unwrap();
     let owner = db.pod_owner_prefix().unwrap();
     let cloud = FakePods::default();
 
-    let crash = provision_pod(
-        &cloud,
-        &provision_cfg(&owner, "run-1"),
-        &HashMap::new(),
-        |_, _, _| bail!("crashed before the pod was recorded"),
-        |_| {},
-        &FakeClock::default(),
-    )
-    .unwrap_err();
-    assert!(format!("{crash:#}").contains("crashed before"), "{crash:#}");
+    cloud
+        .create_pod(&CreateSpec {
+            owner: &owner,
+            run_id: "run-1",
+            class: "NVIDIA L40S",
+            image: "img",
+            gpu_type_id: "NVIDIA L40S",
+            cloud_type: CloudType::Secure,
+            gpu_count: 1,
+            container_disk_gb: 10,
+            ports: &["22/tcp"],
+            env: &HashMap::new(),
+            network_volume_id: None,
+            data_center_ids: &[],
+        })
+        .unwrap();
 
     let pods = cloud.list_pods().unwrap();
     assert_eq!(pods.len(), 1, "the create call went through");
     assert_eq!(
         pods[0].name,
-        owner.pod_name("run-1", 1),
-        "named <owner prefix><run id>-a<attempt>"
+        owner.intent_name(1),
+        "named <owner prefix>i<intent id>"
     );
     assert!(
         db.live_pod_ids().unwrap().is_empty(),
@@ -749,8 +1674,8 @@ fn reap_never_selects_another_state_databases_pod() {
         "the two databases have their own prefixes"
     );
     let cloud = FakePods::default();
-    cloud.seed("pod-a", &owner_a.pod_name("run-1", 1), true);
-    cloud.seed("pod-b", &owner_b.pod_name("run-1", 1), true);
+    cloud.seed("pod-a", &owner_a.intent_name(1), true);
+    cloud.seed("pod-b", &owner_b.intent_name(1), true);
 
     let pods = cloud.list_pods().unwrap();
     for force in [false, true] {
@@ -776,7 +1701,7 @@ fn reap_reports_a_pod_the_api_would_not_delete() {
     let db = Db::open(":memory:").unwrap();
     let owner = db.pod_owner_prefix().unwrap();
     let cloud = FakePods::refusing_deletes();
-    cloud.seed("stuck-pod", &owner.pod_name("run-1", 1), true);
+    cloud.seed("stuck-pod", &owner.intent_name(1), true);
 
     let err = reap(&db, &cloud, false).unwrap_err();
     assert!(
@@ -915,7 +1840,7 @@ fn stale_run_abort_failure_keeps_the_pod_recorded_live() {
     stored_sweep(&db, "run-1", &args, &[], &dead_owner(), Some("pod-1"));
 
     let stuck = FakePods::refusing_deletes();
-    let err = resolve_run(&db, &stuck, &args, &[], "abc").unwrap_err();
+    let err = resolve_run(&db, &stuck, &args, &[], "abc", Duration::ZERO).unwrap_err();
     assert!(format!("{err:#}").contains("pod-1"), "{err:#}");
     assert_eq!(db.run_status("run-1").unwrap().as_deref(), Some("sweeping"));
     assert_eq!(
@@ -924,7 +1849,7 @@ fn stale_run_abort_failure_keeps_the_pod_recorded_live() {
     );
 
     let cloud = FakePods::default();
-    let (fresh, endpoint) = resolve_run(&db, &cloud, &args, &[], "abc").unwrap();
+    let (fresh, endpoint) = resolve_run(&db, &cloud, &args, &[], "abc", Duration::ZERO).unwrap();
     assert_ne!(fresh.id, "run-1", "a new run replaces the aborted one");
     assert_eq!(endpoint, None);
     assert_eq!(db.run_status("run-1").unwrap().as_deref(), Some("aborted"));
@@ -934,22 +1859,43 @@ fn stale_run_abort_failure_keeps_the_pod_recorded_live() {
     );
 }
 
-/// A pod RunPod reports RUNNING without an SSH endpoint yet is booting, not gone: a second `run` of the same
-/// request leaves the run and its pod alone and starts its own. Mutation: judge a no-endpoint pod gone
-/// (`None if within_provision_window => Gone`) and the pod is deleted and the run aborted.
+/// A pod RunPod reports RUNNING without an SSH endpoint yet is booting, not gone: the same request resumes its
+/// dead owner's run once the pod publishes the endpoint, instead of buying a second pod beside it. Mutations:
+/// judge a no-endpoint pod gone (`None if within_provision_window => Gone`) and the pod is deleted; decide
+/// `Leave` for a booting pod and the request gets a new run.
 #[test]
-fn a_booting_pod_is_not_aborted() {
+fn a_booting_pod_is_waited_for_and_resumed() {
     let db = Db::open(":memory:").unwrap();
     let args = run_args(&[]);
     stored_sweep(&db, "run-1", &args, &[], &dead_owner(), Some("pod-1"));
     let cloud = FakePods::default();
-    cloud.seed("pod-1", "poot-orch-x-run-1-a1", false);
+    cloud.seed("pod-1", "poot-orch-x-i1", false);
+    cloud.publishes_ssh_at_read.set(Some(3));
 
-    let (fresh, _) = resolve_run(&db, &cloud, &args, &[], "abc").unwrap();
+    let (resumed, endpoint) = resolve_run(&db, &cloud, &args, &[], "abc", Duration::ZERO).unwrap();
+
+    assert_eq!(resumed.id, "run-1");
+    assert_eq!(endpoint, Some(("1.2.3.4".into(), 40022)));
+    assert_eq!(cloud.ids(), ["pod-1"]);
+    assert!(cloud.deleted.borrow().is_empty());
+}
+
+/// A booting pod that publishes nothing within the provision timeout is deleted and its run aborted, so the new
+/// run buys a pod only once the old one is gone.
+#[test]
+fn a_booting_pod_that_never_publishes_is_deleted_before_a_new_run() {
+    let db = Db::open(":memory:").unwrap();
+    let args = run_args(&["--provision-timeout-s", "0"]);
+    stored_sweep(&db, "run-1", &args, &[], &dead_owner(), Some("pod-1"));
+    let cloud = FakePods::default();
+    cloud.seed("pod-1", "poot-orch-x-i1", false);
+
+    let (fresh, endpoint) = resolve_run(&db, &cloud, &args, &[], "abc", Duration::ZERO).unwrap();
 
     assert_ne!(fresh.id, "run-1");
-    assert_eq!(db.run_status("run-1").unwrap().as_deref(), Some("sweeping"));
-    assert_eq!(cloud.ids(), ["pod-1"]);
+    assert_eq!(endpoint, None);
+    assert_eq!(*cloud.deleted.borrow(), ["pod-1"]);
+    assert_eq!(db.run_status("run-1").unwrap().as_deref(), Some("aborted"));
 }
 
 /// Two `run`s with different models in one state database each get their own run, and neither touches the
@@ -964,7 +1910,15 @@ fn concurrent_runs_of_different_models_never_touch_each_other() {
     let cloud = FakePods::default();
     cloud.seed("pod-a", "poot-orch-x-run-a-a1", true);
 
-    let (b, endpoint) = resolve_run(&db, &cloud, &args, &named_models(&["b"]), "abc").unwrap();
+    let (b, endpoint) = resolve_run(
+        &db,
+        &cloud,
+        &args,
+        &named_models(&["b"]),
+        "abc",
+        Duration::ZERO,
+    )
+    .unwrap();
 
     assert_ne!(b.id, "run-a");
     assert_eq!(endpoint, None);
@@ -984,10 +1938,10 @@ fn a_run_with_a_live_owner_is_not_resumed_and_its_pod_is_not_reaped() {
     let args = run_args(&[]);
     stored_sweep(&db, "run-1", &args, &[], &live_owner(), Some("pod-1"));
     let cloud = FakePods::default();
-    let name = db.pod_owner_prefix().unwrap().pod_name("run-1", 1);
+    let name = db.pod_owner_prefix().unwrap().intent_name(1);
     cloud.seed("pod-1", &name, true);
 
-    let (fresh, _) = resolve_run(&db, &cloud, &args, &[], "abc").unwrap();
+    let (fresh, _) = resolve_run(&db, &cloud, &args, &[], "abc", Duration::ZERO).unwrap();
 
     assert_ne!(fresh.id, "run-1");
     let targets = reap_targets(
@@ -1008,7 +1962,7 @@ fn a_matching_request_resumes_a_run_whose_owner_is_dead() {
     let cloud = FakePods::default();
     cloud.seed("pod-1", "poot-orch-x-run-1-a1", true);
 
-    let (resumed, endpoint) = resolve_run(&db, &cloud, &args, &[], "abc").unwrap();
+    let (resumed, endpoint) = resolve_run(&db, &cloud, &args, &[], "abc", Duration::ZERO).unwrap();
 
     assert_eq!(resumed.id, "run-1");
     assert!(endpoint.is_some());
@@ -1054,7 +2008,15 @@ fn a_non_matching_request_never_resumes() {
             &dead_owner(),
             None,
         );
-        let (run, _) = resolve_run(&db, &FakePods::default(), &other, &models, "abc").unwrap();
+        let (run, _) = resolve_run(
+            &db,
+            &FakePods::default(),
+            &other,
+            &models,
+            "abc",
+            Duration::ZERO,
+        )
+        .unwrap();
         assert_ne!(run.id, "run-1", "{case}");
         assert_eq!(
             db.run_status("run-1").unwrap().as_deref(),
@@ -1164,19 +2126,7 @@ fn provision_all_on(
         give_up_after: Some(Duration::ZERO),
         ..provision_cfg(&owner, "run-1")
     };
-    let landed = RefCell::new(None);
-    provision_pod(
-        cloud,
-        &cfg,
-        &HashMap::new(),
-        |_, _, placement| {
-            *landed.borrow_mut() = Some(placement);
-            Ok(())
-        },
-        |_| {},
-        clock,
-    )?;
-    Ok(landed.into_inner().expect("on_create ran"))
+    Ok(provision_pod(cloud, &cfg, &HashMap::new(), |_| {}, clock)?.placement)
 }
 
 fn provision_all(cloud: &FakePods, max_price_per_hour: Option<f64>) -> Result<Placement> {
@@ -1236,10 +2186,9 @@ fn cloud_all_asks_community_first_and_stops_there() {
 #[test]
 fn cloud_all_falls_back_from_community_to_secure_on_the_wire() {
     let cloud = FakePods::default();
-    cloud.refuse_community_with.replace(Some((
-        500,
-        "There are no instances currently available".into(),
-    )));
+    cloud
+        .refuse_community_with
+        .replace(Some((400, NO_CAPACITY.into())));
     cloud.secure_cost.set(Some(2.49));
 
     let landed = provision_all(&cloud, None).unwrap();
@@ -1457,9 +2406,13 @@ fn a_capped_run_records_the_pod_it_kept_with_its_cloud_and_price() {
     cloud.community_cost.set(Some(1.69));
     cloud.secure_cost.set(Some(0.5));
     let args = run_args(&["--cloud", "all", "--max-price-per-hour", "1.0"]);
+    stored_sweep(&db, "run-1", &args, &[], &live_owner(), None);
 
     let (pod_id, _, _) = provision(
-        &cloud,
+        &Recorded {
+            pods: &cloud,
+            db: &db,
+        },
         &args,
         "ssh-ed25519 AAAA",
         "run-1",
@@ -1497,7 +2450,10 @@ fn a_capped_exec_records_its_pod_cloud_and_price() {
 
     let pod = acquire_exec_pod(
         &db,
-        &cloud,
+        &Recorded {
+            pods: &cloud,
+            db: &db,
+        },
         &MockRegistry::resolving_to(DIGEST),
         &a,
         "exec-1",
@@ -1547,8 +2503,15 @@ fn reuse_cannot_bypass_the_price_cap() {
         cloud.seed("pod-warm", "poot-orch-x-old-a1", true);
         let mut argv = vec!["--max-price-per-hour", "1.0"];
         argv.extend_from_slice(extra);
-        resolve_run(&db, &cloud, &run_args(&argv), &named_models(&["m"]), "abc")
-            .map(|(_, endpoint)| endpoint.is_some())
+        resolve_run(
+            &db,
+            &cloud,
+            &run_args(&argv),
+            &named_models(&["m"]),
+            "abc",
+            Duration::ZERO,
+        )
+        .map(|(_, endpoint)| endpoint.is_some())
     };
 
     assert!(!reuse(Some(2.0), &[]).unwrap(), "over the cap: not adopted");
@@ -1980,7 +2943,7 @@ fn a_second_exec_never_touches_the_first_execs_running_pod() {
     db.assign_pod("pod-first", "exec-first").unwrap();
     cloud.seed(
         "pod-first",
-        &db.pod_owner_prefix().unwrap().pod_name("exec-first", 1),
+        &db.pod_owner_prefix().unwrap().intent_name(1),
         true,
     );
 
@@ -2048,8 +3011,9 @@ fn an_unresponsive_warm_pod_is_not_probed_again_within_the_miss_window() {
     assert!(cloud.deleted.borrow().is_empty());
 }
 
-/// A pod RunPod lists as running but without an ssh endpoint cannot be adopted; it is closed with its own
-/// reason (it still exists), not as "no longer exists", and not deleted.
+/// A pod RunPod lists as running but without an ssh endpoint cannot be adopted. It still exists, so unlike a gone
+/// one its record stays warm, and its window ends it. Mutation: close the record in the `NoEndpoint` arm and no
+/// pass deletes the pod at the end of its window.
 #[test]
 fn a_warm_pod_without_an_ssh_endpoint_is_distinguished_from_a_gone_one() {
     let (db, cloud, _) = warm_pod_fixture(false);
@@ -2060,10 +3024,7 @@ fn a_warm_pod_without_an_ssh_endpoint_is_distinguished_from_a_gone_one() {
     assert_ne!(pod.pod_id, "pod-warm");
     assert!(probed.is_empty(), "no ssh to a pod with no endpoint");
     assert!(cloud.deleted.borrow().is_empty());
-    assert_eq!(
-        db.pod_record("pod-warm").unwrap().unwrap().status,
-        "terminated"
-    );
+    assert_eq!(db.run_status("exec-warm").unwrap().as_deref(), Some("warm"));
     assert_eq!(
         judge_warm_pod(
             &cloud,
@@ -2155,15 +3116,8 @@ fn cloud_secure_does_not_fall_back_to_community() {
         give_up_after: Some(Duration::ZERO),
         ..provision_cfg(&owner, "run-1")
     };
-    let err = provision_pod(
-        &cloud,
-        &cfg,
-        &HashMap::new(),
-        |_, _, _| Ok(()),
-        |_| {},
-        &FakeClock::default(),
-    )
-    .unwrap_err();
+    let err =
+        provision_pod(&cloud, &cfg, &HashMap::new(), |_| {}, &FakeClock::default()).unwrap_err();
 
     assert!(format!("{err:#}").contains("no SECURE capacity"), "{err:#}");
     assert_eq!(cloud.bodies.borrow().len(), 1);
@@ -2245,7 +3199,8 @@ fn the_sweep_pod_ttl_covers_its_budget_and_is_armed_first() {
     assert_eq!(ttl, Duration::from_secs(600 * 2 * 3) + POD_TTL_MARGIN);
 
     let pod = LocalPod::new(0);
-    ready_pod(&pod, Duration::from_secs(1), ttl).unwrap();
+    let db = Db::open(":memory:").unwrap();
+    ready_pod(&db, "pod-1", &pod, Duration::from_secs(1), ttl).unwrap();
     assert_eq!(pod.commands(), [pod_ttl_command(ttl)]);
 }
 
@@ -2308,6 +3263,8 @@ fn exec_args_with(extra: &[&str]) -> ExecArgs {
 struct LocalPod {
     dir: PathBuf,
     commands: std::sync::Mutex<Vec<String>>,
+    /// How many more times arming the pod-side TTL succeeds.
+    ttl_arms: std::sync::atomic::AtomicU32,
 }
 
 impl LocalPod {
@@ -2327,7 +3284,15 @@ impl LocalPod {
         LocalPod {
             dir,
             commands: Default::default(),
+            ttl_arms: u32::MAX.into(),
         }
+    }
+
+    /// A pod on which only the first timer, the one armed at the start, can be armed.
+    fn arming_only_once() -> LocalPod {
+        let pod = LocalPod::new(0);
+        pod.ttl_arms.store(1, std::sync::atomic::Ordering::SeqCst);
+        pod
     }
 
     fn sandboxed(&self, text: &str) -> String {
@@ -2356,8 +3321,13 @@ impl Remote for LocalPod {
     fn ssh_until(&self, cmd: &str, deadline: Instant) -> Result<ssh::Run, ssh::DeadlineError> {
         self.commands.lock().unwrap().push(cmd.to_string());
         if cmd.contains(POD_TTL_PID_FILE) {
+            use std::sync::atomic::Ordering::SeqCst;
+            let armed = self
+                .ttl_arms
+                .try_update(SeqCst, SeqCst, |left| left.checked_sub(1))
+                .is_ok();
             return Ok(ssh::Run {
-                code: 0,
+                code: if armed { 0 } else { 255 },
                 stdout: String::new(),
                 stderr: String::new(),
             });
@@ -2395,8 +3365,8 @@ fn exec_on_fake_pod(a: &ExecArgs, remote: &LocalPod) -> (Result<()>, Db, FakePod
     let cloud = FakePods::default();
     cloud.seed("pod-1", "poot-orch-x-exec-1-a1", true);
     let logpath = unique_temp_dir("log").join("exec-1.log");
-    let result = exec_on_pod(&db, &cloud, remote, a, "exec-1", &logpath, &fake_exec_pod());
-    (result, db, cloud)
+    let end = exec_on_pod(&db, &cloud, remote, a, "exec-1", &logpath, &fake_exec_pod());
+    (end.result, db, cloud)
 }
 
 /// SC-002: a remote command past `--max-cmd` is killed at the deadline with the typed timeout, and
@@ -2546,6 +3516,12 @@ impl PodCreate for SharedPods {
     }
     fn tick(&self) -> Result<()> {
         Ok(())
+    }
+    fn intent_outcome(&self, _intent: i64) -> Result<IntentOutcome> {
+        unimplemented!("the fake makes no create intents")
+    }
+    fn claim_admission(&self) -> ClaimAdmission<'_> {
+        unimplemented!("no pod is taken over")
     }
 }
 
@@ -2802,7 +3778,8 @@ fn a_new_run_records_the_repeats_it_was_asked_for() {
         panic!("`run` parses to Command::Run");
     };
 
-    let (run, _) = resolve_run(&db, &FakePods::default(), &args, &[], "abc").unwrap();
+    let (run, _) =
+        resolve_run(&db, &FakePods::default(), &args, &[], "abc", Duration::ZERO).unwrap();
 
     assert_eq!(run.repeats, 5);
 }
@@ -3023,7 +4000,8 @@ fn extending_the_sets_of_a_finished_run_runs_only_the_new_repeats() {
 
     let db = Db::open(":memory:").unwrap();
     let args = run_args(&["--repeats", "10", "--extend-set", set]);
-    let (run, _) = resolve_run(&db, &FakePods::default(), &args, &[], "abc").unwrap();
+    let (run, _) =
+        resolve_run(&db, &FakePods::default(), &args, &[], "abc", Duration::ZERO).unwrap();
     assert_eq!(db.set_id(&run.id).unwrap(), set);
 
     let dirs = run.model_snapshot_dirs(&format!("{set}-dense"));
@@ -3128,7 +4106,6 @@ fn capacity_refused_for_several_passes_is_waited_out_with_growing_pauses() {
         &cloud,
         &two_gpu_cfg(&owner),
         &HashMap::new(),
-        |_, _, _| Ok(()),
         |pass| waiting.borrow_mut().push(pass),
         &clock,
     )
@@ -3162,7 +4139,6 @@ fn a_non_capacity_refusal_fails_at_once() {
         &cloud,
         &two_gpu_cfg(&owner),
         &HashMap::new(),
-        |_, _, _| Ok(()),
         |_| {},
         &clock,
     )
@@ -3189,7 +4165,6 @@ fn a_400_saying_the_image_is_not_available_fails_at_once() {
         &cloud,
         &provision_cfg(&owner, "run-1"),
         &HashMap::new(),
-        |_, _, _| Ok(()),
         |_| {},
         &clock,
     )
@@ -3222,15 +4197,8 @@ fn one_cloud_refusing_for_good_does_not_end_the_wait_while_the_other_lacks_capac
         };
         let clock = FakeClock::default();
 
-        provision_pod(
-            &cloud,
-            &cfg,
-            &HashMap::new(),
-            |_, _, _| Ok(()),
-            |_| {},
-            &clock,
-        )
-        .unwrap_or_else(|e| panic!("{refusing}: {e:#}"));
+        provision_pod(&cloud, &cfg, &HashMap::new(), |_| {}, &clock)
+            .unwrap_or_else(|e| panic!("{refusing}: {e:#}"));
 
         assert_eq!(clock.sleeps.borrow().len(), 1, "{refusing}");
         assert_eq!(cloud.ids().len(), 1, "{refusing}");
@@ -3248,15 +4216,8 @@ fn every_cloud_refusing_for_good_is_unrecoverable() {
         ..provision_cfg(&owner, "run-1")
     };
 
-    let err = provision_pod(
-        &cloud,
-        &cfg,
-        &HashMap::new(),
-        |_, _, _| Ok(()),
-        |_| {},
-        &FakeClock::default(),
-    )
-    .unwrap_err();
+    let err =
+        provision_pod(&cloud, &cfg, &HashMap::new(), |_| {}, &FakeClock::default()).unwrap_err();
 
     assert!(err.downcast_ref::<Unrecoverable>().is_some(), "{err:#}");
     assert_eq!(cloud.creates.get(), 2);
@@ -3274,15 +4235,7 @@ fn giving_up_names_the_gpu_types_tried() {
         ..two_gpu_cfg(&owner)
     };
 
-    let err = provision_pod(
-        &cloud,
-        &cfg,
-        &HashMap::new(),
-        |_, _, _| Ok(()),
-        |_| {},
-        &clock,
-    )
-    .unwrap_err();
+    let err = provision_pod(&cloud, &cfg, &HashMap::new(), |_| {}, &clock).unwrap_err();
 
     let cancelled = err.downcast_ref::<Cancelled>().expect("cancelled");
     assert!(
@@ -3318,24 +4271,17 @@ fn a_pod_lost_after_repeat_two_is_replaced_and_only_the_rest_runs() {
                     run_id: "run-1",
                     ..provision_cfg(&self.owner, "run-1")
                 };
-                let (id, _, _) = provision_pod(
-                    self.cloud,
+                let pod = provision_pod(
+                    &Recorded {
+                        pods: self.cloud,
+                        db: self.db,
+                    },
                     &cfg,
                     &HashMap::new(),
-                    |id, gpu, placement| {
-                        self.db.create_pod_record(
-                            id,
-                            gpu,
-                            &placement.cloud.to_string(),
-                            placement.cost_per_hr,
-                            "img",
-                        )?;
-                        self.db.set_pod("run-1", id, None, None)
-                    },
                     |_| {},
                     &FakeClock::default(),
                 )?;
-                self.pod = Some(id);
+                self.pod = Some(pod.pod_id);
             }
             self.statuses
                 .push(self.db.run_status("run-1")?.unwrap_or_default());
@@ -3386,6 +4332,7 @@ fn a_pod_lost_after_repeat_two_is_replaced_and_only_the_rest_runs() {
     };
     db.create_run_with_owner(&run, Some(&live_owner())).unwrap();
     let cloud = FakePods::default();
+    cloud.secure_cost.set(Some(0.5));
     let (scratch, results) = scratch_results("heal-results");
     let mut sim = Sim {
         db: &db,
@@ -3424,7 +4371,15 @@ fn a_reused_pod_is_not_reprovisioned() {
     cloud.seed("pod-warm", "poot-orch-x-old-a1", true);
     let args = run_args(&["--reuse-pod", "pod-warm"]);
 
-    let (run, endpoint) = resolve_run(&db, &cloud, &args, &named_models(&["m"]), "abc").unwrap();
+    let (run, endpoint) = resolve_run(
+        &db,
+        &cloud,
+        &args,
+        &named_models(&["m"]),
+        "abc",
+        Duration::ZERO,
+    )
+    .unwrap();
 
     assert_eq!(cloud.created.get(), 0);
     assert_eq!(run.pod_id.as_deref(), Some("pod-warm"));
@@ -3436,6 +4391,7 @@ fn a_reused_pod_is_not_reprovisioned() {
         &missing,
         &named_models(&["m"]),
         "abc",
+        Duration::ZERO,
     )
     .unwrap_err();
     assert!(err.downcast_ref::<Unrecoverable>().is_some(), "{err:#}");
@@ -3453,8 +4409,8 @@ fn the_opening_reap_spares_the_idle_pod_a_reuse_names() {
     db.set_pod_endpoint("pod-kept", "1.2.3.4", 40022).unwrap();
     db.release_pod("pod-kept").unwrap();
     let cloud = FakePods::default();
-    cloud.seed("pod-kept", &owner.pod_name("run-finished", 1), true);
-    cloud.seed("pod-orphan", &owner.pod_name("run-lost", 1), true);
+    cloud.seed("pod-kept", &owner.intent_name(1), true);
+    cloud.seed("pod-orphan", &owner.intent_name(2), true);
 
     let reaped = reap(&db, &cloud, false).unwrap();
 
@@ -3469,6 +4425,7 @@ fn the_opening_reap_spares_the_idle_pod_a_reuse_names() {
         &run_args(&["--reuse-pod", "pod-kept"]),
         &named_models(&["m"]),
         "abc",
+        Duration::ZERO,
     )
     .unwrap();
     assert_eq!(run.pod_id.as_deref(), Some("pod-kept"));
@@ -3655,16 +4612,15 @@ fn floor_cfg<'a>(owner: &'a PodOwnerPrefix, floor: Option<&str>) -> ProvisionCfg
 fn provision_with(cloud: &FakePods, floor: Option<&str>) -> (String, FakeClock) {
     let owner = Db::open(":memory:").unwrap().pod_owner_prefix().unwrap();
     let clock = FakeClock::default();
-    let (id, _, _) = provision_pod(
+    let pod = provision_pod(
         cloud,
         &floor_cfg(&owner, floor),
         &HashMap::new(),
-        |_, _, _| Ok(()),
         |_| {},
         &clock,
     )
     .unwrap();
-    (id, clock)
+    (pod.pod_id, clock)
 }
 
 /// A numeric floor: a 13.2 host passes a 13.0 floor, and 13.10 passes 13.9 (as numbers). Nothing is

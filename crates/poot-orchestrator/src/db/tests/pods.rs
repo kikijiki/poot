@@ -1,5 +1,26 @@
 use super::*;
 
+impl Db {
+    /// Seed a `provisioning` pod record created now, for a test about what happens to an existing record. The
+    /// program itself writes one only through `intent_created`.
+    pub(crate) fn create_pod_record(
+        &self,
+        id: &str,
+        gpu_type: &str,
+        cloud: &str,
+        cost_per_hr: Option<f64>,
+        image: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'provisioning', ?6, ?6)",
+            params![id, gpu_type, cloud, cost_per_hr, image, now],
+        )?;
+        Ok(())
+    }
+}
+
 #[test]
 fn pick_idle_pod_matches_idle_image_with_ssh() {
     let pods = vec![

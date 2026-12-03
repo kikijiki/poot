@@ -29,7 +29,6 @@ pub(crate) const CAPACITY: usize = 512;
 pub(crate) const HEADS: usize = 2;
 pub(crate) const HEAD_DIM: usize = 128;
 
-pub(super) const HOST_ALLOCATION: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
 pub(super) const DMA_BUF: &[ShareMechanism] = &[ShareMechanism::DmaBuf];
 
 /// A staging cost of `latency_ns` and `bytes_per_second`.
@@ -54,18 +53,20 @@ pub(crate) fn memory(
         domain,
         share: ShareMechanisms { export, import },
         staging: Queried::Unknown,
+        visibility_ns: Queried::Unknown,
+        completion_wait_ns: Queried::Unknown,
         host_memory_bytes: Queried::Known(HOST_MEMORY),
     }
 }
 
-/// A `Host` device that exports its host allocation and imports nothing.
+/// A `Host` device that exports a dma-buf of its allocations and imports nothing.
 pub(crate) fn exporter() -> MemoryTopology {
-    memory(MemoryDomain::Host, HOST_ALLOCATION, &[])
+    memory(MemoryDomain::Host, DMA_BUF, &[])
 }
 
-/// A `Host` device that imports a host allocation and exports nothing.
+/// A `Host` device that imports a dma-buf and exports nothing.
 pub(crate) fn importer() -> MemoryTopology {
-    memory(MemoryDomain::Host, &[], HOST_ALLOCATION)
+    memory(MemoryDomain::Host, &[], DMA_BUF)
 }
 
 /// A `Host` device that shares nothing.

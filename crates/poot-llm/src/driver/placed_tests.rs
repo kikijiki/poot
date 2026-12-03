@@ -22,7 +22,7 @@ use poot_blocks::sampling::SampleSpec;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Collectives, Coordinator, CoordinatorDevice, DetailedTiming, Device, DeviceDispatch,
-    DeviceGroup, DeviceTime, DispatchDeviceTime, Engine, Executor, GroupSupport, HostAllocation,
+    DeviceGroup, DeviceTime, DispatchDeviceTime, DmaBuf, Engine, Executor, GroupSupport,
     MeasuredDeviceTime, NativeCounters, RegionLoader, ShareError, SharedMemory, SupportBound,
     TimingOptions,
 };
@@ -557,32 +557,16 @@ struct Region {
     _guard: AllocGuard,
 }
 
-impl HostAllocation for Region {
-    fn bytes(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 struct Alloc {
     /// The native element capacity the buffer was allocated with.
     elems: usize,
     /// The allocation: this device's own, or one another device exported and this one imported.
-    memory: Arc<dyn HostAllocation>,
+    memory: Arc<Region>,
 }
 
 impl Alloc {
     fn data(&self) -> std::sync::MutexGuard<'_, Vec<u8>> {
-        self.memory
-            .as_any()
-            .downcast_ref::<Region>()
-            .expect("the fakes share only their own allocations")
-            .bytes
-            .lock()
-            .unwrap()
+        self.memory.bytes.lock().unwrap()
     }
 }
 
@@ -607,7 +591,7 @@ enum Recorded {
 /// A fake device; `SIDE` makes two of them two device types, which no peer copy joins.
 struct Interp<const SIDE: u8 = 0> {
     index: usize,
-    /// Whether the device exports and imports a host allocation, so it shares a home with a device that does.
+    /// Whether the device exports and imports dma-bufs, so it shares a home with a device that does.
     shares: bool,
     /// Whether the device has memory of its own, as a discrete GPU does, rather than allocating from the host's.
     local: bool,
@@ -727,10 +711,9 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
     }
 
     /// A `Host` device, which states the size of the host's memory as a runtime does: far more than these
-    /// models hold, so the rows' device budgets are what bind. One that shares exports and imports a host
-    /// allocation.
+    /// models hold, so the rows' device budgets are what bind. One that shares exports and imports dma-bufs.
     fn memory_topology(&self) -> poot_target::MemoryTopology {
-        const HOST_ALLOCATION: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
+        const DMA_BUF: &[ShareMechanism] = &[ShareMechanism::DmaBuf];
         let domain = if self.local {
             MemoryDomain::Local
         } else {
@@ -741,8 +724,8 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
         match self.shares {
             true => poot_target::MemoryTopology {
                 share: poot_target::ShareMechanisms {
-                    export: HOST_ALLOCATION,
-                    import: HOST_ALLOCATION,
+                    export: DMA_BUF,
+                    import: DMA_BUF,
                 },
                 ..topology
             },
@@ -755,10 +738,16 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
         buffer: &Buf,
         mechanism: ShareMechanism,
     ) -> Result<SharedMemory, ShareError> {
-        if !self.shares || mechanism != ShareMechanism::HostAllocation {
+        if !self.shares {
             return Err(ShareError::Unsupported(mechanism));
         }
-        Ok(SharedMemory::HostAllocation(Arc::clone(&buffer.memory)))
+        Ok(SharedMemory::DmaBuf(DmaBuf {
+            fd: std::fs::File::open("/dev/null")
+                .expect("the null device")
+                .into(),
+            bytes: buffer.data().len() as u64,
+            exporter: Rc::new(Arc::clone(&buffer.memory)),
+        }))
     }
 
     fn import(
@@ -768,9 +757,14 @@ impl<const SIDE: u8> Device for Interp<SIDE> {
         elems: usize,
     ) -> Result<Buf, ShareError> {
         match memory {
-            SharedMemory::HostAllocation(allocation) if self.shares => Ok(Rc::new(Alloc {
+            SharedMemory::DmaBuf(dma_buf) if self.shares => Ok(Rc::new(Alloc {
                 elems,
-                memory: Arc::clone(allocation),
+                memory: Arc::clone(
+                    dma_buf
+                        .exporter
+                        .downcast_ref::<Arc<Region>>()
+                        .expect("the fakes share only their own allocations"),
+                ),
             })),
             _ => Err(ShareError::Unsupported(memory.mechanism())),
         }
@@ -2069,7 +2063,7 @@ fn whole_in(handle: &Arc<ModelHandle>) -> (Driver, Rc<World>) {
 }
 
 /// Two devices of two types: device 0 runs the wide steps, device 1 the narrow ones. With `share`, both
-/// export and import a host allocation of one memory, so the planner gives each state one home.
+/// export and import dma-bufs of one memory, so the planner gives each state one home.
 fn coordinator_of_two_types(world: &Rc<World>, share: bool) -> Coordinator {
     let wide = Interp {
         shares: share,
@@ -2221,11 +2215,74 @@ fn a_shared_split_prepares_and_runs_no_handoff() {
         report.states.iter().all(|state| state.homes == 1),
         "{report:?}"
     );
+    let exchanges: Vec<_> = report
+        .shared
+        .iter()
+        .map(|exchange| (exchange.from, exchange.to, exchange.seconds_per_exchange))
+        .collect();
+    assert_eq!(
+        exchanges,
+        [
+            (DeviceId(0), DeviceId(1), None),
+            (DeviceId(1), DeviceId(0), None)
+        ],
+        "each direction of the shared homes, uncosted where nothing was measured"
+    );
     assert_eq!(
         World::tally(&world.replays, 2),
         [10, 7],
         "each device runs its own steps and nothing else"
     );
+}
+
+/// POOT-1279: the capacity planner plans a width split whose devices share one memory. Its recording devices
+/// declare what the planned devices share, so the planned homes are the real ones: each allocated once, on its
+/// exporter, with nothing on the importer and no host staging, as the prepared split holds them.
+///
+/// Mutations, each red: state `ShareMechanisms::NONE` in the planning device's topology (the planned homes are
+/// refused as `HomeError::Mechanism`); record an allocation in `PlanningDevice::import` (the importer's planned
+/// state bytes differ from the prepared split's).
+#[test]
+fn the_planner_plans_a_shared_width_split_with_each_home_once() {
+    let handle = by_token_handle();
+    let world = Rc::new(World::default());
+    let coordinator = coordinator_of_two_types(&world, true);
+    let planned = split_planner(&handle, &coordinator)
+        .plan(split_options(), &serving(), &[])
+        .expect("the shared split plans");
+    let real = Driver::placed(
+        Arc::clone(&handle),
+        Box::new(coordinator),
+        split_options(),
+        split(),
+    )
+    .expect("the split opens")
+    .prepare(&serving())
+    .expect("the split prepares");
+    assert_eq!(real.live_host_staging(), 0, "nothing stages");
+    assert_eq!(planned.footprint.host_staging(), 0);
+    let state = |bytes: Vec<(BufferRole, u64)>| {
+        bytes
+            .into_iter()
+            .filter(|&(role, _)| role == BufferRole::State)
+            .map(|(_, bytes)| bytes)
+            .sum::<u64>()
+    };
+    for (device, live) in real.live_device_bytes() {
+        let planned = planned.footprint.role_bytes(device).expect("bytes");
+        assert_eq!(
+            state(planned),
+            state(live),
+            "{device:?}: planned state bytes against prepared"
+        );
+    }
+    let held: Vec<u64> = real
+        .live_device_bytes()
+        .into_iter()
+        .map(|(_, live)| state(live))
+        .collect();
+    assert!(held[0] > 0, "the exporter holds the homes: {held:?}");
+    assert_eq!(held[1], 0, "the importer allocates none: {held:?}");
 }
 
 /// The two-row paged layout of the rows below: sequences on the shared pool, each in its own slot.

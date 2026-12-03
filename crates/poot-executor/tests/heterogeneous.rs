@@ -18,9 +18,9 @@ use std::time::Duration;
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Collectives, Coordinator, CoordinatorDevice, CoordinatorError, Device, DeviceDispatch,
-    DeviceTime, Engine, EntryId, ExecError, ExecutableId, Executor, HomeError, HostAllocation,
-    LaunchKind, NativeCounters, NoSync, Peering, RouteRefusal, ShareError, SharedMemory,
-    StepInputs, SupportBound,
+    DeviceTime, DmaBuf, Engine, EntryId, ExecError, ExecutableId, Executor, HomeError, LaunchKind,
+    NativeCounters, NoSync, Peering, RouteRefusal, ShareError, SharedMemory, StepInputs,
+    SupportBound,
 };
 use poot_graph_ir::ops::{AttentionKeys, MaskedAttention, attention_live, causal_mask_from_pos};
 use poot_graph_ir::{
@@ -52,7 +52,7 @@ const A: DeviceId = DeviceId(0);
 const B: DeviceId = DeviceId(1);
 const GIB: u64 = 1 << 30;
 
-const HOST_ALLOCATION: &[ShareMechanism] = &[ShareMechanism::HostAllocation];
+const DMA_BUF: &[ShareMechanism] = &[ShareMechanism::DmaBuf];
 
 // ---------------------------------------------------------------------------------------------
 // What the devices of one test share.
@@ -158,28 +158,15 @@ impl Drop for Region {
     }
 }
 
-impl HostAllocation for Region {
-    fn bytes(&self) -> u64 {
-        self.bytes.lock().unwrap().len() as u64
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
 /// A device's handle on an allocation: its own, or one it imported. It owns the handle either way.
 struct Alloc {
-    memory: Arc<dyn HostAllocation>,
+    memory: Arc<Region>,
     elems: usize,
 }
 
 impl Alloc {
     fn region(&self) -> &Region {
-        self.memory
-            .as_any()
-            .downcast_ref()
-            .expect("the fakes share only their own allocations")
+        &self.memory
     }
 }
 
@@ -310,6 +297,8 @@ fn topology(
         domain,
         share: ShareMechanisms { export, import },
         staging: Queried::Unknown,
+        visibility_ns: Queried::Unknown,
+        completion_wait_ns: Queried::Unknown,
         host_memory_bytes: Queried::Known(1 << 40),
     }
 }
@@ -340,11 +329,11 @@ fn apart() -> [Spec; 2] {
     [Spec::ample(MemoryDomain::Local); 2]
 }
 
-/// Two devices of the host's memory, A exporting its host allocation and B importing it.
+/// Two devices of the host's memory, A exporting a dma-buf of its allocation and B importing it.
 fn sharing() -> [Spec; 2] {
     [
-        Spec::ample(MemoryDomain::Host).shares(HOST_ALLOCATION, &[]),
-        Spec::ample(MemoryDomain::Host).shares(&[], HOST_ALLOCATION),
+        Spec::ample(MemoryDomain::Host).shares(DMA_BUF, &[]),
+        Spec::ample(MemoryDomain::Host).shares(&[], DMA_BUF),
     ]
 }
 
@@ -510,11 +499,17 @@ impl<K: Kind> Device for Fake<K> {
         mechanism: ShareMechanism,
     ) -> Result<SharedMemory, ShareError> {
         let declared = self.spec.topology.share.export.contains(&mechanism);
-        if !declared || mechanism != ShareMechanism::HostAllocation {
+        if !declared {
             return Err(ShareError::Unsupported(mechanism));
         }
         buffer.region().visibility.lock().unwrap().shared = true;
-        Ok(SharedMemory::HostAllocation(Arc::clone(&buffer.memory)))
+        Ok(SharedMemory::DmaBuf(DmaBuf {
+            fd: std::fs::File::open("/dev/null")
+                .expect("the null device")
+                .into(),
+            bytes: buffer.region().bytes.lock().unwrap().len() as u64,
+            exporter: Rc::new(Arc::clone(&buffer.memory)),
+        }))
     }
 
     fn import(
@@ -524,7 +519,7 @@ impl<K: Kind> Device for Fake<K> {
         elems: usize,
     ) -> Result<Buf, ShareError> {
         match memory {
-            SharedMemory::HostAllocation(allocation)
+            SharedMemory::DmaBuf(dma_buf)
                 if self
                     .spec
                     .topology
@@ -532,8 +527,12 @@ impl<K: Kind> Device for Fake<K> {
                     .import
                     .contains(&memory.mechanism()) =>
             {
+                let region = dma_buf
+                    .exporter
+                    .downcast_ref::<Arc<Region>>()
+                    .expect("the fakes share only their own allocations");
                 Ok(Rc::new(Alloc {
-                    memory: Arc::clone(allocation),
+                    memory: Arc::clone(region),
                     elems,
                 }))
             }
@@ -1108,7 +1107,7 @@ fn assert_one_shared_home(plan: &ResidencyPlan) {
         Allocation::Shared {
             exporter: A,
             importers: vec![B],
-            mechanism: ShareMechanism::HostAllocation,
+            mechanism: ShareMechanism::DmaBuf,
         }
     );
 }
@@ -1289,7 +1288,7 @@ fn a_shared_home_no_device_declares_is_refused_before_allocation() {
             &error,
             ExecError::Home(refused) if matches!(
                 **refused,
-                HomeError::Mechanism { device: B, mechanism: ShareMechanism::HostAllocation, .. }
+                HomeError::Mechanism { device: B, mechanism: ShareMechanism::DmaBuf, .. }
             )
         ),
         "{error:?}"
@@ -2056,7 +2055,7 @@ fn sharing_set(host: u64) -> TargetSet {
 /// SC-005 over the fakes: each exports exactly the mechanisms its topology declares, and answers
 /// `Unsupported` for any other. The device lanes run the same check over the real devices.
 ///
-/// Mutation: declare `HostAllocation` for export on a fake type that does not implement `export`
+/// Mutation: declare `DmaBuf` for export on a fake type that does not implement `export`
 /// (delete `Fake::export`, leaving the default); the declared mechanism fails.
 #[test]
 fn a_fake_exports_exactly_the_mechanisms_it_declares() {

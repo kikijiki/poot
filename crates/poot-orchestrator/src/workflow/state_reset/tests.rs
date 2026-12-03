@@ -1,0 +1,1025 @@
+//! SC-007: `state reset`, against a state database of the schema it replaces, a fake pod list and a fake
+//! service manager (the real `systemctl` is never run).
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rusqlite::{Connection, params};
+
+use super::*;
+use crate::db::{Db, ExecOwner, HaltKind, NewIntent};
+use crate::runpod::{GpuCatalog, MISS_SPACING_SECS, Pod, PodStatus, RESOLVE_AFTER_SECS};
+
+/// The tables of schema 4, as the last build of it created them (`spend_creates` held the creates, a NULL
+/// `pod_id` being one with no answer, and `spend_halt` the one halt).
+const SCHEMA_4: &str = "
+    CREATE TABLE runs (
+        id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, git_ref TEXT NOT NULL,
+        scenario TEXT NOT NULL, models TEXT NOT NULL, gpu_types TEXT NOT NULL, image TEXT NOT NULL,
+        status TEXT NOT NULL, pod_id TEXT, ssh_host TEXT, ssh_port INTEGER,
+        kind TEXT NOT NULL DEFAULT 'sweep', warm_until TEXT, owner_hostname TEXT, owner_pid INTEGER,
+        owner_boot_id TEXT, owner_start_ticks TEXT, owner_pid_ns TEXT,
+        repeats INTEGER NOT NULL DEFAULT 1, set_id TEXT);
+    CREATE TABLE model_runs (run_id TEXT NOT NULL, model TEXT NOT NULL,
+        setup_done INTEGER NOT NULL DEFAULT 0, sweep_done INTEGER NOT NULL DEFAULT 0, pod_run_id TEXT,
+        gathered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, model));
+    CREATE TABLE pods (id TEXT PRIMARY KEY, gpu_type TEXT NOT NULL, cloud TEXT NOT NULL, cost_per_hr REAL,
+        image TEXT NOT NULL, status TEXT NOT NULL, ssh_host TEXT, ssh_port INTEGER, current_run TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE spend_creates (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+        pod_name TEXT NOT NULL, created_at INTEGER NOT NULL, pod_id TEXT, price_per_hr REAL NOT NULL,
+        deleted_at INTEGER);
+    CREATE TABLE spend_halt (id INTEGER PRIMARY KEY CHECK (id = 1), kind TEXT NOT NULL, reason TEXT NOT NULL,
+        at INTEGER NOT NULL);
+    CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO state_meta (key, value) VALUES ('state_id', '0badcafe');
+    PRAGMA user_version = 4;
+";
+
+/// The spend tables a schema-4 open creates when the file lacks them.
+const OLD_OPEN_TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS spend_creates (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+        pod_name TEXT NOT NULL, created_at INTEGER NOT NULL, pod_id TEXT, price_per_hr REAL NOT NULL,
+        deleted_at INTEGER);
+    CREATE TABLE IF NOT EXISTS spend_halt (id INTEGER PRIMARY KEY CHECK (id = 1), kind TEXT NOT NULL,
+        reason TEXT NOT NULL, at INTEGER NOT NULL);
+";
+
+const OLD_PREFIX: &str = "poot-orch-0badcafe-";
+const NOW: i64 = 2_000_000_000;
+
+/// A directory with a schema-4 database in WAL mode, as the live one is: one finished run, and its pod billed
+/// and deleted.
+struct Old {
+    dir: PathBuf,
+    path: PathBuf,
+    /// Held open, so what it committed is still in the write-ahead log when the reset backs the file up.
+    writer: Connection,
+}
+
+impl Old {
+    fn new(tag: &str) -> Old {
+        let dir =
+            std::env::temp_dir().join(format!("poot-orch-reset-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(&format!(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; {SCHEMA_4}
+                 INSERT INTO runs (id, created_at, updated_at, git_ref, scenario, models, gpu_types, image, status)
+                 VALUES ('run-old', 't', 't', 'r', 's', '', 'g', 'i', 'done');
+                 INSERT INTO spend_creates (plan_id, pod_name, created_at, pod_id, price_per_hr, deleted_at)
+                 VALUES ('run-old', '{OLD_PREFIX}run-old-a1', 100, 'pod-old', 0.22, 200);"
+            ))
+            .unwrap();
+        Old { dir, path, writer }
+    }
+
+    fn sql(&self, sql: &str) {
+        self.writer.execute_batch(sql).unwrap();
+    }
+
+    /// The version and the run ids: what a refused reset must leave as it was.
+    fn contents(&self) -> (i64, Vec<String>) {
+        contents_of(&self.path)
+    }
+
+    fn backups(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".bak-"))
+            .collect()
+    }
+}
+
+impl Drop for Old {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn contents_of(path: &Path) -> (i64, Vec<String>) {
+    let conn = Connection::open(path).unwrap();
+    let version = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    let mut statement = conn.prepare("SELECT id FROM runs ORDER BY id").unwrap();
+    let runs = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    (version, runs)
+}
+
+/// The reset's waits: no real time passes. Each wait is recorded and runs `during`.
+#[derive(Default)]
+struct Waits<'a> {
+    waited: RefCell<Vec<Duration>>,
+    during: Option<&'a dyn Fn()>,
+}
+
+impl Clock for Waits<'_> {
+    fn elapsed(&self) -> Duration {
+        self.waited.borrow().iter().sum()
+    }
+    fn sleep(&self, d: Duration) {
+        self.waited.borrow_mut().push(d);
+        if let Some(during) = self.during {
+            during();
+        }
+    }
+}
+
+/// Runpod's list: the `(id, name)` pods, or an outage.
+#[derive(Default)]
+struct Listed {
+    pods: Vec<(String, String)>,
+    fails: bool,
+    /// From this list call on, `pods_later` are listed too.
+    later_from_call: u32,
+    pods_later: Vec<(String, String)>,
+    /// This list call, counted from 1, fails.
+    fails_on_call: u32,
+    calls: Cell<u32>,
+}
+
+impl PodApi for Listed {
+    fn get_pod(&self, _id: &str) -> Result<Pod> {
+        unimplemented!("a reset reads only the list")
+    }
+    fn list_pods(&self) -> Result<Vec<Pod>> {
+        let call = self.calls.get() + 1;
+        self.calls.set(call);
+        if self.fails || self.fails_on_call == call {
+            bail!("list_pods failed (503)");
+        }
+        let later =
+            (self.later_from_call > 0 && call >= self.later_from_call).then_some(&self.pods_later);
+        Ok(self
+            .pods
+            .iter()
+            .chain(later.into_iter().flatten())
+            .map(|(id, name)| Pod {
+                id: id.clone(),
+                name: name.clone(),
+                status: PodStatus::Running,
+                ssh: Default::default(),
+                cuda_version: None,
+                cost_per_hr: None,
+            })
+            .collect())
+    }
+    fn gpu_catalog(&self) -> Result<GpuCatalog> {
+        unimplemented!("a reset reads only the list")
+    }
+    fn delete_pod(&self, _id: &str) -> Result<()> {
+        unimplemented!("a reset deletes nothing")
+    }
+}
+
+/// A service manager that records what it is told. It checks, at each stop, that the database has not been
+/// switched yet, and at each start which schema the unit would find.
+struct FakeServices {
+    db: PathBuf,
+    running: RefCell<BTreeSet<&'static str>>,
+    calls: RefCell<Vec<String>>,
+    stop_fails: Cell<bool>,
+    /// A schema-4 process that opened the file before the switch finishes its open as a unit is started.
+    old_binary_stamps: Cell<bool>,
+    /// The database path stops being a readable file once the last unit is started again.
+    loses_the_database: Cell<bool>,
+}
+
+impl FakeServices {
+    /// The dashboard and the reconcile timer run; the oneshot reconcile service does not.
+    fn running(db: &Path) -> FakeServices {
+        FakeServices {
+            db: db.to_path_buf(),
+            running: RefCell::new(
+                ["poot-dashboard.service", "poot-reconcile.timer"]
+                    .into_iter()
+                    .collect(),
+            ),
+            calls: RefCell::new(Vec::new()),
+            stop_fails: Cell::new(false),
+            old_binary_stamps: Cell::new(false),
+            loses_the_database: Cell::new(false),
+        }
+    }
+
+    fn record(&self, verb: &str, unit: &str) {
+        self.calls
+            .borrow_mut()
+            .push(format!("{verb} {unit} v{}", contents_of(&self.db).0));
+    }
+}
+
+impl Services for FakeServices {
+    fn is_running(&self, unit: &str) -> Result<bool> {
+        Ok(self.running.borrow().contains(unit))
+    }
+    fn stop(&self, unit: &str) -> Result<()> {
+        if self.stop_fails.get() && unit == "poot-dashboard.service" {
+            bail!("stop failed");
+        }
+        self.record("stop", unit);
+        self.running.borrow_mut().remove(unit);
+        Ok(())
+    }
+    fn start(&self, unit: &str) -> Result<()> {
+        self.record("start", unit);
+        if self.old_binary_stamps.replace(false) {
+            // The end of a schema-4 open: it creates the tables it misses and stamps its version.
+            Connection::open(&self.db)?
+                .execute_batch(&format!("{OLD_OPEN_TABLES} PRAGMA user_version = 4;"))?;
+        }
+        if unit == "poot-reconcile.timer" && self.loses_the_database.get() {
+            // A directory in its place: opening it fails.
+            std::fs::remove_file(&self.db)?;
+            std::fs::create_dir(&self.db)?;
+        }
+        let unit = DASHBOARD_UNITS
+            .into_iter()
+            .find(|known| *known == unit)
+            .unwrap();
+        self.running.borrow_mut().insert(unit);
+        Ok(())
+    }
+}
+
+fn dashboard<'a>(old: &Old, services: &'a FakeServices) -> Dashboard<'a> {
+    let new_binary = old.dir.join("this-binary");
+    std::fs::write(&new_binary, "schema 5 build").unwrap();
+    Dashboard {
+        services,
+        new_binary,
+        installed_binary: old.dir.join("bin/poot-orchestrator-dash"),
+    }
+}
+
+fn refusal(result: Result<ResetReport>) -> ResetRefusal {
+    let error = result.expect_err("the reset is refused");
+    error
+        .downcast::<ResetRefusal>()
+        .unwrap_or_else(|other| panic!("not a refusal: {other:#}"))
+}
+
+/// A reset that proceeds: the old file is backed up with what was still in its log, the new one has this
+/// schema, the same state id (so a pod the old database made is still its own), the latched halt and no run
+/// history; the dashboard units are stopped before the switch, the new binary is installed and the units that
+/// ran are started again. Mutations: skip carrying the state id (a new one is minted); skip carrying the halt;
+/// copy the database file alone as the backup; rebuild before stopping the units.
+#[test]
+fn a_reset_backs_up_keeps_the_state_id_and_the_halt_and_restarts_the_dashboard() {
+    let old = Old::new("proceeds");
+    old.sql("INSERT INTO spend_halt (id, kind, reason, at) VALUES (1, 'mismatch', 'balance', 77)");
+    let services = FakeServices::running(&old.path);
+    let dashboard = dashboard(&old, &services);
+    let listed = Listed {
+        pods: vec![("pod-x".into(), "poot-orch-11111111-i1".into())],
+        ..Listed::default()
+    };
+
+    let report = reset_state(&old.path, &listed, Some(&dashboard), NOW, &Waits::default()).unwrap();
+
+    assert_eq!(report.halts_carried, 1);
+    let db = Db::open(old.path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        format!("{OLD_PREFIX}i1")
+    );
+    let halt = db.spend_halt().unwrap().expect("the halt stays latched");
+    assert_eq!(
+        (halt.kind, halt.reason.as_str(), halt.at),
+        (HaltKind::Mismatch, "balance", 77)
+    );
+    assert_eq!(old.contents(), (SCHEMA_VERSION, vec![]));
+
+    assert_eq!(report.backup, old.dir.join("state.db.bak-20330518T033320Z"));
+    assert_eq!(
+        contents_of(&report.backup),
+        (4, vec!["run-old".to_string()])
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&dashboard.installed_binary).unwrap(),
+        "schema 5 build"
+    );
+    assert_eq!(
+        *services.calls.borrow(),
+        [
+            "stop poot-reconcile.timer v4",
+            "stop poot-dashboard.service v4",
+            "start poot-dashboard.service v5",
+            "start poot-reconcile.timer v5",
+        ]
+    );
+    assert_eq!(
+        report.started,
+        ["poot-dashboard.service", "poot-reconcile.timer"]
+    );
+}
+
+/// A database that no dashboard reads is switched without touching any unit or binary.
+#[test]
+fn a_reset_without_a_dashboard_only_switches_the_database() {
+    let old = Old::new("plain");
+    let report = reset_state(&old.path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
+    assert!(report.started.is_empty());
+    assert_eq!(old.contents().0, SCHEMA_VERSION);
+}
+
+/// Each reason to refuse leaves the database as it was, writes no backup and touches no unit. Mutations: drop
+/// any one check from `refuse_by_database` or `refuse_listed` and its row switches the database.
+#[test]
+fn a_refused_reset_changes_nothing() {
+    type Case = (
+        &'static str,
+        fn(&Old, &mut Listed),
+        fn(&ResetRefusal) -> bool,
+    );
+    let cases: [Case; 4] = [
+        (
+            "an owned pod is listed",
+            |_, listed| {
+                listed
+                    .pods
+                    .push(("pod-live".into(), format!("{OLD_PREFIX}run-x-a1")));
+            },
+            |r| matches!(r, ResetRefusal::OwnedPodsListed(pods) if pods[0].starts_with("pod-live")),
+        ),
+        (
+            "a create has no answer yet",
+            |old, _| {
+                unanswered(old, "run-x", 60);
+            },
+            |r| matches!(r, ResetRefusal::UnansweredTooRecent(names) if names[0].ends_with("run-x-a1")),
+        ),
+        (
+            "a pod too young to be listed",
+            |old, _| {
+                old.sql(&format!(
+                    "INSERT INTO spend_creates (plan_id, pod_name, created_at, pod_id, price_per_hr)
+                     VALUES ('run-x', 'n', {}, 'pod-young', 0.22)",
+                    NOW - 30
+                ));
+            },
+            |r| matches!(r, ResetRefusal::YoungPods(pods) if *pods == ["pod-young"]),
+        ),
+        (
+            "a run with a live process",
+            |old, _| insert_live_run(old),
+            |r| matches!(r, ResetRefusal::LiveRuns(runs) if *runs == ["exec-live"]),
+        ),
+    ];
+    for (case, setup, expected) in cases {
+        let old = Old::new(&case.replace(' ', "-"));
+        let mut listed = Listed::default();
+        setup(&old, &mut listed);
+        let before = old.contents();
+        let services = FakeServices::running(&old.path);
+        let dashboard = dashboard(&old, &services);
+
+        let why = refusal(reset_state(
+            &old.path,
+            &listed,
+            Some(&dashboard),
+            NOW,
+            &Waits::default(),
+        ));
+
+        assert!(expected(&why), "{case}: {why}");
+        assert_eq!(old.contents(), before, "{case}");
+        assert!(services.calls.borrow().is_empty(), "{case}");
+        assert!(old.backups().is_empty(), "{case}");
+        assert!(!dashboard.installed_binary.exists(), "{case}");
+    }
+}
+
+/// A schema-4 create that got no answer, sent `age` seconds before the reset. Its build resolved one only
+/// from inside a `run` or `exec`, which then went on to rent, and `reap` and `halt --now` leave the row.
+fn unanswered(old: &Old, run: &str, age: i64) -> String {
+    let name = format!("{OLD_PREFIX}{run}-a1");
+    old.sql(&format!(
+        "INSERT INTO spend_creates (plan_id, pod_name, created_at, price_per_hr)
+         VALUES ('{run}', '{name}', {}, 0.22)",
+        NOW - age
+    ));
+    name
+}
+
+/// The reset resolves an unanswered create of the old schema itself, by the rule of design 5.7: two successful
+/// lists a minute apart that do not show its name. It waits without the database's write lock, so another
+/// process can still write meanwhile. Mutations: refuse such a row as an open create; take one list; wait
+/// while holding the lock.
+#[test]
+fn a_reset_resolves_an_old_unanswered_create_by_two_spaced_lists() {
+    let old = Old::new("unanswered");
+    unanswered(&old, "run-x", RESOLVE_AFTER_SECS);
+    unanswered(&old, "run-y", 1000);
+    let writes_while_waiting = RefCell::new(Vec::new());
+    let write = || {
+        let other = Connection::open(&old.path).unwrap();
+        let wrote = other.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        writes_while_waiting.borrow_mut().push(wrote.is_ok());
+    };
+    let clock = Waits {
+        during: Some(&write),
+        ..Waits::default()
+    };
+    let listed = Listed::default();
+
+    let report = reset_state(&old.path, &listed, None, NOW, &clock).unwrap();
+
+    assert_eq!(report.unanswered_dropped, 2);
+    assert_eq!(listed.calls.get(), 2);
+    // The wait between the lists, then the one before the version is read again.
+    assert_eq!(
+        *clock.waited.borrow(),
+        [
+            Duration::from_secs(MISS_SPACING_SECS.unsigned_abs()),
+            STAMP_SETTLE
+        ]
+    );
+    assert_eq!(*writes_while_waiting.borrow(), [true, true]);
+    assert_eq!(old.contents().0, SCHEMA_VERSION);
+    assert_eq!(contents_of(&report.backup).0, 4);
+}
+
+/// The reset does not drop an unanswered create it cannot rule out: one a list shows (the first or the
+/// second), one too recent to be judged, one that appears while it waits, or any when the second list fails.
+/// Each leaves the old database as it was.
+#[test]
+fn a_reset_keeps_an_unanswered_create_it_cannot_rule_out() {
+    for shown_from in [1, 2] {
+        let old = Old::new(&format!("unanswered-listed-{shown_from}"));
+        let name = unanswered(&old, "run-x", 1000);
+        let before = old.contents();
+        let listed = Listed {
+            later_from_call: shown_from,
+            pods_later: vec![("pod-rented".into(), name.clone())],
+            ..Listed::default()
+        };
+        let why = refusal(reset_state(
+            &old.path,
+            &listed,
+            None,
+            NOW,
+            &Waits::default(),
+        ));
+        assert!(
+            matches!(&why, ResetRefusal::OwnedPodsListed(pods) if pods[0].starts_with("pod-rented")),
+            "listed from call {shown_from}: {why}"
+        );
+        assert_eq!(listed.calls.get(), shown_from);
+        assert_eq!(old.contents(), before);
+        assert!(old.backups().is_empty());
+    }
+
+    let old = Old::new("unanswered-recent");
+    let name = unanswered(&old, "run-x", RESOLVE_AFTER_SECS - 1);
+    let listed = Listed::default();
+    let why = refusal(reset_state(
+        &old.path,
+        &listed,
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::UnansweredTooRecent(names) if *names == [name.clone()]),
+        "{why}"
+    );
+    assert_eq!(listed.calls.get(), 0);
+
+    let old = Old::new("unanswered-appears");
+    unanswered(&old, "run-x", 1000);
+    let appear = || {
+        unanswered(&old, "run-z", -30);
+    };
+    let clock = Waits {
+        during: Some(&appear),
+        ..Waits::default()
+    };
+    let why = refusal(reset_state(
+        &old.path,
+        &Listed::default(),
+        None,
+        NOW,
+        &clock,
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::UnansweredTooRecent(names) if names[0].ends_with("run-z-a1")),
+        "{why}"
+    );
+    assert_eq!(old.contents().0, 4);
+
+    let old = Old::new("unanswered-outage");
+    unanswered(&old, "run-x", 1000);
+    let listed = Listed {
+        fails_on_call: 2,
+        ..Listed::default()
+    };
+    let error = reset_state(&old.path, &listed, None, NOW, &Waits::default()).unwrap_err();
+    assert!(format!("{error:#}").contains("503"), "{error:#}");
+    assert_eq!(old.contents().0, 4);
+    assert!(old.backups().is_empty());
+}
+
+/// What the database alone refuses is refused before Runpod is asked for its list: the write lock is held
+/// from the check on, and a slow list would make a running command's commits fail. Mutation: list first.
+#[test]
+fn a_reset_the_database_refuses_never_lists_pods() {
+    type Setup = fn(&Old);
+    let cases: [(&str, Setup); 3] = [
+        ("a young pod", |old| {
+            old.sql(&format!(
+                "INSERT INTO spend_creates (plan_id, pod_name, created_at, pod_id, price_per_hr)
+                 VALUES ('run-x', 'n', {}, 'pod-young', 0.22)",
+                NOW - 30
+            ));
+        }),
+        ("a live run", |old| insert_live_run(old)),
+        ("an open intent", |old| {
+            old.sql(&format!(
+                "DROP TABLE spend_creates;
+                 CREATE TABLE create_intents (id INTEGER PRIMARY KEY AUTOINCREMENT, state TEXT, sent_at INTEGER,
+                     resolved_at INTEGER);
+                 CREATE TABLE ledger (intent INTEGER PRIMARY KEY, pod_id TEXT, deleted_at INTEGER);
+                 INSERT INTO create_intents (state, sent_at) VALUES ('open', {});",
+                NOW - 1000
+            ));
+        }),
+    ];
+    for (case, setup) in cases {
+        let old = Old::new(&format!("nolist-{}", case.replace(' ', "-")));
+        setup(&old);
+        let listed = Listed::default();
+        refusal(reset_state(
+            &old.path,
+            &listed,
+            None,
+            NOW,
+            &Waits::default(),
+        ));
+        assert_eq!(listed.calls.get(), 0, "{case}: the pod list was read");
+    }
+}
+
+/// An unfinished run owned by this test process, which is alive.
+fn insert_live_run(old: &Old) {
+    let me = ExecOwner::current().unwrap();
+    old.writer
+        .execute(
+            "INSERT INTO runs (id, created_at, updated_at, git_ref, scenario, models, gpu_types, image,
+                 status, kind, owner_hostname, owner_pid, owner_boot_id, owner_start_ticks, owner_pid_ns)
+             VALUES ('exec-live', 't', 't', 'r', 's', '', 'g', 'i', 'running', 'exec', ?1, ?2, ?3, ?4, ?5)",
+            params![me.hostname, me.pid, me.boot_id, me.start_ticks, me.pid_ns],
+        )
+        .unwrap();
+}
+
+/// A pod list that cannot be read refuses the reset: an outage is not "no pods".
+#[test]
+fn a_reset_without_a_pod_list_changes_nothing() {
+    let old = Old::new("outage");
+    let before = old.contents();
+    let listed = Listed {
+        fails: true,
+        ..Listed::default()
+    };
+    let error = reset_state(&old.path, &listed, None, NOW, &Waits::default()).unwrap_err();
+    assert!(format!("{error:#}").contains("503"), "{error:#}");
+    assert_eq!(old.contents(), before);
+    assert!(old.backups().is_empty());
+}
+
+/// Only an older schema is reset: a newer one belongs to a newer binary, this build's has nothing to switch,
+/// and a missing file is not created. Mutation: reset whatever differs from this build's version and the newer
+/// database is rebuilt, which is an older binary undoing a schema.
+#[test]
+fn only_an_older_schema_is_reset() {
+    let old = Old::new("newer");
+    old.sql("PRAGMA user_version = 6");
+    let before = old.contents();
+    let why = refusal(reset_state(
+        &old.path,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(matches!(why, ResetRefusal::Newer(6)), "{why}");
+    assert_eq!(old.contents(), before);
+
+    let current = old.dir.join("current.db");
+    drop(Db::open(current.to_str().unwrap()).unwrap());
+    let why = refusal(reset_state(
+        &current,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(matches!(why, ResetRefusal::AlreadyCurrent), "{why}");
+
+    let missing = old.dir.join("missing.db");
+    let why = refusal(reset_state(
+        &missing,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(matches!(why, ResetRefusal::NoDatabase(_)), "{why}");
+    assert!(!missing.exists());
+}
+
+/// A later schema's reset of a database with this build's tables (stood in for by an older version stamp):
+/// an open intent refuses it under its pod name, and once resolved the latched halt and the intent numbering
+/// carry over, so no pod name is handed out twice. Mutation: do not carry the sequence and the first new
+/// intent is 1 again.
+#[test]
+fn a_database_with_intents_refuses_while_one_is_open_and_never_reuses_a_name() {
+    let old = Old::new("intents");
+    let path = old.dir.join("five.db");
+    let new_intent = NewIntent {
+        plan_id: "run-1",
+        class: "c",
+        gpu: "g",
+        cloud: "SECURE",
+        rate: 0.22,
+        liability: 0.66,
+    };
+    let (open, name) = {
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let name = db.pod_owner_prefix().unwrap().intent_name(2);
+        let first = db.insert_intent(&new_intent, 100).unwrap();
+        db.intent_refused(first, 101).unwrap();
+        let open = db.insert_intent(&new_intent, 100).unwrap();
+        db.latch_halt(HaltKind::Burn, "burn", 5).unwrap();
+        db.latch_halt(HaltKind::Now, "cleared later", 6).unwrap();
+        db.clear_halt(7).unwrap();
+        db.latch_halt(HaltKind::Drain, "drain", 8).unwrap();
+        db.stamp_schema(SCHEMA_VERSION - 1);
+        (open, name)
+    };
+
+    let why = refusal(reset_state(
+        &path,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::OpenCreates(names) if *names == [name.clone()]),
+        "{why}"
+    );
+
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE create_intents SET state = 'absent' WHERE id = ?1",
+            params![open],
+        )
+        .unwrap();
+    let report = reset_state(&path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
+    assert_eq!(report.halts_carried, 1, "only the latched one");
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(db.spend_halt().unwrap().unwrap().kind, HaltKind::Drain);
+    assert_eq!(db.insert_intent(&new_intent, 200).unwrap(), open + 1);
+}
+
+/// A pod whose create was sent long ago but adopted moments ago is too young for Runpod's list to prove it
+/// gone: the age that counts is the time it has been known. Mutation: judge it by the create's `sent_at` and
+/// the database is switched.
+#[test]
+fn a_pod_adopted_moments_ago_is_too_young_to_reset() {
+    let old = Old::new("young-adopted");
+    let path = old.dir.join("five.db");
+    {
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        let intent = db
+            .insert_intent(
+                &NewIntent {
+                    plan_id: "run-1",
+                    class: "c",
+                    gpu: "g",
+                    cloud: "SECURE",
+                    rate: 0.22,
+                    liability: 0.66,
+                },
+                NOW - 1000,
+            )
+            .unwrap();
+        db.intent_created(intent, "pod-adopted", 0.22, NOW - 10)
+            .unwrap();
+        db.stamp_schema(SCHEMA_VERSION - 1);
+    }
+    let why = refusal(reset_state(
+        &path,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::YoungPods(pods) if *pods == ["pod-adopted"]),
+        "{why}"
+    );
+}
+
+/// A failure before the switch commits (here the backup cannot be written) leaves the old database and starts
+/// the stopped units again.
+#[test]
+fn a_failure_before_the_switch_starts_the_units_again() {
+    let old = Old::new("no-backup");
+    // `VACUUM INTO` refuses a file that exists.
+    std::fs::write(old.dir.join("state.db.bak-20330518T033320Z"), "taken").unwrap();
+    let before = old.contents();
+    let services = FakeServices::running(&old.path);
+    let dashboard = dashboard(&old, &services);
+
+    let error = reset_state(
+        &old.path,
+        &Listed::default(),
+        Some(&dashboard),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{error:#}").contains("was not changed"),
+        "{error:#}"
+    );
+    assert_eq!(old.contents(), before);
+    assert_eq!(
+        services.calls.borrow()[2..],
+        [
+            "start poot-dashboard.service v4",
+            "start poot-reconcile.timer v4"
+        ]
+    );
+    assert!(!dashboard.installed_binary.exists());
+}
+
+/// A unit that will not stop ends the reset before anything changes, and what was stopped runs again.
+#[test]
+fn a_unit_that_will_not_stop_ends_the_reset() {
+    let old = Old::new("no-stop");
+    let before = old.contents();
+    let services = FakeServices::running(&old.path);
+    services.stop_fails.set(true);
+    let dashboard = dashboard(&old, &services);
+
+    reset_state(
+        &old.path,
+        &Listed::default(),
+        Some(&dashboard),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap_err();
+
+    assert_eq!(old.contents(), before);
+    assert!(old.backups().is_empty());
+    assert_eq!(
+        *services.calls.borrow(),
+        [
+            "stop poot-reconcile.timer v4",
+            "start poot-reconcile.timer v4"
+        ]
+    );
+}
+
+/// When the new binary cannot be installed the database is already switched, so the units stay stopped (the
+/// dashboard's old copy would only refuse it) and the error says what is left to do.
+#[test]
+fn a_failed_install_leaves_the_units_stopped() {
+    let old = Old::new("no-install");
+    let services = FakeServices::running(&old.path);
+    let mut dashboard = dashboard(&old, &services);
+    dashboard.new_binary = old.dir.join("no-such-binary");
+
+    let error = reset_state(
+        &old.path,
+        &Listed::default(),
+        Some(&dashboard),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap_err();
+
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("was reset") && text.contains("units stay stopped"),
+        "{text}"
+    );
+    assert_eq!(old.contents().0, SCHEMA_VERSION);
+    assert!(services.running.borrow().is_empty());
+}
+
+/// An older process that had opened the file before the switch stamps its own version over the new tables as it
+/// finishes. The reset reads the version again after restarting the units and fails, saying so, instead of
+/// reporting a switch that did not hold. Mutation: report success without reading the version again.
+#[test]
+fn a_version_stamped_over_by_an_older_process_fails_the_reset_loudly() {
+    let old = Old::new("stamped-over");
+    let services = FakeServices::running(&old.path);
+    services.old_binary_stamps.set(true);
+    let dashboard = dashboard(&old, &services);
+
+    let error = reset_state(
+        &old.path,
+        &Listed::default(),
+        Some(&dashboard),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap_err();
+
+    let text = format!("{error:#}");
+    for part in [
+        "user_version is 4",
+        "an older build",
+        "state.db.bak-20330518T033320Z",
+        "Do not delete",
+    ] {
+        assert!(text.contains(part), "no {part:?} in: {text}");
+    }
+}
+
+/// A schema-4 process that is waiting for the write lock while the reset holds it: it passed its gate before,
+/// and its last statement stamps its version. It is started from inside the reset's pod list (so under the
+/// lock) and left to wait there, with the busy timeout that build sets.
+struct WaitingOldWriter {
+    db: PathBuf,
+    writer: RefCell<Option<std::thread::JoinHandle<rusqlite::Result<()>>>>,
+}
+
+/// How long the reset is held under the lock once the old writer is about to write. SQLite's busy handler backs
+/// off to 100 ms between tries within its first 330 ms, so by now the writer sleeps its longest.
+const WRITER_SETTLES: Duration = Duration::from_millis(500);
+
+impl PodApi for WaitingOldWriter {
+    fn get_pod(&self, _id: &str) -> Result<Pod> {
+        unimplemented!("a reset reads only the list")
+    }
+    fn list_pods(&self) -> Result<Vec<Pod>> {
+        let (writing, about_to_write) = std::sync::mpsc::channel();
+        let db = self.db.clone();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(db)?;
+            conn.execute_batch("PRAGMA busy_timeout=10000")?;
+            writing.send(()).expect("the reset waits for this");
+            conn.execute_batch("PRAGMA user_version = 4")
+        });
+        about_to_write.recv()?;
+        std::thread::sleep(WRITER_SETTLES);
+        assert!(
+            !writer.is_finished(),
+            "the old writer is waiting for the lock the reset holds"
+        );
+        *self.writer.borrow_mut() = Some(writer);
+        Ok(Vec::new())
+    }
+    fn gpu_catalog(&self) -> Result<GpuCatalog> {
+        unimplemented!("a reset reads only the list")
+    }
+    fn delete_pod(&self, _id: &str) -> Result<()> {
+        unimplemented!("a reset deletes nothing")
+    }
+}
+
+/// The race the version re-check exists for, with a real waiting writer and the real clock: the old process
+/// stamps only when SQLite's busy handler next tries, up to 100 ms after the reset's commit. The reset waits
+/// past that before it reads the version, so it sees the stamp and fails. Mutation: read the version straight
+/// after the commit and the reset reports success over a file stamped 4 a moment later.
+#[test]
+fn a_writer_waiting_on_the_lock_is_seen_by_the_version_check() {
+    let old = Old::new("waiting-writer");
+    let pods = WaitingOldWriter {
+        db: old.path.clone(),
+        writer: RefCell::new(None),
+    };
+
+    let outcome = reset_state(&old.path, &pods, None, NOW, &SystemClock::start());
+
+    let writer = pods.writer.borrow_mut().take().expect("the writer ran");
+    writer.join().unwrap().expect("the old writer stamped");
+    assert_eq!(old.contents().0, 4, "the stamp landed over the new tables");
+    let error = outcome.expect_err("the reset reported success over the old writer's stamp");
+    assert!(
+        format!("{error:#}").contains("user_version is 4"),
+        "{error:#}"
+    );
+}
+
+/// A version check that itself fails says what has happened by then: the database was already switched, and
+/// where the old one is. Mutation: pass the check's error through bare.
+#[test]
+fn a_failed_version_check_says_the_reset_already_happened() {
+    let old = Old::new("check-fails");
+    let services = FakeServices::running(&old.path);
+    services.loses_the_database.set(true);
+    let dashboard = dashboard(&old, &services);
+
+    let error = reset_state(
+        &old.path,
+        &Listed::default(),
+        Some(&dashboard),
+        NOW,
+        &Waits::default(),
+    )
+    .unwrap_err();
+
+    let text = format!("{error:#}");
+    for part in [
+        "the state database was reset",
+        "state.db.bak-20330518T033320Z",
+        "could not be read",
+        "unable to open",
+    ] {
+        assert!(text.contains(part), "no {part:?} in: {text}");
+    }
+}
+
+/// Running the reset again after that finds both builds' tables: a halt latched in either is carried over, and
+/// a pod too young in either still refuses. Mutation: read one set of tables over the other and the halt the
+/// older build latched is lost.
+#[test]
+fn a_reset_after_a_stamp_over_carries_the_halts_of_both_builds() {
+    let old = Old::new("both-builds");
+    let path = old.dir.join("mixed.db");
+    {
+        let db = Db::open(path.to_str().unwrap()).unwrap();
+        db.latch_halt(HaltKind::Drain, "latched by the new build", 8)
+            .unwrap();
+    }
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "{OLD_OPEN_TABLES}
+             INSERT INTO spend_halt (id, kind, reason, at) VALUES (1, 'now', 'latched by the old build', 9);
+             INSERT INTO spend_creates (plan_id, pod_name, created_at, pod_id, price_per_hr)
+             VALUES ('r', 'n', {}, 'pod-of-the-old-build', 0.22);
+             PRAGMA user_version = 4;",
+            NOW - 30
+        ))
+        .unwrap();
+
+    let why = refusal(reset_state(
+        &path,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::YoungPods(pods) if *pods == ["pod-of-the-old-build"]),
+        "{why}"
+    );
+
+    let report = reset_state(&path, &Listed::default(), None, NOW + 60, &Waits::default()).unwrap();
+
+    assert_eq!(report.halts_carried, 2);
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    let carried: Vec<String> = db
+        .halt_history()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.halt.reason)
+        .collect();
+    assert_eq!(
+        carried,
+        ["latched by the new build", "latched by the old build"],
+        "in the order they were latched"
+    );
+}
+
+/// Only the database under `$HOME` that the dashboard unit serves brings the units and the installed binary
+/// into a reset. Mutation: answer true for any path and a reset of a test's database would stop the real
+/// dashboard and overwrite its binary.
+#[test]
+fn only_the_served_database_involves_the_dashboard() {
+    let old = Old::new("home");
+    let home = old.dir.join("home");
+    let served = home.join(".local/state/poot-orchestrator/state.db");
+    assert!(!dashboard_reads(&served, &home), "no such file yet");
+    std::fs::create_dir_all(served.parent().unwrap()).unwrap();
+    std::fs::write(&served, "").unwrap();
+    assert!(dashboard_reads(&served, &home));
+    assert!(dashboard_reads(
+        &home.join(".local/state/../state/poot-orchestrator/state.db"),
+        &home
+    ));
+    assert!(!dashboard_reads(&old.path, &home));
+}

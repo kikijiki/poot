@@ -22,8 +22,9 @@ benchmarks/pod/qwen38-27b/launch.sh print      # review
 benchmarks/pod/qwen38-27b/launch.sh start      # pod id: grep 'pod .* created' /tmp/claude-1000/poot-1184-exec.log
 # live progress (the exec only returns at the end): ssh -i ~/.ssh/id_ed25519 -p PORT root@HOST tail -f /root/results/progress.log
 benchmarks/pod/qwen38-27b/launch.sh extract /tmp/claude-1000/poot-1184-exec.log /tmp/claude-1000/poot-1184-out
-# then TEAR DOWN BY ID (mcp delete-pod <id>); the launcher passes --keep and --keep-warm 120 so a dropped SSH never
-# deletes the results, which also means the pod bills until you delete it.
+# then TEAR DOWN BY ID (mcp delete-pod <id>). The launcher passes --keep and --keep-warm 120: after a dropped SSH the pod
+# is left alone (it bills until its lifetime limit or the next exec or reap), so the results survive; after a command
+# that ran to its end the pod is deleted once the keep-warm window ends (poot-orchestrator README), so extract at once.
 cp /tmp/claude-1000/poot-1184-out/results/crates/poot-llm/tests/data/qwen38_27b_fp8_oracle_top5.json crates/poot-llm/tests/data/
 ```
 
@@ -95,8 +96,8 @@ assumed from their documented formats: the first real run is the check).
 | llama.cpp (apt + build, bench, server grid) | 35-60 min                                  |
 | **total**                                   | **~3-4.5 h** (cap: no new phase after 4 h) |
 
-H100 SXM $3.99/h: **~$12-18** (expect ~$14). A100 SXM $1.79/h: ~$6-9. The keep-warm/keep window bills until the pod
-is deleted: delete by id as soon as `extract` succeeds. These are estimates, not measurements.
+H100 SXM $3.99/h: **~$12-18** (expect ~$14). A100 SXM $1.79/h: ~$6-9. A kept pod bills until it is deleted: delete by
+id as soon as `extract` succeeds. These are estimates, not measurements.
 
 ## Run 1 findings (2026-10-18, H100, poot b00cb7feb; its snapshot `2026-10-18-h100-qwen3-8-27b-fp8-ptx-b00cb7feb` was removed from the committed results on 2026-10-20: recorded before the identity contract)
 

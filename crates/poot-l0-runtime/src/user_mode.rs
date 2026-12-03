@@ -11,6 +11,10 @@
 //! at the revision driver 1.38.0 builds, retrieved 2026-12-03; external text, used for the lookup only), so
 //! that is the file it is: where the name there is a link, the file it leads to, which is what the mappings
 //! name once it is loaded.
+//!
+//! A process keeps compiling with the compiler it loaded, whatever becomes of the file: renamed to any name, or
+//! left behind by a link pointed elsewhere. So what a compile was built with is named only while the compiler
+//! beside the loader is a file the process has mapped ([`L0Context::libraries_that_compiled`]).
 
 use std::path::{Path, PathBuf};
 
@@ -30,7 +34,8 @@ const DELETED: &str = " (deleted)";
 impl L0Context {
     /// The files of the NPU user-mode stack this process builds graphs with, each once, ordered by file name:
     /// the mapped driver and compiler loader, the compiler beside the loader (resolved through links), and any
-    /// compiler already mapped. The compiler beside the loader may be missing from disk; reading it then fails.
+    /// compiler already mapped under its name. The compiler beside the loader may be missing from disk; reading
+    /// it then fails.
     ///
     /// # Errors
     ///
@@ -38,15 +43,53 @@ impl L0Context {
     /// driver or the compiler's loader is not among them under the name the pinned stack ships it by, and
     /// [`L0Error::StackReplaced`] when a file of the stack was replaced on disk after it was loaded.
     pub fn user_mode_libraries(&self) -> Result<Vec<PathBuf>, L0Error> {
+        Ok(self.user_mode_stack()?.libraries)
+    }
+
+    /// [`Self::user_mode_libraries`], asked after a compile, as what that compile was built with. The compiler is
+    /// mapped by then, and the process compiles with the one it loaded first: the list names it only if the
+    /// compiler beside the loader is a file the process has mapped.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::user_mode_libraries`], and [`L0Error::CompilerNotLoaded`] when the compiler beside the loader is
+    /// not mapped, as after the loaded one was renamed or a link there was pointed at another file.
+    pub fn libraries_that_compiled(&self) -> Result<Vec<PathBuf>, L0Error> {
+        self.user_mode_stack()?.compiled()
+    }
+
+    fn user_mode_stack(&self) -> Result<UserModeStack, L0Error> {
         // The driver loads the compiler's loader on the first question about the compiler.
         self.graph_device_properties()?;
         let maps = std::fs::read_to_string("/proc/self/maps").map_err(L0Error::ProcessMaps)?;
-        user_mode_libraries_of(&maps)
+        user_mode_stack_of(&maps)
     }
 }
 
-/// [`L0Context::user_mode_libraries`] over the text of a `/proc/<pid>/maps`.
-fn user_mode_libraries_of(maps: &str) -> Result<Vec<PathBuf>, L0Error> {
+/// The user-mode stack as a process's mappings show it.
+#[derive(Debug)]
+struct UserModeStack {
+    /// What [`L0Context::user_mode_libraries`] lists.
+    libraries: Vec<PathBuf>,
+    /// The compiler beside the loader, one of them.
+    beside: PathBuf,
+    /// Whether the process has that file mapped.
+    loaded: bool,
+}
+
+impl UserModeStack {
+    /// What [`L0Context::libraries_that_compiled`] answers.
+    fn compiled(self) -> Result<Vec<PathBuf>, L0Error> {
+        if self.loaded {
+            Ok(self.libraries)
+        } else {
+            Err(L0Error::CompilerNotLoaded { path: self.beside })
+        }
+    }
+}
+
+/// The stack in the text of a `/proc/<pid>/maps`.
+fn user_mode_stack_of(maps: &str) -> Result<UserModeStack, L0Error> {
     let mut libraries = Vec::new();
     for path in maps.lines().filter_map(mapped_path) {
         let (path, deleted) = match path.strip_suffix(DELETED) {
@@ -78,10 +121,20 @@ fn user_mode_libraries_of(maps: &str) -> Result<Vec<PathBuf>, L0Error> {
         })?;
     // A compiler that cannot be resolved (it is not there) stays as named, and reading it fails.
     let beside = loader.with_file_name(COMPILER);
-    libraries.push(beside.canonicalize().unwrap_or(beside));
+    let beside = beside.canonicalize().unwrap_or(beside);
+    // A mapping is named by where its file is now, so one at this path is of the file there.
+    let loaded = maps
+        .lines()
+        .filter_map(mapped_path)
+        .any(|path| Path::new(path) == beside);
+    libraries.push(beside.clone());
     libraries.sort_by(|a, b| (file_name(a), a).cmp(&(file_name(b), b)));
     libraries.dedup();
-    Ok(libraries)
+    Ok(UserModeStack {
+        libraries,
+        beside,
+        loaded,
+    })
 }
 
 fn file_name(path: &Path) -> &str {
@@ -110,6 +163,16 @@ mod tests {
 
     fn maps(paths: &[&str]) -> String {
         paths.iter().map(|path| line(path)).collect()
+    }
+
+    /// [`L0Context::user_mode_libraries`] over `maps`.
+    fn user_mode_libraries_of(maps: &str) -> Result<Vec<PathBuf>, L0Error> {
+        Ok(user_mode_stack_of(maps)?.libraries)
+    }
+
+    /// [`L0Context::libraries_that_compiled`] over `maps`.
+    fn compiled_with(maps: &str) -> Result<Vec<PathBuf>, L0Error> {
+        user_mode_stack_of(maps)?.compiled()
     }
 
     const DRIVER_PATH: &str = "/opt/npu dir/lib/libze_intel_npu.so.1.38.0";
@@ -154,10 +217,40 @@ mod tests {
         );
     }
 
-    /// A compiler beside its loader that is a link to a file elsewhere is that file, before the process has
-    /// loaded it and after, when the mappings name the file: the stack is the same both times.
+    /// A compile is named as built with the stack only while the compiler beside the loader is a file the process
+    /// has mapped. Before it is loaded, and after the loaded one was renamed to any name (whatever else is mapped),
+    /// there is no such naming; the stack's files are listed all the same, for a device to key itself by.
     ///
-    /// Mutation: take the compiler beside the loader by the link's own path.
+    /// Mutation: answer `libraries_that_compiled` without asking that the compiler beside the loader is mapped.
+    #[test]
+    fn a_compile_is_named_only_while_the_compiler_beside_the_loader_is_the_loaded_one() {
+        let stack = [COMPILER_PATH, LOADER_PATH, DRIVER_PATH].map(PathBuf::from);
+        let before = maps(&[LOADER_PATH, DRIVER_PATH]);
+        let loaded = maps(&[LOADER_PATH, DRIVER_PATH, COMPILER_PATH]);
+        assert_eq!(compiled_with(&loaded).unwrap(), stack);
+        let renamed = maps(&[
+            LOADER_PATH,
+            DRIVER_PATH,
+            "/srv/npu_compiler_1.38.bin",
+            "/opt/npu dir/lib/old-libopenvino_intel_npu_compiler.so",
+            "/opt/npu dir/lib/libopenvino_intel_npu_compiler.so.bak",
+        ]);
+        for unnamed in [before, renamed] {
+            assert_eq!(user_mode_libraries_of(&unnamed).unwrap(), stack);
+            let refused = compiled_with(&unnamed).unwrap_err();
+            assert!(
+                matches!(&refused, L0Error::CompilerNotLoaded { path } if path == &PathBuf::from(COMPILER_PATH)),
+                "{refused}"
+            );
+        }
+    }
+
+    /// A compiler beside its loader that is a link to a file elsewhere is that file, before the process has
+    /// loaded it and after, when the mappings name the file: the stack is the same both times. With the link
+    /// pointed at a file of any other name since, a compile is not named.
+    ///
+    /// Mutations, each red: take the compiler beside the loader by the link's own path; answer
+    /// `libraries_that_compiled` without asking that it is mapped.
     #[test]
     fn a_linked_compiler_is_listed_once_before_and_after_it_is_mapped() {
         let root = std::env::temp_dir().join(format!("poot-l0-linked-{}", std::process::id()));
@@ -177,6 +270,18 @@ mod tests {
         assert_eq!(user_mode_libraries_of(&text).unwrap(), stack, "not loaded");
         text.push_str(&maps(&[target.to_str().unwrap()]));
         assert_eq!(user_mode_libraries_of(&text).unwrap(), stack, "loaded");
+        assert_eq!(compiled_with(&text).unwrap(), stack);
+
+        // The link pointed elsewhere: the process still has the first file mapped, not the one it leads to.
+        let next = root.join("elsewhere").join("next.bin");
+        std::fs::write(&next, b"another compiler").unwrap();
+        std::fs::remove_file(root.join("lib").join(COMPILER)).unwrap();
+        std::os::unix::fs::symlink(&next, root.join("lib").join(COMPILER)).unwrap();
+        let refused = compiled_with(&text).unwrap_err();
+        assert!(
+            matches!(&refused, L0Error::CompilerNotLoaded { path } if *path == next),
+            "{refused}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

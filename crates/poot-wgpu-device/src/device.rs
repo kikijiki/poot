@@ -13,16 +13,18 @@
 use poot_codegen::CompiledKernel;
 use poot_executor::{
     Arg, Device, DeviceDispatch, DeviceTime, DispatchDeviceTime, FlushPolicy, LaunchKind,
-    MeasuredDeviceTime,
+    MeasuredDeviceTime, ShareError, SharedMemory,
 };
 use poot_graph_plan::Target;
 use poot_runtime_common::{BufferRole, DeviceIdentity};
-use poot_target::{Backend, BufferStorage, TargetId};
+use poot_target::{Backend, BufferStorage, ShareMechanism, TargetId};
 use poot_wgpu_runtime::{
-    CachedDispatch, CachedDispatchRequest, WgpuBuffer, WgpuContext, WgpuContextOptions, WgpuError,
-    WgpuKernelArg,
+    CachedDispatch, CachedDispatchRequest, Ownership, WgpuBuffer, WgpuContext, WgpuContextOptions,
+    WgpuError, WgpuKernelArg,
 };
 use std::num::NonZeroUsize;
+use std::os::fd::AsFd;
+use std::rc::Rc;
 
 /// One loaded kernel: its compiled code and the plan key the pipeline cache and labels use.
 pub struct WgpuKernel {
@@ -53,8 +55,13 @@ struct Run {
 }
 
 /// A recorded step.
+#[derive(Default)]
 pub struct WgpuRecording {
     items: Vec<Recorded>,
+    /// The imported buffers the step binds, each once: taken from the other drivers of their memory before
+    /// the step's submits and given back after the last (POOT-1279). Held, they keep the exporters'
+    /// allocations while the recording lives.
+    imported: Vec<WgpuBuffer>,
 }
 
 /// The wgpu [`Device`]: owns one [`WgpuContext`], buffers each step as a re-encode list of cached dispatches
@@ -66,7 +73,7 @@ pub struct WgpuDevice {
     /// stage is one submit. Derived from the context's caps once, at open.
     flush: Option<FlushPolicy>,
     /// The open step's recording so far; `Some` between `begin` and `finish`.
-    open: Option<Vec<Recorded>>,
+    open: Option<WgpuRecording>,
 }
 
 impl WgpuDevice {
@@ -164,7 +171,11 @@ impl WgpuDevice {
     /// there would pass a bound of the flush policy.
     fn push_dispatch(&mut self, dispatch: CachedDispatch, work: u64) {
         let flush = self.flush;
-        let items = self.open.as_mut().expect("dispatch outside begin/finish");
+        let items = &mut self
+            .open
+            .as_mut()
+            .expect("dispatch outside begin/finish")
+            .items;
         if !matches!(items.last(), Some(Recorded::Dispatches(_))) {
             items.push(Recorded::Dispatches(Vec::new()));
         }
@@ -194,6 +205,41 @@ impl Device for WgpuDevice {
 
     fn memory_topology(&self) -> poot_target::MemoryTopology {
         self.ctx.memory_topology()
+    }
+
+    /// A buffer over the dma-buf another device exported, bound with no copy ([`WgpuContext::import_dma_buf`]).
+    fn import(
+        &mut self,
+        memory: &SharedMemory,
+        storage: BufferStorage,
+        elems: usize,
+    ) -> Result<WgpuBuffer, ShareError> {
+        match memory {
+            SharedMemory::DmaBuf(dma_buf) => self
+                .ctx
+                .import_dma_buf(
+                    dma_buf.fd.as_fd(),
+                    storage,
+                    elems,
+                    Rc::clone(&dma_buf.exporter),
+                )
+                .map_err(|error| match error {
+                    WgpuError::NoDmaBufImport => ShareError::Unsupported(ShareMechanism::DmaBuf),
+                    other => ShareError::Device(Box::new(other)),
+                }),
+            SharedMemory::Recorded { .. } => Err(ShareError::NoMemory),
+        }
+    }
+
+    /// Note that the open recording binds the imported buffer `buffer`: its replay takes it from the other
+    /// drivers of the memory before its work and gives it back after it, whether it wrote the buffer or not,
+    /// so this device needs no [`Device::publish`].
+    fn acquire(&mut self, buffer: &WgpuBuffer) -> Result<(), WgpuError> {
+        let open = self.open.as_mut().expect("acquire outside begin/finish");
+        if buffer.is_imported() && !open.imported.iter().any(|held| held.id() == buffer.id()) {
+            open.imported.push(buffer.clone());
+        }
+        Ok(())
     }
 
     fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
@@ -250,7 +296,7 @@ impl Device for WgpuDevice {
         // Always opens a recording (see the module doc): the
         // contract's own restriction to Replay is enforced at `Engine::add_entry`, not here.
         assert!(self.open.is_none(), "begin inside an open step");
-        self.open = Some(Vec::new());
+        self.open = Some(WgpuRecording::default());
         Ok(())
     }
 
@@ -305,6 +351,7 @@ impl Device for WgpuDevice {
         self.open
             .as_mut()
             .expect("copy outside begin/finish")
+            .items
             .push(Recorded::Copy {
                 src: src.clone(),
                 src_offset,
@@ -314,8 +361,7 @@ impl Device for WgpuDevice {
     }
 
     fn finish(&mut self) -> Result<WgpuRecording, WgpuError> {
-        let items = self.open.take().expect("finish without begin");
-        Ok(WgpuRecording { items })
+        Ok(self.open.take().expect("finish without begin"))
     }
 
     /// Card 552: discards any leftover pending/accumulated device timing from a previous
@@ -328,12 +374,18 @@ impl Device for WgpuDevice {
     }
 
     /// Every pipeline, binding and run was built while recording. wgpu cannot resubmit a command buffer, so
-    /// this still encodes each dispatch into a new one: its host cost grows with the dispatches.
+    /// this still encodes each dispatch into a new one: its host cost grows with the dispatches. A recording
+    /// over imported buffers takes them ahead of its first submit and gives them back ahead of the next
+    /// submission after its last, which [`Device::synchronize`] makes where nothing else does.
     fn replay(&mut self, recording: &WgpuRecording) -> Result<(), WgpuError> {
+        self.ctx
+            .transfer_ownership(&recording.imported, Ownership::Acquire)?;
         recording
             .items
             .iter()
-            .try_for_each(|item| self.submit(item))
+            .try_for_each(|item| self.submit(item))?;
+        self.ctx
+            .transfer_ownership(&recording.imported, Ownership::Release)
     }
 
     fn blocked_time(&self) -> Option<std::time::Duration> {

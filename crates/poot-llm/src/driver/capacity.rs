@@ -32,7 +32,7 @@ use poot_codegen::CompiledKernel;
 use poot_executor::{
     Collectives, Coordinator, CoordinatorDevice, CoordinatorError, Device, DeviceDispatch,
     DeviceTime, Engine, ExecError, Executor, MemoryBound, NativeCounters, Peering, RegionLoader,
-    SharedKernels, SharedKernelsMismatch, SupportBound, WeightUpload,
+    ShareError, SharedKernels, SharedKernelsMismatch, SharedMemory, SupportBound, WeightUpload,
 };
 use poot_graph_plan::{
     CompileLimits, DeviceOptions, Target,
@@ -42,7 +42,7 @@ use poot_graph_plan::{
 };
 use poot_models::io::InputId;
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
-use poot_target::{BufferStorage, MemoryDomain, MemoryTopology};
+use poot_target::{BufferStorage, MemoryDomain, MemoryTopology, ShareMechanism};
 
 use super::error::{DriverError, Unsupported};
 use super::placement::{Placed, Placement};
@@ -1205,15 +1205,14 @@ impl Planner {
             .iter()
             .zip(&counters)
             .map(|(&(id, target), (_, counters))| {
-                // The planned device's memory domain and its host's size, which what the planning
-                // coordinator holds there is admitted against. A recording device shares nothing.
-                let topology = self.placed.targets().topology(id).map_or(
-                    MemoryTopology::unmeasured(MemoryDomain::Local),
-                    |planned| {
-                        MemoryTopology::unmeasured(planned.domain)
-                            .on_host_of(planned.host_memory_bytes)
-                    },
-                );
+                // The planned device's own topology: its domain and its host's size, which what the planning
+                // coordinator holds there is admitted against, and how it shares memory, which decides the
+                // homes the executable is planned with.
+                let topology = self
+                    .placed
+                    .targets()
+                    .topology(id)
+                    .unwrap_or(MemoryTopology::unmeasured(MemoryDomain::Local));
                 (
                     id,
                     PlanningDevice {
@@ -1323,7 +1322,7 @@ type Records = Arc<Mutex<Vec<Record>>>;
 struct PlanningDevice {
     id: DeviceId,
     target: Target,
-    /// The planned device's memory domain and its host's size.
+    /// The planned device's memory topology.
     topology: MemoryTopology,
     /// The planned device's region loader, where its artifacts are regions.
     loader: Option<Rc<dyn RegionLoader>>,
@@ -1333,21 +1332,20 @@ struct PlanningDevice {
 
 struct PlanningBuffer {
     records: Records,
-    index: usize,
+    /// The record of the allocation this buffer owns, and its live-bytes charge: `None` for a typed view
+    /// ([`Device::view`]) and an imported home ([`Device::import`]), which allocate and charge nothing.
+    owned: Option<(usize, AllocGuard)>,
     elems: usize,
     storage: BufferStorage,
-    /// The allocation's live-bytes charge: `None` for a typed view ([`Device::view`]), which shares the
-    /// record and charges nothing.
-    guard: Option<AllocGuard>,
 }
 
 impl Drop for PlanningBuffer {
     fn drop(&mut self) {
-        if self.guard.is_none() {
+        let Some((index, _)) = &self.owned else {
             return;
-        }
+        };
         if let Ok(mut records) = self.records.lock() {
-            records[self.index].live = false;
+            records[*index].live = false;
         }
     }
 }
@@ -1369,10 +1367,45 @@ impl Device for PlanningDevice {
     type Recording = ();
     type Error = PlanningError;
 
-    /// A planning device owns no memory, so it shares none. It states the planned device's domain and the
-    /// size of the host it is on ([`MemoryBound::RecordsOnly`]).
+    /// The planned device's topology, though a planning device owns no memory ([`MemoryBound::RecordsOnly`]).
     fn memory_topology(&self) -> MemoryTopology {
         self.topology
+    }
+
+    /// A home the planned device would export: recorded where it was allocated, with no memory behind it.
+    fn export(
+        &mut self,
+        buffer: &PlanningBuffer,
+        mechanism: ShareMechanism,
+    ) -> Result<SharedMemory, ShareError> {
+        if !self.topology.share.export.contains(&mechanism) {
+            return Err(ShareError::Unsupported(mechanism));
+        }
+        Ok(SharedMemory::Recorded {
+            mechanism,
+            bytes: (buffer.elems * buffer.storage.element().byte_width()) as u64,
+        })
+    }
+
+    /// A home the planned device would import: its exporter's record counts it, so nothing is recorded here.
+    fn import(
+        &mut self,
+        memory: &SharedMemory,
+        storage: BufferStorage,
+        elems: usize,
+    ) -> Result<PlanningBuffer, ShareError> {
+        let mechanism = memory.mechanism();
+        if !matches!(memory, SharedMemory::Recorded { .. })
+            || !self.topology.share.import.contains(&mechanism)
+        {
+            return Err(ShareError::Unsupported(mechanism));
+        }
+        Ok(PlanningBuffer {
+            records: Arc::clone(&self.records),
+            owned: None,
+            elems,
+            storage,
+        })
     }
 
     fn region_loader(&self) -> Option<&Rc<dyn RegionLoader>> {
@@ -1445,10 +1478,9 @@ impl Device for PlanningDevice {
         });
         Ok(PlanningBuffer {
             records: Arc::clone(&self.records),
-            index,
+            owned: Some((index, guard)),
             elems,
             storage,
-            guard: Some(guard),
         })
     }
 
@@ -1459,10 +1491,9 @@ impl Device for PlanningDevice {
     ) -> Result<PlanningBuffer, PlanningError> {
         Ok(PlanningBuffer {
             records: Arc::clone(&buffer.records),
-            index: buffer.index,
+            owned: None,
             elems: buffer.storage.view_elems(buffer.elems, storage)?,
             storage,
-            guard: None,
         })
     }
 

@@ -28,6 +28,11 @@ const STYPE_CONTEXT_DESC: u32 = 0xd;
 const STYPE_COMMAND_QUEUE_DESC: u32 = 0xe;
 const STYPE_COMMAND_LIST_DESC: u32 = 0xf;
 const STYPE_HOST_MEM_ALLOC_DESC: u32 = 0x16;
+const STYPE_MEMORY_ALLOCATION_PROPERTIES: u32 = 0x17;
+const STYPE_EXTERNAL_MEMORY_EXPORT_DESC: u32 = 0x18;
+const STYPE_EXTERNAL_MEMORY_EXPORT_FD: u32 = 0x1a;
+/// `ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF`.
+const ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF: u32 = 1 << 1;
 // The graph extension's own structure-type numbering (`ze_graph_ext.h`).
 const STYPE_GRAPH_ARGUMENT_PROPERTIES: u32 = 0x4;
 const STYPE_GRAPH_DESC_2: u32 = 0xE;
@@ -178,11 +183,73 @@ pub(crate) struct HostMemAllocDesc {
 }
 
 impl HostMemAllocDesc {
-    pub(crate) fn new() -> Self {
+    /// A host allocation that can be exported as `export` says.
+    pub(crate) fn exportable(export: &ExternalMemoryExportDesc) -> Self {
         HostMemAllocDesc {
             stype: STYPE_HOST_MEM_ALLOC_DESC,
-            p_next: std::ptr::null(),
+            p_next: std::ptr::from_ref(export).cast(),
             flags: 0,
+        }
+    }
+}
+
+/// `ze_external_memory_export_desc_t`: how an allocation may later be exported.
+#[repr(C)]
+pub(crate) struct ExternalMemoryExportDesc {
+    pub stype: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+}
+
+impl ExternalMemoryExportDesc {
+    pub(crate) fn dma_buf() -> Self {
+        ExternalMemoryExportDesc {
+            stype: STYPE_EXTERNAL_MEMORY_EXPORT_DESC,
+            p_next: std::ptr::null(),
+            flags: ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
+        }
+    }
+}
+
+/// `ze_external_memory_export_fd_t`: chained to an allocation's properties, the driver writes a descriptor.
+#[repr(C)]
+pub(crate) struct ExternalMemoryExportFd {
+    pub stype: u32,
+    pub p_next: *const c_void,
+    pub flags: u32,
+    pub fd: i32,
+}
+
+impl ExternalMemoryExportFd {
+    pub(crate) fn dma_buf() -> Self {
+        ExternalMemoryExportFd {
+            stype: STYPE_EXTERNAL_MEMORY_EXPORT_FD,
+            p_next: std::ptr::null(),
+            flags: ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF,
+            fd: -1,
+        }
+    }
+}
+
+/// `ze_memory_allocation_properties_t`.
+#[repr(C)]
+pub(crate) struct MemoryAllocationProperties {
+    pub stype: u32,
+    pub p_next: *mut c_void,
+    pub kind: u32,
+    pub id: u64,
+    pub page_size: u64,
+}
+
+impl MemoryAllocationProperties {
+    /// A query that also exports through `export`.
+    pub(crate) fn exporting(export: &mut ExternalMemoryExportFd) -> Self {
+        MemoryAllocationProperties {
+            stype: STYPE_MEMORY_ALLOCATION_PROPERTIES,
+            p_next: std::ptr::from_mut(export).cast(),
+            kind: 0,
+            id: 0,
+            page_size: 0,
         }
     }
 }
@@ -406,6 +473,9 @@ level_zero_functions! {
         Handle, *const c_char, *mut *mut c_void
     );
     mem_free = "zeMemFree"(Handle, *mut c_void);
+    mem_get_alloc_properties = "zeMemGetAllocProperties"(
+        Handle, *const c_void, *mut MemoryAllocationProperties, *mut Handle
+    );
     command_list_append_memory_copy = "zeCommandListAppendMemoryCopy"(
         Handle, *mut c_void, *const c_void, usize, Handle, u32, *mut Handle
     );
@@ -466,6 +536,11 @@ mod tests {
         assert_eq!(size_of::<CommandQueueDesc>(), 40);
         assert_eq!(size_of::<CommandListDesc>(), 24);
         assert_eq!(size_of::<HostMemAllocDesc>(), 24);
+        assert_eq!(size_of::<ExternalMemoryExportDesc>(), 24);
+        assert_eq!(size_of::<ExternalMemoryExportFd>(), 24);
+        assert_eq!(std::mem::offset_of!(ExternalMemoryExportFd, fd), 20);
+        assert_eq!(size_of::<MemoryAllocationProperties>(), 40);
+        assert_eq!(std::mem::offset_of!(MemoryAllocationProperties, id), 24);
         assert_eq!(size_of::<GraphDesc2>(), 56);
         assert_eq!(std::mem::offset_of!(GraphDesc2, flags), 48);
         assert_eq!(size_of::<DeviceGraphProperties2>(), 56);
