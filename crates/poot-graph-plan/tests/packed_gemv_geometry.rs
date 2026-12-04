@@ -283,14 +283,23 @@ fn a_pinned_packed_gemv_geometry_is_the_geometry_planned() {
     );
 }
 
+/// The text of `benchmarks/calibration/<file>` in the running checkout. The calibration data belongs to no package
+/// (the fit scripts beside it read it too), so it is read at run time, never compiled in (POOT-1700).
+fn calibration(file: &str) -> String {
+    let path = poot_test_util::repo_root()
+        .join("benchmarks/calibration")
+        .join(file);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+}
+
 /// The measured geometry sweep of the RTX PRO 6000 (sm_120): POOT-1608 and POOT-1610, one row per geometry,
 /// `format NxK cols rows run depth device_us ..`.
-const CORPUS: &str = include_str!("../../../benchmarks/calibration/ptx-sm120-packed-gemv.tsv");
+const CORPUS: &str = "ptx-sm120-packed-gemv.tsv";
 
 /// The body facts of the generator for each geometry of [`CORPUS`], `format NxK cols rows run depth warp_instructions
 /// lines`, the file `fit_packed_gemv.py` reads.
-const BODY_FACTS: &str =
-    include_str!("../../../benchmarks/calibration/ptx-sm120-packed-gemv-body.tsv");
+const BODY_FACTS: &str = "ptx-sm120-packed-gemv-body.tsv";
 
 /// The worst regret the planner's sm_120 geometry achieves over [`CORPUS`]'s cells, rounded up to 0.01: the pick of the
 /// fitted model (`fit_packed_gemv.py`) is within this of the fastest measured geometry of every cell. The remaining
@@ -334,10 +343,10 @@ fn corpus_cells() -> Vec<Cell> {
     cells_of(CORPUS)
 }
 
-/// The cells of a corpus TSV.
-fn cells_of(corpus: &'static str) -> Vec<Cell> {
+/// The cells of the corpus TSV `file`.
+fn cells_of(file: &str) -> Vec<Cell> {
     let mut cells: Vec<Cell> = Vec::new();
-    for fields in tsv_rows(corpus) {
+    for fields in tsv_rows(&calibration(file)) {
         let (n, k) = fields[1].split_once('x').expect("an NxK cell");
         let name = format!("{} {}", fields[0], fields[1]);
         let index = cells
@@ -416,7 +425,7 @@ fn the_corpus_body_facts_are_the_generators() {
     let caps = poot_test_util::device_caps::default_caps_for(Backend::Nvptx);
     let mut rows = 0;
     let mut differing = Vec::new();
-    for fields in tsv_rows(BODY_FACTS) {
+    for fields in tsv_rows(&calibration(BODY_FACTS)) {
         let (cols, rows_, run, depth) = geometry_in(&fields);
         let schedule = Schedule::Gemv {
             width: 256,
@@ -447,7 +456,7 @@ fn the_corpus_body_facts_are_the_generators() {
     }
     assert_eq!(
         rows,
-        tsv_rows(CORPUS).count(),
+        tsv_rows(&calibration(CORPUS)).count(),
         "a body-facts row per corpus row"
     );
     assert!(
@@ -460,7 +469,7 @@ fn the_corpus_body_facts_are_the_generators() {
 
 /// The measured geometry sweep of the RTX 4090 (sm_89), POOT-1614: five cells, 852 geometries, the same columns as
 /// [`CORPUS`] (the lines and instructions columns are the generator's).
-const CORPUS_SM_89: &str = include_str!("../../../benchmarks/calibration/ptx-sm89-packed-gemv.tsv");
+const CORPUS_SM_89: &str = "ptx-sm89-packed-gemv.tsv";
 
 /// The worst regret the planner's sm_89 geometry achieves over [`CORPUS_SM_89`]'s cells, rounded up to 0.01 (the worst
 /// achieved is Q4_K 65536x5120 at 1.399, the rows-4 pick register residency, POOT-1609 T4, is to remove). It is above

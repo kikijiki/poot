@@ -1,0 +1,13 @@
+# The AIE tools poot-npu compiles NPU programs with (POOT-1700).
+#
+#   mlir-aie  the release the link driver reports (the `mlir-aie` Python distribution's version).
+#   peano     the source revision of Peano (llvm-aie) that its `clang --version` states.
+#
+# poot-npu compiles this file in and refuses, before anything is compiled, a link driver that states another of
+# either, and a `$POOT_AIE_LLC` that is not the `llc` of the driver's Peano (src/aie_compile/pin.rs). flake.nix
+# reads it and asserts it against the packages the driver is assembled from. Change it with the `nix-amd-ai`
+# input, and measure the stack figures of src/aie_compile/stack.rs again.
+#
+# A repackaged or rebuilt tool that reports the same version or revision passes.
+mlir-aie 1.4.2
+peano c9c5ecb725fc8c765e4b687356e6ec1e54da7a0e

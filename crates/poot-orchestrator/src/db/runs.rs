@@ -477,45 +477,49 @@ impl Db {
             .collect()
     }
 
-    /// Make `owner` the process that drives `run_id`, a run without a pod that the gone process `gone` left. False,
-    /// with nothing changed, when the row no longer records that: another process took the run first, and may have
-    /// claimed a pod into it. A run with a pod is taken through [`Db::claim_pod`].
-    pub(crate) fn take_podless_run(
+    /// Make `to` the process that drives `run_id`, an unfinished run recorded as `from`'s with the pod `pod_id`
+    /// (`None`: with none). False, with nothing changed, when the row no longer records that: another process took the
+    /// run, finished it, or put a pod on it since the caller read it. This is how a run without a pod is resumed, and
+    /// how a run another process left is taken before its pod is deleted or it is closed. A run that goes on using a
+    /// pod is taken through [`Db::claim_pod`], which also holds the pod for its new time.
+    pub(crate) fn swap_run_owner(
         &self,
         run_id: &str,
-        gone: &ExecOwner,
-        owner: &ExecOwner,
+        pod_id: Option<&str>,
+        from: &ExecOwner,
+        to: &ExecOwner,
     ) -> Result<bool> {
-        let taken = self.conn.execute(
+        let swapped = self.conn.execute(
             concat!(
                 "UPDATE runs
-                 SET owner_hostname=?2, owner_pid=?3, owner_boot_id=?4, owner_start_ticks=?5, owner_pid_ns=?6,
-                     updated_at=?7
-                 WHERE id=?1 AND pod_id IS NULL AND ",
+                 SET owner_hostname=?3, owner_pid=?4, owner_boot_id=?5, owner_start_ticks=?6, owner_pid_ns=?7,
+                     updated_at=?8
+                 WHERE id=?1 AND pod_id IS ?2 AND ",
                 unfinished!(),
                 "
-                   AND owner_hostname IS ?8
-                   AND owner_pid IS ?9
-                   AND owner_boot_id IS ?10
-                   AND owner_start_ticks IS ?11
-                   AND owner_pid_ns IS ?12"
+                   AND owner_hostname IS ?9
+                   AND owner_pid IS ?10
+                   AND owner_boot_id IS ?11
+                   AND owner_start_ticks IS ?12
+                   AND owner_pid_ns IS ?13"
             ),
             params![
                 run_id,
-                owner.hostname,
-                owner.pid,
-                owner.boot_id,
-                owner.start_ticks,
-                owner.pid_ns,
+                pod_id,
+                to.hostname,
+                to.pid,
+                to.boot_id,
+                to.start_ticks,
+                to.pid_ns,
                 now_iso(),
-                gone.hostname,
-                gone.pid,
-                gone.boot_id,
-                gone.start_ticks,
-                gone.pid_ns,
+                from.hostname,
+                from.pid,
+                from.boot_id,
+                from.start_ticks,
+                from.pid_ns,
             ],
         )?;
-        Ok(taken == 1)
+        Ok(swapped == 1)
     }
 
     /// Forget the run's pod (it is gone and a replacement is coming); the run stays unfinished.

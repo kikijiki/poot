@@ -11,7 +11,7 @@ use poot_kernelgen::{ErrorBound, NumericalContract};
 /// - under `Exact`, anything but the oracle's bits;
 /// - where the oracle is not finite, anything but its own class and sign: that infinity, or a NaN of that sign;
 /// - where the oracle is finite, a result that is not finite, and any other result than the oracle's when the
-///   allowance is not a finite number.
+///   allowance is not a finite number of positive sign.
 ///
 /// Panics on an empty result, or one whose length is not the oracle's: neither can be judged.
 pub fn worst_against(
@@ -57,10 +57,10 @@ pub fn worst_against(
             }
             ErrorBound::Result { abs, rel } => abs + rel * w.abs(),
         };
-        // A NaN allowance gives a NaN ratio and an infinite one a ratio of zero: neither judges anything.
-        let ratio = error / allowed;
-        if allowed.is_finite() && !ratio.is_nan() {
-            ratio
+        // Only a finite allowance of positive sign judges: a NaN one gives a NaN ratio, an infinite one a ratio
+        // of zero, and a negative one, -0 among them, a ratio below zero.
+        if allowed.is_finite() && allowed.is_sign_positive() {
+            error / allowed
         } else {
             f32::INFINITY
         }
@@ -113,8 +113,9 @@ mod tests {
     /// whatever the bound. The matrix unit gave `8.5070592e37` where the oracle had `+inf`, and the judge
     /// passed it.
     ///
-    /// Mutation: judge a non-finite oracle by `error / allowed` like a finite one: the ratio is NaN, the fold
-    /// drops it, and the first case reports `(0.0, 0)`.
+    /// Mutation: remove both the non-finite-oracle branch and the allowance guard, so that `error / allowed`
+    /// judges every oracle: the NaN ratio of a finite result against a NaN oracle is dropped by the fold, which
+    /// reports `(0.0, 0)`.
     #[test]
     fn a_non_finite_oracle_admits_only_its_own_class_and_sign() {
         let nan = f32::NAN;
@@ -148,9 +149,10 @@ mod tests {
     }
 
     /// Where the oracle is finite, a non-finite result fails, and so does a comparison whose allowance cannot
-    /// be evaluated: a NaN or infinite magnitude sum admits nothing but the oracle's own value.
+    /// judge: a magnitude sum that is NaN, infinite or of negative sign admits nothing but the oracle's own value.
     ///
-    /// Mutation: keep the NaN ratio of a NaN allowance, or divide by an infinite one: the element passes.
+    /// Mutations: divide by whatever the allowance is: the element of a NaN or infinite sum passes. Require only
+    /// a finite allowance: the ratio below zero of the sum -1 passes.
     #[test]
     fn a_comparison_that_cannot_be_judged_fails() {
         let relative_to_terms = ErrorBound::TermsUlps(12);
@@ -159,7 +161,7 @@ mod tests {
                 assert_eq!(judged(bound, got, 2.0, 1.0), (f32::INFINITY, 1), "{got}");
             }
         }
-        for term in [f32::NAN, f32::INFINITY] {
+        for term in [f32::NAN, f32::INFINITY, -1.0, -0.0] {
             assert_eq!(
                 judged(relative_to_terms, 3.0, 2.0, term),
                 (f32::INFINITY, 1),
@@ -174,6 +176,20 @@ mod tests {
         // Inside the bound the ratio is the error over the allowance.
         let (ratio, at) = judged(relative_to_terms, 1.0 + f32::EPSILON, 1.0, 1.0);
         assert!(at == 1 && (ratio - 1.0 / 12.0).abs() < 1e-6, "{ratio} {at}");
+    }
+
+    /// An exact contract compares bits, so values that compare equal can still differ.
+    ///
+    /// Mutation: drop the `Exact` early return: -0 against +0 is an error of zero and passes.
+    #[test]
+    fn an_exact_contract_admits_only_the_oracles_bits() {
+        for (got, want) in [(-0.0, 0.0), (0.0, -0.0), (1.0 + f32::EPSILON, 1.0)] {
+            assert_eq!(
+                judged(ErrorBound::Exact, got, want, 1.0),
+                (f32::INFINITY, 1),
+                "{got} against {want}"
+            );
+        }
     }
 
     /// Mutation: drop the length assertion: a result shorter than the oracle passes on its prefix.

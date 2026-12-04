@@ -33,11 +33,11 @@ poot-executor-parity.workspace = true
 poot-graph-ir = { workspace = true, features = ["test-support"] }
 poot-graph-plan = { workspace = true, features = ["test-support"] }
 poot-kernelgen = { workspace = true, features = ["test-support"] }
-poot-load = { workspace = true, features = ["test-support"] }
+# What the `performance_bank` and `calibrate_launch` examples run on this device.
+poot-performance-bank.workspace = true
 poot-quant = { workspace = true, features = ["test-support"] }
 poot-tensor.workspace = true
 poot-test-util.workspace = true
-serde_json.workspace = true
 object = { workspace = true, features = ["write"] }
 
 [lints]

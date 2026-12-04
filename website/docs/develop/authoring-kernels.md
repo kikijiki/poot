@@ -60,7 +60,7 @@ These sources live under `crates/pootc/kernels/<family>/*.rs`, one subdirectory 
 
 ## The one kernel asset manifest
 
-The manifest table (one Rust file per family) says which source produces which asset and who ships it. Every standalone kernel source has exactly one committed asset (`<crate>/assets/<name>.kir.json`) and one manifest entry. Two tests guard it: one regenerates every asset from its source and compares byte-for-byte, and one checks each `assets/` directory holds exactly its manifest's entries (a mismatch fails by name).
+The manifest table (one Rust file per family) says which source produces which asset. Every standalone kernel source has exactly one committed asset (`crates/poot-graph-plan/assets/<name>.kir.json`) and one manifest entry. Tests guard it: one regenerates every asset from its source and compares byte-for-byte and checks that the directory holds exactly the manifest's entries (a mismatch fails by name), and one checks that each entry embeds the asset its name states.
 
 `poot-codegen` lowers each `.kir.json` asset to SPIR-V for wgpu and raw Vulkan, PTX for NVIDIA and AMDGCN for ROCm.
 

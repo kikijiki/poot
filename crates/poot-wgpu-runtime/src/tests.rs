@@ -1,6 +1,18 @@
 use super::WgpuError;
 use poot_target::BufferStorage;
 
+/// The body of `poot-graph-plan`'s committed probe asset `name`. The planner embeds it and ranks above this
+/// crate, so the rows read the running checkout's file; a file of another package is never compiled in
+/// (POOT-1700).
+fn probe_body(name: &str) -> poot_kernel_ir::Body {
+    let path = poot_test_util::repo_root()
+        .join("crates/poot-graph-plan/assets")
+        .join(format!("{name}.kir.json"));
+    let json = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_str(&json).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
 #[test]
 fn flush_uploads_completes_pending_bytes_without_a_later_submit_gpu() {
     use crate::WgpuContext;
@@ -101,13 +113,10 @@ mod pending_fault_tests {
     use poot_codegen::CompiledKernel;
     use poot_kernel_ir::Body;
 
-    /// Compile `poot-rocm-device`'s committed `assert_trap.kir.json` fixture (card 531c: `out[i] =
+    /// Compile the committed `assert_trap.kir.json` probe (card 531c: `out[i] =
     /// data[idx[i]]`, a real rustc-inserted bounds check, not a hand-built `Body`) to SpirV.
     fn compile_assert_trap_spirv() -> (CompiledKernel, Body) {
-        let body: Body = serde_json::from_str(include_str!(
-            "../../poot-rocm-device/assets/assert_trap.kir.json"
-        ))
-        .expect("deserialize assert_trap fixture");
+        let body = super::probe_body("assert_trap");
         let dir = std::env::temp_dir().join("poot-wgpu-runtime-pending-fault-probe");
         std::fs::create_dir_all(&dir).unwrap();
         let out = poot_codegen::artifact_path(
@@ -1044,10 +1053,7 @@ mod device_timing_tests {
         ) else {
             return;
         };
-        let body: poot_kernel_ir::Body = serde_json::from_str(include_str!(
-            "../../poot-rocm-device/assets/spin_busy.kir.json"
-        ))
-        .expect("deserialize the spin_busy fixture");
+        let body = super::probe_body("spin_busy");
         let spin = kernel(&body, "spin-busy");
         let iterations = ctx.upload_u32(&[SPIN_ITERATIONS]);
         let out = ctx.alloc_f32(1);

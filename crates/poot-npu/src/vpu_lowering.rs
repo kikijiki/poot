@@ -29,6 +29,10 @@
 //! Data movement is bit exact (POOT-1694): a value the graph only moves is never narrowed, contract or not. For
 //! F32 that takes more than leaving its dtype alone, because the vendor compiler converts FP32 tensors it only
 //! moves too, so such a value crosses the device as I32 words ([`plan_vpu_region`]).
+//!
+//! A range (`Iota`) has no lowering. Before the narrowing, `compile` folds each one into a constant the region
+//! reads, a value from outside like a weight, and merges equal values, so the narrowing and the planner judge
+//! the same values by the same readers (POOT-1702).
 
 use std::collections::{HashMap, HashSet};
 
@@ -45,7 +49,8 @@ use poot_tensor::DType;
 /// Every equation of `graph` the Intel NPU `caps` refuses, in program order, each with its typed refusal.
 /// [`plan_vpu_region`] stops at the first refusal; this plans every equation on its own, so a caller sees
 /// the whole list of what stands between a graph and the NPU (the first refusal alone hides every other
-/// op class). The graph is the one `compile` plans: narrowed first under a target's contract.
+/// op class). The graph is prepared as `compile` prepares it: ranges folded into constants and equal values
+/// merged, then narrowed under a target's contract.
 ///
 /// # Errors
 ///
@@ -57,8 +62,10 @@ pub fn vpu_refusals(
 ) -> Result<Vec<poot_graph_plan::Refusal>, poot_graph_plan::PlanError> {
     use poot_graph_plan::{NpuTarget, PlanError, Target, plan_eqn_choice};
 
-    let narrowed =
-        narrow_to_device_precision(graph, caps).expect("narrowing a valid graph is a valid graph");
+    let narrowed = poot_graph_plan::fold_iota(graph)
+        .and_then(|folded| poot_graph_plan::cse(&folded))
+        .and_then(|merged| narrow_to_device_precision(&merged, caps))
+        .expect("preparing a valid graph is a valid graph");
     let graph = &narrowed;
     let target = Target::Npu(NpuTarget::Vpu {
         target: caps.target,
@@ -406,7 +413,6 @@ fn opset_op(op: &OpKind) -> Option<(VpuOp, OpClass)> {
             (VpuOp::DynamicUpdateSlice { axis: *axis }, OpClass::Write)
         }
         OpKind::ScatterUpdate => (VpuOp::ScatterUpdate, OpClass::Write),
-        OpKind::Iota { len, .. } => (VpuOp::Iota { len: *len }, OpClass::Movement),
         OpKind::Reshape { .. } => (VpuOp::Reshape, OpClass::Movement),
         OpKind::Transpose { perm } => (VpuOp::Transpose { perm: perm.clone() }, OpClass::Movement),
         OpKind::Broadcast { .. } => (VpuOp::Broadcast, OpClass::Movement),
@@ -433,8 +439,9 @@ fn unsupported(op: &OpKind) -> Capability {
     match op {
         // A collective is a cut between stage programs on every target.
         OpKind::AllReduce { .. } | OpKind::AllGather { .. } => Capability::CollectiveInStage,
-        OpKind::Iota { .. }
-        | OpKind::Binary(_)
+        // A compile-time constant on every target: `compile` folds it before it plans.
+        OpKind::Iota { .. } => Capability::UnfoldedIota,
+        OpKind::Binary(_)
         | OpKind::Select
         | OpKind::Unary(_)
         | OpKind::Rope { .. }
@@ -482,11 +489,9 @@ fn unsupported(op: &OpKind) -> Capability {
 /// An F32 value the graph only moves ([`moved_values`]) is in the region as I32 words. The vendor compiler
 /// converts every FP32 tensor of a graph to FP16, one the graph only moves included, and moves 32-bit integer
 /// words bit for bit (measured on NPU4, driver compiler 8.3). So an F32 value an equation moves or an argument
-/// carries is FP32 in the region only where a `Convert` reads or writes it. The exception is an F32 `Iota`,
-/// which lowers as an FP32 constant: a `Convert` reads it wherever the graph reads it, but one the graph
-/// publishes is an FP32 result no `Convert` touches. A move of F32 values the graph also computes on cannot be
-/// carried either way: [`narrow_to_device_precision`] narrows it under a contract, and with none it is refused
-/// here.
+/// carries is FP32 in the region only where a `Convert` reads or writes it. A move of F32 values the graph also
+/// computes on cannot be carried either way: [`narrow_to_device_precision`] narrows it under a contract, and
+/// with none it is refused here.
 ///
 /// # Errors
 ///
@@ -595,8 +600,6 @@ fn moves(graph: &Graph, eqn: &Eqn) -> bool {
         None => None,
     };
     match opset_op(&eqn.op) {
-        // A constant range is made, not moved.
-        Some((VpuOp::Iota { .. }, _)) => false,
         Some((_, OpClass::Movement)) => true,
         Some((_, OpClass::Write)) => dtype(eqn.inputs.first()) == dtype(eqn.inputs.get(1)),
         Some((_, OpClass::Convert | OpClass::Arithmetic | OpClass::Pick)) | None => false,
@@ -668,6 +671,9 @@ fn moved_values(graph: &Graph) -> HashSet<ValueId> {
 ///
 /// A graph for a target with no contract is returned as it is: its F32 arithmetic is refused by the planner.
 ///
+/// `graph` is one `compile` prepared: every range folded into a constant, and equal constants and equations
+/// merged. A value is judged by what reads it, so one the graph still spelled twice could be judged two ways.
+///
 /// [`implied_numerics`]: poot_graph_ir::analysis::implied_numerics
 pub(crate) fn narrow_to_device_precision(
     graph: &Graph,
@@ -682,13 +688,12 @@ pub(crate) fn narrow_to_device_precision(
     let moved = moved_values(graph);
     let class = |eqn: &Eqn| opset_op(&eqn.op).map(|(_, class)| class);
     let lowers = |eqn: &Eqn| class(eqn).is_some();
-    // The F32 values the region narrows. An F32 `Iota` is not one: its range is its dtype's, so a reader that
-    // computes on it takes it through an entry conversion like a value from outside.
+    // The F32 values the region narrows.
     let narrowed: HashSet<ValueId> = graph
         .eqns()
         .iter()
         .filter(|eqn| graph.aval(eqn.out).dtype == DType::F32 && !moved.contains(&eqn.out))
-        .filter(|eqn| !matches!(eqn.op, OpKind::Iota { .. }) && lowers(eqn))
+        .filter(|eqn| lowers(eqn))
         .map(|eqn| eqn.out)
         .collect();
     let is_f32 = |id: ValueId| graph.aval(id).dtype == DType::F32;
@@ -884,7 +889,8 @@ mod tests {
     use crate::{VpuRegion, emit_vpu};
     use poot_graph_ir::analysis::Tier2Class;
     use poot_graph_ir::{
-        Builder, ElementwiseBinOp, ElementwiseUnOp, Graph, RedOp, Scalar, TensorType, Traced,
+        BoundaryId, Builder, ComputedConst, ElementwiseBinOp, ElementwiseUnOp, Graph, Outputs,
+        RedOp, Scalar, TensorType, Traced,
     };
     use poot_target::{NarrowingContract, Queried, VendorCompilerId, VpuTargetId};
 
@@ -930,7 +936,8 @@ mod tests {
         TensorType::new(shape.to_vec(), dtype)
     }
 
-    /// The region the production path plans for `g`: the narrowing transform first, then the region.
+    /// The narrowing and then the region, as `compile` plans a graph the passes ahead of the narrowing leave as
+    /// it is: no range, nothing spelled twice.
     fn narrowed_region(g: &Graph, caps: &VpuCaps) -> Result<VpuRegion, NpuRegionRefusal> {
         let narrowed = narrow_to_device_precision(g, caps).expect("the narrowed graph is valid");
         plan_vpu_region(&narrowed, caps)
@@ -1434,54 +1441,193 @@ mod tests {
         );
     }
 
-    /// An F32 `Iota` under the narrowing contract keeps its F32 range, which FP16 could not hold, and is read
-    /// through an entry conversion like a value from outside; the add that reads it computes in F16.
-    /// Mutation: drop the `Iota` exclusion in `narrow_to_device_precision`; the retyped range is not a valid
-    /// graph and `narrowed_region` fails.
+    /// The region of the one graph artifact `compile` builds for `g` on an Intel NPU of `caps`: the production
+    /// path, on which every range is a constant the region reads.
+    fn compiled_region(g: &Graph, caps: VpuCaps) -> Result<VpuRegion, CompileError> {
+        let options = CompileOptions {
+            npu: Some(npu_lowering()),
+            ..CompileOptions::new(CompileLimits::STANDARD)
+        };
+        let target = Target::Npu(NpuTarget::Vpu {
+            target: VpuTargetId::Npu4,
+            caps,
+        });
+        let program = compile(g, &target, &options)?;
+        Ok(
+            super::plan_vpu_region(program.graph(), &program.regions()[0], &caps)
+                .expect("the region of a compiled program plans"),
+        )
+    }
+
+    /// The element types of the region's arguments and its nodes' ops with the types they define.
+    fn typed(region: &VpuRegion) -> (Vec<VpuElem>, Vec<(VpuOp, VpuElem)>) {
+        let inputs = region
+            .inputs
+            .iter()
+            .map(|input| input.tensor.elem)
+            .collect();
+        let nodes = region
+            .nodes
+            .iter()
+            .map(|node| (node.op.clone(), node.out.elem))
+            .collect();
+        (inputs, nodes)
+    }
+
+    /// An F32 range the graph only moves is not narrowed under the contract: FP16 holds no odd integer past
+    /// 2048, and the range crosses the device as words.
+    /// Mutation: in `front_end` (poot-graph-plan) run no `fold_iota` before the narrowing; the range's equation
+    /// counts as a computation and the moves gain `Convert`s to F16.
     #[test]
-    fn an_f32_iota_under_the_contract_stays_f32_and_is_converted_on_entry() {
+    fn an_f32_range_the_graph_only_moves_is_not_narrowed() {
+        let g = graph_of(|b| {
+            let range = b.iota(4096).unwrap();
+            let folded = b.reshape(range, vec![64, 64]).unwrap();
+            b.transpose(folded, vec![1, 0]).unwrap()
+        });
+        let region = compiled_region(&g, narrowing_caps()).unwrap();
+        assert_eq!(
+            typed(&region),
+            (
+                vec![VpuElem::I32],
+                vec![
+                    (VpuOp::Reshape, VpuElem::I32),
+                    (VpuOp::Transpose { perm: vec![1, 0] }, VpuElem::I32),
+                ]
+            )
+        );
+    }
+
+    /// F32 data a move joins with a range is still only moved.
+    /// Mutation: in `front_end` (poot-graph-plan) run no `fold_iota` before the narrowing; the data gains a
+    /// `Convert` to F16.
+    #[test]
+    fn f32_data_a_move_joins_with_a_range_is_not_narrowed() {
+        let g = graph_of(|b| {
+            let data = b.constant("data", f(DType::F32, &[4])).unwrap();
+            let range = b.iota(4).unwrap();
+            b.concat(0, &[data, range]).unwrap()
+        });
+        let region = compiled_region(&g, narrowing_caps()).unwrap();
+        assert_eq!(
+            typed(&region),
+            (
+                vec![VpuElem::I32, VpuElem::I32],
+                vec![(VpuOp::Concat { axis: 0 }, VpuElem::I32)]
+            )
+        );
+    }
+
+    /// An F32 range the graph computes on is a value from outside like a weight: it is bound as F32 and
+    /// converted once on entry, and the add that reads it computes in F16.
+    /// Mutation: in `narrow_to_device_precision` convert no operand that is a computed constant; the add's
+    /// operand dtypes differ and the narrowed graph is invalid.
+    #[test]
+    fn an_f32_range_the_graph_computes_on_is_converted_on_entry() {
         let g = graph_of(|b| {
             let x = b.constant("x", f(DType::F32, &[4])).unwrap();
             let range = b.iota(4).unwrap();
             b.binary(ElementwiseBinOp::Add, x, range).unwrap()
         });
-        let region = narrowed_region(&g, &narrowing_caps()).unwrap();
-        let kinds: Vec<_> = region
-            .nodes
-            .iter()
-            .map(|node| (node.op.clone(), node.out.elem))
-            .collect();
-        assert!(
-            kinds.contains(&(VpuOp::Iota { len: 4 }, VpuElem::F32)),
-            "{kinds:?}"
-        );
-        let add = kinds.iter().position(|(op, _)| *op == VpuOp::Add).unwrap();
-        assert_eq!(kinds[add].1, VpuElem::F16);
+        let region = compiled_region(&g, narrowing_caps()).unwrap();
         assert_eq!(
-            kinds
-                .iter()
-                .filter(|(op, elem)| *op == VpuOp::Convert && *elem == VpuElem::F16)
-                .count(),
-            2,
-            "the weight and the range are each converted once on entry: {kinds:?}"
+            typed(&region),
+            (
+                vec![VpuElem::F32, VpuElem::F32],
+                vec![
+                    (VpuOp::Convert, VpuElem::F16),
+                    (VpuOp::Convert, VpuElem::F16),
+                    (VpuOp::Add, VpuElem::F16),
+                    (VpuOp::Convert, VpuElem::F32),
+                ]
+            )
         );
     }
 
-    /// A nullary range is a constant of its element type; the blob holds the values.
-    /// Mutation: start the I32 range at 1 in the `Iota` emission; the blob bytes differ.
+    /// `compile`'s region for a graph that exports a reshape of the range `moved` spells and adds F32 data to
+    /// the range `computed` spells: two spellings of `0, 1, 2, 3` in F32.
+    fn spelled_twice(
+        moved: impl FnOnce(&Builder) -> Traced,
+        computed: impl FnOnce(&Builder) -> Traced,
+    ) -> (Vec<VpuElem>, Vec<(VpuOp, VpuElem)>) {
+        let b = Builder::for_tests();
+        let moved = b.reshape(moved(&b), vec![2, 2]).unwrap();
+        let x = b.constant("x", f(DType::F32, &[4])).unwrap();
+        let sum = b.binary(ElementwiseBinOp::Add, x, computed(&b)).unwrap();
+        let outputs = Outputs::new(sum).with_export(BoundaryId(moved.id()), moved);
+        let region = compiled_region(&b.finish(outputs).unwrap(), narrowing_caps()).unwrap();
+        typed(&region)
+    }
+
+    /// What [`spelled_twice`] plans: the two spellings are one range argument, which the add computes on, so it
+    /// is converted once on entry for both readers and the reshape is narrowed with it.
+    fn one_narrowed_range() -> (Vec<VpuElem>, Vec<(VpuOp, VpuElem)>) {
+        (
+            vec![VpuElem::F32, VpuElem::F32],
+            vec![
+                (VpuOp::Convert, VpuElem::F16),
+                (VpuOp::Reshape, VpuElem::F16),
+                (VpuOp::Convert, VpuElem::F32),
+                (VpuOp::Convert, VpuElem::F16),
+                (VpuOp::Add, VpuElem::F16),
+                (VpuOp::Convert, VpuElem::F32),
+            ],
+        )
+    }
+
+    /// A range built twice, one only moved and one computed on, is one value to the narrowing, as it is to the
+    /// planner.
+    /// Mutation: in `front_end` (poot-graph-plan) run no `cse` before the narrowing; the two are merged after it
+    /// and the compile is refused at the reshape, left in F32 over a value the add computes on.
     #[test]
-    fn an_iota_lowers_to_a_constant_range() {
-        let g = graph_of(|b| b.iota_i32(4).unwrap());
-        let ir = emit_vpu(&plan_vpu_region(&g, &caps()).unwrap()).unwrap();
-        assert!(
-            ir.xml.contains(
-                r#"<layer id="0" name="aux_0" type="Const" version="opset1"><data element_type="i32" shape="4" offset="0" size="16"/>"#
+    fn two_calls_of_a_range_are_one_value_to_the_narrowing() {
+        let range = |b: &Builder| b.iota(4).unwrap();
+        assert_eq!(spelled_twice(range, range), one_narrowed_range());
+    }
+
+    /// The same for two declarations of one computed constant.
+    /// Mutation: in `front_end` (poot-graph-plan) run no `cse` before the narrowing; the same refusal.
+    #[test]
+    fn two_declarations_of_a_computed_range_are_one_value_to_the_narrowing() {
+        let range = |b: &Builder| b.computed(declared_range()).unwrap();
+        assert_eq!(spelled_twice(range, range), one_narrowed_range());
+    }
+
+    /// And for a range built by its equation and declared as the constant the equation folds into.
+    /// Mutation: in `front_end` (poot-graph-plan) run `cse` before `fold_iota` ahead of the narrowing; the two
+    /// are not yet one constant when `cse` looks, and the compile is refused as above.
+    #[test]
+    fn a_range_call_and_its_declared_constant_are_one_value_to_the_narrowing() {
+        assert_eq!(
+            spelled_twice(
+                |b| b.iota(4).unwrap(),
+                |b| b.computed(declared_range()).unwrap()
             ),
-            "{}",
-            ir.xml
+            one_narrowed_range()
         );
-        let words: Vec<u8> = (0..4i32).flat_map(i32::to_le_bytes).collect();
-        assert_eq!(ir.weights, words);
+    }
+
+    /// The constant `iota(4)` folds into.
+    fn declared_range() -> ComputedConst {
+        ComputedConst::Iota {
+            len: 4,
+            dtype: DType::F32,
+        }
+    }
+
+    /// The table has no lowering for a range's equation: `compile` folds it into a constant, and a graph that
+    /// reaches the table with one is refused by name, as on every other target.
+    /// Mutation: give `unsupported` the opset arm for `Iota`; the refusal names the opset.
+    #[test]
+    fn an_unfolded_range_is_refused_by_name() {
+        for g in [
+            graph_of(|b| b.iota(4).unwrap()),
+            graph_of(|b| b.iota_i32(4).unwrap()),
+        ] {
+            let refused = refusal(narrowed_region(&g, &narrowing_caps()));
+            assert_eq!(refused.missing, Capability::UnfoldedIota);
+            assert_eq!(refused.eqn, g.eqns()[0].out);
+        }
     }
 
     /// `DynamicUpdateSlice` is a `ScatterUpdate` at `range + index`: a literal index is a constant beside the

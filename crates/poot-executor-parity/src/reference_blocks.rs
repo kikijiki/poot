@@ -1,7 +1,7 @@
 //! The packed decode GEMV against llama.cpp's own dequantisation, on the real blocks of the Flash-Next
 //! checkpoint (POOT-1337).
 //!
-//! `poot-load`'s `flash_next_dequant_samples.tsv` holds, for one real tensor of each ggml type the checkpoint
+//! `poot_load::test_support::FLASH_NEXT_DEQUANT_SAMPLES` holds, for one real tensor of each ggml type the checkpoint
 //! stores, runs of consecutive blocks cut from the published shards and the values llama.cpp's gguf-py
 //! (`gguf.quants.dequantize`) decodes them to. Each block-format run becomes a packed weight of one block per
 //! row (`[blocks, values-per-block]`), and the fixture is the packed linear at one activation row (the decode
@@ -18,6 +18,7 @@ use poot_executor::Executor;
 use poot_graph_ir::test_support::packed_graphs::packed_linear;
 use poot_graph_ir::{Builder, Slot, TensorType};
 use poot_graph_plan::Target;
+use poot_load::test_support::FLASH_NEXT_DEQUANT_SAMPLES;
 use poot_quant::StoredBytes;
 use poot_quant::format::{OperandStorage, WeightFormat};
 use poot_quant::weights::{WeightEntry, WeightStore};
@@ -25,8 +26,6 @@ use poot_quant::{PackedPayload, PackedWeight, SourceRole};
 use poot_tensor::HostTensor;
 
 use crate::{Fixture, run_outputs};
-
-const SAMPLES: &str = include_str!("../../poot-load/tests/data/flash_next_dequant_samples.tsv");
 
 /// One reference run: its fixture and the values gguf-py decodes its blocks to, `blocks * values` of them,
 /// block-major.
@@ -65,7 +64,7 @@ fn unhex(hex: &str) -> Vec<u8> {
 
 /// Every block-format run of the reference samples as a fixture.
 pub fn reference_block_rows() -> Vec<ReferenceRow> {
-    SAMPLES
+    FLASH_NEXT_DEQUANT_SAMPLES
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {

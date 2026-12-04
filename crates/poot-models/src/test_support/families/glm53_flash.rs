@@ -1,10 +1,21 @@
-//! The synthetic checkpoint fixtures of `architectures/glm53_flash.rs`.
+//! The synthetic checkpoint fixtures of `architectures/glm53_flash.rs`, and the independent reference's recorded
+//! values over them, which the driver's device rows compare with.
 
 use crate::registry::Fixture;
 use poot_quant::weights::DenseWeight;
 use poot_quant::weights::WeightEntry;
 use poot_quant::weights::WeightStore;
 use poot_tensor::DType;
+
+/// The independent f64 reference's log-probabilities over the fixture's whole vocabulary at the 24 positions the
+/// recorded tokens are sampled at, one line per position
+/// (`glm53_flash::tests::the_device_logprob_literals_are_the_references` pins the file to the reference).
+pub const REFERENCE_LOGPROBS: &str = include_str!("glm53_flash/reference_logprobs.txt");
+
+/// The independent f64 reference's logits of the fixture's MTP chain (`k = 3` over a six-token prefix and a bonus
+/// token), one line per draft step
+/// (`glm53_flash::tests::the_device_mtp_logit_literals_are_the_references_chain` pins the file to the reference).
+pub const REFERENCE_MTP_LOGITS: &str = include_str!("glm53_flash/reference_mtp_logits.txt");
 
 /// The fixture's config: four layers (a dense KDA layer, then DSA, KDA and DSA layers over routed
 /// experts), two hyper-connection streams, 6 experts of which 2 route with one shared expert, and

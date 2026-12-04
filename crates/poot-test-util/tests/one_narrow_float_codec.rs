@@ -43,7 +43,7 @@ const NOT_A_CODEC: &[(&str, &str, &str)] = &[
         "the cast row's independent reference: comparing the codec with itself would hold by construction",
     ),
     (
-        "benchmarks/performance-bank/runner.rs",
+        "crates/poot-performance-bank/src/runner.rs",
         "0x7fff + ((",
         "the performance bank's f64 reference, which shares no code with the engine it checks",
     ),

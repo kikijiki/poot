@@ -1,7 +1,7 @@
 //! Card 675 SC-001 (ADR 0114 tier 1), PTX lane: on real NVPTX hardware, the production Gumbel-max
 //! sampler kernel's perturbed-argmax pick must be bit-exact against the CPU oracle on a fixture
 //! engineered so that fusing the feeding multiply into the add (one rounding instead of two) would flip
-//! the winning index. Loads the real, committed `poot-graph-plan` asset (the body the engine actually
+//! the winning index. Takes `poot-graph-plan`'s own `ImportedKernel` body (the one the engine actually
 //! ships, already carrying `no_contract_add`'s `Rvalue::BinaryOpNoContract` - see
 //! `crates/pootc/tests/import_run.rs`'s `gumbel_select_nvptx_add_is_marked_no_contract_and_isa_guaranteed_unfused`
 //! for the IR-level mutation that proves the marker is wired), not a re-import through `pootc` (this
@@ -26,21 +26,16 @@
 //! PTX pod runs), so a lane that was supposed to run this never reports a skip as a pass.
 
 use poot_codegen::{CodegenTarget, artifact_path, compile_kernel, kernel_handle};
-use poot_kernel_ir::Body;
+use poot_graph_plan::ImportedKernel;
 use poot_ptx_runtime::PtxContext;
 use poot_runtime_common::BufferRole;
 use poot_target::BufferStorage;
 
-/// The committed production asset `poot-graph-plan` ships for `SampleRule::Gumbel`
-/// (`crates/poot-graph-plan/assets/sample_gumbel_argmax_batched.kir.json`), embedded at compile time so
-/// the test binary is self-contained (no source tree, no pootc/cargo, needed on a pod).
-const GUMBEL_ASSET: &str =
-    include_str!("../../poot-graph-plan/assets/sample_gumbel_argmax_batched.kir.json");
-
 #[test]
 fn gumbel_select_nvptx_fma_sensitive_fixture_matches_cpu_oracle() {
-    let body: Body =
-        serde_json::from_str(GUMBEL_ASSET).expect("deserialize the committed Gumbel asset");
+    // The committed production asset for `SampleRule::Gumbel`, which `poot-graph-plan` embeds, so the test
+    // binary needs no source tree on a pod.
+    let body = ImportedKernel::SampleGumbelArgmaxBatched.body();
     assert_eq!(
         body.param_count, 5,
         "sample_gumbel_argmax_batched has 5 slice params (logits, noise, params, dims, out)"
@@ -68,9 +63,9 @@ fn gumbel_select_nvptx_fma_sensitive_fixture_matches_cpu_oracle() {
     let dir = std::env::temp_dir().join("poot-ptx-device-gumbel-no-contract");
     std::fs::create_dir_all(&dir).unwrap();
     let out = artifact_path(&dir, "sample_gumbel_argmax_batched", CodegenTarget::Nvptx);
-    let artifact = compile_kernel(&body, poot_target::Backend::Nvptx, &out)
+    let artifact = compile_kernel(body, poot_target::Backend::Nvptx, &out)
         .expect("Gumbel asset must compile to NVPTX");
-    let kernel = kernel_handle(&body, &artifact).unwrap();
+    let kernel = kernel_handle(body, &artifact).unwrap();
 
     let Some(ctx) = poot_runtime_common::device_skip::open_or_skip(
         poot_runtime_common::DeviceBackend::Ptx,

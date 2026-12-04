@@ -39,7 +39,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use poot_l0_runtime::{CompilerDevice, L0Error};
@@ -61,8 +60,6 @@ const NAME_DIGITS: usize = 32;
 const ENTRY_SUFFIX: &str = ".blob";
 /// The name the temporary of the write probe is made for.
 const PROBE: &str = "probe";
-/// What ends a temporary file's name.
-const TEMPORARY_SUFFIX: &str = "tmp";
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// An entry nothing has loaded or written for this long is removed.
@@ -237,8 +234,9 @@ impl BlobCache {
         })?;
         let cache = Self { path, dir, origin };
         cache
-            .temporary(PROBE)
-            .and_then(|(probe, _)| fs::remove_file(cache.dir.path_of(&probe)))
+            .dir
+            .create_temporary(PROBE)
+            .and_then(|(probe, _)| cache.dir.remove_file(&probe))
             .map_err(|source| cache.unusable(source))?;
         prune(&cache.dir, &cache.path, SystemTime::now());
         Ok(cache)
@@ -291,44 +289,16 @@ impl BlobCache {
         Ok(Put::Stored)
     }
 
-    /// Write the entry whole under a temporary name and rename it into place, so a reader never sees half of one.
+    /// Publish the entry whole ([`PrivateDir::publish`]), synced before it takes its name.
     fn write(&self, key: &BlobKey, blob: &[u8]) -> io::Result<()> {
-        let name = key.file_name();
-        let (temporary, mut file) = self.temporary(&name)?;
-        let temporary = self.dir.path_of(&temporary);
-        let written = (|| {
+        self.dir.publish(&key.file_name(), |file| {
             file.write_all(MAGIC)?;
             file.write_all(&(key.text.len() as u64).to_le_bytes())?;
             file.write_all(key.text.as_bytes())?;
             file.write_all(blake3::hash(blob).as_bytes())?;
             file.write_all(blob)?;
-            file.sync_all()?;
-            fs::rename(&temporary, self.dir.path_of(&name))
-        })();
-        if written.is_err() {
-            // A failed write leaves no half entry behind; the original error is the one reported.
-            let _ = fs::remove_file(&temporary);
-        }
-        written
-    }
-
-    /// A new temporary file for `name` in the directory, and its own name. No other writer has it: two devices of
-    /// one process writing the same key never share one, and a name already taken, as by a killed process that
-    /// had this one's id, is passed over.
-    fn temporary(&self, name: &str) -> io::Result<(String, fs::File)> {
-        static FILES: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let temporary = format!(
-                "{name}.{}.{}.{TEMPORARY_SUFFIX}",
-                std::process::id(),
-                FILES.fetch_add(1, Ordering::Relaxed)
-            );
-            match self.dir.create_file(&temporary) {
-                Ok(file) => return Ok((temporary, file)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
+            file.sync_all()
+        })
     }
 
     fn unusable(&self, source: io::Error) -> VpuError {
@@ -363,16 +333,9 @@ fn is_entry(name: &str) -> bool {
     })
 }
 
-/// Whether `name` is a temporary file's name ([`BlobCache::temporary`]).
+/// Whether `name` is the name of a temporary file the cache makes ([`PrivateDir::create_temporary`]).
 fn is_temporary(name: &str) -> bool {
-    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    let mut parts = name.rsplitn(4, '.');
-    parts.next() == Some(TEMPORARY_SUFFIX)
-        && parts.next().is_some_and(number)
-        && parts.next().is_some_and(number)
-        && parts
-            .next()
-            .is_some_and(|made_for| made_for == PROBE || is_entry(made_for))
+    PrivateDir::temporary_for(name).is_some_and(|made_for| made_for == PROBE || is_entry(made_for))
 }
 
 /// Remove from the cache directory `dir`, at `path`, the entries nothing has loaded or written for

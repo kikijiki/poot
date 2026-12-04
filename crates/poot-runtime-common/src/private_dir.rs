@@ -1,17 +1,20 @@
-//! [`PrivateDir`]: a directory of the running user's alone, held open. Both caches of device code require such a
-//! directory, since what another user could write there would be run; only the Intel NPU's blob cache works through
-//! the held handle.
+//! [`PrivateDir`]: a directory of the running user's alone, held open. Both caches of device code (the kernel
+//! cache and the Intel NPU's blob cache) require such a directory and work through the held handle, since what
+//! another user could write there would be run.
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The permission bits by which others than a directory's owner can use it.
 const OTHERS: u32 = 0o077;
 /// The permission bits by which others than a file's owner can write it.
 const OTHERS_WRITE: u32 = 0o022;
+/// What ends a temporary file's name ([`PrivateDir::create_temporary`]).
+const TEMPORARY_SUFFIX: &str = "tmp";
 
 /// Why a directory is not the running user's alone.
 #[derive(Debug, thiserror::Error)]
@@ -80,12 +83,17 @@ pub enum PrivateFile {
 
 /// A directory only the running user can use, held open. [`PrivateDir::open`] judges the directory its handle
 /// holds, and every name is looked up through that handle: nothing that comes to be at the path afterwards is
-/// read or written.
+/// read or written. A directory removed after it was opened holds nothing and takes nothing, and is not made
+/// again.
+///
+/// A name given to a method is one file name: a name that would lead out of the directory is refused.
 #[derive(Debug)]
 pub struct PrivateDir {
     handle: File,
     /// The user it belongs to.
     user: u32,
+    /// The path it was opened by, which names it in an error. Nothing is looked up by it.
+    path: PathBuf,
 }
 
 impl PrivateDir {
@@ -105,19 +113,36 @@ impl PrivateDir {
     fn open_as(path: &Path, user: u32) -> Result<Self, PrivateDirError> {
         // Without a trailing slash, which would follow a symlink.
         let path: PathBuf = path.components().collect();
-        let mut private = DirBuilder::new();
-        private.mode(0o700);
         if let Some(parent) = path.parent() {
-            private.recursive(true).create(parent)?;
+            DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)?;
         }
-        match private.recursive(false).create(&path) {
+        Self::create_and_judge(&path, path.clone(), user)
+    }
+
+    /// The directory `name` in the held directory, held in turn and required to be what [`Self::open`] requires:
+    /// created when absent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`]; [`PrivateDirError::Io`] also where the held directory was removed.
+    pub fn open_dir(&self, name: &str) -> Result<Self, PrivateDirError> {
+        Self::create_and_judge(&self.path_of(name)?, self.path.join(name), self.user)
+    }
+
+    /// The directory looked up at `at`, named `path` in an error: created when absent, then opened and judged for
+    /// `user`.
+    fn create_and_judge(at: &Path, path: PathBuf, user: u32) -> Result<Self, PrivateDirError> {
+        match DirBuilder::new().mode(0o700).create(at) {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error.into()),
             _ => {}
         }
         let handle = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&path)
+            .open(at)
             .map_err(|error| match error.raw_os_error() {
                 Some(libc::ENOTDIR | libc::ELOOP) => PrivateDirError::NotADirectory(path.clone()),
                 _ => error.into(),
@@ -135,16 +160,11 @@ impl PrivateDir {
         if mode & OTHERS != 0 {
             return Err(PrivateDirError::Shared { path, mode });
         }
-        Ok(Self { handle, user })
+        Ok(Self { handle, user, path })
     }
 
-    /// A path to `name` in the held directory, whatever has become of the path it was opened by. It leads there
-    /// through the handle, so it holds while `self` lives, and in this process alone.
-    pub fn path_of(&self, name: &str) -> PathBuf {
-        self.through_the_handle().join(name)
-    }
-
-    /// The entries of the held directory.
+    /// The entries of the held directory. The path of one leads to it through the handle, so it holds while
+    /// `self` lives, and in this process alone.
     ///
     /// # Errors
     ///
@@ -155,6 +175,20 @@ impl PrivateDir {
 
     fn through_the_handle(&self) -> PathBuf {
         PathBuf::from(format!("/proc/self/fd/{}", self.handle.as_raw_fd()))
+    }
+
+    /// A path to `name` in the held directory, which holds as [`Self::through_the_handle`] does.
+    fn path_of(&self, name: &str) -> io::Result<PathBuf> {
+        let mut parts = Path::new(name).components();
+        match (parts.next(), parts.next()) {
+            (Some(Component::Normal(only)), None) if only == name => {
+                Ok(self.through_the_handle().join(name))
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name:?} is not a file name"),
+            )),
+        }
     }
 
     /// The file `name`, opened for reading, if only the user can have written it: judged on the handle that is
@@ -168,7 +202,7 @@ impl PrivateDir {
             .read(true)
             // Without blocking: a pipe under the name has no writer to wait for.
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.path_of(name));
+            .open(self.path_of(name)?);
         let file = match opened {
             Ok(file) => file,
             Err(error) => {
@@ -189,16 +223,78 @@ impl PrivateDir {
     }
 
     /// A new file `name`, open for writing, which only its owner can read or write.
-    ///
-    /// # Errors
-    ///
-    /// [`io::ErrorKind::AlreadyExists`] when something has the name, else what the filesystem reports.
-    pub fn create_file(&self, name: &str) -> io::Result<File> {
+    fn create_file(&self, name: &str) -> io::Result<File> {
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.path_of(name))
+            .open(self.path_of(name)?)
+    }
+
+    /// A new temporary file made for `name`, open for writing as the user's alone, and its own name,
+    /// which [`Self::temporary_for`] recognizes. No other writer has it: two threads or processes writing for
+    /// one name never share one, and a name already taken, as by a killed process that had this one's id, is
+    /// passed over.
+    ///
+    /// # Errors
+    ///
+    /// What the filesystem reports.
+    pub fn create_temporary(&self, name: &str) -> io::Result<(String, File)> {
+        static FILES: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let temporary = format!(
+                "{name}.{}.{}.{TEMPORARY_SUFFIX}",
+                std::process::id(),
+                FILES.fetch_add(1, Ordering::Relaxed)
+            );
+            match self.create_file(&temporary) {
+                Ok(file) => return Ok((temporary, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// The name the temporary file `file` was made for, if `file` is the name [`Self::create_temporary`] gives
+    /// one.
+    pub fn temporary_for(file: &str) -> Option<&str> {
+        let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let mut parts = file.rsplitn(4, '.');
+        let (suffix, count, process, made_for) =
+            (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        (suffix == TEMPORARY_SUFFIX && number(count) && number(process) && !made_for.is_empty())
+            .then_some(made_for)
+    }
+
+    /// Make the file `name` hold what `write` writes, replacing a file or a symlink that has the name: `write`
+    /// fills a new temporary ([`Self::create_temporary`]) that is then renamed onto `name`, so a reader never
+    /// sees part of it. A failure leaves no temporary behind and `name` as it was.
+    ///
+    /// # Errors
+    ///
+    /// What `write` or the filesystem reports; [`io::ErrorKind::NotFound`] where the held directory was removed.
+    pub fn publish(
+        &self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (temporary, mut file) = self.create_temporary(name)?;
+        let published = write(&mut file)
+            .and_then(|()| fs::rename(self.path_of(&temporary)?, self.path_of(name)?));
+        if published.is_err() {
+            // The original error is the one reported.
+            let _ = self.remove_file(&temporary);
+        }
+        published
+    }
+
+    /// Remove the file or symlink `name`.
+    ///
+    /// # Errors
+    ///
+    /// What the filesystem reports.
+    pub fn remove_file(&self, name: &str) -> io::Result<()> {
+        fs::remove_file(self.path_of(name)?)
     }
 }
 
@@ -329,6 +425,130 @@ mod tests {
         held.create_file("more").unwrap();
         assert!(moved.join("more").exists() && !at.join("more").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A directory in a held one is looked up through the handle and required to be as private: it is created
+    /// `0700`, one that others can use and a symlink are refused, naming the path they are at, and in a held
+    /// directory that was removed none is made.
+    ///
+    /// Mutations, each red: look the child up by the parent's path; return a child without judging it.
+    #[test]
+    fn a_directory_in_a_held_one_is_judged_through_the_handle() {
+        let root = scratch("child");
+        let (at, moved) = (root.join("at"), root.join("moved"));
+        let held = PrivateDir::open(&at).unwrap();
+        held.open_dir("child").unwrap();
+        assert_eq!(mode(&at.join("child")), 0o700);
+
+        set_mode(&at.join("child"), 0o750);
+        let refused = held.open_dir("child").unwrap_err();
+        assert!(
+            matches!(&refused, PrivateDirError::Shared { path, mode: 0o750 } if *path == at.join("child")),
+            "{refused}"
+        );
+        assert_eq!(mode(&at.join("child")), 0o750, "left as it was");
+        symlink(at.join("child"), at.join("link")).unwrap();
+        let refused = held.open_dir("link").unwrap_err();
+        assert!(
+            matches!(&refused, PrivateDirError::NotADirectory(path) if *path == at.join("link")),
+            "{refused}"
+        );
+
+        fs::rename(&at, &moved).unwrap();
+        fs::create_dir(&at).unwrap();
+        held.open_dir("later").unwrap();
+        assert!(moved.join("later").is_dir() && !at.join("later").exists());
+
+        fs::remove_dir_all(&moved).unwrap();
+        let refused = held.open_dir("gone").unwrap_err();
+        assert!(
+            matches!(&refused, PrivateDirError::Io(error) if error.kind() == io::ErrorKind::NotFound),
+            "{refused}"
+        );
+        assert!(!moved.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A name that would lead out of the held directory reaches nothing.
+    ///
+    /// Mutation: join any name to the handle's path.
+    #[test]
+    fn a_name_that_leads_out_of_the_directory_is_refused() {
+        let root = scratch("names");
+        let held = PrivateDir::open(&root.join("held")).unwrap();
+        let outside = root.join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        let absolute = outside.to_str().unwrap();
+        for name in ["../outside", absolute, "..", ".", "", "held/", "a/b"] {
+            let kinds = [
+                held.open_file(name).map(drop),
+                held.remove_file(name),
+                held.publish(name, |_| Ok(())),
+            ]
+            .map(|result| result.map_err(|error| error.kind()));
+            assert_eq!(kinds, [Err(io::ErrorKind::InvalidInput); 3], "{name:?}");
+            let refused = held.open_dir(name).unwrap_err();
+            assert!(
+                matches!(&refused, PrivateDirError::Io(error) if error.kind() == io::ErrorKind::InvalidInput),
+                "{name:?}: {refused}"
+            );
+        }
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        assert_eq!(held.entries().unwrap().count(), 0, "no temporary is left");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A published file replaces what had its name only once it is whole: a write that fails leaves the old file
+    /// and no temporary, and a directory that was removed takes nothing and is not made again.
+    ///
+    /// Mutations, each red: write into the final name; keep the temporary of a failed write.
+    #[test]
+    fn a_publish_replaces_a_file_whole_or_not_at_all() {
+        let root = scratch("publish");
+        let held = PrivateDir::open(&root).unwrap();
+        let path = root.join("entry");
+        held.publish("entry", |file| file.write_all(b"first"))
+            .unwrap();
+        assert_eq!(mode(&path), 0o600);
+
+        let failed = held
+            .publish("entry", |file| {
+                file.write_all(b"half")?;
+                assert_eq!(fs::read(&path).unwrap(), b"first", "not yet replaced");
+                let temporaries: Vec<String> = held
+                    .entries()
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| name != "entry")
+                    .collect();
+                assert_eq!(temporaries.len(), 1, "{temporaries:?}");
+                assert_eq!(PrivateDir::temporary_for(&temporaries[0]), Some("entry"));
+                Err(io::Error::other("the write failed"))
+            })
+            .unwrap_err();
+        assert_eq!(failed.to_string(), "the write failed");
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(held.entries().unwrap().count(), 1, "no temporary is left");
+
+        held.publish("entry", |file| file.write_all(b"second"))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        for other in [
+            "entry",
+            "entry.tmp",
+            "entry.1.tmp",
+            "entry.a.1.tmp",
+            ".1.2.tmp",
+        ] {
+            assert_eq!(PrivateDir::temporary_for(other), None, "{other}");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+        let refused = held
+            .publish("entry", |file| file.write_all(b"third"))
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::NotFound);
+        assert!(!root.exists());
     }
 
     /// A file is read only if nobody but the user can have written it: one the group or others can write, a

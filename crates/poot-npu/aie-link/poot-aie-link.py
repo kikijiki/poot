@@ -8,7 +8,8 @@ object FIFO per value or per tile's part of one, and links it with `aiecc` (mlir
 re-implementation of it, and it never fabricates an output: any failure is a non-zero exit with the tool's
 message on stderr.
 
-    poot-aie-link --version     first stdout line: `poot-aie-link <revision>; <toolchain identity>`
+    poot-aie-link --version     first stdout line, on one line: `poot-aie-link <revision>; mlir-aie <release>;
+                                peano <revision>; llc <content>`
     poot-aie-link --platforms   the platform names it can link for, one per line
     poot-aie-link --self-test   exercise every recipe refusal (stdlib only; `just aie-link-driver`)
     poot-aie-link link --platform <name> --objects <dir> --recipe <recipe.txt> --xclbin <out> --insts <out>
@@ -70,6 +71,8 @@ XCLBIN_KERNEL_NAME = "MLIR_AIE"
 
 SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 OBJECT_FILE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.o\Z")
+# The first line of Peano's `clang --version`, which states the source revision it was built from.
+CLANG_REVISION = re.compile(r"clang version \S+ \(\S+ (?P<revision>[0-9a-f]{40})\)\Z")
 
 
 class DriverError(Exception):
@@ -83,23 +86,42 @@ def peano_dir():
     return path
 
 
-def revision():
-    """This driver's revision: FNV-1a (64 bit) of its own source, as poot-npu's `fnv1a_bytes` computes it.
-    poot-npu is built with the source of the one driver it runs and refuses a driver that states another
-    revision (its aie_compile/driver.rs): nobody bumps a number, and any change to this file is another driver."""
-    with open(__file__, "rb") as handle:
-        source = handle.read()
+def content(path):
+    """A file's content: FNV-1a (64 bit) of its bytes, as poot-npu's `fnv1a_bytes` computes it."""
+    with open(path, "rb") as handle:
+        data = handle.read()
     digest = 0xCBF29CE484222325
-    for byte in source:
+    for byte in data:
         digest = (digest ^ byte) * 0x100000001B3 % (1 << 64)
     return f"{digest:016x}"
 
 
+def revision():
+    """This driver's revision: the content of its own source. poot-npu is built with the source of the one driver
+    it runs and refuses a driver that states another revision (its aie_compile/driver.rs): nobody bumps a number,
+    and any change to this file is another driver."""
+    return content(__file__)
+
+
+def peano_revision(clang_version_line):
+    """The source revision Peano's `clang --version` states, or a refusal: poot-npu holds it to its pin."""
+    stated = CLANG_REVISION.search(clang_version_line)
+    if not stated:
+        raise DriverError(f"Peano's clang states no source revision: {clang_version_line!r}")
+    return stated["revision"]
+
+
 def version_line():
+    """The driver's revision and the tools it runs, which poot-npu holds to `aie-toolchain.pin`: the mlir-aie
+    release, Peano's source revision and the content of Peano's `llc`, which `$POOT_AIE_LLC` has to be."""
     mlir_aie = importlib.metadata.version("mlir-aie")
-    clang = os.path.join(peano_dir(), "bin", "clang")
+    tools = os.path.join(peano_dir(), "bin")
+    clang = os.path.join(tools, "clang")
     first = subprocess.run([clang, "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
-    return f"poot-aie-link {revision()}; mlir-aie {mlir_aie}; peano {first}"
+    llc = os.path.join(tools, "llc")
+    if not os.path.isfile(llc):
+        raise DriverError(f"Peano has no llc at {llc}")
+    return f"poot-aie-link {revision()}; mlir-aie {mlir_aie}; peano {peano_revision(first)}; llc {content(llc)}"
 
 
 def parse_recipe(text):
@@ -939,6 +961,16 @@ def self_test():
             assert "not in the objects directory" in str(error), str(error)
         else:
             raise AssertionError("accepted a recipe whose object file is missing")
+    # Peano states its source revision in full, or the driver states no toolchain
+    peano = "clang version 21.0.0 (https://github.com/Xilinx/llvm-aie c9c5ecb725fc8c765e4b687356e6ec1e54da7a0e)"
+    assert peano_revision(peano) == "c9c5ecb725fc8c765e4b687356e6ec1e54da7a0e", peano_revision(peano)
+    for unstated in ("clang version 21.0.0", peano.replace("c9c5ecb725fc8c765e4b687356e6ec1e54da7a0e", "c9c5ecb7")):
+        try:
+            peano_revision(unstated)
+        except DriverError as error:
+            assert "no source revision" in str(error), str(error)
+        else:
+            raise AssertionError(f"took a revision from {unstated!r}")
 
 
 def main(argv):

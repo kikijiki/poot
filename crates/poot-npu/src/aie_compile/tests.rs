@@ -8,9 +8,22 @@ use poot_target::{AieTargetId, ArgAccess, BufferStorage};
 
 use super::{
     AieCompileError, AieIdentity, AieToolIdentity, AieTools, CORE_ABI, CoreAbi, compile_aie,
-    emit_core,
+    emit_core, tool_file,
 };
 use crate::test_support::{scripted_toolchain_with_stack, single_tile_recipe};
+
+/// POOT-1700: a configured tool is a path with a directory. A bare name is no tool even where it names a file of
+/// the working directory (this package's `Cargo.toml` here), because `Command` would run whatever `PATH` holds
+/// under that name while the pin check hashed the file.
+///
+/// Mutation (observed red): drop the directory test of `tool_file`.
+#[test]
+fn a_bare_tool_name_names_no_file() {
+    assert!(std::path::Path::new("Cargo.toml").is_file());
+    assert_eq!(tool_file("Cargo.toml"), None);
+    assert_eq!(tool_file("./Cargo.toml"), Some("./Cargo.toml".into()));
+    assert_eq!(tool_file("./no-such-tool"), None);
+}
 
 /// A one-block body over one written F32 buffer: the identity fingerprints a body and does not read it.
 fn body() -> Body {

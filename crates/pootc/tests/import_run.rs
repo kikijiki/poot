@@ -349,40 +349,31 @@ fn regenerate_asset(entry: &poot_graph_plan::AssetEntry) -> String {
         .unwrap_or_else(|_| panic!("pootc emitted no {}.kir.json", entry.source))
 }
 
-/// Every directory a committed kernel asset can live in today (card 559). Checked even when
-/// no `MANIFEST` entry currently names it, so a destination whose every entry was deleted from the
-/// manifest - while its directory and files stay on disk - is still caught, not silently skipped
-/// because `expected_by_dir` (built from `MANIFEST` alone) never saw it. Grow this list in the same
-/// commit that adds a new `AssetDest::Crate(..)` destination to a family file; a `MANIFEST` entry
-/// naming a directory this list doesn't know about fails loudly instead (below), so the two can't drift
-/// apart unnoticed.
-const KNOWN_ASSET_DIRS: &[&str] = &[
-    "poot-graph-plan/assets",
-    "poot-rocm-device/assets",
-    "poot-wgpu-device/src/tests/assets",
-];
+/// The directory of every committed kernel asset: `poot-graph-plan` embeds them all.
+fn asset_dir() -> &'static str {
+    manifest_path("../poot-graph-plan/assets")
+}
 
 #[test]
 fn committed_assets_match_their_kernel_sources() {
-    // The imported-kernel assets the engine (or another crate) embeds via `include_str!` are pootc's
-    // output for a kernel source under `pootc/kernels/<family>/`. They are committed (so the main build
-    // needs no rustc), so a kernel edit that forgets to regenerate the asset goes stale silently.
+    // The imported-kernel assets `poot-graph-plan` embeds via `include_str!` are pootc's output for a
+    // kernel source under `pootc/kernels/<family>/`. They are committed (so the main build needs no
+    // rustc), so a kernel edit that forgets to regenerate the asset goes stale silently.
     //
     // Card 559: `poot_graph_plan::MANIFEST` is the one list - no more hand-kept duplicate here, in the
     // justfile, and in the loaders. This regenerates every entry's asset from its source and checks it
     // byte-for-byte against the committed one (pootc emission is deterministic; SC-002), then checks
-    // each destination `assets/` directory holds exactly its manifest entries (SC-001): a committed
-    // asset with no manifest entry, or an entry naming a file the directory doesn't have, fails by name.
-    let workspace = manifest_path("..");
+    // the asset directory holds exactly the manifest entries (SC-001): a committed asset with no
+    // manifest entry, or an entry naming a file the directory doesn't have, fails by name.
+    let dir = asset_dir();
     let entries: Vec<&poot_graph_plan::AssetEntry> = poot_graph_plan::MANIFEST
         .iter()
         .flat_map(|family| family.iter())
         .collect();
 
-    let mut expected_by_dir: std::collections::BTreeMap<&str, std::collections::BTreeSet<String>> =
-        std::collections::BTreeMap::new();
+    let mut expected = std::collections::BTreeSet::new();
     for entry in &entries {
-        let committed_path = format!("{workspace}/{}/{}.kir.json", entry.dest.dir(), entry.name);
+        let committed_path = format!("{dir}/{}.kir.json", entry.name);
         let committed = std::fs::read_to_string(&committed_path)
             .unwrap_or_else(|_| panic!("committed asset missing: {committed_path}"));
         let regen = regenerate_asset(entry);
@@ -396,41 +387,23 @@ fn committed_assets_match_their_kernel_sources() {
             "asset {}.kir.json is STALE vs its source - run `just regen-kernel-assets`",
             entry.name
         );
-        expected_by_dir
-            .entry(entry.dest.dir())
-            .or_default()
-            .insert(format!("{}.kir.json", entry.name));
+        expected.insert(format!("{}.kir.json", entry.name));
     }
 
-    for dir in expected_by_dir.keys() {
-        assert!(
-            KNOWN_ASSET_DIRS.contains(dir),
-            "MANIFEST entry destination {dir} is not in KNOWN_ASSET_DIRS - add it there too"
-        );
-    }
-
-    let empty = std::collections::BTreeSet::new();
-    for &dir in KNOWN_ASSET_DIRS {
-        let expected = expected_by_dir.get(dir).unwrap_or(&empty);
-        let dir_path = format!("{workspace}/{dir}");
-        let actual: std::collections::BTreeSet<String> = match std::fs::read_dir(&dir_path) {
-            Ok(read_dir) => read_dir
-                .map(|e| {
-                    e.expect("read_dir entry")
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned()
-                })
-                .filter(|name| name.ends_with(".kir.json"))
-                .collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::collections::BTreeSet::new(),
-            Err(e) => panic!("read {dir_path}: {e}"),
-        };
-        assert_eq!(
-            actual, *expected,
-            "{dir} must hold exactly its MANIFEST entries"
-        );
-    }
+    let actual: std::collections::BTreeSet<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("read {dir}: {e}"))
+        .map(|e| {
+            e.expect("read_dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".kir.json"))
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "{dir} must hold exactly its MANIFEST entries"
+    );
 
     eprintln!(
         "all {} committed kernel assets match their MANIFEST entries and their kernel sources",
@@ -443,12 +416,11 @@ fn committed_assets_match_their_kernel_sources() {
 #[test]
 #[ignore = "writes every committed kernel asset; run via `just regen-kernel-assets`"]
 fn regen_kernel_assets() {
-    let workspace = manifest_path("..");
+    let dir = asset_dir();
     for family in poot_graph_plan::MANIFEST {
         for entry in *family {
             let regen = regenerate_asset(entry);
-            let committed_path =
-                format!("{workspace}/{}/{}.kir.json", entry.dest.dir(), entry.name);
+            let committed_path = format!("{dir}/{}.kir.json", entry.name);
             std::fs::write(&committed_path, regen)
                 .unwrap_or_else(|e| panic!("write {committed_path}: {e}"));
             eprintln!("regenerated {committed_path}");

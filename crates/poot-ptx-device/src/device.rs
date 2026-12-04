@@ -236,9 +236,12 @@ impl Device for PtxDevice {
         Ok(())
     }
 
-    /// A replay launches a graph and returns: it waits on nothing, so the total never moves.
+    /// A replay launches a graph and returns: it waits on nothing of its own, so the total is zero. The CUDA
+    /// driver holds a call on a full queue without saying so, so `None` while more than
+    /// [`poot_ptx_runtime::QUEUED_COMMAND_BOUND`] commands (a graph node or a stream operation each) have been
+    /// queued since the last synchronize ([`PtxContext::blocked_time`]).
     fn blocked_time(&self) -> Option<std::time::Duration> {
-        Some(std::time::Duration::ZERO)
+        self.ctx.blocked_time()
     }
 
     fn measures_device_time(&self) -> bool {

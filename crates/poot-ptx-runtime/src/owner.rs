@@ -5,6 +5,7 @@ use cudarc::driver::{DriverError, sys};
 
 use super::driver::CudaDriver;
 use super::error::PtxError;
+use super::stream::CommandStream;
 
 pub(crate) struct ContextActivationError {
     pub(crate) source: DriverError,
@@ -144,7 +145,7 @@ pub(crate) struct PtxOwner {
     pub(crate) driver: Arc<dyn CudaDriver>,
     pub(crate) device: sys::CUdevice,
     pub(crate) ctx: sys::CUcontext,
-    pub(crate) stream: sys::CUstream,
+    pub(crate) stream: CommandStream,
     pub(crate) modules: Mutex<Vec<sys::CUmodule>>,
     /// Live/peak bytes and allocation count by role (Card 547a): the one memory service's view of
     /// every allocation this context has made.
@@ -174,9 +175,9 @@ fn is_device_fault(error: DriverError) -> bool {
     )
 }
 
-// SAFETY: every field here is either a plain address (the `sys::CU*` handles and
-// `MemoryCounters`, which is itself `Arc`-backed atomics) or behind its own internal
-// synchronization (`modules: Mutex`). No method reads or writes a handle without first making
+// SAFETY: every field here is either a plain address (the `sys::CU*` handles, the stream's among them,
+// and `MemoryCounters`, which is itself `Arc`-backed atomics), atomics (the stream's counts) or behind its own
+// internal synchronization (`modules: Mutex`). No method reads or writes a handle without first making
 // `ctx` current on the calling thread (`current_guard`/`with_current`), so moving a `PtxOwner` to
 // another thread (R471-010) is sound.
 unsafe impl Send for PtxOwner {}
@@ -241,7 +242,7 @@ impl Drop for PtxOwner {
         {
             self.driver.unload_module(module);
         }
-        self.driver.destroy_stream(self.stream);
+        self.driver.destroy_stream(self.stream.handle());
         if guard.restore_before_owner_release(self.ctx).is_ok() {
             self.driver.release_primary(self.device);
         }
@@ -278,7 +279,7 @@ pub(crate) fn construct_owner(
         driver,
         device,
         ctx,
-        stream,
+        stream: CommandStream::new(stream),
         modules: Mutex::new(Vec::new()),
         memory: poot_runtime_common::MemoryCounters::new(),
         counters: OwnerCounters::default(),

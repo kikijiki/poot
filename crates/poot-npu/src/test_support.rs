@@ -12,10 +12,24 @@ pub use judge::worst_against;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use crate::aie_compile::{AIE_TOOLCHAIN_PIN, pin_value};
 use crate::aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd};
 use poot_codegen::Toolchain;
 use poot_npu_artifacts::AieShapeAbi;
 use poot_target::{AieTargetId, ArgAccess};
+
+/// The value of the `key` line of `npu-stack.pin`, the Intel NPU user-mode stack the narrowed-region reference was
+/// validated against (POOT-1620). The file's comment lines state its keys.
+pub fn stack_pin(key: &str) -> &'static str {
+    pin_value(include_str!("../npu-stack.pin"), key)
+        .unwrap_or_else(|| panic!("npu-stack.pin has no `{key}` line"))
+}
+
+/// The value of the `key` line of `aie-toolchain.pin`, the AIE tools the compiler runs.
+pub fn aie_pin(key: &str) -> &'static str {
+    pin_value(AIE_TOOLCHAIN_PIN, key)
+        .unwrap_or_else(|| panic!("aie-toolchain.pin has no `{key}` line"))
+}
 
 fn script(dir: &Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
@@ -65,12 +79,17 @@ pub fn stack_object(frame: u64, calls: &[&str]) -> Vec<u8> {
     elf.write().expect("a minimal ELF object writes")
 }
 
-/// The version line a scripted IRON driver states for the compiler to take it as its own: the revision of the
-/// link driver the compiler was built with, then `identity`.
-pub fn scripted_iron_version(identity: &str) -> String {
+/// The version line a scripted IRON driver states for the compiler to take it as its own beside the scripted
+/// Peano at `llc`: the revision of the link driver the compiler was built with, the pinned mlir-aie and Peano,
+/// the content of `llc`, then `identity`.
+pub fn scripted_iron_version(llc: &str, identity: &str) -> String {
+    let llc = std::fs::read(llc).expect("the scripted llc is written before its driver");
     format!(
-        "poot-aie-link {}; {identity}",
-        crate::aie_compile::revision_built_with()
+        "poot-aie-link {}; mlir-aie {}; peano {}; llc {:016x}; {identity}",
+        crate::aie_compile::revision_built_with(),
+        aie_pin("mlir-aie"),
+        aie_pin("peano"),
+        poot_runtime_common::fnv1a_bytes(&llc)
     )
 }
 
@@ -101,7 +120,7 @@ cat '{}' "$ll" > "$out""#,
             object.display()
         ),
     );
-    let version = scripted_iron_version("fake-iron");
+    let version = scripted_iron_version(&peano, "fake-iron");
     let iron = script(
         dir,
         "iron",

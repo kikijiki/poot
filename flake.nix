@@ -74,16 +74,32 @@
           ln -sf ${xrtPluginAmdxdna}/opt/xilinx/xrt/lib/libxrt_driver_xdna* $out/lib/
         '';
 
+        # The mlir-aie release and Peano revision poot-npu is built for: its aie-toolchain.pin, which it compiles
+        # in and holds the link driver to.
+        aiePin = key:
+          let
+            lines = pkgs.lib.splitString "\n" (builtins.readFile ./crates/poot-npu/aie-toolchain.pin);
+            line = pkgs.lib.findFirst (pkgs.lib.hasPrefix "${key} ")
+              (throw "crates/poot-npu/aie-toolchain.pin has no `${key}` line") lines;
+          in
+          pkgs.lib.removePrefix "${key} " line;
+
         # The IRON link driver `$POOT_AIE_IRON` names (crates/poot-npu/aie-link/poot-aie-link.py): pinned
         # interpreter, PYTHONPATH and Peano, so the wrapper's bytes change with the toolchain (poot-npu hashes
         # them). The shell keeps this checkout's driver as it was when entered, and a poot-npu built from another
-        # revision of the script refuses it.
-        pootAieLink = pkgs.writeShellScriptBin "poot-aie-link" ''
-          export PYTHONPATH=${mlirAie.passthru.pythonPath}
-          export PEANO_INSTALL_DIR=${peano}
-          export PATH=${mlirAie}/bin:$PATH
-          exec ${mlirAie.passthru.python.interpreter} ${./crates/poot-npu/aie-link/poot-aie-link.py} "$@"
-        '';
+        # revision of the script refuses it. It is assembled only from the packages the pin names. Peano's package
+        # version carries the first eight digits of its revision; poot-npu compares all of it at run time.
+        pootAieLink =
+          assert pkgs.lib.assertMsg (mlirAie.version == aiePin "mlir-aie")
+            "crates/poot-npu/aie-toolchain.pin names mlir-aie ${aiePin "mlir-aie"}, and the flake's package is ${mlirAie.version}";
+          assert pkgs.lib.assertMsg (pkgs.lib.hasSuffix "+${builtins.substring 0 8 (aiePin "peano")}" peano.version)
+            "crates/poot-npu/aie-toolchain.pin names Peano ${aiePin "peano"}, and the flake's package is ${peano.version}";
+          pkgs.writeShellScriptBin "poot-aie-link" ''
+            export PYTHONPATH=${mlirAie.passthru.pythonPath}
+            export PEANO_INSTALL_DIR=${peano}
+            export PATH=${mlirAie}/bin:$PATH
+            exec ${mlirAie.passthru.python.interpreter} ${./crates/poot-npu/aie-link/poot-aie-link.py} "$@"
+          '';
 
         # Intel's prebuilt NPU user-mode stack (POOT-1164): the Level Zero NPU driver and the vendor graph
         # compiler it dlopens to turn an OpenVINO graph into a blob. nixpkgs' flake pin ships an older driver

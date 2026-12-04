@@ -922,6 +922,78 @@ fn the_aie_schedule_computes_what_the_grid_body_computes() {
     }
 }
 
+/// The serialized body of a binary over broadcast operands, and of one over an operand and a literal, run as one
+/// thread: each element is the op of the operands at its broadcast position, and each operand is accessed over its
+/// own elements, a literal being no parameter. The extents are not powers of two, so the offsets are divisions.
+///
+/// Mutation: in `serialized_pointwise` generate every leaf at the output's shape; the body reads past an operand
+/// and the run faults. Mutation: give every leaf the output's element count as its access; the access assertion
+/// fails.
+#[test]
+fn the_aie_schedule_reads_broadcast_and_literal_operands_where_they_broadcast() {
+    use poot_kernel_ir::interp::{Buffer, run};
+    let operand = |shape: &[usize]| ViewOperand {
+        shape: shape.to_vec(),
+        layout: Layout::contiguous(shape),
+    };
+    let request = |leaves: Vec<ViewOperand>, second: FusedInput| {
+        KernelRequest::Pointwise(PointwiseSpec {
+            out_shape: vec![3, 5, 7],
+            numel: 105,
+            kernel: FusedKernel::one_step(
+                FusedScalarOp::Binary(BinOp::Sub),
+                vec![LeafTy::F32; leaves.len()],
+                vec![FusedInput::Leaf(LeafId::new(0)), second],
+            ),
+            leaves,
+            form: PointwiseForm::Float {
+                fold: Fold {
+                    numel: 105,
+                    two_d: false,
+                    width: 256,
+                },
+            },
+        })
+    };
+    let a: Vec<f32> = (0..21).map(|i| 1000.0 + i as f32).collect();
+    let b: Vec<f32> = (0..5).map(|i| 0.25 * i as f32).collect();
+    // `a` is [3, 1, 7] and `b` is [5, 1], both broadcast into [3, 5, 7].
+    let broadcast = request(
+        vec![operand(&[3, 1, 7]), operand(&[5, 1])],
+        FusedInput::Leaf(LeafId::new(1)),
+    );
+    let literal = request(vec![operand(&[3, 1, 7])], FusedInput::Lit(0.5));
+    let cases = [
+        (broadcast, vec![&a, &b], vec![21u64, 5, 105]),
+        (literal, vec![&a], vec![21, 105]),
+    ];
+    for (request, inputs, accessed) in cases {
+        let scheduled = serialized_schedule(&request, &aie_limits()).unwrap();
+        assert_eq!(
+            scheduled
+                .accesses
+                .iter()
+                .map(|access| access.accessed)
+                .collect::<Vec<_>>(),
+            accessed
+        );
+        let mut buffers: Vec<Buffer> = inputs
+            .iter()
+            .map(|values| Buffer::from_f32s(values))
+            .chain([Buffer::from_f32s(&[f32::NAN; 105])])
+            .collect();
+        run(&scheduled.body, [1, 1, 1], &mut buffers).unwrap();
+        let want: Vec<f32> = (0..105)
+            .map(|i| {
+                let (outer, middle, inner) = (i / 35, i / 7 % 5, i % 7);
+                let second = if inputs.len() == 2 { b[middle] } else { 0.5 };
+                a[outer * 7 + inner] - second
+            })
+            .collect();
+        assert_eq!(buffers[inputs.len()].to_f32s().unwrap(), want);
+    }
+}
+
 /// RMSNorm over `[rows, cols]` with a `[cols]` weight, as the planner requests it for a row of `width`
 /// lanes (`x * w / sqrt(mean(x^2) + 1e-5)`; the steps the graph's `rmsnorm` fuses into).
 fn rmsnorm_request(rows: usize, cols: usize, width: usize) -> KernelRequest {
@@ -1346,10 +1418,10 @@ fn a_grid_the_serializer_refuses_is_its_own_typed_error() {
     );
 }
 
-/// What the AIE shape ABI cannot bind is refused before any body is built: a broadcast or strided
-/// operand, a folded launch, a non-F32 element, a view, another family, and an element count the launch
-/// cannot state. Mutation: delete the operand-shape check, the stride check or the `two_d` check; the
-/// matching row is admitted.
+/// What the AIE shape ABI cannot bind is refused before any body is built: a strided operand, a literal outside
+/// the contract's domain, operands read out of order, a folded launch, a non-F32 element, a view, a cast to
+/// anything but F32, another family, and an element count the launch cannot state. Mutation: delete the literal
+/// domain check, the leaf-order check, the stride check or the `two_d` check; the matching row is admitted.
 #[test]
 fn a_request_the_aie_abi_cannot_bind_is_refused() {
     let refused = |request: KernelRequest, needle: &str| {
@@ -1379,12 +1451,19 @@ fn a_request_the_aie_abi_cannot_bind_is_refused() {
     };
     refused(
         edited(&|spec| {
-            spec.leaves[0] = ViewOperand {
-                shape: vec![1, 3],
-                layout: Layout::contiguous(&[1, 3]),
-            }
+            spec.leaves.truncate(1);
+            spec.kernel.leaf_tys.truncate(1);
+            spec.kernel.steps[0].inputs[1] = FusedInput::Lit(f32::NEG_INFINITY);
         }),
-        "broadcast",
+        "literal operand",
+    );
+    refused(
+        edited(&|spec| spec.kernel.steps[0].inputs.reverse()),
+        "only F32",
+    );
+    refused(
+        KernelRequest::Cast(CastSpec::F32ToBf16 { numel: 6 }, Workgroup::Narrow),
+        "only a cast of BF16 or I32",
     );
     refused(
         edited(&|spec| {

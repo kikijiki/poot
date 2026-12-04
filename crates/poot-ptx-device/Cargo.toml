@@ -33,16 +33,12 @@ poot-executor-parity.workspace = true
 poot-quant = { workspace = true, features = ["test-support"] }
 poot-tensor.workspace = true
 poot-kernelgen = { workspace = true, features = ["test-support"] }
-# The performance-bank example loads a checkpoint through the loader and hashes its plan with
-# `sha256_digest` (ADR-0113).
-poot-load = { workspace = true, features = ["test-support"] }
+# What the `performance_bank` and `calibrate_launch` examples run on this device.
+poot-performance-bank.workspace = true
 # `download_i32`, the sampler no-contract test's readback (ADR-0113).
 poot-ptx-runtime = { workspace = true, features = ["test-support"] }
 bytemuck.workspace = true
-serde_json.workspace = true
-# Deserializing the committed sampler-kernel `Body` assets (card 675's SC-001 PTX dispatch) needs
-# `Body: Deserialize`, test-only (the production `[dependencies]` poot-kernel-ir above stays serde-free).
-poot-kernel-ir = { workspace = true, features = ["serde", "test-support"] }
+poot-kernel-ir = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

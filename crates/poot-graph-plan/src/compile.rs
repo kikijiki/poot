@@ -58,7 +58,7 @@ use crate::{
     BufferPlan, KernelChoice, Plan, PlanError, Refusal, compute_views, device_validation, planner,
 };
 
-mod package;
+pub(crate) mod package;
 use package::package;
 pub use package::{ArtifactGranularity, Region};
 mod state_forms;
@@ -1044,7 +1044,9 @@ impl Program {
 /// Every target runs every pass, in this one order, on every graph, except the [`Rewrite`]s: a target runs
 /// those only where [`Target::lowers`] says it lowers them (legalization, operand precision, expert-row
 /// grouping, the contraction epilogue rule, index-cast folding, narrowed storage and the oversized-constant
-/// re-check read [`DeviceCaps`]), so an NPU neither runs nor reverts them.
+/// re-check read [`DeviceCaps`]), so an NPU neither runs nor reverts them. An Intel NPU target has three passes
+/// ahead of that order: iota folding, CSE and its required narrowing of F32
+/// ([`NpuLowering::narrow`](crate::NpuLowering::narrow)).
 pub fn compile(
     g: &Graph,
     target: &Target,
@@ -1088,13 +1090,21 @@ fn front_end<'t>(
     refuse_unproven_expert_ids(g)?;
     let npu = options.npu.as_ref().map(NpuHandle::lowering);
     let mut pipeline = PassPipeline::new(g, target, options.limits, npu);
-    // An Intel NPU narrows F32 to its arithmetic width as a graph transform, first, so every later pass and
-    // the planner see the graph the device runs. It is required, not an optimization, so a refusal of the
+    // An Intel NPU narrows F32 to its arithmetic width as a graph transform, before the rewrites below, so they
+    // and the planner see the graph the device runs. It is required, not an optimization, so a refusal of the
     // narrowed graph is the planner's, never a revert to the F32 graph.
+    //
+    // The narrowing judges each value by what reads it, so the passes that settle which spellings are one value
+    // run before it: `fold_iota` makes every range a constant, then `cse` merges equal constants and equal
+    // equations (a range and a declared constant of it are equal only once the range is folded). Merged after
+    // the narrowing instead, a value it only moves and one it computes on would reach the planner as one value,
+    // moved in F32 and computed on at once.
     if let Target::Npu(NpuTarget::Vpu { target, caps }) = target {
         let lowering = npu.ok_or(PlanError::NpuLoweringMissing {
             target: (*target).into(),
         })?;
+        pipeline.run("fold_iota", transform::fold_iota)?;
+        pipeline.run("cse", transform::cse)?;
         pipeline.require("narrow_to_device_precision", |g| lowering.narrow(g, caps))?;
     }
     let (canonical, numerical_declines) = transform::canonicalize_with_declines(pipeline.graph())?;
@@ -1139,15 +1149,23 @@ fn front_end<'t>(
     })
 }
 
-/// [`compile`], with the carried states of `g` stored in the forms `homes` gives them, which
-/// [`crate::compile_staged`] states under a planned residency. A state the target cannot store in its home's
-/// form is a [`crate::Capability::StateStorage`] refusal; `None` leaves each form to the target.
-pub(crate) fn compile_in_homes(
+/// What [`run_passes`] hands the planner: the passes' outcome and what they declined on the way.
+pub(crate) struct Passed {
+    pub(crate) outcome: PassOutcome,
+    numerical_declines: Vec<NumericalRewriteDecline>,
+    declines: Vec<FusionDecline>,
+}
+
+/// Every pass of [`compile`], from the front end to the graph the planner receives.
+/// `keep_refused_matmuls` is the refusal listing's (`test_support::every_refusal`): a matmul the AIE matrix unit
+/// refuses and that cannot stay exact goes on narrowed, for the planner to refuse, instead of ending the passes.
+pub(crate) fn run_passes(
     g: &Graph,
     target: &Target,
     options: &CompileOptions,
     homes: Option<&StageHomes>,
-) -> Result<Program, CompileError> {
+    keep_refused_matmuls: bool,
+) -> Result<Passed, CompileError> {
     let FrontEnd {
         mut pipeline,
         numerical_declines,
@@ -1213,7 +1231,7 @@ pub(crate) fn compile_in_homes(
                 if declared {
                     return Ok(true);
                 }
-                planner::runs_on_matrix_unit(
+                let runs = planner::runs_on_matrix_unit(
                     graph,
                     eqn,
                     target,
@@ -1221,8 +1239,13 @@ pub(crate) fn compile_in_homes(
                     &limits,
                     npu,
                     options.register_feedback.as_ref(),
-                )
-                .map_err(CompileError::from)
+                );
+                match runs {
+                    // A listing of every refusal keeps the matmul narrowed, so the planner refuses it there with
+                    // the unit's own cause, the error a compile stops with here.
+                    Err(PlanError::Refused(_)) if keep_refused_matmuls => Ok(true),
+                    runs => runs.map_err(CompileError::from),
+                }
             })
         })?;
         // The detector's witnesses are new: admit them like every other witness, still on the unfused graph.
@@ -1316,17 +1339,40 @@ pub(crate) fn compile_in_homes(
             })
         })?;
     }
-    let PassOutcome {
-        graph,
-        numerics,
-        passes,
-        reverts,
-    } = pipeline.finish()?;
+    let outcome = pipeline.finish()?;
     // `legalize` fitted every constant, but a later pass's revert of an unplannable split (`after_apply`) can
     // put an oversized one back: re-check the graph the planner receives, never trust the pass's own result.
     if let Some((_, caps)) = lowers(Rewrite::RecheckConstants) {
-        transform::refuse_oversized_constants(&graph, caps.max_buffer_bytes)?;
+        transform::refuse_oversized_constants(&outcome.graph, caps.max_buffer_bytes)?;
     }
+    Ok(Passed {
+        outcome,
+        numerical_declines,
+        declines,
+    })
+}
+
+/// [`compile`], with the carried states of `g` stored in the forms `homes` gives them, which
+/// [`crate::compile_staged`] states under a planned residency. A state the target cannot store in its home's
+/// form is a [`crate::Capability::StateStorage`] refusal; `None` leaves each form to the target.
+pub(crate) fn compile_in_homes(
+    g: &Graph,
+    target: &Target,
+    options: &CompileOptions,
+    homes: Option<&StageHomes>,
+) -> Result<Program, CompileError> {
+    let Passed {
+        outcome:
+            PassOutcome {
+                graph,
+                numerics,
+                passes,
+                reverts,
+            },
+        numerical_declines,
+        declines,
+    } = run_passes(g, target, options, homes, false)?;
+    let npu = options.npu.as_ref().map(NpuHandle::lowering);
     let planned = plan_graph(
         &graph,
         target,
@@ -1585,8 +1631,8 @@ impl<'t> PassPipeline<'t> {
 
 /// What the pass pipeline hands the planner: the graph, the tier-2 class it publishes, the passes that
 /// changed it and the roots the target refused along the way.
-struct PassOutcome {
-    graph: Graph,
+pub(crate) struct PassOutcome {
+    pub(crate) graph: Graph,
     numerics: Tier2Class,
     passes: Vec<&'static str>,
     reverts: Vec<PassRevert>,

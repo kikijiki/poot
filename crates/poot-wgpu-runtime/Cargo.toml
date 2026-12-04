@@ -36,8 +36,8 @@ poot-test-util.workspace = true
 # This crate's own `tests/*.rs` integration binaries drive a `Context` through the gated upload/download API.
 poot-wgpu-runtime = { path = ".", features = ["test-support"] }
 poot-runtime-common = { workspace = true, features = ["test-support"] }
-# "serde": the pending-fault test deserializes poot-rocm-device's committed assert_trap.kir.json fixture
-# (card 531c) instead of hand-building a Body.
+# "serde": the pending-fault tests deserialize poot-graph-plan's committed probe assets (card 531c) instead of
+# hand-building a Body, reading them at run time: this crate ranks below the planner that embeds them.
 poot-kernel-ir = { workspace = true, features = ["serde", "test-support"] }
 serde_json.workspace = true
 

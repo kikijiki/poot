@@ -1301,7 +1301,7 @@ fn packed_awq_linear_binds_by_store_key_and_source_role_and_matches_the_oracle()
 /// internally (recording never touches the device, F2: the dispatch only actually runs once
 /// `replay` submits it), directly on the public `Device` trait surface, loading the one committed
 /// fixture that IS a real rustc-inserted bounds check (`ProbeKernel::AssertTrap`,
-/// `poot-rocm-device/assets/assert_trap.kir.json`, card 531c: `out[i] = data[idx[i]]`), same as
+/// `poot-graph-plan/assets/assert_trap.kir.json`, card 531c: `out[i] = data[idx[i]]`), same as
 /// `poot_wgpu_runtime`'s own `pending_fault_tests` module.
 ///
 /// Mutation: `WgpuDevice::classify_fault` always returns `None` (never matches

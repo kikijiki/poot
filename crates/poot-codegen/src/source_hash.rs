@@ -17,34 +17,35 @@
 
 use std::sync::LazyLock;
 
-macro_rules! sources {
-    ($($path:literal,)*) => {
-        &[$(($path, include_bytes!($path).as_slice())),*]
-    };
-}
-
 /// Every `.rs` file under `src/`, by its path relative to it, in path order. The test below fails when the tree and
-/// this list differ.
-const SOURCES: &[(&str, &[u8])] = sources![
-    "cache.rs",
-    "debranch.rs",
-    "emit.rs",
-    "emit/aie_fragments.rs",
-    "emit/core.rs",
-    "emit/memory.rs",
-    "emit/subgroup.rs",
-    "emit/targets.rs",
-    "emit/value.rs",
-    "emit/wmma.rs",
-    "environment.rs",
-    "handle.rs",
-    "kernel.rs",
-    "lib.rs",
-    "refusal.rs",
-    "source_hash.rs",
-    "spirv_postprocess.rs",
-    "structurize.rs",
-    "test_support.rs",
+/// this list differ. Each include is spelled out: a path a macro builds cannot be scanned for leaving the package
+/// (POOT-1700).
+const SOURCES: &[(&str, &[u8])] = &[
+    ("cache.rs", include_bytes!("cache.rs")),
+    ("debranch.rs", include_bytes!("debranch.rs")),
+    ("emit.rs", include_bytes!("emit.rs")),
+    (
+        "emit/aie_fragments.rs",
+        include_bytes!("emit/aie_fragments.rs"),
+    ),
+    ("emit/core.rs", include_bytes!("emit/core.rs")),
+    ("emit/memory.rs", include_bytes!("emit/memory.rs")),
+    ("emit/subgroup.rs", include_bytes!("emit/subgroup.rs")),
+    ("emit/targets.rs", include_bytes!("emit/targets.rs")),
+    ("emit/value.rs", include_bytes!("emit/value.rs")),
+    ("emit/wmma.rs", include_bytes!("emit/wmma.rs")),
+    ("environment.rs", include_bytes!("environment.rs")),
+    ("handle.rs", include_bytes!("handle.rs")),
+    ("kernel.rs", include_bytes!("kernel.rs")),
+    ("lib.rs", include_bytes!("lib.rs")),
+    ("refusal.rs", include_bytes!("refusal.rs")),
+    ("source_hash.rs", include_bytes!("source_hash.rs")),
+    (
+        "spirv_postprocess.rs",
+        include_bytes!("spirv_postprocess.rs"),
+    ),
+    ("structurize.rs", include_bytes!("structurize.rs")),
+    ("test_support.rs", include_bytes!("test_support.rs")),
 ];
 
 /// The 16-hex-digit hash of `poot-codegen`'s source, folded into every cache epoch and into the identity of every
@@ -103,17 +104,24 @@ mod tests {
         sources
     }
 
-    /// Mutations (each observed red): remove a line from `SOURCES`, or add a `.rs` file under `src/`.
+    /// Mutations (each observed red): remove a line from `SOURCES`, add a `.rs` file under `src/`, or give one
+    /// line's name another line's `include_bytes!`.
     #[test]
     fn the_list_names_every_source_file() {
         let listed: Vec<&str> = SOURCES.iter().map(|(path, _)| *path).collect();
         let on_disk = sources_on_disk();
-        let on_disk: Vec<&str> = on_disk.iter().map(|(path, _)| path.as_str()).collect();
+        let names: Vec<&str> = on_disk.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
-            listed, on_disk,
+            listed, names,
             "`SOURCES` (left) must name every .rs file under poot-codegen/src (right), in path order: a file \
              it leaves out can change the generated code without changing the kernel cache epoch"
         );
+        for ((name, embedded), (_, contents)) in SOURCES.iter().zip(&on_disk) {
+            assert!(
+                embedded == contents,
+                "`SOURCES` embeds another file under the name {name}"
+            );
+        }
     }
 
     /// The source of the file `path` under `src/`.

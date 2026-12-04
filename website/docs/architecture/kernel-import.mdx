@@ -98,9 +98,9 @@ Use LDS instead of a local `[f32; N]` for SPIR-V: private arrays with dynamic in
 
 ## Committed assets
 
-Each imported kernel has a committed `.kir.json` under its consuming crate's `assets/`, generated from `crates/pootc/kernels/<family>/`. This keeps GPU binaries reproducible without running pootc on every build.
+Each imported kernel has a committed `.kir.json` under `crates/poot-graph-plan/assets/`, the crate that embeds it, generated from `crates/pootc/kernels/<family>/`. This keeps GPU binaries reproducible without running pootc on every build.
 
-One manifest lists every asset, its source and its destination. A test regenerates each asset and compares it byte for byte, and checks that each destination holds exactly its manifest's entries. `just regen-kernel-assets` regenerates them.
+One manifest lists every asset and its source. A test regenerates each asset and compares it byte for byte, and checks that the asset directory holds exactly the manifest's entries. `just regen-kernel-assets` regenerates them.
 
 ## Verification
 

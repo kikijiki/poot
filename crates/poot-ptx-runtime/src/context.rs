@@ -200,9 +200,8 @@ impl PtxContext {
     /// starts here, so a thread that drives several contexts never issues a call into the wrong one.
     fn bind(&self) -> Result<(), PtxError> {
         self.owner.ensure_healthy()?;
-        // SAFETY: `owner.ctx` is the primary context this context retained; it stays alive while `owner`
-        // does.
-        unsafe { result::ctx::set_current(self.owner.ctx) }?;
+        // The primary context this context retained; it stays alive while `owner` does.
+        self.owner.driver.set_current(Some(self.owner.ctx))?;
         Ok(())
     }
 
@@ -261,9 +260,19 @@ impl PtxContext {
     pub fn synchronize(&self) -> Result<(), PtxError> {
         self.refuse_during_capture("synchronize")?;
         self.bind()?;
-        // SAFETY: `owner.stream` is this context's live stream, destroyed only when `owner` drops.
-        unsafe { result::stream::synchronize(self.owner.stream) }
+        self.owner
+            .stream
+            .synchronize(self.owner.driver.as_ref())
             .map_err(|error| self.owner.observe(error))
+    }
+
+    /// The total time launches on this context's stream have blocked the host, as far as the runtime can say.
+    /// A launch waits for nothing of the runtime's own, so the total is zero while no more than
+    /// [`crate::QUEUED_COMMAND_BOUND`] commands have been queued since the stream was last synchronized. Past
+    /// that it is `None` until the next synchronize: the driver may have held a call on a full queue, and
+    /// nothing says for how long.
+    pub fn blocked_time(&self) -> Option<Duration> {
+        self.owner.stream.blocked_time()
     }
 
     /// Refuse with [`PtxError::Poisoned`] when a device fault poisoned this context. Teardown paths
@@ -365,7 +374,7 @@ impl PtxContext {
             elements,
             storage,
             role,
-            device_alloc,
+            |bytes| self.owner.driver.malloc(bytes).map_err(PtxError::Driver),
             |ptr, bytes| {
                 assert_eq!(
                     std::mem::size_of_val(data),
@@ -396,12 +405,16 @@ impl PtxContext {
             elements,
             storage,
             role,
-            device_alloc,
+            |bytes| self.owner.driver.malloc(bytes).map_err(PtxError::Driver),
             |ptr, bytes| {
-                // SAFETY: `ptr` is a live allocation of `bytes` bytes on this context, `stream` is its live
-                // stream, and a zero byte pattern is a valid value of every `ElementKind`.
-                unsafe { result::memset_d8_async(ptr, 0, bytes, self.owner.stream) }
-                    .map_err(PtxError::Driver)
+                // SAFETY: `ptr` is a live allocation of `bytes` bytes on this context, and a zero byte pattern
+                // is a valid value of every `ElementKind`.
+                unsafe {
+                    self.owner
+                        .driver
+                        .memset_zero(ptr, bytes, self.owner.stream.enqueue(1))
+                }
+                .map_err(PtxError::Driver)
             },
         )
     }
@@ -487,7 +500,7 @@ impl PtxContext {
         // stream; the driver stages pageable `data` before returning, and the stream is synchronized below
         // before `data` can be released. No capture is open (every caller refuses first), so the copy is
         // not recorded into a graph.
-        unsafe { result::memcpy_htod_async(dst, data, self.owner.stream) }
+        unsafe { result::memcpy_htod_async(dst, data, self.owner.stream.enqueue(1)) }
             .map_err(|error| self.owner.observe(error))?;
         self.synchronize()?;
         Ok(())
@@ -524,14 +537,9 @@ impl PtxContext {
     pub fn begin_capture(&self) -> Result<(), PtxError> {
         self.refuse_during_capture("begin_capture")?;
         self.bind()?;
-        // SAFETY: `stream` is this context's live stream (owned by `owner`), and thread-local mode confines the
-        // capture to this thread.
-        unsafe {
-            result::stream::begin_capture(
-                self.owner.stream,
-                sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
-            )
-        }?;
+        self.owner
+            .driver
+            .begin_capture(self.owner.stream.handle())?;
         self.capture.begin();
         self.mark_capture()
     }
@@ -543,13 +551,10 @@ impl PtxContext {
         self.bind()?;
         let captured = self.capture.finish();
         let marks = self.capture.take_marks();
-        // SAFETY: `stream` is this context's live stream; ending a capture takes no host memory.
-        let graph = unsafe { result::stream::end_capture(self.owner.stream) }?;
+        let graph = self.owner.driver.end_capture(self.owner.stream.handle())?;
         let mut exec = instantiate_graph(Arc::clone(&self.owner), graph, captured, |exec| {
-            // SAFETY: `exec` is a valid out-pointer and `graph` is the live graph the capture just returned.
-            unsafe { sys::cuGraphInstantiateWithFlags(exec, graph, 0) }
-                .result()
-                .map_err(PtxError::Driver)
+            self.owner.driver.instantiate_graph(graph, exec)?;
+            graph_commands(self.owner.driver.as_ref(), graph)
         })?;
         exec.marks = marks;
         Ok(exec)
@@ -564,7 +569,9 @@ impl PtxContext {
             return Ok(());
         }
         let event = PtxEvent::new(
-            result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT)
+            self.owner
+                .driver
+                .create_event(sys::CUevent_flags::CU_EVENT_DEFAULT)
                 .map_err(PtxError::Driver)?,
             Arc::clone(&self.owner),
         );
@@ -574,7 +581,7 @@ impl PtxContext {
         unsafe {
             sys::cuEventRecordWithFlags(
                 event.event,
-                self.owner.stream,
+                self.owner.stream.handle(),
                 sys::CUevent_record_flags::CU_EVENT_RECORD_EXTERNAL as u32,
             )
         }
@@ -615,14 +622,20 @@ impl PtxContext {
             return Ok(None);
         }
         let (start, stop) = create_event_pair(Arc::clone(&self.owner), || {
-            result::event::create(sys::CUevent_flags::CU_EVENT_DEFAULT).map_err(PtxError::Driver)
+            self.owner
+                .driver
+                .create_event(sys::CUevent_flags::CU_EVENT_DEFAULT)
+                .map_err(PtxError::Driver)
         })?;
-        // SAFETY: both events are live and recorded on this context's stream, which is the same
-        // stream `exec.launch()` replays onto, so the pair brackets exactly this replay.
-        unsafe { result::event::record(start.event, self.owner.stream) }?;
+        // Both events are recorded on this context's stream, which is the stream `exec` replays onto, so the
+        // pair brackets exactly this replay.
+        self.owner
+            .driver
+            .record_event(start.event, self.owner.stream.enqueue(1))?;
         exec.launch()?;
-        // SAFETY: as above.
-        unsafe { result::event::record(stop.event, self.owner.stream) }?;
+        self.owner
+            .driver
+            .record_event(stop.event, self.owner.stream.enqueue(1))?;
         Ok(Some(PtxSpan {
             start,
             stop,
@@ -663,8 +676,7 @@ impl PtxContext {
         let captured = self.capture.finish();
         drop(self.capture.take_marks());
         if let Ok(_guard) = self.owner.current_guard()
-            // SAFETY: `stream` is this context's live stream; ending a capture takes no host memory.
-            && let Ok(graph) = unsafe { result::stream::end_capture(self.owner.stream) }
+            && let Ok(graph) = self.owner.driver.end_capture(self.owner.stream.handle())
         {
             self.owner.driver.destroy_graph(graph);
         }
@@ -747,7 +759,12 @@ impl PtxContext {
             // context's live stream (current, bound by the caller), and access to the destination's
             // device was enabled before this call.
             unsafe {
-                result::memcpy_dtod_async(destination.ptr(), source.ptr(), bytes, self.owner.stream)
+                result::memcpy_dtod_async(
+                    destination.ptr(),
+                    source.ptr(),
+                    bytes,
+                    self.owner.stream.enqueue(1),
+                )
             }
             .map_err(|error| self.owner.observe(error))?;
             self.synchronize()?;
@@ -768,7 +785,10 @@ impl PtxContext {
     pub fn create_sync_event(&self) -> Result<PtxSyncEvent, PtxError> {
         self.refuse_during_capture("create_sync_event")?;
         self.bind()?;
-        let event = result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)?;
+        let event = self
+            .owner
+            .driver
+            .create_event(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)?;
         Ok(PtxSyncEvent {
             event: Arc::new(PtxEvent::new(event, Arc::clone(&self.owner))),
         })
@@ -795,9 +815,10 @@ impl PtxContext {
             });
         }
         self.bind()?;
-        // SAFETY: `event` is a live event of this context and `stream` its live stream; no capture is
-        // open, so the record is an ordinary stream operation.
-        unsafe { result::event::record(event.event.event, self.owner.stream) }?;
+        // No capture is open, so the record is an ordinary stream operation.
+        self.owner
+            .driver
+            .record_event(event.event.event, self.owner.stream.enqueue(1))?;
         Ok(())
     }
 
@@ -807,15 +828,10 @@ impl PtxContext {
     pub fn wait_sync_event(&self, event: &PtxSyncEvent) -> Result<(), PtxError> {
         self.refuse_during_capture("wait_sync_event")?;
         self.bind()?;
-        // SAFETY: `event` is a live event (the caller's handle outlives this call) and `stream` this
-        // context's live stream; no capture is open.
-        unsafe {
-            result::stream::wait_event(
-                self.owner.stream,
-                event.event.event,
-                sys::CUevent_wait_flags::CU_EVENT_WAIT_DEFAULT,
-            )
-        }?;
+        // The caller's handle keeps `event` live past this call; no capture is open.
+        self.owner
+            .driver
+            .wait_event(self.owner.stream.enqueue(1), event.event.event)?;
         Ok(())
     }
 
@@ -857,8 +873,10 @@ impl PtxContext {
         // SAFETY: both ranges were checked against their live allocations, the copy is enqueued on this
         // context's live stream (current, bound above) in capture mode, and direct access to the
         // destination's device was enabled before the capture.
-        unsafe { result::memcpy_dtod_async(dst.ptr(), src.ptr(), bytes, self.owner.stream) }
-            .map_err(|error| self.owner.observe(error))?;
+        unsafe {
+            result::memcpy_dtod_async(dst.ptr(), src.ptr(), bytes, self.owner.stream.handle())
+        }
+        .map_err(|error| self.owner.observe(error))?;
         self.capture.retain(src);
         self.capture.retain(dst);
         OwnerCounters::bump(&self.owner.counters.peer_copies);
@@ -912,7 +930,7 @@ impl PtxContext {
                 dst.ptr(),
                 src.ptr() + src_offset as sys::CUdeviceptr,
                 bytes,
-                self.owner.stream,
+                self.owner.stream.handle(),
             )
         }
         .map_err(|error| self.owner.observe(error))?;
@@ -953,14 +971,12 @@ impl PtxContext {
         self.bind()?;
         let range = checked_byte_range("write_with", buf, offset, len)?;
         let dst = buf.ptr() + range.byte_offset as sys::CUdeviceptr;
-        // SAFETY: `range` proved `offset..offset + len` lies inside `buf`'s live allocation and `stream`
-        // is this context's live stream. No capture is open (refused above).
+        // SAFETY: `range` proved `offset..offset + len` lies inside `buf`'s live allocation of this context,
+        // whose current context is bound above. No capture is open (refused above).
         unsafe {
-            self.upload
-                .borrow_mut()
-                .write(dst, len, self.owner.stream, &mut |chunk, out| {
-                    fill(offset + chunk.start..offset + chunk.end, out);
-                })
+            self.upload.borrow_mut().write(dst, len, &mut |chunk, out| {
+                fill(offset + chunk.start..offset + chunk.end, out);
+            })
         }
     }
 
@@ -1031,7 +1047,13 @@ impl PtxContext {
         // waits for the device work in flight. The kernel text is trusted to index its slices within `len`, as
         // poot-codegen's emitter does; this runtime does not verify it.
         unsafe {
-            result::launch_kernel(func, grid, block, 0, self.owner.stream, &mut params)
+            // Inside a capture the launch is recorded into the graph, which counts it as a node.
+            let stream = if self.capture.is_open() {
+                self.owner.stream.handle()
+            } else {
+                self.owner.stream.enqueue(1)
+            };
+            result::launch_kernel(func, grid, block, 0, stream, &mut params)
                 .map_err(|error| self.owner.observe(error))?;
         }
         if self.capture.is_open() {
@@ -1087,12 +1109,10 @@ fn check_ptx_args(
     Ok(())
 }
 
-/// `cuMemAlloc` of `bytes` for [`allocate_owned`], which wraps the pointer in its owning buffer before
-/// initializing every byte.
-fn device_alloc(bytes: usize) -> Result<sys::CUdeviceptr, PtxError> {
-    // SAFETY: the returned memory is uninitialized; each caller passes it to `allocate_owned`, whose
-    // initializer writes all `bytes` (upload copy or memset) before the buffer is returned.
-    unsafe { result::malloc_sync(bytes) }.map_err(PtxError::Driver)
+/// What one launch of `graph` puts on a stream ([`crate::QUEUED_COMMAND_BOUND`]): its nodes, as the driver
+/// counts them, and at least one.
+fn graph_commands(driver: &dyn CudaDriver, graph: sys::CUgraph) -> Result<u64, PtxError> {
+    Ok((driver.graph_node_count(graph)? as u64).max(1))
 }
 
 /// One kernel parameter of a dispatch: a window of `buffer` that starts `offset` bytes in and holds `elems` elements

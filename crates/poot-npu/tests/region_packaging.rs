@@ -373,8 +373,8 @@ fn an_intel_npu_target_packages_the_whole_graph_as_one_region() {
 /// (`RowOutputs::Single`): the norm over a scaled input `r = x * c`, which a later gather reads too, is the
 /// single-output norm region it planned before multi-output regions existed, and `r` stays its own equation. The
 /// same graph fused for a GPU target writes `r` as the region's side output. Mutation: fuse every target with
-/// `RowOutputs::Multiple` in `compile`; the AIE refuses the region, the pass reverts it whole, and the unfused
-/// literal arithmetic has no AIE schedule, so the compile fails.
+/// `RowOutputs::Multiple` in `compile`; the AIE refuses the region, the pass reverts it whole, and the program
+/// holds no row region.
 #[test]
 fn an_aie_target_fuses_its_row_regions_without_side_outputs() {
     use poot_graph_ir::{ElementwiseUnOp, OpKind, RedOp, Scalar};

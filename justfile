@@ -463,7 +463,7 @@ test-npu-toolchain:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin npu-toolchain {{results}}/lane-npu-toolchain/results.xml
     status=0; \
-    nix develop .#npu -c {{nextest}} --profile lane-npu-toolchain --run-ignored all -p poot-kernelgen \
+    nix develop .#npu -c {{nextest}} --profile lane-npu-toolchain --run-ignored all -p poot-kernelgen -p poot-npu \
         -E "$(scripts/check-lane-coverage.py --lane-filter npu-toolchain)" || status=$?; \
     scripts/check-required-cases.py check npu-toolchain {{results}}/lane-npu-toolchain/results.xml || status=$?; \
     exit $status

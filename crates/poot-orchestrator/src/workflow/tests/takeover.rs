@@ -10,7 +10,7 @@ use crate::db::HaltKind;
 impl Account {
     /// The sweep `run-1` of `args`: it rented a pod `ago` seconds ago as a plan that holds it for `hours`, and
     /// its process is gone.
-    fn dead_sweep(&self, args: &RunArgs, hours: f64, ago: i64) -> String {
+    pub(super) fn dead_sweep(&self, args: &RunArgs, hours: f64, ago: i64) -> String {
         let (renter, offset) = self.plan(hours, 100.0);
         offset.set(-ago);
         stored_sweep(
@@ -280,8 +280,8 @@ fn a_resume_loses_to_a_process_that_took_the_run_first() {
 
 /// A resume of a run without a pod takes it only while it is still as the gone owner left it. While the resume reads
 /// a newer dead sweep's pod, another process takes the older run, or a pod is recorded on it: the resume is refused,
-/// rents nothing and leaves that run alone. Mutations: take the run by setting its owner; drop `pod_id IS NULL` from
-/// `take_podless_run`.
+/// rents nothing and leaves that run alone. Mutations: take the run by setting its owner; drop the pod comparison from
+/// `swap_run_owner`.
 #[test]
 fn a_podless_resume_loses_to_what_happened_to_the_run_meanwhile() {
     for pod_recorded in [false, true] {

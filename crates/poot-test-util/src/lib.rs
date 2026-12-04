@@ -448,6 +448,12 @@ impl Worst {
 /// The panic of every comparison of two empty outputs, which would agree with any oracle.
 const NOTHING_TO_COMPARE: &str = "nothing to compare: an empty output agrees with any oracle";
 
+/// Whether the worst error is within `tol`. A fault carries an infinite error, which no tolerance admits, an
+/// infinite one included.
+fn within(error: f64, tol: f32) -> bool {
+    error.is_finite() && error <= f64::from(tol)
+}
+
 fn abs_error(actual: f64, expected: f64) -> f64 {
     (actual - expected).abs()
 }
@@ -465,7 +471,7 @@ fn rel_error(actual: f64, expected: f64) -> f64 {
 pub fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
     let worst = Worst::of_f32(actual, expected, abs_error);
     assert!(
-        worst.error <= f64::from(tol),
+        within(worst.error, tol),
         "{} exceeds tolerance {tol}",
         worst.describe_f32("worst absolute error")
     );
@@ -477,7 +483,7 @@ pub fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
 pub fn assert_close_rel(actual: &[f32], expected: &[f32], tol: f32) {
     let worst = Worst::of_f32(actual, expected, rel_error);
     assert!(
-        worst.error <= f64::from(tol),
+        within(worst.error, tol),
         "{} exceeds relative tolerance {tol}",
         worst.describe_f32("worst relative error")
     );
@@ -516,8 +522,31 @@ pub fn check_close_unit_floor(
     tol: f32,
 ) -> Result<(), ToleranceExceeded> {
     let worst = Worst::of_f32(actual, expected, unit_floor_error);
-    if worst.error <= f64::from(tol) {
+    if within(worst.error, tol) {
         Ok(())
+    } else {
+        Err(ToleranceExceeded(worst))
+    }
+}
+
+/// `Ok` with the normwise error `max |actual - expected| / max |expected|` of one tensor when it is within
+/// `tol`, else the worst element: every element's error is relative to the largest finite magnitude of
+/// `expected`, the tensor's scale. Non-finite values are judged as in [`check_close_unit_floor`] (ADR-0101), and
+/// an infinity of `expected` takes no part in the scale. Against an all-zero `expected` only equal values are
+/// within it. Panics on a length mismatch or two empty slices.
+pub fn check_close_normwise(
+    actual: &[f32],
+    expected: &[f32],
+    tol: f32,
+) -> Result<f32, ToleranceExceeded> {
+    // An infinite scale would divide every other element's error to zero.
+    let scale = expected
+        .iter()
+        .filter(|value| value.is_finite())
+        .fold(0.0f64, |scale, &value| scale.max(f64::from(value).abs()));
+    let worst = Worst::of_f32(actual, expected, |a, e| abs_error(a, e) / scale);
+    if within(worst.error, tol) {
+        Ok(worst.error as f32)
     } else {
         Err(ToleranceExceeded(worst))
     }
@@ -534,7 +563,7 @@ fn scaled_error(actual: f64, expected: f64) -> f64 {
 pub fn assert_close_scaled(actual: &[f32], expected: &[f32], tol: f32, label: &str) {
     let worst = Worst::of_f32(actual, expected, scaled_error);
     assert!(
-        worst.error <= f64::from(tol),
+        within(worst.error, tol),
         "{label}: {} exceeds tolerance {tol}",
         worst.describe_f32("worst scaled error")
     );
@@ -1043,6 +1072,84 @@ mod tests {
         let err =
             check_close_unit_floor(&[f32::NAN], &[1.0], f32::MAX).expect_err("NaN never agrees");
         assert!(err.to_string().contains("actual NaN"), "{err}");
+    }
+
+    /// Mutation: compare the error with the tolerance alone in `within`: an infinite tolerance admits each fault.
+    #[test]
+    fn an_infinite_tolerance_admits_no_fault() {
+        let (actual, expected) = ([f32::NAN], [1.0f32]);
+        check_close_unit_floor(&actual, &expected, f32::INFINITY).expect_err("NaN never agrees");
+        check_close_normwise(&actual, &expected, f32::INFINITY).expect_err("NaN never agrees");
+        for assertion in [
+            (|a: &[f32], e: &[f32]| assert_close(a, e, f32::INFINITY)) as fn(&[f32], &[f32]),
+            |a, e| assert_close_rel(a, e, f32::INFINITY),
+            |a, e| assert_close_scaled(a, e, f32::INFINITY, "fault"),
+        ] {
+            assert!(std::panic::catch_unwind(|| assertion(&actual, &expected)).is_err());
+        }
+    }
+
+    /// Mutation: divide each error by that element's own `max(|expected|, 1)`: element 1 has an error of 0.5 and
+    /// the first comparison refuses it.
+    #[test]
+    fn check_close_normwise_scales_every_error_by_the_largest_expected_magnitude() {
+        let (actual, expected) = ([-128.0, 3.0], [-128.0, 2.0]);
+        let error = check_close_normwise(&actual, &expected, 1.0 / 128.0).expect("1 of 128");
+        assert_eq!(error, 1.0 / 128.0);
+        let err = check_close_normwise(&actual, &expected, 1.0 / 129.0).expect_err("past 1 of 129");
+        assert_eq!(err.index(), 1, "{err}");
+    }
+
+    /// Mutation: fold the differences with `f32::max` and divide by the largest `|expected|`: the NaN difference
+    /// of a NaN oracle value is dropped and 5 agrees with it.
+    #[test]
+    fn check_close_normwise_admits_no_finite_value_where_expected_is_not_finite() {
+        for expected in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let err = check_close_normwise(&[1.0, 5.0], &[1.0, expected], f32::MAX)
+                .expect_err("a finite value where the oracle is not");
+            assert_eq!(err.index(), 1, "{err}");
+        }
+    }
+
+    /// Mutation: skip an element whose actual value is not finite: each of these passes.
+    #[test]
+    fn check_close_normwise_refuses_a_non_finite_value_that_is_not_the_expected_infinity() {
+        for (actual, expected) in [
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, f32::INFINITY),
+            (f32::NAN, f32::INFINITY),
+            (f32::NAN, f32::NAN),
+        ] {
+            let err = check_close_normwise(&[1.0, actual], &[1.0, expected], f32::MAX)
+                .expect_err("never within a tolerance");
+            assert_eq!(err.index(), 1, "{err}");
+        }
+    }
+
+    /// Mutation: take the scale over every element of `expected`: the agreeing infinity makes it infinite, the
+    /// error of 3 against 2 becomes zero and passes.
+    #[test]
+    fn check_close_normwise_keeps_an_agreeing_infinity_out_of_the_scale() {
+        let (actual, expected) = ([f32::INFINITY, 3.0], [f32::INFINITY, 2.0]);
+        assert_eq!(
+            check_close_normwise(&actual, &expected, 0.5).ok(),
+            Some(0.5)
+        );
+        let err = check_close_normwise(&actual, &expected, 0.4).expect_err("1 of 2 > 0.4");
+        assert_eq!(err.index(), 1, "{err}");
+    }
+
+    /// Mutation: report the absolute error when the scale is zero: 1e-30 passes against an all-zero oracle.
+    #[test]
+    fn check_close_normwise_holds_an_all_zero_expected_to_equality() {
+        assert_eq!(
+            check_close_normwise(&[0.0, -0.0], &[0.0, 0.0], 0.0).ok(),
+            Some(0.0)
+        );
+        let err = check_close_normwise(&[0.0, 1e-30], &[0.0, 0.0], f32::MAX)
+            .expect_err("nothing to be relative to");
+        assert_eq!(err.index(), 1, "{err}");
     }
 
     #[test]

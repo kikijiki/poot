@@ -189,10 +189,7 @@ where
 }
 
 /// The example's whole `main`: `device` opens a device with timestamps, for `shapes` and `measure`.
-pub(crate) fn run<D>(
-    backend: &str,
-    device: impl FnOnce() -> Result<D, String>,
-) -> Result<(), String>
+pub fn run<D>(backend: &str, device: impl FnOnce() -> Result<D, String>) -> Result<(), String>
 where
     D: Device + 'static,
 {

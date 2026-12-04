@@ -98,8 +98,8 @@ fn refusal_table(
 /// and the number of equations. Five groups of the 105 equations. Every op the block uses has an opset lowering
 /// (POOT-1177), so what is left is one cause: the tracer emits F32 where the device computes FP16 and nothing
 /// bounds narrowing it (POOT-1178), and the `cast` is a conversion through BF16 or an integer that changes the
-/// value. The 45 equations the lowering admits are the ones that move data, the two `dynamic_update_slice` and
-/// the `iota` among them.
+/// value. The one `iota` is not planned (`compile` folds it into a constant), and the 44 equations the lowering
+/// admits are the ones that move data, the two `dynamic_update_slice` among them.
 const UNCONTRACTED_REFUSALS: [(&str, usize); 5] = [
     (
         "binary                       NarrowingContract { dtype: F32 }",
@@ -141,8 +141,8 @@ fn pinned(rows: &[(&str, usize)]) -> BTreeMap<String, usize> {
 /// Mutation: in `compile` run `fuse_index_casts` for every target; the outcome is the untyped
 /// `BinaryValueDtypeMismatch` edit error and the compile-outcome row fails.
 ///
-/// Mutation: in `opset_op` delete the `OpKind::Iota` arm; the `iota` equation comes back as a refusal and the
-/// table no longer matches.
+/// Mutation: in `vpu_refusals` plan the narrowed graph without folding its ranges; the `iota` equation comes
+/// back as an `UnfoldedIota` refusal and the table no longer matches.
 ///
 /// Mutation: drop the `narrowed` clamp in `arithmetic_scalar` (poot-graph-plan); the `sub` by `1e9` comes
 /// back as a `binary DtypeLowering` refusal and the contracted table no longer matches.

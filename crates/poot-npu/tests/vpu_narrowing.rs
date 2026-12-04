@@ -5,9 +5,9 @@
 //! capabilities record. The rows here are the measurement that contract rests on: the Qwen2.5-0.5B MLP and
 //! attention-core fragments (the same graphs as `vpu_qwen`, at the real dimensions) are built in F32, run on
 //! the device through the ordinary route and compared with the F32 CPU oracle. The error is normwise,
-//! `max |npu - oracle| / max |oracle|` over each step's result, which is the quantity the contract bounds; the
-//! worst of the steps is printed as a `RECEIPT` and must stay within the recorded bound. Weights are
-//! synthetic; no checkpoint is loaded.
+//! `max |npu - oracle| / max |oracle|` over each step's result (`poot_test_util::check_close_normwise`), which
+//! is the quantity the contract bounds; every step must stay within the recorded bound, and the worst is printed
+//! as a `RECEIPT`. Weights are synthetic; no checkpoint is loaded.
 //!
 //! ```text
 //! nix develop .#npu-intel -c cargo nextest run -p poot-npu --features vpu --test vpu_narrowing --test-threads=1 --no-capture
@@ -170,9 +170,9 @@ fn attention_fragment() -> Fixture {
     }
 }
 
-/// Run `fixture` on the NPU and return its worst normwise error against the F32 oracle over the steps, and the
-/// bound the device's capabilities record; `None` when the device is absent (a printed skip).
-fn measure(fixture: &Fixture) -> Option<(f32, f32)> {
+/// Run `fixture` on the NPU and hold every step's normwise error against the F32 oracle to the bound the
+/// device's capabilities record, printing the worst; `None` when the device is absent (a printed skip).
+fn run_under_the_recorded_contract(fixture: &Fixture) -> Option<()> {
     let mut npu = npu()?;
     let target = npu.engine.device().target();
     let poot_graph_plan::Target::Npu(poot_graph_plan::NpuTarget::Vpu { caps, .. }) = target else {
@@ -215,15 +215,14 @@ fn measure(fixture: &Fixture) -> Option<(f32, f32)> {
             fixture.name
         );
         let (got, want) = (got.to_f32().unwrap(), want.to_f32().unwrap());
-        let scale = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
-        let error = got.iter().zip(&*want).fold(0.0f32, |m, (&g, &w)| {
-            if g.is_nan() {
-                f32::INFINITY
-            } else {
-                m.max((g - w).abs())
-            }
-        });
-        worst = worst.max(error / scale);
+        let error =
+            poot_test_util::check_close_normwise(&got, &want, bound).unwrap_or_else(|off| {
+                panic!(
+                    "{} step {i}: the narrowed region's normwise {off} exceeds the recorded contract {bound:.3e}",
+                    fixture.name
+                )
+            });
+        worst = worst.max(error);
     }
     poot_executor::Executor::unload(exec, exe).unwrap();
     println!(
@@ -231,7 +230,7 @@ fn measure(fixture: &Fixture) -> Option<(f32, f32)> {
         fixture.name,
         fixture.steps.len()
     );
-    Some((worst, bound))
+    Some(())
 }
 
 /// The F32 fragments run through the narrowed region and stay within the contract the device records.
@@ -241,14 +240,9 @@ fn measure(fixture: &Fixture) -> Option<(f32, f32)> {
 #[test]
 fn the_f32_fragments_stay_within_the_recorded_narrowing_contract() {
     for fixture in [mlp_fragment(), attention_fragment()] {
-        let Some((worst, bound)) = measure(&fixture) else {
+        if run_under_the_recorded_contract(&fixture).is_none() {
             return;
-        };
-        assert!(
-            worst <= bound,
-            "{}: the narrowed region's normwise error {worst:.3e} exceeds the recorded contract {bound:.3e}",
-            fixture.name
-        );
+        }
     }
 }
 

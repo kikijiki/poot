@@ -441,8 +441,6 @@ fn lower(
 /// content-addressed `out`. `out`'s file name is kept as a prefix; the `{pid}.{nonce}` suffix makes them
 /// unique across concurrent compiles (see the nonce in [`compile`]). Both live in `out`'s parent so the
 /// final rename is same-filesystem and atomic. Pure, so uniqueness is unit-testable without a toolchain.
-/// `cache::is_scratch_name` recognises exactly these names (and `KernelCache::scratch_path`'s) when the cache
-/// prunes scratch a dead compiler left behind, so a change to the naming here changes that predicate.
 fn compile_scratch_paths(
     out: &Path,
     pid: u32,

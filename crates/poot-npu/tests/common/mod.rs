@@ -94,14 +94,21 @@ pub(crate) fn constant_bf16(
     shape: &[usize],
     f: impl Fn(usize) -> f32,
 ) -> Const {
+    constant_bf16_words(name, shape, |i| poot_tensor::float::f32_to_bf16(f(i)))
+}
+
+/// A BF16 constant holding the words `f` gives, whatever they encode.
+pub(crate) fn constant_bf16_words(
+    name: &'static str,
+    shape: &[usize],
+    f: impl Fn(usize) -> u16,
+) -> Const {
     let numel = shape.iter().product();
     Const {
         name,
         shape: shape.to_vec(),
         dtype: DType::BF16,
-        bytes: (0..numel)
-            .flat_map(|i| poot_tensor::float::f32_to_bf16(f(i)).to_le_bytes())
-            .collect(),
+        bytes: (0..numel).flat_map(|i| f(i).to_le_bytes()).collect(),
     }
 }
 

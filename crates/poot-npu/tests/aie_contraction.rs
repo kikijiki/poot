@@ -870,8 +870,13 @@ fn the_matrix_unit_reads_subnormal_operands_exactly() {
 /// partial sum that overflows out of finite products stays an infinity on the unit too, and the rows in range
 /// meet the contract.
 ///
-/// Mutation: let the judge (`worst_against`) rate a non-finite oracle by `error / allowed`: the NaN ratio is
-/// dropped and a finite device value against `+inf` passes.
+/// The unit's column of the table is what the part was observed to give, not a value the contract promises. A
+/// toolchain that changes one fails the row without breaking the contract: update the table, and what
+/// `fragment_contraction_contract` and the website's NPU page say the unit may give if it no longer holds.
+///
+/// Mutation: remove both the judge's (`worst_against`) non-finite-oracle branch and its allowance guard: the
+/// infinite magnitude sum of an overflowed row gives a NaN ratio, which is dropped, and a finite device value
+/// against `+inf` passes.
 #[test]
 fn past_the_f32_range_the_matrix_unit_need_not_match_the_oracle() {
     const INF: f32 = f32::INFINITY;

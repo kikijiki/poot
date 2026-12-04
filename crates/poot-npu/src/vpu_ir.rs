@@ -19,9 +19,8 @@
 //! hardware.
 
 /// The element types a VPU region carries. The device computes in `F16`. The vendor compiler converts an FP32
-/// tensor to FP16, so `F32` is where a `Convert` reads or writes it (an I/O boundary), and the constant range of
-/// an F32 `Iota`, which no `Convert` stands between and a result that publishes it. `I32` is an index, or the
-/// words of F32 data the region only moves.
+/// tensor to FP16, so `F32` is only where a `Convert` reads or writes it (an I/O boundary). `I32` is an index,
+/// or the words of F32 data the region only moves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum VpuElem {
     /// IEEE binary16.
@@ -122,11 +121,6 @@ pub enum VpuOp {
     },
     /// `Convert` to the node's output element type.
     Convert,
-    /// The range `0..len` as a rank-1 `Const` of the node's element type (`F32` or `I32`). No operands.
-    Iota {
-        /// The number of elements.
-        len: usize,
-    },
     /// A copy of the first operand with the second written into it from the scalar `I32` index (the third
     /// operand) along `axis`: `ScatterUpdate` at the indices `index..index + extent`. The index must select a
     /// window that fits (the CPU oracle rejects one that does not with a typed error): the device does not

@@ -31,8 +31,8 @@ use poot_quant::format::OperandStorage;
 use poot_quant::weights::WeightEntry;
 
 use poot_load::gguf::weight_format_of;
+use poot_load::test_support::FLASH_NEXT_DEQUANT_SAMPLES;
 
-const SAMPLES: &str = include_str!("data/flash_next_dequant_samples.tsv");
 const TQ2_0_SAMPLES: &str = include_str!("data/bitnet_tq2_0_dequant_samples.tsv");
 const IQ1_SAMPLES: &str = include_str!("data/iq1_dequant_samples.tsv");
 const TQ1_0_SAMPLES: &str = include_str!("data/trilm_tq1_0_dequant_samples.tsv");
@@ -118,7 +118,7 @@ impl Sample {
 /// DQ-1..3: every sampled run of every stored type decodes to gguf-py's values, bit for bit.
 #[test]
 fn dq1_every_stored_type_decodes_to_the_reference() {
-    let samples = samples(SAMPLES);
+    let samples = samples(FLASH_NEXT_DEQUANT_SAMPLES);
     // Twelve tensors of eleven types, three runs each, plus a last-expert run of three of them.
     assert_eq!(samples.len(), 12 * 3 + 3);
     let mut seen = std::collections::BTreeSet::new();

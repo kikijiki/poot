@@ -453,13 +453,13 @@ fn adopting_exec(db: &Db, cloud: &FakePods) -> ExecPod {
     .unwrap()
 }
 
-/// [`FakePods`] on which something else happens while a pod is being read.
-pub(super) struct DuringRead<'a> {
-    pub(super) pods: &'a FakePods,
+/// A provider on which something else happens while a pod is being read.
+pub(super) struct DuringRead<'a, P = FakePods> {
+    pub(super) pods: &'a P,
     pub(super) happens: &'a dyn Fn(),
 }
 
-impl PodApi for DuringRead<'_> {
+impl<P: PodApi> PodApi for DuringRead<'_, P> {
     fn get_pod(&self, id: &str) -> Result<Pod> {
         (self.happens)();
         self.pods.get_pod(id)
@@ -475,7 +475,7 @@ impl PodApi for DuringRead<'_> {
     }
 }
 
-impl PodCreate for DuringRead<'_> {
+impl<P: PodCreate> PodCreate for DuringRead<'_, P> {
     fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
         unimplemented!("the pod already exists")
     }

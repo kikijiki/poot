@@ -4,28 +4,23 @@
 //! rows (`poot-npu-rows`) fail when the device reports another compiler. This model-free row ties the pin to the
 //! flake's `npuUserMode.version`, so changing either one alone is red before any device runs.
 
-const PIN: &str = include_str!("../npu-stack.pin");
-const FLAKE: &str = include_str!("../../../flake.nix");
+use poot_npu::test_support::stack_pin;
 
-/// The value of the pin file's `key` line.
-fn pinned(key: &str) -> &'static str {
-    PIN.lines()
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
-        .unwrap_or_else(|| panic!("npu-stack.pin has no `{key}` line"))
-        .trim()
-}
-
-/// The `version` of the flake's `intel-npu-user-mode` derivation.
-fn flake_release() -> &'static str {
-    let from = FLAKE
+/// The `version` of the `intel-npu-user-mode` derivation of the running checkout's `flake.nix`. Read at run time:
+/// the flake is no package's file, so it is not compiled in (POOT-1700).
+fn flake_release() -> String {
+    let path = poot_test_util::repo_root().join("flake.nix");
+    let flake = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    let from = flake
         .find("pname = \"intel-npu-user-mode\";")
         .expect("flake.nix names the intel-npu-user-mode derivation");
-    FLAKE[from..]
+    flake[from..]
         .lines()
         .find_map(|line| line.trim().strip_prefix("version = \""))
         .and_then(|rest| rest.split('"').next())
         .expect("the derivation has a version")
+        .to_owned()
 }
 
 /// The pin's release is the flake's, and its compiler is a `major.minor` pair.
@@ -33,12 +28,12 @@ fn flake_release() -> &'static str {
 #[test]
 fn the_recorded_pin_matches_the_flake() {
     assert_eq!(
-        pinned("release"),
+        stack_pin("release"),
         flake_release(),
         "npu-stack.pin `release` differs from flake.nix `npuUserMode.version`: a vendor bump needs the whole-step \
          rows re-validated, then the pin updated"
     );
-    let compiler = pinned("compiler");
+    let compiler = stack_pin("compiler");
     let (major, minor) = compiler.split_once('.').expect("compiler is `major.minor`");
     assert!(
         major.parse::<u16>().is_ok() && minor.parse::<u16>().is_ok(),

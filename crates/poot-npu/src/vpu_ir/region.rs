@@ -73,13 +73,13 @@ impl VpuOp {
     /// Whether the op is a nullary `Const`: its layer is an auxiliary constant (`aux_<id>`), not a layer
     /// named after its equation, so the compiler is never asked about it.
     const fn is_constant(&self) -> bool {
-        matches!(self, VpuOp::Iota { .. } | VpuOp::Scalar(_))
+        matches!(self, VpuOp::Scalar(_))
     }
 
     /// How many operands the op takes; `None` for a variadic op (`Concat`).
     const fn arity(&self) -> Option<usize> {
         match self {
-            VpuOp::Iota { .. } | VpuOp::Scalar(_) => Some(0),
+            VpuOp::Scalar(_) => Some(0),
             VpuOp::Exp
             | VpuOp::Negative
             | VpuOp::Sqrt
@@ -160,8 +160,8 @@ impl VpuRegion {
         self.inputs.iter().map(|input| input.tensor.shape.clone())
     }
 
-    /// The IR layer name and poot equation of every node, in program order. A constant node (a scalar literal
-    /// or an iota) is an auxiliary `Const` like an axis or a shape: it has no layer of its own to report.
+    /// The IR layer name and poot equation of every node, in program order. A constant node (a scalar literal)
+    /// is an auxiliary `Const` like an axis or a shape: it has no layer of its own to report.
     pub fn layers(&self) -> impl Iterator<Item = (String, u32)> + '_ {
         self.nodes
             .iter()
@@ -592,19 +592,6 @@ fn lower_node(e: &mut Emitter, node: &VpuNode) -> Result<(), VpuEmitError> {
                 elem.precision(),
                 &node.out.shape,
                 &scalar.le_bytes(),
-            )
-        }
-        VpuOp::Iota { len } => {
-            let bytes: Vec<u8> = match node.out.elem {
-                VpuElem::I32 => (0..*len as i32).flat_map(i32::to_le_bytes).collect(),
-                VpuElem::F32 => (0..*len).flat_map(|i| (i as f32).to_le_bytes()).collect(),
-                VpuElem::F16 => return Err(out_of_range()),
-            };
-            e.const_layer(
-                node.out.elem.element_type(),
-                node.out.elem.precision(),
-                &node.out.shape,
-                &bytes,
             )
         }
         VpuOp::MatMul => e.op_layer(
@@ -1251,14 +1238,18 @@ mod tests {
         }
     }
 
-    /// Every layer name `layers()` reports is a layer of the emitted text, for a region holding a scalar
-    /// literal, an iota and a `Ge` (the vendor compiler is asked about exactly these names).
-    /// Mutation: filter only `Scalar` nodes in `layers()`; the iota's `v9` is reported but never emitted.
+    /// Every layer name `layers()` reports is a layer of the emitted text, for a region holding two scalar
+    /// literals and a `Ge` (the vendor compiler is asked about exactly these names).
+    /// Mutation: filter nothing in `layers()`; three layers are reported, not the `Ge` alone.
     #[test]
     fn every_reported_layer_is_in_the_emitted_text() {
         let r = region(
             vec![
-                node(VpuOp::Iota { len: 3 }, &[], tensor(VpuElem::I32, &[3])),
+                node(
+                    VpuOp::Scalar(VpuScalar::I32(3)),
+                    &[],
+                    tensor(VpuElem::I32, &[]),
+                ),
                 node(
                     VpuOp::Scalar(VpuScalar::F16(0x3c00)),
                     &[],

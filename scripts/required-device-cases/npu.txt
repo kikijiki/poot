@@ -17,6 +17,8 @@
 # A matmul narrowed to bf16 runs on the matrix unit over blocked operands within the shim's repeats and meets its
 # contract, and a core body past its stack is refused before linking (POOT-1665). Past the f32 range the matrix unit
 # need not match the oracle, and the contract's judge says so (POOT-1665).
+# Binary ops over broadcast and literal operands meet their contracts, and the casts of BF16 and I32 to F32 are
+# exact (POOT-1723).
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu
 poot-npu::aie_bf16	bf16_bindings_move_as_stored_on_the_npu
 poot-npu::aie_contraction	a_contraction_longer_than_a_run_may_be_is_refused_or_split_further
@@ -32,6 +34,9 @@ poot-npu::aie_contraction	the_matrix_unit_contract_holds_on_a_heavy_tailed_bank
 poot-npu::aie_contraction	the_matrix_unit_reads_subnormal_operands_exactly
 poot-npu::aie_fragments	a_fragment_body_past_the_cores_stack_is_refused_before_linking
 poot-npu::aie_fragments	bf16_fragment_tile_programs_equal_the_oracle_on_the_npu
+poot-npu::aie_operands	a_cast_of_bf16_to_f32_is_exact_on_the_npu
+poot-npu::aie_operands	a_cast_of_i32_to_f32_is_exact_on_the_npu
+poot-npu::aie_operands	broadcast_and_literal_binaries_meet_their_contracts_on_the_npu
 poot-npu::aie_pointwise	every_pointwise_op_meets_its_numerical_contract_on_the_npu
 poot-npu::aie_pointwise	executables_over_one_graph_and_different_data_each_compute_their_own_on_the_npu
 poot-npu::aie_rows	a_gather_returns_its_rows_bit_for_bit_on_the_npu

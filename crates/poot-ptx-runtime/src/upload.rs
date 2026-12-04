@@ -13,9 +13,10 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::Arc;
 
-use cudarc::driver::{result, sys};
+use cudarc::driver::sys;
 use poot_runtime_common::{RING_SLOTS, RingCursor, UPLOAD_CHUNK_BYTES, chunks};
 
+use crate::driver::CudaDriver;
 use crate::error::PtxError;
 use crate::owner::PtxOwner;
 
@@ -48,7 +49,8 @@ impl UploadRing {
     /// copy proven complete. The cursor moves past the slot only once it is ready, so a failed allocation
     /// or wait leaves the ring where it was and the next write retries the same slot.
     fn next_slot(&mut self) -> Result<&mut Slot, PtxError> {
-        self.next_slot_with(allocate_slot)
+        let driver = Arc::clone(&self.owner.driver);
+        self.next_slot_with(|| allocate_slot(driver.as_ref()))
     }
 
     /// [`Self::next_slot`] with the slot allocator supplied (the driver in production).
@@ -62,8 +64,10 @@ impl UploadRing {
         }
         let slot = &mut self.slots[index];
         if slot.in_flight {
-            // SAFETY: `event` is a live event recorded on the context's stream after the slot's copy.
-            unsafe { result::event::synchronize(slot.event) }
+            // The slot's event was recorded on the context's stream after the slot's copy.
+            self.owner
+                .driver
+                .synchronize_event(slot.event)
                 .map_err(|error| self.owner.observe(error))?;
             slot.in_flight = false;
         }
@@ -73,19 +77,21 @@ impl UploadRing {
 
     /// Write `len` bytes at device address `dst`: `fill(range, out)` gets consecutive ranges `0..len` of at
     /// most [`poot_runtime_common::UPLOAD_CHUNK_BYTES`] and writes every byte of `out`, the pinned slot the copy reads. The
-    /// copies are enqueued on `stream` and may still be running on return.
+    /// copies are enqueued on the context's stream and may still be running on return.
     ///
     /// # Safety
-    /// `dst..dst + len` must be a live device allocation of this context, and `stream` its live stream.
+    /// `dst..dst + len` must be a live device allocation of this context, whose context is current.
     pub(crate) unsafe fn write(
         &mut self,
         dst: sys::CUdeviceptr,
         len: usize,
-        stream: sys::CUstream,
         fill: &mut dyn FnMut(Range<usize>, &mut [u8]),
     ) -> Result<(), PtxError> {
         for range in chunks(len) {
             let (done, chunk) = (range.start, range.len());
+            // Two commands: the chunk's copy and its slot's event record.
+            let stream = self.owner.stream.enqueue(2);
+            let driver = Arc::clone(&self.owner.driver);
             let slot = self.next_slot()?;
             // SAFETY: `host` is `UPLOAD_CHUNK_BYTES` bytes of pinned memory this ring owns, `chunk` of
             // them are written here, and no copy reads the slot (its event completed above).
@@ -93,21 +99,18 @@ impl UploadRing {
             fill(done..done + chunk, out);
             // SAFETY: `dst + done` is inside the allocation (function contract); the pinned slot stays
             // alive and unmodified until its event is waited for, so the asynchronous copy reads valid bytes.
-            unsafe {
-                result::memcpy_htod_async(dst + done as sys::CUdeviceptr, out, stream)?;
-                result::event::record(slot.event, stream)?;
-            }
+            unsafe { driver.copy_to_device(dst + done as sys::CUdeviceptr, out, stream) }?;
+            driver.record_event(slot.event, stream)?;
             slot.in_flight = true;
         }
         Ok(())
     }
 }
 
-/// A new slot: pinned host memory and its event.
-fn allocate_slot() -> Result<Slot, PtxError> {
-    // SAFETY: a plain pinned allocation of a fixed size; freed once, in the ring's `Drop`.
-    let host = unsafe { result::malloc_host(UPLOAD_CHUNK_BYTES, 0) }?;
-    match result::event::create(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING) {
+/// A new slot: pinned host memory of a fixed size and its event, freed once, in the ring's `Drop`.
+fn allocate_slot(driver: &dyn CudaDriver) -> Result<Slot, PtxError> {
+    let host = driver.malloc_host(UPLOAD_CHUNK_BYTES)?;
+    match driver.create_event(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING) {
         Ok(event) => Ok(Slot {
             host,
             event,
@@ -115,7 +118,7 @@ fn allocate_slot() -> Result<Slot, PtxError> {
         }),
         Err(error) => {
             // SAFETY: `host` was just allocated and is referenced nowhere else.
-            let _ = unsafe { result::free_host(host) };
+            unsafe { driver.free_host(host) };
             Err(PtxError::Driver(error))
         }
     }
@@ -131,16 +134,14 @@ impl Drop for UploadRing {
             return;
         };
         for slot in &self.slots {
-            if slot.in_flight {
-                // SAFETY: `event` is live; the copy reading `host` must finish before the memory is freed.
-                if unsafe { result::event::synchronize(slot.event) }.is_err() {
-                    // A copy that cannot be proven complete may still read the slot: leak it.
-                    continue;
-                }
+            // The copy reading `host` must finish before the memory is freed.
+            if slot.in_flight && self.owner.driver.synchronize_event(slot.event).is_err() {
+                // A copy that cannot be proven complete may still read the slot: leak it.
+                continue;
             }
             self.owner.driver.destroy_event(slot.event);
             // SAFETY: `host` came from `malloc_host`, no copy reads it any more, freed once.
-            let _ = unsafe { result::free_host(slot.host) };
+            unsafe { self.owner.driver.free_host(slot.host) };
         }
         let _ = guard.restore();
     }

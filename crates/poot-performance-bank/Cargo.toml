@@ -1,0 +1,26 @@
+[package]
+name = "poot-performance-bank"
+description = "Dev-only: the performance bank's measurement and the launch-cost calibration, which the device crates' examples run on their device"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Dev-only: the device crates take it as a dev-dependency, for their examples. As with poot-executor-parity, a
+# workspace build (`just build`) builds this member too and unifies the test-support features it enables.
+[dependencies]
+poot-executor.workspace = true
+poot-graph-ir = { workspace = true, features = ["test-support"] }
+poot-graph-plan = { workspace = true, features = ["test-support"] }
+poot-kernelgen = { workspace = true, features = ["test-support"] }
+poot-load = { workspace = true, features = ["test-support"] }
+poot-quant = { workspace = true, features = ["test-support"] }
+poot-target.workspace = true
+poot-tensor.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

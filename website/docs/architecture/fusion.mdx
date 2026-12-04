@@ -32,7 +32,7 @@ dispatch count.
 ## Imported vs synthesized kernels
 
 **Imported kernels** are `#[kernel]` Rust functions compiled by pootc (sources in `crates/pootc/kernels/<family>/`, committed
-`.kir.json` assets under each consuming crate's `assets/`). The executor dispatches their precompiled SPIR-V/PTX/AMDGPU
+`.kir.json` assets under `crates/poot-graph-plan/assets/`). The executor dispatches their precompiled SPIR-V/PTX/AMDGPU
 artifact. They cover only what the synthesizer does not:
 
 - Greedy argmax in two stages, the uniform generator and the batched samplers.
@@ -132,7 +132,8 @@ serves multiple configurations. The sampling kernels read their vocabulary and c
 
 `poot_graph_plan::compile(graph, target, options)` runs the passes and planning and returns a `Program`. A GPU `Target` pairs a
 backend with measured `DeviceCaps`; an AIE `Target` carries `AieCaps`. Every target runs every pass on every graph (no
-per-graph skip), and callers choose typed options, not pass sequences. The order:
+per-graph skip), and callers choose typed options, not pass sequences. An Intel NPU target first folds ranges, merges
+equal values and narrows the graph to its FP16 arithmetic ([NPU Offload](./npu.mdx)). The order:
 
 1. Canonicalization, CSE, iota folding.
 2. RoPE and attention recognition, DCE.

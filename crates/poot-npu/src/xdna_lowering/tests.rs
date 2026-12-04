@@ -311,10 +311,142 @@ fn plan_eqn_plans_a_row_reduction_and_a_gather_with_the_graphs_dimensions() {
     );
 }
 
+/// A binary op over broadcast operands and one with an inline literal plan for an AIE target as the ordinary
+/// requests under the serialized schedule: each operand is bound at its own dimensions, all of it read, a literal
+/// binds nothing, and the contract is the op's. Two literals of one op are two kernels. Mutation: bind a broadcast
+/// operand at the output's element count in `serialized_pointwise`; the shape ABI refuses the access past it.
+#[test]
+fn plan_eqn_plans_broadcast_and_literal_operands_at_their_own_dimensions() {
+    use poot_graph_ir::{ElementwiseBinOp, Scalar};
+    let bound = |planned: &Planned| {
+        let KernelChoice::Serialized {
+            contract, bindings, ..
+        } = &planned.choice
+        else {
+            panic!("a binary op is planned as a serialized schedule");
+        };
+        let seen: Vec<(Vec<u64>, u64, bool)> = bindings
+            .iter()
+            .map(|b| (b.dims.clone(), b.accessed, b.writes))
+            .collect();
+        (contract.id, seen)
+    };
+    // Both operands broadcast, as the causal mask's comparison reads its positions and indices.
+    let both = graph_of(|b| {
+        let x = b.constant("x", TensorType::f32(vec![1, 4, 1])).unwrap();
+        let y = b.constant("y", TensorType::f32(vec![1, 1, 6])).unwrap();
+        b.binary(ElementwiseBinOp::Ge, x, y).unwrap()
+    });
+    assert_eq!(
+        bound(&plan_aie(&both).unwrap()),
+        (
+            "f32-ge-v1",
+            vec![
+                (vec![1, 4, 1], 4, false),
+                (vec![1, 1, 6], 6, false),
+                (vec![1, 4, 6], 24, true),
+            ]
+        )
+    );
+    // A trailing operand, repeated along the leading axes.
+    let trailing = add_graph(vec![2, 3, 4], vec![4], DType::F32);
+    assert_eq!(
+        bound(&plan_aie(&trailing).unwrap()),
+        (
+            "f32-add-sub-aie2p-v1",
+            vec![
+                (vec![2, 3, 4], 24, false),
+                (vec![4], 4, false),
+                (vec![2, 3, 4], 24, true),
+            ]
+        )
+    );
+    let scaled = |value: f32| {
+        graph_of(|b| {
+            let x = b.constant("x", TensorType::f32(vec![3, 4])).unwrap();
+            b.binary_scalar(ElementwiseBinOp::Mul, x, Scalar::F32(value))
+                .unwrap()
+        })
+    };
+    let eighth = plan_aie(&scaled(0.125)).unwrap();
+    assert_eq!(
+        bound(&eighth),
+        (
+            "f32-mul-rne-v1",
+            vec![(vec![3, 4], 12, false), (vec![3, 4], 12, true)]
+        )
+    );
+    assert_eq!(
+        aie_shape_abi(&eighth.choice).unwrap().core_lengths(),
+        [12, 12]
+    );
+    let quarter = plan_aie(&scaled(0.25)).unwrap();
+    let key = |planned: &Planned| {
+        planned
+            .plan
+            .single()
+            .expect("one dispatch")
+            .key()
+            .to_string()
+    };
+    assert_ne!(
+        key(&eighth),
+        key(&quarter),
+        "each literal is its own kernel"
+    );
+}
+
+/// A cast of BF16 or I32 to F32 plans for an AIE target under the serialized schedule: the source bound as
+/// stored, the contract exact. Mutation: bind the BF16 source as `ElementKind::F32` in `serialized_cast`; the
+/// element assertion fails.
+#[test]
+fn plan_eqn_plans_the_casts_to_f32_under_exact_contracts() {
+    use poot_target::ElementKind;
+    for (from, element, id) in [
+        (DType::BF16, ElementKind::Bf16, "bf16-widen-v1"),
+        (DType::I32, ElementKind::I32, "i32-to-f32-exact-v1"),
+    ] {
+        let g = graph_of(|b| {
+            let x = b.constant("x", TensorType::new(vec![3, 4], from)).unwrap();
+            b.cast(x, DType::F32).unwrap()
+        });
+        let planned = plan_aie(&g).unwrap();
+        let KernelChoice::Serialized {
+            contract, bindings, ..
+        } = &planned.choice
+        else {
+            panic!("a cast is planned as a serialized schedule");
+        };
+        assert_eq!(contract.id, id);
+        assert_eq!(contract.bound, poot_kernelgen::ErrorBound::Exact);
+        let seen: Vec<_> = bindings
+            .iter()
+            .map(|b| (&b.dims[..], b.element, b.accessed, b.writes))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (&[3u64, 4][..], element, 12, false),
+                (&[3u64, 4][..], ElementKind::F32, 12, true),
+            ]
+        );
+        assert_eq!(
+            planned
+                .plan
+                .single()
+                .expect("one dispatch")
+                .body()
+                .workgroup_size,
+            [1, 1, 1]
+        );
+    }
+}
+
 /// The same ordinary request path refuses what has no serialized schedule, each with the planner's own
-/// typed refusal: a family the generator has no loop for, a broadcast operand, a non-F32 element, an
-/// op not proved on the core. Mutation: make `serialized_schedule` fall back to the GPU generator, or
-/// drop its operand-shape check; the matching row returns `Ok`.
+/// typed refusal: a literal outside the op's contract domain, a non-F32 element, a cast to anything but F32, a
+/// family the generator has no loop for, an op not proved on the core. Mutation: make `serialized_schedule` fall
+/// back to the GPU generator, drop its literal-domain check, or plan every AIE cast as `BF16` to F32; the matching
+/// row returns `Ok`.
 #[test]
 fn plan_eqn_refuses_for_aie_what_has_no_serialized_schedule() {
     let kernel_gen = |capability: Capability| match capability {
@@ -323,8 +455,36 @@ fn plan_eqn_refuses_for_aie_what_has_no_serialized_schedule() {
         }
         other => panic!("expected a generator refusal, got {other:?}"),
     };
-    let broadcast = add_graph(vec![2, 3], vec![1, 3], DType::F32);
-    assert!(kernel_gen(aie_refusal(&broadcast)).1.contains("broadcast"));
+    for literal in [f32::INFINITY, f32::NAN] {
+        let g = graph_of(|b| {
+            let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
+            b.binary_scalar(
+                poot_graph_ir::ElementwiseBinOp::Add,
+                x,
+                poot_graph_ir::Scalar::F32(literal),
+            )
+            .unwrap()
+        });
+        assert!(
+            kernel_gen(aie_refusal(&g)).1.contains("literal operand"),
+            "{literal}"
+        );
+    }
+    for (from, to) in [
+        (DType::F32, DType::BF16),
+        (DType::F32, DType::F16),
+        (DType::F16, DType::F32),
+    ] {
+        let g = graph_of(|b| {
+            let x = b.constant("x", TensorType::new(vec![2, 4], from)).unwrap();
+            b.cast(x, to).unwrap()
+        });
+        assert_eq!(
+            aie_refusal(&g),
+            Capability::DtypeLowering,
+            "{from:?} to {to:?}"
+        );
+    }
     let ints = add_graph(vec![2, 3], vec![2, 3], DType::I32);
     assert_eq!(kernel_gen(aie_refusal(&ints)).0, "serialized_schedule");
     // A reduction over a leading axis has no row to loop over.

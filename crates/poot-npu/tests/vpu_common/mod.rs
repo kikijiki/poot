@@ -1,5 +1,7 @@
 //! Shared support for the Intel NPU device rows: the device lock, an engine over the NPU, F16 fixture
-//! constants and the oracle comparison. Compiled once per test binary that declares `mod vpu_common;`.
+//! constants and the oracle comparison. Compiled once per test binary that declares `mod vpu_common;`. The
+//! device itself is behind the `vpu` feature; the rest builds without it, so the comparison is judged where
+//! there is no NPU (`vpu_comparison`).
 #![allow(
     dead_code,
     reason = "compiled once per test binary, each using a different subset"
@@ -9,17 +11,22 @@ use std::fs::File;
 use std::path::PathBuf;
 
 use poot_eval::test_support::StepFixture;
+#[cfg(feature = "vpu")]
 use poot_executor::Engine;
 use poot_graph_ir::{Slot, SlotKey};
+#[cfg(feature = "vpu")]
 use poot_npu::{VpuConfig, VpuDevice};
 use poot_quant::StoredBytes;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
+#[cfg(feature = "vpu")]
 use poot_runtime_common::DeviceBackend;
+#[cfg(feature = "vpu")]
 use poot_runtime_common::device_skip::open_or_skip;
 use poot_tensor::float::f32_to_f16;
 use poot_tensor::{DType, HostTensor};
 
 /// The held lock and an engine over the NPU. The lock is released when this drops.
+#[cfg(feature = "vpu")]
 pub(crate) struct Npu {
     pub(crate) engine: Engine<VpuDevice>,
     _lock: File,
@@ -40,6 +47,7 @@ pub(crate) fn lock() -> File {
 /// The lock, and the device opened under it with `config`; `None` (a printed SKIP) when the device or its
 /// driver stack is absent and `POOT_REQUIRE_INTEL_NPU` is not `1`. With it set, absence fails the row: the lane
 /// never passes on skips.
+#[cfg(feature = "vpu")]
 pub(crate) fn device(config: VpuConfig) -> Option<(File, VpuDevice)> {
     let lock = lock();
     let device = open_or_skip(DeviceBackend::IntelNpu, VpuDevice::open_with(config))?;
@@ -47,11 +55,13 @@ pub(crate) fn device(config: VpuConfig) -> Option<(File, VpuDevice)> {
 }
 
 /// An engine over the NPU (see [`device`]) with no blob cache.
+#[cfg(feature = "vpu")]
 pub(crate) fn npu() -> Option<Npu> {
     npu_with(VpuConfig::default())
 }
 
 /// An engine over the NPU opened with `config`.
+#[cfg(feature = "vpu")]
 pub(crate) fn npu_with(config: VpuConfig) -> Option<Npu> {
     let (lock, device) = device(config)?;
     Some(Npu {
@@ -118,6 +128,13 @@ pub(crate) struct Row {
     pub(crate) exact: bool,
 }
 
+/// The tolerance of a row that is not exact. FP16 carries 11 significant bits: about two units in the last place
+/// of the magnitude.
+const TOLERANCE: f32 = 2.0e-3;
+
+/// The comparison of a fixture row's step with the oracle: the bits for an exact row, else every element within
+/// [`TOLERANCE`] of the unit-floored magnitude (`poot_test_util::check_close_unit_floor`). A NaN never passes,
+/// and an infinite oracle value admits only itself (ADR-0101).
 pub(crate) fn assert_matches(
     name: &str,
     step: usize,
@@ -128,15 +145,14 @@ pub(crate) fn assert_matches(
     assert_eq!(got.dtype(), want.dtype(), "{name} step {step}: dtype");
     assert_eq!(got.shape(), want.shape(), "{name} step {step}: shape");
     let (got, want) = (got.to_f32().unwrap(), want.to_f32().unwrap());
+    if !exact {
+        poot_test_util::check_close_unit_floor(&got, &want, TOLERANCE)
+            .unwrap_or_else(|worst| panic!("{name} step {step}: {worst}"));
+        return;
+    }
     for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-        // FP16 carries 11 significant bits: a tolerance of two units in the last place of the magnitude.
-        let ok = if exact {
-            g.to_bits() == w.to_bits()
-        } else {
-            (g - w).abs() <= 2.0e-3 * w.abs().max(1.0)
-        };
         assert!(
-            ok && !g.is_nan(),
+            g.to_bits() == w.to_bits() && !g.is_nan(),
             "{name} step {step} element {i}: the NPU computed {g}, the oracle {w}"
         );
     }

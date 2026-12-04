@@ -1,5 +1,5 @@
-//! The performance bank's measurement, shared by the backend examples (`performance_bank.rs` in poot-wgpu-device,
-//! poot-rocm-device, poot-vulkan-device and poot-ptx-device include this file by path; each supplies only its device).
+//! The performance bank's measurement, run by the backend examples (`performance_bank.rs` in poot-wgpu-device,
+//! poot-rocm-device, poot-vulkan-device and poot-ptx-device; each supplies only its device).
 //!
 //! One invocation measures one case of `cases.json` through the executor contract: it builds the case's
 //! graph and deterministic inputs, loads and compiles it for the device's target, adds one entry per weight
@@ -712,7 +712,7 @@ fn checkpoint_scaled_payload(format: WeightFormat, shape: [usize; 2], seed: u64)
 /// format, the weight held as the cache condition's distinct copies (each its own checkpoint-scaled payload, its own
 /// graph and entry) so a step streams its weights from memory as a decode does. The f64 reference contracts each row
 /// against the weight as the oracle decoder reads it, the operands rounded as the case's precision reads them.
-fn packed_linear(bank: &Value, case: &Value, ops: Operands) -> Result<Prepared, String> {
+fn packed_linear_case(bank: &Value, case: &Value, ops: Operands) -> Result<Prepared, String> {
     let shape = &case["shape"];
     let (m, k, n) = (dim(shape, "m")?, dim(shape, "k")?, dim(shape, "n")?);
     if case["layout"].as_str() != Some("nk") {
@@ -1460,7 +1460,7 @@ fn prepare_reading(bank: &Value, case: &Value, ops: Operands) -> Result<Prepared
         Some("recurrence_scan") => recurrence_scan(bank, case),
         Some("grouped_experts") => grouped_experts(bank, case, ops),
         Some("packed_grouped_experts") => packed_grouped_experts(bank, case, ops),
-        Some("packed_linear") => packed_linear(bank, case, ops),
+        Some("packed_linear") => packed_linear_case(bank, case, ops),
         Some("router_rank") => router_rank(bank, case),
         other => Err(format!("no runner for producer {other:?}")),
     }
@@ -1732,6 +1732,7 @@ where
 /// timestamps), each in its own engine. The timed pass's output is checked against the same reference.
 fn run_case<D>(
     backend: &str,
+    (device, driver): (&str, &str),
     wall_device: D,
     timed_device: D,
     bank: &Value,
@@ -1770,8 +1771,8 @@ where
         "role": "baseline",
         "hardware": {
             "backend": backend,
-            "device": std::env::var("POOT_BANK_DEVICE").map_err(|_| "POOT_BANK_DEVICE names the measured device")?,
-            "driver": std::env::var("POOT_BANK_DRIVER").map_err(|_| "POOT_BANK_DRIVER names its driver")?,
+            "device": device,
+            "driver": driver,
         },
         "binary": exe_path.display().to_string(),
         "observed": prepared.observed,
@@ -1793,11 +1794,30 @@ where
     }))
 }
 
-/// The example's whole `main`: measure the case `--case` of `--bank` on the two devices and write `--out`.
-pub(crate) fn run<D>(backend: &str, wall_device: D, timed_device: D) -> Result<(), String>
+/// The measured hardware as the harness names it, in `POOT_BANK_DEVICE` and `POOT_BANK_DRIVER`, which the
+/// example's `main` reads: a library reads no environment.
+pub struct Hardware {
+    /// `POOT_BANK_DEVICE`: the measured device.
+    pub device: Option<String>,
+    /// `POOT_BANK_DRIVER`: its driver.
+    pub driver: Option<String>,
+}
+
+/// The example's whole `main`: measure the case `--case` of `--bank` on the two devices, which are `hardware`, and
+/// write `--out`.
+pub fn run<D>(
+    backend: &str,
+    hardware: Hardware,
+    wall_device: D,
+    timed_device: D,
+) -> Result<(), String>
 where
     D: Device + 'static,
 {
+    let device = hardware
+        .device
+        .ok_or("POOT_BANK_DEVICE names the measured device")?;
+    let driver = hardware.driver.ok_or("POOT_BANK_DRIVER names its driver")?;
     let args = parse_args()?;
     let bank: Value = serde_json::from_slice(
         &std::fs::read(&args.bank).map_err(|e| format!("read {}: {e}", args.bank.display()))?,
@@ -1813,7 +1833,14 @@ where
             args.case, case["status"]
         ));
     }
-    let receipt = run_case(backend, wall_device, timed_device, &bank, case)?;
+    let receipt = run_case(
+        backend,
+        (&device, &driver),
+        wall_device,
+        timed_device,
+        &bank,
+        case,
+    )?;
     if let Some(dir) = Path::new(&args.out).parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }

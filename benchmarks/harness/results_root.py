@@ -11,7 +11,7 @@ The result sets are not part of this repository. `POOT_BENCH_RESULTS` names the 
 
 The performance bank's measured output (`receipts/`, `receipts.json`, `ceilings/`) follows the same setting: it is the
 `performance-bank` directory beside the results root (`bank_root`), so one archive checkout serves both. The case
-definitions and runners stay in `benchmarks/performance-bank/`.
+definitions stay in `benchmarks/performance-bank/` (`cases.json`); the runner is the `poot-performance-bank` crate.
 
 A baseline that cannot be found fails with every lookup tried, never an empty result.
 """

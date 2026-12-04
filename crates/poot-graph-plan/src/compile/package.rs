@@ -161,6 +161,19 @@ pub(crate) fn package(
     target: &Target,
     npu: Option<&dyn NpuLowering>,
 ) -> Result<Vec<Region>, CompileError> {
+    group(g, plans, target, npu, &mut |refused| Err(refused.into()))
+}
+
+/// [`package`], asking `unfit` what to do with an equation that fits no region of its own: an error ends the
+/// grouping, and `Ok` leaves the equation out of every region and goes on, which is how every such equation of a
+/// graph is listed.
+pub(crate) fn group(
+    g: &Graph,
+    plans: &[Plan],
+    target: &Target,
+    npu: Option<&dyn NpuLowering>,
+    unfit: &mut dyn FnMut(PlanError) -> Result<(), CompileError>,
+) -> Result<Vec<Region>, CompileError> {
     let (ArtifactGranularity::Region { .. }, Target::Npu(NpuTarget::Aie { target: aie, caps })) =
         (target.granularity(), target)
     else {
@@ -186,7 +199,9 @@ pub(crate) fn package(
         }
         let mut region = uses.region(g, start..start + 1);
         if let Err(missing) = fits(&region) {
-            return Err(refusal_at(tables, &g.eqns()[start], *aie, missing).into());
+            unfit(refusal_at(tables, &g.eqns()[start], *aie, missing))?;
+            start += 1;
+            continue;
         }
         while region.members.end < plans.len() && dispatches(region.members.end) {
             let grown = uses.region(g, start..region.members.end + 1);

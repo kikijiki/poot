@@ -531,7 +531,7 @@ impl WindowReport {
                 ms(replay.blocked),
             )),
             None if replay.replays > 0 => out.push_str(&format!(
-                "host per replay: unknown ({} of {} replay(s) on a device that reports no blocked time)\n",
+                "host per replay: unknown ({} of {} replay(s) whose blocked time the device could not say)\n",
                 replay.unseparated, replay.replays,
             )),
             None => out.push_str("host per replay: no replay in the window\n"),

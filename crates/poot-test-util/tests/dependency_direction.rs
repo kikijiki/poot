@@ -95,8 +95,10 @@ const RANKS: &[(&str, u8)] = &[
     // 9: the executor contract and the import compiler
     ("poot-executor", 9),
     ("pootc", 9),
-    // 10: the dev-only executor parity fixtures (ruling XC2-06: the device crates dev-depend on them)
+    // 10: the dev-only executor parity fixtures (ruling XC2-06: the device crates dev-depend on them) and the
+    // performance bank their examples run (POOT-1700)
     ("poot-executor-parity", 10),
+    ("poot-performance-bank", 10),
     // 11: devices
     ("poot-wgpu-device", 11),
     ("poot-rocm-device", 11),

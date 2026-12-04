@@ -28,16 +28,17 @@
 //! and the link's (the core digest of every tile in tile order, the recipe with its wiring, every binding's
 //! storage, dimensions, access and arena offset, the platform, the IRON build, flags, instruction format
 //! and finalization policy). A shape, layout, wiring, placement order or tool change names a different
-//! cache entry. Both tools are resolved and checked before any scratch exists, and the bundle is published
-//! as one cache entry after both link outputs were read and validated, so a failure at any stage leaves no
-//! entry.
+//! cache entry. Both tools are resolved and checked before any scratch exists, they work in a private
+//! directory outside the cache ([`WorkDir`]), and the bundle is published as one cache entry after both link
+//! outputs were read and validated, so a failure at any stage leaves no entry.
 //!
 //! # The IRON link driver protocol
 //!
 //! `$POOT_AIE_IRON` names an executable (the compiler does not embed Python):
 //!
 //! ```text
-//! POOT_AIE_IRON --version     first stdout line: `poot-aie-link <driver revision>; <IRON build identity>`
+//! POOT_AIE_IRON --version     first stdout line: `poot-aie-link <driver revision>; mlir-aie <release>;
+//!                             peano <revision>; llc <content>`, on one line
 //! POOT_AIE_IRON --platforms   the platform names it can link for, one per line
 //! POOT_AIE_IRON link --platform <name> --objects <dir> --recipe <recipe.txt> \
 //!                    --xclbin <out> --insts <out>
@@ -51,6 +52,11 @@
 //! The compiler runs one driver, the one whose source it was built with: a driver whose version line states
 //! another revision, or none, is [`AieCompileError::LinkDriverRevision`] before anything is compiled, linked
 //! or served from the cache (`driver`, POOT-1693).
+//!
+//! The tools under the driver are held to `aie-toolchain.pin` at the same point: another mlir-aie release or
+//! Peano revision than the pinned one is [`AieCompileError::UnpinnedTool`], and a `$POOT_AIE_LLC` that is not
+//! byte for byte the `llc` of the driver's Peano is [`AieCompileError::UnpinnedLlc`]. The pin names versions,
+//! not content, so a repackaged mlir-aie that reports the same version passes (`pin`, POOT-1700).
 //!
 //! The one implementation is `aie-link/poot-aie-link.py` (POOT-1118, POOT-1160): it builds the IRON program
 //! the recipe describes, one worker per tile and one object FIFO per value, and links it with mlir-aie's
@@ -70,16 +76,20 @@ use crate::aie_bundle::{decode_bundle, encode_bundle};
 use crate::aie_recipe::{AieLinkRecipe, canonical_field};
 use poot_codegen::{
     AIE_CORE_PROLOGUE, ArtifactTooLarge, CodegenError, CodegenTarget, EmitError, KernelCache,
-    KernelId, KernelKey, Toolchain, codegen_source_hash, compile_with, try_arg_schema,
+    KernelId, KernelKey, Toolchain, WorkDir, codegen_source_hash, compile_with, try_arg_schema,
 };
 use poot_kernel_ir::Body;
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError, AieLinkedArtifact};
 use poot_target::AieTargetId;
 
 mod driver;
+mod pin;
 mod stack;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use driver::revision_built_with;
+pub use pin::AiePinnedTool;
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use pin::{AIE_TOOLCHAIN_PIN, pin_value};
 pub(crate) use stack::CORE_STACK_BYTES;
 use stack::check_core_stack;
 
@@ -207,6 +217,39 @@ pub enum AieCompileError {
         built_with: String,
         /// The first line of the driver's `--version`, which states the driver's revision.
         version_line: String,
+    },
+    /// The IRON link driver runs another mlir-aie release or Peano revision than the pinned one
+    /// (`aie-toolchain.pin`).
+    #[error(
+        "the IRON link driver {driver} runs the {tool} {stated}, and this binary was built for {pinned} \
+         (poot-npu's aie-toolchain.pin): re-enter `nix develop .#npu` in the checkout that built this binary, or \
+         rebuild the binary there"
+    )]
+    UnpinnedTool {
+        /// The driver `$POOT_AIE_IRON` names.
+        driver: String,
+        /// Which pinned tool differs.
+        tool: AiePinnedTool,
+        /// What the pin file names it by.
+        pinned: &'static str,
+        /// What the driver states, `none` if nothing.
+        stated: String,
+    },
+    /// `$POOT_AIE_LLC` is not the `llc` of the Peano the IRON link driver runs, so nothing says it is of the
+    /// pinned Peano revision.
+    #[error(
+        "$POOT_AIE_LLC names {llc} (content {content}), which is not the llc of the Peano the IRON link driver \
+         {driver} runs (content {stated}): re-enter `nix develop .#npu`, which sets both"
+    )]
+    UnpinnedLlc {
+        /// The `llc` `$POOT_AIE_LLC` names.
+        llc: String,
+        /// The hash of its bytes.
+        content: String,
+        /// The driver `$POOT_AIE_IRON` names.
+        driver: String,
+        /// The hash the driver states for its Peano's `llc`, `none` if nothing.
+        stated: String,
     },
     /// The tool runs but does not support `target` (no `aie2p` backend, or no such platform).
     #[error("the {stage} toolchain does not support {target:?}")]
@@ -353,6 +396,17 @@ fn query(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The file the configured tool value `configured` names. A bare name is none, even of a file in the working
+/// directory: `Command` searches `PATH` for it, so the program run would not be the file whose content was
+/// hashed.
+fn tool_file(configured: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(configured);
+    let in_a_directory = path
+        .parent()
+        .is_some_and(|directory| !directory.as_os_str().is_empty());
+    (in_a_directory && path.is_file()).then_some(path)
+}
+
 fn resolve_stage(
     stage: AieStage,
     variable: &'static str,
@@ -362,13 +416,8 @@ fn resolve_stage(
 ) -> Result<AieToolIdentity, AieCompileError> {
     let missing = || AieCompileError::ToolchainMissing { stage, variable };
     // A configured tool is the path the toolchain exports (`$POOT_AIE_LLC`, `$POOT_AIE_IRON`); a value that names
-    // no file is a missing toolchain. A bare name that is also a file in the working directory passes this, and
-    // `Command` then searches `PATH` for it: the checks below judge the program that runs, and only the content
-    // hash would describe the other file.
-    let path = configured
-        .map(PathBuf::from)
-        .filter(|path| path.is_file())
-        .ok_or_else(missing)?;
+    // no file is a missing toolchain.
+    let path = configured.and_then(tool_file).ok_or_else(missing)?;
     let version = query(stage, variable, &path, &["--version"])?
         .lines()
         .next()
@@ -387,7 +436,8 @@ fn resolve_stage(
 
 /// Resolve and check both tools `target` needs, before any scratch is written or entry published.
 /// Peano must list `target`'s ISA among its backends; the IRON driver must be of the revision this binary was
-/// built with and list `target`'s platform.
+/// built with, run the pinned mlir-aie and Peano with `$POOT_AIE_LLC` as that Peano's `llc` ([`pin`]), and list
+/// `target`'s platform.
 pub(crate) fn resolve_aie_tools(
     toolchain: &Toolchain,
     target: AieTargetId,
@@ -412,6 +462,7 @@ pub(crate) fn resolve_aie_tools(
         |path, version| {
             // Before anything else is asked of it: another revision's answers say nothing about this one.
             driver::check_revision(path, version)?;
+            pin::check_tools(path, version, &peano)?;
             Ok(
                 query(AieStage::Iron, "POOT_AIE_IRON", path, &["--platforms"])?
                     .lines()
@@ -805,7 +856,7 @@ pub fn compile_aie(
     let identity = AieIdentity::new(programs, recipe, &tools)?;
     let key = identity.cache_key();
     let built = cache.load_or_build(&key, max_artifact_bytes, || {
-        let scratch = cache.work_dir(&key)?;
+        let scratch = WorkDir::new()?;
         let plan = build_object_plan(programs, recipe, toolchain, scratch.path())?;
         Ok::<_, AieCompileError>(encode_bundle(&link_object(
             &plan,

@@ -46,7 +46,9 @@ pub struct NumericalContract {
     /// The error the result may have.
     pub bound: ErrorBound,
     /// The inclusive range of the (first) operand the bound is promised over; the core's software sequences
-    /// clamp or lose accuracy outside it. Arithmetic is promised over every finite operand.
+    /// clamp or lose accuracy outside it. An arithmetic contract states every finite value here. A range of operands
+    /// cannot state every condition: the matrix unit's contraction also requires the oracle's products and partial
+    /// sums to be finite ([`fragment_contraction_contract`](crate::fragment_contraction_contract)).
     pub domain: (f32, f32),
 }
 

@@ -12,6 +12,8 @@ pub mod dtype;
 pub mod error;
 pub mod plan;
 pub mod safetensors;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 // Re-export main types from each module for convenience
 pub use config::{QuantConfig, QuantKind, QuantScheme};

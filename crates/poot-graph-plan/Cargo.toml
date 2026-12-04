@@ -28,6 +28,8 @@ poot-kernelgen.workspace = true
 poot-quant.workspace = true
 poot-weights.workspace = true
 poot-npu-artifacts.workspace = true
+# `PrivateDir`: the directory the register verdicts are kept in.
+poot-runtime-common.workspace = true
 poot-target.workspace = true
 poot-tensor.workspace = true
 thiserror.workspace = true

@@ -7,6 +7,10 @@
 //! words FP16 would round or cannot hold), and every comparison is bit for bit. A first row sends such bits
 //! through every move the handoff's lowering is built from.
 //!
+//! The range rows (POOT-1702) hold an f32 range of 4096 elements, which FP16 would round past 2048, to the same
+//! rule: published through moves, and joined with such bits. A range published with nothing done to it compiles
+//! to no equation and never reaches the NPU, so no row here claims anything about it.
+//!
 //! ```text
 //! nix develop .#npu-intel -c cargo nextest run -p poot-npu --features vpu --test-threads=1
 //! ```
@@ -364,6 +368,76 @@ fn every_f32_move_returns_its_source_bits_on_the_npu() {
             want.view().bytes(),
         );
     }
+}
+
+/// The elements of the range rows: past 2048, FP16 no longer holds every integer.
+const RANGE: usize = 4096;
+
+/// `graph`, which publishes an f32 value built from a range, run on the NPU over `steps` and compared with the CPU
+/// evaluation bit for bit.
+fn assert_exact_f32_on_the_npu(name: &'static str, graph: Graph, steps: Vec<Vec<StepFixture>>) {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let fixture = Fixture {
+        name,
+        graph,
+        store: WeightStore::builder().build(),
+        steps,
+    };
+    let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+        .unwrap_or_else(|error| panic!("{}: {error}", fixture.name));
+    let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+    assert_eq!(outputs.len(), fixture.steps.len());
+    for (step, (inputs, output)) in fixture.steps.iter().zip(&outputs).enumerate() {
+        let want = oracle(inputs);
+        assert_eq!(output.shape(), want.shape(), "step {step}");
+        assert_same_bits(
+            &format!("{} step {step}", fixture.name),
+            DType::F32,
+            output.view().bytes(),
+            want.view().bytes(),
+        );
+    }
+}
+
+/// An f32 range the graph reshapes and transposes before publishing it is only moved: it crosses the device as
+/// words and comes back bit for bit.
+///
+/// Mutation: in `front_end` (poot-graph-plan) run no `fold_iota` before the narrowing; the range is converted to
+/// FP16 and back, and 1024 of its elements differ.
+#[test]
+fn an_f32_range_the_graph_only_moves_is_exact_on_the_npu() {
+    let b = Builder::for_tests();
+    let range = b.iota(RANGE).unwrap();
+    let folded = b.reshape(range, vec![64, 64]).unwrap();
+    let out = b.transpose(folded, vec![1, 0]).unwrap();
+    let graph = b.finish(out).unwrap();
+    assert_exact_f32_on_the_npu("moved_range", graph, vec![Vec::new(), Vec::new()]);
+}
+
+/// F32 data a concat joins with a range is still only moved: random bits come back as they went in, on a second
+/// replay over new ones too.
+///
+/// Mutation: in `front_end` (poot-graph-plan) run no `fold_iota` before the narrowing; the data is narrowed with
+/// the range, and its NaN is refused as an input outside the narrowing contract's range.
+#[test]
+fn f32_data_joined_with_a_range_keeps_every_bit_on_the_npu() {
+    let b = Builder::for_tests();
+    let aval = TensorType::new(vec![RANGE], DType::F32);
+    let data = b.slot_named(Slot::Activation, "data", aval).unwrap();
+    let range = b.iota(RANGE).unwrap();
+    let out = b.concat(0, &[data, range]).unwrap();
+    let graph = b.finish(out).unwrap();
+    let steps = [41, 42]
+        .into_iter()
+        .map(|seed| {
+            vec![StepFixture {
+                key: vpu_common::slot_key("data"),
+                tensor: tensor(DType::F32, &[RANGE], &bits(DType::F32, 4 * RANGE, seed)),
+            }]
+        })
+        .collect();
+    assert_exact_f32_on_the_npu("joined_range", graph, steps);
 }
 
 /// Planning a split of the Intel NPU and a GPU succeeds against the budget the NPU's driver states: the total

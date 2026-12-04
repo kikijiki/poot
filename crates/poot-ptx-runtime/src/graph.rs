@@ -19,6 +19,8 @@ pub struct PtxGraphExec {
     pub(crate) exec: sys::CUgraphExec,
     pub(crate) graph: sys::CUgraph,
     pub(crate) owner: Arc<PtxOwner>,
+    /// What one launch puts on the stream: the graph's nodes, as the driver counts them.
+    pub(crate) commands: u64,
     /// Released after `Drop` destroys the graph that records their addresses.
     #[expect(
         dead_code,
@@ -42,8 +44,9 @@ impl PtxGraphExec {
     /// Replay the captured graph on its stream with a single host call. The originating context is current only
     /// for this call; the calling thread's prior state is restored. Does not sync.
     pub fn launch(&self) -> Result<(), PtxError> {
-        self.owner
-            .with_current(|driver| driver.launch_graph(self.exec, self.owner.stream))?;
+        self.owner.with_current(|driver| {
+            driver.launch_graph(self.exec, self.owner.stream.enqueue(self.commands))
+        })?;
         OwnerCounters::bump(&self.owner.counters.graph_launches);
         Ok(())
     }
@@ -53,7 +56,7 @@ impl PtxGraphExec {
     /// context and restores the prior thread state.
     pub fn synchronize(&self) -> Result<(), PtxError> {
         self.owner
-            .with_current(|driver| driver.synchronize_stream(self.owner.stream))
+            .with_current(|driver| self.owner.stream.synchronize(driver))
     }
 }
 
@@ -78,13 +81,14 @@ pub(crate) struct GraphConstruction {
 }
 
 impl GraphConstruction {
-    pub(crate) fn finish(mut self) -> PtxGraphExec {
+    pub(crate) fn finish(mut self, commands: u64) -> PtxGraphExec {
         let graph = std::mem::replace(&mut self.graph, std::ptr::null_mut());
         let exec = std::mem::replace(&mut self.exec, std::ptr::null_mut());
         PtxGraphExec {
             exec,
             graph,
             owner: Arc::clone(&self.owner),
+            commands,
             captured: std::mem::take(&mut self.captured),
             marks: Vec::new(),
         }
@@ -108,11 +112,12 @@ impl Drop for GraphConstruction {
 }
 
 /// Instantiate `graph`, handing it the buffers its capture referenced (see [`CaptureRetention`]).
+/// `instantiate` returns what one launch of the graph puts on a stream ([`PtxGraphExec::commands`]).
 pub(crate) fn instantiate_graph(
     owner: Arc<PtxOwner>,
     graph: sys::CUgraph,
     captured: Vec<PtxBuffer>,
-    instantiate: impl FnOnce(&mut sys::CUgraphExec) -> Result<(), PtxError>,
+    instantiate: impl FnOnce(&mut sys::CUgraphExec) -> Result<u64, PtxError>,
 ) -> Result<PtxGraphExec, PtxError> {
     let mut construction = GraphConstruction {
         graph,
@@ -120,9 +125,9 @@ pub(crate) fn instantiate_graph(
         owner,
         captured,
     };
-    instantiate(&mut construction.exec)?;
+    let commands = instantiate(&mut construction.exec)?;
     OwnerCounters::bump(&construction.owner.counters.graph_instantiations);
-    Ok(construction.finish())
+    Ok(construction.finish(commands))
 }
 
 /// What an open stream capture has recorded device addresses of. A captured graph replays those raw

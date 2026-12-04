@@ -67,9 +67,9 @@ A refused claim changes nothing. An `exec` goes on to the next candidate or rent
 refused too); a `run` passes over an idle pod it picked itself and provisions; `run --reuse-pod` fails; and a resume
 fails, leaving the dead run and its pod as they were, saying until when the pod may live: the same command is refused
 again until the cause is gone, and rents nothing. A claim never moves a limit earlier. A pod past its limit is not
-claimed (a resume deletes it and aborts its run), nor is one the ledger holds no live create of. A claim that succeeds
-ends every other unfinished run recording the pod, which only a gone process can have left: it is `aborted`, so it is
-neither resumed onto the pod nor abandoned with it.
+claimed (a resume deletes it and aborts its run, once it has taken the run: see "Taking a run to end it"), nor is one
+the ledger holds no live create of. A claim that succeeds ends every other unfinished run recording the pod, which only
+a gone process can have left: it is `aborted`, so it is neither resumed onto the pod nor abandoned with it.
 
 A pod's own removal timer is never armed for longer than is left of its limit. The limit is the create intent's
 `liability` divided by its `rate`. A create with no positive rate can no longer be made; a row that has one records no
@@ -435,6 +435,17 @@ without finalizing") when its owner is dead and it has no pod, its pod is gone, 
 resume window; in the last case its live pod is terminated too. A run whose owner is live, unknown or not
 recorded, a dead-owner run with a live pod inside the window (still resumable), and a run whose pod RunPod
 cannot be asked about are never touched. The dashboard greys `cancelled` and `abandoned` runs and shows the reason.
+
+### Taking a run to end it
+
+A run is read from the database, then RunPod is asked about its pod, and another process may resume the run or claim
+the pod in between. So before it deletes a dead run's pod or closes the run, a process takes the run: a
+compare-and-swap on the owner and pod it read, which fails if either changed or the run has finished. A run it cannot
+take is left to whoever changed it, with its pod. This holds for abandoning, and for the abort of a sweep a `run` will
+not resume (its pod gone or past its limit). While the delete is at RunPod the run is the deleting process's, which is
+alive, so nothing claims the run or its pod; a refused delete hands the run back to the gone process it was taken from,
+to be tried again. A `run` of the same request that starts during that delete sees a live owner, so it goes on to a
+run of its own, which may rent, even if the delete is then refused.
 
 ## Incremental gather
 

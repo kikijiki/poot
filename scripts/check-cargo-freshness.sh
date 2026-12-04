@@ -17,6 +17,7 @@
 #    inside the package: cargo records one outside it by absolute path, and then judges the checkout that built the
 #    unit (POOT-1693). poot-npu embeds its AIE link driver and runs no other revision of it, so the case lays two
 #    checkouts out by the include path in `driver.rs` itself: each must build a binary holding its own driver.
+#    The other ways out of a package are the `compiled_files_in_package` test's, as far as its scan sees.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

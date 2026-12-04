@@ -54,6 +54,7 @@ readonly gate_policy=(
   "poot-eval|host|"
   "poot-executor|host|"
   "poot-executor-parity|host|"
+  "poot-performance-bank|host|"
   "poot-wgpu-device|excluded|every test dispatches on a wgpu device"
   "poot-graph-ir|host|"
   "poot-graph-plan|host|"

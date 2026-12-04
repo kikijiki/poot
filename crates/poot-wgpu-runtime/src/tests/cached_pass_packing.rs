@@ -280,10 +280,7 @@ fn grouped_cached_fault_order_reset_and_repeated_delivery_gpu() {
     let Some(ctx) = open_or_skip(DeviceBackend::Wgpu, WgpuContext::new()) else {
         return;
     };
-    let body: Body = serde_json::from_str(include_str!(
-        "../../../poot-rocm-device/assets/assert_trap.kir.json"
-    ))
-    .unwrap();
+    let body = super::probe_body("assert_trap");
     assert!(body.has_trap());
     let trap = kernel(&body, "packing-trap");
     let add = kernel(&fixtures::add_kernel(), "packing-fault-add");

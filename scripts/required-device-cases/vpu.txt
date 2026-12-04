@@ -17,8 +17,9 @@
 # pinned driver, and a second start of the width split compiling nothing. The device's own contract: the compiled
 # graph against the region's
 # ABI (name, count, direction, extents, precision), the rank bound, the vendor compiler's log, dispatch
-# refusals, and the failed replay's poison. The prefill handoff's two stages on the NPU, bit for bit, and a
-# split planned against the budget the driver states. The Qwen2.5-0.5B-dimension block (POOT-1175): its
+# refusals, and the failed replay's poison. The prefill handoff's two stages on the NPU, bit for bit, an f32
+# range moved and joined with data, bit for bit (POOT-1702), and a split
+# planned against the budget the driver states. The Qwen2.5-0.5B-dimension block (POOT-1175): its
 # attention core and MLP in F16 against the oracle (its refusal table is a model-free row in poot-models).
 # The greedy pick (POOT-1710): over logits computed in the graph, over overflows and the range's edge, and over
 # constant logits.
@@ -95,8 +96,10 @@ poot-npu::vpu_greedy	constant_logits_pick_exactly_or_are_refused_at_their_upload
 poot-npu::vpu_greedy	the_greedy_pick_over_computed_logits_is_the_contracts_pick_on_the_npu
 poot-npu::vpu_handoff	a_handoff_into_the_npu_writes_the_source_rows_bit_for_bit
 poot-npu::vpu_handoff	a_handoff_out_of_the_npu_returns_the_source_rows_bit_for_bit
+poot-npu::vpu_handoff	an_f32_range_the_graph_only_moves_is_exact_on_the_npu
 poot-npu::vpu_handoff	an_intel_npu_and_gpu_split_is_planned_against_the_measured_budget
 poot-npu::vpu_handoff	every_f32_move_returns_its_source_bits_on_the_npu
+poot-npu::vpu_handoff	f32_data_joined_with_a_range_keeps_every_bit_on_the_npu
 poot-npu::vpu_narrowing	a_committed_state_the_device_saturates_to_65504_is_refused_as_a_result
 poot-npu::vpu_narrowing	a_product_the_device_saturates_to_65504_is_refused
 poot-npu::vpu_narrowing	an_f32_value_outside_the_narrowing_range_is_a_typed_error

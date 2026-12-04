@@ -653,7 +653,13 @@ pub trait Device {
     /// of the call's wall, so only that difference means anything. A device whose replay waits on nothing
     /// returns a total that a replay leaves unchanged. `None`, the default, for a device that cannot tell its
     /// waits from its own work: the profile then reports no host cost per replay, never a wall that holds the
-    /// device's run.
+    /// device's run. A device that can tell for some replays and not for others answers `None` around those it
+    /// cannot, and the engine counts each of them unseparated.
+    ///
+    /// A wait inside a driver call that the driver does not report is no wait the device can count, and a device
+    /// adds no wait of its own to forestall it. Where its driver may have held a call on a full queue, the device
+    /// states no figure (PTX: `None` while more than `poot_ptx_runtime::QUEUED_COMMAND_BOUND` commands have been
+    /// queued since the last synchronize).
     fn blocked_time(&self) -> Option<Duration> {
         None
     }

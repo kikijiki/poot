@@ -1,13 +1,13 @@
 //! Dtype Cast equation planning.
 
 use super::{
-    Capability, CastSpec, ContractionHead, DType, ImportedKernel, KernelRequest, OpKind, PlanError,
-    Planned, ValueId, value_ids,
+    Capability, CastSpec, ContractionHead, DType, ImportedKernel, KernelRequest, Lowering, OpKind,
+    PlanError, Planned, ValueId, value_ids,
 };
 use crate::planner::{PlanCtx, StorageDtypes};
 use crate::refusal::Site;
 use poot_kernelgen::Workgroup;
-use poot_target::{Backend, DeviceCaps};
+use poot_target::{AieTargetId, Backend, DeviceCaps};
 
 /// Whether this family lowers these storage dtypes: a cast reads and writes E4M3FN only on a device that
 /// stores it natively, and its (input, output) pair is then matched exhaustively by [`plan`].
@@ -19,7 +19,27 @@ pub(super) fn admits_dtypes(dtypes: StorageDtypes, caps: &DeviceCaps) -> Result<
     }
 }
 
-/// Plan one Cast equation, matching the (input, output) dtype pair exhaustively.
+/// An AIE target's plan of a cast: the ordinary request for BF16 or I32 to F32 under the serialized schedule.
+/// Every other pair is refused: no AIE schedule runs it.
+pub(super) fn plan_aie(ctx: &PlanCtx<'_>, target: AieTargetId) -> Result<Planned, PlanError> {
+    let PlanCtx {
+        g, eqn, out_numel, ..
+    } = *ctx;
+    let site = ctx.site(target);
+    let OpKind::Cast { to } = eqn.op else {
+        unreachable!("plan_eqn routes only Cast here")
+    };
+    let spec = match (g.aval(value_ids(eqn)[0]).dtype, to) {
+        (DType::BF16, DType::F32) => CastSpec::Bf16ToF32 { numel: out_numel },
+        (DType::I32, DType::F32) => CastSpec::I32ToF32 { numel: out_numel },
+        _ => return Err(site.refuse(Capability::DtypeLowering)),
+    };
+    let lowering = Lowering::Aie(target);
+    let request = KernelRequest::Cast(spec, lowering.workgroup(out_numel));
+    Planned::lowered(site, request, lowering)
+}
+
+/// Plan one Cast equation for a GPU, matching the (input, output) dtype pair exhaustively.
 pub(super) fn plan(
     ctx: &PlanCtx<'_>,
     backend: Backend,

@@ -33,6 +33,7 @@ use poot_graph_ir::{Builder, Graph};
 use poot_graph_plan::test_support::compile_single;
 use poot_graph_plan::{CompileLimits, WeightFormats, bind_packed_weights, staged::StagedProgram};
 use poot_models::model::{KvDtype, StepShape, StepSpec};
+use poot_npu::test_support::stack_pin;
 use poot_npu::{VpuConfig, VpuDevice};
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
@@ -44,27 +45,20 @@ const WIDTH: usize = 128;
 /// Cache positions: two chunks of the prompt.
 const CAPACITY: usize = 256;
 
-/// The tier 2 tolerance of a 24-layer step: `max |npu - oracle| / max |oracle|` per tensor, the quantity the
-/// narrowing contract bounds. Measured on the laptop NPU (driver compiler 1.38.0): worst 1.9e-2 over the KV states
-/// and 8.3e-3 over the logits of two chunks; the bound is twice the worst. This whole-step figure stands beside
-/// the contract's recorded 5e-3 (`NPU4_F32_NARROWING`), which is the fragment-class figure (a block's MLP and
-/// attention core) and does not extend to 24 chained layers. The reference is the F32 evaluation: the narrowed
-/// graph's F16 types describe the region's interface, and the interior precision is the vendor compiler's, which
-/// is why [`PINNED_STACK`] pins its version.
-const RELATIVE_BOUND: f64 = 4.0e-2;
+/// The tier 2 tolerance of a 24-layer step: `max |npu - oracle| / max |oracle|` per tensor
+/// (`poot_test_util::check_close_normwise`), the quantity the narrowing contract bounds. Measured on the laptop
+/// NPU (driver compiler 1.38.0): worst 1.9e-2 over the KV states and 8.3e-3 over the logits of two chunks; the
+/// bound is twice the worst. This whole-step figure stands beside the contract's recorded 5e-3
+/// (`NPU4_F32_NARROWING`), which is the fragment-class figure (a block's MLP and attention core) and does not
+/// extend to 24 chained layers. The reference is the F32 evaluation: the narrowed graph's F16 types describe the
+/// region's interface, and the interior precision is the vendor compiler's, which is why `npu-stack.pin` pins
+/// its version.
+const RELATIVE_BOUND: f32 = 4.0e-2;
 
-/// The stack pin (`poot-npu/npu-stack.pin`): the vendor compiler version the bound above was measured against.
-/// `poot-npu`'s model-free `npu_stack_pin` row ties its `release` to the flake.
-const PINNED_STACK: &str = include_str!("../../poot-npu/npu-stack.pin");
-
-/// The pinned compiler `(major, minor)`.
+/// The pinned compiler `(major, minor)`: the vendor compiler version the bound above was measured against, from
+/// `poot-npu`'s stack pin, whose `release` its model-free `npu_stack_pin` row ties to the flake.
 fn pinned_compiler() -> VendorCompilerId {
-    let value = PINNED_STACK
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| line.strip_prefix("compiler "))
-        .expect("npu-stack.pin has a `compiler` line")
-        .trim();
+    let value = stack_pin("compiler");
     let (major, minor) = value.split_once('.').expect("compiler is `major.minor`");
     VendorCompilerId {
         major: major.parse().expect("compiler major"),
@@ -72,19 +66,10 @@ fn pinned_compiler() -> VendorCompilerId {
     }
 }
 
-/// `max |got - want| / max |want|`, panicking on a NaN or infinity in `got` where `want` is finite (ADR-0101).
-fn normwise_error(label: &str, got: &[f32], want: &[f32]) -> f64 {
-    assert_eq!(got.len(), want.len(), "{label}: length");
-    let scale = want.iter().fold(0.0f64, |m, w| m.max(f64::from(w.abs())));
-    let mut worst = 0.0f64;
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        assert!(
-            g.is_finite() || !w.is_finite(),
-            "{label}: element {i} is {g} where the oracle is {w}"
-        );
-        worst = worst.max(f64::from((g - w).abs()));
-    }
-    if scale == 0.0 { worst } else { worst / scale }
+/// The normwise error of the tensor `label`, which must be within [`RELATIVE_BOUND`].
+fn within_bound(label: &str, got: &[f32], want: &[f32]) -> f32 {
+    poot_test_util::check_close_normwise(got, want, RELATIVE_BOUND)
+        .unwrap_or_else(|off| panic!("{label}: normwise {off}, past {RELATIVE_BOUND}"))
 }
 
 fn zeros_like(graph: &Graph, input: poot_graph_ir::ValueId) -> HostTensor {
@@ -206,8 +191,8 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
         .state()
         .map(|(input, _)| zeros_like(&traced, input))
         .collect();
-    let mut worst_kv = 0.0f64;
-    let mut worst_logits = 0.0f64;
+    let mut worst_kv = 0.0f32;
+    let mut worst_logits = 0.0f32;
     for (i, step) in steps.iter().enumerate() {
         let started = Instant::now();
         let got = engine
@@ -220,7 +205,7 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
         reference_state = next;
         let got_logits = got.to_f32().unwrap();
         let want_logits = reference.to_f32().unwrap();
-        let logits = normwise_error(&format!("chunk {i} logits"), &got_logits, &want_logits);
+        let logits = within_bound(&format!("chunk {i} logits"), &got_logits, &want_logits);
         let flat = engine
             .step(exe, read_entry, &StepInputs::new(), &mut NoSync)
             .unwrap()
@@ -228,13 +213,13 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
             .unwrap();
         let flat = flat.to_f32().unwrap();
         let mut at = 0;
-        let mut kv = 0.0f64;
+        let mut kv = 0.0f32;
         let mut worst_state = "";
         for (name, oracle) in state_names.iter().zip(&reference_state) {
             let want = oracle.to_f32().unwrap();
             let got = &flat[at..at + want.len()];
             at += want.len();
-            let error = normwise_error(&format!("chunk {i} state {name}"), got, &want);
+            let error = within_bound(&format!("chunk {i} state {name}"), got, &want);
             if error > kv {
                 (kv, worst_state) = (error, name);
             }
@@ -253,14 +238,6 @@ fn two_prompt_chunks_of_qwen2_5_0_5b_match_the_oracle_on_the_npu() {
             state_names.len(),
             argmax(&got_logits),
             argmax(&want_logits),
-        );
-        assert!(
-            logits <= RELATIVE_BOUND,
-            "chunk {i}: logits error {logits:.3e} exceeds {RELATIVE_BOUND}"
-        );
-        assert!(
-            kv <= RELATIVE_BOUND,
-            "chunk {i}: {worst_state} error {kv:.3e} exceeds {RELATIVE_BOUND}"
         );
         assert_eq!(
             argmax(&got_logits),

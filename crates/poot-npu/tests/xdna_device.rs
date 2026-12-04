@@ -373,7 +373,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
     let narrowing_cast = refusal_of(narrowing_cast, target);
     assert_eq!(
         narrowing_cast.missing,
-        Capability::GpuOnly,
+        Capability::DtypeLowering,
         "{narrowing_cast:?}"
     );
     let leading_reduce = refusal_of(leading_reduce, target);

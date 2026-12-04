@@ -27,5 +27,10 @@ fingerprint = "content"
 # a build identity states), make the checkout an input: `rerun-if-env-changed=POOT_CHECKOUT_ROOT`, the root of the
 # checkout cargo runs in (`poot-build-identity`). `force` because a cargo started by another checkout's `cargo run`
 # or test inherits that checkout's value. `just cargo-freshness` builds two checkouts into one target directory.
+#
+# So every file compiled into a package is inside it, however it is compiled in: another package's file is embedded
+# there and exported, and a file of no package is read at run time. `poot-test-util`'s `compiled_files_in_package`
+# test refuses an include, a `#[path]`, a source link or a target's `path` that leaves its package. It scans tokens
+# and manifests: what it does not see (a proc macro's reads among them) is listed in its module doc (POOT-1700).
 [env]
 POOT_CHECKOUT_ROOT = { value = "", relative = true, force = true }

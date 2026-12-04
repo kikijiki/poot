@@ -2,13 +2,13 @@
 
 use super::{
     AIE_ENTRY, AieFragmentContraction, AieOp, BinOp, Body, BodyBudget, BodyLimits, BodySize,
-    BodyStage, BufferStorage, ContractionSpec, ENTRY, ElementKind, ErrorBound, FragmentBlocks,
-    FusedInput, FusedScalarOp, Generated, Grid, KernelGenError, KernelLaunch, KernelRequest,
-    LaneStorage, Layout, LeafTy, MatmulShapes, MovementOp, MovementSpec, NumericalContract,
-    PointwiseForm, PointwiseSpec, RoundingConversions, RowGrid, RowSpec, Ty, fragment_tile_program,
-    fused_row_parallel_views, fused_views, leaf_layouts, leaf_shapes,
-    matmul_batched_accumulate_grid, matmul_batched_dt_grid, movement_body, product, reduce_last_dt,
-    row_contract, serialize_grid, unsupported, with,
+    BodyStage, BufferStorage, CastSpec, ContractionSpec, ENTRY, ElementKind, ErrorBound,
+    FragmentBlocks, FusedInput, FusedScalarOp, Generated, Grid, KernelGenError, KernelLaunch,
+    KernelRequest, LaneStorage, Layout, LeafTy, MatmulShapes, MovementOp, MovementSpec,
+    NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions, RowGrid, RowSpec, Ty,
+    cast_bf16_to_f32, cast_i32_to_f32, fragment_tile_program, fused_row_parallel_views,
+    fused_views, leaf_layouts, leaf_shapes, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
+    movement_body, product, reduce_last_dt, row_contract, serialize_grid, unsupported, with,
 };
 
 /// The AIE schedule of an ordinary request (POOT-1161, POOT-1174): the request the GPU planner builds,
@@ -19,9 +19,11 @@ use super::{
 /// one-lane form of the same generator instead) and its ops have a [`NumericalContract`]. The iteration
 /// count and the proved access ranges come back in [`SerializedGenerated`].
 ///
-/// Four families have an AIE schedule: a dense equal-shape F32 one-step pointwise unary or binary op, a last-axis
-/// row reduction or fused row kernel (a norm) over dense F32, a gather of F32 or I32 elements, and a dense rank-2
-/// F32 matmul (one tile of a contraction, [`crate::aie_contraction_schedule`]). Any other
+/// Five families have an AIE schedule: a one-step F32 pointwise unary or binary op over dense operands, each read
+/// at its broadcast position, a step's other operand also an inline literal (the AIE planner admits one as a binary
+/// op's second operand); a cast of BF16 or I32 to F32; a
+/// last-axis row reduction or fused row kernel (a norm) over dense F32; a gather of F32 or I32 elements; and a
+/// dense rank-2 F32 matmul (one tile of a contraction, [`crate::aie_contraction_schedule`]). Any other
 /// request is a typed [`KernelGenError::Unsupported`] (no emulated grid, no host fallback).
 pub fn serialized_schedule(
     req: &KernelRequest,
@@ -34,6 +36,7 @@ pub fn serialized_schedule(
     }
     let scheduled = match req {
         KernelRequest::Pointwise(spec) => serialized_pointwise(spec)?,
+        KernelRequest::Cast(spec, _) => serialized_cast(spec)?,
         KernelRequest::Row(spec) => serialized_row(spec)?,
         KernelRequest::Movement(spec) => serialized_movement(spec)?,
         KernelRequest::Contraction(spec) => serialized_contraction(spec)?,
@@ -84,7 +87,9 @@ pub(super) fn read_f32(accessed: u64) -> SerializedAccess {
     }
 }
 
-/// A dense, equal-shape F32 pointwise region of one unary or binary step with a contract.
+/// A dense F32 pointwise region of one unary or binary step with a contract. Each leaf is read at the output
+/// element's broadcast position; a binary step's other operand may instead be an inline literal, in either
+/// position, inside the domain of the op's contract.
 pub(super) fn serialized_pointwise(spec: &PointwiseSpec) -> Result<Scheduled, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
     let only_f32_ops = || {
@@ -96,12 +101,19 @@ pub(super) fn serialized_pointwise(spec: &PointwiseSpec) -> Result<Scheduled, Ke
     let (PointwiseForm::Float { fold }, [step]) = (&spec.form, spec.kernel.steps.as_slice()) else {
         return Err(only_f32_ops());
     };
-    let reads_leaves_in_order = step.inputs.iter().enumerate().all(
-        |(position, input)| matches!(input, FusedInput::Leaf(leaf) if leaf.index() == position),
-    );
-    if !reads_leaves_in_order
+    // The step reads every leaf once, in order; its other operands are literals.
+    let mut leaves_read = 0;
+    let mut literals = Vec::new();
+    for input in &step.inputs {
+        match input {
+            FusedInput::Leaf(leaf) if leaf.index() == leaves_read => leaves_read += 1,
+            FusedInput::Lit(value) => literals.push(*value),
+            _ => return Err(only_f32_ops()),
+        }
+    }
+    if leaves_read == 0
+        || leaves_read != spec.kernel.leaf_tys.len()
         || spec.kernel.leaf_tys.iter().any(|&leaf| leaf != LeafTy::F32)
-        || spec.kernel.leaf_tys.len() != step.inputs.len()
         || !matches!(spec.kernel.output, FusedInput::Step(step) if step.index() == 0)
     {
         return Err(only_f32_ops());
@@ -124,13 +136,15 @@ pub(super) fn serialized_pointwise(spec: &PointwiseSpec) -> Result<Scheduled, Ke
             "the AIE core has no proved lowering and numerical contract for this op",
         )
     })?;
+    // A literal is an operand of every element, so one outside the contract's domain leaves no element covered.
+    let (low, high) = contract.domain;
+    if literals.iter().any(|value| !(low..=high).contains(value)) {
+        return Err(unsupported(
+            GENERATOR,
+            "a literal operand is outside the domain of the op's numerical contract",
+        ));
+    }
     for operand in &spec.leaves {
-        if operand.shape != spec.out_shape {
-            return Err(unsupported(
-                GENERATOR,
-                "an operand is broadcast against the output; the AIE shape ABI binds dense equal-shape buffers",
-            ));
-        }
         if operand.layout != Layout::contiguous(&operand.shape) {
             return Err(unsupported(
                 GENERATOR,
@@ -158,21 +172,12 @@ pub(super) fn serialized_pointwise(spec: &PointwiseSpec) -> Result<Scheduled, Ke
         )?,
         KernelLaunch::flat(fold.numel),
     )?;
-    let iterations = generated
-        .launch
-        .grid
+    let iterations = serialized_iterations(&generated, fold.numel)?;
+    // A loop over every output element reads every element of each operand, broadcast or not.
+    let accesses = spec
+        .leaves
         .iter()
-        .map(|&n| u64::from(n))
-        .product::<u64>();
-    if iterations != fold.numel as u64 {
-        return Err(KernelGenError::ExceedsBound {
-            generator: GENERATOR,
-            what: "output element count against the launch's u32 thread extent".into(),
-            value: fold.numel,
-            bound: u32::MAX as usize,
-        });
-    }
-    let accesses = std::iter::repeat_n(read_f32(iterations), step.inputs.len())
+        .map(|operand| read_f32(product(&operand.shape)))
         .chain([SerializedAccess {
             writes: true,
             ..read_f32(iterations)
@@ -182,6 +187,79 @@ pub(super) fn serialized_pointwise(spec: &PointwiseSpec) -> Result<Scheduled, Ke
         generated,
         contract,
         accesses,
+    })
+}
+
+/// The iterations of the loop that serializes `generated`'s launch, one for each of `numel` output elements.
+fn serialized_iterations(generated: &Generated, numel: usize) -> Result<u64, KernelGenError> {
+    let iterations = generated
+        .launch
+        .grid
+        .iter()
+        .map(|&n| u64::from(n))
+        .product::<u64>();
+    if iterations != numel as u64 {
+        return Err(KernelGenError::ExceedsBound {
+            generator: "serialized_schedule",
+            what: "output element count against the launch's u32 thread extent".into(),
+            value: numel,
+            bound: u32::MAX as usize,
+        });
+    }
+    Ok(iterations)
+}
+
+/// The magnitude up to which F32 holds every integer.
+const F32_EXACT_INTEGERS: f32 = 16_777_216.0;
+
+/// A cast of a BF16 or I32 buffer to F32, one element per loop iteration.
+fn serialized_cast(spec: &CastSpec) -> Result<Scheduled, KernelGenError> {
+    const GENERATOR: &str = "serialized_schedule";
+    let (body, source, contract) = match spec {
+        // Every BF16 value is an F32 value.
+        CastSpec::Bf16ToF32 { .. } => (
+            cast_bf16_to_f32(ENTRY),
+            ElementKind::Bf16,
+            NumericalContract {
+                id: "bf16-widen-v1",
+                bound: ErrorBound::Exact,
+                domain: (f32::MIN, f32::MAX),
+            },
+        ),
+        // Promised over the integers F32 holds, the range a compile proves of every `I32 -> F32` cast.
+        CastSpec::I32ToF32 { .. } => (
+            cast_i32_to_f32(ENTRY),
+            ElementKind::I32,
+            NumericalContract {
+                id: "i32-to-f32-exact-v1",
+                bound: ErrorBound::Exact,
+                domain: (-F32_EXACT_INTEGERS, F32_EXACT_INTEGERS),
+            },
+        ),
+        _ => {
+            return Err(unsupported(
+                GENERATOR,
+                "only a cast of BF16 or I32 to F32 has an AIE schedule",
+            ));
+        }
+    };
+    let numel = spec.threads();
+    let generated = with(body, KernelLaunch::flat(numel))?;
+    let iterations = serialized_iterations(&generated, numel)?;
+    Ok(Scheduled {
+        generated,
+        contract,
+        accesses: vec![
+            SerializedAccess {
+                element: source,
+                writes: false,
+                accessed: iterations,
+            },
+            SerializedAccess {
+                writes: true,
+                ..read_f32(iterations)
+            },
+        ],
     })
 }
 

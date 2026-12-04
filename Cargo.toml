@@ -10,6 +10,7 @@ members = [
     "crates/poot-text",
     "crates/poot-executor",
     "crates/poot-executor-parity",
+    "crates/poot-performance-bank",
     "crates/poot-models",
     "crates/poot-model-rows",
     "crates/poot-eval",
@@ -167,6 +168,7 @@ poot-kernelgen = { path = "crates/poot-kernelgen" }
 poot-l0-runtime = { path = "crates/poot-l0-runtime" }
 poot-llm = { path = "crates/poot-llm" }
 poot-load = { path = "crates/poot-load" }
+poot-performance-bank = { path = "crates/poot-performance-bank" }
 poot-ptx-device = { path = "crates/poot-ptx-device" }
 poot-test-util = { path = "crates/poot-test-util" }
 

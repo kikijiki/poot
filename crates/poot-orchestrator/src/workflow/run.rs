@@ -271,10 +271,58 @@ pub(crate) fn finalize_on_signal<P: PodApi + ?Sized>(
 /// Why a run that ended without finishing is shown greyed on the dashboard.
 pub(crate) const ABANDONED_REASON: &str = "owner exited without finalizing";
 
+/// How [`close_left_run`] ended.
+enum LeftRun {
+    /// The run is closed.
+    Closed,
+    /// Another process took, finished or changed the run since the caller read it: nothing was touched.
+    Changed,
+    /// Its pod was not ended: the run is as it was.
+    Kept(anyhow::Error),
+}
+
+/// Close `run`, a sweep the caller read as unfinished and recorded as `recorded`'s, as `status`, once `end_pod` has
+/// ended the pod it records, if it records one. RunPod may have been asked about the pod since that read, so the run
+/// is first taken for `owner` by a compare-and-swap on what was read ([`Db::swap_run_owner`]): a process that has
+/// claimed the run or its pod since keeps both. From the take on the run is this live process's, so nothing claims it
+/// or its pod while `end_pod` is at RunPod. When `end_pod` fails the run is handed back, to be taken again.
+fn close_left_run(
+    db: &Db,
+    run: &Run,
+    recorded: &ExecOwner,
+    owner: &ExecOwner,
+    status: &str,
+    end_pod: impl FnOnce(&str) -> Result<()>,
+) -> Result<LeftRun> {
+    let pod = run.pod_id.as_deref();
+    if !db.swap_run_owner(&run.id, pod, recorded, owner)? {
+        log(format!(
+            "run {} changed meanwhile; leaving it and its pod alone",
+            run.id
+        ));
+        return Ok(LeftRun::Changed);
+    }
+    if let Some(pid) = pod
+        && let Err(e) = end_pod(pid)
+    {
+        // A failed hand-back must not hide that the pod was not ended and may still bill.
+        if let Err(back) = db.swap_run_owner(&run.id, pod, owner, recorded) {
+            return Err(e.context(format!(
+                "run {} could not be handed back ({back:#}), and its pod was not ended",
+                run.id
+            )));
+        }
+        return Ok(LeftRun::Kept(e));
+    }
+    db.set_status(&run.id, status)?;
+    Ok(LeftRun::Closed)
+}
+
 /// Abandon the unfinished sweeps nobody drives any more: owner provably dead, and nothing to resume onto
 /// (no pod, or RunPod says it is gone) or older than the resume window (its pod, if alive, is terminated).
 /// A run with a live, unknown or unrecorded owner is never touched, nor a dead-owner run whose pod is alive
-/// inside the window (a matching `run` reattaches to it), nor a run whose pod RunPod cannot be asked about.
+/// inside the window (a matching `run` reattaches to it), nor a run whose pod RunPod cannot be asked about, nor one
+/// another process takes while this pass reads ([`close_left_run`]).
 pub(crate) fn abandon_zombies<P: PodApi + ?Sized>(
     db: &Db,
     pods: Option<&P>,
@@ -282,41 +330,52 @@ pub(crate) fn abandon_zombies<P: PodApi + ?Sized>(
     window_s: u64,
     liveness: impl Fn(&ExecOwner) -> OwnerLiveness,
 ) -> Result<usize> {
+    let owner = ExecOwner::current().context("claim run owner identity")?;
     let mut abandoned = 0;
-    for (run, owner) in db.unfinished_sweeps()? {
-        if !owner
-            .as_ref()
-            .is_some_and(|o| liveness(o) == OwnerLiveness::Dead)
-        {
+    for (run, recorded) in db.unfinished_sweeps()? {
+        let Some(gone) = recorded.filter(|o| liveness(o) == OwnerLiveness::Dead) else {
             continue;
-        }
+        };
         let too_old = run
             .id
             .strip_prefix("run-")
             .and_then(|rest| rest.split('-').next())
             .and_then(|secs| secs.parse::<u64>().ok())
             .is_some_and(|started| now_epoch_s.saturating_sub(started) > window_s);
+        // What to delete the run's pod through, when it is alive and past the window.
+        let mut delete_through = None;
         if let Some(pid) = &run.pod_id {
             let Some(pods) = pods else { continue };
             match pod_state(pods, pid, true) {
                 PodState::Unknown => continue,
-                PodState::Gone => {
-                    let _ = db.set_pod_status(pid, "terminated");
-                }
+                PodState::Gone => {}
                 PodState::Ready(..) | PodState::Booting => {
                     if !too_old {
                         continue;
                     }
-                    if let Err(e) = terminate_recorded_pod(db, pods, pid) {
-                        log(format!("  {e:#}"));
-                        continue;
-                    }
+                    delete_through = Some(pods);
                 }
             }
         }
-        db.set_status(&run.id, "abandoned")?;
-        log(format!("run {} abandoned: {ABANDONED_REASON}", run.id));
-        abandoned += 1;
+        let closed = close_left_run(
+            db,
+            &run,
+            &gone,
+            &owner,
+            "abandoned",
+            |pid| match delete_through {
+                Some(pods) => terminate_recorded_pod(db, pods, pid),
+                None => db.set_pod_status(pid, "terminated"),
+            },
+        )?;
+        match closed {
+            LeftRun::Closed => {
+                log(format!("run {} abandoned: {ABANDONED_REASON}", run.id));
+                abandoned += 1;
+            }
+            LeftRun::Changed => {}
+            LeftRun::Kept(e) => log(format!("  {e:#}")),
+        }
     }
     Ok(abandoned)
 }
@@ -397,16 +456,6 @@ pub(super) fn finish_run<P: PodApi + ?Sized>(
     db.set_status(run_id, status)
 }
 
-/// Delete the pod of a run whose pod is gone or unreachable, then abort the run. If the API refuses the
-/// delete the run stays active with its pod recorded, so the next `run` retries.
-pub(super) fn abort_stale_run<P: PodApi + ?Sized>(db: &Db, pods: &P, run: &Run) -> Result<()> {
-    if let Some(pid) = &run.pod_id {
-        terminate_recorded_pod(db, pods, pid)?;
-        log(format!("  terminated stale pod {pid}"));
-    }
-    db.set_status(&run.id, "aborted")
-}
-
 /// How long after a failed run's start a new run of the same request continues its result set.
 pub(super) const RESUME_WINDOW_S: u64 = 24 * 3600;
 
@@ -459,8 +508,9 @@ pub(super) fn requested_run(a: &RunArgs, models: &[Model], sha: &str, id: String
 
 /// Resolve which run this `run` operates on, a resumed one or a new one, with the ssh endpoint of the pod it
 /// already has, if it has one. Every pod another process left is taken through [`Db::claim_pod`], so it is held for
-/// this run's own time. `--reuse-pod` binds a resumed run as much as a new one: this returns that pod or fails,
-/// and never a run left to provision. A new run this fails to resolve is closed, so no later `run` resumes it.
+/// this run's own time, and a dead sweep this does not resume is closed only once taken ([`close_left_run`]).
+/// `--reuse-pod` binds a resumed run as much as a new one: this returns that pod or fails, and never a run left to
+/// provision. A new run this fails to resolve is closed, so no later `run` resumes it.
 pub(super) fn resolve_run<P: PodCreate + ?Sized>(
     db: &Db,
     rp: &P,
@@ -525,7 +575,7 @@ pub(super) fn resolve_run<P: PodCreate + ?Sized>(
                     "resuming run {} (no live pod yet; will provision)",
                     candidate.id
                 ));
-                if !db.take_podless_run(&candidate.id, &gone, &owner)? {
+                if !db.swap_run_owner(&candidate.id, None, &gone, &owner)? {
                     return Err(Unrecoverable(format!(
                         "resuming run {}: {}; nothing is rented, run the same command again",
                         candidate.id,
@@ -540,7 +590,7 @@ pub(super) fn resolve_run<P: PodCreate + ?Sized>(
                     "run {}'s pod is gone per RunPod; aborting it",
                     candidate.id
                 ));
-                abort_stale_run(db, rp, &candidate)?;
+                takeover.abort_stale_run(&candidate, &gone)?;
             }
             Resume::AwaitBoot => {
                 let pid = candidate.pod_id.as_deref().unwrap_or_default();
@@ -561,7 +611,7 @@ pub(super) fn resolve_run<P: PodCreate + ?Sized>(
                     Ok(endpoint) => return Ok((candidate, Some(endpoint))),
                     Err(e) => {
                         log(format!("  {e}; aborting run {}", candidate.id));
-                        abort_stale_run(db, rp, &candidate)?;
+                        takeover.abort_stale_run(&candidate, &owner)?;
                     }
                 }
             }
@@ -689,9 +739,26 @@ impl<P: PodCreate + ?Sized> Takeover<'_, P> {
         }
     }
 
+    /// Delete the pod of a sweep whose pod is gone, unreachable or past its limit, then abort the run, provided it
+    /// is still `recorded`'s with that pod, as this process read it ([`close_left_run`]): a run that changed is left
+    /// alone with its pod. If the API refuses the delete the run stays active with its pod recorded, so the next
+    /// `run` retries.
+    fn abort_stale_run(&self, run: &Run, recorded: &ExecOwner) -> Result<()> {
+        let closed = close_left_run(self.db, run, recorded, self.owner, "aborted", |pid| {
+            terminate_recorded_pod(self.db, self.rp, pid)?;
+            log(format!("  terminated stale pod {pid}"));
+            Ok(())
+        })?;
+        match closed {
+            LeftRun::Closed | LeftRun::Changed => Ok(()),
+            LeftRun::Kept(e) => Err(e),
+        }
+    }
+
     /// Take a dead sweep and its pod over for this process, through the claim that holds the pod for this run's
-    /// time. False when the pod is past its limit: it is deleted, as any tick would delete it, and the run aborted.
-    /// Every other refusal is the error, and leaves the run, its owner and its pod as they were.
+    /// time. False when the pod is past its limit: it is deleted, as any tick would delete it, and the run aborted,
+    /// unless another process took the run meanwhile. Every other refusal is the error, and leaves the run, its owner
+    /// and its pod as they were.
     fn resume_on_its_pod(
         &self,
         run: &Run,
@@ -720,7 +787,7 @@ impl<P: PodCreate + ?Sized> Takeover<'_, P> {
                     "run {}'s pod {pod_id} is past the time it may live to: deleting it and aborting the run",
                     run.id
                 ));
-                abort_stale_run(self.db, self.rp, run)?;
+                self.abort_stale_run(run, gone)?;
                 Ok(false)
             }
             Err(refused) => {

@@ -93,7 +93,9 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
     ) -> Result<(), Capability>;
 
     /// Intel: the graph transform that makes the narrowing of F32 values to the device's arithmetic width
-    /// explicit, run first so every later pass and the planner see the graph the device runs.
+    /// explicit, run before the pipeline's rewrites so they and the planner see the graph the device runs. The
+    /// graph it is handed has every range folded into a constant and equal constants and equations merged, so
+    /// what reads a value decides how it is narrowed.
     ///
     /// # Errors
     ///

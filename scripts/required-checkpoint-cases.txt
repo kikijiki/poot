@@ -64,6 +64,7 @@ checkpoint-large	poot-models	architectures::qwen38_27b::tests::the_real_gguf_fir
 checkpoint-large	poot-models	architectures::qwen38_27b::tests::the_real_gguf_gdn_layer_matches_the_llama_cpp_activation
 checkpoint-large	poot-models	architectures::qwen38_27b::tests::the_real_gguf_rows_dequantize_to_the_llama_cpp_reference
 npu-toolchain	poot-kernelgen::llc	aie_kernels_lower_to_aie2p_via_peano
+npu-toolchain	poot-npu::npu_artifact	a_real_driver_refuses_an_llc_that_is_not_its_peanos
 npu-toolchain	poot-npu::npu_artifact	a_real_peano_and_iron_toolchain_links_a_loadable_artifact
 real-dims-long	poot-eval	tests::selected_attention::the_definition_attends_over_the_selected_keys_at_32k_and_128k_real_dims
 real-dims-long	poot-models	architectures::qwen38::qsa::tests::the_32k_selection_matches_a_full_repool_real_dims

@@ -5,8 +5,8 @@
 //! failures. They are not machine code and not hardware. The one test that claims a Peano/IRON positive
 //! compile, `a_real_peano_and_iron_toolchain_links_a_loadable_artifact`, is `#[ignore]`d and runs the pinned
 //! Peano `llc` and the real `aie-link/poot-aie-link.py` driver under `nix develop .#npu` (POOT-1118); it is
-//! compile-only, no hardware executes. The "fake loader" is a host-side stand-in for the XDNA runtime's
-//! pre-XRT checks.
+//! compile-only, no hardware executes. So is `a_real_driver_refuses_an_llc_that_is_not_its_peanos`; both run in
+//! `just test-npu-toolchain`. The "fake loader" is a host-side stand-in for the XDNA runtime's pre-XRT checks.
 
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
@@ -16,10 +16,10 @@ use poot_codegen::{CodegenTarget, KernelCache, Toolchain};
 use poot_codegen::{KernelCode, check_element_schema};
 use poot_npu::AieLinkRecipe;
 use poot_npu::aie_kernel_handle;
-use poot_npu::test_support::{scripted_iron_version, single_tile_recipe};
+use poot_npu::test_support::{aie_pin, scripted_iron_version, single_tile_recipe};
 use poot_npu::{
-    AieCompileError, AieIdentity, AieStage, AieTileProgram, AieToolIdentity, AieTools, compile_aie,
-    decode_bundle, encode_bundle,
+    AieCompileError, AieIdentity, AiePinnedTool, AieStage, AieTileProgram, AieToolIdentity,
+    AieTools, compile_aie, decode_bundle, encode_bundle,
 };
 use poot_npu_artifacts::AieAbiMismatch;
 use poot_npu_artifacts::{
@@ -83,14 +83,15 @@ enum Iron {
     WritesGarbage,
 }
 
-fn iron(dir: &Path, platforms: &str, mode: Iron) -> String {
+/// An IRON stand-in beside the Peano stand-in at `llc`, whose content its version line states.
+fn iron(dir: &Path, llc: &str, platforms: &str, mode: Iron) -> String {
     let link = match mode {
         Iron::Links => r#"printf 'xclbin2\0payload' > "$x"; printf 'IIII' > "$i""#,
         Iron::FailsAfterFirstOutput => r#"printf 'xclbin2\0payload' > "$x"; echo boom >&2; exit 3"#,
         Iron::WritesNoInstructions => r#"printf 'xclbin2\0payload' > "$x""#,
         Iron::WritesGarbage => r#"printf 'not an xclbin' > "$x"; printf 'IIII' > "$i""#,
     };
-    let version = scripted_iron_version("fake-iron 7");
+    let version = scripted_iron_version(llc, "fake-iron 7");
     script(
         dir,
         "iron-link",
@@ -108,6 +109,14 @@ fn toolchain(peano: Option<String>, iron: Option<String>) -> Toolchain {
         "POOT_AIE_IRON" => iron.clone(),
         _ => None,
     })
+}
+
+/// A toolchain of the two stand-ins under `dir`: a Peano listing `aie2p`, and an IRON of `mode` listing
+/// `platforms`.
+fn stand_ins(dir: &Path, platforms: &str, mode: Iron) -> Toolchain {
+    let llc = peano(dir, "aie2p");
+    let link = iron(dir, &llc, platforms, mode);
+    toolchain(Some(llc), Some(link))
 }
 
 /// The sequential schedule of the ordinary elementwise-binary request over `dims` (the request the GPU
@@ -217,10 +226,7 @@ fn bound<'a>(dims: &'a [u64], writable: bool) -> AieBound<'a> {
 
 fn linked(dir: &Path, n: u64, dims: &[u64]) -> (poot_kernel_ir::Body, AieLinkedArtifact) {
     let (body, abi) = generated(n, dims);
-    let tc = toolchain(
-        Some(peano(dir, "aie2p")),
-        Some(iron(dir, "npu2", Iron::Links)),
-    );
+    let tc = stand_ins(dir, "npu2", Iron::Links);
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let compiled = compile_aie(
         &[(&body).into()],
@@ -432,10 +438,7 @@ fn a_body_and_recipe_that_disagree_are_refused_before_any_tool_runs() {
     let read = |i, storage| AieBinding::new(i, storage, ArgAccess::Read, &[4], 4).unwrap();
     let write = |i, storage| AieBinding::new(i, storage, ArgAccess::Write, &[4], 4).unwrap();
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
-    let tc = toolchain(
-        Some(peano(&dir, "aie2p")),
-        Some(iron(&dir, "npu2", Iron::Links)),
-    );
+    let tc = stand_ins(&dir, "npu2", Iron::Links);
     let refusal = |bindings| {
         let abi = AieShapeAbi::new(bindings).unwrap();
         match compile_aie(
@@ -1134,7 +1137,7 @@ fn an_unavailable_toolchain_is_a_typed_stage_cause_and_publishes_nothing() {
     let dir = scratch("toolchain");
     let (body, abi) = generated(6, &[2, 3]);
     let good_peano = peano(&dir, "aie2p");
-    let good_iron = iron(&dir, "npu2", Iron::Links);
+    let good_iron = iron(&dir, &good_peano, "npu2", Iron::Links);
     let run = |tc: Toolchain, name: &str| {
         let cache = KernelCache::at(dir.join(format!("cache-{name}")), CodegenTarget::AieCore);
         let result = compile_aie(
@@ -1191,7 +1194,7 @@ fn an_unavailable_toolchain_is_a_typed_stage_cause_and_publishes_nothing() {
         run(
             toolchain(
                 Some(good_peano.clone()),
-                Some(iron(&dir, "npu1", Iron::Links))
+                Some(iron(&dir, &good_peano, "npu1", Iron::Links))
             ),
             "no-platform"
         ),
@@ -1202,23 +1205,56 @@ fn an_unavailable_toolchain_is_a_typed_stage_cause_and_publishes_nothing() {
     ));
 }
 
+/// What a stand-in link driver runs: the release its mlir-aie distribution reports, the revision its Peano's
+/// clang states and the file whose bytes its Peano's `llc` holds.
+struct Under<'a> {
+    mlir_aie: &'a str,
+    revision: &'a str,
+    llc: &'a str,
+}
+
+impl<'a> Under<'a> {
+    /// The pinned mlir-aie and Peano, with the bytes of `llc`.
+    fn pinned(llc: &'a str) -> Self {
+        Self {
+            mlir_aie: aie_pin("mlir-aie"),
+            revision: aie_pin("peano"),
+            llc,
+        }
+    }
+}
+
 /// A stand-in for the devshell's `poot-aie-link` wrapper over the driver script `driver`: `--version` and
-/// `--platforms` are the script's own, run over a stand-in mlir-aie distribution and Peano clang (all of the
+/// `--platforms` are the script's own, run over a stand-in mlir-aie distribution and Peano (`under`: all of the
 /// toolchain they read). A link appends a line to `ran` and writes the two outputs.
-fn wrapped_driver(dir: &Path, driver: &Path, ran: &Path) -> String {
-    let site = dir.join("site");
-    let dist = site.join("mlir_aie-0.0.0.dist-info");
+fn wrapped_driver(dir: &Path, driver: &Path, ran: &Path, under: Under<'_>) -> String {
+    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tools = dir.join(format!("under-{nonce}"));
+    let site = tools.join("site");
+    let dist = site.join(format!("mlir_aie-{}.dist-info", under.mlir_aie));
     std::fs::create_dir_all(&dist).unwrap();
     std::fs::write(
         dist.join("METADATA"),
-        "Metadata-Version: 2.1\nName: mlir-aie\nVersion: 0.0.0\n",
+        format!(
+            "Metadata-Version: 2.1\nName: mlir-aie\nVersion: {}\n",
+            under.mlir_aie
+        ),
     )
     .unwrap();
-    let peano_dir = dir.join("peano-dir");
+    let peano_dir = tools.join("peano");
     std::fs::create_dir_all(peano_dir.join("bin")).unwrap();
     let clang = peano_dir.join("bin/clang");
-    std::fs::write(&clang, "#!/bin/sh\necho 'stand-in clang'\n").unwrap();
+    std::fs::write(
+        &clang,
+        format!(
+            "#!/bin/sh\necho 'clang version 21.0.0 (https://github.com/Xilinx/llvm-aie {})'\n",
+            under.revision
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::copy(under.llc, peano_dir.join("bin/llc")).unwrap();
     script(
         dir,
         "poot-aie-link",
@@ -1254,16 +1290,7 @@ fn a_link_driver_of_another_revision_is_refused_before_anything_is_built_or_serv
     // Every core compile and every link appends a line here.
     let ran = dir.join("ran");
     let runs = || std::fs::read_to_string(&ran).unwrap_or_default();
-    let logged_peano = script(
-        &dir,
-        "logged-peano",
-        &format!(
-            r#"case "$1" in --version) ;; *) echo compile >> '{}';; esac
-exec '{}' "$@""#,
-            ran.display(),
-            peano(&dir, "aie2p")
-        ),
-    );
+    let logged_peano = logged_peano(&dir, &ran);
     let compile = |iron: String, cache: &str| {
         let cache = KernelCache::at(dir.join(cache), CodegenTarget::AieCore);
         let compiled = compile_aie(
@@ -1286,7 +1313,10 @@ exec '{}' "$@""#,
     let (built_for, other_revision) = (revision(&own_source), revision(&other_source));
     assert_ne!(built_for, other_revision);
 
-    let (linked, _) = compile(wrapped_driver(&dir, &own, &ran), "cache-own");
+    let (linked, _) = compile(
+        wrapped_driver(&dir, &own, &ran, Under::pinned(&logged_peano)),
+        "cache-own",
+    );
     let linked = linked.expect("this checkout's own driver links");
     assert!(linked.built, "an empty cache builds");
     assert_eq!(runs(), "compile\nlink\n");
@@ -1347,7 +1377,7 @@ exit 1"#,
     for (name, driver, stated) in [
         (
             "other-checkout",
-            wrapped_driver(&dir, &other, &ran),
+            wrapped_driver(&dir, &other, &ran, Under::pinned(&logged_peano)),
             other_revision.as_str(),
         ),
         ("numbered", numbered, "4"),
@@ -1389,6 +1419,147 @@ exit 1"#,
     }
 }
 
+/// The stand-in Peano under `dir` that appends `compile` to `ran` for every call but `--version`.
+fn logged_peano(dir: &Path, ran: &Path) -> String {
+    let llc = peano(dir, "aie2p");
+    script(
+        dir,
+        "logged-peano",
+        &format!(
+            r#"case "$1" in --version) ;; *) echo compile >> '{}';; esac
+exec '{llc}' "$@""#,
+            ran.display()
+        ),
+    )
+}
+
+/// A compile that [`under_other_tools`] saw refused.
+struct Refused {
+    error: AieCompileError,
+    /// What `$POOT_AIE_IRON` named.
+    driver: String,
+    /// What `$POOT_AIE_LLC` named.
+    llc: String,
+}
+
+/// Compile with the logged stand-in Peano at `$POOT_AIE_LLC` and, at `$POOT_AIE_IRON`, this checkout's own link
+/// driver run over mlir-aie `mlir_aie` and a Peano of `revision` whose `llc` holds `$POOT_AIE_LLC`'s bytes then
+/// `appended`. The compile is refused with nothing compiled, linked or published.
+fn under_other_tools(name: &str, mlir_aie: &str, revision: &str, appended: &[u8]) -> Refused {
+    let dir = scratch(name);
+    let (body, abi) = generated(6, &[2, 3]);
+    let ran = dir.join("ran");
+    let llc = logged_peano(&dir, &ran);
+    let theirs = dir.join("the-drivers-llc");
+    let mut bytes = std::fs::read(&llc).unwrap();
+    bytes.extend_from_slice(appended);
+    std::fs::write(&theirs, bytes).unwrap();
+    let own = poot_test_util::manifest_dir().join("aie-link/poot-aie-link.py");
+    let under = Under {
+        mlir_aie,
+        revision,
+        llc: theirs.to_str().unwrap(),
+    };
+    let driver = wrapped_driver(&dir, &own, &ran, under);
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
+    let error = compile_aie(
+        &[(&body).into()],
+        &single_tile_recipe(AieTargetId::Xdna2, &abi),
+        &toolchain(Some(llc.clone()), Some(driver.clone())),
+        &cache,
+        LIMIT,
+    )
+    .map(|compiled| compiled.built)
+    .expect_err(name);
+    assert_eq!(
+        std::fs::read_to_string(&ran).unwrap_or_default(),
+        "",
+        "{name}: nothing was compiled or linked"
+    );
+    assert_nothing_published(&cache);
+    Refused { error, driver, llc }
+}
+
+/// The refusal of a driver that runs `tool` as `stated`.
+fn assert_unpinned(refused: &Refused, tool: AiePinnedTool, key: &str, stated: &str) {
+    let AieCompileError::UnpinnedTool {
+        driver,
+        tool: named,
+        pinned,
+        stated: said,
+    } = &refused.error
+    else {
+        panic!(
+            "expected the pinned-tool refusal of {tool}, got {:?}",
+            refused.error
+        );
+    };
+    assert_eq!(
+        (driver, *named, *pinned, said.as_str()),
+        (&refused.driver, tool, aie_pin(key), stated)
+    );
+    let message = refused.error.to_string();
+    assert!(
+        message.contains(&format!("{tool} {stated}")) && message.contains(aie_pin(key)),
+        "the message names the tool, what the driver runs and the pin: {message}"
+    );
+}
+
+/// POOT-1700: a link driver that is this checkout's own but runs another mlir-aie release than the pinned one is
+/// refused by name before anything is compiled.
+///
+/// Mutation (observed red): drop `AiePinnedTool::MlirAie` from `pin::check_tools`: the compile links.
+#[test]
+fn another_mlir_aie_release_is_refused_before_anything_is_compiled() {
+    let refused = under_other_tools("other-mlir-aie", "0.0.1", aie_pin("peano"), b"");
+    assert_unpinned(&refused, AiePinnedTool::MlirAie, "mlir-aie", "0.0.1");
+}
+
+/// POOT-1700: the same for another Peano revision.
+///
+/// Mutation (observed red): drop `AiePinnedTool::Peano` from `pin::check_tools`: the compile links.
+#[test]
+fn another_peano_revision_is_refused_before_anything_is_compiled() {
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let refused = under_other_tools("other-peano", aie_pin("mlir-aie"), other, b"");
+    assert_unpinned(&refused, AiePinnedTool::Peano, "peano", other);
+}
+
+/// POOT-1700: a `$POOT_AIE_LLC` that is not byte for byte the `llc` of the driver's Peano is refused by name
+/// before anything is compiled, though the driver runs the pinned versions.
+///
+/// Mutation (observed red): drop the `llc` comparison of `pin::check_tools`: the compile links.
+#[test]
+fn an_llc_that_is_not_the_drivers_peanos_is_refused_before_anything_is_compiled() {
+    let refused = under_other_tools(
+        "other-llc",
+        aie_pin("mlir-aie"),
+        aie_pin("peano"),
+        b"# another llc\n",
+    );
+    let AieCompileError::UnpinnedLlc {
+        llc,
+        content,
+        driver,
+        stated,
+    } = &refused.error
+    else {
+        panic!("expected the llc refusal, got {:?}", refused.error);
+    };
+    let hash = |bytes: &[u8]| format!("{:016x}", poot_runtime_common::fnv1a_bytes(bytes));
+    let mine = std::fs::read(&refused.llc).unwrap();
+    let theirs = [mine.as_slice(), b"# another llc\n"].concat();
+    assert_eq!(
+        (llc, content, driver, stated),
+        (&refused.llc, &hash(&mine), &refused.driver, &hash(&theirs))
+    );
+    let message = refused.error.to_string();
+    assert!(
+        message.contains("$POOT_AIE_LLC") && message.contains(&refused.llc),
+        "the message names the llc: {message}"
+    );
+}
+
 /// A link that fails after its first output (or writes garbage, or no second output) leaves no cache entry,
 /// no scratch and no handle: the bundle is validated whole before one atomic publish.
 #[test]
@@ -1401,7 +1572,7 @@ fn a_failed_link_leaves_no_half_published_bundle() {
         ("no-insts", Iron::WritesNoInstructions),
         ("garbage", Iron::WritesGarbage),
     ] {
-        let tc = toolchain(Some(peano.clone()), Some(iron(&dir, "npu2", mode)));
+        let tc = toolchain(Some(peano.clone()), Some(iron(&dir, &peano, "npu2", mode)));
         let cache = KernelCache::at(dir.join(format!("cache-{name}")), CodegenTarget::AieCore);
         let error = compile_aie(
             &[(&body).into()],
@@ -1444,10 +1615,7 @@ fn a_failed_link_leaves_no_half_published_bundle() {
 #[test]
 fn a_linked_artifact_is_published_once_and_served_by_identity() {
     let dir = scratch("publish");
-    let tc = toolchain(
-        Some(peano(&dir, "aie2p")),
-        Some(iron(&dir, "npu2", Iron::Links)),
-    );
+    let tc = stand_ins(&dir, "npu2", Iron::Links);
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let first = compile_aie(
@@ -1496,11 +1664,7 @@ fn a_linked_artifact_is_published_once_and_served_by_identity() {
 #[ignore = "needs a real Peano llc (POOT_AIE_LLC) and the IRON link driver (POOT_AIE_IRON); unverified without them"]
 fn a_real_peano_and_iron_toolchain_links_a_loadable_artifact() {
     let tc = Toolchain::from_env();
-    let dir = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap()
-        .join(".cache/poot-codegen-test/aie-npu-artifact");
-    let cache = KernelCache::at(dir, CodegenTarget::AieCore);
+    let cache = KernelCache::at(scratch("real").join("cache"), CodegenTarget::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let compiled = compile_aie(
         &[(&body).into()],
@@ -1512,6 +1676,41 @@ fn a_real_peano_and_iron_toolchain_links_a_loadable_artifact() {
     .unwrap_or_else(|e| panic!("real AIE compile failed: {e}"));
     let handle = aie_kernel_handle(compiled.artifact);
     assert_eq!(handle.args().len(), 3);
+}
+
+/// POOT-1700, against the real tools: the pinned link driver beside an `llc` that is not its Peano's, here a
+/// copy of that very `llc` with one byte appended, which still runs and lists `aie2p`. The refusal names it.
+/// Run as the row above.
+///
+/// Mutation (observed red): drop the `llc` comparison of `pin::check_tools`: the copy compiles and links.
+#[test]
+#[ignore = "needs a real Peano llc (POOT_AIE_LLC) and the IRON link driver (POOT_AIE_IRON); unverified without them"]
+fn a_real_driver_refuses_an_llc_that_is_not_its_peanos() {
+    let real = Toolchain::from_env();
+    let iron = real.aie_iron().expect("POOT_AIE_IRON").to_owned();
+    let dir = scratch("real-llc");
+    let copy = dir.join("llc");
+    let mut bytes = std::fs::read(real.aie_llc().expect("POOT_AIE_LLC")).unwrap();
+    bytes.push(0);
+    std::fs::write(&copy, bytes).unwrap();
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copy = copy.to_str().unwrap().to_owned();
+    let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
+    let (body, abi) = generated(6, &[2, 3]);
+    let error = compile_aie(
+        &[(&body).into()],
+        &single_tile_recipe(AieTargetId::Xdna2, &abi),
+        &toolchain(Some(copy.clone()), Some(iron)),
+        &cache,
+        LIMIT,
+    )
+    .map(|compiled| compiled.built)
+    .expect_err("a changed llc");
+    assert!(
+        matches!(&error, AieCompileError::UnpinnedLlc { llc, .. } if *llc == copy),
+        "got {error:?}"
+    );
+    assert_nothing_published(&cache);
 }
 
 /// A binding whose storage is not its element's own dense buffer cannot enter an ABI: the serialized form
@@ -1557,10 +1756,7 @@ fn a_non_canonical_logical_dtype_is_refused_not_silently_rewritten() {
 #[test]
 fn a_stale_cache_entry_for_another_shape_is_refused() {
     let dir = scratch("stale");
-    let tc = toolchain(
-        Some(peano(&dir, "aie2p")),
-        Some(iron(&dir, "npu2", Iron::Links)),
-    );
+    let tc = stand_ins(&dir, "npu2", Iron::Links);
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (body, abi) = generated(6, &[2, 3]);
     let first = compile_aie(
@@ -1611,10 +1807,7 @@ fn a_stale_cache_entry_for_another_shape_is_refused() {
 #[test]
 fn a_body_with_no_symbol_is_a_typed_core_object_error() {
     let dir = scratch("emptysym");
-    let tc = toolchain(
-        Some(peano(&dir, "aie2p")),
-        Some(iron(&dir, "npu2", Iron::Links)),
-    );
+    let tc = stand_ins(&dir, "npu2", Iron::Links);
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (mut body, abi) = generated(6, &[2, 3]);
     body.name.clear();
@@ -1643,10 +1836,7 @@ fn a_body_with_no_symbol_is_a_typed_core_object_error() {
 #[test]
 fn a_body_that_can_trap_is_refused_before_any_tool_runs_a_link() {
     let dir = scratch("trap");
-    let tc = toolchain(
-        Some(peano(&dir, "aie2p")),
-        Some(iron(&dir, "npu2", Iron::Links)),
-    );
+    let tc = stand_ins(&dir, "npu2", Iron::Links);
     let cache = KernelCache::at(dir.join("cache"), CodegenTarget::AieCore);
     let (mut body, abi) = generated(6, &[2, 3]);
     let last = body.blocks.last_mut().unwrap();

@@ -29,38 +29,16 @@ pub(crate) fn parse_once(cell: &'static OnceLock<Body>, json: &str, name: &str) 
     })
 }
 
-/// Where a manifest entry's committed `.kir.json` lives: `poot-graph-plan`'s own `assets/`, or another
-/// crate's asset directory (a path from the workspace's `crates/` directory, e.g.
-/// `"poot-rocm-device/assets"` or `"poot-wgpu-device/src/tests/assets"` - poot-wgpu-device's probe assets live under its
-/// own `src/tests/`, not a crate-root `assets/`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(any(test, feature = "test-support"))]
-pub enum AssetDest {
-    /// The asset lives in this crate's own `assets/` directory.
-    GraphPlan,
-    /// The asset lives in another crate's asset directory, a path from the workspace's `crates/` directory.
-    Crate(&'static str),
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl AssetDest {
-    /// The destination directory, relative to the workspace's `crates/` directory.
-    pub fn dir(self) -> &'static str {
-        match self {
-            AssetDest::GraphPlan => "poot-graph-plan/assets",
-            AssetDest::Crate(dir) => dir,
-        }
-    }
-}
-
-/// One manifest row: a committed asset, the kernel source it is regenerated from, the kernel's own
-/// entry-point name (its `body.name` once imported) and parameter count, and which crate ships it.
+/// One manifest row: a committed asset under this package's `assets/`, the kernel source it is regenerated from,
+/// and the kernel's own entry-point name (its `body.name` once imported) and parameter count.
 #[derive(Clone, Copy, Debug)]
 #[cfg(any(test, feature = "test-support"))]
 pub struct AssetEntry {
-    /// The asset's file stem (`<name>.kir.json`) and, for every entry but the coarsened tiled-GEMM
+    /// The asset's file stem (`assets/<name>.kir.json`) and, for every entry but the coarsened tiled-GEMM
     /// family, the kernel source's file stem too.
     pub name: &'static str,
+    /// The embedded text of the asset, which `manifest_tests` holds to the file `name` states.
+    pub json: &'static str,
     /// The kernel source's file stem under `pootc/kernels/<family>/` (differs from `name` only for the
     /// coarsened tiled-GEMM bodies).
     pub source: &'static str,
@@ -69,47 +47,16 @@ pub struct AssetEntry {
     pub entry: &'static str,
     /// The kernel's expected parameter count (buffers + metadata), checked against the parsed body.
     pub params: u32,
-    /// Which crate's asset directory holds the committed `.kir.json`.
-    pub dest: AssetDest,
     /// The row's parsed body, so a consumer walks the variants through the one manifest.
     pub body: fn() -> &'static Body,
 }
 
-/// `AssetDest::GraphPlan` or `AssetDest::Crate(dir)` from the same `GraphPlan`/`Crate(..)` token shape
-/// [`kernel_assets!`] matches, so there is exactly one place a manifest entry's destination is written.
-#[cfg(any(test, feature = "test-support"))]
-macro_rules! kernel_asset_dest {
-    (GraphPlan) => {
-        $crate::imported::AssetDest::GraphPlan
-    };
-    (Crate($dir:literal)) => {
-        $crate::imported::AssetDest::Crate($dir)
-    };
-}
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use kernel_asset_dest;
-
-/// The committed asset's `include_str!` path, built from the same `dest`/`name` tokens the manifest
-/// entry is built from (card 559): the embedded bytes and the path the staleness test checks
-/// against `AssetDest::dir()` can never disagree, because both come from this one macro. Relative to
-/// this file's directory (`src/imported/`), matching every family file's own position.
-macro_rules! kernel_asset_json {
-    (GraphPlan, $name:literal) => {
-        include_str!(concat!("../../assets/", $name, ".kir.json"))
-    };
-    (Crate($dir:literal), $name:literal) => {
-        include_str!(concat!("../../../", $dir, "/", $name, ".kir.json"))
-    };
-}
-pub(crate) use kernel_asset_json;
-
 /// Define one family's variants of the kernel enum `kind` ([`ImportedKernel`] or [`ProbeKernel`]), their
 /// [`AssetEntry`] table, and the family's `<kind>::body_<family>` arm (the entry/param-count, parse-once and
 /// pairwise-distinct body checks over every family's entries live in `manifest_tests`). `family` names the
-/// generated method (`body_packed`, `body_probe`, ...), dispatched from the kind's `body` below. `dest` is
-/// `GraphPlan` or `Crate("<dir>")` (bare tokens, not `AssetDest::..`): [`kernel_asset_dest`] and
-/// [`kernel_asset_json`] both build from it, so the entry's `dest` and its embedded JSON's path can
-/// never name two different files (review F7).
+/// generated method (`body_packed`, `body_probe`, ...), dispatched from the kind's `body` below. `json` is the
+/// `include_str!` of `assets/<name>.kir.json`, written in the family file: a path a macro builds cannot be
+/// scanned for leaving the package (POOT-1700), so `manifest_tests` holds it to `name` instead.
 macro_rules! kernel_assets {
     (
         kind = $kind:ident;
@@ -117,10 +64,10 @@ macro_rules! kernel_assets {
         $(
             $variant:ident {
                 name: $name:literal,
+                json: $json:expr,
                 source: $source:literal,
                 entry: $entry:literal,
-                params: $params:expr,
-                dest: $dest_kind:ident $(( $dir:literal ))? $(,)?
+                params: $params:expr $(,)?
             }
         ),+ $(,)?
     ) => {
@@ -129,10 +76,10 @@ macro_rules! kernel_assets {
             $(
                 $crate::imported::AssetEntry {
                     name: $name,
+                    json: $json,
                     source: $source,
                     entry: $entry,
                     params: $params,
-                    dest: $crate::imported::kernel_asset_dest!($dest_kind $(($dir))?),
                     body: || $crate::imported::$kind::$variant.body(),
                 }
             ),+
@@ -145,9 +92,7 @@ macro_rules! kernel_assets {
                         static BODY: ::std::sync::OnceLock<::poot_kernel_ir::Body> =
                             ::std::sync::OnceLock::new();
                         return ::std::option::Option::Some($crate::imported::parse_once(
-                            &BODY,
-                            $crate::imported::kernel_asset_json!($dest_kind $(($dir))?, $name),
-                            $name,
+                            &BODY, $json, $name,
                         ));
                     }
                 )+
@@ -254,8 +199,8 @@ impl ProbeKernel {
 }
 
 /// The one kernel-asset manifest: every committed `.kir.json` this workspace ships, grouped by family.
-/// `pootc/tests/import_run.rs::committed_assets_match_their_kernel_sources` iterates it to prove every
-/// destination `assets/` directory holds exactly these files, byte-identical to regenerating each entry
+/// `pootc/tests/import_run.rs::committed_assets_match_their_kernel_sources` iterates it to prove this
+/// package's `assets/` directory holds exactly these files, byte-identical to regenerating each entry
 /// from its `pootc/kernels/<family>/<source>.rs`.
 #[cfg(any(test, feature = "test-support"))]
 pub const MANIFEST: &[&[AssetEntry]] = &[
@@ -273,6 +218,24 @@ mod manifest_tests {
         MANIFEST
             .iter()
             .flat_map(|family| family.iter().map(|entry| (entry.body)()))
+    }
+
+    /// Every row embeds the asset its name states, the file the staleness test regenerates and compares.
+    /// Mutation (observed red): point one row's `json` at another asset.
+    #[test]
+    fn each_entry_embeds_the_asset_its_name_states() {
+        let assets = poot_test_util::manifest_dir().join("assets");
+        for entry in MANIFEST.iter().flat_map(|family| family.iter()) {
+            let path = assets.join(format!("{}.kir.json", entry.name));
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            assert!(
+                entry.json == committed,
+                "the row {} does not embed {}",
+                entry.name,
+                path.display()
+            );
+        }
     }
 
     /// Every manifest row's body is the entry point and arity the row declares, with blocks.

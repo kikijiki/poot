@@ -5,6 +5,7 @@ use crate::context::KernelArgs;
 use crate::driver::CudaDriver;
 use crate::graph::{CaptureRetention, ModuleConstruction, create_event_pair, instantiate_graph};
 use crate::owner::{PtxOwner, construct_owner};
+use crate::stream::CommandStream;
 use crate::upload::UploadRing;
 use cudarc::driver::{DriverError, result, sys};
 use poot_runtime_common::BufferRole;
@@ -13,6 +14,7 @@ use poot_target::BufferStorage;
 use poot_target::ElementKind;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
@@ -27,6 +29,12 @@ pub(crate) struct MockCleanup {
     fail_set_target: Mutex<Option<usize>>,
     /// The error `launch_graph` returns, when set.
     launch_error: Mutex<Option<sys::CUresult>>,
+    /// Whether `synchronize_stream` fails.
+    synchronize_fails: Mutex<bool>,
+    /// The nodes `graph_node_count` reports.
+    graph_nodes: Mutex<usize>,
+    /// The memory `malloc_host` handed out and `free_host` has not taken back.
+    host: Mutex<Vec<Vec<u8>>>,
 }
 
 impl MockCleanup {
@@ -138,6 +146,95 @@ impl CudaDriver for MockCleanup {
 
     fn synchronize_stream(&self, _stream: sys::CUstream) -> Result<(), DriverError> {
         self.record_context_dependent("operation:synchronize_stream");
+        if *self.synchronize_fails.lock().unwrap() {
+            return Err(DriverError(sys::CUresult::CUDA_ERROR_UNKNOWN));
+        }
+        Ok(())
+    }
+
+    fn begin_capture(&self, _stream: sys::CUstream) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:begin_capture");
+        Ok(())
+    }
+
+    fn end_capture(&self, _stream: sys::CUstream) -> Result<sys::CUgraph, DriverError> {
+        self.record_context_dependent("operation:end_capture");
+        Ok(fake_graph(23))
+    }
+
+    fn instantiate_graph(
+        &self,
+        _graph: sys::CUgraph,
+        exec: &mut sys::CUgraphExec,
+    ) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:instantiate_graph");
+        *exec = fake_graph_exec(29);
+        Ok(())
+    }
+
+    fn graph_node_count(&self, _graph: sys::CUgraph) -> Result<usize, DriverError> {
+        Ok(*self.graph_nodes.lock().unwrap())
+    }
+
+    fn malloc(&self, _bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {
+        self.record_context_dependent("operation:malloc");
+        Ok(0x2000)
+    }
+
+    unsafe fn memset_zero(
+        &self,
+        _ptr: sys::CUdeviceptr,
+        _bytes: usize,
+        _stream: sys::CUstream,
+    ) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:memset");
+        Ok(())
+    }
+
+    fn malloc_host(&self, bytes: usize) -> Result<*mut std::ffi::c_void, DriverError> {
+        let mut memory = vec![0u8; bytes];
+        let host = memory.as_mut_ptr().cast();
+        self.host.lock().unwrap().push(memory);
+        Ok(host)
+    }
+
+    unsafe fn free_host(&self, host: *mut std::ffi::c_void) {
+        self.host
+            .lock()
+            .unwrap()
+            .retain(|memory| !std::ptr::eq(memory.as_ptr(), host.cast::<u8>()));
+    }
+
+    unsafe fn copy_to_device(
+        &self,
+        _dst: sys::CUdeviceptr,
+        _src: &[u8],
+        _stream: sys::CUstream,
+    ) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:copy_to_device");
+        Ok(())
+    }
+
+    fn create_event(&self, _flags: sys::CUevent_flags) -> Result<sys::CUevent, DriverError> {
+        Ok(fake_event(37))
+    }
+
+    fn record_event(
+        &self,
+        _event: sys::CUevent,
+        _stream: sys::CUstream,
+    ) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:record_event");
+        Ok(())
+    }
+
+    fn wait_event(&self, _stream: sys::CUstream, _event: sys::CUevent) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:wait_event");
+        Ok(())
+    }
+
+    fn synchronize_event(&self, _event: sys::CUevent) -> Result<(), DriverError> {
+        self.record_context_dependent("operation:synchronize_event");
         Ok(())
     }
 }
@@ -176,7 +273,7 @@ pub(crate) fn mock_owner(mock: &Arc<MockCleanup>) -> Arc<PtxOwner> {
         driver,
         device: 7,
         ctx: fake_context(11),
-        stream: fake_stream(13),
+        stream: CommandStream::new(fake_stream(13)),
         modules: Mutex::new(Vec::new()),
         memory: poot_runtime_common::MemoryCounters::new(),
         counters: Default::default(),
@@ -510,7 +607,7 @@ fn surviving_graph_scopes_launch_and_sync_after_context_switch_or_clear() {
         Vec::new(),
         |exec| {
             *exec = fake_graph_exec(29);
-            Ok(())
+            Ok(1)
         },
     )
     .expect("mock graph");
@@ -721,7 +818,7 @@ fn children_delay_context_cleanup_and_preserve_dependency_order() {
         Vec::new(),
         |exec| {
             *exec = fake_graph_exec(29);
-            Ok(())
+            Ok(1)
         },
     )
     .expect("mock graph");
@@ -837,7 +934,7 @@ fn captured_graph_owns_dispatched_buffers_until_it_drops() {
         context.capture.finish(),
         |exec| {
             *exec = fake_graph_exec(29);
-            Ok(())
+            Ok(1)
         },
     )
     .expect("mock graph");
@@ -1064,7 +1161,7 @@ fn mock_owner_on(mock: &Arc<MockCleanup>, device: sys::CUdevice, context: usize)
         driver,
         device,
         ctx: fake_context(context),
-        stream: fake_stream(context + 2),
+        stream: CommandStream::new(fake_stream(context + 2)),
         modules: Mutex::new(Vec::new()),
         memory: poot_runtime_common::MemoryCounters::new(),
         counters: Default::default(),
@@ -1109,7 +1206,7 @@ fn native_counters_count_instantiations_launches_and_events() {
         context.capture.finish(),
         |exec| {
             *exec = fake_graph_exec(29);
-            Ok(())
+            Ok(1)
         },
     )
     .expect("mock graph");
@@ -1763,12 +1860,206 @@ fn write_host_bytes(
 }
 
 fn mock_graph(mock: &Arc<MockCleanup>) -> PtxGraphExec {
-    let owner = mock_owner(mock);
-    instantiate_graph(owner, fake_graph(23), Vec::new(), |exec| {
+    mock_graph_of(&mock_owner(mock), 1)
+}
+
+/// A graph of `owner` whose launch puts `commands` on the stream.
+fn mock_graph_of(owner: &Arc<PtxOwner>, commands: u64) -> PtxGraphExec {
+    instantiate_graph(Arc::clone(owner), fake_graph(23), Vec::new(), |exec| {
         *exec = fake_graph_exec(29);
-        Ok(())
+        Ok(commands)
     })
     .expect("mock graph")
+}
+
+/// The launches, event records and synchronizes the driver saw, in order.
+fn stream_operations(mock: &MockCleanup) -> Vec<&'static str> {
+    mock.snapshot()
+        .iter()
+        .filter_map(|event| match event.as_str() {
+            "operation:launch_graph" => Some("launch"),
+            "operation:record_event" => Some("record"),
+            "operation:synchronize_stream" => Some("synchronize"),
+            _ => None,
+        })
+        .collect()
+}
+
+/// POOT-1707: a context states that its launches have blocked nothing while no more than
+/// [`QUEUED_COMMAND_BOUND`] commands have been queued since the last synchronize, and states nothing past that
+/// until the next one. It never synchronizes the stream itself to stay below. Mutations: in
+/// `CommandStream::blocked_time`, compare with `u64::MAX` (a zero where the driver may have held a call), or
+/// with `<` in place of `<=` (the launch that reaches the bound exactly is unstated); have `PtxGraphExec::launch`
+/// synchronize the stream when it is past the bound (the driver sees a synchronize no caller asked for).
+#[test]
+fn a_context_states_no_blocked_time_past_the_queue_bound_until_a_synchronize() {
+    let mock = Arc::new(MockCleanup::default());
+    let context = mock_context(&mock);
+    let half = mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND / 2);
+    let one = mock_graph_of(&context.owner, 1);
+    half.launch().expect("launch");
+    half.launch().expect("launch");
+    assert_eq!(
+        context.blocked_time(),
+        Some(Duration::ZERO),
+        "the bound exactly"
+    );
+    one.launch().expect("launch");
+    assert_eq!(context.blocked_time(), None, "past the bound");
+    one.launch().expect("launch");
+    assert_eq!(context.blocked_time(), None, "and after it");
+    assert_eq!(
+        stream_operations(&mock),
+        ["launch", "launch", "launch", "launch"]
+    );
+    one.synchronize().expect("synchronize");
+    assert_eq!(
+        context.blocked_time(),
+        Some(Duration::ZERO),
+        "after a synchronize"
+    );
+}
+
+/// POOT-1707: only a synchronize that succeeded takes anything out of the count: after a failed one a context past
+/// the bound still states no blocked time. Mutation: in `CommandStream::synchronize`, lower the count before the
+/// driver's call.
+#[test]
+fn a_failed_synchronize_leaves_a_context_past_the_bound() {
+    let mock = Arc::new(MockCleanup::default());
+    let context = mock_context(&mock);
+    let past = mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND + 1);
+    past.launch().expect("launch");
+    *mock.synchronize_fails.lock().unwrap() = true;
+    past.synchronize().expect_err("the injected failure");
+    assert_eq!(context.blocked_time(), None);
+}
+
+/// Hold `operation` to putting exactly `commands` on a context's stream: with a launch of one command behind it,
+/// the context still states its figure when what was queued before left room for that many commands and one more,
+/// and states none when it left room for that many alone.
+fn assert_puts_on_the_stream(commands: u64, device_timing: bool, operation: impl Fn(&PtxContext)) {
+    for (room, stated) in [(commands + 1, true), (commands, false)] {
+        let mock = Arc::new(MockCleanup::default());
+        let mut context = mock_context(&mock);
+        context.device_timing = device_timing;
+        mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND - room)
+            .launch()
+            .expect("launch");
+        operation(&context);
+        mock_graph_of(&context.owner, 1).launch().expect("launch");
+        assert_eq!(
+            context.blocked_time().is_some(),
+            stated,
+            "room for {room}, expecting {commands} commands"
+        );
+    }
+}
+
+/// A write is a copy and the record of its upload slot's event, for a write of one chunk. Mutation: in
+/// `UploadRing::write`, count one command, or none, for a chunk; the context keeps its figure past the bound.
+#[test]
+fn an_upload_counts_its_copy_and_its_event_record() {
+    assert_puts_on_the_stream(2, false, |context| {
+        let buffer = owned_buffer(&context.owner, 0x1000);
+        context
+            .write_with(&buffer, 0, buffer.byte_capacity(), &mut |_, out| {
+                out.fill(7)
+            })
+            .expect("write");
+    });
+}
+
+/// A zeroed allocation is a memset on the stream. Mutation: in `PtxContext::alloc_zeroed`, hand the memset
+/// `self.owner.stream.handle()`; the context keeps its figure past the bound.
+#[test]
+fn a_zeroed_allocation_counts_its_memset() {
+    assert_puts_on_the_stream(1, false, |context| {
+        context
+            .alloc_storage(BufferRole::Activation, BufferStorage::f32(), 4)
+            .expect("allocation");
+    });
+}
+
+/// A sync event's record is a stream command. Mutation: in `PtxContext::record_sync_event`, hand the record
+/// `self.owner.stream.handle()`; the context keeps its figure past the bound.
+#[test]
+fn a_sync_event_record_counts_toward_the_queue_bound() {
+    assert_puts_on_the_stream(1, false, |context| {
+        context
+            .record_sync_event(&sync_event(&context.owner, 41))
+            .expect("record");
+    });
+}
+
+/// A wait on a sync event is a stream command. Mutation: in `PtxContext::wait_sync_event`, hand the wait
+/// `self.owner.stream.handle()`; the context keeps its figure past the bound.
+#[test]
+fn a_sync_event_wait_counts_toward_the_queue_bound() {
+    assert_puts_on_the_stream(1, false, |context| {
+        context
+            .wait_sync_event(&sync_event(&context.owner, 41))
+            .expect("wait");
+    });
+}
+
+/// A timed replay is its graph and the two records around it, all counted, and past the bound it is still those
+/// three alone. Mutations: in `PtxContext::launch_timed`, hand either record `self.owner.stream.handle()` (the
+/// context keeps its figure past the bound), or synchronize the stream before the first record.
+#[test]
+fn a_timed_replay_counts_its_records_and_adds_no_synchronize() {
+    assert_puts_on_the_stream(3, true, |context| {
+        context
+            .launch_timed(&mock_graph_of(&context.owner, 1))
+            .expect("launch");
+    });
+    let mock = Arc::new(MockCleanup::default());
+    let mut context = mock_context(&mock);
+    context.device_timing = true;
+    mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND)
+        .launch()
+        .expect("launch");
+    mock.clear();
+    context
+        .launch_timed(&mock_graph_of(&context.owner, 1))
+        .expect("launch");
+    assert_eq!(stream_operations(&mock), ["record", "launch", "record"]);
+    assert_eq!(context.blocked_time(), None);
+}
+
+/// What a launch of a captured graph counts is the node count the driver gives for it. Mutation: have
+/// `graph_commands` return 1; the context keeps its figure past the bound.
+#[test]
+fn a_captured_graph_counts_the_nodes_the_driver_gives_for_it() {
+    for (nodes, stated) in [
+        (QUEUED_COMMAND_BOUND / 2, true),
+        (QUEUED_COMMAND_BOUND / 2 + 1, false),
+    ] {
+        let mock = Arc::new(MockCleanup::default());
+        *mock.graph_nodes.lock().unwrap() = usize::try_from(nodes).unwrap();
+        let context = mock_context(&mock);
+        context.begin_capture().expect("capture");
+        let graph = context.end_capture().expect("graph");
+        graph.launch().expect("launch");
+        graph.launch().expect("launch");
+        assert_eq!(context.blocked_time().is_some(), stated, "{nodes} nodes");
+    }
+}
+
+/// A synchronize empties the count: a stream its owner synchronized holds the whole bound again. Mutation: in
+/// `CommandStream::synchronize`, do not take what the stream held out of `queued`.
+#[test]
+fn a_synchronized_stream_has_room_for_the_whole_bound() {
+    let mock = Arc::new(MockCleanup::default());
+    let context = mock_context(&mock);
+    let whole = mock_graph_of(&context.owner, QUEUED_COMMAND_BOUND);
+    whole.launch().expect("launch");
+    whole.synchronize().expect("synchronize");
+    whole.launch().expect("launch");
+    assert_eq!(
+        stream_operations(&mock),
+        ["launch", "synchronize", "launch"]
+    );
+    assert_eq!(context.blocked_time(), Some(Duration::ZERO));
 }
 
 /// SC-002 (model-free half): a launch the driver fails with a sticky device fault is the typed

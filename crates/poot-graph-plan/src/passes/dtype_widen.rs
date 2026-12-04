@@ -88,7 +88,8 @@ pub(crate) fn bf16_const_lane(
             Bf16ConstLane::Packed
         }
         Target::Gpu { .. } => Bf16ConstLane::Native,
-        // An AIE core has no BF16 lane: the const stays unpacked and the BF16 consumers refuse; neither does a VPU.
+        // Neither NPU has a packed lane: an AIE core reads the const's stored BF16 words (a cast, a matmul on the
+        // matrix unit), and so does a VPU graph.
         Target::Npu(_) => Bf16ConstLane::Native,
     }
 }

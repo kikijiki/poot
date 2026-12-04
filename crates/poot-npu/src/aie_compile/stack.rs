@@ -15,9 +15,10 @@ use super::AieCompileError;
 /// default, stated so that the two cannot drift; `aie-link/poot-aie-link.py` `CORE_STACK_BYTES`).
 pub(crate) const CORE_STACK_BYTES: u32 = 1024;
 
-/// What the core's generated `main` keeps of the stack below the kernels it calls. Measured on the pinned
-/// mlir-aie 1.4.2 and Peano (2026-12-01): 64 bytes for a tile of three ports with a first and a carried kernel,
-/// and for one of four ports, the most a tile's two input and two output channels allow; this keeps twice that.
+/// What the core's generated `main` keeps of the stack below the kernels it calls. Measured on the mlir-aie 1.4.2
+/// and Peano of `aie-toolchain.pin` (2026-12-01): 64 bytes for a tile of three ports with a first and a carried
+/// kernel, and for one of four ports, the most a tile's two input and two output channels allow; this keeps twice
+/// that.
 const CORE_MAIN_STACK_BYTES: u64 = 128;
 
 /// The stack each runtime routine a core kernel calls uses, with what it calls in turn: read off the pinned

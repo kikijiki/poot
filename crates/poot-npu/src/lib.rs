@@ -64,8 +64,8 @@ mod xdna_lowering;
 
 pub use aie_bundle::{decode_bundle, encode_bundle};
 pub use aie_compile::{
-    AieCompileError, AieCompiled, AieIdentity, AieStage, AieTileProgram, AieToolIdentity, AieTools,
-    compile_aie,
+    AieCompileError, AieCompiled, AieIdentity, AiePinnedTool, AieStage, AieTileProgram,
+    AieToolIdentity, AieTools, compile_aie,
 };
 pub use aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd};
 pub use kernel_handle::{aie_kernel_handle, vpu_kernel_handle};

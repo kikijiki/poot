@@ -2,8 +2,8 @@
 //! probes, none with a planner call site. Each is loaded directly by the crate whose test needs it -
 //! `poot-rocm-device`'s executor-contract fixtures (a device trap, an atomic counter, a busy-spin) and
 //! `poot-wgpu-device`'s importer-capability probes (multi-array LDS + barrier, a runtime-value loop bound).
-//! Authored in Rust (`pootc/kernels/probe/*.rs`). Grouped here by destination, not by kernel family, since the
-//! "one manifest" invariant (every committed asset has exactly one entry) applies regardless of who reads it.
+//! Authored in Rust (`pootc/kernels/probe/*.rs`). The assets are this package's, like every embedded asset, even
+//! though only other crates' tests dispatch them (POOT-1700).
 //! Compiled only for tests and the `test-support` feature: the shipped planner carries none of them.
 
 kernel_assets! {
@@ -12,37 +12,37 @@ kernel_assets! {
 
     AssertTrap {
         name: "assert_trap",
+        json: include_str!("../../assets/assert_trap.kir.json"),
         source: "assert_trap",
         entry: "__poot_kernel_assert_trap",
         params: 3,
-        dest: Crate("poot-rocm-device/assets"),
     },
     AtomicAddSumSmoke {
         name: "atomic_add_sum_smoke",
+        json: include_str!("../../assets/atomic_add_sum_smoke.kir.json"),
         source: "atomic_add_sum_smoke",
         entry: "__poot_kernel_atomic_add_sum_smoke",
         params: 1,
-        dest: Crate("poot-rocm-device/assets"),
     },
     SpinBusy {
         name: "spin_busy",
+        json: include_str!("../../assets/spin_busy.kir.json"),
         source: "spin_busy",
         entry: "__poot_kernel_spin_busy",
         params: 2,
-        dest: Crate("poot-rocm-device/assets"),
     },
     RowsumFor {
         name: "rowsum_for",
+        json: include_str!("../../assets/rowsum_for.kir.json"),
         source: "rowsum_for",
         entry: "__poot_kernel_rowsum_for",
         params: 2,
-        dest: Crate("poot-wgpu-device/src/tests/assets"),
     },
     RmsnormDyn {
         name: "rmsnorm_dyn",
+        json: include_str!("../../assets/rmsnorm_dyn.kir.json"),
         source: "rmsnorm_dyn",
         entry: "__poot_kernel_rmsnorm_dyn",
         params: 4,
-        dest: Crate("poot-wgpu-device/src/tests/assets"),
     },
 }

@@ -1891,6 +1891,7 @@ dependencies = [
  "poot-graph-ir",
  "poot-graph-plan",
  "poot-kernelgen",
+ "poot-load",
  "poot-profile",
  "poot-quant",
  "poot-runtime-common",
@@ -2186,6 +2187,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "poot-performance-bank"
+version = "0.0.0"
+dependencies = [
+ "poot-executor",
+ "poot-graph-ir",
+ "poot-graph-plan",
+ "poot-kernelgen",
+ "poot-load",
+ "poot-quant",
+ "poot-target",
+ "poot-tensor",
+ "serde_json",
+]
+
+[[package]]
 name = "poot-profile"
 version = "0.0.0"
 dependencies = [
@@ -2206,15 +2222,14 @@ dependencies = [
  "poot-graph-plan",
  "poot-kernel-ir",
  "poot-kernelgen",
- "poot-load",
  "poot-npu-artifacts",
+ "poot-performance-bank",
  "poot-ptx-runtime",
  "poot-quant",
  "poot-runtime-common",
  "poot-target",
  "poot-tensor",
  "poot-test-util",
- "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -2255,15 +2270,14 @@ dependencies = [
  "poot-graph-plan",
  "poot-kernel-ir",
  "poot-kernelgen",
- "poot-load",
  "poot-npu-artifacts",
+ "poot-performance-bank",
  "poot-quant",
  "poot-rocm-runtime",
  "poot-runtime-common",
  "poot-target",
  "poot-tensor",
  "poot-test-util",
- "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -2383,15 +2397,14 @@ dependencies = [
  "poot-graph-plan",
  "poot-kernel-ir",
  "poot-kernelgen",
- "poot-load",
  "poot-npu-artifacts",
+ "poot-performance-bank",
  "poot-quant",
  "poot-runtime-common",
  "poot-target",
  "poot-tensor",
  "poot-test-util",
  "poot-vulkan-runtime",
- "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -2432,7 +2445,7 @@ dependencies = [
  "poot-graph-plan",
  "poot-kernel-ir",
  "poot-kernelgen",
- "poot-load",
+ "poot-performance-bank",
  "poot-quant",
  "poot-runtime-common",
  "poot-target",
@@ -2441,7 +2454,6 @@ dependencies = [
  "poot-weights",
  "poot-wgpu-device",
  "poot-wgpu-runtime",
- "serde_json",
 ]
 
 [[package]]

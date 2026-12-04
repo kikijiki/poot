@@ -13,6 +13,7 @@ use poot_graph_ir::op::SampleRule;
 use poot_graph_plan::CompileOptions;
 use poot_models::model::KvDtype;
 use poot_models::registry::{RawConfig, Registry};
+use poot_models::test_support::families::glm53_flash;
 use poot_quant::weights::{DenseWeight, WeightEntry, WeightStore};
 use poot_runtime_common::DeviceBackend;
 use tokenizers::Tokenizer;
@@ -5117,12 +5118,6 @@ per_backend!(
     a_nan_glm53_flash_router_weight_is_a_typed_validation_fault_ptx
 );
 
-/// The independent f64 reference's log-probabilities over the GLM-5.3-Flash fixture's whole vocabulary
-/// at the 24 positions the recorded tokens are sampled at, one line per position
-/// (`glm53_flash::tests::the_device_logprob_literals_are_the_references` pins the file to the reference).
-const GLM53_FLASH_REFERENCE_LOGPROBS: &str =
-    include_str!("device_tests/glm53_flash_reference_logprobs.txt");
-
 /// POOT-1056 (POOT-569 SC-001/005/006, device half, tier 3): the GLM-5.3-Flash fixture's whole
 /// distribution at every generated position through the driver equals the independent f64 reference's
 /// (each of the 48 log-probabilities within `1e-3`), whether the 7-token prompt prefills in one piece
@@ -5138,7 +5133,7 @@ fn glm53_flash_every_position_matches_the_reference_with(choice: BackendChoice, 
         .unwrap();
     let handle = recorded_family_handle(recorded);
     let vocab = handle.config().vocab;
-    let want: Vec<Vec<f64>> = GLM53_FLASH_REFERENCE_LOGPROBS
+    let want: Vec<Vec<f64>> = glm53_flash::REFERENCE_LOGPROBS
         .lines()
         .map(|line| line.split(' ').map(|v| v.parse().unwrap()).collect())
         .collect();
@@ -5203,13 +5198,6 @@ per_backend!(
     glm53_flash_every_position_matches_the_reference_in_pieces_of_two_ptx
 );
 
-/// The independent f64 reference's logits of the GLM-5.3-Flash fixture's MTP chain (`k = 3` over a
-/// six-token prefix and a bonus token), one line per draft step
-/// (`glm53_flash::tests::the_device_mtp_logit_literals_are_the_references_chain` pins the file to the
-/// reference).
-const GLM53_FLASH_REFERENCE_MTP_LOGITS: &str =
-    include_str!("device_tests/glm53_flash_reference_mtp_logits.txt");
-
 /// POOT-1110: the `draft` program of the GLM-5.3-Flash fixture executes on the device through the
 /// executor contract (compile, load, add entry, step; no driver role) over the carry the target's own
 /// prefill wrote into the executable's shared state. The target prefills six tokens with a hidden-state
@@ -5237,7 +5225,7 @@ fn glm53_flash_mtp_chain_matches_the_reference(choice: BackendChoice) {
         .unwrap();
     let handle = recorded_family_handle(recorded);
     let model = handle.model();
-    let want: Vec<Vec<f64>> = GLM53_FLASH_REFERENCE_MTP_LOGITS
+    let want: Vec<Vec<f64>> = glm53_flash::REFERENCE_MTP_LOGITS
         .lines()
         .map(|line| line.split(' ').map(|v| v.parse().unwrap()).collect())
         .collect();

@@ -166,9 +166,9 @@ fn attention_fragment() -> Fixture {
     }
 }
 
-/// Elements of `got` further from `want` than `RELATIVE_TOLERANCE` of the oracle tensor's largest magnitude.
-/// The output is a K = 896 to 4864 long dot product accumulated in FP16 storage between ops, so the bound is
-/// relative to the tensor's scale, not per element.
+/// The tolerance of a step's output, normwise (`poot_test_util::check_close_normwise`). The output is a K = 896
+/// to 4864 long dot product accumulated in FP16 storage between ops, so the bound is relative to the tensor's
+/// scale, not per element.
 const RELATIVE_TOLERANCE: f32 = 2.0e-2;
 
 /// The fragments take only dense activation slots, so a step's inputs are its raw views.
@@ -221,16 +221,14 @@ fn run_fragment(fixture: &Fixture) {
             fixture.name
         );
         let (got, want) = (got.to_f32().unwrap(), want.to_f32().unwrap());
-        let scale = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
-        for (j, (&g, &w)) in got.iter().zip(&*want).enumerate() {
-            let error = (g - w).abs();
-            worst = worst.max(error / scale);
-            assert!(
-                error <= RELATIVE_TOLERANCE * scale && !g.is_nan(),
-                "{} step {i} element {j}: the NPU computed {g}, the oracle {w} (scale {scale})",
-                fixture.name
-            );
-        }
+        let error = poot_test_util::check_close_normwise(&got, &want, RELATIVE_TOLERANCE)
+            .unwrap_or_else(|off| {
+                panic!(
+                    "{} step {i}: {off} of the output scale, past {RELATIVE_TOLERANCE}",
+                    fixture.name
+                )
+            });
+        worst = worst.max(error);
     }
     // Steady-state replays: the same recorded graph over the first step's inputs.
     let inputs = step_inputs(&fixture.steps[0]);

@@ -707,9 +707,7 @@ fn reference_logprob_rows(fx: &Fixture) -> Vec<Vec<f64>> {
 /// one value in the file; the row goes red.
 #[test]
 fn the_device_logprob_literals_are_the_references() {
-    let recorded = include_str!(
-        "../../../../poot-llm/src/driver/device_tests/glm53_flash_reference_logprobs.txt"
-    );
+    let recorded = REFERENCE_LOGPROBS;
     let want = reference_logprob_rows(&fixture());
     let regenerated: String = want
         .iter()
@@ -745,9 +743,7 @@ const MTP_DEVICE_K: usize = 3;
 /// red.
 #[test]
 fn the_device_mtp_logit_literals_are_the_references_chain() {
-    let recorded = include_str!(
-        "../../../../poot-llm/src/driver/device_tests/glm53_flash_reference_mtp_logits.txt"
-    );
+    let recorded = REFERENCE_MTP_LOGITS;
     let fx = fixture();
     let want = Reference::new(&fx.config, &fx.store)
         .mtp_chain(&MTP_DEVICE_PREFIX, MTP_DEVICE_BONUS, MTP_DEVICE_K)

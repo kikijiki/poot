@@ -904,7 +904,9 @@ fn a_replays_host_cost_leaves_out_what_the_device_blocked_in_it() {
 }
 
 /// A device that cannot tell its waits from its work has no host cost per replay in the profile, never the wall
-/// of the call. Mutation: `blocked.unwrap_or_default()` in `timed_replay`; the report states a cost.
+/// of the call, and the report says it is those replays' blocked time the device could not say: a device may
+/// report blocked time for other replays (PTX). Mutation: `blocked.unwrap_or_default()` in `timed_replay`; the
+/// report states a cost.
 #[test]
 fn a_device_that_cannot_tell_its_waits_has_no_host_cost_per_replay() {
     let (mut engine, control) = new_engine(TimingOptions::CountersOnly);
@@ -918,10 +920,12 @@ fn a_device_that_cannot_tell_its_waits_has_no_host_cost_per_replay() {
         (report.host.replay.replays, report.host.replay.unseparated),
         (2, 2)
     );
+    let rendered = report.render(2, Duration::ZERO);
     assert!(
-        report
-            .render(2, Duration::ZERO)
-            .contains("host per replay: unknown")
+        rendered.contains(
+            "host per replay: unknown (2 of 2 replay(s) whose blocked time the device could not say)"
+        ),
+        "{rendered}"
     );
 }
 

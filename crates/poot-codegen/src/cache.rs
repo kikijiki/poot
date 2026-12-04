@@ -1,24 +1,26 @@
-//! Persistent, epoch-scoped on-disk root for compiled-kernel artifact caches (card 211).
+//! [`KernelCache`]: the persistent, epoch-scoped on-disk cache of compiled kernels (card 211).
 //!
-//! The ROCm HSACO disk cache is content-addressed by `fnv1a(Body)` + arch (cards 211/226,
-//! `RocmGraphExecutor::artifact_name`); `compile()` shells out to the toolchain only when that path does
-//! not exist. This module gives the cache a stable root: `nix develop -c` assigns a fresh `TMPDIR` per
-//! invocation, so a cache under `std::env::temp_dir()` was never reused across processes.
+//! The cache needs a stable root: `nix develop -c` assigns a fresh `TMPDIR` per invocation, so a cache under
+//! `std::env::temp_dir()` was never reused across processes. A stable root would keep stale artifacts across
+//! toolchain bumps and emitter edits, and a stale artifact silently runs the wrong kernel (a correctness bug), so
+//! the toolchain/codegen epoch below is mandatory.
 //!
-//! A stable root would keep stale artifacts across toolchain bumps and emitter edits, and a stale HSACO
-//! silently runs the wrong kernel (a correctness bug), so the toolchain/codegen epoch below is mandatory.
+//! What the cache holds is code a device runs, so it keeps it only in directories that are the running user's
+//! alone, held open and worked through their handles ([`PrivateDir`]), and loads only an entry that nobody else
+//! can have written. An external compiler is never given a path in them ([`WorkDir`]).
 
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 use poot_kernel_ir::Body;
-use poot_runtime_common::{PrivateDir, PrivateDirError};
+use poot_runtime_common::{PrivateDir, PrivateFile};
 
 use crate::{
     CodegenError, CodegenTarget, CompiledArtifact, EmitError, Toolchain, capability,
@@ -154,7 +156,7 @@ fn epoch_text(
 
 /// The toolchain/codegen epoch for `target`: a 16-hex-digit fingerprint of the compiler binary and its
 /// version report, linked device libs, codegen flags, and the source of `poot-codegen`, which runs the tool and
-/// post-processes its output. Artifacts from a different epoch are never consulted (see `kernel_cache_root`). The
+/// post-processes its output. Artifacts from a different epoch are never consulted (see `open_shared`). The
 /// tools are the process environment's ([`Toolchain::from_env`]).
 ///
 /// The epoch is the half of an entry's name that describes how the emitted IR is lowered. The other half is the
@@ -188,31 +190,17 @@ const SIDECAR_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 const EPOCH_SIDECAR: &str = "EPOCH";
 
-/// A compiler scratch file (see [`is_scratch_name`]) is only removed once it is this old. A compile of one
-/// kernel takes seconds to minutes, so a file older than this belongs to a process that died.
-const SCRATCH_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+/// The temporary of an entry being published ([`PrivateDir::publish`]) is only removed once it is this old.
+/// An entry is written in seconds, so an older one belongs to a process that died.
+const TEMPORARY_MIN_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// What one prune of a kind root did. Failures are counted and logged, never returned as errors: cleanup
 /// is housekeeping and must not fail the compile that triggered it.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PruneReport {
     removed_epochs: usize,
-    removed_scratch: usize,
+    removed_temporaries: usize,
     failures: usize,
-}
-
-/// Whether `name` is a compiler scratch file: `<stem>.<pid>.<nonce>.<ll|tmp|out>`, as produced by
-/// `compile_scratch_paths` (the `.ll` and the temp object) and `KernelCache::scratch_path` (the staged
-/// entry and the compile output). Published entries (`k<epoch>-<fingerprint>.<ext>`) never match.
-fn is_scratch_name(name: &str) -> bool {
-    let mut parts = name.rsplitn(4, '.');
-    let (Some(ext), Some(nonce), Some(pid), Some(stem)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    matches!(ext, "ll" | "tmp" | "out") && digits(nonce) && digits(pid) && !stem.is_empty()
 }
 
 /// When epoch directory `dir` was last in use: the mtime of its `EPOCH` sidecar, which creation writes and
@@ -225,20 +213,41 @@ fn epoch_recency(dir: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-/// Mark the epoch owning `sidecar` as in use: set the sidecar's mtime to now when it is older than
-/// [`SIDECAR_REFRESH_INTERVAL`]. One `stat` per call and one write per interval per epoch. Best effort: a
-/// missing sidecar (a cache at an explicit directory) is nothing to refresh, and a failed write is logged
-/// and never fails the hit.
-fn refresh_epoch_sidecar(sidecar: &Path) {
-    let Ok(modified) = std::fs::metadata(sidecar).and_then(|m| m.modified()) else {
-        return;
-    };
+/// Mark `epoch` as in use: set its sidecar's mtime to now when it is older than
+/// [`SIDECAR_REFRESH_INTERVAL`]. One write per interval per epoch. Best effort: a missing sidecar is nothing to
+/// refresh, and a failure is logged (with `entries`, the cache's directory as named) and never fails the hit.
+fn refresh_epoch_sidecar(epoch: &PrivateDir, entries: &Path) {
     let now = SystemTime::now();
-    if age(now, modified) < SIDECAR_REFRESH_INTERVAL {
+    let refreshed = match epoch.open_file(EPOCH_SIDECAR) {
+        Ok(PrivateFile::Open(sidecar)) => sidecar
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .and_then(|modified| {
+                if age(now, modified) < SIDECAR_REFRESH_INTERVAL {
+                    return Ok(());
+                }
+                sidecar.set_modified(now)
+            }),
+        Ok(PrivateFile::Absent) => Ok(()),
+        Ok(PrivateFile::Refused(refused)) => Err(io::Error::other(refused)),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = refreshed {
+        tracing::warn!(?entries, %error, "could not refresh a kernel cache epoch's last-use time");
+    }
+}
+
+/// Record that `epoch` is in use as a cache opens over it: refresh its sidecar, or, where it has none to refresh,
+/// write one holding the readable form of the epoch (`canonical`), so a mismatch can be diagnosed by hand.
+fn adopt_epoch(epoch: &PrivateDir, entries: &Path, canonical: impl FnOnce() -> String) {
+    if matches!(epoch.open_file(EPOCH_SIDECAR), Ok(PrivateFile::Open(_))) {
+        refresh_epoch_sidecar(epoch, entries);
         return;
     }
-    if let Err(error) = std::fs::File::open(sidecar).and_then(|f| f.set_modified(now)) {
-        tracing::warn!(?sidecar, %error, "could not refresh a kernel cache epoch's last-use time");
+    // Best effort: a failed write must not stop compilation.
+    if let Err(error) = epoch.publish(EPOCH_SIDECAR, |file| file.write_all(canonical().as_bytes()))
+    {
+        tracing::warn!(?entries, %error, "could not write a kernel cache epoch's sidecar");
     }
 }
 
@@ -246,33 +255,37 @@ fn age(now: SystemTime, modified: SystemTime) -> Duration {
     now.duration_since(modified).unwrap_or_default()
 }
 
-/// Bound the disk a kind root (`<base>/<kind>`) holds: remove epoch directories beyond the newest
-/// [`RETAINED_EPOCHS`] that are also older than [`EPOCH_MIN_AGE`], then abandoned scratch inside the
-/// directories that remain. `current` is never removed.
+/// Bound the disk the held kind root `kind` (`<base>/<kind>`, `root` as named) holds: remove epoch directories
+/// beyond the newest [`RETAINED_EPOCHS`] that are also older than [`EPOCH_MIN_AGE`], then abandoned temporaries
+/// inside the directories that remain. `current` is never removed.
 ///
-/// Only a real directory (not a symlink) directly under `root` that carries a regular `EPOCH` sidecar
-/// is an epoch; anything else under the root is left alone, and every removal path is `root.join(name)`
-/// for a name read from `root` itself. A failed removal is counted and logged and the walk continues.
-fn prune_kind_root(root: &Path, current: &str, now: SystemTime) -> PruneReport {
+/// Only a real directory (not a symlink) directly under the root that carries a regular `EPOCH` sidecar
+/// is an epoch; anything else under the root is left alone, and every removal is of a name read from the held
+/// root itself. A failed removal is counted and logged and the walk continues.
+fn prune_kind_root(kind: &PrivateDir, root: &Path, current: &str, now: SystemTime) -> PruneReport {
     let mut report = PruneReport::default();
-    let Ok(entries) = std::fs::read_dir(root) else {
+    let Ok(entries) = kind.entries() else {
         return report;
     };
-    let mut epochs: Vec<(SystemTime, PathBuf)> = entries
+    let mut surviving: Vec<PathBuf> = Vec::new();
+    let mut epochs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter(|e| e.file_name() != current)
-        .map(|e| e.path())
-        .filter(|dir| {
-            std::fs::symlink_metadata(dir.join(EPOCH_SIDECAR))
-                .is_ok_and(|m| m.file_type().is_file())
-        })
-        .filter_map(|dir| Some((epoch_recency(&dir)?, dir)))
-        .collect();
+    {
+        let dir = entry.path();
+        if entry.file_name() == current {
+            surviving.push(dir);
+        } else if std::fs::symlink_metadata(dir.join(EPOCH_SIDECAR))
+            .is_ok_and(|m| m.file_type().is_file())
+            && let Some(recency) = epoch_recency(&dir)
+        {
+            epochs.push((recency, dir));
+        }
+    }
     // Newest first; the name breaks ties so the order is deterministic.
     epochs.sort_by(|a, b| b.cmp(a));
 
-    let mut surviving: Vec<PathBuf> = vec![root.join(current)];
     let mut doomed = Vec::new();
     for (rank, (recency, dir)) in epochs.into_iter().enumerate() {
         if rank >= RETAINED_EPOCHS && age(now, recency) >= EPOCH_MIN_AGE {
@@ -285,21 +298,22 @@ fn prune_kind_root(root: &Path, current: &str, now: SystemTime) -> PruneReport {
     for dir in doomed.into_iter().rev() {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => report.removed_epochs += 1,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(?dir, %error, "could not remove an old kernel cache epoch");
+                tracing::warn!(?root, epoch = ?dir.file_name(), %error, "could not remove an old kernel cache epoch");
                 report.failures += 1;
             }
         }
     }
     for epoch_dir in surviving {
-        prune_scratch(&epoch_dir, now, &mut report);
+        prune_temporaries(&epoch_dir, root, now, &mut report);
     }
     report
 }
 
-/// Remove scratch files older than [`SCRATCH_MIN_AGE`] from the `<mcpu>` directories of one epoch.
-fn prune_scratch(epoch_dir: &Path, now: SystemTime, report: &mut PruneReport) {
+/// Remove the temporaries older than [`TEMPORARY_MIN_AGE`] from the `<mcpu>` directories of one epoch under
+/// `root`.
+fn prune_temporaries(epoch_dir: &Path, root: &Path, now: SystemTime, report: &mut PruneReport) {
     let Ok(arch_dirs) = std::fs::read_dir(epoch_dir) else {
         return;
     };
@@ -312,19 +326,22 @@ fn prune_scratch(epoch_dir: &Path, now: SystemTime, report: &mut PruneReport) {
         };
         for file in files.flatten() {
             let abandoned = file.file_type().is_ok_and(|t| t.is_file())
-                && file.file_name().to_str().is_some_and(is_scratch_name)
+                && file
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| PrivateDir::temporary_for(name).is_some())
                 && file
                     .metadata()
                     .and_then(|m| m.modified())
-                    .is_ok_and(|modified| age(now, modified) >= SCRATCH_MIN_AGE);
+                    .is_ok_and(|modified| age(now, modified) >= TEMPORARY_MIN_AGE);
             if !abandoned {
                 continue;
             }
             match std::fs::remove_file(file.path()) {
-                Ok(()) => report.removed_scratch += 1,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(()) => report.removed_temporaries += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    tracing::warn!(path = ?file.path(), %error, "could not remove abandoned kernel scratch");
+                    tracing::warn!(?root, name = ?file.file_name(), %error, "could not remove an abandoned kernel cache temporary");
                     report.failures += 1;
                 }
             }
@@ -332,16 +349,16 @@ fn prune_scratch(epoch_dir: &Path, now: SystemTime, report: &mut PruneReport) {
     }
 }
 
-/// Prune `root` once per process: `kernel_cache_root` runs for every executor, and one walk per process is
+/// Prune `root` once per process: `open_shared` runs for every executor, and one walk per process is
 /// enough to bound growth across processes.
-fn prune_kind_root_once(root: &Path, current: &str) {
+fn prune_kind_root_once(kind: &PrivateDir, root: &Path, current: &str) {
     static PRUNED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
     let first = PRUNED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(root.to_path_buf());
     if first {
-        let report = prune_kind_root(root, current, SystemTime::now());
+        let report = prune_kind_root(kind, root, current, SystemTime::now());
         if report != PruneReport::default() {
             tracing::info!(?root, ?report, "pruned the kernel cache");
         }
@@ -399,40 +416,39 @@ impl CacheEnv {
     }
 }
 
-/// Make `path`, a directory of the kernel cache's own layout, the user's alone ([`PrivateDir`]): one of the
-/// user's own that others can use is tightened to `0700`, since the cache alone names it. Cached kernels are
-/// loaded into GPU drivers, so a directory another user can write into is a code-injection point.
-fn ensure_private_dir(path: &Path) -> Result<(), PrivateDirError> {
-    use std::os::unix::fs::PermissionsExt;
-    match PrivateDir::open(path) {
-        Err(PrivateDirError::Shared { .. }) => {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-            Ok(())
-        }
-        opened => opened.map(drop),
-    }
+/// The directories an enabled cache works in, each held open and the user's alone ([`PrivateDir`]).
+#[derive(Debug)]
+struct CacheDirs {
+    /// The entries' directory as it was named, for what is said of it. Nothing is read or written by it.
+    path: PathBuf,
+    /// Where the entries and their temporaries are.
+    entries: PrivateDir,
+    /// The epoch's directory in the shared layout, whose sidecar records its last use. A cache at an explicit
+    /// directory has none.
+    epoch: Option<PrivateDir>,
 }
 
-/// Resolve the on-disk root for a persistent, epoch-scoped kernel artifact cache and ensure it exists, or
-/// `None` when there is no safe place for one. `kind` names the caller's kernel family (e.g. `"rocm"`) so
+/// Open the persistent, epoch-scoped directories of a kernel artifact cache, creating what is absent, or `None`
+/// when there is no safe place for them. `kind` names the caller's kernel family (e.g. `"rocm"`) so
 /// backends sharing a base directory do not collide on the same epoch directory.
 ///
-/// Returns `<base>/<kind>/<epoch>/<mcpu-or-target>`. The `<kind>`, `<epoch>` and `<mcpu>` directories are
-/// private to the user (`0700`, owner-checked, never a symlink; see [`ensure_private_dir`]). A plaintext
-/// `EPOCH` sidecar is written on first creation, so a mismatch can be diagnosed by hand. The first call per
-/// process for a `<kind>` also prunes that root's old epochs and abandoned scratch ([`RETAINED_EPOCHS`],
-/// [`EPOCH_MIN_AGE`], [`SCRATCH_MIN_AGE`]), and adopting an existing epoch refreshes its last-use time; a
-/// failed removal never fails the call.
+/// The entries are in `<base>/<kind>/<epoch>/<mcpu-or-target>`. The base and the three directories under it must
+/// each be the user's alone as [`PrivateDir::open`] requires (created `0700`; else a real directory, owned by the
+/// user, that no one else can use), and each is opened through the handle of the one above it. A directory that
+/// is anything else is left as it is: the cache does not mend a directory others could write, whose contents
+/// nobody judged. A plaintext `EPOCH` sidecar records the epoch and its last use. The first call per process for
+/// a `<kind>` also prunes that root's old epochs and abandoned temporaries ([`RETAINED_EPOCHS`],
+/// [`EPOCH_MIN_AGE`], [`TEMPORARY_MIN_AGE`]); a failed removal never fails the call.
 ///
 /// `None` is a disabled cache, not a degraded one: `POOT_KERNEL_CACHE=0`/`off`/`false`, no base directory
-/// in the environment, or a base that cannot be created or is not the user's own. The cause is logged with
-/// `tracing::warn!`. Nothing is written anywhere else.
-fn kernel_cache_root(
+/// in the environment, or a directory of the layout that cannot be created or is not the user's alone. The cause
+/// is logged with `tracing::warn!`. Nothing is written anywhere else.
+fn open_shared(
     kind: &str,
     target: CodegenTarget,
     toolchain: &Toolchain,
     env: &CacheEnv,
-) -> Option<PathBuf> {
+) -> Option<CacheDirs> {
     if env.disabled {
         return None;
     }
@@ -448,30 +464,33 @@ fn kernel_cache_root(
         CodegenTarget::AmdGcn(arch) => arch.mcpu().to_string(),
         other => format!("{other:?}"),
     };
-    let base = base_dir.join(kind);
-    let epoch_dir = base.join(&epoch_hex);
-    let dir = epoch_dir.join(&arch_component);
+    let root = base_dir.join(kind);
+    let path = root.join(&epoch_hex).join(&arch_component);
 
-    let created = [&base, &epoch_dir, &dir]
-        .into_iter()
-        .try_for_each(|path| ensure_private_dir(path));
-    if let Err(error) = created {
-        tracing::warn!(?dir, %error, "kernel cache directory is unusable; the cache is disabled");
-        return None;
-    }
-    let epoch_file = epoch_dir.join(EPOCH_SIDECAR);
-    if epoch_file.exists() {
-        refresh_epoch_sidecar(&epoch_file);
-    } else {
-        // Best effort: a diagnostic sidecar; a failed write must not stop compilation.
-        let _ = std::fs::write(&epoch_file, epoch_canonical(target, toolchain));
-    }
-    prune_kind_root_once(&base, &epoch_hex);
-    Some(dir)
+    let opened = PrivateDir::open(&base_dir).and_then(|base| {
+        let kind_dir = base.open_dir(kind)?;
+        let epoch = kind_dir.open_dir(&epoch_hex)?;
+        let entries = epoch.open_dir(&arch_component)?;
+        Ok((kind_dir, epoch, entries))
+    });
+    let (kind_dir, epoch, entries) = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            tracing::warn!(dir = ?path, %error, "kernel cache directory is unusable; the cache is disabled");
+            return None;
+        }
+    };
+    adopt_epoch(&epoch, &path, || epoch_canonical(target, toolchain));
+    prune_kind_root_once(&kind_dir, &root, &epoch_hex);
+    Some(CacheDirs {
+        path,
+        entries,
+        epoch: Some(epoch),
+    })
 }
 
 /// The per-target directory family under the shared base, so backends sharing a base directory do not
-/// collide. AMDGCN matches the `kind` the ROCm executor passes to `kernel_cache_root` directly.
+/// collide.
 fn cache_kind(target: CodegenTarget) -> &'static str {
     match target {
         CodegenTarget::Nvptx => "ptx",
@@ -568,11 +587,10 @@ impl ArtifactTooLarge {
     }
 }
 
-/// Read a whole file of at most `limit` bytes. The length is checked from metadata first and the read
+/// Read all of an open file of at most `limit` bytes. The length is checked from metadata first and the read
 /// itself is bounded one byte past the limit, so a file that grows or lies about its size is still
 /// refused without being held in memory.
-fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Result<Vec<u8>, ArtifactTooLarge>> {
-    let file = std::fs::File::open(path)?;
+fn read_bounded(file: File, limit: u64) -> io::Result<Result<Vec<u8>, ArtifactTooLarge>> {
     let length = file.metadata()?.len();
     if length > limit {
         return Ok(Err(ArtifactTooLarge {
@@ -609,20 +627,20 @@ pub struct CachedArtifact {
 /// miss, never a load. Shared by the wgpu and PTX backends; entries are content-addressed, so concurrent
 /// processes writing the same key write the same bytes.
 ///
-/// A cache may be disabled (`dir()` is `None`): it then keeps nothing, and every
-/// kernel is compiled in a private scratch directory that is removed before the call returns.
+/// A cache may be disabled (`dir()` is `None`): it then keeps nothing, and every kernel is compiled. One whose
+/// directory is removed while it is open keeps nothing from then on, and does not make the directory again.
 ///
 /// The cache compiles with the tools its epoch names ([`Toolchain`]), never with another environment's.
 #[derive(Debug, Clone)]
 pub struct KernelCache {
-    dir: Option<PathBuf>,
+    dirs: Option<Arc<CacheDirs>>,
     epoch: String,
     target: CodegenTarget,
     toolchain: Toolchain,
 }
 
 impl KernelCache {
-    /// The cache under the shared persistent root for `target` (see `kernel_cache_root`), or a disabled
+    /// The cache under the shared persistent root for `target` (see `open_shared`), or a disabled
     /// cache when that root cannot be a safe, private directory. The tools and the root come from the process
     /// environment ([`Toolchain::from_env`], [`CacheEnv::from_env`]).
     pub fn open(target: CodegenTarget) -> Self {
@@ -633,31 +651,55 @@ impl KernelCache {
     /// and the root is searched where `env` says.
     pub fn open_in(target: CodegenTarget, toolchain: &Toolchain, env: &CacheEnv) -> Self {
         Self {
-            dir: kernel_cache_root(cache_kind(target), target, toolchain, env),
+            dirs: open_shared(cache_kind(target), target, toolchain, env).map(Arc::new),
             epoch: epoch_with(target, toolchain),
             target,
             toolchain: toolchain.clone(),
         }
     }
 
-    /// The cache rooted at an explicit directory instead of the shared one, keyed by `target`'s epoch.
+    /// The cache whose entries are in the directory `dir` instead of the shared layout, keyed by `target`'s
+    /// epoch. `dir` must be the user's alone as [`PrivateDir::open`] requires, else the cache is disabled.
     pub fn at(dir: impl Into<PathBuf>, target: CodegenTarget) -> Self {
         Self::with_epoch(dir.into(), epoch(target), target)
     }
 
-    fn with_epoch(dir: PathBuf, epoch: String, target: CodegenTarget) -> Self {
+    fn with_epoch(path: PathBuf, epoch: String, target: CodegenTarget) -> Self {
+        let dirs = match PrivateDir::open(&path) {
+            Ok(entries) => Some(Arc::new(CacheDirs {
+                path,
+                entries,
+                epoch: None,
+            })),
+            Err(error) => {
+                tracing::warn!(dir = ?path, %error, "kernel cache directory is unusable; the cache is disabled");
+                None
+            }
+        };
         Self {
-            dir: Some(dir),
+            dirs,
             epoch,
             target,
             toolchain: Toolchain::from_env(),
         }
     }
 
-    /// The directory the cache's entries and scratch files live in, `None` when the cache is disabled (it
-    /// keeps nothing, and still compiles).
+    /// The path the cache's entries were opened at, which names them in what is said of the cache; `None` when it
+    /// is disabled (it keeps nothing, and still compiles). The cache itself works through the directory it holds.
     pub fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
+        self.dirs.as_ref().map(|dirs| dirs.path.as_path())
+    }
+
+    /// The directory `name` beside the entries, as private as they are: for what is kept per kernel next to
+    /// them (the planner's register verdicts). `None` on a disabled cache, and where it cannot be had (logged).
+    pub fn subdirectory(&self, name: &str) -> Option<PrivateDir> {
+        let dirs = self.dirs.as_ref()?;
+        dirs.entries
+            .open_dir(name)
+            .inspect_err(|error| {
+                tracing::warn!(dir = ?dirs.path, name, %error, "kernel cache subdirectory is unusable");
+            })
+            .ok()
     }
 
     /// The content id of `body` on this cache's target: what a loaded kernel is checked against, and what
@@ -678,12 +720,9 @@ impl KernelCache {
         kernel_entry_key(&self.epoch, self.target, self.kernel_id(body), ir)
     }
 
-    fn entry_path(dir: &Path, key: &KernelKey) -> PathBuf {
-        dir.join(key.as_str())
-    }
-
-    /// The verified artifact for `key`, or `None` on a miss (and always on a disabled cache). A file that
-    /// fails the magic, id or digest check is a miss (logged), so the caller rebuilds and
+    /// The verified artifact for `key`, or `None` on a miss (and always on a disabled cache). An entry is read
+    /// only if nobody but the user can have written it ([`PrivateDir::open_file`]). One that is not, or that
+    /// fails the magic, id or digest check, is a miss (logged), so the caller rebuilds and
     /// [`store`](Self::store) replaces it. The id recorded in the entry must be the id `key` names: an
     /// entry written for another body is never served as this one. An entry whose artifact is longer than
     /// `max_artifact_bytes` is [`ArtifactTooLarge`], never read whole: a rebuild would produce the same
@@ -693,14 +732,29 @@ impl KernelCache {
         key: &KernelKey,
         max_artifact_bytes: NonZeroU64,
     ) -> Result<Option<Vec<u8>>, ArtifactTooLarge> {
-        let Some(dir) = &self.dir else {
+        let Some(dirs) = &self.dirs else {
             return Ok(None);
         };
-        let path = Self::entry_path(dir, key);
+        let path = dirs.path.join(key.as_str());
+        let unreadable = |error: io::Error| {
+            tracing::warn!(?path, %error, "kernel cache entry unreadable; treating as a miss");
+        };
+        let file = match dirs.entries.open_file(key.as_str()) {
+            Ok(PrivateFile::Open(file)) => file,
+            Ok(PrivateFile::Absent) => return Ok(None),
+            Ok(PrivateFile::Refused(refused)) => {
+                tracing::warn!(?path, %refused, "not loading a kernel cache entry; rebuilding");
+                return Ok(None);
+            }
+            Err(error) => {
+                unreadable(error);
+                return Ok(None);
+            }
+        };
         let entry_limit = max_artifact_bytes
             .get()
             .saturating_add(ENTRY_HEADER_LEN as u64);
-        let mut bytes = match read_bounded(&path, entry_limit) {
+        let mut bytes = match read_bounded(file, entry_limit) {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(oversize)) => {
                 return Err(ArtifactTooLarge {
@@ -708,9 +762,8 @@ impl KernelCache {
                     limit: max_artifact_bytes.get(),
                 });
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                tracing::warn!(?path, %error, "kernel cache entry unreadable; treating as a miss");
+                unreadable(error);
                 return Ok(None);
             }
         };
@@ -734,47 +787,46 @@ impl KernelCache {
             return Ok(None);
         }
         bytes.drain(..ENTRY_HEADER_LEN);
-        if let Some(epoch_dir) = dir.parent() {
-            refresh_epoch_sidecar(&epoch_dir.join(EPOCH_SIDECAR));
+        if let Some(epoch) = &dirs.epoch {
+            refresh_epoch_sidecar(epoch, &dirs.path);
         }
         Ok(Some(bytes))
     }
 
-    /// Publish `artifact` under `key`: written to a unique temp file beside the entry, then renamed onto
-    /// it, so a concurrent reader never sees a partial file. A disabled cache publishes nothing.
-    pub(crate) fn store(&self, key: &KernelKey, artifact: &[u8]) -> std::io::Result<()> {
-        let Some(dir) = &self.dir else {
+    /// Publish `artifact` under `key` as a file of the user's alone, whole or not at all
+    /// ([`PrivateDir::publish`]), so a concurrent reader never sees a partial one. A disabled cache publishes
+    /// nothing, and so does one whose directory was removed after it was opened (logged).
+    pub(crate) fn store(&self, key: &KernelKey, artifact: &[u8]) -> io::Result<()> {
+        let Some(dirs) = &self.dirs else {
             return Ok(());
         };
-        std::fs::create_dir_all(dir)?;
-        let mut entry = Vec::with_capacity(ENTRY_HEADER_LEN + artifact.len());
-        entry.extend_from_slice(ENTRY_MAGIC);
-        entry.extend_from_slice(&key.id.0);
-        entry.extend_from_slice(&entry_digest(key, artifact));
-        entry.extend_from_slice(artifact);
-        let staged = self.scratch_path(dir, key, "tmp");
-        std::fs::write(&staged, &entry)
-            .and_then(|()| std::fs::rename(&staged, Self::entry_path(dir, key)))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&staged);
-            })
+        let published = dirs.entries.publish(key.as_str(), |file| {
+            file.write_all(ENTRY_MAGIC)?;
+            file.write_all(&key.id.0)?;
+            file.write_all(&entry_digest(key, artifact))?;
+            file.write_all(artifact)
+        });
+        match published {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                tracing::warn!(dir = ?dirs.path, %error, "the kernel cache directory is gone; keeping nothing");
+                Ok(())
+            }
+            published => published,
+        }
     }
 
-    /// Lower `ir`, which `key`'s body emitted, to bytes with this cache's tools, without touching the cache
-    /// entries. The scratch artifact is unique per call and removed before returning, so a failed compile leaves
-    /// the directory as it found it; a disabled cache compiles in a [`WorkDir::private`] one instead. The
-    /// artifact is read under `max_artifact_bytes`: a longer one is [`ArtifactTooLarge`] and is never held in
-    /// memory.
+    /// Lower `ir` to bytes with this cache's tools, without touching the cache: the tools work in a [`WorkDir`],
+    /// removed before returning. The artifact is read under `max_artifact_bytes`: a longer one is
+    /// [`ArtifactTooLarge`] and is never held in memory.
     fn compile_ir(
         &self,
-        key: &KernelKey,
         ir: &str,
         max_artifact_bytes: NonZeroU64,
     ) -> Result<Vec<u8>, CodegenError> {
-        let work = self.work_dir(key)?;
+        let work = WorkDir::new()?;
         let scratch = work.path().join("out");
         crate::lower(ir, self.target, &scratch, &self.toolchain)?;
-        read_bounded(&scratch, max_artifact_bytes.get())?.map_err(CodegenError::from)
+        read_bounded(File::open(&scratch)?, max_artifact_bytes.get())?.map_err(CodegenError::from)
     }
 
     /// The artifact for `key`: a verified hit, else `build`'s output, stored before it is returned. A hit
@@ -812,7 +864,7 @@ impl KernelCache {
         let ir = crate::emit_llvm_ir(body, self.target).map_err(CodegenError::Emit)?;
         let key = self.entry_key(body, &ir);
         let artifact = self.load_or_build(&key, max_artifact_bytes, || {
-            self.compile_ir(&key, &ir, max_artifact_bytes)
+            self.compile_ir(&ir, max_artifact_bytes)
         })?;
         Ok(CompiledArtifact::new(
             key.id,
@@ -821,46 +873,31 @@ impl KernelCache {
             artifact.built,
         ))
     }
-
-    /// A private working directory for the build of `key`: beside the entries when the cache is enabled,
-    /// else a [`WorkDir::private`] one. Removed when dropped.
-    pub fn work_dir(&self, key: &KernelKey) -> std::io::Result<WorkDir> {
-        match &self.dir {
-            Some(dir) => {
-                let path = self.scratch_path(dir, key, "work");
-                std::fs::create_dir_all(&path)?;
-                Ok(WorkDir(path))
-            }
-            None => WorkDir::private(),
-        }
-    }
-
-    /// A path in `dir` beside the entries that no other call in any process shares.
-    fn scratch_path(&self, dir: &Path, key: &KernelKey, suffix: &str) -> PathBuf {
-        static NONCE: AtomicU64 = AtomicU64::new(0);
-        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
-        dir.join(format!(
-            "{}.{}.{nonce}.{suffix}",
-            key.as_str(),
-            std::process::id()
-        ))
-    }
 }
 
-/// A working directory for one build, removed when dropped.
+/// A working directory for one build, removed when dropped: a new directory under the system's temporary
+/// directory that only this user can enter. An external compiler is given its files here and never in a cache's
+/// directory, since it is given a path, and what is at a cache's path need not be the directory the cache holds.
+/// The temporary directory is trusted not to let another user rename what is in it, as a sticky `/tmp` does not.
 pub struct WorkDir(PathBuf);
 
 impl WorkDir {
-    /// A fresh directory only this user can enter, for a build whose cache is disabled.
-    fn private() -> std::io::Result<Self> {
+    /// A new, empty working directory. A name already taken, as by a killed process that had this one's id, is
+    /// passed over.
+    pub fn new() -> io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         static NONCE: AtomicU64 = AtomicU64::new(0);
-        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("poot-scratch-{}-{nonce}", std::process::id()));
-        // `create` fails on an existing path, symlink included, so the directory is ours.
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
+        loop {
+            let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("poot-scratch-{}-{nonce}", std::process::id()));
+            // `create` fails on an existing path, symlink included, so the directory is ours.
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// The directory.
@@ -937,21 +974,19 @@ mod tests {
             ("HOME", &xdg),
         ]);
 
-        let dir = kernel_cache_root(
+        let dir = open_shared(
             "rocm",
             CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             &bare_toolchain(),
             &env,
         )
-        .expect("an explicit, creatable directory is a cache root");
+        .expect("an explicit, creatable directory is a cache root")
+        .path;
         assert!(
             dir.starts_with(&want),
             "POOT_KERNEL_CACHE_DIR must take priority over XDG/HOME: got {dir:?}, want under {want:?}"
         );
-        assert!(
-            dir.exists(),
-            "kernel_cache_root must create the directory it returns"
-        );
+        assert!(dir.exists(), "the cache creates the directory it holds");
 
         let _ = std::fs::remove_dir_all(&want);
     }
@@ -962,13 +997,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&want);
         let env = cache_env(&[("XDG_CACHE_HOME", &want), ("HOME", &want)]);
 
-        let dir = kernel_cache_root(
+        let dir = open_shared(
             "rocm",
             CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             &bare_toolchain(),
             &env,
         )
-        .expect("a creatable XDG cache home is a cache root");
+        .expect("a creatable XDG cache home is a cache root")
+        .path;
         assert!(
             dir.starts_with(want.join("poot").join("kernels")),
             "must root under $XDG_CACHE_HOME/poot/kernels when POOT_KERNEL_CACHE_DIR is unset: {dir:?}"
@@ -983,38 +1019,20 @@ mod tests {
     /// directory cannot be created; the cache reports enabled and a directory is left under the temp dir.
     #[test]
     fn an_unwritable_cache_dir_disables_the_cache_and_still_compiles() {
-        let _guard = ENV_LOCK.lock().unwrap();
         // A path under a regular file always fails `create_dir_all` with ENOTDIR, without needing root
         // or chmod.
         let blocker = unique_tmp("unwritable-blocker-file");
         std::fs::write(&blocker, b"not a directory").unwrap();
         let impossible = blocker.join("sub").join("dir");
-        let temp = unique_tmp("unwritable-temp-dir");
-        let _ = std::fs::remove_dir_all(&temp);
-        std::fs::create_dir_all(&temp).unwrap();
-        let outer_temp = std::env::var_os("TMPDIR");
-        // SAFETY: nextest gives every test its own process and `ENV_LOCK` serializes `cargo test` threads, so
-        // nothing else reads or writes the environment while this one does.
-        unsafe { std::env::set_var("TMPDIR", &temp) };
 
-        let cache = open_under(&impossible, CodegenTarget::Nvptx);
-        let compiled = cache.load_or_compile(&sample_body("unwritable_cache"), ROOMY);
-
-        match outer_temp {
-            // SAFETY: as above.
-            Some(outer) => unsafe { std::env::set_var("TMPDIR", outer) },
-            // SAFETY: as above.
-            None => unsafe { std::env::remove_var("TMPDIR") },
-        }
-        let left: Vec<_> = std::fs::read_dir(&temp)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        let _ = std::fs::remove_dir_all(&temp);
+        let (left, (dir, compiled)) = in_temp_dir("unwritable", || {
+            let cache = open_under(&impossible, CodegenTarget::Nvptx);
+            let compiled = cache.load_or_compile(&sample_body("unwritable_cache"), ROOMY);
+            (cache.dir().map(Path::to_path_buf), compiled)
+        });
         let _ = std::fs::remove_file(&blocker);
 
-        assert_eq!(cache.dir(), None, "an unwritable root disables the cache");
+        assert_eq!(dir, None, "an unwritable root disables the cache");
         let compiled = compiled.expect("a disabled cache still compiles");
         assert!(compiled.built() && !compiled.is_empty());
         assert!(
@@ -1026,52 +1044,198 @@ mod tests {
     /// With no cache location in the environment at all the cache is disabled, not placed in `temp_dir()`.
     #[test]
     fn no_cache_location_in_the_environment_disables_the_cache() {
-        let root = kernel_cache_root(
+        let opened = open_shared(
             "rocm",
             CodegenTarget::AmdGcn(AmdArch::gfx1151()),
             &bare_toolchain(),
             &CacheEnv::from_env_with(|_| None),
         );
-        assert_eq!(root, None);
+        assert!(opened.is_none(), "{opened:?}");
     }
 
-    /// A cache directory is private to the user: created `0700`, a wider existing one is tightened, and one
-    /// that is a symlink is refused. Mutation: skip the symlink check; the cache opens through the link.
+    /// Every directory the cache creates is the user's alone, the missing parents of the base included, and a
+    /// directory of the layout that is a symlink is refused. Mutation: open the kind directory by following the
+    /// link; the cache opens through it.
     #[test]
     fn cache_directories_are_private_and_never_symlinks() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = unique_tmp("private-dirs");
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("rocm")).unwrap();
-        std::fs::set_permissions(base.join("rocm"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        let env = cache_dir_env(&base);
-        let toolchain = bare_toolchain();
-        let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
-
-        let dir = kernel_cache_root("rocm", target, &toolchain, &env)
-            .expect("an existing own directory is usable");
-        for private in [
-            dir.as_path(),
-            dir.parent().unwrap(),
-            base.join("rocm").as_path(),
-        ] {
-            let mode = std::fs::metadata(private).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "{private:?} must be private to the user");
+        let root = unique_tmp("private-dirs");
+        let _ = std::fs::remove_dir_all(&root);
+        let base = root.join("parent").join("base");
+        let cache = open_under(&base, CodegenTarget::Nvptx);
+        for private in layout(&cache).iter().chain([&root.join("parent"), &root]) {
+            assert_eq!(mode_of(private), 0o700, "{private:?}");
         }
-
-        let elsewhere = unique_tmp("private-dirs-elsewhere");
-        let _ = std::fs::remove_dir_all(&elsewhere);
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, base.join("ptx")).unwrap();
         assert_eq!(
-            kernel_cache_root("ptx", CodegenTarget::Nvptx, &toolchain, &env),
+            mode_of(&layout(&cache)[1].join(EPOCH_SIDECAR)),
+            0o600,
+            "the sidecar"
+        );
+
+        let elsewhere = root.join("elsewhere");
+        private_dirs(&elsewhere);
+        std::os::unix::fs::symlink(&elsewhere, base.join("spirv")).unwrap();
+        assert_eq!(
+            open_under(&base, CodegenTarget::SpirvVulkan).dir(),
             None,
             "a symlinked kind directory is not the user's own"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        let _ = std::fs::remove_dir_all(&base);
-        let _ = std::fs::remove_dir_all(&elsewhere);
+    /// Create `path` and its missing parents as the cache would, each the user's alone, whatever the umask.
+    fn private_dirs(path: &Path) {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .unwrap();
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// The directories of the shared layout under which `cache` keeps its entries: the entries' own, the epoch's,
+    /// the kind's and the base directory the environment names.
+    fn layout(cache: &KernelCache) -> [PathBuf; 4] {
+        let mut above = cache.dir().expect("an enabled cache").ancestors();
+        std::array::from_fn(|_| above.next().unwrap().to_path_buf())
+    }
+
+    /// What comes to be at a cache's path after it was opened is not read, whichever directory of the layout was
+    /// swapped: the cache reads and writes the directories it judged. The other tree is as private as the cache's
+    /// own, and its entry is a good one for the key, so nothing but the swap tells them apart.
+    #[test]
+    fn a_directory_swapped_in_after_the_open_is_neither_read_nor_written() {
+        for level in 0..4 {
+            let root = unique_tmp(&format!("swapped-{level}"));
+            let _ = std::fs::remove_dir_all(&root);
+            let cache = open_under(&root.join("base"), CodegenTarget::Nvptx);
+            let key = cache.key(&sample_body("swapped")).unwrap();
+            let dir = cache.dir().unwrap().to_path_buf();
+            let swapped = layout(&cache)[level].clone();
+
+            std::fs::rename(&swapped, root.join("moved")).unwrap();
+            let other = KernelCache::with_epoch(dir, cache.epoch.clone(), CodegenTarget::Nvptx);
+            other.store(&key, b"planted").unwrap();
+
+            assert_eq!(load(&cache, &key), None, "{swapped:?} was swapped");
+            cache.store(&key, b"own").unwrap();
+            assert_eq!(load(&cache, &key).as_deref(), Some(&b"own"[..]));
+            assert_eq!(
+                load(&other, &key).as_deref(),
+                Some(&b"planted"[..]),
+                "{swapped:?}: a publish must not reach the directory that took the path"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// An entry is loaded only if nobody but the user can have written it: one the group or others can write and a
+    /// symlink to a good one are misses, however good their bytes are, and the rebuild replaces them with a file
+    /// of the user's alone.
+    #[test]
+    fn an_entry_others_could_have_written_is_not_loaded() {
+        let root = unique_tmp("entry-writable");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = open_under(&root.join("base"), CodegenTarget::Nvptx);
+        let key = cache.key(&sample_body("entry_writable")).unwrap();
+        let path = cache.dir().unwrap().join(key.as_str());
+        cache.store(&key, b"cached").unwrap();
+        let published = mode_of(&path);
+
+        for writable in [0o620, 0o602] {
+            set_mode(&path, writable);
+            assert_eq!(load(&cache, &key), None, "mode {writable:o}");
+        }
+        assert_eq!(published, 0o600, "an entry is the user's alone");
+        set_mode(&path, 0o600);
+        assert_eq!(load(&cache, &key).as_deref(), Some(&b"cached"[..]));
+
+        let elsewhere = root.join("elsewhere");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert_eq!(load(&cache, &key), None, "a symlink to a good entry");
+
+        let rebuilt = cache
+            .load_or_build(&key, ROOMY, || Ok::<_, CodegenError>(b"rebuilt".to_vec()))
+            .unwrap();
+        assert!(rebuilt.built);
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(mode_of(&path), 0o600);
+        assert_eq!(load(&cache, &key).as_deref(), Some(&b"rebuilt"[..]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A directory of the layout that others could use, the base the environment names included, disables the
+    /// cache: what was put in it while it was shared is not loaded, and it is left as it was found.
+    #[test]
+    fn a_shared_directory_is_refused_with_what_was_put_in_it() {
+        for level in 0..4 {
+            let root = unique_tmp(&format!("shared-{level}"));
+            let _ = std::fs::remove_dir_all(&root);
+            let base = root.join("base");
+            let cache = open_under(&base, CodegenTarget::Nvptx);
+            let key = cache.key(&sample_body("shared")).unwrap();
+            cache.store(&key, b"planted").unwrap();
+            let shared = layout(&cache)[level].clone();
+            for mode in [0o777, 0o770, 0o755] {
+                set_mode(&shared, mode);
+                let again = open_under(&base, CodegenTarget::Nvptx);
+                assert_eq!(load(&again, &key), None, "{shared:?} at mode {mode:o}");
+                assert_eq!(again.dir(), None, "{shared:?} at mode {mode:o}");
+                assert_eq!(mode_of(&shared), mode, "{shared:?} is left as it was");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A base directory that is a symlink is refused, wherever it leads.
+    #[test]
+    fn a_base_directory_that_is_a_symlink_is_refused() {
+        let root = unique_tmp("base-link");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = open_under(&root.join("base"), CodegenTarget::Nvptx);
+        assert!(cache.dir().is_some());
+        std::os::unix::fs::symlink(root.join("base"), root.join("link")).unwrap();
+
+        let linked = open_under(&root.join("link"), CodegenTarget::Nvptx);
+
+        assert_eq!(linked.dir(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A cache whose directory was removed after it was opened still compiles, and keeps nothing: it makes no
+    /// directory again, whose permissions would be the umask's and which nobody would have judged.
+    #[test]
+    fn a_removed_directory_is_not_made_again() {
+        for level in 0..4 {
+            let root = unique_tmp(&format!("removed-{level}"));
+            let _ = std::fs::remove_dir_all(&root);
+            let llc = scripted_llc(&root.join("tools"), "22.1.5");
+            let toolchain = toolchain_of(&[("POOT_LLC", llc.to_str().unwrap())]);
+            let env = cache_dir_env(&root.join("base"));
+            let cache = KernelCache::open_in(CodegenTarget::Nvptx, &toolchain, &env);
+            let removed = layout(&cache)[level].clone();
+            std::fs::remove_dir_all(&removed).unwrap();
+
+            let body = sample_body("removed");
+            for _ in 0..2 {
+                let compiled = cache
+                    .load_or_compile(&body, ROOMY)
+                    .expect("a cache without its directory still compiles");
+                assert!(compiled.built(), "nothing is kept");
+                assert!(!removed.exists(), "{removed:?} was made again");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -1083,14 +1247,14 @@ mod tests {
                 "POOT_KERNEL_CACHE_DIR" => Some(base.to_str().unwrap().to_string()),
                 _ => None,
             });
-            assert_eq!(
-                kernel_cache_root(
+            assert!(
+                open_shared(
                     "rocm",
                     CodegenTarget::AmdGcn(AmdArch::gfx1151()),
                     &bare_toolchain(),
                     &env
-                ),
-                None,
+                )
+                .is_none(),
                 "POOT_KERNEL_CACHE={value}"
             );
             assert!(
@@ -1553,7 +1717,6 @@ mod tests {
     fn an_entry_stored_for_another_body_is_a_miss() {
         let dir = unique_tmp("foreign-id");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let cache =
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let key = cache.key(&sample_body("wanted")).unwrap();
@@ -1657,7 +1820,7 @@ mod tests {
     }
 
     /// The compiler's output is read under the limit: an artifact the toolchain produced longer than
-    /// `max_artifact_bytes` is refused and its scratch file is removed. Mutation: read the scratch with
+    /// `max_artifact_bytes` is refused and its working directory is removed. Mutation: read the output with
     /// `std::fs::read`; the typed refusal disappears and the compile returns the oversize artifact.
     #[test]
     fn a_compiled_artifact_over_the_limit_is_refused_and_its_scratch_removed() {
@@ -1667,31 +1830,109 @@ mod tests {
             KernelCache::with_epoch(dir.clone(), "0000000000000001".into(), CodegenTarget::Nvptx);
         let body = sample_body("artifact_compile_limit");
         let ir = crate::emit_llvm_ir(&body, CodegenTarget::Nvptx).unwrap();
-        let key = cache.entry_key(&body, &ir);
-        let whole = cache
-            .compile_ir(&key, &ir, ROOMY)
-            .expect("the sample body compiles");
-        let refused = cache
-            .compile_ir(&key, &ir, limit(whole.len() as u64 - 1))
-            .unwrap_err();
+        let (temp, (whole, refused)) = in_temp_dir("artifact-compile-limit", || {
+            let whole = cache
+                .compile_ir(&ir, ROOMY)
+                .expect("the sample body compiles");
+            let refused = cache.compile_ir(&ir, limit(whole.len() as u64 - 1));
+            (whole, refused.unwrap_err())
+        });
         assert!(
             matches!(refused, CodegenError::ArtifactTooLarge(over) if over.limit == whole.len() as u64 - 1),
             "{refused}"
         );
-        let leftovers = std::fs::read_dir(&dir).unwrap().count();
-        assert_eq!(leftovers, 0, "no scratch file survives a refusal");
+        assert_eq!(temp, Vec::<String>::new(), "no scratch survives a refusal");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An external compiler works in a new directory of the user's alone under the temporary directory, never in
+    /// the cache's: it is given a path, and what is at the cache's path need not be what the cache holds. The
+    /// scripted `llc` records where it was told to write and that directory's mode. A name already taken there is
+    /// passed over.
+    /// Mutations, each red: compile beside the cache's entries; give up on the first name that is taken.
     #[test]
-    fn scratch_path_parent_equals_artifact_path_parent() {
-        let want = unique_tmp("scratch-parent");
-        let _ = std::fs::remove_dir_all(&want);
+    fn the_compiler_works_outside_the_cache_in_a_directory_of_the_users_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = unique_tmp("scratch-outside");
+        let _ = std::fs::remove_dir_all(&root);
+        let llc = scripted_llc(&root.join("tools"), "22.1.5");
+        let told = root.join("told");
+        std::fs::write(
+            &llc,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = --version ]; then cat \"$0.version\"; exit 0; fi\n\
+                 for arg do ll=$p2; p2=$p1; p1=$arg; out=$arg; done\n\
+                 printf '%s\\n%s\\n' \"$out\" \"$(stat -c %a \"$(dirname \"$out\")\")\" > '{}'\n\
+                 cp \"$ll\" \"$out\"\n",
+                told.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&llc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let toolchain = toolchain_of(&[("POOT_LLC", llc.to_str().unwrap())]);
+        let base = root.join("cache");
+        let cache = KernelCache::open_in(CodegenTarget::Nvptx, &toolchain, &cache_dir_env(&base));
 
+        let taken: Vec<String> = (0..4)
+            .map(|nonce| format!("poot-scratch-{}-{nonce}", std::process::id()))
+            .collect();
+
+        let (left, ()) = in_temp_dir("scratch-outside", || {
+            for name in &taken {
+                std::fs::write(std::env::temp_dir().join(name), b"taken").unwrap();
+            }
+            cache
+                .load_or_compile(&sample_body("scratch_outside"), ROOMY)
+                .expect("a taken name is passed over");
+        });
+
+        let report = std::fs::read_to_string(&told).unwrap();
+        let (out, mode) = report.trim().split_once('\n').unwrap();
+        assert!(!Path::new(out).starts_with(&base), "{out}");
+        assert!(out.contains("/poot-scratch-"), "{out}");
+        assert_eq!(mode, "700", "{out}");
+        assert!(
+            !Path::new(out).parent().unwrap().exists(),
+            "{out} is removed"
+        );
+        assert_eq!(left, taken, "only the taken names are left");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Run `work` with `TMPDIR` at a new, empty directory, and return the names left in it with `work`'s result.
+    fn in_temp_dir<T>(name: &str, work: impl FnOnce() -> T) -> (Vec<String>, T) {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = unique_tmp(&format!("{name}-tmp"));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let outer_temp = std::env::var_os("TMPDIR");
+        // SAFETY: nextest gives every test its own process and `ENV_LOCK` serializes `cargo test` threads, so
+        // nothing else reads or writes the environment while this one does.
+        unsafe { std::env::set_var("TMPDIR", &temp) };
+
+        let done = work();
+
+        match outer_temp {
+            // SAFETY: as above.
+            Some(outer) => unsafe { std::env::set_var("TMPDIR", outer) },
+            // SAFETY: as above.
+            None => unsafe { std::env::remove_var("TMPDIR") },
+        }
+        let mut left: Vec<String> = std::fs::read_dir(&temp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = std::fs::remove_dir_all(&temp);
+        (left, done)
+    }
+
+    #[test]
+    fn compile_scratch_lies_beside_the_artifact_it_is_renamed_onto() {
         let target = CodegenTarget::AmdGcn(AmdArch::gfx1151());
-        let dir = kernel_cache_root("rocm", target, &bare_toolchain(), &cache_dir_env(&want))
-            .expect("an explicit, creatable directory");
-        let artifact_path = crate::artifact_path(&dir, "some_kernel_abc123", target);
+        let artifact_path = crate::artifact_path(Path::new("/out"), "some_kernel_abc123", target);
         let (scratch_ll, scratch_tmp) = crate::compile_scratch_paths(&artifact_path, 12345, 0);
 
         assert_eq!(
@@ -1705,8 +1946,6 @@ mod tests {
             artifact_path.parent(),
             "scratch .tmp must live in the same dir as the published artifact, same reason"
         );
-
-        let _ = std::fs::remove_dir_all(&want);
     }
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -1722,7 +1961,7 @@ mod tests {
     fn make_epoch(root: &Path, name: &str, age: Duration, now: SystemTime) -> PathBuf {
         let epoch_dir = root.join(name);
         let arch = epoch_dir.join("gfx1151");
-        std::fs::create_dir_all(&arch).unwrap();
+        private_dirs(&arch);
         std::fs::write(epoch_dir.join("EPOCH"), name).unwrap();
         std::fs::write(arch.join("entry.hsaco"), name).unwrap();
         set_mtime(&arch, now - age);
@@ -1736,46 +1975,14 @@ mod tests {
         set_mtime(path, now - age);
     }
 
-    #[test]
-    fn scratch_names_are_exactly_what_the_compiler_and_the_cache_write() {
-        let artifact = Path::new("/cache/kernel_ab12.hsaco");
-        let (ll, tmp) = crate::compile_scratch_paths(artifact, 4242, 7);
-        let cache = KernelCache::at("/cache", CodegenTarget::SpirvVulkan);
-        let key = kernel_entry_key(
-            "0123456789abcdef",
-            CodegenTarget::SpirvVulkan,
-            KernelId([9; 16]),
-            "; ModuleID = 'scratch'",
-        );
-        for scratch in [
-            ll,
-            tmp,
-            cache.scratch_path(Path::new("/cache"), &key, "tmp"),
-            cache.scratch_path(Path::new("/cache"), &key, "out"),
-        ] {
-            let name = scratch.file_name().unwrap().to_str().unwrap();
-            assert!(
-                is_scratch_name(name),
-                "{name} must be recognised as scratch"
-            );
-        }
-        for published in [
-            key.as_str(),
-            "kernel_ab12.hsaco",
-            "EPOCH",
-            "notes.tmp",
-            "a.b.c.ll",
-        ] {
-            assert!(
-                !is_scratch_name(published),
-                "{published} must not be taken for scratch"
-            );
-        }
+    /// [`prune_kind_root`] of the directory at `root`.
+    fn prune(root: &Path, current: &str, now: SystemTime) -> PruneReport {
+        prune_kind_root(&PrivateDir::open(root).unwrap(), root, current, now)
     }
 
     // SC-001
     #[test]
-    fn prune_keeps_current_and_newest_epochs_and_only_abandoned_scratch_goes() {
+    fn prune_keeps_current_and_newest_epochs_and_only_abandoned_temporaries_go() {
         let root = unique_tmp("prune-retention");
         let _ = std::fs::remove_dir_all(&root);
         let now = SystemTime::now();
@@ -1790,13 +1997,13 @@ mod tests {
             .collect();
         write_aged(&current.join("k1-0000000000000001.hsaco"), 5 * DAY, now);
         write_aged(
-            &current.join("kernel.hsaco.4242.0.ll"),
-            2 * SCRATCH_MIN_AGE,
+            &current.join("kernel.hsaco.4242.0.tmp"),
+            2 * TEMPORARY_MIN_AGE,
             now,
         );
         write_aged(
             &current.join("kernel.hsaco.4242.1.tmp"),
-            2 * SCRATCH_MIN_AGE,
+            2 * TEMPORARY_MIN_AGE,
             now,
         );
         write_aged(
@@ -1806,13 +2013,13 @@ mod tests {
         );
         write_aged(&current.join("notes.tmp"), 5 * DAY, now);
 
-        let report = prune_kind_root(&root, "cur", now);
+        let report = prune(&root, "cur", now);
 
         assert_eq!(
             report,
             PruneReport {
                 removed_epochs: 2,
-                removed_scratch: 2,
+                removed_temporaries: 2,
                 failures: 0
             }
         );
@@ -1826,13 +2033,13 @@ mod tests {
         }
         assert!(
             current.join("kernel.hsaco.4243.0.tmp").exists(),
-            "a recent scratch file may belong to a live compiler and must stay"
+            "a recent temporary may belong to a live writer and must stay"
         );
-        assert!(!current.join("kernel.hsaco.4242.0.ll").exists());
+        assert!(!current.join("kernel.hsaco.4242.0.tmp").exists());
         assert!(!current.join("kernel.hsaco.4242.1.tmp").exists());
         assert!(
             current.join("k1-0000000000000001.hsaco").exists(),
-            "an old published entry is not scratch"
+            "an old published entry is not a temporary"
         );
         assert!(current.join("notes.tmp").exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -1851,7 +2058,7 @@ mod tests {
             make_epoch(&root, name, Duration::from_secs(3600), now);
         }
 
-        let report = prune_kind_root(&root, "cur", now);
+        let report = prune(&root, "cur", now);
 
         assert_eq!(report, PruneReport::default());
         assert!(names.iter().all(|n| root.join(n).is_dir()));
@@ -1882,7 +2089,7 @@ mod tests {
         std::fs::create_dir_all(root.join("no-sidecar").join("gfx1151")).unwrap();
         set_mtime(&root.join("no-sidecar"), now - old);
 
-        let report = prune_kind_root(&root, "cur", now);
+        let report = prune(&root, "cur", now);
 
         assert_eq!(report.removed_epochs, 1, "{report:?}");
         assert!(!root.join("old-real").exists());
@@ -1942,44 +2149,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// A prune removes from the kind directory it holds, not from what is at its path since. Mutation: walk the
+    /// path the directory was named by; the other tree's old epoch goes.
+    #[test]
+    fn a_prune_removes_from_the_directory_it_holds() {
+        let base = unique_tmp("prune-held");
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, moved) = (base.join("rocm"), base.join("moved"));
+        let now = SystemTime::now();
+        let fill = || {
+            make_epoch(&root, "cur", Duration::ZERO, now);
+            for i in 0..=RETAINED_EPOCHS {
+                make_epoch(&root, &format!("old{i:02}"), DAY * (2 + i as u32), now);
+            }
+        };
+        fill();
+        let held = PrivateDir::open(&root).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        fill();
+        let oldest = format!("old{RETAINED_EPOCHS:02}");
+
+        let report = prune_kind_root(&held, &root, "cur", now);
+
+        assert_eq!(report.removed_epochs, 1, "{report:?}");
+        assert!(!moved.join(&oldest).exists());
+        assert!(root.join(&oldest).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The epoch directory and its sidecar of the cache over `base`.
+    fn epoch_of_cache(base: &Path) -> (KernelCache, PathBuf, PathBuf) {
+        let cache = open_under(base, CodegenTarget::SpirvVulkan);
+        let epoch = layout(&cache)[1].clone();
+        let sidecar = epoch.join(EPOCH_SIDECAR);
+        (cache, epoch, sidecar)
+    }
+
     // A hit refreshes the epoch's last-use time.
     #[test]
     fn an_idle_epoch_whose_sidecar_a_hit_refreshed_survives_the_prune() {
-        let root = unique_tmp("prune-refreshed");
-        let _ = std::fs::remove_dir_all(&root);
+        let base = unique_tmp("prune-refreshed");
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("spirv");
         let now = SystemTime::now();
+        let (cache, used, sidecar) = epoch_of_cache(&base);
         make_epoch(&root, "cur", Duration::ZERO, now);
         for i in 0..RETAINED_EPOCHS {
             make_epoch(&root, &format!("keep{i:02}"), DAY * (2 + i as u32), now);
         }
-        let used = make_epoch(&root, "used", 30 * DAY, now);
         make_epoch(&root, "unused", 30 * DAY, now);
-        let cache = KernelCache::at(&used, CodegenTarget::SpirvVulkan);
         let key = cache.key(&sample_body("refreshed")).unwrap();
         cache.store(&key, b"artifact").unwrap();
-        set_mtime(&root.join("used/EPOCH"), now - 30 * DAY);
+        set_mtime(&sidecar, now - 30 * DAY);
 
         assert_eq!(load(&cache, &key).as_deref(), Some(&b"artifact"[..]));
-        let report = prune_kind_root(&root, "cur", SystemTime::now());
+        let report = prune(&root, "cur", SystemTime::now());
 
-        assert!(
-            root.join("used").is_dir(),
-            "a used epoch must survive: {report:?}"
-        );
+        assert!(used.is_dir(), "a used epoch must survive: {report:?}");
         assert!(!root.join("unused").exists());
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn a_hit_within_the_refresh_interval_does_not_write_the_sidecar() {
-        let root = unique_tmp("refresh-interval");
-        let _ = std::fs::remove_dir_all(&root);
+        let base = unique_tmp("refresh-interval");
+        let _ = std::fs::remove_dir_all(&base);
         let now = SystemTime::now();
-        let arch = make_epoch(&root, "used", Duration::ZERO, now);
-        let cache = KernelCache::at(&arch, CodegenTarget::SpirvVulkan);
+        let (cache, _, sidecar) = epoch_of_cache(&base);
         let key = cache.key(&sample_body("interval")).unwrap();
         cache.store(&key, b"artifact").unwrap();
-        let sidecar = root.join("used/EPOCH");
         let recent = now - Duration::from_secs(10 * 60);
         set_mtime(&sidecar, recent);
 
@@ -1998,6 +2236,6 @@ mod tests {
             mtime(&sidecar) > stale,
             "a hit past the interval must refresh"
         );
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

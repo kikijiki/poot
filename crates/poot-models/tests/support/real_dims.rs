@@ -45,7 +45,7 @@ const QWEN_VOCAB: usize = 151_936;
 
 /// The checked-in `config.json` of `Qwen/Qwen3.8-27B`, read from the workspace at run time.
 fn qwen3_8_27b_config(workspace: &Path) -> serde_json::Value {
-    let path = workspace.join("crates/poot-llm/tests/fixtures/qwen38_27b_config.json");
+    let path = workspace.join("crates/poot-models/tests/data/qwen38_27b_config.json");
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))

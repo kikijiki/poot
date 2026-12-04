@@ -89,13 +89,13 @@ impl CompiledRegisters for LoweredRegisters {
 /// The planner's feedback from `device`'s compiler: probes lowered through `kernels`, their verdicts kept on disk
 /// beside the cache's entries (in the cache directory of the codegen epoch, so a toolchain change starts them
 /// afresh, and each named by the lowering of its probe, so a change to the emitter does too) and in memory only where
-/// the cache is disabled.
+/// the cache is disabled or cannot have a directory for them.
 pub(crate) fn register_feedback(
     device: Arc<dyn KernelRegisters>,
     kernels: KernelCache,
     max_artifact_bytes: std::num::NonZeroU64,
 ) -> RegisterFeedback {
-    let verdicts = kernels.dir().map(|dir| dir.join(VERDICTS));
+    let verdicts = kernels.subdirectory(VERDICTS);
     let lowered = LoweredRegisters {
         device,
         kernels,

@@ -8,23 +8,23 @@ kernel_assets! {
 
     PackedBf16RowGather {
         name: "packed_bf16_row_gather",
+        json: include_str!("../../assets/packed_bf16_row_gather.kir.json"),
         source: "packed_bf16_row_gather",
         entry: "__poot_kernel_packed_bf16_row_gather",
         params: 3,
-        dest: GraphPlan,
     },
     PackedBf16ToF32 {
         name: "packed_bf16_to_f32",
+        json: include_str!("../../assets/packed_bf16_to_f32.kir.json"),
         source: "packed_bf16_to_f32",
         entry: "__poot_kernel_packed_bf16_to_f32",
         params: 2,
-        dest: GraphPlan,
     },
     PackedE4m3RowGather {
         name: "packed_e4m3_row_gather",
+        json: include_str!("../../assets/packed_e4m3_row_gather.kir.json"),
         source: "packed_e4m3_row_gather",
         entry: "__poot_kernel_packed_e4m3_row_gather",
         params: 3,
-        dest: GraphPlan,
     },
 }

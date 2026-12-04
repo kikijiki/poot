@@ -20,9 +20,10 @@
 //!   ([`ProbeLowering`], POOT-1692).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
+use poot_runtime_common::{PrivateDir, PrivateFile};
 use poot_target::KernelCompiler;
 
 /// A kernel compiled only to learn its registers: the body the generator emits for one candidate tiling of a
@@ -158,33 +159,48 @@ pub trait ProbeLowering: CompiledRegisters {
     fn lowering(&self, probe: &RegisterProbe) -> Result<String, FeedbackError>;
 }
 
-/// An oracle whose verdicts are kept on disk, under `dir`, by compiler and lowering digest
+/// An oracle whose verdicts are kept on disk, in the user's own directory `dir`, by compiler and lowering digest
 /// ([`ProbeLowering`]): a probe is compiled once per compiler and lowering, and a later plan of the same graph reads
 /// the verdict back (a planner's compile cache is per process; the ROCm code-object cache is in memory only). A
-/// verdict file holds `registers local_bytes`. An error is not cached.
+/// verdict file holds `registers local_bytes`; it is read only if nobody but the user can have written it
+/// ([`PrivateDir::open_file`]) and written whole. An error is not cached.
 #[derive(Debug)]
 pub struct VerdictCache<O> {
     inner: O,
-    dir: PathBuf,
+    dir: PrivateDir,
     memory: Mutex<HashMap<blake3::Hash, RegisterVerdict>>,
 }
 
 impl<O: ProbeLowering> VerdictCache<O> {
-    /// `inner`'s verdicts, kept under `dir`.
-    pub fn new(inner: O, dir: impl Into<PathBuf>) -> Self {
+    /// `inner`'s verdicts, kept in `dir`.
+    pub fn new(inner: O, dir: PrivateDir) -> Self {
         Self {
             inner,
-            dir: dir.into(),
+            dir,
             memory: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The file of the verdict of a probe that lowers to `lowering`, under this cache's compiler.
-    fn path(&self, lowering: &str) -> PathBuf {
-        let compiler = blake3::hash(format!("{:?}", self.inner.compiler()).as_bytes());
-        self.dir
-            .join(&compiler.to_hex()[..16])
-            .join(blake3::hash(lowering.as_bytes()).to_hex().as_str())
+    /// The name of the directory of this cache's compiler's verdicts.
+    fn compiler_name(&self) -> String {
+        blake3::hash(format!("{:?}", self.inner.compiler()).as_bytes()).to_hex()[..16].to_owned()
+    }
+}
+
+/// The verdict in the file `name` of `dir`, if there is one to read there.
+fn read_verdict(dir: &PrivateDir, name: &str) -> Option<RegisterVerdict> {
+    let Ok(PrivateFile::Open(mut file)) = dir.open_file(name) else {
+        return None;
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let mut fields = text.split_whitespace().map(str::parse::<u32>);
+    match (fields.next(), fields.next()) {
+        (Some(Ok(registers)), Some(Ok(local_bytes))) => Some(RegisterVerdict {
+            registers,
+            local_bytes,
+        }),
+        _ => None,
     }
 }
 
@@ -198,29 +214,17 @@ impl<O: ProbeLowering> CompiledRegisters for VerdictCache<O> {
         if let Some(&verdict) = self.memory.lock().expect("the verdict map").get(&digest) {
             return Ok(verdict);
         }
-        let path = self.path(&self.inner.lowering(probe)?);
-        let read = std::fs::read_to_string(&path).ok().and_then(|text| {
-            let mut fields = text.split_whitespace().map(str::parse::<u32>);
-            match (fields.next(), fields.next()) {
-                (Some(Ok(registers)), Some(Ok(local_bytes))) => Some(RegisterVerdict {
-                    registers,
-                    local_bytes,
-                }),
-                _ => None,
-            }
-        });
-        let verdict = match read {
+        let name = blake3::hash(self.inner.lowering(probe)?.as_bytes()).to_hex();
+        // A directory that cannot be had, read or written is a slower planner, not a wrong one.
+        let kept = self.dir.open_dir(&self.compiler_name()).ok();
+        let verdict = match kept.as_ref().and_then(|dir| read_verdict(dir, &name)) {
             Some(verdict) => verdict,
             None => {
                 let verdict = self.inner.compile(probe)?;
-                // A cache that cannot be written is a slower planner, not a wrong one.
-                if let Some(parent) = path.parent()
-                    && std::fs::create_dir_all(parent).is_ok()
-                {
-                    let _ = std::fs::write(
-                        &path,
-                        format!("{} {}\n", verdict.registers, verdict.local_bytes),
-                    );
+                if let Some(dir) = &kept {
+                    let _ = dir.publish(&name, |file| {
+                        writeln!(file, "{} {}", verdict.registers, verdict.local_bytes)
+                    });
                 }
                 verdict
             }
@@ -315,7 +319,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("poot-verdict-cache-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let first = VerdictCache::new(counting(0), &dir);
+        let first = VerdictCache::new(counting(0), held(&dir));
         assert_eq!(first.compile(&probe("a")).unwrap().local_bytes, 0);
         assert_eq!(first.compile(&probe("a")).unwrap().local_bytes, 0);
         assert_eq!(
@@ -325,7 +329,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
-        let second = VerdictCache::new(counting(16), &dir);
+        let second = VerdictCache::new(counting(16), held(&dir));
         assert_eq!(
             second.compile(&probe("a")).unwrap().local_bytes,
             0,
@@ -386,7 +390,7 @@ mod tests {
                 fake: counting(0),
                 emitter: 1,
             },
-            &dir,
+            held(&dir),
         );
         assert!(!first.compile(&probe("a")).unwrap().spills());
 
@@ -395,7 +399,7 @@ mod tests {
                 fake: counting(16),
                 emitter: 2,
             },
-            &dir,
+            held(&dir),
         );
         assert!(
             second.compile(&probe("a")).unwrap().spills(),
@@ -406,13 +410,68 @@ mod tests {
                 fake: counting(16),
                 emitter: 1,
             },
-            &dir,
+            held(&dir),
         );
         assert!(
             !same.compile(&probe("a")).unwrap().spills(),
             "the first emitter's verdict is still on disk for its own kernel"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn held(dir: &std::path::Path) -> PrivateDir {
+        PrivateDir::open(dir).unwrap()
+    }
+
+    /// A verdict is read only from a file nobody but the user can have written: one the group can write, and a
+    /// symlink to a good one, are compiled again and replaced. A directory removed since it was opened keeps no
+    /// verdict and is not made again.
+    /// Mutation: read the file by its path, without judging it; the group-writable verdict is read.
+    #[test]
+    fn a_verdict_others_could_have_written_is_not_read() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir =
+            std::env::temp_dir().join(format!("poot-verdict-shared-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clean = VerdictCache::new(counting(0), held(&dir));
+        assert!(!clean.compile(&probe("a")).unwrap().spills());
+        let compiler = dir.join(clean.compiler_name());
+        let files: Vec<_> = std::fs::read_dir(&compiler)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [file] = files.as_slice() else {
+            panic!("one verdict: {files:?}")
+        };
+        let spills_now = || {
+            VerdictCache::new(counting(16), held(&dir))
+                .compile(&probe("a"))
+                .unwrap()
+                .spills()
+        };
+        let set_mode = |mode| {
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        set_mode(0o620);
+        assert!(spills_now(), "a verdict the group can write");
+        assert_eq!(
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "replaced"
+        );
+
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "200 0\n").unwrap();
+        std::fs::remove_file(file).unwrap();
+        symlink(&elsewhere, file).unwrap();
+        assert!(spills_now(), "a symlink to a verdict");
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "200 0\n");
+
+        let removed = VerdictCache::new(counting(16), held(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(removed.compile(&probe("a")).unwrap().spills());
+        assert!(!dir.exists(), "not made again");
     }
 
     /// Local memory of any size is a spill, a probe with no verdict does not hold, and two handles on the same compiler

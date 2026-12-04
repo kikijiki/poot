@@ -10,6 +10,7 @@ use clap::Parser as _;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
+mod left_runs;
 mod pod_limits;
 mod takeover;
 mod warm_window;
@@ -1843,6 +1844,7 @@ fn stale_run_abort_failure_keeps_the_pod_recorded_live() {
     let err = resolve_run(&db, &stuck, &args, &[], "abc", Duration::ZERO).unwrap_err();
     assert!(format!("{err:#}").contains("pod-1"), "{err:#}");
     assert_eq!(db.run_status("run-1").unwrap().as_deref(), Some("sweeping"));
+    assert_eq!(db.run_owner("run-1").unwrap(), Some(dead_owner()));
     assert_eq!(
         db.live_pods().unwrap().first().map(|p| p.status.as_str()),
         Some("busy")

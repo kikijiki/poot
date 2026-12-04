@@ -150,6 +150,14 @@ driver from another checkout, or from a shell entered before the driver changed,
 revisions, before anything is compiled, linked or served from the cache. To clear it, enter the shell again in the
 checkout that built the program, or rebuild there.
 
+The tools under the driver are pinned too: one mlir-aie release and one Peano source revision, recorded in
+`crates/poot-npu/aie-toolchain.pin`. The pin is compiled into the program, and the shell is built only from packages that
+match it. A driver that states another release or revision is a typed refusal that names it, at the same point. So is a
+`POOT_AIE_LLC` that is not, byte for byte, the `llc` of the driver's Peano.
+
+The pin names versions, not content. A repackaged or rebuilt mlir-aie that reports the same version passes, and so does a
+rebuilt Peano of the same revision. The LLVM libraries that `llc` loads are not compared either.
+
 ### Core ABI: element types and rounding
 
 A region's core and host buffers hold `F32`, `I32` or `BF16`, each as stored. Nothing widens a `BF16` buffer on the way
@@ -176,8 +184,8 @@ Verified on hardware, in a core handed to the compiler as a kernel body:
   infinity, subnormals (kept, not flushed), infinities and a sweep of other values. `NaN` inputs were not tested.
 - A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
 
-This is the compiler's ABI, not model support. The one `BF16` operand the planner admits for XDNA2 is the weight of a
-[matrix-unit matmul](#verified-matmul).
+This is the compiler's ABI, not model support. The planner admits a `BF16` operand for XDNA2 in two places: a
+[cast to `F32`](#verified-pointwise-f32-ops) and the weight of a [matrix-unit matmul](#verified-matmul).
 
 ### Matrix fragments
 
@@ -206,6 +214,12 @@ Pointwise ops run as serialized cores: the ordinary kernel body with its thread 
 measured on hardware against the CPU oracle; outside the domain nothing is promised. Activation slots and a carried running-sum
 state replay over changing inputs.
 
+- **Operands.** Each operand of an `F32` op is a dense tensor, read at the output element's broadcast position. A binary
+  op's second operand may also be a literal. A literal that is not finite is a typed refusal.
+- **Size.** One equation runs on one core over whole tensors. Its operands and its result must fit the tile memory twice
+  over (each stream is double buffered). Larger tensors are refused with a typed limit: nothing cuts an elementwise op
+  into runs or over tiles.
+
 | Op | Contract | Domain |
 | --- | --- | --- |
 | `add`, `sub` | Within 2 x 2^-23 of the larger operand (the adder is not round-to-nearest-even). | Finite operands, finite normal result |
@@ -215,6 +229,10 @@ state replay over changing inputs.
 | `tanh`, `erf` | Same bound; they saturate exactly. | Every finite input |
 | `sqrt` | Relative 4e-7 (software: bit-halving estimate, four Newton steps). | Positive normal numbers |
 | `max` | The larger operand, exactly. | Operands that are not NaN |
+| cast `BF16` to `F32` | The same value, bit for bit (subnormals kept). | Values that are not NaN |
+| cast `I32` to `F32` | The same integer, bit for bit. | Integers from -2^24 to 2^24, the range a compile proves of every such cast |
+
+Every other cast is refused for its dtypes.
 
 ### Verified: reductions, norms and gather
 
@@ -362,9 +380,10 @@ Intel NPUs have no public core ISA, so a program's artifact is one **graph** bui
    are configured when it is opened; a step of another width is a typed refusal before the vendor compiler runs.
 
 Lowered ops: `add`, `subtract`, `multiply`, `divide`, `maximum`, `greater-equal`, `exp`, `negative`, `sqrt`, `reduce-sum`,
-`reduce-max`, `matmul`, `gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`, `iota` (a constant range),
+`reduce-max`, `matmul`, `gather`, `reshape`, `transpose`, `broadcast`, `slice`, `concat`, `convert`,
 `dynamic_update_slice` and `scatter_update` (both row writes), and the [greedy pick](#greedy-pick) of a sampling head. A
-scalar literal becomes a constant.
+scalar literal becomes a constant. An `iota` range has no NPU op: the compiler folds it into a constant the graph reads like
+a weight.
 
 A `scatter_update` takes a slot map the graph declares inside the rows it writes, because the vendor graph checks no index.
 The vendor's scatter has no index that writes nothing, so padding rows go to a scratch row that is then dropped.
@@ -387,7 +406,7 @@ puts bytes on the NPU is refused.
 
 The NPU computes in FP16, and a vendor compiler narrows an F32 graph silently. poot makes narrowing an explicit step. When the
 device records a numerical contract (a normwise error bound measured against the F32 CPU oracle), `compile` runs
-`narrow_to_device_precision`, the first pass for this target:
+`narrow_to_device_precision`. Only the folding of ranges into constants and the merging of equal values run before it.
 
 1. Each F32 argument the graph computes on gets a `Cast` to FP16 on entry.
 2. All arithmetic runs in FP16.
@@ -396,7 +415,8 @@ device records a numerical contract (a normwise error bound measured against the
 A value the graph only moves is not narrowed. The vendor compiler also converts F32 tensors that a graph only moves, so poot
 passes such a tensor through the NPU as 32-bit integer words, which it moves unchanged. This covers a set of F32 values
 linked by moves (gathers, row writes, layout ops) where nothing computes any of them. If the graph computes on one, all
-of them are narrowed, so a copy it also publishes is the rounded one.
+of them are narrowed, so a copy it also publishes is the rounded one. An `F32` range follows the same rule: moved, it comes
+back exact; computed on, it is converted on entry. Two equal ranges are one value.
 
 The contract bounds the graph as a whole against its F32 evaluation, and the program's numerics class is `NarrowStorage`, the
 loosest tolerance. The FP16 types of the narrowed graph describe the region's interface, not every interior value: the interior

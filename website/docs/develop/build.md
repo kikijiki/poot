@@ -67,9 +67,18 @@ Compiled kernels are cached on disk and reused across processes.
 | Setting | Effect |
 | --- | --- |
 | `POOT_KERNEL_CACHE_DIR` | Cache directory, else `$XDG_CACHE_HOME/poot/kernels`, else `~/.cache/poot/kernels` |
-| `POOT_KERNEL_CACHE=0` (or `off`, `false`) | Disable the shared cache and use a per-process directory |
+| `POOT_KERNEL_CACHE=0` (or `off`, `false`) | Disable the cache: nothing is kept on disk |
 
 An entry is named by the LLVM IR of its kernel, the compiler and its version, and the code that runs the compiler. A change to poot that alters a kernel, or an LLVM upgrade, compiles that kernel again and never serves the old one, so builds of different checkouts can share a directory.
+
+The cache holds code the device runs, so the cache directory, and the directories poot makes in it, must be yours alone:
+
+- poot creates them with mode `0700`. If one of them is a symlink, belongs to another user or gives anyone else any permission (a directory you made with the usual `0755` does), poot changes nothing, logs a warning and runs without the cache.
+- If such a directory of yours was only readable by others, `chmod 700` is enough. If anyone else could write it, delete it.
+- An entry is loaded only if it is a regular file you own that nobody else can write. Any other is compiled again.
+- A cache keeps using the directories it opened, even if others are put at their paths. If they are removed while it is open, it does not make them again: it compiles kernels and keeps none. A restart makes them anew.
+- External compilers never work in the cache directory. They get a private directory under `TMPDIR`. `TMPDIR` must be a
+  directory where other users cannot rename your files, as a sticky `/tmp` is.
 
 The cache removes whole directories of an older compiler or toolchain once they have been idle for more than a day. Inside a directory that is still in use, entries are kept: a kernel that poot no longer emits stays on disk until you delete it, so clear the cache directory now and then if you change poot often.
 

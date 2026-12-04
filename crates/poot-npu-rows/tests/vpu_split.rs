@@ -519,18 +519,16 @@ fn the_igpu_reads_the_npu_prefills_kv_through_the_shared_homes() {
                 scale > 0.0,
                 "{name} head {head}: the reference cache is empty"
             );
-            let mut error = 0.0f64;
+            // Stricter than the shared bound: a cache holds no infinity either run may agree on.
             for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
                 assert!(
                     w.is_finite() && g.is_finite(),
                     "{name} head {head}: element {i} is {g} where the all-iGPU prefill holds {w}"
                 );
-                error = error.max(f64::from((g - w).abs()) / scale);
             }
-            assert!(
-                error <= KV_BOUND,
-                "{name} head {head}: error {error:.3e} exceeds {KV_BOUND}"
-            );
+            let error = poot_test_util::check_close_normwise(&got, &want, KV_BOUND as f32)
+                .unwrap_or_else(|far| panic!("{name} head {head}: {far} exceeds {KV_BOUND}"));
+            let error = f64::from(error);
             if error > worst.0 {
                 worst = (error, format!("{name} head {head}"));
             }
@@ -545,8 +543,9 @@ fn the_igpu_reads_the_npu_prefills_kv_through_the_shared_homes() {
 }
 
 /// The evidence behind SC-001's exact tokens: the NPU and the iGPU run the split prompt's two pieces as the
-/// same programs over one cache, and the last position's logits are compared. The greedy token must agree, and
-/// the receipt states the iGPU's margin between its two largest logits beside the devices' largest difference.
+/// same programs over one cache, and the last position's logits are compared. The greedy token must agree, a NaN
+/// logit or an infinity on one device only fails, and the receipt states the iGPU's margin between its two
+/// largest logits beside the devices' largest difference.
 ///
 /// Mutation: lower `RedOp::Sum` as `ReduceMax` in the NPU's `opset_op`; its attention and norms are wrong and
 /// its pick differs.
@@ -582,10 +581,7 @@ fn the_npu_picks_the_igpus_greedy_token_at_the_split_prompts_end() {
             if x > best.1 { (i, x) } else { best }
         })
         .0;
-    let difference = on_npu
-        .iter()
-        .zip(&on_igpu)
-        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let difference = poot_test_util::max_abs_error(&on_npu, &on_igpu);
     let scale = on_igpu.iter().fold(0.0f32, |m, v| m.max(v.abs()));
     println!(
         "RECEIPT last-position logits: iGPU top {first} ({:.4}), second {second} ({:.4}), margin {:.4}; NPU at \

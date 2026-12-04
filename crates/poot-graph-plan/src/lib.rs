@@ -83,7 +83,7 @@ pub use compile::{
 pub use entry_arena::EntryArena;
 pub use imported::ImportedKernel;
 #[cfg(any(test, feature = "test-support"))]
-pub use imported::{AssetDest, AssetEntry, MANIFEST, ProbeKernel};
+pub use imported::{AssetEntry, MANIFEST, ProbeKernel};
 pub use npu::{AieAbiRefusal, NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget};
 pub use passes::{
     AttentionDecline, BoundaryDescriptor, EXPERT_POOL, EXPERT_POOL_MAP, ExpertStackRefusal,

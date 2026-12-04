@@ -65,6 +65,7 @@ mod driver;
 mod error;
 mod graph;
 mod owner;
+mod stream;
 mod upload;
 
 pub use buffer::PtxBuffer;
@@ -73,6 +74,7 @@ pub use context::{PtxBinding, PtxContext};
 pub use error::PtxError;
 pub use graph::{PtxGraphExec, PtxSpan, PtxSyncEvent};
 pub use owner::PtxNativeCounters;
+pub use stream::QUEUED_COMMAND_BOUND;
 
 #[cfg(test)]
 mod tests;

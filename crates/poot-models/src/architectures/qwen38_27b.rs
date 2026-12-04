@@ -1307,10 +1307,8 @@ mod tests {
     /// gated attention, the `model.language_model.` names.
     #[test]
     fn the_real_checkpoint_config_reads_into_the_pinned_dimensions() {
-        let config: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../poot-llm/tests/fixtures/qwen38_27b_config.json"
-        ))
-        .unwrap();
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/data/qwen38_27b_config.json")).unwrap();
         let p = Qwen35Params::from_raw(&RawConfig::HfJson {
             config: &config,
             generation: None,

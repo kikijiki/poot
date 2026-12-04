@@ -9,9 +9,9 @@ kernel_assets! {
 
     CopyWords {
         name: "copy_words",
+        json: include_str!("../../assets/copy_words.kir.json"),
         source: "copy_words",
         entry: "__poot_kernel_copy_words",
         params: 2,
-        dest: GraphPlan,
     },
 }
