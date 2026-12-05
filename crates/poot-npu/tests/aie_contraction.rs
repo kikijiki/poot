@@ -20,11 +20,12 @@ mod common;
 
 use std::time::Duration;
 
+use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::Device;
 use poot_executor_parity::Fixture;
 use poot_graph_ir::op::OpKind;
-use poot_graph_ir::{Builder, FragmentDtype, MatmulPrecision, OperandPrecision, TensorType};
+use poot_graph_ir::{Builder, FragmentDtype, MatmulPrecision, OperandPrecision, Slot, TensorType};
 use poot_graph_plan::{
     AieSchedule, Capability, CompileLimits, CompileOptions, KernelChoice, Program, Target, compile,
 };
@@ -33,9 +34,10 @@ use poot_npu::XdnaConfig;
 use poot_npu_artifacts::AieLimitRefusal;
 use poot_target::Queried;
 use poot_tensor::DType;
+use poot_tensor::HostTensor;
 use poot_tensor::float::{bf16_to_f32, f32_to_bf16};
 
-use common::{Const, Stream, constant, constant_bf16, npu, refusal_of, store};
+use common::{Const, Stream, constant, constant_bf16, npu, refusal_of, slot_key, store};
 use poot_npu::test_support::worst_against;
 
 /// A matmul of constants `a [m, k]` and `b [k, n]`, with the magnitude sum `|a| |b|` of every output, which
@@ -142,7 +144,12 @@ fn planned(program: &Program, name: &str) -> Planned {
         .graph()
         .eqns()
         .iter()
-        .filter(|eqn| matches!(eqn.op, OpKind::MatMul { .. }))
+        .filter(|eqn| {
+            matches!(
+                eqn.op,
+                OpKind::MatMul { .. } | OpKind::DenseContraction { .. }
+            )
+        })
         .collect();
     let [eqn] = matmuls.as_slice() else {
         panic!("{name}: expected one matmul, found {}", matmuls.len());
@@ -411,32 +418,29 @@ fn a_one_tile_contraction_chains_and_a_tiled_one_is_a_region_of_its_own() {
 /// link fails in `aiecc` ("exceeds the [1:1048576] range").
 #[test]
 fn a_contraction_no_tiling_fits_is_refused_before_linking() {
-    for extents in [[8192, 4, 4], [1024, 16, 1], [2, (1 << 20) + 512, 1]] {
-        let Some(mut npu) = npu() else { return };
+    // Prime M > MAX_INVOCATIONS (4096) with K too wide for Mode M or stride > 2^20 cannot be tiled.
+    for [m, k, n] in [[8191, 8191, 4], [5003, 8192, 1], [5003, (1 << 20) + 512, 1]] {
+        let Some(npu) = npu() else { return };
         let target = npu.engine.device().target();
-        let case = matmul("past every tiling", extents, (0, 0), 1);
+        let builder = Builder::for_tests();
+        let x = builder.constant("a", TensorType::f32(vec![m, k])).unwrap();
+        let w = builder.constant("b", TensorType::f32(vec![k, n])).unwrap();
+        let out = builder.matmul(x, w).unwrap();
+        let graph = builder.finish(out).unwrap();
         let admitted = compile(
-            &case.fixture.graph,
+            &graph,
             &target,
             &CompileOptions {
                 npu: Some(poot_npu::npu_lowering()),
                 ..CompileOptions::new(CompileLimits::STANDARD)
             },
         );
-        if admitted.is_ok() {
-            // Reached only if planning admitted it: load it, so the failure names what the toolchain says of
-            // a program planning should have refused.
-            let ran = poot_executor_parity::run_outputs(&mut npu.engine, target, &case.fixture);
-            panic!(
-                "{extents:?} was admitted for the NPU; loading and running it gave: {}",
-                match ran {
-                    Ok(_) => "a result".to_string(),
-                    Err(e) => e.to_string(),
-                }
-            );
-        }
-        let refusal = refusal_of(case.fixture.graph.clone(), target);
-        assert_eq!(refusal.missing, Capability::AieSchedule, "{extents:?}");
+        assert!(
+            admitted.is_err(),
+            "[{m}, {k}, {n}] was unexpectedly admitted for the NPU"
+        );
+        let refusal = refusal_of(graph, target);
+        assert_eq!(refusal.missing, Capability::AieSchedule, "[{m}, {k}, {n}]");
     }
     check(vec![matmul(
         "the longest shim loop 1023x16x1",
@@ -477,7 +481,7 @@ fn a_contraction_longer_than_a_run_may_be_is_refused_or_split_further() {
     {
         let Some(mut npu) = npu() else { return };
         let target = npu.engine.device().target();
-        let case = matmul("past a run", [511, 1 << 16, 1], (0, 0), 1);
+        let case = matmul("past a run", [1, 1 << 24, 1], (0, 0), 1);
         let options = CompileOptions {
             npu: Some(poot_npu::npu_lowering()),
             ..CompileOptions::new(CompileLimits::STANDARD)
@@ -994,4 +998,486 @@ fn the_matrix_unit_contract_holds_on_a_heavy_tailed_bank() {
         return;
     };
     eprintln!("bank: the largest error / (k 2^-23 sum) over every element is {measured:.4}");
+}
+
+/// Compute `|a| @ |b|` for a batched contraction `[batch, m, k] x [batch, k, n]` (with optional BF16 rounding
+/// and optional transposed `B[n, k]` when `batch == 1`).
+fn batched_magnitude_sums(
+    a: &[f32],
+    b: &[f32],
+    [batch, m, k, n]: [usize; 4],
+    b_transposed: bool,
+    narrow_bf16: bool,
+) -> Vec<f32> {
+    let norm = |v: f32| {
+        if narrow_bf16 {
+            bf16_to_f32(f32_to_bf16(v)).abs()
+        } else {
+            v.abs()
+        }
+    };
+    let mut terms = vec![0.0f32; batch * m * n];
+    for bi in 0..batch {
+        for r in 0..m {
+            let a_row = &a[(bi * m + r) * k..(bi * m + r + 1) * k];
+            for c in 0..n {
+                let mut sum = 0.0f32;
+                if b_transposed {
+                    let b_row = &b[c * k..(c + 1) * k];
+                    for kk in 0..k {
+                        sum += norm(a_row[kk]) * norm(b_row[kk]);
+                    }
+                } else {
+                    let b_base = bi * k * n + c;
+                    for kk in 0..k {
+                        sum += norm(a_row[kk]) * norm(b[b_base + kk * n]);
+                    }
+                }
+                terms[(bi * m + r) * n + c] = sum;
+            }
+        }
+    }
+    terms
+}
+
+/// Run a 3D `[1, m, k] x BF16[k, n]` (or transposed `Transpose(BF16[n, k])`) contraction on XDNA2 and hold
+/// every element to its numerical contract against the CPU oracle.
+fn run_model_bf16_projection(
+    name: &'static str,
+    [m, k, n]: [usize; 3],
+    transposed_weight: bool,
+    policy: MatmulPrecision,
+    seed: u64,
+) {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let mut s = Stream(seed);
+    let a = s.linear(m * k, -1.5, 1.5);
+    let b = s.linear(k * n, -0.5, 0.5);
+    let builder = Builder::for_tests();
+    let x = builder
+        .slot_named(Slot::Activation, "x", TensorType::f32(vec![1, m, k]))
+        .unwrap();
+    let (w_shape, out) = if transposed_weight {
+        let w = builder
+            .constant("w", TensorType::new(vec![n, k], DType::BF16))
+            .unwrap();
+        let wt = builder.transpose(w, vec![1, 0]).unwrap();
+        (vec![n, k], builder.matmul(x, wt).unwrap())
+    } else {
+        let w = builder
+            .constant("w", TensorType::new(vec![k, n], DType::BF16))
+            .unwrap();
+        (vec![k, n], builder.matmul(x, w).unwrap())
+    };
+    let graph = builder.finish(out).unwrap();
+    let w_const = constant_bf16("w", &w_shape, |i| b[i]);
+    let fixture = Fixture {
+        name,
+        graph,
+        store: store(&[w_const]),
+        steps: vec![vec![StepFixture {
+            key: slot_key("x"),
+            tensor: HostTensor::f32(vec![1, m, k], a.clone()),
+        }]],
+    };
+    let program = compiled(&fixture, &target, policy);
+    let plan = planned(&program, name);
+    assert_eq!(program.regions().len(), 1, "{name}: one artifact");
+    let narrow = plan.precision != OperandPrecision::Exact;
+    let declared = poot_graph_plan::with_operand_precision(
+        &fixture.graph,
+        &target,
+        policy,
+        Some(&poot_npu::npu_lowering()),
+    )
+    .unwrap();
+    let outputs =
+        poot_executor_parity::run_outputs_under(&mut npu.engine, target, &fixture, policy)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(
+        npu.engine.device().kernels_loaded(),
+        1,
+        "{name}: must load into one hardware context"
+    );
+    let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+    assert_eq!(outputs[0].shape(), [1, m, n], "{name}: output shape");
+    let (got, want) = (outputs[0].to_f32().unwrap(), want.to_f32().unwrap());
+    let terms = batched_magnitude_sums(&a, &b, [1, m, k, n], transposed_weight, narrow);
+    let (worst, at) = worst_against(&plan.contract, &[], &terms, &got, &want);
+    eprintln!(
+        "{name}: {:?}, runs={}, {} worst error/allowed {worst:.4}",
+        plan.multiply,
+        npu.engine.device().kernel_runs(),
+        plan.contract.id
+    );
+    assert!(
+        worst <= 1.0,
+        "{name} ({}): element {at}: NPU computed {}, oracle {}, contract {:?} over terms {}",
+        plan.contract.id,
+        got[at],
+        want[at],
+        plan.contract.bound,
+        terms[at]
+    );
+}
+
+/// POOT-1725: Qwen2.5-0.5B 3D projections (`K/V`, `Q/O`) and oversized FFN contractions (`gate/up`, `down`),
+/// both as untransposed `MatMul` and as folded transposed `DenseContraction`, run on XDNA2 within 1 hardware
+/// context and meet their numerical contracts against the CPU oracle.
+///
+/// Mutation: drop the `im * cm * k` row offset in `stage_and_run_chunked` (copy chunk 0 of `A` for every `im`);
+/// multi-invocation FFN gate/up and down fail `worst <= 1.0` on rows past the first chunk.
+#[test]
+fn model_shape_projections_and_ffn_run_on_the_npu() {
+    // K/V projection [1, 64, 896] x [896, 128]
+    run_model_bf16_projection(
+        "qwen2 kv matmul 1x64x896x128",
+        [64, 896, 128],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4041,
+    );
+    run_model_bf16_projection(
+        "qwen2 kv dense_contraction 1x64x896x128",
+        [64, 896, 128],
+        true,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4042,
+    );
+    // Q/O projection [1, 64, 896] x [896, 896]
+    run_model_bf16_projection(
+        "qwen2 qo matmul 1x64x896x896",
+        [64, 896, 896],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4043,
+    );
+    run_model_bf16_projection(
+        "qwen2 qo dense_contraction 1x64x896x896",
+        [64, 896, 896],
+        true,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4044,
+    );
+    // FFN gate/up [1, 64, 896] x [896, 4864] (multi-invocation)
+    run_model_bf16_projection(
+        "qwen2 ffn gate_up matmul 1x64x896x4864",
+        [64, 896, 4864],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4045,
+    );
+    run_model_bf16_projection(
+        "qwen2 ffn gate_up dense_contraction 1x64x896x4864",
+        [64, 896, 4864],
+        true,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4046,
+    );
+    // FFN down [1, 64, 4864] x [4864, 896] (multi-invocation)
+    run_model_bf16_projection(
+        "qwen2 ffn down matmul 1x64x4864x896",
+        [64, 4864, 896],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4047,
+    );
+    run_model_bf16_projection(
+        "qwen2 ffn down dense_contraction 1x64x4864x896",
+        [64, 4864, 896],
+        true,
+        MatmulPrecision::DEFAULT,
+        0x1010_2020_3030_4048,
+    );
+}
+
+/// POOT-1725: the Qwen2.5-0.5B `M = 1` vocabulary head (`[1, 1, 896] x BF16[896, 151936]` and folded
+/// `Transpose(BF16[151936, 896])`, where `151936 = 128 * 1187` has a prime factor past the shim's 4-loop
+/// repeat limit) runs on XDNA2 via Mode N streaming and multi-invocation `inv_n` chunking in 1 hardware
+/// context, meeting its numerical contract against the CPU oracle.
+///
+/// Mutation: drop the `in_ * cn` column offset when scattering `C` in `stage_and_run_chunked`; the second half
+/// of the 151936 vocabulary logits stays unpopulated and fails `worst <= 1.0`.
+#[test]
+fn model_shape_vocab_head_runs_on_the_npu() {
+    run_model_bf16_projection(
+        "qwen2 vocab matmul 1x1x896x151936",
+        [1, 896, 151_936],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x2020_3030_4040_5051,
+    );
+    run_model_bf16_projection(
+        "qwen2 vocab dense_contraction narrow 1x1x896x151936",
+        [1, 896, 151_936],
+        true,
+        MatmulPrecision::DEFAULT,
+        0x2020_3030_4040_5052,
+    );
+    run_model_bf16_projection(
+        "qwen2 vocab dense_contraction exact 1x1x896x151936",
+        [1, 896, 151_936],
+        true,
+        MatmulPrecision::Exact,
+        0x2020_3030_4040_5053,
+    );
+}
+
+/// Run a 4D batched two-runtime-F32-operand contraction `[1, heads, m, k] x [1, heads, k, n]` on XDNA2 over
+/// two distinct runtime input steps under `policy` and hold every element of every step to its contract.
+fn run_batched_runtime_f32(
+    name: &'static str,
+    [heads, m, k, n]: [usize; 4],
+    policy: MatmulPrecision,
+    seed: u64,
+) {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let builder = Builder::for_tests();
+    let qa = builder
+        .slot_named(Slot::Activation, "a", TensorType::f32(vec![1, heads, m, k]))
+        .unwrap();
+    let kb = builder
+        .slot_named(Slot::Activation, "b", TensorType::f32(vec![1, heads, k, n]))
+        .unwrap();
+    let out = builder.matmul(qa, kb).unwrap();
+    let graph = builder.finish(out).unwrap();
+    let mut s = Stream(seed);
+    let step_data: Vec<(Vec<f32>, Vec<f32>)> = (0..2)
+        .map(|_| {
+            (
+                s.linear(heads * m * k, -1.5, 1.5),
+                s.linear(heads * k * n, -1.5, 1.5),
+            )
+        })
+        .collect();
+    let steps = step_data
+        .iter()
+        .map(|(a, b)| {
+            vec![
+                StepFixture {
+                    key: slot_key("a"),
+                    tensor: HostTensor::f32(vec![1, heads, m, k], a.clone()),
+                },
+                StepFixture {
+                    key: slot_key("b"),
+                    tensor: HostTensor::f32(vec![1, heads, k, n], b.clone()),
+                },
+            ]
+        })
+        .collect();
+    let fixture = Fixture {
+        name,
+        graph,
+        store: store(&[]),
+        steps,
+    };
+    let program = compiled(&fixture, &target, policy);
+    let plan = planned(&program, name);
+    assert_eq!(program.regions().len(), 1, "{name}: one artifact");
+    let narrow = plan.precision != OperandPrecision::Exact;
+    let declared = poot_graph_plan::with_operand_precision(
+        &fixture.graph,
+        &target,
+        policy,
+        Some(&poot_npu::npu_lowering()),
+    )
+    .unwrap();
+    let outputs =
+        poot_executor_parity::run_outputs_under(&mut npu.engine, target, &fixture, policy)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(
+        npu.engine.device().kernels_loaded(),
+        1,
+        "{name}: one hardware context across both replay steps"
+    );
+    let mut oracle = oracle_for(&declared, &fixture.store);
+    for (step_idx, ((a, b), got_tensor)) in step_data.iter().zip(&outputs).enumerate() {
+        let want = oracle(&fixture.steps[step_idx]);
+        assert_eq!(
+            got_tensor.shape(),
+            [1, heads, m, n],
+            "{name} step {step_idx}: shape"
+        );
+        let (got, want) = (got_tensor.to_f32().unwrap(), want.to_f32().unwrap());
+        let terms = batched_magnitude_sums(a, b, [heads, m, k, n], false, narrow);
+        let (worst, at) = worst_against(&plan.contract, &[], &terms, &got, &want);
+        eprintln!(
+            "{name} step {step_idx}: {:?}, {} worst error/allowed {worst:.4}",
+            plan.multiply, plan.contract.id
+        );
+        assert!(
+            worst <= 1.0,
+            "{name} step {step_idx} ({}): element {at}: NPU computed {}, oracle {}, contract {:?} over terms {}",
+            plan.contract.id,
+            got[at],
+            want[at],
+            plan.contract.bound,
+            terms[at]
+        );
+    }
+}
+
+/// POOT-1725: Qwen2.5-0.5B 4D batched attention matmuls with two runtime F32 activation operands (`Q @ K^T`
+/// `[1, 14, 64, 64] x [1, 14, 64, 256]` and `probs @ V` `[1, 14, 64, 256] x [1, 14, 256, 64]`) replay over
+/// changing inputs on XDNA2 under both `MatmulPrecision::DEFAULT` (narrowed matrix unit) and
+/// `MatmulPrecision::Exact` (exact scalar F32), meeting their numerical contracts.
+///
+/// Mutation: drop the `ib * cb * k * n` batch offset for `B` in `stage_and_run_chunked`; `probs @ V` reads
+/// head-chunk 0's `V` for later heads and fails `worst <= 1.0`.
+#[test]
+fn model_shape_batched_runtime_f32_attention_contractions_run_on_the_npu() {
+    run_batched_runtime_f32(
+        "qwen2 qkt narrow 1x14x64x64x256",
+        [14, 64, 64, 256],
+        MatmulPrecision::DEFAULT,
+        0x3030_4040_5050_6061,
+    );
+    run_batched_runtime_f32(
+        "qwen2 qkt exact 1x14x64x64x256",
+        [14, 64, 64, 256],
+        MatmulPrecision::Exact,
+        0x3030_4040_5050_6062,
+    );
+    run_batched_runtime_f32(
+        "qwen2 pv narrow 1x14x64x256x64",
+        [14, 64, 256, 64],
+        MatmulPrecision::DEFAULT,
+        0x3030_4040_5050_6063,
+    );
+    run_batched_runtime_f32(
+        "qwen2 pv exact 1x14x64x256x64",
+        [14, 64, 256, 64],
+        MatmulPrecision::Exact,
+        0x3030_4040_5050_6064,
+    );
+}
+
+/// POOT-1725: splitting `M` (Mode M row streaming and multi-invocation `inv_m` chunking) and non-multiple-of-4
+/// fragment rows (`M = 6` with full 4-row block + 2-row tail, both single-step and carried `k_steps > 1`, plus
+/// chunked `x @ x` self-product) run on XDNA2 and meet their numerical contracts against the CPU oracle.
+///
+/// Mutation: omit the tail-row emission (`emit_tail`) in `fragment.rs`; rows 4 and 5 of `M = 6` stay garbage
+/// and fail `worst <= 1.0`.
+#[test]
+fn model_shape_m_splitting_and_tail_rows_run_on_the_npu() {
+    // Non-multiple-of-4 rows on the matrix unit: single-step and carried (k_steps > 1), untransposed & transposed.
+    run_model_bf16_projection(
+        "tail rows single-step 1x6x32x16",
+        [6, 32, 16],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x4040_5050_6060_7071,
+    );
+    run_model_bf16_projection(
+        "tail rows carried 1x6x2048x64",
+        [6, 2048, 64],
+        false,
+        MatmulPrecision::DEFAULT,
+        0x4040_5050_6060_7072,
+    );
+    run_model_bf16_projection(
+        "tail rows carried transposed 1x6x2048x64",
+        [6, 2048, 64],
+        true,
+        MatmulPrecision::DEFAULT,
+        0x4040_5050_6060_7073,
+    );
+
+    // Previously-refused M-split shapes now run on XDNA2 under Exact scalar (Mode M / multi-invocation):
+    for (name, [m, k, n], seed) in [
+        ("m-streamed 1024x16x1", [1024, 16, 1], 0x4040_5050_6060_7074),
+        ("m-streamed 2000x4x1", [2000, 4, 1], 0x4040_5050_6060_7075),
+        ("m-chunked 8192x4x4", [8192, 4, 4], 0x4040_5050_6060_7076),
+    ] {
+        let Some(mut npu) = npu() else { return };
+        let target = npu.engine.device().target();
+        let case = matmul(name, [m, k, n], (0, 0), seed);
+        let program = compiled(&case.fixture, &target, MatmulPrecision::Exact);
+        let plan = planned(&program, name);
+        let mut oracle = oracle_for(&case.fixture.graph, &case.fixture.store);
+        let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &case.fixture)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = oracle(&case.fixture.steps[0]);
+        let (got, want) = (outputs[0].to_f32().unwrap(), want.to_f32().unwrap());
+        let (worst, at) = worst_against(&plan.contract, &[], &case.terms, &got, &want);
+        eprintln!(
+            "{name}: runs={}, {} worst error/allowed {worst:.4}",
+            npu.engine.device().kernel_runs(),
+            plan.contract.id
+        );
+        assert!(
+            worst <= 1.0,
+            "{name} ({}): element {at}: NPU computed {}, oracle {}",
+            plan.contract.id,
+            got[at],
+            want[at]
+        );
+    }
+
+    // Previously-refused prompt-step F32 matmul [32, 2048] x [2048, 2048] now runs via multi-invocation M cut!
+    {
+        let Some(mut npu) = npu() else { return };
+        let target = npu.engine.device().target();
+        let mut s = Stream(0x4040_5050_6060_7077);
+        let a = s.linear(32 * 2048, -1.5, 1.5);
+        let b = s.linear(2048 * 2048, -1.5, 1.5);
+        let builder = Builder::for_tests();
+        let x = builder
+            .constant("a", TensorType::f32(vec![32, 2048]))
+            .unwrap();
+        let w = builder
+            .constant("b", TensorType::f32(vec![2048, 2048]))
+            .unwrap();
+        let out = builder.matmul(x, w).unwrap();
+        let fixture = Fixture {
+            name: "prompt step narrow 32x2048x2048",
+            graph: builder.finish(out).unwrap(),
+            store: store(&[
+                constant("a", &[32, 2048], |i| a[i]),
+                constant("b", &[2048, 2048], |i| b[i]),
+            ]),
+            steps: vec![Vec::new()],
+        };
+        let program = compiled(&fixture, &target, MatmulPrecision::DEFAULT);
+        let plan = planned(&program, fixture.name);
+        let declared = poot_graph_plan::with_operand_precision(
+            &fixture.graph,
+            &target,
+            MatmulPrecision::DEFAULT,
+            Some(&poot_npu::npu_lowering()),
+        )
+        .unwrap();
+        let outputs = poot_executor_parity::run_outputs_under(
+            &mut npu.engine,
+            target,
+            &fixture,
+            MatmulPrecision::DEFAULT,
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", fixture.name));
+        assert!(
+            npu.engine.device().kernel_runs() > 1,
+            "32x2048x2048 should split across multiple sequential invocations"
+        );
+        assert_eq!(npu.engine.device().kernels_loaded(), 1);
+        let want = oracle_for(&declared, &fixture.store)(&fixture.steps[0]);
+        let (got, want) = (outputs[0].to_f32().unwrap(), want.to_f32().unwrap());
+        let terms = batched_magnitude_sums(&a, &b, [1, 32, 2048, 2048], false, true);
+        let (worst, at) = worst_against(&plan.contract, &[], &terms, &got, &want);
+        eprintln!(
+            "{}: runs={}, {} worst error/allowed {worst:.4}",
+            fixture.name,
+            npu.engine.device().kernel_runs(),
+            plan.contract.id
+        );
+        assert!(
+            worst <= 1.0,
+            "{} ({}): element {at}: NPU computed {}, oracle {}",
+            fixture.name,
+            plan.contract.id,
+            got[at],
+            want[at]
+        );
+    }
 }

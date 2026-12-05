@@ -495,10 +495,23 @@ fn tile(data: &[f32], outer: usize, inner: usize, hk: usize, vpk: usize, hd: usi
     out
 }
 
+/// How the converter writes GGUF projections and the PLE conv kernel.
+#[derive(Clone, Copy, Default)]
+struct ConvertOptions {
+    /// Merge `(hc_*_down, hc_*_inject)`, `(attn_qkv, attn_gate)` and `(ssm_beta, ssm_alpha)` along
+    /// the output rows (`_SHARED_INPUT_MERGES` in `conversion/qwen4exp.py`).
+    merged_shared_inputs: bool,
+}
+
 /// The HF fixture's tensors as llama.cpp's converter writes them for `qwen4exp`.
 fn convert(fixture: &Fixture) -> Vec<Converted> {
+    convert_with(fixture, ConvertOptions::default())
+}
+
+fn convert_with(fixture: &Fixture, opts: ConvertOptions) -> Vec<Converted> {
     let text = &fixture.config["text_config"];
     let n = |f: &str| Fixture::count(text, f);
+    let trunk_layers = n("num_hidden_layers");
     let (hk, hv, d) = (
         n("linear_num_key_heads"),
         n("linear_num_value_heads"),
@@ -511,7 +524,13 @@ fn convert(fixture: &Fixture) -> Vec<Converted> {
         n("moe_intermediate_size"),
         n("hidden_size"),
     );
+    let (hc, rank) = (n("hc_count"), n("hc_lowrank"));
+    let stream = hc * w;
+    let conv_dim = 2 * hk * d + hv * d;
+    let value_dim = hv * d;
     let mut out = Vec::new();
+    let mut mtp_fc: BTreeMap<&str, Vec<f32>> = BTreeMap::new();
+    let mut merges: BTreeMap<(usize, &'static str), [Option<Vec<f32>>; 2]> = BTreeMap::new();
     for (key, entry) in fixture.store.iter() {
         let key = key.as_str();
         let (shape, data) = (entry.shape(), values(entry));
@@ -529,9 +548,16 @@ fn convert(fixture: &Fixture) -> Vec<Converted> {
             .and_then(|r| r.split_once('.'))
         {
             Some((l, rest)) => (Some(l.parse::<usize>().unwrap()), rest),
-            None => (None, key),
+            None => match key
+                .strip_prefix("mtp.layers.")
+                .and_then(|r| r.split_once('.'))
+            {
+                Some((l, rest)) => (Some(trunk_layers + l.parse::<usize>().unwrap()), rest),
+                None => (None, key),
+            },
         };
         let blk = |s: &str| format!("blk.{}.{s}", layer.unwrap());
+        let mtp_blk = |s: &str| format!("blk.{trunk_layers}.{s}");
         match (layer, rest) {
             (None, "model.language_model.embed_tokens.weight") => {
                 add("token_embd.weight", shape, data)
@@ -546,7 +572,38 @@ fn convert(fixture: &Fixture) -> Vec<Converted> {
             (None, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight") => {
                 add("output_hc_up.weight", shape, data)
             }
-            (Some(_), _) => {
+            (None, "mtp.pre_fc_norm_embedding.weight") => {
+                add(&mtp_blk("nextn.enorm.weight"), shape, plus_one(&data))
+            }
+            (None, "mtp.pre_fc_norm_hidden.weight") => {
+                add(&mtp_blk("nextn.hnorm.weight"), shape, plus_one(&data))
+            }
+            (None, "mtp.hyper_connection_mixer.hc_norm.weight") => add(
+                &mtp_blk("nextn.hc_head_norm.weight"),
+                shape,
+                plus_one(&data),
+            ),
+            (None, "mtp.hyper_connection_mixer.input_mix_weight_down.weight") => {
+                add(&mtp_blk("nextn.hc_head_down.weight"), shape, data)
+            }
+            (None, "mtp.hyper_connection_mixer.input_mix_weight_up.weight") => {
+                add(&mtp_blk("nextn.hc_head_up.weight"), shape, data)
+            }
+            (None, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight") => {
+                mtp_fc.insert(rest, data);
+                if mtp_fc.len() == 2 {
+                    let fe = mtp_fc.remove("mtp.fc_embedding.weight").unwrap();
+                    let fh = mtp_fc.remove("mtp.fc_hidden.weight").unwrap();
+                    // `torch.cat([fc_embedding, fc_hidden], dim=1)` (`[w, 2 * w]`).
+                    let mut eh = Vec::with_capacity(2 * w * w);
+                    for row in 0..w {
+                        eh.extend_from_slice(&fe[row * w..(row + 1) * w]);
+                        eh.extend_from_slice(&fh[row * w..(row + 1) * w]);
+                    }
+                    add(&mtp_blk("nextn.eh_proj.weight"), vec![w, 2 * w], eh);
+                }
+            }
+            (Some(l), _) => {
                 let site = |s: &str| if s == "attn" { "attn" } else { "ffn" };
                 if let Some(tail) = rest
                     .strip_prefix("attn_hyper_connection.")
@@ -557,14 +614,46 @@ fn convert(fixture: &Fixture) -> Vec<Converted> {
                     })
                 {
                     let (s, tail) = tail;
-                    let (name, data) = match tail {
-                        "hc_norm.weight" => ("norm", plus_one(&data)),
-                        "input_mix_weight_down.weight" => ("down", data),
-                        "input_mix_weight_up.weight" => ("up", data),
-                        "block_inject_weight.weight" => ("inject", data),
-                        other => panic!("{other}"),
+                    let merged_name = if s == "attn" {
+                        "hc_attn_down_inject.weight"
+                    } else {
+                        "hc_ffn_down_inject.weight"
                     };
-                    add(&blk(&format!("hc_{}_{name}.weight", site(s))), shape, data);
+                    match tail {
+                        "hc_norm.weight" => {
+                            add(
+                                &blk(&format!("hc_{}_norm.weight", site(s))),
+                                shape,
+                                plus_one(&data),
+                            );
+                        }
+                        "input_mix_weight_up.weight" => {
+                            add(&blk(&format!("hc_{}_up.weight", site(s))), shape, data);
+                        }
+                        "input_mix_weight_down.weight" if opts.merged_shared_inputs => {
+                            let slot = merges.entry((l, merged_name)).or_default();
+                            slot[0] = Some(data);
+                            if let [Some(down), Some(inj)] = slot {
+                                let cat = [down.as_slice(), inj.as_slice()].concat();
+                                add(&blk(merged_name), vec![rank + hc, stream], cat);
+                            }
+                        }
+                        "block_inject_weight.weight" if opts.merged_shared_inputs => {
+                            let slot = merges.entry((l, merged_name)).or_default();
+                            slot[1] = Some(data);
+                            if let [Some(down), Some(inj)] = slot {
+                                let cat = [down.as_slice(), inj.as_slice()].concat();
+                                add(&blk(merged_name), vec![rank + hc, stream], cat);
+                            }
+                        }
+                        "input_mix_weight_down.weight" => {
+                            add(&blk(&format!("hc_{}_down.weight", site(s))), shape, data);
+                        }
+                        "block_inject_weight.weight" => {
+                            add(&blk(&format!("hc_{}_inject.weight", site(s))), shape, data);
+                        }
+                        other => panic!("{other}"),
+                    }
                     continue;
                 }
                 match rest {
@@ -621,23 +710,64 @@ fn convert(fixture: &Fixture) -> Vec<Converted> {
                         let (qk, cols) = (2 * hk * d, shape[1]);
                         let mut converted = data[..qk * cols].to_vec();
                         converted.extend(tile(&data[qk * cols..], 1, cols, hk, vpk, d));
-                        add(&blk("attn_qkv.weight"), shape, converted);
+                        if opts.merged_shared_inputs {
+                            let slot = merges.entry((l, "attn_qkv_gate.weight")).or_default();
+                            slot[0] = Some(converted);
+                            if let [Some(qkv), Some(z)] = slot {
+                                let cat = [qkv.as_slice(), z.as_slice()].concat();
+                                add(
+                                    &blk("attn_qkv_gate.weight"),
+                                    vec![conv_dim + value_dim, w],
+                                    cat,
+                                );
+                            }
+                        } else {
+                            add(&blk("attn_qkv.weight"), shape, converted);
+                        }
                     }
-                    "linear_attn.in_proj_z.weight" => add(
-                        &blk("attn_gate.weight"),
-                        shape.clone(),
-                        tile(&data, 1, shape[1], hk, vpk, d),
-                    ),
-                    "linear_attn.in_proj_b.weight" => add(
-                        &blk("ssm_beta.weight"),
-                        shape.clone(),
-                        tile(&data, 1, shape[1], hk, vpk, 1),
-                    ),
-                    "linear_attn.in_proj_a.weight" => add(
-                        &blk("ssm_alpha.weight"),
-                        shape.clone(),
-                        tile(&data, 1, shape[1], hk, vpk, 1),
-                    ),
+                    "linear_attn.in_proj_z.weight" => {
+                        let converted = tile(&data, 1, shape[1], hk, vpk, d);
+                        if opts.merged_shared_inputs {
+                            let slot = merges.entry((l, "attn_qkv_gate.weight")).or_default();
+                            slot[1] = Some(converted);
+                            if let [Some(qkv), Some(z)] = slot {
+                                let cat = [qkv.as_slice(), z.as_slice()].concat();
+                                add(
+                                    &blk("attn_qkv_gate.weight"),
+                                    vec![conv_dim + value_dim, w],
+                                    cat,
+                                );
+                            }
+                        } else {
+                            add(&blk("attn_gate.weight"), shape.clone(), converted);
+                        }
+                    }
+                    "linear_attn.in_proj_b.weight" => {
+                        let converted = tile(&data, 1, shape[1], hk, vpk, 1);
+                        if opts.merged_shared_inputs {
+                            let slot = merges.entry((l, "ssm_beta_alpha.weight")).or_default();
+                            slot[0] = Some(converted);
+                            if let [Some(b), Some(a)] = slot {
+                                let cat = [b.as_slice(), a.as_slice()].concat();
+                                add(&blk("ssm_beta_alpha.weight"), vec![2 * hv, w], cat);
+                            }
+                        } else {
+                            add(&blk("ssm_beta.weight"), shape.clone(), converted);
+                        }
+                    }
+                    "linear_attn.in_proj_a.weight" => {
+                        let converted = tile(&data, 1, shape[1], hk, vpk, 1);
+                        if opts.merged_shared_inputs {
+                            let slot = merges.entry((l, "ssm_beta_alpha.weight")).or_default();
+                            slot[1] = Some(converted);
+                            if let [Some(b), Some(a)] = slot {
+                                let cat = [b.as_slice(), a.as_slice()].concat();
+                                add(&blk("ssm_beta_alpha.weight"), vec![2 * hv, w], cat);
+                            }
+                        } else {
+                            add(&blk("ssm_alpha.weight"), shape.clone(), converted);
+                        }
+                    }
                     "linear_attn.conv1d.weight" => {
                         // `[channels, 1, kernel]` squeezed; only the value channels are tiled.
                         let (qk, kernel) = (2 * hk * d, shape[2]);
@@ -708,6 +838,7 @@ fn fixture_kvs(fixture: &Fixture, p: &Qwen4ExpParams) -> Kvs {
     let text = &fixture.config["text_config"];
     let n = |f: &str| Fixture::count(text, f) as u32;
     let layers = n("num_hidden_layers") as usize;
+    let mtp_layers = u32::from(p.mtp);
     let kinds: Vec<bool> = text["layer_types"]
         .as_array()
         .unwrap()
@@ -719,7 +850,10 @@ fn fixture_kvs(fixture: &Fixture, p: &Qwen4ExpParams) -> Kvs {
     let rotary = (head_dim as f64 * text["partial_rotary_factor"].as_f64().unwrap()).round() as u32;
     let mut kvs: Kvs = vec![
         ("general.architecture", GgufValue::Str("qwen4exp".into())),
-        ("qwen4exp.block_count", GgufValue::U32(layers as u32)),
+        (
+            "qwen4exp.block_count",
+            GgufValue::U32(layers as u32 + mtp_layers),
+        ),
         (
             "qwen4exp.context_length",
             GgufValue::U32(n("max_position_embeddings")),
@@ -802,7 +936,12 @@ fn fixture_kvs(fixture: &Fixture, p: &Qwen4ExpParams) -> Kvs {
         ),
         (
             "qwen4exp.attention.compress_ratios",
-            u32s(kinds.iter().map(|&full| if full { ratio } else { 0 })),
+            u32s(
+                kinds
+                    .iter()
+                    .map(|&full| if full { ratio } else { 0 })
+                    .chain(std::iter::repeat_n(ratio, mtp_layers as usize)),
+            ),
         ),
         (
             "tokenizer.ggml.tokens",
@@ -813,6 +952,12 @@ fn fixture_kvs(fixture: &Fixture, p: &Qwen4ExpParams) -> Kvs {
             GgufValue::U32(n("eos_token_id")),
         ),
     ];
+    if mtp_layers > 0 {
+        let nextn_key: &'static str = Box::leak(
+            crate::components::gdn_names::converter::nextn_key("qwen4exp").into_boxed_str(),
+        );
+        kvs.push((nextn_key, GgufValue::U32(mtp_layers)));
+    }
     // The converter writes the interval only as a default; state it when the pattern is regular.
     if let Some(interval) = kinds.iter().position(|&full| full).map(|i| i + 1)
         && kinds
@@ -1086,4 +1231,794 @@ fn a_gguf_config_the_family_cannot_configure_is_refused_typed() {
         refuse(&|kvs, _| set(kvs, "qwen4exp.ssm.inner_size", GgufValue::U32(7))),
         ("qwen4exp.ssm.inner_size", ConfigReason::Unsupported)
     );
+    let nextn_key: &'static str =
+        Box::leak(crate::components::gdn_names::converter::nextn_key("qwen4exp").into_boxed_str());
+    assert_eq!(
+        refuse(&|kvs, _| set(kvs, nextn_key, GgufValue::U32(3))),
+        (nextn_key, ConfigReason::Exceeds { max: 3 })
+    );
+    assert_eq!(
+        refuse(&|kvs, _| {
+            set(kvs, "qwen4exp.block_count", GgufValue::U32(4));
+            set(kvs, nextn_key, GgufValue::U32(2));
+        }),
+        (nextn_key, ConfigReason::Unsupported)
+    );
+    assert_eq!(
+        refuse(&|kvs, _| {
+            set(kvs, "qwen4exp.block_count", GgufValue::U32(4));
+            set(kvs, nextn_key, GgufValue::U32(1));
+            set(kvs, ratios, u32s([0, 0, 2, 0]));
+        }),
+        (ratios, ConfigReason::Unsupported)
+    );
+}
+
+/// Encode `data` (`[rows, cols]` f32, `cols` a multiple of 32) as packed `Q8_0` blocks.
+fn pack_q8_0(shape: [usize; 2], data: &[f32]) -> poot_quant::PackedPayload {
+    use poot_quant::format::WeightFormat;
+    use poot_quant::{PackedPayload, PackedWeight, SourceRole};
+    use poot_tensor::float::f32_to_f16;
+
+    assert_eq!(shape[0] * shape[1], data.len());
+    assert_eq!(shape[1] % 32, 0);
+    let mut bytes = Vec::with_capacity(data.len() / 32 * 34);
+    for block in data.as_chunks::<32>().0 {
+        let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let d_bits = f32_to_f16(d);
+        let d_round = poot_tensor::float::f16_to_f32(d_bits);
+        bytes.extend_from_slice(&d_bits.to_le_bytes());
+        for &v in block {
+            let q = if d_round == 0.0 {
+                0i8
+            } else {
+                (v / d_round).round().clamp(-128.0, 127.0) as i8
+            };
+            bytes.push(q as u8);
+        }
+    }
+    let weight = PackedWeight::try_new(WeightFormat::Q8_0, shape).unwrap();
+    PackedPayload::try_new(weight, vec![(SourceRole::Blocks, StoredBytes::from(bytes))]).unwrap()
+}
+
+/// POOT-1736 SC-001 (merged shared-input GGUF projections + F16 `ple_conv1d.weight`):
+/// 1. `hc_{attn,ffn}_down_inject.weight`, `attn_qkv_gate.weight` and `ssm_beta_alpha.weight` map as
+///    `WeightView::RowRange` slices without host expansion, and with exact F32 values match the HF
+///    checkpoint's logits and carried state bit for bit.
+/// 2. When `blk.1.ple_conv1d.weight` is stored as `F16` (`ggml_type = 1`, as in
+///    `Qwen4-35B-A3B-UD-Q6_K_XL`) and the merged projections are stored as packed `Q8_0`, the store
+///    and weight map keep `F16` and `Packed(Q8_0)` (never widened to `f32`), the step compiles on
+///    ROCm, PTX and wgpu/Vulkan with `w.l1.ple.conv` remaining a 2-byte `F16` buffer, and the GGUF
+///    logits match the HF reference within `Q8_0` quantization error.
+///
+/// Mutation: drop `DType::F16` from `Weight::checked` (`components/linear.rs`) or swap the row
+/// ranges of `hc_attn_down_inject`; the build or the parity assertion fails red.
+#[test]
+fn merged_shared_input_projections_and_f16_ple_conv_match_hf_without_f32_widening() {
+    use poot_graph_plan::{CompileLimits, CompileOptions, Target, WeightFormats};
+    use poot_target::{Backend, DeviceCaps, ElementKind};
+    use poot_tensor::float::f32_to_f16;
+    use poot_weights::{
+        GdnRole, HandleFormat, HyperRole, HyperSite, PleRole, WeightId, WeightRole,
+    };
+
+    let fixture = fixture();
+    let hf_params = Qwen4ExpParams::from_raw(&fixture.raw()).unwrap();
+    let kvs = fixture_kvs(&fixture, &hf_params);
+    let tensors = convert_with(
+        &fixture,
+        ConvertOptions {
+            merged_shared_inputs: true,
+        },
+    );
+    let directory: Vec<Listed> = tensors
+        .iter()
+        .map(|t| Listed {
+            name: t.name.clone(),
+            ne: t.shape.iter().rev().map(|&d| d as u64).collect(),
+            ggml_type: u32::from(t.name == "blk.1.ple_conv1d.weight"),
+            shard: 0,
+            offset: 0,
+        })
+        .collect();
+    let index = index_of(&kvs, directory);
+
+    // 1. Exact F32 merged projections + F16 `ple_conv1d.weight` (BF16 fixture values are exact in
+    // normal-range F16): matches HF reference logits and carried state.
+    let mut exact_store = WeightStore::builder();
+    for t in &tensors {
+        let entry = if t.name == "blk.1.ple_conv1d.weight" {
+            let bytes: Vec<u8> = t
+                .data
+                .iter()
+                .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                .collect();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F16, t.shape.clone(), bytes.into()).unwrap(),
+            )
+        } else {
+            let bytes: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F32, t.shape.clone(), bytes.into()).unwrap(),
+            )
+        };
+        exact_store.insert(t.name.clone(), entry).unwrap();
+    }
+    let exact_store = exact_store.build();
+    let exact_model = built_from_gguf(&index, &exact_store).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        exact_model
+            .weights()
+            .handle(WeightId::layer(1, WeightRole::Ple(PleRole::Conv)))
+            .unwrap()
+            .format,
+        HandleFormat::Dense(DType::F16),
+        "ple_conv1d.weight stays Dense(F16), never widened to F32"
+    );
+    let case = Case::new(fixture.clone());
+    let want = Reference::new(&fixture).forward(&case.tokens, case.cap);
+    let (logits, _) = run_step(&*exact_model, &exact_store, case.cap, &case.tokens, 0, &[]);
+    assert_logits(
+        "merged + f16 ple_conv",
+        case.vocab(),
+        &logits,
+        &want.logits,
+        0,
+    );
+
+    // 2. Packed `Q8_0` merged projections + `F16` `ple_conv1d.weight`: stays packed + F16 through
+    // planning on ROCm, PTX and wgpu/Vulkan.
+    let mut packed_store = WeightStore::builder();
+    for t in &tensors {
+        let is_merged = t.name.ends_with("hc_attn_down_inject.weight")
+            || t.name.ends_with("hc_ffn_down_inject.weight")
+            || t.name.ends_with("attn_qkv_gate.weight")
+            || t.name.ends_with("ssm_beta_alpha.weight");
+        let entry = if t.name == "blk.1.ple_conv1d.weight" {
+            let bytes: Vec<u8> = t
+                .data
+                .iter()
+                .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+                .collect();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F16, t.shape.clone(), bytes.into()).unwrap(),
+            )
+        } else if is_merged {
+            WeightEntry::Packed(std::sync::Arc::new(pack_q8_0(
+                [t.shape[0], t.shape[1]],
+                &t.data,
+            )))
+        } else {
+            let bytes: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F32, t.shape.clone(), bytes.into()).unwrap(),
+            )
+        };
+        packed_store.insert(t.name.clone(), entry).unwrap();
+    }
+    let packed_store = packed_store.build();
+    let packed_model = built_from_gguf(&index, &packed_store).unwrap_or_else(|e| panic!("{e}"));
+    for id in [
+        WeightId::layer(0, WeightRole::Hyper(HyperSite::Attn, HyperRole::MixDown)),
+        WeightId::layer(0, WeightRole::Hyper(HyperSite::Attn, HyperRole::Inject)),
+        WeightId::layer(0, WeightRole::Gdn(GdnRole::Qkv)),
+        WeightId::layer(0, WeightRole::Gdn(GdnRole::Z)),
+        WeightId::layer(0, WeightRole::Gdn(GdnRole::Beta)),
+        WeightId::layer(0, WeightRole::Gdn(GdnRole::Alpha)),
+    ] {
+        assert!(
+            matches!(
+                packed_model.weights().handle(id).unwrap().format,
+                HandleFormat::Packed(pw) if pw.format() == poot_quant::format::WeightFormat::Q8_0
+            ),
+            "{id} stays Packed(Q8_0)"
+        );
+    }
+    let shape = StepShape::new(
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(4).unwrap(),
+        NonZeroUsize::new(8).unwrap(),
+    );
+    let traced = packed_model
+        .trace(
+            &StepSpec::step(shape),
+            poot_graph_ir::TraceLimits::for_tests(),
+        )
+        .unwrap();
+    let bound = poot_graph_plan::bind_packed_weights(
+        &traced,
+        &WeightFormats::from_weight_map(packed_model.weights()),
+    )
+    .unwrap();
+    for (name, backend) in [
+        ("ROCm", Backend::AmdGcn(poot_target::AmdArch::gfx1151())),
+        ("PTX", Backend::Nvptx),
+        ("wgpu", Backend::SpirvVulkan),
+    ] {
+        let caps = DeviceCaps {
+            memory_budget_bytes: Some(8 << 30),
+            ..poot_test_util::device_caps::default_caps_for(backend)
+        };
+        let staged = poot_graph_plan::test_support::compile_single(
+            &bound,
+            Target::Gpu { backend, caps },
+            &CompileOptions::new(CompileLimits::STANDARD),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let f16_conv = staged.stages().any(|(_, _, stage)| {
+            let g = stage.graph();
+            g.consts().iter().any(|&cid| {
+                g.meta(cid).name().as_deref() == Some("w.l1.ple.conv")
+                    && stage.storage().storage(cid).buffer_storage().element() == ElementKind::F16
+            })
+        });
+        assert!(
+            f16_conv,
+            "{name}: w.l1.ple.conv must remain a 2-byte F16 buffer on device"
+        );
+    }
+}
+
+/// POOT-1736 SC-001 (`nextn_predict_layers = 1` MTP `draft` program):
+/// Converting an HF `qwen4_exp` checkpoint with `mtp_num_hidden_layers = 1` into GGUF
+/// (`nextn_predict_layers = 1`, merged shared-input projections, `blk.3.nextn.*`) produces the exact
+/// same trunk `step` logits, `hidden_carry` multi-stream residual, `draft` catch-up logits, and
+/// chained one-token `draft` logits as the HF model, and compiles on ROCm, PTX and wgpu/Vulkan
+/// without widening packed `Q8_0` MTP weights.
+///
+/// Mutation: swap the `[e_norm, h_norm]` concatenation order in `trace::trace_mtp` or carry collapsed
+/// `[rows, tokens, width]` instead of `[rows, tokens, streams * width]`; the `draft` parity or
+/// compilation fails red.
+#[test]
+fn nextn_mtp_gguf_matches_hf_draft_chain_and_compiles_for_every_backend() {
+    use crate::io::ProgramId;
+    use crate::model::HiddenCarry;
+    use poot_eval::test_support::weight_map_oracle::eval_mapped;
+    use poot_graph_ir::{Slot, SlotKey};
+    use poot_graph_plan::{CompileLimits, CompileOptions, Target, WeightFormats};
+    use poot_target::{Backend, DeviceCaps};
+    use poot_tensor::HostTensor;
+
+    let fx = mtp_fixture();
+    let hf_model = built(&fx);
+    assert!(
+        hf_model.schema().draft().is_some(),
+        "HF MTP fixture declares draft"
+    );
+
+    let hf_params = Qwen4ExpParams::from_raw(&fx.raw()).unwrap();
+    assert!(hf_params.mtp);
+    let kvs = fixture_kvs(&fx, &hf_params);
+    let tensors = convert_with(
+        &fx,
+        ConvertOptions {
+            merged_shared_inputs: true,
+        },
+    );
+    let directory: Vec<Listed> = tensors
+        .iter()
+        .map(|t| Listed {
+            name: t.name.clone(),
+            ne: t.shape.iter().rev().map(|&d| d as u64).collect(),
+            ggml_type: 0,
+            shard: 0,
+            offset: 0,
+        })
+        .collect();
+    let index = index_of(&kvs, directory);
+    let mut gguf_store = WeightStore::builder();
+    for t in &tensors {
+        let bytes: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        gguf_store
+            .insert(
+                t.name.clone(),
+                WeightEntry::Dense(
+                    DenseWeight::try_new(DType::F32, t.shape.clone(), bytes.into()).unwrap(),
+                ),
+            )
+            .unwrap();
+    }
+    let gguf_store = gguf_store.build();
+    let gguf_model = built_from_gguf(&index, &gguf_store).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        gguf_model.schema().draft().is_some(),
+        "GGUF MTP fixture declares draft"
+    );
+
+    let carry = HiddenCarry {
+        positions: NonZeroUsize::new(4).unwrap(),
+    };
+    let eval_chain =
+        |model: &dyn Model, store: &WeightStore| -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+            let formats = WeightFormats::from_weight_map(model.weights());
+            let mut state: BTreeMap<String, HostTensor> = BTreeMap::new();
+            let run = |state: &mut BTreeMap<String, HostTensor>,
+                       program: ProgramId,
+                       fed: &[i32],
+                       start: i32|
+             -> Vec<f32> {
+                let shape = StepShape::new(
+                    NonZeroUsize::MIN,
+                    NonZeroUsize::new(fed.len()).unwrap(),
+                    NonZeroUsize::new(8).unwrap(),
+                )
+                .with_logits(LogitRows::All)
+                .with_hidden(Some(carry));
+                let g = model
+                    .trace(
+                        &StepSpec::new(program, shape),
+                        poot_graph_ir::TraceLimits::for_tests(),
+                    )
+                    .unwrap();
+                let g = poot_graph_plan::bind_packed_weights(&g, &formats).unwrap();
+                let slots = [
+                    (
+                        SlotKey::new(Slot::Token, None),
+                        HostTensor::i32(vec![1, fed.len()], fed.to_vec()),
+                    ),
+                    (
+                        SlotKey::new(Slot::Pos, None),
+                        HostTensor::i32(
+                            vec![1, fed.len()],
+                            (start..start + fed.len() as i32).collect(),
+                        ),
+                    ),
+                ];
+                let names: Vec<String> = g
+                    .state()
+                    .map(|(inp, _)| g.meta(inp).name().unwrap().into_owned())
+                    .collect();
+                let held: Vec<HostTensor> = g
+                    .state()
+                    .zip(&names)
+                    .map(|((inp, _), name)| {
+                        state.get(name).cloned().unwrap_or_else(|| {
+                            let aval = g.aval(inp);
+                            match aval.dtype {
+                                DType::I32 => {
+                                    HostTensor::i32(aval.shape.clone(), vec![0; aval.numel()])
+                                }
+                                _ => HostTensor::zeros_of(aval.dtype, aval.shape.clone()),
+                            }
+                        })
+                    })
+                    .collect();
+                let (logits, next) = eval_mapped(&g, store, model.weights(), &slots, &held);
+                state.extend(names.into_iter().zip(next));
+                logits.as_f32().unwrap().to_vec()
+            };
+            let step_logits = run(&mut state, ProgramId::STEP, &[3, 17, 47, 5], 0);
+            let carried = state["hidden_carry"].as_f32().unwrap().to_vec();
+            assert_eq!(carried.len(), 4 * 64, "carry holds [1, 4, hc * width]");
+            let catch_up = run(&mut state, ProgramId::DRAFT, &[17, 47, 5], 0);
+            let chain1 = run(&mut state, ProgramId::DRAFT, &[22], 3);
+            let chain2 = run(&mut state, ProgramId::DRAFT, &[9], 4);
+            (step_logits, catch_up, chain1, chain2)
+        };
+
+    let (hf_step, hf_catch, hf_c1, hf_c2) = eval_chain(&*hf_model, &fx.store);
+    let (gg_step, gg_catch, gg_c1, gg_c2) = eval_chain(&*gguf_model, &gguf_store);
+    let as_f64 = |v: &[f32]| -> Vec<f64> { v.iter().map(|&x| f64::from(x)).collect() };
+    assert_close("mtp trunk step", &gg_step, &as_f64(&hf_step));
+    assert_close("mtp catch-up", &gg_catch, &as_f64(&hf_catch));
+    assert_close("mtp chain 1", &gg_c1, &as_f64(&hf_c1));
+    assert_close("mtp chain 2", &gg_c2, &as_f64(&hf_c2));
+    assert_ne!(
+        gg_c1, gg_c2,
+        "recycled hidden carry and QSA cache evolve across chain steps"
+    );
+
+    // Compile `draft` with packed Q8_0 `nextn.eh_proj` and `hc_*_down_inject` on ROCm, PTX and wgpu.
+    let mut packed = WeightStore::builder();
+    for t in &tensors {
+        let pack = t.name == "blk.3.nextn.eh_proj.weight"
+            || t.name == "blk.3.hc_attn_down_inject.weight"
+            || t.name == "blk.3.hc_ffn_down_inject.weight";
+        let entry = if pack {
+            WeightEntry::Packed(std::sync::Arc::new(pack_q8_0(
+                [t.shape[0], t.shape[1]],
+                &t.data,
+            )))
+        } else {
+            let bytes: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F32, t.shape.clone(), bytes.into()).unwrap(),
+            )
+        };
+        packed.insert(t.name.clone(), entry).unwrap();
+    }
+    let packed = packed.build();
+    let packed_model = built_from_gguf(&index, &packed).unwrap();
+    for tokens in [1, 3] {
+        let shape = StepShape::new(
+            NonZeroUsize::MIN,
+            NonZeroUsize::new(tokens).unwrap(),
+            NonZeroUsize::new(8).unwrap(),
+        )
+        .with_hidden(Some(carry));
+        let g = packed_model
+            .trace(
+                &StepSpec::draft(shape),
+                poot_graph_ir::TraceLimits::for_tests(),
+            )
+            .unwrap();
+        let g = poot_graph_plan::bind_packed_weights(
+            &g,
+            &WeightFormats::from_weight_map(packed_model.weights()),
+        )
+        .unwrap();
+        for (name, backend) in [
+            ("ROCm", Backend::AmdGcn(poot_target::AmdArch::gfx1151())),
+            ("PTX", Backend::Nvptx),
+            ("wgpu", Backend::SpirvVulkan),
+        ] {
+            let caps = DeviceCaps {
+                memory_budget_bytes: Some(8 << 30),
+                ..poot_test_util::device_caps::default_caps_for(backend)
+            };
+            poot_graph_plan::test_support::compile_single(
+                &g,
+                Target::Gpu { backend, caps },
+                &CompileOptions::new(CompileLimits::STANDARD),
+            )
+            .unwrap_or_else(|e| panic!("{name} draft tokens={tokens}: {e}"));
+        }
+    }
+}
+
+/// The real `Qwen4-35B-A3B-UD-Q6_K_XL` two-shard GGUF headers parse into the pinned `qwen4exp`
+/// config (`40` trunk blocks + `nextn_predict_layers = 1` MTP block `blk.40`, `256` experts,
+/// `160_003_584`-row `per_layer_token_embd.weight` at layer 1), every one of the 912 tensors plans
+/// through `gguf_plan` into 32,277 owners without reading tensor bytes, and `weights_of` binds
+/// every owner (merged `.hc_*_down_inject`, `.attn_qkv_gate`, `.ssm_beta_alpha`, `F16`
+/// `blk.1.ple_conv1d.weight`, and `blk.40.nextn.*` included) with zero unread tensors.
+#[test]
+fn the_real_qwen4_35b_a3b_gguf_config_and_weights_map_without_reading_tensor_bytes() {
+    let Some(first) = poot_test_util::model_path(poot_test_util::checkpoint!(
+        "Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+    )) else {
+        return;
+    };
+    let shards: Vec<StoredBytes> = poot_load::gguf::shard_paths(&first)
+        .iter()
+        .map(|path| StoredBytes::map(std::fs::File::open(path).unwrap()).unwrap())
+        .collect();
+    assert_eq!(shards.len(), 2);
+    let index = GgufIndex::parse_shards(&shards).unwrap();
+    assert_eq!(index.tensors.len(), 912);
+    let raw = RawConfig::Gguf(&index);
+    assert_eq!(
+        Registry::builtin().unwrap().resolve(&raw).unwrap().family,
+        FAMILY
+    );
+    let p = params_of(&index).unwrap();
+    assert_eq!(
+        (p.vocab, p.width, p.max_positions, p.kinds.len(), p.mtp),
+        (248_320, 2048, 1_048_576, 40, true)
+    );
+    assert_eq!(p.moe.experts(), 256);
+    assert_eq!(p.hyper.streams(), 4);
+    assert_eq!(p.ple[1].as_ref().unwrap().rows(), 160_003_584);
+    assert_eq!(p.eos, BTreeSet::from([248_046]));
+    assert_eq!(p.bos, None);
+
+    let plan = gguf_plan(&index).unwrap();
+    assert_eq!(plan.len(), 32_277);
+    let store = build_store(plan).unwrap();
+    let (names, _) = expert_layout(p.layout, &store);
+    let map = weights_of(&p, &store, names).unwrap();
+    let report = map.report(&store);
+    assert!(
+        report.unknown.is_empty(),
+        "unread tensors in Qwen4-35B-A3B-UD-Q6_K_XL: {:?}",
+        report.unknown.iter().take(5).collect::<Vec<_>>()
+    );
+    assert_eq!(report.loaded.len(), 32_277);
+}
+
+/// SC-001 (image-token / PLE splice + IMRoPE + QSA chunking): a `qwen4exp` GGUF with
+/// `qwen4exp.rope.dimension_sections` (interleaved M-RoPE) and `qwen4exp.ple.image_token_id`
+/// 1. splices projected `EMBEDS` rows into the hidden stream (changing logits vs no embeds),
+/// 2. hashes `ple.image_token_id` at every `embeds_at` position regardless of the placeholder
+///    token id in `tokens` (matching llama.cpp `llm_graph_input_qwen4exp_ple`), AND differs from
+///    the same embeds when `ple.image_token_id` is absent/changed,
+/// 3. produces identical logits under chunked prefill (chunk=3) vs single-shot prefill with
+///    non-collapsed 3-axis IMRoPE positions and QSA `index_tail_pos`, and
+/// 4. attaches a matching `clip` `qwen3vl_merger` `mmproj` via `attach_gguf_mmproj` (and refuses a
+///    width mismatch).
+#[test]
+fn qwen4exp_multimodal_imrope_ple_image_token_and_chunked_qsa() {
+    use crate::components::embed::EMBEDS;
+    use crate::components::standard::oracle;
+    use crate::components::testing::{close, step_shape};
+    use crate::multimodal::attach_gguf_mmproj;
+    use poot_graph_ir::Slot;
+
+    let fx = fixture();
+    let hf_params = Qwen4ExpParams::from_raw(&fx.raw()).unwrap();
+    let w = hf_params.width;
+    let text = &fx.config["text_config"];
+    let head_dim = Fixture::count(text, "head_dim");
+    let rotary =
+        (head_dim as f64 * text["partial_rotary_factor"].as_f64().unwrap()).round() as usize;
+    // Split rotary/2 into 3 non-zero sections for interleaved M-RoPE.
+    let half = rotary / 2;
+    let s0 = (half / 3).max(1);
+    let s1 = (half / 3).max(1);
+    let s2 = half - s0 - s1;
+    let sections = [s0 as u32, s1 as u32, s2 as u32, 0];
+    let img_tok = 29u32;
+
+    let build_qwen4 = |ple_image_token: Option<u32>| -> (GgufIndex, WeightStore, Box<dyn Model>) {
+        let mut kvs = fixture_kvs(&fx, &hf_params);
+        kvs.push(("qwen4exp.rope.dimension_sections", u32s(sections)));
+        if let Some(id) = ple_image_token {
+            kvs.push(("qwen4exp.ple.image_token_id", GgufValue::U32(id)));
+        }
+        // Populate tokenizer.ggml.tokens with <|vision_start|> and <|image_pad|> for attach check.
+        let mut vocab: Vec<GgufValue> = (0..hf_params.vocab)
+            .map(|id| GgufValue::Str(format!("t{id}")))
+            .collect();
+        vocab[28] = GgufValue::Str("<|vision_start|>".into());
+        vocab[img_tok as usize] = GgufValue::Str("<|image_pad|>".into());
+        vocab[30] = GgufValue::Str("<|video_pad|>".into());
+        kvs.retain(|(k, _)| *k != "tokenizer.ggml.tokens");
+        kvs.push(("tokenizer.ggml.tokens", GgufValue::Array(vocab)));
+
+        let converted = convert(&fx);
+        let tensors: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = converted
+            .iter()
+            .map(|t| {
+                let ne: Vec<u64> = t.shape.iter().rev().map(|&d| d as u64).collect();
+                let raw: Vec<u8> = t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                (t.name.as_str(), ne, 0u32, raw)
+            })
+            .collect();
+        let bytes = write_gguf(&kvs, &tensors);
+        let idx = GgufIndex::parse(&StoredBytes::from(bytes)).unwrap();
+        let store = poot_load::gguf::read_gguf(&idx).unwrap();
+        let parts = (ENTRY.build)(&RawConfig::Gguf(&idx), &store).unwrap();
+        (idx, store, parts.model)
+    };
+
+    let (idx, store, model) = build_qwen4(Some(img_tok));
+    let (_, store_alt, model_alt) = build_qwen4(Some(11));
+
+    // 6-token prompt: [user=1, vs=28, img=29, img=29, ve=30, text=5]
+    // with non-collapsed 3-axis IMRoPE positions on the 2 image tokens.
+    let cap = 8usize;
+    let tokens_a = [1i32, 28, img_tok as i32, img_tok as i32, 30, 5];
+    // Different placeholder token ids at positions 2..4 (still marked by embeds_at = 1.0):
+    let tokens_b = [1i32, 28, 7, 13, 30, 5];
+    let embeds_at = [0i32, 0, 1, 1, 0, 0];
+    let no_embeds_at = [0i32; 6];
+    let mut embeds_vals = vec![0.0f32; 6 * w];
+    let rand_img = oracle::random(2 * w, 303);
+    embeds_vals[2 * w..4 * w].copy_from_slice(&rand_img);
+    // `Slot::MropePosition` is axis-major `[3, rows * t]`.
+    let mrope_axes: [[i32; 6]; 3] = [
+        [0, 1, 2, 2, 4, 5], // T
+        [0, 1, 2, 3, 4, 5], // H
+        [0, 1, 2, 4, 4, 5], // W
+    ];
+    let slice_mrope = |range: std::ops::Range<usize>| -> Vec<i32> {
+        mrope_axes
+            .iter()
+            .flat_map(|axis| axis[range.clone()].iter().copied())
+            .collect()
+    };
+    let mrope = slice_mrope(0..6);
+    let mrope_c0 = slice_mrope(0..3);
+    let mrope_c1 = slice_mrope(3..6);
+    let positions: Vec<i32> = (0..6).collect();
+
+    let zero_state = |g: &poot_graph_ir::Graph| -> Vec<Vec<f32>> {
+        g.state()
+            .map(|(v, _)| vec![0.0f32; g.aval(v).shape.iter().product::<usize>()])
+            .collect()
+    };
+
+    let run_one_shot = |m: &dyn Model, s: &WeightStore, toks: &[i32], at: &[i32], emb: &[f32]| {
+        let shape = step_shape(6, cap, LogitRows::All);
+        let spec = StepSpec::step(shape).carrying(EMBEDS);
+        let g = m
+            .trace(&spec, poot_graph_ir::TraceLimits::for_tests())
+            .unwrap();
+        let state = zero_state(&g);
+        let state_refs: Vec<&[f32]> = state.iter().map(Vec::as_slice).collect();
+        let (logits, _) = oracle::eval_slots(
+            &g,
+            s,
+            m.weights(),
+            &[],
+            &[
+                (Slot::Token, toks),
+                (Slot::Pos, &positions),
+                (Slot::MropePosition, &mrope),
+            ],
+            (
+                &[("activation.embeds_at", at)],
+                &[("activation.embeds", emb)],
+            ),
+            &state_refs,
+        );
+        logits
+    };
+
+    let logits_a = run_one_shot(model.as_ref(), &store, &tokens_a, &embeds_at, &embeds_vals);
+    let logits_b = run_one_shot(model.as_ref(), &store, &tokens_b, &embeds_at, &embeds_vals);
+    let logits_no_emb = run_one_shot(
+        model.as_ref(),
+        &store,
+        &tokens_a,
+        &no_embeds_at,
+        &embeds_vals,
+    );
+    let logits_alt_ple = run_one_shot(
+        model_alt.as_ref(),
+        &store_alt,
+        &tokens_a,
+        &embeds_at,
+        &embeds_vals,
+    );
+
+    // 1. At `embeds_at = 1.0`, BOTH the hidden stream (`EMBEDS`) AND PLE (`ple.image_token_id`)
+    //    ignore the raw token id in `tokens`: `tokens_a` and `tokens_b` must match bit-for-bit!
+    close(&logits_a, &logits_b);
+    // 2. Spliced embeds MUST change the logits vs `embeds_at = 0.0`.
+    assert_ne!(logits_a, logits_no_emb, "EMBEDS scatter must affect logits");
+    // 3. `ple.image_token_id` MUST affect the logits (changing it from 29 to 11 changes PLE hash).
+    assert_ne!(
+        logits_a, logits_alt_ple,
+        "ple.image_token_id must drive PLE n-gram hashing at embeds_at positions"
+    );
+
+    // 4. Chunked prefill (two 3-token chunks) MUST match single-shot prefill across QSA
+    //    `index_tail_pos` + IMRoPE + PLE conv/token ring!
+    let shape3 = step_shape(3, cap, LogitRows::All);
+    let g3 = model
+        .trace(
+            &StepSpec::step(shape3).carrying(EMBEDS),
+            poot_graph_ir::TraceLimits::for_tests(),
+        )
+        .unwrap();
+    let state0 = zero_state(&g3);
+    let state0_refs: Vec<&[f32]> = state0.iter().map(Vec::as_slice).collect();
+    let (c0, state1) = oracle::eval_slots(
+        &g3,
+        &store,
+        model.weights(),
+        &[],
+        &[
+            (Slot::Token, &tokens_a[..3]),
+            (Slot::Pos, &positions[..3]),
+            (Slot::MropePosition, &mrope_c0),
+        ],
+        (
+            &[("activation.embeds_at", &embeds_at[..3])],
+            &[("activation.embeds", &embeds_vals[..3 * w])],
+        ),
+        &state0_refs,
+    );
+    let state1_refs: Vec<&[f32]> = state1.iter().map(Vec::as_slice).collect();
+    let (c1, _) = oracle::eval_slots(
+        &g3,
+        &store,
+        model.weights(),
+        &[],
+        &[
+            (Slot::Token, &tokens_a[3..6]),
+            (Slot::Pos, &positions[3..6]),
+            (Slot::MropePosition, &mrope_c1),
+        ],
+        (
+            &[("activation.embeds_at", &embeds_at[3..6])],
+            &[("activation.embeds", &embeds_vals[3 * w..6 * w])],
+        ),
+        &state1_refs,
+    );
+    let chunked: Vec<f32> = c0.into_iter().chain(c1).collect();
+    close(&chunked, &logits_a);
+
+    // 5. `attach_gguf_mmproj` attaches a matching `clip` `qwen3vl_merger` projector and refuses
+    //    a projection_dim mismatch.
+    let make_mmproj = |proj_dim: usize| -> (GgufIndex, WeightStore) {
+        let (vw, inter, patch, pos_count, merge) = (8usize, 12usize, 2usize, 16usize, 2usize);
+        let merged = vw * merge * merge;
+        let kvs = vec![
+            ("general.architecture", GgufValue::Str("clip".into())),
+            ("general.type", GgufValue::Str("mmproj".into())),
+            ("clip.has_vision_encoder", GgufValue::Bool(true)),
+            (
+                "clip.projector_type",
+                GgufValue::Str("qwen3vl_merger".into()),
+            ),
+            ("clip.use_gelu", GgufValue::Bool(true)),
+            ("clip.vision.embedding_length", GgufValue::U32(vw as u32)),
+            ("clip.vision.attention.head_count", GgufValue::U32(2)),
+            (
+                "clip.vision.feed_forward_length",
+                GgufValue::U32(inter as u32),
+            ),
+            ("clip.vision.block_count", GgufValue::U32(1)),
+            ("clip.vision.patch_size", GgufValue::U32(patch as u32)),
+            ("clip.vision.image_size", GgufValue::U32(8)),
+            (
+                "clip.vision.spatial_merge_size",
+                GgufValue::U32(merge as u32),
+            ),
+            (
+                "clip.vision.projection_dim",
+                GgufValue::U32(proj_dim as u32),
+            ),
+            (
+                "clip.vision.image_mean",
+                GgufValue::Array(vec![GgufValue::F32(0.5); 3]),
+            ),
+            (
+                "clip.vision.image_std",
+                GgufValue::Array(vec![GgufValue::F32(0.5); 3]),
+            ),
+        ];
+        let z_f32 = |shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::F32, shape, vec![0u8; 4 * n].into()).unwrap(),
+            )
+        };
+        let z_bf16 = |shape: Vec<usize>| {
+            let n: usize = shape.iter().product();
+            WeightEntry::Dense(
+                DenseWeight::try_new(DType::BF16, shape, vec![0u8; 2 * n].into()).unwrap(),
+            )
+        };
+        let mut s = WeightStore::builder();
+        for (name, entry) in [
+            ("v.patch_embd.weight", z_f32(vec![vw, 3, patch, patch])),
+            ("v.patch_embd.weight.1", z_f32(vec![vw, 3, patch, patch])),
+            ("v.patch_embd.bias", z_f32(vec![vw])),
+            ("v.position_embd.weight", z_f32(vec![pos_count, vw])),
+            ("v.post_ln.weight", z_f32(vec![vw])),
+            ("v.post_ln.bias", z_f32(vec![vw])),
+            ("mm.0.weight", z_bf16(vec![merged, merged])),
+            ("mm.0.bias", z_f32(vec![merged])),
+            ("mm.2.weight", z_bf16(vec![proj_dim, merged])),
+            ("mm.2.bias", z_f32(vec![proj_dim])),
+            ("v.blk.0.ln1.weight", z_f32(vec![vw])),
+            ("v.blk.0.ln1.bias", z_f32(vec![vw])),
+            ("v.blk.0.ln2.weight", z_f32(vec![vw])),
+            ("v.blk.0.ln2.bias", z_f32(vec![vw])),
+            ("v.blk.0.attn_qkv.weight", z_bf16(vec![3 * vw, vw])),
+            ("v.blk.0.attn_qkv.bias", z_f32(vec![3 * vw])),
+            ("v.blk.0.attn_out.weight", z_bf16(vec![vw, vw])),
+            ("v.blk.0.attn_out.bias", z_f32(vec![vw])),
+            ("v.blk.0.ffn_up.weight", z_bf16(vec![inter, vw])),
+            ("v.blk.0.ffn_up.bias", z_f32(vec![inter])),
+            ("v.blk.0.ffn_down.weight", z_bf16(vec![vw, inter])),
+            ("v.blk.0.ffn_down.bias", z_f32(vec![vw])),
+        ] {
+            s.insert(name, entry).unwrap();
+        }
+        let m_idx = GgufIndex::parse(&StoredBytes::from(write_gguf(&kvs, &[]))).unwrap();
+        (m_idx, s.build())
+    };
+
+    let (mm_idx, mm_store) = make_mmproj(w);
+    let parts = (ENTRY.build)(&RawConfig::Gguf(&idx), &store).unwrap();
+    let attached = attach_gguf_mmproj(parts, &idx, &mm_idx, mm_store).unwrap();
+    assert_eq!(attached.towers.len(), 1);
+    assert!(attached.towers[0].store.is_some());
+    assert!(attached.front_end.is_some());
+
+    let (bad_idx, bad_store) = make_mmproj(w + 4);
+    let parts_bad = (ENTRY.build)(&RawConfig::Gguf(&idx), &store).unwrap();
+    assert!(matches!(
+        attach_gguf_mmproj(parts_bad, &idx, &bad_idx, bad_store),
+        Err(ModelError::Config {
+            field: "clip.vision.projection_dim",
+            reason: ConfigReason::Length { expected },
+            ..
+        }) if expected == w
+    ));
 }

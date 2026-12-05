@@ -589,14 +589,25 @@ pub(crate) fn map_moe_layer(
     layer: usize,
     experts: usize,
 ) -> Result<(), WeightMapError> {
-    let id = |role| WeightId::layer(layer, WeightRole::Moe(role));
+    map_moe_layer_at(map, store, names, layer, layer, experts)
+}
+
+pub(crate) fn map_moe_layer_at(
+    map: &mut WeightMapBuilder<'_>,
+    store: &WeightStore,
+    names: &MoeNames,
+    id_layer: usize,
+    key_layer: usize,
+    experts: usize,
+) -> Result<(), WeightMapError> {
+    let id = |role| WeightId::layer(id_layer, WeightRole::Moe(role));
     let prefix = names.prefix;
     let linear = |stem: &str| {
-        let key = format!("{prefix}{layer}{stem}.weight");
+        let key = format!("{prefix}{key_layer}{stem}.weight");
         if store.contains(&key) {
             return key;
         }
-        let bare = format!("{prefix}{layer}{stem}");
+        let bare = format!("{prefix}{key_layer}{stem}");
         if store.contains(&bare) { bare } else { key }
     };
     let required = |role, key: String| -> Result<WeightView, WeightMapError> {
@@ -616,7 +627,7 @@ pub(crate) fn map_moe_layer(
     if let Some(bias) = names.router_bias {
         map.map(
             id(MoeRole::RouterBias),
-            required(MoeRole::RouterBias, format!("{prefix}{layer}{bias}"))?,
+            required(MoeRole::RouterBias, format!("{prefix}{key_layer}{bias}"))?,
         )?;
     }
     if let Some(shared) = names.shared {
@@ -636,7 +647,7 @@ pub(crate) fn map_moe_layer(
     for expert in names.experts {
         let stack = id(MoeRole::Stack(expert.proj));
         let found = expert
-            .find(store, prefix, layer, experts)
+            .find(store, prefix, key_layer, experts)
             .map_err(|key| WeightMapError::Missing { id: stack, key })?;
         match found {
             ExpertKeys::Stack(key) => {
@@ -649,7 +660,10 @@ pub(crate) fn map_moe_layer(
         }
         if let Some(bias) = expert.bias {
             let role = MoeRole::StackBias(expert.proj);
-            map.map(id(role), required(role, format!("{prefix}{layer}{bias}"))?)?;
+            map.map(
+                id(role),
+                required(role, format!("{prefix}{key_layer}{bias}"))?,
+            )?;
         }
     }
     Ok(())

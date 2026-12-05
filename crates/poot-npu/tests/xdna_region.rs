@@ -455,6 +455,7 @@ fn independent_adds(n: usize, shared: bool) -> Region {
             tiles.push(AieTile {
                 ports: vec![0, 1, 2 + i],
                 steps: 1,
+                scratch: Vec::new(),
             });
         }
     } else {
@@ -465,6 +466,7 @@ fn independent_adds(n: usize, shared: bool) -> Region {
             tiles.push(AieTile {
                 ports: vec![3 * i, 3 * i + 1, 3 * i + 2],
                 steps: 1,
+                scratch: Vec::new(),
             });
         }
     }
@@ -494,6 +496,7 @@ fn broadcast_chain(n: usize) -> Region {
         .map(|i| AieTile {
             ports: vec![if i == 0 { 0 } else { 2 + i - 1 }, 1, 2 + i],
             steps: 1,
+            scratch: Vec::new(),
         })
         .collect();
     Region {
@@ -657,10 +660,12 @@ fn a_reordered_chain_is_its_own_artifact_and_computes_its_own_function() {
             AieTile {
                 ports: vec![0, 1, 3],
                 steps: 1,
+                scratch: Vec::new(),
             },
             AieTile {
                 ports: vec![3, 2, 4],
                 steps: 1,
+                scratch: Vec::new(),
             },
         ];
         Region {

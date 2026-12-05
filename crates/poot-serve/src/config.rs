@@ -109,6 +109,10 @@ pub(crate) enum PlacementSpec {
 pub(crate) struct ServeConfig {
     /// Model directory or GGUF file; default: `qwen2.5-0.5b` under `POOT_MODELS_DIR`.
     pub(crate) model: Option<String>,
+    /// Sidecar GGUF multimodal projector (`mmproj`) for a GGUF checkpoint. Refused for directory
+    /// checkpoints, which bundle their vision towers beside their text weights.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) mmproj: Option<PathBuf>,
     /// Listen address. A request's `Host` must name it: a loopback address accepts `localhost`, `127.0.0.1`
     /// and `[::1]`, a specific address only itself, and a wildcard address (`0.0.0.0`, `[::]`) checks only
     /// the port, since it cannot know which names reach the machine.
@@ -373,13 +377,14 @@ impl ServeConfig {
         }
     }
 
-    /// The load options the flags name: the chat template override, when given.
+    /// The load options the flags name: the chat template override and sidecar projector, when given.
     pub(crate) fn load_options(&self) -> LoadOptions {
         LoadOptions {
             chat_template: ChatTemplateOverride::from_flags(
                 self.chat_template.clone(),
                 self.chat_template_file.clone(),
             ),
+            mmproj: self.mmproj.clone(),
             ..LoadOptions::default()
         }
     }

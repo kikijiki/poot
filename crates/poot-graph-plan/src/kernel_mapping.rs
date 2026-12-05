@@ -539,7 +539,7 @@ mod tests {
 
         fn tile_contraction(
             &self,
-            _extents: [usize; 3],
+            _extents: [usize; 4],
             _multiply: poot_kernelgen::AieMultiply,
             _target: AieTargetId,
             _caps: &AieCaps,

@@ -24,7 +24,7 @@ use poot_target::{AieCaps, AieTargetId, BufferStorage, VpuTargetId};
 use crate::aie_compile::{AieCompileError, compile_aie};
 use crate::lowering::npu_lowering;
 use crate::vpu_lowering::plan_vpu_region;
-use crate::xdna_lowering::{region_link, validate_linked_artifact};
+use crate::xdna_lowering::{region_chunks, region_link, validate_linked_artifact};
 
 /// Why an AMD region could not be compiled for the device.
 #[derive(Debug, thiserror::Error)]
@@ -132,10 +132,14 @@ impl AieRegionLoader {
             .ok_or(AieLoadError::InstructionStream {
                 bytes: stream_bytes,
             })?;
+        let mut invocation = AieInvocation::new(self.target, words);
+        if let Some(chunks) = region_chunks(program, region) {
+            invocation = invocation.with_chunks(chunks);
+        }
         Ok(CompiledRegion {
             identity,
             kernel: aie_kernel_handle(compiled.artifact),
-            launch: LaunchKind::Aie(AieInvocation::new(self.target, words)),
+            launch: LaunchKind::Aie(invocation),
         })
     }
 }

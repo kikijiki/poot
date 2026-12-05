@@ -129,8 +129,9 @@ The NPU has a bounded number of hardware contexts (16 on this XDNA2), and one lo
 planned equations into **regions**, each one artifact and one run per step.
 
 - Each equation is a Peano core object on its own compute tile. An equation that has to be cut into several runs on one
-  tile or over several tiles - a [matmul](#verified-matmul), or an elementwise op, cast, reduction, norm or gather whose
-  tensors exceed tile memory - is a region of its own.
+  tile or over several tiles - a [matmul](#verified-matmul), a [greedy pick](#verified-greedy-pick), or an elementwise op,
+  cast, reduction, norm or [movement op](#verified-movement-and-state-writes) whose tensors exceed tile memory or a tile's
+  two input streams - is a region of its own.
 - Values read only inside the region move tile to tile and never reach host memory.
 - A region closes where the next equation would break a measured bound:
 
@@ -196,8 +197,10 @@ Verified on hardware, in a core handed to the compiler as a kernel body:
   infinity, subnormals (kept, not flushed), infinities and a sweep of other values. `NaN` inputs were not tested.
 - A copy of `BF16` buffers returns all 65536 bit patterns unchanged.
 
-This is the compiler's ABI, not model support. The planner admits a `BF16` operand for XDNA2 in two places: a
-[cast to `F32`](#verified-pointwise-f32-ops) and the weight of a [matrix-unit matmul](#verified-matmul).
+This is the compiler's ABI, not model support. The planner admits `BF16` operands for XDNA2 in a
+[cast to `F32`](#verified-pointwise-f32-ops), the weight of a [matmul](#verified-matmul), and the
+[movement and state-write ops](#verified-movement-and-state-writes) (`reshape`, `broadcast`, `transpose`, `slice`,
+`concat`, `gather`, and `dynamic_update_slice` including `F32` updates rounded to `BF16` KV state).
 
 ### Matrix fragments
 
@@ -252,16 +255,14 @@ Every other cast is refused for its dtypes.
 ### Verified: reductions, norms and gather
 
 Row reductions and norms run as the ordinary row kernel, one lane per row, with no workgroup memory or barrier.
+`gather` and the other model-step movement ops are detailed in
+[movement and state writes](#verified-movement-and-state-writes) below.
 
 - **Last-axis `sum`:** adds in order, within `2 x cols x 2^-23` of the sum of magnitudes. **`max`:** exact.
 - **Fused RMSNorm** (with or without a weight): bound derived from its steps; 8.5e-6 relative for 64 columns, and the hardware
   stays under 3 percent of it.
-- **Gather** of `F32` or `I32` through an `I32` index returns source elements bit for bit, along any axis. An index outside
-  the axis is not checked.
 - **Size.** Reductions and fused RMSNorm cut across outer rows in runs and tiles (holding a per-column norm weight across
-  runs when present; a single row past tile memory is refused). Gather cuts along its outer dimension, its index dimension,
-  its inner dimension (holding the index across runs when the table exceeds tile memory), or tiles the inner dimension
-  while stepping over indices when neither table nor index fits a tile alone.
+  runs when present; a single row past tile memory is refused).
 
 A norm step is admitted only with a derived bound:
 
@@ -275,30 +276,67 @@ A norm step is admitted only with a derived bound:
 A step with no derived bound (subtraction, `exp` in a row kernel, a signed `sum`) is a typed refusal naming the missing bound,
 so LayerNorm and softmax are refused.
 
+### Verified: movement and state writes
+
+Every movement op needed for a model step runs bit for bit against the CPU oracle over `F32`, `I32` and `BF16` (subject
+to the 4-byte DMA unit rule for `BF16`, so an odd innermost `BF16` extent is refused before linking):
+
+- **`reshape`:** zero-copy alias of its operand's buffer (including scalar `I32[1, 1]` to `I32[]`), emitting no core
+  object and launching no run.
+- **`broadcast`:** pure shape expansion cut across collapsed outer dimensions into runs and tiles, repeating along
+  broadcast axes through the shim DMA.
+- **`slice`:** cuts along outer or row axes when the shim DMA can address the sub-row window directly; when an
+  odd-element `BF16` offset prevents a 4-byte-aligned sub-row shim window, the DMA streams chunks of full aligned source
+  rows (`[chunk_outer, in_axis * inner]`) and the core slices each row in tile memory.
+- **`concat`:** two-input concats run in one core when chunks fit two input channels, and general N-input concats
+  (`N >= 2`) stream each input straight into its disjoint output window.
+- **`transpose`:** 2D and collapsed higher-rank transposes tile both input and output through 4-loop shim DMA windows
+  across up to 16 compute tiles, including `BF16` weight matrices up to vocabulary size (`[151936, 896]`). Where a
+  transposed weight feeds a dense matmul, the planner folds the transpose into the matmul so the shim DMA reads the
+  `[N, K]` checkpoint weight directly in three loops with no transposed copy.
+- **`gather`:** returns source elements bit for bit along any axis for `F32`, `I32` and `BF16`. Oversized tables cut
+  along the outer, index or inner dimensions; when the gathered axis itself exceeds tile memory (such as a `BF16`
+  embedding table `[151936, 896]` indexed by `I32[1, 64]`), each tile holds the index and its slice of the output,
+  streams table chunks along the axis, and tracks the current chunk offset in a 4-byte tile-local scratch buffer. An
+  index outside the axis is not checked.
+- **Runtime-index `dynamic_update_slice`:** updates carried state (such as `F32` or `BF16` KV caches) at a runtime
+  `I32` scalar offset, including narrowing an `F32` update to `BF16` with round-to-nearest-even. Because a compute tile
+  has two input DMA channels and the update reads three tensors (`base`, `update`, `index`), each tile group runs a
+  three-tile pipeline inside one hardware context: tile 0 masks the base slice to zero inside `[start, start + extent)`,
+  tile 1 places (and narrows when needed) the update inside that window and zeros outside, and tile 2 merges the two
+  on-chip streams bit for bit (bitwise OR for `F32` and `I32`, non-zero lane select for `BF16`). Replaying the same
+  compiled executable over changing positions and updates matches the CPU oracle bit for bit.
+
 ### Verified: matmul
 
-A dense matmul `[M, K] x [K, N]` with an `F32` result runs on one of two schedules:
+A dense matmul `[..., M, K] x [..., K, N]` (or a folded transposed `[..., M, K] x [N, K]` weight) with an `F32` result runs
+on one of two schedules. When `B` is rank-2 or has unit leading dimensions, leading dimensions of `A` fold into `M`; when `A`
+and `B` share matching leading batch dimensions, those fold into a batch extent. Non-trivial batch broadcasts are refused.
 
 | Schedule | Operands | When |
 | --- | --- | --- |
-| Scalar | `F32` and `F32`, read exactly | `--matmul-precision exact`, or a shape the matrix unit cannot cut |
-| [Matrix unit](#matrix-fragments) | `F32` `A`; `F32` or `BF16` `B`; both read as `BF16` | The default `narrow` policy, when `M` is a multiple of 4 and `K` and `N` multiples of 8, in a cut that fits |
+| Scalar | `F32` `A`; `F32` `B` (or folded `[N, K]` `BF16` `B` widened to `F32` on load) | `--matmul-precision exact`, or a shape the matrix unit cannot cut |
+| [Matrix unit](#matrix-fragments) | `F32` `A`; `F32` or `BF16` `B`; both read as `BF16` | The default `narrow` policy, when `M >= 1` and `K` and `N` are multiples of 8, in a cut that fits |
 
 The [operand precision](./graph-ir.mdx#operand-precision) policy decides whether a matmul may use the matrix unit.
 Unlike a GPU, the core has no cost model, so the rule is plain:
 
-- Under `narrow`, an `F32` by `F32` matmul is rounded to `BF16` wherever the matrix unit admits it, and runs there.
-- Under `exact`, nothing is rounded: every `F32` matmul runs on the scalar schedule.
+- Under `narrow`, an `F32` matmul (or one with a `BF16` weight) runs on the matrix unit wherever the unit admits it,
+  rounding `F32` operands to `BF16`.
+- Under `exact`, nothing is rounded: every admitted matmul runs on the scalar schedule.
 
-The core rounds an `F32` operand to `BF16`, to nearest with ties to even. A `BF16` weight is bound as stored.
+The core rounds an `F32` operand to `BF16` on the matrix unit, to nearest with ties to even. A `BF16` weight is bound as
+stored (widened to `F32` on load when a folded `[N, K]` weight runs on the scalar schedule).
 
-A matmul stays on the scalar schedule under `narrow` only when the unit's refusal is about fit: no cut of its shape fits,
-or every cut that fits passes a limit (a limit the planner could not measure counts as one). Any other fault in planning it on the unit refuses the compile, naming that fault.
-A `BF16` operand read exactly has no schedule:
+A matmul stays on the scalar schedule under `narrow` only when the unit's refusal is about fit (no cut of its shape fits,
+or every cut that fits passes a limit, counting a limit the planner could not measure) and the scalar schedule accepts its
+operands. Any other fault in planning it on the unit refuses the compile, naming that fault.
+A plain `[K, N]` `BF16` weight has no scalar schedule (only a folded `[N, K]` `BF16` weight does):
 
-- Under `exact`, a `BF16` weight is refused for its dtype.
-- Under `narrow`, a `BF16` weight whose shape does not fit the unit is refused with the unit's reason: no schedule, or the
-  limit it passes.
+- Under `exact`, a plain `[K, N]` `BF16` weight is refused for its dtype, whereas a folded `[N, K]` `BF16` weight widens
+  to `F32` on load and runs on the scalar schedule.
+- Under `narrow`, a plain `[K, N]` `BF16` weight whose shape does not fit the unit is refused with the unit's reason: no
+  schedule, or the limit it passes.
 
 **Cost.** Each matrix-unit matmul is its own artifact and its own run, while a scalar matmul that fits one tile can share
 one with the equations around it. A long chain of very small matmuls therefore runs slower, and less accurately, under
@@ -313,27 +351,36 @@ one with the equations around it. A long chain of very small matmuls therefore r
 | 12 links of 16x16 | 7.6 ms | 6.0 ms, faster |
 | 12 links of 32x32 | 47.8 ms | 13.1 ms, 3.6 times faster |
 
-The compiler cuts a matmul no further than the tile memory and the transfer bounds require: the fewest tiles first, then
-the fewest runs.
+The compiler cuts a matmul across compute tiles, per-tile runs and sequential chunk invocations no further than the tile
+memory, transfer bounds and per-run work limit require: one invocation first, fewest tiles first, then fewest runs.
 
 - **One tile:** the whole contraction in one run, when both operands and the result fit the tile twice over (each stream is
   double buffered) and the transfers and the run are within their bounds. A scalar matmul cut this way can share a region
   with other equations. A matrix-unit matmul never does, because only the host's DMA lays out the operands the unit reads.
-- **Along `K`:** the operands stream through the tile's object FIFOs in equal runs. The tile holds its output and every later
-  run adds to it. The matrix unit loads the held sums back into its accumulator.
-- **Along `N`:** the output columns are split over compute tiles. Every tile reads all of `A` and streams its own columns of
-  `B`. Each tile writes its own columns of the result straight to host memory.
+- **2D and 3D tile grids:** within one invocation, a contraction can split across batch, `M` and `N` tiles
+  (`tiles_b x tiles_m x tiles_n <= 16` output streams, `tiles_b x (tiles_m + tiles_n) <= 16` input streams), broadcasting `A`
+  across `N` tiles and `B` across `M` tiles.
+- **Per-tile streaming:** each tile streams along one axis per invocation: along `K` (holding its output and adding each later
+  run into it), along batch (for batched attention matmuls), along `N` (holding `A` and streaming `B` and `C`, for wide
+  single-row outputs such as a 151936-column vocabulary head), or along `M` (holding `B` and streaming `A` and `C`).
+- **Sequential chunk invocations:** when one invocation cannot fit the tile memory, transfer bounds or 12 million per-tile
+  work limit (such as large feed-forward layers, batched attention `probs x V`, or a vocabulary head), the compiler splits
+  batch, `M` or `N` into equal chunks and replays one linked chunk artifact sequentially in one hardware context, reusing
+  unchanged host input slices between chunks.
 
-`M` is not cut. `K` is cut only by its divisors, and `N` only by its divisors up to the number of tiles the host can feed (15,
-because `A` takes one of the 16 input streams). The matrix unit's cuts also keep whole 4x8x8 tiles. A shape that no cut fits
-is refused at planning, before anything is linked. That includes many prompt-step shapes: `[32, 2048] x [2048, 2048]` does
-not fit the tile memory with `F32` operands.
+A shape that no cut fits (such as a non-trivial batch broadcast, `K` or `N` not a multiple of 8 on a plain `BF16` weight, or a
+large prime dimension past tile memory and the invocation cap) is refused at planning, before anything is linked.
 
-**Operand layout.** The scalar schedule reads each run row by row. For the matrix unit, the host's DMA sends the operands as
-contiguous tiles: `A` as 4x8 tiles, one block of 8 along `K` after another, and `B` as 8x8 tiles, one block of 8 columns
-after another within each run. `A` takes three DMA loops. `B` takes four when a tile has several column blocks and several
-runs, with the runs as the outermost loop. So a four-loop cut has at most 64 runs. Past that, the compiler uses more tiles,
-each with one block of columns.
+**Operand layout.** The scalar schedule reads each run row by row. For the matrix unit, the host's DMA delivers operands as
+blocks:
+
+- **`A`:** blocks of 8 along `K` (`[run_k / 8, run_m, 8]`). Every full 4-row block is a contiguous 4x8 tile; any tail of 1
+  to 3 rows (including `M = 1` for a vocabulary head) is zero-padded in core staging and accumulated through a private
+  output tile.
+- **Untransposed `B`:** 8x8 column blocks (`[run_n / 8, run_k, 8]`), taking four DMA loops when `K` streams with multiple
+  column blocks (bounded to 64 runs per tile) and three loops when `N` streams.
+- **Folded transposed `[N, K]` `B`:** plain row-major `[run_n, run_k]` runs (one contiguous run when `K` is not split,
+  three loops when `K` streams), transposed 8x8 in core staging with no separate transpose copy.
 
 The transfer bounds apply to each loop the host's DMA is given, so a long `K` streams as long as the rows per run and the
 number of runs are each within them: `[8, 2048] x [2048, 2048]` runs on 8 tiles in 128 runs on the scalar schedule.
@@ -361,12 +408,13 @@ contract: each output is within `(3K + 1) x 2^-23` of the sum of its product mag
 **Run length is bounded.** The `amdxdna` driver's timeout detection ends a command after about 2 seconds (measured on
 this part), and an ended run poisons the device.
 
-- The work of one tile is `M x N' x (K + 2 x runs)`, for its `N'` columns. The limit is 12 million: three quarters of
-  what a tile gets through in 2 seconds at 8 million a second. Both schedules are held to it. It was measured on the
-  scalar core, which takes longer for each multiply-add than the matrix unit does.
+- The work of one tile in one invocation is `B' x M' x N' x (K + 2 x k_runs)`, for the outputs that tile computes. The limit
+  is 12 million: three quarters of what a tile gets through in 2 seconds at 8 million a second. Both schedules are held to it.
+  It was measured on the scalar core, which takes longer for each multiply-add than the matrix unit does.
 - A device opened with a deadline under 2 seconds gets proportionally less. A longer deadline adds nothing.
-- The compiler splits `N` over more tiles to get under the limit. Otherwise it refuses the matmul at planning, with the
-  work it needs and the limit. A matmul is not divided into several invocations.
+- The compiler splits across more tiles, or into sequential chunk invocations of one artifact, to stay under the limit. When
+  even a single output element's contraction over `K` exceeds it, planning refuses the matmul with the work it needs and the
+  limit.
 
 The margin under the cutoff depends on how fast a tile runs. These are kernel run times alone, on one machine in its
 default power mode:
@@ -382,11 +430,34 @@ not measured.
 
 The scalar core is slow. Only the matrix unit's matmul schedule uses the vector hardware.
 
+### Verified: greedy pick
+
+Greedy sampling (`sample_token` with `SampleRule::Greedy`) over `F32[..., V] -> I32[..., 2]` runs bit for bit against the
+CPU oracle (`greedy-pick-f32-exact-v1`):
+
+- **Schedule.** Small shapes whose logits and output fit tile memory run uncut on one core and may share a region with
+  neighboring equations. Multi-row shapes where one row fits tile memory cut across rows. Wide vocabularies past tile
+  memory (including `V = 151936`, streamed in 32 chunks of 4748 logits) hold the tile's `[rows_per_tile, 2]` output and a
+  5-word `I32` tile-local scratch state (`[cur_row, cur_base, best_key, best_idx, bad_idx]`) across steps; step 0 resets
+  the state from scratch so repeated replays over one recording are stateless across invocations.
+- **Exact contract.** Each logit is classified and ordered via IEEE-754 integer bit keys (zero float runtime calls):
+  lowest index wins on ties (including across vocabulary chunk boundaries and `-0.0` vs `+0.0`), and any `NaN`, `+inf` or
+  `-inf` logit forces token `0` with the lowest non-finite index in lane 1 (`-1` when every logit in the row is finite),
+  matching the driver's `SamplerFault::NonFiniteLogit` refusal.
+- **Refusals.** `RandomUniform` and non-greedy rules (`Gumbel`, `GumbelTopK`, `GumbelTopKTopP`) are refused with
+  `Capability::GpuOnly`.
+
+Verified on hardware: the full shared greedy-pick parity suite (ties across chunk boundaries, signed zeros, `f32::MIN`,
+`NaN`, `+inf`, `-inf`, all-`NaN` rows, and `[4, 151936]`) plus multi-step replay of `F32[1, 1, 151936] -> I32[1, 1, 2]`
+over changing inputs.
+
 ### Not verified
 
-Every other equation is refused with a typed capability: other unary ops, other-axis reductions, data movement other than
-gather, batched matmuls, matmuls with a `BF16` or `F16` result or left operand, quantized matmuls, attention,
-collectives. No model runs on the NPU, and performance is not a goal.
+Every other equation is refused with a typed capability: other unary ops, paged scatter writes (`scatter_update`),
+stochastic sampling (`RandomUniform` and non-greedy `sample_token` rules), matmuls with non-trivial batch broadcasts or a
+`BF16` or `F16` result or left operand, quantized matmuls, fused attention kernels, collectives. A traced one-layer
+Qwen2.5-0.5B step with greedy sampling compiles for XDNA2 (for both `F32` and `BF16` KV caches), though no full model is
+served on XDNA2 yet, and performance is not a goal.
 
 ## Intel NPU
 

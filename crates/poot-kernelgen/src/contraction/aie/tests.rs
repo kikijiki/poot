@@ -225,7 +225,7 @@ fn tiled_fragments(
             let mut a_run = vec![f32::NAN; m * run_k];
             let mut b_run = vec![f32::NAN; run_k * tile_n];
             for kb in 0..blocks.k_blocks {
-                for mb in 0..blocks.row_blocks {
+                for mb in 0..blocks.full_row_blocks() {
                     let at = blocks.a_fragment(mb, kb);
                     for i in 0..a_fragment {
                         let (row, column) = (mb * 4 + i / 8, k0 + kb * 8 + i % 8);
@@ -318,8 +318,8 @@ fn every_fragment_tiling_assembles_the_narrowed_oracle_bit_for_bit() {
     }
 }
 
-/// A matrix-unit schedule cuts into whole fragments or is refused: rows, a run of `K` and a tile's columns are
-/// multiples of the 4 x 8 x 8 fragment.
+/// A matrix-unit schedule cuts `K` and `N` into whole 8-element fragments (any positive `M >= 1` is admitted,
+/// with partial tail row blocks padded in staging).
 ///
 /// Mutation: round an extent up to a whole fragment in `FragmentBlocks::new`.
 #[test]
@@ -328,8 +328,8 @@ fn a_fragment_schedule_that_does_not_cut_into_whole_fragments_is_refused() {
         a: FragmentOperand::F32,
         b: FragmentOperand::Bf16,
     };
-    // Rows 6, a run of K of 12, and a tile of 4 columns.
-    for (m, k, n, tiles, steps) in [(6, 16, 8, 1, 1), (4, 24, 8, 1, 2), (4, 16, 8, 2, 1)] {
+    // A run of K of 12, and a tile of 4 columns.
+    for (m, k, n, tiles, steps) in [(4, 24, 8, 1, 2), (4, 16, 8, 2, 1)] {
         let tiling = ContractionTiling::new(m, k, n, tiles, steps).unwrap();
         assert_eq!(tiling.fragment_blocks(), None);
         let error = aie_contraction_schedule(tiling, multiply, &roomy()).unwrap_err();
@@ -337,6 +337,93 @@ fn a_fragment_schedule_that_does_not_cut_into_whole_fragments_is_refused() {
             matches!(error, KernelGenError::Unsupported { .. }),
             "{error}"
         );
+    }
+}
+
+/// Tail-row (`M = 1` vocab head, `M = 6` full + partial) and transposed row-major `B` (`[run_n, run_k]`)
+/// fragment programs match the CPU narrowed oracle bit for bit across both single-step and carried runs.
+#[test]
+fn tail_row_and_transposed_fragment_programs_match_oracle_bit_for_bit() {
+    use FragmentOperand::{Bf16, F32};
+    for (m, k, n, steps) in [
+        (1, 32, 16, 1),
+        (1, 32, 16, 4),
+        (6, 32, 16, 1),
+        (6, 32, 16, 4),
+    ] {
+        let a = heavy_tailed(m * k, 0x1234_5678 + m as u64);
+        let b = heavy_tailed(k * n, 0x8765_4321 + steps as u64);
+        let b_ref = &b;
+        let b_t: Vec<f32> = (0..n)
+            .flat_map(|col| (0..k).map(move |row| b_ref[row * n + col]))
+            .collect();
+        for operands in [[F32, Bf16], [Bf16, Bf16], [F32, F32]] {
+            let want = narrowed_oracle([m, k, n], (operands[0], &a), (operands[1], &b));
+            let tiling = ContractionTiling::new(m, k, n, 1, steps).unwrap();
+            let blocks = tiling.fragment_blocks().unwrap();
+            let run_k = tiling.run_k();
+            for transposed in [false, true] {
+                let multiply = if transposed {
+                    AieMultiply::Bf16FragmentsTransposed {
+                        a: operands[0],
+                        b: operands[1],
+                    }
+                } else {
+                    AieMultiply::Bf16Fragments {
+                        a: operands[0],
+                        b: operands[1],
+                    }
+                };
+                let schedule = aie_contraction_schedule(tiling, multiply, &roomy()).unwrap();
+                let mut c = Buffer::from_f32s(&vec![f32::NAN; m * n]);
+                for step in 0..steps {
+                    let k0 = step * run_k;
+                    // A layout: [run_k / 8, m, 8].
+                    let mut a_run = Vec::with_capacity(m * run_k);
+                    for kb in 0..blocks.k_blocks {
+                        for row in 0..m {
+                            for ki in 0..8 {
+                                a_run.push(a[row * k + k0 + kb * 8 + ki]);
+                            }
+                        }
+                    }
+                    // B layout: untransposed [n/8, run_k, 8]; transposed row-major [n, run_k].
+                    let mut b_run = Vec::with_capacity(run_k * n);
+                    if transposed {
+                        for col in 0..n {
+                            b_run.extend_from_slice(&b_t[col * k + k0..col * k + k0 + run_k]);
+                        }
+                    } else {
+                        for nb in 0..blocks.column_blocks {
+                            for kk in 0..run_k {
+                                for ni in 0..8 {
+                                    b_run.push(b[(k0 + kk) * n + nb * 8 + ni]);
+                                }
+                            }
+                        }
+                    }
+                    let body = match (step, &schedule.carried) {
+                        (0, _) => &schedule.first.body,
+                        (_, Some(carried)) => carried,
+                        (_, None) => unreachable!(),
+                    };
+                    let mut buffers = [
+                        operand_buffer(operands[0], &a_run),
+                        operand_buffer(operands[1], &b_run),
+                        c,
+                    ];
+                    run(body, [1, 1, 1], &mut buffers).unwrap();
+                    c = buffers.into_iter().nth(2).unwrap();
+                }
+                let got = c.to_f32s().unwrap();
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&got),
+                    bits(&want),
+                    "m={m} k={k} n={n} steps={steps} operands={operands:?} transposed={transposed}"
+                );
+            }
+        }
     }
 }
 

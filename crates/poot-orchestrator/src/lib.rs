@@ -92,20 +92,38 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// `halt`: latch, or lift, the durable spend halt. `--now` also deletes every pod this state database owns, which
-/// needs the API key; the latch itself needs nothing but the state database.
+/// `halt`: latch, or lift by id, the durable spend halt. `--now` also deletes every pod this state database owns,
+/// which needs the API key, and clearing a `payment` halt checks the live balance reserve first; non-payment latches
+/// and clears need nothing but the state database.
 fn halt(db: &Db, args: &cli::HaltArgs) -> Result<()> {
-    use db::HaltKind;
+    halt_with(
+        db,
+        args,
+        || runpod_api_key().and_then(RunPod::new),
+        clock::now_secs(),
+    )
+}
+
+fn halt_with(
+    db: &Db,
+    args: &cli::HaltArgs,
+    make_rp: impl FnOnce() -> Result<RunPod>,
+    now: i64,
+) -> Result<()> {
+    use anyhow::Context as _;
+    use db::{ClearHaltOutcome, HaltKind};
+
     if args.list {
         let history = db.halt_history()?;
         if history.is_empty() {
             log("no halt was ever latched");
         }
         for record in history {
-            let state = record.cleared_at.map_or_else(
-                || "LATCHED".to_string(),
-                |at| format!("cleared {}", clock::iso_from_secs(at)),
-            );
+            let state = match (record.cleared_at, record.clear_reason.as_deref()) {
+                (Some(at), Some(why)) => format!("cleared {} ({why})", clock::iso_from_secs(at)),
+                (Some(at), None) => format!("cleared {}", clock::iso_from_secs(at)),
+                (None, _) => "LATCHED".to_string(),
+            };
             println!(
                 "{}  {:8}  set {}  {state}  {}",
                 record.id,
@@ -116,26 +134,69 @@ fn halt(db: &Db, args: &cli::HaltArgs) -> Result<()> {
         }
         return Ok(());
     }
-    if args.clear {
-        let was_latched = db.clear_halt(clock::now_secs())?;
-        log(if was_latched {
-            "halt cleared: creates are allowed again"
+    if let Some(id) = args.clear {
+        let reason = args
+            .reason
+            .as_deref()
+            .context("`halt --clear <id>` requires `--reason <text>`")?;
+        let Some(record) = db.halt_by_id(id)? else {
+            anyhow::bail!("no halt with id {id} (run `poot-orchestrator halt --list`)");
+        };
+        if let Some(cleared_at) = record.cleared_at {
+            anyhow::bail!(
+                "halt {id} ({}) was already cleared at {}",
+                record.halt.kind,
+                clock::iso_from_secs(cleared_at)
+            );
+        }
+        let outcome = if record.halt.kind == HaltKind::Payment {
+            let rp = make_rp().context("clearing a payment halt requires a live balance check")?;
+            runpod::verify_reserve_for_payment_clear(db, &rp, id, reason, now)?
         } else {
-            "no halt was latched"
-        });
-        return Ok(());
+            db.clear_halt_by_id(id, reason, now)?
+        };
+        match outcome {
+            ClearHaltOutcome::Cleared(kind) => {
+                let remaining = db.spend_halts()?;
+                if !remaining.is_empty() {
+                    log(format!(
+                        "halt {id} ({kind}) cleared ({reason}); {} halt(s) remain latched ({})",
+                        remaining.len(),
+                        runpod::format_halts(&remaining)
+                    ));
+                } else {
+                    log(format!(
+                        "halt {id} ({kind}) cleared ({reason}): creates are allowed again"
+                    ));
+                }
+                return Ok(());
+            }
+            ClearHaltOutcome::AlreadyCleared { cleared_at, .. } => {
+                anyhow::bail!(
+                    "halt {id} was already cleared at {}",
+                    clock::iso_from_secs(cleared_at)
+                );
+            }
+            ClearHaltOutcome::NotFound => {
+                anyhow::bail!("no halt with id {id} (run `poot-orchestrator halt --list`)");
+            }
+        }
     }
-    let (kind, why) = if args.now {
-        (HaltKind::Now, "`poot-orchestrator halt --now`")
+    let reason = args
+        .reason
+        .as_deref()
+        .context("`halt` requires `--reason <text>`")?;
+    let kind = if args.now {
+        HaltKind::Now
     } else {
-        (HaltKind::Drain, "`poot-orchestrator halt --drain`")
+        HaltKind::Drain
     };
-    db.latch_halt(kind, why, clock::now_secs())?;
+    db.latch_halt(kind, reason, now)?;
     log(format!(
-        "halt latched ({kind}): every create is refused until `halt --clear`"
+        "halt latched ({kind}: {reason}): every create is refused until `halt --clear <id> --reason <text>`"
     ));
     if args.now {
-        let rp = RunPod::new(runpod_api_key()?)?;
+        let rp = make_rp()?;
         let n = halt_now(db, &rp, &clock::SystemClock::start())?;
         log(format!("deleted {n} pod(s)"));
     }
@@ -160,30 +221,285 @@ mod tests {
     use crate::db::{ExecOwner, ReapProtection, Run};
     use crate::runpod::{CloudType, CreateSpec, Pod, PodSsh, PodStatus, SshEndpoint};
 
-    /// `halt --drain` latches in the state database with no network and no API key, a second latch does not
-    /// re-date the first, and `halt --clear` lifts it. Mutation: make `halt` skip `latch_halt` and the first
-    /// assertion is red.
+    /// `halt --drain --reason ...` latches in the state database with no network and no API key, a second latch of
+    /// the same kind does not re-date the first, and `halt --clear <id> --reason ...` lifts only the named halt and
+    /// records its clear reason. Mutation: make `halt_with` skip `latch_halt` or ignore `id` on clear and this goes
+    /// red.
     #[test]
     fn halt_latches_and_clears_in_the_state_database() {
         let db = Db::open(":memory:").unwrap();
-        let args = |mode: &str| match Cli::try_parse_from(["poot-orchestrator", "halt", mode])
-            .unwrap()
-            .command
-        {
-            Command::Halt(args) => args,
-            _ => panic!("halt parses to Command::Halt"),
+        let args = |argv: &[&str]| {
+            let mut full = vec!["poot-orchestrator", "halt"];
+            full.extend_from_slice(argv);
+            match Cli::try_parse_from(full).unwrap().command {
+                Command::Halt(args) => args,
+                _ => panic!("halt parses to Command::Halt"),
+            }
         };
-        halt(&db, &args("--drain")).unwrap();
+        let no_rp = || -> Result<RunPod> { panic!("offline halt must not construct RunPod") };
+        halt_with(
+            &db,
+            &args(&["--drain", "--reason", "operator pause"]),
+            no_rp,
+            100,
+        )
+        .unwrap();
         let latched = db.spend_halt().unwrap().expect("a halt is latched");
         assert_eq!(latched.kind, db::HaltKind::Drain);
-        halt(&db, &args("--drain")).unwrap();
-        assert_eq!(db.spend_halt().unwrap().unwrap().at, latched.at);
-        halt(&db, &args("--clear")).unwrap();
+        assert_eq!(latched.reason, "operator pause");
+        halt_with(&db, &args(&["--drain", "--reason", "second"]), no_rp, 110).unwrap();
+        assert_eq!(db.spend_halt().unwrap().unwrap().at, 100);
+        db.latch_halt(db::HaltKind::Burn, "burn spike", 120)
+            .unwrap();
+
+        halt_with(
+            &db,
+            &args(&["--clear", "1", "--reason", "pause ended"]),
+            no_rp,
+            130,
+        )
+        .unwrap();
+        assert_eq!(
+            db.spend_halt().unwrap().map(|h| h.kind),
+            Some(db::HaltKind::Burn),
+            "clearing id 1 must leave id 2 latched"
+        );
+        halt_with(
+            &db,
+            &args(&["--clear", "2", "--reason", "burn verified"]),
+            no_rp,
+            140,
+        )
+        .unwrap();
         assert!(db.spend_halt().unwrap().is_none());
-        halt(&db, &args("--list")).unwrap();
+        // Clearing an already-cleared or nonexistent id is refused.
+        assert!(
+            halt_with(
+                &db,
+                &args(&["--clear", "2", "--reason", "again"]),
+                no_rp,
+                145,
+            )
+            .is_err()
+        );
+        assert!(
+            halt_with(
+                &db,
+                &args(&["--clear", "99", "--reason", "missing"]),
+                no_rp,
+                146,
+            )
+            .is_err()
+        );
+        halt_with(&db, &args(&["--list"]), no_rp, 150).unwrap();
         let history = db.halt_history().unwrap();
-        assert_eq!(history.len(), 1, "listing keeps the cleared halt");
-        assert!(history[0].cleared_at.is_some());
+        assert_eq!(history.len(), 2, "listing keeps cleared halts");
+        assert_eq!(history[0].cleared_at, Some(130));
+        assert_eq!(history[0].clear_reason.as_deref(), Some("pause ended"));
+        assert_eq!(history[1].cleared_at, Some(140));
+        assert_eq!(history[1].clear_reason.as_deref(), Some("burn verified"));
+
+        // Clearing one halt while multiple remain logs every remaining latched halt.
+        let log_dir =
+            std::env::temp_dir().join(format!("poot-halt-clear-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&log_dir);
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("halt.log");
+        logging::set_log_sink(&log_path);
+        db.latch_halt(db::HaltKind::Drain, "drain first", 200)
+            .unwrap();
+        db.latch_teardown_halt("pod-stuck-1", "502 on delete", 210)
+            .unwrap();
+        db.latch_teardown_halt("pod-stuck-2", "timeout on delete", 220)
+            .unwrap();
+        let drain_id = db
+            .halt_history()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.cleared_at.is_none() && r.halt.kind == db::HaltKind::Drain)
+            .unwrap()
+            .id;
+        halt_with(
+            &db,
+            &args(&["--clear", &drain_id.to_string(), "--reason", "drained"]),
+            no_rp,
+            230,
+        )
+        .unwrap();
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let _ = std::fs::remove_dir_all(&log_dir);
+        assert!(logged.contains("2 halt(s) remain latched"), "{logged}");
+        assert!(
+            logged.contains("teardown: pod pod-stuck-1 could not be deleted: 502 on delete"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("teardown: pod pod-stuck-2 could not be deleted: timeout on delete"),
+            "{logged}"
+        );
+    }
+
+    /// POOT-1683 (items 1 & 2): `halt --now --reason` records the operator's reason and deletes owned pods on the
+    /// mock; `--clear <id> --reason` clears only row `<id>`; and clearing a `payment` (`account`) halt requires a
+    /// live `GET /v2/billing/balance` read showing the reserve is restored over live commitments.
+    #[test]
+    fn clearing_a_payment_halt_requires_a_live_balance_restoring_the_reserve() {
+        use crate::runpod::mock::Mock;
+        use crate::runpod::{SpendGuard, SpendLimits, SpendPolicy, SpendRefusal};
+        use crate::workflow::PodCreate as _;
+
+        let mock = Mock::start();
+        let db = Db::open(":memory:").unwrap();
+        let args = |argv: &[&str]| {
+            let mut full = vec!["poot-orchestrator", "halt"];
+            full.extend_from_slice(argv);
+            match Cli::try_parse_from(full).unwrap().command {
+                Command::Halt(args) => args,
+                _ => panic!("halt parses to Command::Halt"),
+            }
+        };
+        let make_rp = || RunPod::with_base("key".into(), mock.base.clone());
+        let policy = SpendPolicy {
+            budget_usd: 10.0,
+            max_burn_usd_per_hour: 3.0,
+            max_pod_age: Duration::from_secs(3 * 3600),
+        };
+        let guard = SpendGuard::new(
+            make_rp().unwrap(),
+            &db,
+            policy,
+            SpendLimits::STANDARD,
+            || 1_000_000,
+        );
+        let owner = db.pod_owner_prefix().unwrap();
+        let env = std::collections::HashMap::new();
+        let spec = CreateSpec {
+            owner: &owner,
+            run_id: "run-1",
+            class: "NVIDIA GeForce RTX 3090",
+            image: "img",
+            gpu_type_id: "NVIDIA GeForce RTX 3090",
+            cloud_type: CloudType::Community,
+            gpu_count: 1,
+            container_disk_gb: 10,
+            ports: &["22/tcp"],
+            env: &env,
+            network_volume_id: None,
+            data_center_ids: &[],
+        };
+
+        // 1. Rent one live pod (`0.22 * 3h = 0.66` USD remaining commitment), then hit 402 on a second create.
+        guard.create_pod(&spec).unwrap();
+        mock.state.lock().unwrap().create = (
+            402,
+            r#"{"title":"Payment Required","status":402,"detail":"insufficient balance"}"#.into(),
+        );
+        guard.create_pod(&spec).unwrap_err();
+        assert_eq!(
+            db.spend_halt().unwrap().unwrap().kind,
+            db::HaltKind::Payment
+        );
+
+        // 2. Also latch `halt --now --reason` on a separate DB to verify `--now` records its reason and deletes pods.
+        {
+            let now_mock = Mock::start();
+            now_mock.state.lock().unwrap().rented = Some(vec![(
+                "pod-owned".into(),
+                db.pod_owner_prefix().unwrap().intent_name(9),
+            )]);
+            halt_with(
+                &db,
+                &args(&["--drain", "--reason", "hold creates"]),
+                || RunPod::with_base("key".into(), now_mock.base.clone()),
+                1_000_001,
+            )
+            .unwrap();
+            // Clear the drain (`id = 2`) offline; `payment` (`id = 1`) must remain latched!
+            halt_with(
+                &db,
+                &args(&["--clear", "2", "--reason", "lifted drain only"]),
+                || Err(anyhow::anyhow!("no key needed for non-payment clear")),
+                1_000_002,
+            )
+            .unwrap();
+            assert_eq!(
+                db.spend_halt().unwrap().unwrap().kind,
+                db::HaltKind::Payment
+            );
+        }
+
+        // 3. Clearing `payment` (`id = 1`) without a key or with an unreadable balance fails and keeps it latched.
+        assert!(
+            halt_with(
+                &db,
+                &args(&["--clear", "1", "--reason", "no key"]),
+                || Err(anyhow::anyhow!("RUNPOD_API_KEY is not set")),
+                1_000_003,
+            )
+            .is_err()
+        );
+        mock.state.lock().unwrap().balance = None;
+        let unreadable = halt_with(
+            &db,
+            &args(&["--clear", "1", "--reason", "api down"]),
+            make_rp,
+            1_000_004,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                unreadable.downcast_ref::<SpendRefusal>(),
+                Some(SpendRefusal::BalanceUnreadable(_))
+            ),
+            "{unreadable:#}"
+        );
+        assert_eq!(
+            db.spend_halt().unwrap().unwrap().kind,
+            db::HaltKind::Payment
+        );
+
+        // 4. Balance 1.50 USD leaves `1.50 - 0.66 = 0.84 < 1.00 + 0.22*(10/60)` reserve: clear is refused!
+        mock.state.lock().unwrap().balance = Some(1.50);
+        let below = halt_with(
+            &db,
+            &args(&["--clear", "1", "--reason", "not enough top-up"]),
+            make_rp,
+            1_000_005,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                below.downcast_ref::<SpendRefusal>(),
+                Some(SpendRefusal::BelowReserve { .. })
+            ),
+            "{below:#}"
+        );
+        assert_eq!(
+            db.spend_halt().unwrap().unwrap().kind,
+            db::HaltKind::Payment
+        );
+
+        // 5. Balance topped up to 5.00 USD restores the reserve: clear succeeds and records its reason.
+        mock.state.lock().unwrap().balance = Some(5.00);
+        mock.state.lock().unwrap().create = (201, crate::runpod::mock::POD_WITH_PRICE.to_string());
+        let reads_before = mock.count("GET /v2/billing/balance");
+        halt_with(
+            &db,
+            &args(&["--clear", "1", "--reason", "topped up to 5 USD"]),
+            make_rp,
+            1_000_006,
+        )
+        .unwrap();
+        assert_eq!(
+            mock.count("GET /v2/billing/balance"),
+            reads_before + 1,
+            "clearing a payment halt must read the live balance"
+        );
+        assert!(db.spend_halt().unwrap().is_none());
+        let cleared = db.halt_by_id(1).unwrap().unwrap();
+        assert_eq!(cleared.cleared_at, Some(1_000_006));
+        assert_eq!(cleared.clear_reason.as_deref(), Some("topped up to 5 USD"));
+        guard.create_pod(&spec).expect("creates are allowed again");
     }
 
     /// SC-001: the `verify-batch` subcommand no longer exists, so the parser refuses it as an unknown

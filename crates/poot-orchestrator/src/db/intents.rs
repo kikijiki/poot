@@ -5,7 +5,7 @@
 //! An intent is `open` until the outcome is known: `created` (a ledger row carries the pod), `refused` (Runpod
 //! definitely made nothing) or `absent` (two resolving lists did not show it).
 
-use super::{Db, Result, now_iso, params};
+use super::{Db, OptionalExtension, Result, now_iso, params};
 use crate::clock::iso_from_secs;
 
 /// What a create is about to ask for.
@@ -38,6 +38,21 @@ impl OpenIntent {
     pub(crate) fn liability(&self) -> f64 {
         self.rate * (self.expires_at - self.sent_at).max(0) as f64 / 3600.0
     }
+
+    /// What the pod this open intent may have rented has billed in `[since, now]`: charged from `sent_at` up to
+    /// at most `expires_at`, because nothing else says whether or when it ended.
+    pub(crate) fn accrued_since(&self, since: i64, now: i64) -> f64 {
+        let from = self.sent_at.max(since);
+        self.rate * (now.min(self.expires_at) - from).max(0) as f64 / 3600.0
+    }
+}
+
+/// An intent closed `absent` after two resolving lists did not show its pod: if a pod of its name appears
+/// later anyway, it enters the ledger and is deleted at once.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AbsentIntent {
+    pub(crate) id: i64,
+    pub(crate) rate: f64,
 }
 
 /// Where an intent stands.
@@ -95,6 +110,20 @@ impl Db {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// Every intent closed `absent`, oldest first.
+    pub(crate) fn absent_intents(&self) -> Result<Vec<AbsentIntent>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT id, rate FROM create_intents WHERE state = 'absent' ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok(AbsentIntent {
+                id: row.get(0)?,
+                rate: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub(crate) fn intent_outcome(&self, intent: i64) -> Result<IntentOutcome> {
         let (state, pod_id, price, deleted_at): (String, Option<String>, Option<f64>, Option<i64>) =
             self.conn.query_row(
@@ -129,9 +158,10 @@ impl Db {
 
     /// The create rented `pod_id` (its answer said so, or a list showed its name). One transaction closes the
     /// intent, puts the pod and its explicit limit in the ledger, records the creator's holder span from
-    /// `sent_at`, records the pod and, while the plan's run is unfinished, makes it that run's pod: from this
-    /// commit on, a crash leaves a pod that a resume or `reap` can see. A `created` intent is left as it is; one
-    /// already closed `absent` takes the pod after all.
+    /// `sent_at`, and either attaches the pod to `plan_id` (when `intent` was `open` and `plan_id` is still
+    /// unfinished without a pod and its owner is not provably dead) or marks `pods.status = 'reaping'` so
+    /// `tick`, `reconcile`, `reap`, and `halt --now` delete the un-TTL'd pod instead of leaving it attached to
+    /// a dead or finished run.
     pub(crate) fn intent_created(
         &self,
         intent: i64,
@@ -140,6 +170,25 @@ impl Db {
         at: i64,
     ) -> Result<()> {
         self.spend_atomically(|| {
+            let Some((prev_state, plan_id, sent_at, expires_at)): Option<(
+                String,
+                String,
+                i64,
+                i64,
+            )> = self
+                .conn
+                .query_row(
+                    "SELECT state, plan_id, sent_at, expires_at FROM create_intents WHERE id = ?1",
+                    params![intent],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?
+            else {
+                return Ok(());
+            };
+            if prev_state != "open" && prev_state != "absent" {
+                return Ok(());
+            }
             let closed = self.conn.execute(
                 "UPDATE create_intents SET state = 'created', resolved_at = ?2
                  WHERE id = ?1 AND state IN ('open', 'absent')",
@@ -148,11 +197,6 @@ impl Db {
             if closed == 0 {
                 return Ok(());
             }
-            let (plan_id, sent_at, expires_at): (String, i64, i64) = self.conn.query_row(
-                "SELECT plan_id, sent_at, expires_at FROM create_intents WHERE id = ?1",
-                params![intent],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
             self.conn.execute(
                 "INSERT INTO ledger (intent, pod_id, price_per_hr, expires_at) VALUES (?1, ?2, ?3, ?4)",
                 params![intent, pod_id, price_per_hr, expires_at],
@@ -161,19 +205,45 @@ impl Db {
                 "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
                 params![pod_id, &plan_id, sent_at],
             )?;
-            self.conn.execute(
-                "INSERT OR IGNORE INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
-                 SELECT ?2, i.gpu, i.cloud, ?3, r.image, 'provisioning', ?4, ?5
-                 FROM create_intents i JOIN runs r ON r.id = i.plan_id WHERE i.id = ?1",
-                params![
-                    intent,
-                    pod_id,
-                    price_per_hr,
-                    iso_from_secs(sent_at),
-                    now_iso()
-                ],
-            )?;
-            self.attach_pod_to_unfinished_run(&plan_id, pod_id)
+            match (
+                prev_state.as_str(),
+                self.run_can_take_created_pod(&plan_id, pod_id)?,
+            ) {
+                ("open", Some(true)) => {
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
+                         SELECT ?2, i.gpu, i.cloud, ?3, r.image, 'provisioning', ?4, ?5
+                         FROM create_intents i JOIN runs r ON r.id = i.plan_id WHERE i.id = ?1",
+                        params![
+                            intent,
+                            pod_id,
+                            price_per_hr,
+                            iso_from_secs(sent_at),
+                            now_iso()
+                        ],
+                    )?;
+                    self.attach_pod_to_unfinished_run(&plan_id, pod_id)
+                }
+                ("absent", _) | ("open", Some(false)) => {
+                    self.conn.execute(
+                        "INSERT INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)
+                         SELECT ?2, i.gpu, i.cloud, ?3, COALESCE(r.image, ''), 'reaping', ?4, ?5
+                         FROM create_intents i LEFT JOIN runs r ON r.id = i.plan_id WHERE i.id = ?1
+                         ON CONFLICT(id) DO UPDATE SET status = 'reaping', current_run = NULL, updated_at = excluded.updated_at
+                         WHERE pods.status != 'terminated'",
+                        params![
+                            intent,
+                            pod_id,
+                            price_per_hr,
+                            iso_from_secs(sent_at),
+                            now_iso()
+                        ],
+                    )?;
+                    Ok(())
+                }
+                ("open", None) => Ok(()),
+                _ => unreachable!("filtered to open or absent above"),
+            }
         })
     }
 

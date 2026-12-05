@@ -173,6 +173,7 @@ pub fn single_tile_recipe(target: AieTargetId, abi: &AieShapeAbi) -> AieLinkReci
     let tile = AieTile {
         ports: (0..abi.bindings().len()).collect(),
         steps: 1,
+        scratch: Vec::new(),
     };
     AieLinkRecipe::new(target, abi.clone(), vec![tile], fifos)
         .expect("one tile over a shape ABI is a region")

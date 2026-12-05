@@ -7,15 +7,20 @@
 //! proposes against an oracle chain evaluated from scratch on the CPU over the traced graphs, and a
 //! step of rows at different widths.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use poot_blocks::sampling::SampleSpec;
 use poot_executor::{Device, DeviceDispatch, Engine};
-use poot_graph_ir::op::SampleRule;
-use poot_graph_ir::{ElementwiseBinOp, Graph, Slot, SlotKey};
+use poot_graph_ir::op::{RedOp, SampleRule};
+use poot_graph_ir::{ElementwiseBinOp, ElementwiseUnOp, Graph, Scalar, Slot, SlotKey};
+use poot_graph_plan::staged::StagedProgram;
 use poot_graph_plan::{CompileLimits, CompileOptions, Target};
+use poot_kernel_ir::Body;
+use poot_kernel_ir::test_support::dispatch::{BoundBytes, run_over_bytes};
 use poot_models::components::embed::{EMBEDS, embeds_input};
 use poot_models::components::standard::Step;
 use poot_models::io::{ModelSchema, Presence, ProgramId, ProgramSpec, RequestInputs, StateSpec};
@@ -43,9 +48,9 @@ use crate::driver::speculate::{NotSpeculated, ProposalObserver};
 use crate::driver::tests::tiny_text;
 use crate::driver::{
     AdapterRef, Admission, AdmittedKvLayout, BackendChoice, DraftPolicy, Driver, DriverOptions,
-    EntrySuffix, Feature, GenerationId, Incompatible, LoraIdx, ModelHandle, PassTiming, PoolShape,
-    PrefixOutcome, PrefixSkip, PreparedSetLimits, Release, RowResult, RowSpeculation, RowWork,
-    SeqId, SeqRequest, Serving, ServingShapes, StepRow, Warm,
+    EntrySuffix, GenerationId, LoraIdx, ModelHandle, PassTiming, PoolShape, PrefixOutcome,
+    PrefixSkip, PreparedSetLimits, Release, Retention, RowResult, RowSpeculation, RowWork, SeqId,
+    SeqRequest, Serving, ServingShapes, StepRow, Warm,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -121,12 +126,81 @@ impl Model for Toy {
             step = step.with_embeds(&b, TOY_WIDTH)?;
         }
         let (n, rows) = (shape.tokens.get(), shape.rows.get());
-        let token = b.cast(
-            b.guard_index_bounds(step.tokens(), TOY_VOCAB)
-                .expect("the step's ids are a rank-2 I32 tensor")
-                .guarded,
-            DType::F32,
-        )?;
+        let guarded_tokens = b
+            .guard_index_bounds(step.tokens(), TOY_VOCAB)
+            .expect("the step's ids are a rank-2 I32 tensor")
+            .guarded;
+        if self.kind == Kind::RecurrentMtp {
+            let f32_mod = |mut x: poot_graph_ir::Traced, modulus: u32| -> Result<_, TraceError> {
+                for shift in (0..11).rev() {
+                    let step_val = (modulus << shift) as f32;
+                    let ge = b.binary_scalar(ElementwiseBinOp::Ge, x, Scalar::F32(step_val))?;
+                    x = b.binary(
+                        ElementwiseBinOp::Sub,
+                        x,
+                        b.binary_scalar(ElementwiseBinOp::Mul, ge, Scalar::F32(step_val))?,
+                    )?;
+                }
+                Ok(x)
+            };
+            let seed_i32 = b.binary_scalar(
+                ElementwiseBinOp::Add,
+                b.binary(ElementwiseBinOp::Add, guarded_tokens, step.pos())?,
+                Scalar::I32(1),
+            )?;
+            let seed = b.cast(seed_i32, DType::F32)?;
+            let mut hidden =
+                b.broadcast(b.reshape(seed, vec![rows, n, 1])?, vec![rows, n, TOY_WIDTH])?;
+            if let Some(rows_in) = step.embeds() {
+                hidden = rows_in.scatter(&b, hidden)?;
+            }
+            let out = if shape.logits == LogitRows::All { n } else { 1 };
+            let tail_seed = b.reshape(b.slice(seed, 1, n - out, n)?, vec![rows, out, 1])?;
+            let pick_f32 = if draft {
+                let carry = step
+                    .hidden_carry(&b, TOY_WIDTH)?
+                    .expect("check_draft_step requires the carry");
+                let read = step.carried_hidden(&b, &carry)?;
+                let own = step.recurrent_state(&b, "toy.mtp", DType::F32, &[TOY_WIDTH])?;
+                let delta = b.reduce(RedOp::Sum, seed, 1, true)?;
+                let folded = b.binary(
+                    ElementwiseBinOp::Add,
+                    own.current(),
+                    b.broadcast(delta, vec![rows, TOY_WIDTH])?,
+                )?;
+                step.carry_recurrent(&b, own, folded)?;
+                let mixed = b.binary(
+                    ElementwiseBinOp::Add,
+                    b.binary(ElementwiseBinOp::Add, read, hidden)?,
+                    b.broadcast(
+                        b.reshape(folded, vec![rows, 1, TOY_WIDTH])?,
+                        vec![rows, n, TOY_WIDTH],
+                    )?,
+                )?;
+                step.carry_last_hidden(&b, &carry, mixed)?;
+                let mix_tail = b.slice(b.slice(mixed, 2, 0, 1)?, 1, n - out, n)?;
+                let rem7 = f32_mod(mix_tail, 7)?;
+                let miss = b.binary_scalar(ElementwiseBinOp::Ge, rem7, Scalar::F32(4.0))?;
+                let shift = b.binary(ElementwiseBinOp::Mul, miss, rem7)?;
+                let true_next =
+                    b.binary_scalar(ElementwiseBinOp::Add, tail_seed, Scalar::F32(1.0))?;
+                f32_mod(
+                    b.binary(ElementwiseBinOp::Add, true_next, shift)?,
+                    (TOY_VOCAB - 1) as u32,
+                )?
+            } else {
+                step.carry_hidden(&b, hidden)?;
+                f32_mod(tail_seed, (TOY_VOCAB - 1) as u32)?
+            };
+            let vocab = b.reshape(b.iota(TOY_VOCAB)?, vec![1, 1, TOY_VOCAB])?;
+            let diff = b.binary(ElementwiseBinOp::Sub, vocab, pick_f32)?;
+            let logits = b.unary(
+                ElementwiseUnOp::Neg,
+                b.binary(ElementwiseBinOp::Mul, diff, diff)?,
+            )?;
+            return Ok(step.finish(b, logits)?);
+        }
+        let token = b.cast(guarded_tokens, DType::F32)?;
         let seed = b.binary(
             ElementwiseBinOp::Add,
             token,
@@ -142,6 +216,7 @@ impl Model for Toy {
                 .hidden_carry(&b, TOY_WIDTH)?
                 .expect("check_draft_step requires the carry");
             let read = step.carried_hidden(&b, &carry)?;
+            let mut mixed = b.binary(ElementwiseBinOp::Add, read, hidden)?;
             if self.kind == Kind::RecurrentMtp {
                 let own = step.recurrent_state(&b, "toy.mtp", DType::F32, &[TOY_WIDTH])?;
                 let last = b.slice(seed, 1, n - 1, n)?;
@@ -151,8 +226,13 @@ impl Model for Toy {
                     b.broadcast(last, vec![rows, TOY_WIDTH])?,
                 )?;
                 step.carry_recurrent(&b, own, folded)?;
+                mixed = b.binary(
+                    ElementwiseBinOp::Add,
+                    mixed,
+                    b.reshape(folded, vec![rows, 1, TOY_WIDTH])
+                        .and_then(|v| b.broadcast(v, vec![rows, n, TOY_WIDTH]))?,
+                )?;
             }
-            let mixed = b.binary(ElementwiseBinOp::Add, read, hidden)?;
             step.carry_last_hidden(&b, &carry, mixed)?;
             mixed
         } else {
@@ -486,38 +566,66 @@ fn an_mtp_policy_without_a_carry_window_is_refused_typed() {
     assert!(toy_driver(Kind::Plain, mtp(2)).is_ok());
 }
 
-/// `Mtp` with the draft program carrying recurrent state, refused by `prepare` of a family whose MTP
-/// program folds a recurrent value.
-pub(in crate::driver) fn witness_mtp_recurrent_draft_state() -> DriverError {
-    toy_driver(Kind::RecurrentMtp, mtp(2))
+/// A family whose MTP program carries recurrent state (such as QSA's `index_tail`) prepares its own
+/// `Snapshot` and `Restore` entries on `ProgramRole::Draft`, steps speculative chains without
+/// leaving unverified chain tokens folded into the MTP state, and refuses continuing after a short
+/// commit (`RecurrentStateAhead`). Mutation: skip preparing the `ProgramRole::Draft` rollback keys
+/// in `Driver::prepare_mtp`; the `Snapshot`/`Restore` assertion and the chain step fail.
+#[test]
+fn an_mtp_program_with_recurrent_state_prepares_its_chain_rollback() {
+    let mut driver = toy_driver(Kind::RecurrentMtp, mtp(2))
         .unwrap()
         .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
-        .expect_err("a recurrent MTP program is refused")
-        .error
-}
-
-/// A family whose MTP program carries recurrent state is refused typed at `prepare`: the snapshot
-/// schema is the target's decode program, so the state would never be rolled back. A KV-only MTP
-/// program prepares. Mutation: drop the `RecurrentDraftState` compose in `Driver::prepared`; the family
-/// prepares and the row is red.
-#[test]
-fn an_mtp_program_with_recurrent_state_is_refused_typed() {
-    let error = witness_mtp_recurrent_draft_state();
+        .expect("a recurrent MTP program prepares its own rollback");
+    assert_eq!(
+        driver.caps().unwrap().state,
+        crate::driver::StateResidency::Recurrent
+    );
+    for role in [
+        crate::driver::ModelRole::Snapshot,
+        crate::driver::ModelRole::Restore,
+    ] {
+        assert!(
+            driver.ledger.entries.keys().any(|key| {
+                key.role == role && key.program == crate::driver::ProgramRole::Draft
+            }),
+            "missing Draft rollback {role:?}"
+        );
+        assert!(
+            !driver
+                .ledger
+                .entries
+                .keys()
+                .any(|key| { key.role == role && key.program == crate::driver::ProgramRole::Step }),
+            "a KV-only target prepares no Step rollback {role:?}"
+        );
+    }
+    let (seq, _) = open_prefilled(&mut driver, &[1, 2, 3, 4], 16);
+    let mut sampler = Sampler::greedy();
+    let round = decode(&mut driver, seq, &mut sampler);
     assert!(
         matches!(
-            error,
-            DriverError::Unsupported(Unsupported::Incompatible(Incompatible {
-                first: Feature::Mtp,
-                second: Feature::RecurrentDraftState,
-                ..
-            }))
+            round.speculation,
+            RowSpeculation::Verified { proposed: 2, .. }
         ),
-        "{error:?}"
+        "{round:?}"
     );
-    toy_driver(Kind::Plain, mtp(2))
-        .unwrap()
-        .prepare(&toy_shapes(AdmittedKvLayout::Contiguous))
-        .expect("a KV-only MTP program prepares");
+    assert!(round.tokens.len() > 1);
+    driver.commit(seq, 1, &mut sampler).unwrap();
+    let mut work = [StepRow {
+        seq,
+        work: RowWork::Decode { ahead: &[] },
+        sampler: &mut sampler,
+    }];
+    let err = driver.step(&mut work).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            DriverError::InvalidRequest(crate::driver::error::InvalidRequest::RecurrentStateAhead(s))
+                if s == seq
+        ),
+        "{err:?}"
+    );
 }
 
 /// A family whose schema declares no `draft` program is refused typed before anything compiles.
@@ -774,6 +882,499 @@ fn an_mtp_draft_chain_over_two_rows_is_not_a_batched_decode_step() {
         1,
         "only the target's step over the two rows is a batched decode"
     );
+}
+
+thread_local! {
+    static INTERP_BODIES: RefCell<HashMap<String, Body>> = RefCell::new(HashMap::new());
+}
+
+fn record_interp_bodies(program: &StagedProgram) -> Retention {
+    for (_, _, stage) in program.stages() {
+        for (_, plan) in stage.planned() {
+            if let poot_graph_plan::Plan::Dispatches(dispatches) = plan {
+                for dispatch in dispatches.iter() {
+                    INTERP_BODIES.with(|bodies| {
+                        bodies
+                            .borrow_mut()
+                            .entry(dispatch.key().to_string())
+                            .or_insert_with(|| dispatch.body().clone());
+                    });
+                }
+            }
+        }
+    }
+    crate::driver::program_retention(program)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("interp device error: {0}")]
+struct InterpError(String);
+
+struct InterpRegion {
+    bytes: Mutex<Vec<u8>>,
+}
+
+struct InterpBuf {
+    region: Rc<InterpRegion>,
+    storage: poot_target::BufferStorage,
+    elems: usize,
+}
+
+enum InterpOp {
+    Dispatch {
+        body: Body,
+        args: Vec<(Rc<InterpBuf>, usize, usize)>,
+        workgroups: [u32; 3],
+    },
+    Copy {
+        src: Rc<InterpBuf>,
+        offset: usize,
+        dst: Rc<InterpBuf>,
+    },
+}
+
+/// Model-free CPU interpreter device that executes compiled kernels over real buffers, so paged
+/// `Snapshot`/`Restore` state-row copies and `mtp_catch_up` folds carry exact arithmetic.
+struct InterpDevice {
+    open: Option<Vec<InterpOp>>,
+}
+
+impl InterpDevice {
+    fn new() -> Self {
+        Self { open: None }
+    }
+}
+
+impl Device for InterpDevice {
+    type Buffer = Rc<InterpBuf>;
+    type Kernel = Body;
+    type Recording = Rc<Vec<InterpOp>>;
+    type Error = InterpError;
+
+    fn memory_topology(&self) -> poot_target::MemoryTopology {
+        poot_target::MemoryTopology::unmeasured(poot_target::MemoryDomain::Host)
+    }
+
+    fn copy_mechanism(&mut self) -> poot_executor::CopyMechanism<'_, Self::Error> {
+        poot_executor::CopyMechanism::Native
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "fake"
+    }
+
+    fn target(&self) -> Target {
+        Target::Gpu {
+            backend: Backend::Nvptx,
+            caps: poot_target::DeviceCaps::ptx_default(),
+        }
+    }
+
+    fn memory(&self) -> Vec<(BufferRole, poot_runtime_common::MemoryCounterSnapshot)> {
+        Vec::new()
+    }
+
+    fn allocate(
+        &mut self,
+        _role: BufferRole,
+        storage: poot_target::BufferStorage,
+        elems: usize,
+    ) -> Result<Self::Buffer, Self::Error> {
+        let bytes = elems * storage.element().byte_width();
+        Ok(Rc::new(InterpBuf {
+            region: Rc::new(InterpRegion {
+                bytes: Mutex::new(vec![0; bytes]),
+            }),
+            storage,
+            elems,
+        }))
+    }
+
+    fn view(
+        &self,
+        buffer: &Self::Buffer,
+        storage: poot_target::BufferStorage,
+    ) -> Result<Self::Buffer, Self::Error> {
+        let elems = buffer
+            .storage
+            .view_elems(buffer.elems, storage)
+            .map_err(|e| InterpError(e.to_string()))?;
+        Ok(Rc::new(InterpBuf {
+            region: Rc::clone(&buffer.region),
+            storage,
+            elems,
+        }))
+    }
+
+    fn buffer_elems(&self, buffer: &Self::Buffer) -> usize {
+        buffer.elems
+    }
+
+    fn load_kernel(
+        &mut self,
+        key: &str,
+        _kernel: poot_codegen::CompiledKernel,
+    ) -> Result<Self::Kernel, Self::Error> {
+        INTERP_BODIES
+            .with(|bodies| bodies.borrow().get(key).cloned())
+            .ok_or_else(|| InterpError(format!("missing recorded body for {key}")))
+    }
+
+    fn begin(&mut self) -> Result<(), Self::Error> {
+        self.open = Some(Vec::new());
+        Ok(())
+    }
+
+    fn dispatch(&mut self, d: DeviceDispatch<'_, Self>) -> Result<(), Self::Error> {
+        let args = d
+            .inputs
+            .iter()
+            .chain([&d.output])
+            .map(|arg| (Rc::clone(arg.buffer), arg.offset as usize, arg.elems))
+            .collect();
+        let poot_executor::LaunchKind::Grid { threads, workgroup } = d.launch else {
+            panic!("the interpreter device runs thread grids only");
+        };
+        let workgroups = [0, 1, 2].map(|axis| threads[axis].div_ceil(workgroup[axis].max(1)));
+        self.open
+            .as_mut()
+            .expect("recording is open")
+            .push(InterpOp::Dispatch {
+                body: d.kernel.clone(),
+                args,
+                workgroups,
+            });
+        Ok(())
+    }
+
+    fn copy(
+        &mut self,
+        src: &Self::Buffer,
+        src_offset: u64,
+        dst: &Self::Buffer,
+    ) -> Result<(), Self::Error> {
+        self.open
+            .as_mut()
+            .expect("recording is open")
+            .push(InterpOp::Copy {
+                src: Rc::clone(src),
+                offset: src_offset as usize,
+                dst: Rc::clone(dst),
+            });
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<Self::Recording, Self::Error> {
+        Ok(Rc::new(self.open.take().expect("recording is open")))
+    }
+
+    fn replay(&mut self, recording: &Self::Recording) -> Result<(), Self::Error> {
+        for op in recording.iter() {
+            match op {
+                InterpOp::Dispatch {
+                    body,
+                    args,
+                    workgroups,
+                } => {
+                    let bound: Vec<BoundBytes> = args
+                        .iter()
+                        .map(|(buf, offset, elems)| BoundBytes {
+                            bytes: buf.region.bytes.lock().unwrap()[*offset..].to_vec(),
+                            elems: *elems,
+                        })
+                        .collect();
+                    let written = run_over_bytes(body, *workgroups, &bound)
+                        .map_err(|e| InterpError(e.to_string()))?;
+                    let (out_buf, out_offset, _) =
+                        args.last().expect("a dispatch writes an output");
+                    let bytes = written.last().expect("the output");
+                    out_buf.region.bytes.lock().unwrap()[*out_offset..*out_offset + bytes.len()]
+                        .copy_from_slice(bytes);
+                }
+                InterpOp::Copy { src, offset, dst } => {
+                    let len = dst.elems * dst.storage.element().byte_width();
+                    let slice = src.region.bytes.lock().unwrap()[*offset..*offset + len].to_vec();
+                    dst.region.bytes.lock().unwrap()[..len].copy_from_slice(&slice);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_with(
+        &mut self,
+        dst: &Self::Buffer,
+        offset: usize,
+        len: usize,
+        fill: &mut dyn FnMut(std::ops::Range<usize>, &mut [u8]),
+    ) -> Result<(), Self::Error> {
+        let mut data = dst.region.bytes.lock().unwrap();
+        fill(offset..offset + len, &mut data[offset..offset + len]);
+        Ok(())
+    }
+
+    fn read(&mut self, src: &Self::Buffer, out: &mut [u8]) -> Result<(), Self::Error> {
+        out.copy_from_slice(&src.region.bytes.lock().unwrap()[..out.len()]);
+        Ok(())
+    }
+
+    fn synchronize(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn device_time(&self) -> poot_executor::DeviceTime {
+        poot_executor::DeviceTime::Unknown
+    }
+
+    fn abort(&mut self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// POOT-1736: under `AdmittedKvLayout::Paged` at `rows = 2`, a recurrent MTP `draft` program
+/// (`Toy::RecurrentMtp`, `DraftPolicy::Mtp { k: 3 }`) snapshots and restores `ProgramRole::Draft`
+/// per chaining pool slot across concurrent two-row steps, handles mixed acceptance lengths in one
+/// step (`mtp_catch_up` grouped by accepted width), isolates pool slots when only one row chains
+/// (`room == 1`) or when a finished slot is recycled for a new sequence, matches `DraftPolicy::Off`
+/// tokens on every sequence, and matches `oracle_drafts` on every proposal.
+///
+/// Mutation: skip `ModelRole::Restore` for `ProgramRole::Draft` in `propose_mtp`; unverified chain
+/// steps remain folded into `toy.mtp` before `mtp_catch_up`, so subsequent proposals diverge from
+/// `oracle_drafts`.
+#[test]
+fn a_recurrent_mtp_program_serves_two_paged_rows_with_mixed_acceptance_and_slot_isolation() {
+    const TEST_K: usize = 3;
+    let handle = toy_handle(Kind::RecurrentMtp);
+    let rows = [nz(1), nz(2)];
+    let prompts: [&[u32]; 3] = [&[1, 2, 3, 4], &[5, 6, 7], &[2, 4, 6, 8, 1]];
+    // Shorter `max_new` on seq 0 so near its end `room` drops to 1 (no chain steps, excluded from
+    // `chaining_slots`) while seq 1 still chains `k = 3`, then seq 0 finishes and seq 2 reuses its
+    // freed pool slot alongside seq 1.
+    let targets = [8usize, 14, 8];
+
+    let build_driver = |draft: DraftPolicy| -> Driver<Serving> {
+        let options = DriverOptions {
+            charge: record_interp_bodies,
+            ..toy_options(draft)
+        };
+        Driver::new(
+            Arc::clone(&handle),
+            Box::new(Engine::new(InterpDevice::new())),
+            options,
+        )
+        .unwrap()
+        .prepare(&ServingShapes {
+            layout: paged(),
+            rows: &rows,
+            heads: &[
+                EntrySuffix::GREEDY,
+                EntrySuffix::serving(&Sampler::greedy().with_logprobs(1)),
+            ],
+            warm: Warm::Prompts(&[prompts[0].len(), prompts[1].len(), prompts[2].len()]),
+            windows: &[],
+            adapters: &[],
+            chain: None,
+        })
+        .unwrap()
+    };
+
+    let mut off = build_driver(DraftPolicy::Off);
+    let reference: Vec<Vec<u32>> = prompts
+        .iter()
+        .zip(targets)
+        .map(|(&prompt, max_new)| {
+            let Admission::Opened { seq, .. } = off
+                .open(SeqRequest::new(prompt, max_new, AdapterRef::Base))
+                .unwrap()
+            else {
+                panic!("pool admits sequence")
+            };
+            let mut sampler = Sampler::greedy();
+            let mut generated = Vec::new();
+            while generated.len() < max_new {
+                let work = if generated.is_empty() {
+                    RowWork::Prefill { upto: prompt.len() }
+                } else {
+                    RowWork::Decode { ahead: &[] }
+                };
+                let mut step_rows = [StepRow {
+                    seq,
+                    work,
+                    sampler: &mut sampler,
+                }];
+                let res = off.step(&mut step_rows).unwrap().remove(0);
+                if !res.tokens.is_empty() {
+                    let kept = res.tokens.len().min(max_new - generated.len());
+                    off.commit(seq, kept, &mut sampler).unwrap();
+                    generated.extend_from_slice(&res.tokens[..kept]);
+                }
+            }
+            off.release(seq, Release::Finished).unwrap();
+            generated
+        })
+        .collect();
+
+    let mut driver = build_driver(mtp(TEST_K));
+    let log = log_proposals(&mut driver);
+
+    struct Active {
+        idx: usize,
+        seq: SeqId,
+        prompt: &'static [u32],
+        max_new: usize,
+        prefilled: bool,
+        out: Vec<u32>,
+        sampler: Sampler,
+        logprob_sampler: Sampler,
+    }
+
+    let open_seq = |driver: &mut Driver<Serving>, idx: usize| -> Active {
+        let prompt = prompts[idx];
+        let max_new = targets[idx];
+        let Admission::Opened { seq, .. } = driver
+            .open(SeqRequest::new(prompt, max_new, AdapterRef::Base))
+            .unwrap()
+        else {
+            panic!("pool admits sequence {idx}")
+        };
+        Active {
+            idx,
+            seq,
+            prompt,
+            max_new,
+            prefilled: false,
+            out: Vec::new(),
+            sampler: Sampler::greedy(),
+            logprob_sampler: Sampler::greedy().with_logprobs(1),
+        }
+    };
+
+    let mut active = vec![open_seq(&mut driver, 0), open_seq(&mut driver, 1)];
+    let mut next_to_open = 2usize;
+    let mut finished: BTreeMap<usize, Vec<u32>> = Vec::new().into_iter().collect();
+    let mut proposals: Vec<(usize, Vec<u32>, Vec<u32>)> = Vec::new();
+    let mut saw_mixed_acceptance = false;
+    let mut saw_one_chaining_in_pair = false;
+
+    while !active.is_empty() {
+        let held: HashMap<SeqId, (usize, Vec<u32>)> = active
+            .iter()
+            .map(|a| {
+                let committed: Vec<u32> = a.prompt.iter().chain(&a.out).copied().collect();
+                (a.seq, (a.idx, committed))
+            })
+            .collect();
+        let both_decoding = active.len() == 2 && active.iter().all(|a| a.prefilled);
+        // Exercise single-slot chaining inside a live 2-sequence pool: on the first step after
+        // `saw_mixed_acceptance`, hold row 0 to a 1-token logprob decode (`NotSpeculated::Sampler`)
+        // so only row 1 enters `chaining_slots` during `propose_mtp` `Snapshot`/`Restore`.
+        let isolate_one_slot = both_decoding && saw_mixed_acceptance && !saw_one_chaining_in_pair;
+        let mut step_rows: Vec<StepRow<'_>> = active
+            .iter_mut()
+            .enumerate()
+            .map(|(pos, a)| StepRow {
+                seq: a.seq,
+                work: if a.prefilled {
+                    RowWork::Decode { ahead: &[] }
+                } else {
+                    RowWork::Prefill {
+                        upto: a.prompt.len(),
+                    }
+                },
+                sampler: if isolate_one_slot && pos == 0 {
+                    &mut a.logprob_sampler
+                } else {
+                    &mut a.sampler
+                },
+            })
+            .collect();
+        let results = driver.step(&mut step_rows).unwrap();
+        drop(step_rows);
+
+        let step_proposals: Vec<(SeqId, Vec<u32>)> = log.lock().unwrap().drain(..).collect();
+        if isolate_one_slot {
+            assert_eq!(
+                results[0].speculation,
+                RowSpeculation::NotSpeculated(NotSpeculated::Sampler)
+            );
+            assert!(matches!(
+                results[1].speculation,
+                RowSpeculation::Verified {
+                    proposed: TEST_K,
+                    ..
+                }
+            ));
+            saw_one_chaining_in_pair = true;
+        }
+        for (seq, drafts) in step_proposals {
+            if !drafts.is_empty() {
+                let (idx, committed) = &held[&seq];
+                proposals.push((*idx, committed.clone(), drafts));
+            }
+        }
+
+        if both_decoding
+            && results.len() == 2
+            && let (
+                RowSpeculation::Verified { accepted: a0, .. },
+                RowSpeculation::Verified { accepted: a1, .. },
+            ) = (results[0].speculation, results[1].speculation)
+            && a0 != a1
+        {
+            saw_mixed_acceptance = true;
+        }
+
+        let mut remaining = Vec::new();
+        for (pos, (mut a, res)) in active.into_iter().zip(results).enumerate() {
+            if !res.tokens.is_empty() {
+                a.prefilled = true;
+                let kept = res.tokens.len().min(a.max_new - a.out.len());
+                let commit_sampler = if isolate_one_slot && pos == 0 {
+                    &mut a.logprob_sampler
+                } else {
+                    &mut a.sampler
+                };
+                driver.commit(a.seq, kept, commit_sampler).unwrap();
+                a.out.extend_from_slice(&res.tokens[..kept]);
+            }
+            if a.out.len() == a.max_new {
+                driver.release(a.seq, Release::Finished).unwrap();
+                finished.insert(a.idx, a.out);
+                if next_to_open < prompts.len() {
+                    remaining.push(open_seq(&mut driver, next_to_open));
+                    next_to_open += 1;
+                }
+            } else {
+                remaining.push(a);
+            }
+        }
+        active = remaining;
+    }
+
+    assert!(
+        saw_mixed_acceptance,
+        "expected at least one two-row step with mixed acceptance counts"
+    );
+    assert!(
+        saw_one_chaining_in_pair,
+        "expected a two-row step where only one row chains in the two-slot pool"
+    );
+    for (idx, want) in reference.iter().enumerate() {
+        assert_eq!(
+            &finished[&idx], want,
+            "sequence {idx} tokens under paged Mtp differ from Off"
+        );
+    }
+    assert!(proposals.len() >= 8, "{}", proposals.len());
+    for (round, (idx, committed, drafts)) in proposals.iter().enumerate() {
+        let want = oracle_drafts(&handle, committed, drafts.len());
+        assert_eq!(
+            drafts,
+            &want,
+            "round {round} (seq {idx}) after {} committed tokens {committed:?}",
+            committed.len()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1379,6 +1980,78 @@ fn mtp_prefill_catch_up_is_not_a_decode_pass(choice: BackendChoice) {
         "a decode round tallies its draft passes and one verify window on {choice:?}: {decoded:?}"
     );
 }
+
+fn qwen4exp_mtp_handle() -> Arc<ModelHandle> {
+    let registry = Registry::builtin().unwrap();
+    let fixture = poot_models::test_support::families::qwen38::mtp_fixture();
+    let mut config = fixture.config.clone();
+    config["eos_token_id"] = serde_json::json!(NO_EOS);
+    let raw = RawConfig::HfJson {
+        config: &config,
+        generation: None,
+        preprocessor: None,
+    };
+    Arc::new(
+        ModelHandle::from_checkpoint(&raw, fixture.store, &registry, |_| Ok(fixture_text()))
+            .unwrap(),
+    )
+}
+
+/// POOT-1736 SC-001 (device / driver half): Qwen4Exp's MTP layer is a QSA block whose `index_tail`
+/// is recurrent (`StateRole::Recurrent`). Under `DraftPolicy::Mtp { k: 3 }` (two chain steps), the
+/// driver snapshots and restores the draft program's recurrent state across speculative chain steps,
+/// catches up from `plan.start` after verification, returns `DraftPolicy::Off`'s exact greedy tokens,
+/// and matches `oracle_drafts` on every round (including rounds after a rejected draft).
+///
+/// Mutation: skip `ModelRole::Restore` for `ProgramRole::Draft` in `propose_mtp`; the second chain
+/// step overwrites `index_tail` with an unverified draft's key, so after a rejected draft `mtp_catch_up`
+/// pools the wrong key into `index_blocks` and a subsequent proposal diverges from `oracle_drafts`.
+fn mtp_qwen4exp_recurrent_draft_equals_off_and_oracle(choice: BackendChoice) {
+    const QWEN_K: usize = 3;
+    let handle = qwen4exp_mtp_handle();
+    let Some(off) = glm_driver(choice, &handle, DraftPolicy::Off) else {
+        return;
+    };
+    let mut off = prepare_one(off, &PROMPT);
+    let reference = serve(&mut off, &PROMPT, &mut Sampler::greedy());
+    let driver = glm_driver(choice, &handle, mtp(QWEN_K)).expect("the device opened a moment ago");
+    let mut driver = prepare_one(driver, &PROMPT);
+    assert_runs_the_oracles_program(&driver, KvDtype::F32);
+    let served = serve(&mut driver, &PROMPT, &mut Sampler::greedy());
+    assert_eq!(
+        served.tokens, reference.tokens,
+        "qwen4exp Mtp differs from Off on {choice:?}; rounds {:?}",
+        served.rounds
+    );
+    assert!(
+        served.rounds.iter().any(is_partial),
+        "a round rejected a draft on {choice:?}: {:?}",
+        served.rounds
+    );
+    let proposed: Vec<_> = served
+        .proposals
+        .iter()
+        .filter(|(_, drafts)| !drafts.is_empty())
+        .collect();
+    assert!(proposed.len() >= 8, "{:?}", served.proposals);
+    for (round, (committed, drafts)) in proposed.into_iter().enumerate() {
+        let want = oracle_drafts(&handle, committed, drafts.len());
+        assert_eq!(
+            drafts,
+            &want,
+            "qwen4exp round {round} on {choice:?}: drafts after {} committed tokens {committed:?}",
+            committed.len()
+        );
+    }
+}
+
+per_backend!(
+    BackendChoice,
+    mtp_qwen4exp_recurrent_draft_equals_off_and_oracle,
+    mtp_qwen4exp_recurrent_draft_equals_off_and_oracle_wgpu,
+    mtp_qwen4exp_recurrent_draft_equals_off_and_oracle_rocm,
+    mtp_qwen4exp_recurrent_draft_equals_off_and_oracle_ptx
+);
 
 per_backend!(
     BackendChoice,

@@ -45,6 +45,10 @@ pub(super) struct PreparedLedger {
     pub(super) retained_bytes: u64,
     /// Whether any prepared entry carries recurrent state; read from the traced graphs' state roles.
     pub(super) residency: StateResidency,
+    /// Whether the target's `step` program carries recurrent state.
+    pub(super) target_residency: StateResidency,
+    /// Whether the `draft` MTP program carries recurrent state.
+    pub(super) mtp_residency: StateResidency,
     /// The caps published by the last `prepare`; `None` until one admitted a shape.
     pub(super) caps: Option<DriverCaps>,
     /// The token-row shapes `prepare_encode` admitted; `None` for a driver that serves none.

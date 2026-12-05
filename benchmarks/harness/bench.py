@@ -403,6 +403,8 @@ def run_cell(model, scen, fw, fw_cfg, runners, models_dir, suite, interval_ms, o
         if fw not in receipts.BUILD_IDENTITY_FRAMEWORKS:
             raise ValueError(f"--diagnostic times the device through {sorted(receipts.BUILD_IDENTITY_FRAMEWORKS)} only, not {fw}")
         cmd.append("--profile")
+    if fw == "llamacpp" and fw_cfg.get("override_tensor"):
+        cmd += ["--override-tensor", fw_cfg["override_tensor"]]
     curve = is_curve(scen)
     on_line = None
     if curve:

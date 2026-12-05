@@ -51,15 +51,43 @@ impl Db {
         Ok(())
     }
 
-    /// Runpod confirmed the delete of `id`: the ledger stops accruing it, and its record, if it has one, is
-    /// `terminated`.
+    /// Runpod confirmed the delete of `id`: the ledger records `delete_confirmed = 1` and stops accruing it, and
+    /// its record, if it has one, is `terminated`.
     pub(crate) fn pod_confirmed_deleted(&self, id: &str, at: i64) -> Result<()> {
-        self.spend_pod_deleted(id, at)?;
+        self.spend_confirm_pod_deleted(id, at)?;
         self.conn.execute(
             "UPDATE pods SET status='terminated', updated_at=?2 WHERE id=?1 AND status != 'terminated'",
             params![id, now_iso()],
         )?;
         Ok(())
+    }
+
+    /// Pod ids whose `pods` record is marked `reaping` (an orphan taken for deletion, or a pod whose create
+    /// resolved after its run ended or its intent closed `absent`).
+    pub(crate) fn reaping_pod_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM pods WHERE status = 'reaping'")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Ledger-backed pods marked `reaping` whose `DELETE` has not yet been confirmed, oldest first.
+    pub(crate) fn reaping_ledger_pods(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.pod_id
+             FROM ledger l
+             JOIN pods p ON p.id = l.pod_id
+             JOIN create_intents i ON i.id = l.intent
+             WHERE p.status = 'reaping' AND l.delete_confirmed = 0
+             ORDER BY i.sent_at, i.id",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
     }
 
     /// Record a pod RunPod no longer has (a successful list omits it, or a read of it answers that it is gone) as

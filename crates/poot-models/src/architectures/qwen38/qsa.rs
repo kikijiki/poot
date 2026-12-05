@@ -46,9 +46,10 @@ use poot_weights::{QsaRole, WeightId, WeightMap, WeightRole};
 use crate::components::attention::{BlockSelection, first_writes};
 use crate::components::linear::{Weight, WeightError, linear};
 use crate::components::norm::{NormParams, norm};
-use crate::components::rope::{RopeParams, apply_rope, rope_rows};
+use crate::components::rope::{RopeParams, apply_rope, apply_rope_sectioned, rope_rows};
 use crate::components::standard::{ParamError, Step};
-use crate::model::{ConfigReason, TraceError};
+use crate::model::{ConfigReason, TraceError, WiringError};
+use poot_tensor::DType;
 
 /// Checked QSA parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -236,8 +237,30 @@ fn block_keys(
     let touched_ids = b.iota_i32(touched)?;
     let rope_capacity = cap + span;
 
+    let sectioned = p.rope.sections().is_some();
+    let mrope_state = if sectioned {
+        let mrope = step.mrope().ok_or(WiringError::SectionedRopeWithoutMrope)?;
+        let by_row = b.transpose(b.reshape(mrope, vec![3, rows, t])?, vec![1, 0, 2])?;
+        let tail_pos_in = b.state_input(
+            &format!("kv.l{layer}.index_tail_pos"),
+            TensorType::new(vec![rows, 3, ratio], DType::I32),
+            StateRole::Recurrent,
+        )?;
+        let zero_pos = b.broadcast(
+            b.reshape(
+                b.binary_scalar(ElementwiseBinOp::Mul, b.iota_i32(1)?, Scalar::I32(0))?,
+                vec![1, 1, 1],
+            )?,
+            vec![1, 3, span],
+        )?;
+        Some((by_row, tail_pos_in, zero_pos))
+    } else {
+        None
+    };
+
     let mut keys_out = Vec::with_capacity(rows);
     let mut tail_out = Vec::with_capacity(rows);
+    let mut tail_pos_out = Vec::with_capacity(if sectioned { rows } else { 0 });
     for (row, &first) in first_writes(b, step)?.iter().enumerate() {
         let part = |value: Traced| -> Result<Traced, TraceError> {
             Ok(if rows == 1 {
@@ -286,23 +309,43 @@ fn block_keys(
             )?,
             vec![1, 1, touched, dim],
         )?;
-        let block_pos = b.reshape(
-            b.binary_scalar(
-                ElementwiseBinOp::Mul,
-                b.binary(
-                    ElementwiseBinOp::Add,
-                    spread(b, first_block, touched)?,
-                    touched_ids,
+        let (block_k, sources_pos) = if let Some((mrope_by_row, tail_pos_in, zero_pos)) =
+            mrope_state
+        {
+            let sources_pos = b.concat(2, &[part(tail_pos_in)?, part(mrope_by_row)?, zero_pos])?;
+            let span_pos = b.gather(sources_pos, 2, from)?; // [1, 3, span]
+            let block_mrope = b.reshape(
+                b.slice(b.reshape(span_pos, vec![1, 3, touched, ratio])?, 3, 0, 1)?,
+                vec![3, touched],
+            )?;
+            let rotated = apply_rope_sectioned(
+                b,
+                p.rope,
+                norm(b, pooled, &w.k_norm, p.norm)?,
+                block_mrope,
+                rope_capacity,
+            )?;
+            (rotated, Some(sources_pos))
+        } else {
+            let block_pos = b.reshape(
+                b.binary_scalar(
+                    ElementwiseBinOp::Mul,
+                    b.binary(
+                        ElementwiseBinOp::Add,
+                        spread(b, first_block, touched)?,
+                        touched_ids,
+                    )?,
+                    Scalar::I32(ratio_i32),
                 )?,
-                Scalar::I32(ratio_i32),
-            )?,
-            vec![1, touched],
-        )?;
-        let block_k = apply_rope(
-            b,
-            norm(b, pooled, &w.k_norm, p.norm)?,
-            &rope_rows(b, p.rope, block_pos, rope_capacity)?,
-        )?; // [1, 1, touched, dim]
+                vec![1, touched],
+            )?;
+            let rotated = apply_rope(
+                b,
+                norm(b, pooled, &w.k_norm, p.norm)?,
+                &rope_rows(b, p.rope, block_pos, rope_capacity)?,
+            )?; // [1, 1, touched, dim]
+            (rotated, None)
+        };
         // The write is `touched` blocks long, so a step that ends at the capacity slides it left to stay
         // in bounds; the blocks it then covers before `first_block` are copied unchanged.
         let start = b.binary(
@@ -387,6 +430,9 @@ fn block_keys(
             )?,
         )?;
         tail_out.push(b.gather(sources, 2, tail_from)?); // [1, 1, ratio, dim]
+        if let Some(sources_pos) = sources_pos {
+            tail_pos_out.push(b.gather(sources_pos, 2, tail_from)?); // [1, 3, ratio]
+        }
     }
     let joined = |parts: Vec<Traced>| -> Result<Traced, TraceError> {
         Ok(if rows == 1 {
@@ -398,6 +444,9 @@ fn block_keys(
     let (keys_out, tail_out) = (joined(keys_out)?, joined(tail_out)?);
     step.carry(keys_in, keys_out);
     step.carry(tail_in, tail_out);
+    if let Some((_, tail_pos_in, _)) = mrope_state {
+        step.carry(tail_pos_in, joined(tail_pos_out)?);
+    }
     Ok(keys_out)
 }
 
@@ -438,11 +487,13 @@ fn query(
         &w.q_norm,
         p.norm,
     )?;
-    apply_rope(
-        b,
-        b.transpose(q, vec![0, 2, 1, 3])?,
-        &rope_rows(b, p.rope, step.pos(), cap)?,
-    )
+    let q = b.transpose(q, vec![0, 2, 1, 3])?;
+    if p.rope.sections().is_some() {
+        let mrope = step.mrope().ok_or(WiringError::SectionedRopeWithoutMrope)?;
+        apply_rope_sectioned(b, p.rope, q, mrope, cap)
+    } else {
+        apply_rope(b, q, &rope_rows(b, p.rope, step.pos(), cap)?)
+    }
 }
 
 /// The score of every block for every query: `sum_h ReLU(q . k_block) / sqrt(dim)`, the head axis kept at

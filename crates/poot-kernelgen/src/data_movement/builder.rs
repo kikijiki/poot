@@ -181,6 +181,28 @@ impl Cfg {
         self.blocks[head].terminator = guard(cond, join.index, then_start);
     }
 
+    /// `if cond { then } else { otherwise }`: control rejoins after both branches.
+    pub(crate) fn if_else(
+        &mut self,
+        cond: Local,
+        then: impl FnOnce(&mut Self),
+        otherwise: impl FnOnce(&mut Self),
+    ) {
+        let head = self.seal(Terminator::Return);
+        let then_start = self.next_block();
+        then(self);
+        let then_tail = self.seal(Terminator::Return);
+        let else_start = self.next_block();
+        otherwise(self);
+        let else_tail = self.seal(Terminator::Return);
+        let join = BlockId {
+            index: else_tail as u32 + 1,
+        };
+        self.blocks[then_tail].terminator = Terminator::Goto { target: join };
+        self.blocks[else_tail].terminator = Terminator::Goto { target: join };
+        self.blocks[head].terminator = guard(cond, else_start, then_start);
+    }
+
     /// `cond` as a bool local holding `a && b`: both operands are evaluated, so neither may fault.
     pub(crate) fn both(&mut self, a: Local, b: Local) -> Local {
         let a = self.let_(
@@ -207,6 +229,36 @@ impl Cfg {
             Ty::Bool,
             BinOp::Ne,
             copy(Place::local(both)),
+            Operand::Const(poot_kernel_ir::Constant::U32(0)),
+        )
+    }
+
+    /// `cond` as a bool local holding `a || b`: both operands are evaluated, so neither may fault.
+    pub(crate) fn either(&mut self, a: Local, b: Local) -> Local {
+        let a = self.let_(
+            Ty::U32,
+            Rvalue::Cast {
+                to: Ty::U32,
+                operand: copy(Place::local(a)),
+            },
+        );
+        let b = self.let_(
+            Ty::U32,
+            Rvalue::Cast {
+                to: Ty::U32,
+                operand: copy(Place::local(b)),
+            },
+        );
+        let either = self.bin(
+            Ty::U32,
+            BinOp::BitOr,
+            copy(Place::local(a)),
+            copy(Place::local(b)),
+        );
+        self.bin(
+            Ty::Bool,
+            BinOp::Ne,
+            copy(Place::local(either)),
             Operand::Const(poot_kernel_ir::Constant::U32(0)),
         )
     }

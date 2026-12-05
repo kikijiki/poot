@@ -686,6 +686,7 @@ impl Chain2 {
         let first = AieTile {
             ports: vec![0, 1, 3],
             steps: 1,
+            scratch: Vec::new(),
         };
         let second = AieTile {
             ports: if self.swap_second {
@@ -694,6 +695,7 @@ impl Chain2 {
                 vec![3, 2, 4]
             },
             steps: 1,
+            scratch: Vec::new(),
         };
         let tiles = if self.swap_tiles {
             vec![second, first]
@@ -820,7 +822,11 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
     };
     let tile = |port| FifoEnd::Tile { tile: 0, port };
     let good_fifos = || vec![fifo(host(0), vec![tile(0)]), fifo(tile(1), vec![host(1)])];
-    let placed = |ports: Vec<usize>, steps| AieTile { ports, steps };
+    let placed = |ports: Vec<usize>, steps| AieTile {
+        ports,
+        steps,
+        scratch: Vec::new(),
+    };
     let one_tile = || vec![placed(vec![0, 1], 1)];
     let build = |tiles: Vec<AieTile>, fifos: Vec<AieFifo>| {
         AieLinkRecipe::new(AieTargetId::Xdna2, abi(), tiles, fifos).map(|_| ())
@@ -1110,6 +1116,7 @@ fn drains_of_any_number_of_rows_are_compared_without_listing_them() {
         let tiles = vec![AieTile {
             ports: vec![0, 1, 2],
             steps: 1,
+            scratch: Vec::new(),
         }];
         AieLinkRecipe::new(AieTargetId::Xdna2, abi(), tiles, fifos).map(|_| ())
     };
@@ -1958,6 +1965,7 @@ fn a_bf16_recipe_that_splits_a_transfer_unit_is_refused() {
             vec![AieTile {
                 ports: vec![0, 1],
                 steps: 1,
+                scratch: Vec::new(),
             }],
             vec![
                 fifo(fill, vec![tile(0, 0)], elements, 1),
@@ -1988,10 +1996,12 @@ fn a_bf16_recipe_that_splits_a_transfer_unit_is_refused() {
             AieTile {
                 ports: vec![0, 1],
                 steps: 1,
+                scratch: Vec::new(),
             },
             AieTile {
                 ports: vec![1, 2],
                 steps: 1,
+                scratch: Vec::new(),
             },
         ],
         vec![

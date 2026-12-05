@@ -6,8 +6,8 @@
 //! - [`RocmContext::new`]: `hsa_init`, iterate agents, pick the first GPU, walk pools, create one ordinary
 //!   queue.
 //! - [`RocmContext::allocate_f32`] / [`RocmContext::upload_f32`] / [`RocmContext::download_f32`]: f32
-//!   device buffers. On Strix Halo the system pool is HMM/SVM, so upload/download are a
-//!   `ptr::copy_nonoverlapping` into/out of a GPU-visible allocation.
+//!   device buffers. On Strix Halo the GPU agent's extended-scope fine-grained pool is host-visible,
+//!   so fine-pool upload/download are a `ptr::copy_nonoverlapping` into/out of a GPU-visible allocation.
 //! - [`RocmContext::synchronize`]: drain the queue (spin on the queue's read index).
 //! - HSACO loading and dispatch: an AQL packet is written, the doorbell rung, and a per-launch
 //!   completion signal awaited. See the crate-private `ffi::Funcs` for the function pointers.

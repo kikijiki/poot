@@ -414,14 +414,14 @@ fn unanswered(old: &Old, run: &str, age: i64) -> String {
     name
 }
 
-/// The reset resolves an unanswered create of the old schema itself, by the rule of design 5.7: two successful
-/// lists a minute apart that do not show its name. It waits without the database's write lock, so another
-/// process can still write meanwhile. Mutations: refuse such a row as an open create; take one list; wait
-/// while holding the lock.
+/// The reset resolves an unanswered create of the old schema itself, by the rule of design 5.7 plus the 130 s
+/// schema-4 pre-POST margin (`UNANSWERED_RESOLVE_AFTER_SECS` = 250 s): two successful lists a minute apart
+/// that do not show its name. It waits without the database's write lock, so another process can still write
+/// meanwhile. Mutations: refuse such a row as an open create; take one list; wait while holding the lock.
 #[test]
 fn a_reset_resolves_an_old_unanswered_create_by_two_spaced_lists() {
     let old = Old::new("unanswered");
-    unanswered(&old, "run-x", RESOLVE_AFTER_SECS);
+    unanswered(&old, "run-x", UNANSWERED_RESOLVE_AFTER_SECS);
     unanswered(&old, "run-y", 1000);
     let writes_while_waiting = RefCell::new(Vec::new());
     let write = || {
@@ -482,21 +482,23 @@ fn a_reset_keeps_an_unanswered_create_it_cannot_rule_out() {
         assert!(old.backups().is_empty());
     }
 
-    let old = Old::new("unanswered-recent");
-    let name = unanswered(&old, "run-x", RESOLVE_AFTER_SECS - 1);
-    let listed = Listed::default();
-    let why = refusal(reset_state(
-        &old.path,
-        &listed,
-        None,
-        NOW,
-        &Waits::default(),
-    ));
-    assert!(
-        matches!(&why, ResetRefusal::UnansweredTooRecent(names) if *names == [name.clone()]),
-        "{why}"
-    );
-    assert_eq!(listed.calls.get(), 0);
+    for age in [RESOLVE_AFTER_SECS, UNANSWERED_RESOLVE_AFTER_SECS - 1] {
+        let old = Old::new(&format!("unanswered-recent-{age}"));
+        let name = unanswered(&old, "run-x", age);
+        let listed = Listed::default();
+        let why = refusal(reset_state(
+            &old.path,
+            &listed,
+            None,
+            NOW,
+            &Waits::default(),
+        ));
+        assert!(
+            matches!(&why, ResetRefusal::UnansweredTooRecent(names) if *names == [name.clone()]),
+            "age {age}: {why}"
+        );
+        assert_eq!(listed.calls.get(), 0, "age {age}");
+    }
 
     let old = Old::new("unanswered-appears");
     unanswered(&old, "run-x", 1000);
@@ -666,7 +668,7 @@ fn a_database_with_intents_refuses_while_one_is_open_and_never_reuses_a_name() {
         let open = db.insert_intent(&new_intent, 100).unwrap();
         db.latch_halt(HaltKind::Burn, "burn", 5).unwrap();
         db.latch_halt(HaltKind::Now, "cleared later", 6).unwrap();
-        db.clear_halt(7).unwrap();
+        db.clear_halt_by_id(2, "lifted", 7).unwrap();
         db.latch_halt(HaltKind::Drain, "drain", 8).unwrap();
         db.stamp_schema(SCHEMA_VERSION - 1);
         (open, name)
@@ -692,9 +694,12 @@ fn a_database_with_intents_refuses_while_one_is_open_and_never_reuses_a_name() {
         )
         .unwrap();
     let report = reset_state(&path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
-    assert_eq!(report.halts_carried, 1, "only the latched one");
+    assert_eq!(
+        report.halts_carried, 2,
+        "only the two latched halts survive"
+    );
     let db = Db::open(path.to_str().unwrap()).unwrap();
-    assert_eq!(db.spend_halt().unwrap().unwrap().kind, HaltKind::Drain);
+    assert_eq!(db.spend_halt().unwrap().unwrap().kind, HaltKind::Burn);
     assert_eq!(db.insert_intent(&new_intent, 200).unwrap(), open + 1);
 }
 
@@ -1079,7 +1084,9 @@ fn a_schema_5_database_is_refused_until_state_reset_switches_it_to_schema_6() {
         .expect("schema 5 must be refused");
     let msg = format!("{open_err:#}");
     assert!(
-        msg.contains("has schema version 5, this build needs 6"),
+        msg.contains(&format!(
+            "has schema version 5, this build needs {SCHEMA_VERSION}"
+        )),
         "{msg}"
     );
     assert!(msg.contains("poot-orchestrator state reset"), "{msg}");
@@ -1127,4 +1134,390 @@ fn a_schema_5_database_is_refused_until_state_reset_switches_it_to_schema_6() {
         .unwrap(),
         3
     );
+}
+
+/// POOT-1719 (acceptance d): a real schema-6 database (with `pod_holders` and `expires_at`, but without
+/// `plan_limits`) is refused by `Db::open` with the `state reset` message and left untouched; `reset_state`
+/// refuses it while an intent is open, then backs it up and rebuilds schema 7 carrying `state_id`, latched
+/// halts and the `create_intents` sequence, with `plan_limits` ready for concurrent-plan burn caps.
+#[test]
+fn a_schema_6_database_is_refused_until_state_reset_switches_it_to_schema_7() {
+    const SCHEMA_6: &str = "
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, git_ref TEXT NOT NULL,
+            scenario TEXT NOT NULL, models TEXT NOT NULL, gpu_types TEXT NOT NULL, image TEXT NOT NULL,
+            status TEXT NOT NULL, pod_id TEXT, ssh_host TEXT, ssh_port INTEGER,
+            kind TEXT NOT NULL DEFAULT 'sweep', warm_until TEXT, owner_hostname TEXT, owner_pid INTEGER,
+            owner_boot_id TEXT, owner_start_ticks TEXT, owner_pid_ns TEXT,
+            repeats INTEGER NOT NULL DEFAULT 1, set_id TEXT);
+        CREATE TABLE model_runs (run_id TEXT NOT NULL, model TEXT NOT NULL,
+            setup_done INTEGER NOT NULL DEFAULT 0, sweep_done INTEGER NOT NULL DEFAULT 0, pod_run_id TEXT,
+            gathered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, model));
+        CREATE TABLE pods (id TEXT PRIMARY KEY, gpu_type TEXT NOT NULL, cloud TEXT NOT NULL, cost_per_hr REAL,
+            image TEXT NOT NULL, status TEXT NOT NULL, ssh_host TEXT, ssh_port INTEGER, current_run TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE create_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, class TEXT NOT NULL,
+            gpu TEXT NOT NULL, cloud TEXT NOT NULL, rate REAL NOT NULL, expires_at INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('open', 'created', 'refused', 'absent')),
+            sent_at INTEGER NOT NULL, missed_at INTEGER, resolved_at INTEGER);
+        CREATE TABLE ledger (
+            intent INTEGER PRIMARY KEY, pod_id TEXT NOT NULL UNIQUE,
+            price_per_hr REAL NOT NULL, expires_at INTEGER NOT NULL, deleted_at INTEGER);
+        CREATE TABLE pod_holders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pod_id TEXT NOT NULL,
+            run_id TEXT NOT NULL, held_from INTEGER NOT NULL, held_until INTEGER);
+        CREATE UNIQUE INDEX pod_holders_current ON pod_holders (pod_id) WHERE held_until IS NULL;
+        CREATE TABLE halts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, reason TEXT NOT NULL,
+            set_at INTEGER NOT NULL, cleared_at INTEGER);
+        INSERT INTO state_meta (key, value) VALUES ('state_id', '6cafef00');
+        INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, expires_at, state, sent_at, resolved_at)
+        VALUES ('run-v6', 'c', 'g', 'SECURE', 0.30, 3700, 'created', 100, 101);
+        INSERT INTO ledger (intent, pod_id, price_per_hr, expires_at, deleted_at)
+        VALUES (1, 'pod-v6', 0.30, 3700, 500);
+        INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES ('pod-v6', 'run-v6', 100);
+        INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, expires_at, state, sent_at)
+        VALUES ('run-v6-open', 'c', 'g', 'SECURE', 0.30, 4200, 'open', 600);
+        INSERT INTO halts (kind, reason, set_at) VALUES ('drain', 'v6 drain', 700);
+        PRAGMA user_version = 6;
+    ";
+
+    let old = Old::new("from-v6");
+    let path = old.dir.join("v6.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL; {SCHEMA_6}"))
+        .unwrap();
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 6 must be refused");
+    let msg = format!("{open_err:#}");
+    assert!(
+        msg.contains(&format!(
+            "has schema version 6, this build needs {SCHEMA_VERSION}"
+        )),
+        "{msg}"
+    );
+    assert!(msg.contains("poot-orchestrator state reset"), "{msg}");
+    assert_eq!(contents_of(&path).0, 6, "refused open must not write");
+
+    let why = refusal(reset_state(
+        &path,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::OpenCreates(names) if *names == ["poot-orch-6cafef00-i2"]),
+        "{why}"
+    );
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("UPDATE create_intents SET state = 'absent', resolved_at = 900 WHERE id = 2")
+        .unwrap();
+
+    let report = reset_state(&path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
+    assert_eq!(report.halts_carried, 1);
+    assert_eq!(contents_of(&report.backup).0, 6);
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-6cafef00-i1"
+    );
+    assert_eq!(db.spend_halt().unwrap().unwrap().reason, "v6 drain");
+    db.upsert_plan_limit("run-v7", 1.2, NOW).unwrap();
+    let intent = db
+        .insert_intent(
+            &NewIntent {
+                plan_id: "run-v7",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.70,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(intent, 3);
+    assert_eq!(
+        db.spend_plan_burns().unwrap(),
+        [crate::db::PlanBurn {
+            plan_id: "run-v7".to_string(),
+            live_rate: 0.70,
+            max_burn: 1.2,
+        }]
+    );
+}
+
+/// POOT-1683 (item 3): a schema-7 state database (`plan_limits`, no `budgets`, `denied_candidates` or
+/// `halts.clear_reason`) is refused by `Db::open` until `state reset` switches it to schema 8 while carrying
+/// `state_id`, latched halts, and the `create_intents` sequence.
+#[test]
+fn a_schema_7_database_is_refused_until_state_reset_switches_it_to_schema_8() {
+    const SCHEMA_7: &str = "
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            git_ref TEXT NOT NULL, scenario TEXT NOT NULL, models TEXT NOT NULL,
+            gpu_types TEXT NOT NULL, image TEXT NOT NULL, status TEXT NOT NULL,
+            pod_id TEXT, ssh_host TEXT, ssh_port INTEGER,
+            kind TEXT NOT NULL DEFAULT 'sweep', warm_until TEXT,
+            owner_hostname TEXT, owner_pid INTEGER, owner_boot_id TEXT,
+            owner_start_ticks TEXT, owner_pid_ns TEXT,
+            repeats INTEGER NOT NULL DEFAULT 1, set_id TEXT
+        );
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE create_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, class TEXT NOT NULL,
+            gpu TEXT NOT NULL, cloud TEXT NOT NULL, rate REAL NOT NULL, expires_at INTEGER NOT NULL,
+            state TEXT NOT NULL, sent_at INTEGER NOT NULL, missed_at INTEGER, resolved_at INTEGER
+        );
+        CREATE TABLE ledger (
+            intent INTEGER PRIMARY KEY, pod_id TEXT NOT NULL UNIQUE,
+            price_per_hr REAL NOT NULL, expires_at INTEGER NOT NULL, deleted_at INTEGER
+        );
+        CREATE TABLE pod_holders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pod_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            held_from INTEGER NOT NULL, held_until INTEGER
+        );
+        CREATE TABLE plan_limits (
+            plan_id TEXT PRIMARY KEY, max_burn REAL NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE halts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, reason TEXT NOT NULL,
+            set_at INTEGER NOT NULL, cleared_at INTEGER
+        );
+        INSERT INTO state_meta (key, value) VALUES ('state_id', '7007c168');
+        INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, expires_at, state, sent_at, resolved_at)
+        VALUES ('run-v7', 'c', 'g', 'SECURE', 0.22, 3700, 'created', 100, 101);
+        INSERT INTO ledger (intent, pod_id, price_per_hr, expires_at, deleted_at)
+        VALUES (1, 'pod-v7', 0.22, 3700, 500);
+        INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES ('pod-v7', 'run-v7', 100);
+        INSERT INTO halts (kind, reason, set_at) VALUES ('drain', 'v7 drain', 700);
+        INSERT INTO halts (kind, reason, set_at, cleared_at) VALUES ('burn', 'old cleared', 650, 660);
+        PRAGMA user_version = 7;
+    ";
+
+    let old = Old::new("from-v7");
+    let path = old.dir.join("v7.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL; {SCHEMA_7}"))
+        .unwrap();
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 7 must be refused");
+    let msg = format!("{open_err:#}");
+    assert!(
+        msg.contains(&format!(
+            "has schema version 7, this build needs {SCHEMA_VERSION}"
+        )),
+        "{msg}"
+    );
+    assert_eq!(contents_of(&path).0, 7, "refused open must not write");
+
+    let report = reset_state(&path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
+    assert_eq!(report.halts_carried, 1, "only latched halts survive");
+    assert_eq!(contents_of(&report.backup).0, 7);
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-7007c168-i1"
+    );
+    assert_eq!(db.spend_halt().unwrap().unwrap().reason, "v7 drain");
+    db.insert_budget("run-v8", 5.0, 1.5, NOW).unwrap();
+    assert_eq!(
+        db.latest_budget("run-v8").unwrap().map(|b| b.budget_usd),
+        Some(5.0)
+    );
+    let next_intent = db
+        .insert_intent(
+            &NewIntent {
+                plan_id: "run-v8",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.22,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(next_intent, 2);
+}
+
+/// POOT-1684 (item 9, R7): when a schema-4 database holds an unanswered `spend_creates` row whose `pod_name`
+/// does not share `state_meta`'s `PodOwnerPrefix` (so the prefix check alone would miss it), `refuse_listed`
+/// still refuses the reset as `OwnedPodsListed` when Runpod lists a pod of that unanswered create's name.
+/// Mutation: drop `|| facts.unanswered.iter().any(|u| u.name == pod.name)` in `refuse_listed`.
+#[test]
+fn a_listed_unanswered_create_without_a_matching_state_prefix_still_refuses_reset() {
+    let old = Old::new("unanswered-non-prefix");
+    let legacy_name = "poot-bench-legacy-run-1-a1";
+    old.sql(&format!(
+        "INSERT INTO spend_creates (plan_id, pod_name, created_at, price_per_hr)
+         VALUES ('run-legacy', '{legacy_name}', {}, 0.22)",
+        NOW - 1000
+    ));
+    let before = old.contents();
+    let listed = Listed {
+        pods: vec![("pod-legacy".into(), legacy_name.into())],
+        ..Listed::default()
+    };
+
+    let why = refusal(reset_state(
+        &old.path,
+        &listed,
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+
+    assert!(
+        matches!(&why, ResetRefusal::OwnedPodsListed(pods) if pods == &["pod-legacy (poot-bench-legacy-run-1-a1)"]),
+        "{why}"
+    );
+    assert_eq!(old.contents(), before);
+    assert!(old.backups().is_empty());
+}
+
+/// POOT-1684 (item 10): a schema-8 state database (`ledger` without `delete_confirmed`, `halts` without
+/// `pod_id`) is refused by `Db::open` without writing, and `state reset` switches it to schema 9 while
+/// carrying `state_id`, the `create_intents` sequence, and all latched halts -- extracting `halts.pod_id`
+/// onto carried `teardown` halts so later `latch_teardown_halt` calls for the same pod deduplicate cleanly.
+#[test]
+fn a_schema_8_database_is_refused_until_state_reset_switches_it_to_schema_9() {
+    const SCHEMA_8: &str = "
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            git_ref TEXT NOT NULL, scenario TEXT NOT NULL, models TEXT NOT NULL,
+            gpu_types TEXT NOT NULL, image TEXT NOT NULL, status TEXT NOT NULL,
+            pod_id TEXT, ssh_host TEXT, ssh_port INTEGER,
+            kind TEXT NOT NULL DEFAULT 'sweep', warm_until TEXT,
+            owner_hostname TEXT, owner_pid INTEGER, owner_boot_id TEXT,
+            owner_start_ticks TEXT, owner_pid_ns TEXT,
+            repeats INTEGER NOT NULL DEFAULT 1, set_id TEXT
+        );
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE create_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, class TEXT NOT NULL,
+            gpu TEXT NOT NULL, cloud TEXT NOT NULL, rate REAL NOT NULL, expires_at INTEGER NOT NULL,
+            state TEXT NOT NULL, sent_at INTEGER NOT NULL, missed_at INTEGER, resolved_at INTEGER
+        );
+        CREATE TABLE ledger (
+            intent INTEGER PRIMARY KEY, pod_id TEXT NOT NULL UNIQUE,
+            price_per_hr REAL NOT NULL, expires_at INTEGER NOT NULL, deleted_at INTEGER
+        );
+        CREATE TABLE pod_holders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, pod_id TEXT NOT NULL, run_id TEXT NOT NULL,
+            held_from INTEGER NOT NULL, held_until INTEGER
+        );
+        CREATE TABLE budgets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL,
+            budget_usd REAL NOT NULL, max_burn REAL NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE plan_limits (
+            plan_id TEXT PRIMARY KEY, max_burn REAL NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE denied_candidates (
+            gpu TEXT NOT NULL, cloud TEXT NOT NULL, denied_until INTEGER NOT NULL,
+            reason TEXT NOT NULL, PRIMARY KEY (gpu, cloud)
+        );
+        CREATE TABLE halts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, reason TEXT NOT NULL,
+            set_at INTEGER NOT NULL, cleared_at INTEGER, clear_reason TEXT
+        );
+        INSERT INTO state_meta (key, value) VALUES ('state_id', '8008c168');
+        INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, expires_at, state, sent_at, resolved_at)
+        VALUES ('run-v8', 'c', 'g', 'SECURE', 0.22, 3700, 'created', 100, 101);
+        INSERT INTO ledger (intent, pod_id, price_per_hr, expires_at, deleted_at)
+        VALUES (1, 'pod-v8', 0.22, 3700, 500);
+        INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES ('pod-v8', 'run-v8', 100);
+        INSERT INTO halts (kind, reason, set_at) VALUES ('drain', 'v8 drain', 700);
+        INSERT INTO halts (kind, reason, set_at)
+        VALUES ('teardown', 'pod pod-v8-stuck could not be deleted: gateway 502', 710);
+        INSERT INTO halts (kind, reason, set_at, cleared_at, clear_reason)
+        VALUES ('burn', 'old cleared', 650, 660, 'investigated');
+        PRAGMA user_version = 8;
+    ";
+
+    let old = Old::new("from-v8");
+    let path = old.dir.join("v8.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL; {SCHEMA_8}"))
+        .unwrap();
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 8 must be refused");
+    let msg = format!("{open_err:#}");
+    assert!(
+        msg.contains(&format!(
+            "has schema version 8, this build needs {SCHEMA_VERSION}"
+        )),
+        "{msg}"
+    );
+    assert_eq!(contents_of(&path).0, 8, "refused open must not write");
+
+    let report = reset_state(&path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
+    assert_eq!(report.halts_carried, 2, "only latched halts survive");
+    assert_eq!(contents_of(&report.backup).0, 8);
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-8008c168-i1"
+    );
+    let halts = db.spend_halts().unwrap();
+    assert_eq!(halts.len(), 2);
+    assert_eq!(
+        (
+            halts[0].kind,
+            halts[0].pod_id.as_deref(),
+            halts[0].reason.as_str()
+        ),
+        (HaltKind::Drain, None, "v8 drain")
+    );
+    assert_eq!(
+        (
+            halts[1].kind,
+            halts[1].pod_id.as_deref(),
+            halts[1].reason.as_str()
+        ),
+        (
+            HaltKind::Teardown,
+            Some("pod-v8-stuck"),
+            "pod pod-v8-stuck could not be deleted: gateway 502"
+        )
+    );
+    db.latch_teardown_halt("pod-v8-stuck", "retry with different wording", NOW + 10)
+        .unwrap();
+    assert_eq!(
+        db.spend_halts().unwrap().len(),
+        2,
+        "carried teardown halt must deduplicate by pod_id"
+    );
+    let next_intent = db
+        .insert_intent(
+            &NewIntent {
+                plan_id: "run-v9",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.22,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(next_intent, 2);
 }

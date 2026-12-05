@@ -99,6 +99,7 @@ fn session_with_offset<'a>(
         RunPod::with_base("key".into(), base).unwrap(),
         policy,
         SpendLimits::STANDARD,
+        guard.shared_plan(),
         Duration::from_secs(60),
         now_secs,
     );

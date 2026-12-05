@@ -14,7 +14,7 @@ use poot_runtime_common::{Library, LoadScope};
 /// Loaded HSA library + resolved function pointers. Lives inside [`RocmContext`](crate::RocmContext)
 /// and is dropped after the queue / signals / pools so no symbol is invoked after unload.
 pub(crate) struct Hsa {
-    _lib: Library,
+    _lib: Option<Library>,
     pub(crate) funcs: Funcs,
 }
 
@@ -38,7 +38,10 @@ impl Hsa {
 
         // SAFETY: `lib` was opened under an HSA runtime soname.
         let funcs = unsafe { Funcs::resolve(&lib) }?;
-        Ok(Hsa { _lib: lib, funcs })
+        Ok(Hsa {
+            _lib: Some(lib),
+            funcs,
+        })
     }
 }
 
@@ -221,16 +224,6 @@ fnptr!(
     *const bindings::hsa_signal_t,
     bindings::hsa_signal_t
 );
-// Zero-fill of a fresh device-pool allocation on the device (`RocmContext::zero_fill`):
-// `hsa_amd_memory_fill(ptr, value, count)` writes `count` 32-bit words of `value`, so a new buffer is zeroed
-// without a host buffer and a DMA.
-fnptr!(
-    HsaAmdMemoryFill,
-    bindings::hsa_status_t,
-    *mut c_void,
-    u32,
-    usize
-);
 fnptr!(
     HsaAmdMemoryLock,
     bindings::hsa_status_t,
@@ -351,7 +344,6 @@ declared_as! {
     HsaAmdMemoryPoolAllocate = hsa_amd_memory_pool_allocate;
     HsaAmdMemoryPoolFree = hsa_amd_memory_pool_free;
     HsaAmdMemoryAsyncCopy = hsa_amd_memory_async_copy;
-    HsaAmdMemoryFill = hsa_amd_memory_fill;
     HsaAmdMemoryLock = hsa_amd_memory_lock;
     HsaAmdMemoryUnlock = hsa_amd_memory_unlock;
     HsaAmdRegisterSystemEventHandler = hsa_amd_register_system_event_handler;
@@ -421,8 +413,6 @@ pub(crate) struct Funcs {
     pub(crate) hsa_amd_memory_pool_free: HsaAmdMemoryPoolFree,
     /// `hsa_amd_memory_async_copy`: starts an asynchronous (DMA) copy between agents, completing on a signal.
     pub(crate) hsa_amd_memory_async_copy: HsaAmdMemoryAsyncCopy,
-    /// `hsa_amd_memory_fill`: fills device memory with a 32-bit pattern.
-    pub(crate) hsa_amd_memory_fill: HsaAmdMemoryFill,
     /// `hsa_amd_memory_lock`: pins host memory and maps it for agent access.
     pub(crate) hsa_amd_memory_lock: HsaAmdMemoryLock,
     /// `hsa_amd_memory_unlock`: unpins memory pinned by `hsa_amd_memory_lock`.
@@ -496,7 +486,6 @@ impl Funcs {
             hsa_amd_memory_pool_allocate: sym!(hsa_amd_memory_pool_allocate),
             hsa_amd_memory_pool_free: sym!(hsa_amd_memory_pool_free),
             hsa_amd_memory_async_copy: sym!(hsa_amd_memory_async_copy),
-            hsa_amd_memory_fill: sym!(hsa_amd_memory_fill),
             hsa_amd_memory_lock: sym!(hsa_amd_memory_lock),
             hsa_amd_memory_unlock: sym!(hsa_amd_memory_unlock),
             hsa_amd_register_system_event_handler: sym!(hsa_amd_register_system_event_handler),
@@ -512,5 +501,16 @@ impl Funcs {
             hsa_executable_symbol_get_info: sym!(hsa_executable_symbol_get_info),
             hsa_executable_iterate_symbols: sym!(hsa_executable_iterate_symbols),
         })
+    }
+}
+
+#[cfg(test)]
+mod test_only {
+    use super::*;
+
+    impl Hsa {
+        pub(crate) fn from_fake_funcs(funcs: Funcs) -> Self {
+            Self { _lib: None, funcs }
+        }
     }
 }

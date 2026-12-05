@@ -13,13 +13,23 @@
 //! other DMA ([`RocmContext::wait_completion_bounded`]).
 
 use crate::buffer::Pool;
-use crate::context::{Held, StagingBuffer};
-use crate::error::check;
+use crate::context::{Abandoned, Held, StagingBuffer};
+use crate::transfer::CopyBeginError;
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::rc::Rc;
 
-use crate::{RocmContext, RocmError, UploadStrategy, bindings};
+use crate::{RocmContext, RocmError, bindings};
 use poot_runtime_common::{RING_SLOTS, RingCursor, chunks, overlaps, slot_bytes};
 use std::ffi::c_void;
+
+/// Largest chunk copied from the read-only pinned zero buffer in one `hsa_amd_memory_async_copy`.
+/// Bounded at 4 MiB so zeroing a large activation or state buffer never pins 64+ MiB of host RAM
+/// just to hold zeros, while saturating DMA/blit throughput.
+pub(crate) const ZERO_CHUNK_BYTES: usize = 4 << 20;
+
+/// Maximum concurrent zero-copy chunks in flight from the shared read-only zero source.
+const ZERO_IN_FLIGHT: usize = 4;
 
 /// A copy issued and not yet proven complete.
 struct InFlight {
@@ -212,11 +222,25 @@ impl RocmContext {
                         },
                     );
                 }
-                Err(error) => {
+                Err(CopyBeginError::BeforeSubmit(error)) => {
                     // Nothing was submitted for this chunk: the slot is free again.
                     ring.slots[index] = SlotState::Ready(staging);
                     // The chunks before it are in flight; the caller drops `dst` on this error, so wait.
                     self.drain_ring(&mut ring, None, "ring_write")?;
+                    return Err(error);
+                }
+                Err(CopyBeginError::UncertainSubmit { error, signal }) => {
+                    // Submission state is uncertain: abandon this chunk's signal and staging
+                    // buffer, abandon every earlier busy slot too, and poison so neither staging
+                    // buffers nor `dst` are freed while copies may still run.
+                    self.timeouts.abandon(Abandoned {
+                        signal,
+                        held: Held {
+                            staging: Some(staging),
+                            ..Held::default()
+                        },
+                    });
+                    self.abandon_busy_ring_slots(&mut ring);
                     return Err(error);
                 }
             }
@@ -224,15 +248,189 @@ impl RocmContext {
         Ok(())
     }
 
+    /// Move every busy slot in `ring` onto the leak list and mark it abandoned.
+    fn abandon_busy_ring_slots(&self, ring: &mut UploadRing) {
+        for slot in &mut ring.slots {
+            if matches!(slot, SlotState::Busy(..))
+                && let SlotState::Busy(staging, flight) =
+                    std::mem::replace(slot, SlotState::Abandoned)
+            {
+                self.timeouts.abandon(Abandoned {
+                    signal: flight.signal,
+                    held: Held {
+                        staging: Some(staging),
+                        ..Held::default()
+                    },
+                });
+            }
+        }
+    }
+
+    /// Return a read-only pinned zero buffer of at least `len.min(ZERO_CHUNK_BYTES)` bytes,
+    /// allocating or growing it lazily. Never mutated after creation, so multiple concurrent zero
+    /// copies can read from it at once.
+    fn ready_zero_source(&self, len: usize) -> Result<Rc<StagingBuffer>, RocmError> {
+        let need = len.min(ZERO_CHUNK_BYTES);
+        let mut slot = self
+            .zero_source
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = slot.as_ref()
+            && existing.len() >= need
+        {
+            return Ok(Rc::clone(existing));
+        }
+        // No zero-fill copy is in flight here (`zero_fill` waits before returning, and `RocmContext`
+        // is `!Sync`), so replacing an undersized source drops the old pin cleanly.
+        let fresh = Rc::new(self.dma_staging(slot_bytes(need))?);
+        *slot = Some(Rc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// Zero `len` bytes of a non-host-addressable allocation at `dst` using
+    /// `hsa_amd_memory_async_copy` from the context's read-only pinned zero source, and wait until
+    /// every chunk's fresh completion signal reaches `0`.
+    ///
+    /// Never calls `hsa_amd_memory_fill` (POOT-1673):
+    /// - `hsa_ext_amd.h` makes no completion or ordering guarantee for `hsa_amd_memory_fill` and
+    ///   does not document `HSA_STATUS_ERROR` (`0x1000`).
+    /// - ROCr 7.2.3 (`Runtime::FillMemory` -> `GpuAgent::DmaFill` ->
+    ///   `BlitKernel::SubmitLinearFillCommand`) dispatches `KernelType::Fill` on `QueueUtility`
+    ///   using a single reused `completion_signal_` reset with `hsa_signal_store_relaxed(..., 1)`
+    ///   and returns `0x1000` on any non-zero wait result.
+    /// - Empirically on gfx1151 / ROCm 7.2.3 it returned `HSA_STATUS_SUCCESS` before zeros were
+    ///   visible (1/38.9M in a standalone HSA C probe) and `0x1000` with old data still present.
+    ///
+    /// `hsa_amd_memory_async_copy` with a fresh per-chunk signal gives a documented completion
+    /// contract (`0` on completion, `< 0` on async error). Every chunk's completion signal is
+    /// proven `0` (with acquire ordering) before this method returns, so the zeros are ordered
+    /// before any later write, dispatch, download or free. On any uncertain submission or wait
+    /// failure, every in-flight signal and the pinned zero source are abandoned and the context is
+    /// poisoned so neither staging memory nor the destination allocation is freed or recycled while
+    /// a hardware write may still land.
+    ///
+    /// # Safety
+    /// `dst` must point to a live allocation of at least `len` bytes.
+    unsafe fn zero_fill_dma(&self, dst: *mut c_void, len: usize) -> Result<(), RocmError> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.ensure_not_poisoned("zero_fill")?;
+        let base = dst as usize;
+        // Any prior upload copy targeting these bytes must land before we zero them.
+        self.drain_ring(&mut self.lock_ring(), Some(base..base + len), "zero_fill")?;
+
+        let source = self.ready_zero_source(len)?;
+        let chunk_size = source.len();
+        let mut in_flight: VecDeque<bindings::hsa_signal_t> =
+            VecDeque::with_capacity(ZERO_IN_FLIGHT);
+
+        let abandon_all = |signals: VecDeque<bindings::hsa_signal_t>| {
+            for signal in signals {
+                self.timeouts.abandon(Abandoned {
+                    signal,
+                    held: Held {
+                        shared_staging: Some(Rc::clone(&source)),
+                        ..Held::default()
+                    },
+                });
+            }
+        };
+
+        let mut offset = 0usize;
+        while offset < len {
+            if in_flight.len() == ZERO_IN_FLIGHT {
+                let oldest = in_flight.pop_front().expect("len == ZERO_IN_FLIGHT");
+                if let Err(failure) = self.await_signal(oldest) {
+                    let unfinished =
+                        std::iter::once(oldest)
+                            .chain(in_flight)
+                            .map(|signal| Abandoned {
+                                signal,
+                                held: Held {
+                                    shared_staging: Some(Rc::clone(&source)),
+                                    ..Held::default()
+                                },
+                            });
+                    return Err(self.give_up(failure, "zero_fill", unfinished));
+                }
+                // SAFETY: `oldest` reached 0, so the copy using it completed; destroyed once.
+                unsafe {
+                    let _ = (self.hsa.funcs.hsa_signal_destroy)(oldest);
+                }
+            }
+            let chunk = (len - offset).min(chunk_size);
+            // SAFETY: `dst + offset` is inside the live allocation for `chunk` bytes and `source`
+            // is a read-only pinned zero buffer of at least `chunk` bytes kept alive until every
+            // copy reading it completes or is abandoned.
+            match unsafe {
+                self.dma_copy_begin(dst.byte_add(offset), source.agent_ptr(), chunk, &[])
+            } {
+                Ok(signal) => in_flight.push_back(signal),
+                Err(CopyBeginError::BeforeSubmit(error)) => {
+                    // Nothing was submitted for this chunk; prove earlier chunks complete before
+                    // returning so the caller can safely drop `dst`. If an earlier chunk fails to
+                    // complete, abandon the rest and poison so `dst` is leaked.
+                    while let Some(signal) = in_flight.pop_front() {
+                        if let Err(failure) = self.await_signal(signal) {
+                            let unfinished =
+                                std::iter::once(signal)
+                                    .chain(in_flight)
+                                    .map(|sig| Abandoned {
+                                        signal: sig,
+                                        held: Held {
+                                            shared_staging: Some(Rc::clone(&source)),
+                                            ..Held::default()
+                                        },
+                                    });
+                            return Err(self.give_up(failure, "zero_fill", unfinished));
+                        }
+                        // SAFETY: `signal` reached 0; destroyed once.
+                        unsafe {
+                            let _ = (self.hsa.funcs.hsa_signal_destroy)(signal);
+                        }
+                    }
+                    return Err(error);
+                }
+                Err(CopyBeginError::UncertainSubmit { error, signal }) => {
+                    in_flight.push_back(signal);
+                    abandon_all(in_flight);
+                    return Err(error);
+                }
+            }
+            offset += chunk;
+        }
+
+        while let Some(signal) = in_flight.pop_front() {
+            if let Err(failure) = self.await_signal(signal) {
+                let unfinished = std::iter::once(signal)
+                    .chain(in_flight)
+                    .map(|sig| Abandoned {
+                        signal: sig,
+                        held: Held {
+                            shared_staging: Some(Rc::clone(&source)),
+                            ..Held::default()
+                        },
+                    });
+                return Err(self.give_up(failure, "zero_fill", unfinished));
+            }
+            // SAFETY: `signal` reached 0; destroyed once.
+            unsafe {
+                let _ = (self.hsa.funcs.hsa_signal_destroy)(signal);
+            }
+        }
+        Ok(())
+    }
+
     /// Zero `len` bytes of a fresh allocation at device address `dst` in `pool`.
     ///
-    /// A host-visible allocation (the fine pool under [`UploadStrategy::HostWrite`]) is zeroed by the host,
-    /// never by `hsa_amd_memory_fill`. The host writes such memory next (a kernarg segment, an input), and
-    /// the fill, a dispatch on ROCr's own queue, has returned success on gfx1151 before its zeros were in
-    /// memory, so it can land over that write: zeroed pointers in a kernarg segment are a GPU memory fault.
-    ///
-    /// Any other allocation is filled on the device, not by copying a host buffer of zeros:
-    /// `hsa_amd_memory_fill` over whole words, then the tail of fewer than four bytes through the ring.
+    /// - A host-addressable allocation ([`Pool::Fine`] under [`UploadStrategy::HostWrite`]) is
+    ///   zeroed directly on the host with `write_bytes(0)`, ordered before GPU use by AQL header
+    ///   publication and packet 0's system-scope acquire fence.
+    /// - Any non-host-addressable allocation ([`Pool::Coarse`], or [`Pool::Fine`] under
+    ///   [`UploadStrategy::Dma`]) is zeroed through [`Self::zero_fill_dma`]
+    ///   (`hsa_amd_memory_async_copy` from a read-only pinned zero buffer, waiting on every
+    ///   chunk's fresh completion signal to reach `0`), never through `hsa_amd_memory_fill`.
     ///
     /// # Safety
     /// `dst` must point to a live allocation of at least `len` bytes, 4-byte aligned.
@@ -242,41 +440,22 @@ impl RocmContext {
         dst: *mut c_void,
         len: usize,
     ) -> Result<(), RocmError> {
-        // No poison check: filling touches no queue, and a poisoned context still hands out kernarg buffers.
-        // A copy still in flight into these bytes (a write to an earlier allocation at this address, freed
-        // since) must land before the fill, or it would overwrite the zeros. Freeing already waits for it;
-        // this is the second line of defence for a range the ring still names. A poisoned context cannot
-        // prove completion, and its allocations are leaked, so only its failure is ignored: any other
-        // drain failure leaves a copy possibly in flight over the zeros that follow.
-        let base = dst as usize;
-        match self.drain_ring(&mut self.lock_ring(), Some(base..base + len), "zero_fill") {
-            Err(_) if self.is_poisoned() => {}
-            drained => drained?,
-        }
-        if pool == Pool::Fine && self.upload_strategy() == UploadStrategy::HostWrite {
-            // SAFETY: `HostWrite` means the fine pool is host-visible, so `dst` is a host address of `len`
-            // bytes of a live allocation (function contract) that nothing else references yet.
+        if self.is_host_addressable(pool) {
+            // No poison check: host zeroing touches no queue or DMA engine, and a poisoned context
+            // still hands out host-visible kernarg buffers. Drain any overlapping ring range as a
+            // second line of defence; on a poisoned context allocations are leaked anyway.
+            let base = dst as usize;
+            match self.drain_ring(&mut self.lock_ring(), Some(base..base + len), "zero_fill") {
+                Err(_) if self.is_poisoned() => {}
+                drained => drained?,
+            }
+            // SAFETY: `is_host_addressable` means `dst` is a host address of `len` bytes of a live
+            // allocation (function contract) that nothing else references yet.
             unsafe { std::ptr::write_bytes(dst.cast::<u8>(), 0, len) };
             return Ok(());
         }
-        let words = len / 4;
-        if words > 0 {
-            // SAFETY: `dst` is 4-byte aligned and `words * 4 <= len` bytes of a live allocation (function
-            // contract); the call fills synchronously.
-            unsafe {
-                check((self.hsa.funcs.hsa_amd_memory_fill)(dst, 0, words))?;
-            }
-        }
-        let tail = len - words * 4;
-        if tail > 0 {
-            let zeros = [0u8; 3];
-            // SAFETY: `dst + words * 4` is inside the allocation with `tail` bytes remaining; `zeros`
-            // holds three readable bytes and `tail <= 3`.
-            unsafe {
-                self.upload_bytes_role_aware(pool, zeros.as_ptr(), dst.byte_add(words * 4), tail)?;
-            }
-        }
-        Ok(())
+        // SAFETY: `dst` is a live allocation of at least `len` bytes (function contract).
+        unsafe { self.zero_fill_dma(dst, len) }
     }
 }
 

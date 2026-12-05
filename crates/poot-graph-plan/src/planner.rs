@@ -242,7 +242,7 @@ mod stable_rank;
 
 pub use choice::Planned;
 pub(crate) use choice::PlannedDispatch;
-pub use choice::{AieContraction, AieSchedule, KernelChoice, NoDispatch};
+pub use choice::{AieContraction, AieRun, AieSchedule, KernelChoice, NoDispatch};
 pub(crate) use matmul::epilogue_head_lowers;
 pub(crate) use moe::grouping_candidate;
 pub(crate) use packed_dequant::packed_grouping_candidate;
@@ -769,16 +769,23 @@ fn plan_aie_eqn(
         OpKind::Iota { .. } => return Err(site.refuse(Capability::UnfoldedIota)),
         side_output_ops!() => return Ok(plan_side_output(eqn)),
         movement_ops!() => movement::plan_serialized(g, eqn, out_shape, aie_lowering, odt, limits)?,
-        matmul_ops!() => matmul::plan_aie(ctx, target, caps, npu)?,
+        matmul_ops!() | OpKind::DenseContraction { .. } => {
+            matmul::plan_aie(ctx, target, caps, npu)?
+        }
         cast_ops!() => cast::plan_aie(ctx, aie_lowering)?,
+        sampling_ops!() => sampling::plan_aie(ctx, aie_lowering)?,
         imported_ops!()
-        | packed_ops!()
+        | OpKind::GroupedDenseContraction { .. }
+        | OpKind::ContractionEpilogue {
+            head: ContractionHead::Dense { .. },
+            ..
+        }
+        | OpKind::DenseRowGather { .. }
         | moe_ops!()
         | attention_ops!()
         | scan_ops!()
         | block_top_k_ops!()
-        | stable_rank_ops!()
-        | sampling_ops!() => {
+        | stable_rank_ops!() => {
             // Any other op's lowering reads GPU capabilities.
             return Err(site.refuse(Capability::GpuOnly));
         }

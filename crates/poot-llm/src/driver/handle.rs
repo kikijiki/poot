@@ -34,6 +34,9 @@ pub struct LoadOptions {
     /// A chat template to render with in place of the checkpoint's own (or in place of none, for a base
     /// model). `None` keeps the checkpoint's.
     pub chat_template: Option<ChatTemplateOverride>,
+    /// An optional sidecar GGUF multimodal projector (`mmproj`) paired with a GGUF text checkpoint.
+    /// Refused for directory checkpoints, which bundle their towers beside their text weights.
+    pub mmproj: Option<PathBuf>,
 }
 
 #[derive(serde::Deserialize)]
@@ -257,6 +260,9 @@ impl ModelHandle {
         options: &LoadOptions,
         template: Option<CheckedChatTemplate>,
     ) -> Result<Self, DriverError> {
+        if options.mmproj.is_some() {
+            return Err(ModelLoadError::MmprojRequiresGguf.into());
+        }
         let pins = Pins::load(options)?;
         let config = parse_json(&dir.join("config.json"), &pins.read(dir, "config.json")?)?;
         let generation = read_optional_json(&pins, dir, "generation_config.json")?;
@@ -333,8 +339,36 @@ impl ModelHandle {
         let index = GgufIndex::parse_shards(&files).map_err(ModelLoadError::from)?;
         let raw = RawConfig::Gguf(&index);
         let family = resolve(&raw, registry)?;
-        let store = read_gguf(&index).map_err(ModelLoadError::from)?;
-        Self::build(family, &raw, Arc::new(store), |config| {
+        let store = Arc::new(read_gguf(&index).map_err(ModelLoadError::from)?);
+        let mut parts = (family.build)(&raw, &store).map_err(DriverError::Model)?;
+        if let Some(mmproj_path) = &options.mmproj {
+            let mut mmproj_files = Vec::new();
+            for shard in shard_paths(mmproj_path) {
+                let file = File::open(&shard).map_err(io_error(&shard))?;
+                let file = StoredBytes::map(file)
+                    .map_err(poot_load::CheckpointLoadError::from)
+                    .map_err(ModelLoadError::from)?;
+                if let Some(name) = shard.file_name().and_then(|n| n.to_str()) {
+                    pins.check_weights(
+                        shard.parent().unwrap_or(Path::new("")),
+                        Some(name),
+                        &[(name.to_string(), file.clone())],
+                    )?;
+                }
+                mmproj_files.push(file);
+            }
+            let mmproj_index =
+                GgufIndex::parse_shards(&mmproj_files).map_err(ModelLoadError::from)?;
+            let mmproj_store = read_gguf(&mmproj_index).map_err(ModelLoadError::from)?;
+            parts = poot_models::multimodal::attach_gguf_mmproj(
+                parts,
+                &index,
+                &mmproj_index,
+                mmproj_store,
+            )
+            .map_err(DriverError::Model)?;
+        }
+        Self::build_parts(parts, store, |config| {
             let vocab = gguf_vocab(&index).map_err(|e| ModelLoadError::Text(Box::new(e)))?;
             let text = TextCodec::from_gguf(&vocab, constraint_eos(config), config.chat)
                 .map_err(|e| ModelLoadError::Text(Box::new(e)))?
@@ -348,10 +382,19 @@ impl ModelHandle {
 
     /// Build `family`'s model container over `store`, then its text services from the served model's own
     /// config. The served model reads the container's section of `store` when it names one; every tower
-    /// reads the checkpoint's own names.
+    /// reads its own sidecar store when attached, else the checkpoint's own names.
     fn build(
         family: &FamilyEntry,
         raw: &RawConfig<'_>,
+        store: Arc<WeightStore>,
+        text: impl FnOnce(&ModelConfig) -> Result<TextCodec, ModelLoadError>,
+    ) -> Result<Self, DriverError> {
+        let parts = (family.build)(raw, &store).map_err(DriverError::Model)?;
+        Self::build_parts(parts, store, text)
+    }
+
+    fn build_parts(
+        parts: ModelParts,
         store: Arc<WeightStore>,
         text: impl FnOnce(&ModelConfig) -> Result<TextCodec, ModelLoadError>,
     ) -> Result<Self, DriverError> {
@@ -360,7 +403,7 @@ impl ModelHandle {
             store: served,
             towers,
             front_end,
-        } = (family.build)(raw, &store).map_err(DriverError::Model)?;
+        } = parts;
         let served = served.map_or_else(|| Arc::clone(&store), Arc::new);
         let report = model.weights().report(&served);
         tracing::info!(
@@ -374,9 +417,19 @@ impl ModelHandle {
         let towers = towers
             .into_iter()
             .map(|tower| {
+                let tower_store = tower.store.map_or_else(|| Arc::clone(&store), Arc::new);
+                let tower_report = tower.model.weights().report(&tower_store);
+                tracing::info!(
+                    tower = %tower.id,
+                    family = %tower.model.config().family,
+                    loaded = tower_report.loaded.len(),
+                    known = tower_report.known.len(),
+                    unknown = tower_report.unknown.len(),
+                    "tower tensors"
+                );
                 let handle = Self {
                     model: tower.model,
-                    store: Arc::clone(&store),
+                    store: tower_store,
                     text: Arc::clone(&text),
                     towers: Vec::new(),
                     front_end: None,
@@ -415,6 +468,31 @@ impl ModelHandle {
     /// The model's configuration.
     pub fn config(&self) -> &ModelConfig {
         self.model.config()
+    }
+
+    /// The granule a sequence's cache capacity must be a multiple of: the least common multiple of
+    /// [`ModelConfig::prefill_granule`] and every [`StateRole::Blocked`](poot_graph_ir::StateRole::Blocked)
+    /// block ratio the `step` program declares.
+    pub fn capacity_granule(&self) -> std::num::NonZeroUsize {
+        fn gcd(mut a: usize, mut b: usize) -> usize {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a
+        }
+        let mut granule = self.config().prefill_granule.get();
+        if let Some(step) = self.model.schema().step() {
+            for state in step.states() {
+                if let poot_graph_ir::StateRole::Blocked { ratio, .. } = state.role() {
+                    let ratio = ratio.get() as usize;
+                    let g = gcd(granule, ratio);
+                    granule = (granule / g)
+                        .checked_mul(ratio)
+                        .expect("capacity granule fits in usize");
+                }
+            }
+        }
+        std::num::NonZeroUsize::new(granule).expect("lcm of nonzeros is nonzero")
     }
 
     /// The tokenizer and chat template built from the checkpoint.

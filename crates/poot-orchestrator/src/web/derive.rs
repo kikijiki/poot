@@ -1,6 +1,7 @@
 //! What the dashboard derives from the state DB, the run logs and RunPod's own pod list, as pure functions over
-//! their inputs so each can be tested without a server: the capacity wait of a run, what a pod has cost, whether
-//! RunPod still knows a pod the DB calls live, and the spend/failure totals of the overview.
+//! their inputs so each can be tested without a server: the capacity wait of a run, whether RunPod still knows a
+//! pod the DB calls live, how long a pod record has been up, and the failure/replacement facts of run logs. Spend
+//! and burn figures come from the `SpendGuard` ledger (`db::spend`), never from `pods`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,6 @@ use serde::Serialize;
 use crate::clock::{created_within_listing_grace, now_secs, secs_from_iso};
 use crate::db::Pod;
 
-const DAY_SECS: i64 = 24 * 3600;
 /// How long RunPod may take to list a pod it just created: a pod created less than this before the list was read
 /// is not "gone" for being missing from it.
 /// How often the background check lists the pods RunPod knows.
@@ -151,46 +151,11 @@ fn lifetime(pod: &Pod, verified: &Verified, now: i64) -> Option<(i64, i64)> {
     Some((start, end.max(start)))
 }
 
-/// What a pod has run for and cost, estimated as its hourly price times its lifetime (there is no billing API).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(super) struct Meter {
-    pub uptime_secs: i64,
-    pub accrued_usd: Option<f64>,
-}
-
-pub(super) fn meter(pod: &Pod, verified: &Verified, now: i64) -> Option<Meter> {
+/// Seconds a `pods` row has been up according to the DB and RunPod's pod list (display uptime only; all USD spend
+/// comes from the `SpendGuard` ledger).
+pub(super) fn uptime_secs(pod: &Pod, verified: &Verified, now: i64) -> Option<i64> {
     let (start, end) = lifetime(pod, verified, now)?;
-    Some(Meter {
-        uptime_secs: end - start,
-        accrued_usd: pod
-            .cost_per_hr
-            .map(|per_hr| per_hr * (end - start) as f64 / 3600.0),
-    })
-}
-
-/// A pod that is billing right now, as far as anyone can tell: not terminated and not missing from RunPod.
-pub(super) fn is_billing(pod: &Pod, verified: &Verified) -> bool {
-    pod.status != "terminated" && !matches!(verified, Verified::Gone { .. })
-}
-
-/// The estimated spend over the last 24 hours: each pod's price over the part of its lifetime inside the window.
-pub(super) fn spend_24h(pods: &[(&Pod, Verified)], now: i64) -> f64 {
-    pods.iter()
-        .filter_map(|(pod, verified)| {
-            let (start, end) = lifetime(pod, verified, now)?;
-            let overlap = (end - start.max(now - DAY_SECS)).max(0);
-            Some(pod.cost_per_hr? * overlap as f64 / 3600.0)
-        })
-        .sum()
-}
-
-/// The estimated spend per hour right now: the price of every pod that is billing.
-pub(super) fn burn_per_hr(pods: &[(&Pod, Verified)]) -> f64 {
-    pods.iter()
-        .filter(|(pod, verified)| is_billing(pod, verified))
-        .filter_map(|(pod, _)| pod.cost_per_hr)
-        // Not `.sum()`: the sum of no prices is -0.0, which the overview would print as "-0".
-        .fold(0.0, |total, price| total + price)
+    Some(end - start)
 }
 
 /// What the overview reads of a run log.
@@ -429,7 +394,6 @@ mod tests {
             matches!(verified, Verified::Unverified { .. }),
             "{verified:?}"
         );
-        assert!(is_billing(&young, &verified));
         let created_after = pod(
             "z",
             "provisioning",
@@ -454,10 +418,10 @@ mod tests {
         ));
     }
 
-    /// A pod bills until it was terminated or RunPod stopped listing it, not until now. Mutation: end every pod
-    /// at `now` and the stale pod keeps accruing.
+    /// A pod's display uptime stops when it was terminated or RunPod stopped listing it, not at now. Mutation: end
+    /// every pod at `now` and the stale pod keeps counting uptime.
     #[test]
-    fn a_pod_stops_accruing_when_it_ends_or_goes_missing() {
+    fn a_pod_stops_counting_uptime_when_it_ends_or_goes_missing() {
         let now = t("2026-10-23T12:00:00Z");
         let live = pod(
             "a",
@@ -470,8 +434,7 @@ mod tests {
             runpod_status: "RUNNING".into(),
             checked_secs_ago: 5,
         };
-        let m = meter(&live, &confirmed, now).unwrap();
-        assert_eq!((m.uptime_secs, m.accrued_usd), (7200, Some(4.0)));
+        assert_eq!(uptime_secs(&live, &confirmed, now), Some(7200));
 
         let stale = pod(
             "b",
@@ -480,15 +443,16 @@ mod tests {
             "2026-10-23T10:00:00Z",
             "2026-10-23T10:30:00Z",
         );
-        let m = meter(
-            &stale,
-            &Verified::Gone {
-                checked_secs_ago: 5,
-            },
-            now,
-        )
-        .unwrap();
-        assert_eq!((m.uptime_secs, m.accrued_usd), (1800, Some(1.0)));
+        assert_eq!(
+            uptime_secs(
+                &stale,
+                &Verified::Gone {
+                    checked_secs_ago: 5,
+                },
+                now,
+            ),
+            Some(1800)
+        );
 
         let ended = pod(
             "c",
@@ -497,68 +461,14 @@ mod tests {
             "2026-10-23T10:00:00Z",
             "2026-10-23T11:00:00Z",
         );
-        let m = meter(&ended, &Verified::Terminated, now).unwrap();
-        assert_eq!(m.uptime_secs, 3600);
-
-        let unpriced = pod(
-            "d",
-            "busy",
-            None,
-            "2026-10-23T11:00:00Z",
-            "2026-10-23T11:00:00Z",
-        );
-        assert_eq!(meter(&unpriced, &confirmed, now).unwrap().accrued_usd, None);
-    }
-
-    /// Spend counts only the part of a pod's life inside the last 24 h; burn counts only pods that bill.
-    #[test]
-    fn spend_and_burn_total_the_pods() {
-        let now = t("2026-10-24T12:00:00Z");
-        // Created 36 h ago, terminated 12 h ago: 12 h of its 24 h window... overlap is [now-24h, now-12h].
-        let old = pod(
-            "old",
-            "terminated",
-            Some(1.0),
-            "2026-10-23T00:00:00Z",
-            "2026-10-24T00:00:00Z",
-        );
-        let live = pod(
-            "live",
-            "busy",
-            Some(2.0),
-            "2026-10-24T10:00:00Z",
-            "2026-10-24T10:00:00Z",
-        );
-        let gone = pod(
-            "gone",
-            "provisioning",
-            Some(5.0),
-            "2026-10-24T09:00:00Z",
-            "2026-10-24T09:00:00Z",
-        );
-        let confirmed = Verified::Confirmed {
-            runpod_status: "RUNNING".into(),
-            checked_secs_ago: 1,
-        };
-        let pods = [
-            (&old, Verified::Terminated),
-            (&live, confirmed),
-            (
-                &gone,
-                Verified::Gone {
-                    checked_secs_ago: 1,
-                },
-            ),
-        ];
-        // old: 12 h x 1.0 inside the window; live: 2 h x 2.0; gone: stopped at its update, 0 h.
-        assert!((spend_24h(&pods, now) - 16.0).abs() < 1e-9);
-        assert!((burn_per_hr(&pods) - 2.0).abs() < 1e-9);
+        assert_eq!(uptime_secs(&ended, &Verified::Terminated, now), Some(3600));
     }
 
     #[test]
     fn the_burn_rate_with_nothing_billing_is_positive_zero() {
-        let burn = burn_per_hr(&[]);
-        assert_eq!(burn, 0.0);
+        let db = crate::db::Db::open(":memory:").unwrap();
+        let (burn, pods) = db.ledger_burn_and_pods().unwrap();
+        assert_eq!((burn, pods), (0.0, 0));
         assert!(
             burn.is_sign_positive(),
             "burn_usd_per_hr must serialize as 0.0, not -0.0"

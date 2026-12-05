@@ -204,13 +204,13 @@ describe("points aggregated over hosts", () => {
 
 describe("default model", () => {
   test("a model's size is read from its id; an id without one is the largest", () => {
-    expect([modelSize("qwen3-0.6b"), modelSize("qwen3-4b-q4km"), modelSize("qwen3.8-27b-q4")]).toEqual([0.6, 4, 27]);
-    expect(modelSize("qwen3.8-flash-next-q2")).toBe(Number.POSITIVE_INFINITY);
+    expect([modelSize("qwen3-0.6b"), modelSize("qwen3-4b-q4km"), modelSize("qwen4-35b-a3b-q6")]).toEqual([0.6, 4, 35]);
+    expect(modelSize("model-without-size")).toBe(Number.POSITIVE_INFINITY);
   });
 
   test("the smallest model the hardware has is the default, whatever the data order", () => {
-    expect(defaultModel(["qwen3.8-27b-q4", "qwen3-4b", "qwen3-0.6b", "qwen3.8-flash-next-q2"])).toBe("qwen3-0.6b");
-    expect(defaultModel(["qwen3.8-flash-next-q2", "qwen3.8-27b-q4", "qwen3-4b-q4km"])).toBe("qwen3-4b-q4km");
+    expect(defaultModel(["qwen4-35b-a3b-q6", "qwen3-4b", "qwen3-0.6b", "model-without-size"])).toBe("qwen3-0.6b");
+    expect(defaultModel(["model-without-size", "qwen4-35b-a3b-q6", "qwen3-4b-q4km"])).toBe("qwen3-4b-q4km");
     expect(defaultModel(["qwen3-4b-q4km", "qwen3-4b"])).toBe("qwen3-4b");
   });
 

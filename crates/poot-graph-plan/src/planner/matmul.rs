@@ -279,7 +279,11 @@ pub(super) fn matmul_cost_shape(g: &Graph, eqn: &Eqn, caps: &DeviceCaps) -> Opti
 /// F32 result: the scalar F32 core for exact F32 operands, the bf16 matrix unit for a contraction narrowed to
 /// bf16, each operand as bound (an F32 one is rounded in the core). `None` when no AIE schedule reads the
 /// operands that way.
-fn aie_multiply(precision: OperandPrecision, [a, b, out]: [DType; 3]) -> Option<kg::AieMultiply> {
+fn aie_multiply(
+    precision: OperandPrecision,
+    [a, b, out]: [DType; 3],
+    transposed: bool,
+) -> Option<kg::AieMultiply> {
     let bound = |dtype| match dtype {
         DType::F32 => Some(kg::FragmentOperand::F32),
         DType::BF16 => Some(kg::FragmentOperand::Bf16),
@@ -288,26 +292,47 @@ fn aie_multiply(precision: OperandPrecision, [a, b, out]: [DType; 3]) -> Option<
     if out != DType::F32 {
         return None;
     }
-    match precision {
-        OperandPrecision::Exact => {
+    match (precision, transposed) {
+        (OperandPrecision::Exact, false) => {
             (a == DType::F32 && b == DType::F32).then_some(kg::AieMultiply::ScalarF32)
         }
-        OperandPrecision::Narrow(FragmentDtype::Bf16) => Some(kg::AieMultiply::Bf16Fragments {
-            a: bound(a)?,
-            b: bound(b)?,
-        }),
-        OperandPrecision::Narrow(FragmentDtype::F16) => None,
+        (OperandPrecision::Exact, true) => {
+            if a == DType::F32 {
+                Some(kg::AieMultiply::ScalarTransposed { b: bound(b)? })
+            } else {
+                None
+            }
+        }
+        (OperandPrecision::Narrow(FragmentDtype::Bf16), false) => {
+            Some(kg::AieMultiply::Bf16Fragments {
+                a: bound(a)?,
+                b: bound(b)?,
+            })
+        }
+        (OperandPrecision::Narrow(FragmentDtype::Bf16), true) => {
+            Some(kg::AieMultiply::Bf16FragmentsTransposed {
+                a: bound(a)?,
+                b: bound(b)?,
+            })
+        }
+        (OperandPrecision::Narrow(FragmentDtype::F16), _) => None,
     }
 }
 
-/// The dtypes of `A`, `B` and the result of the matmul `eqn`; `None` for any other equation.
-fn aie_matmul_dtypes(g: GraphTables<'_>, eqn: &Eqn) -> Option<[DType; 3]> {
-    if !matches!(eqn.op, OpKind::MatMul { .. }) {
-        return None;
-    }
+/// The dtypes of `A`, `B` and the result of the matmul or dense contraction `eqn`, paired with whether `B` is
+/// stored transposed (`[N, K]`); `None` for any other equation.
+fn aie_matmul_dtypes(g: GraphTables<'_>, eqn: &Eqn) -> Option<([DType; 3], bool)> {
+    let transposed = match eqn.op {
+        OpKind::MatMul { .. } => false,
+        OpKind::DenseContraction { .. } => true,
+        _ => return None,
+    };
     let ids = value_ids(eqn);
     let (&a, &b) = (ids.first()?, ids.get(1)?);
-    Some([g.aval(a).dtype, g.aval(b).dtype, g.aval(eqn.out).dtype])
+    Some((
+        [g.aval(a).dtype, g.aval(b).dtype, g.aval(eqn.out).dtype],
+        transposed,
+    ))
 }
 
 /// Whether the AIE core's matrix unit runs `eqn`, a matmul read narrowed (POOT-1665, POOT-1696): what
@@ -331,7 +356,7 @@ pub(super) fn aie_matrix_unit_runs(
     eqn: &Eqn,
     plan: impl FnOnce() -> Result<Planned, PlanError>,
 ) -> Result<bool, PlanError> {
-    let Some(dtypes) = aie_matmul_dtypes(GraphTables::from(g), eqn) else {
+    let Some((dtypes, transposed)) = aie_matmul_dtypes(GraphTables::from(g), eqn) else {
         return Ok(false);
     };
     match plan() {
@@ -340,7 +365,7 @@ pub(super) fn aie_matrix_unit_runs(
             if matches!(
                 refusal.missing,
                 Capability::AieSchedule | Capability::AieLimit(_)
-            ) && aie_multiply(OperandPrecision::Exact, dtypes).is_some() =>
+            ) && aie_multiply(OperandPrecision::Exact, dtypes, transposed).is_some() =>
         {
             Ok(false)
         }
@@ -348,10 +373,54 @@ pub(super) fn aie_matrix_unit_runs(
     }
 }
 
-/// An AIE target's plan of a matmul (POOT-1283, POOT-1665): a dense `[M, K] x [K, N]` product to F32, over exact
-/// F32 operands or operands narrowed to bf16, cut as the NPU's lowering says fits the part. Every other
-/// contraction is refused: a batched, broadcast, split, f16 or epilogue-carrying one, or one whose result is not
-/// F32, has no AIE schedule.
+/// Extract `[batch, m, k, n]` for an AIE contraction over dense operands `a_shape` and `b_shape` producing
+/// `out_shape`:
+/// - When `B` has no non-unit leading dimensions (e.g. rank-2 `[K, N]` or `[N, K]`, or `[1, ..., K, N]`),
+///   leading dimensions of `A` collapse into `m` with `batch = 1`.
+/// - When `B` is untransposed and `A`, `B`, and `out` share identical non-trivial leading batch dimensions,
+///   their product becomes `batch` (`[batch, m, k] x [batch, k, n] -> [batch, m, n]`).
+/// - Non-trivial batch broadcasts (where `A` or `B` broadcasts across a batch axis > 1) return `None`.
+fn aie_contraction_extents(
+    a_shape: &[usize],
+    b_shape: &[usize],
+    out_shape: &[usize],
+    transposed: bool,
+) -> Option<[usize; 4]> {
+    let (&[am, k], a_lead) = (a_shape.last_chunk::<2>()?, &a_shape[..a_shape.len() - 2]);
+    let (&[b0, b1], b_lead) = (b_shape.last_chunk::<2>()?, &b_shape[..b_shape.len() - 2]);
+    let (&[om, on], out_lead) = (
+        out_shape.last_chunk::<2>()?,
+        &out_shape[..out_shape.len() - 2],
+    );
+    let (bk, n) = if transposed { (b1, b0) } else { (b0, b1) };
+    if bk != k || om != am || on != n {
+        return None;
+    }
+    if a_lead.contains(&0) || b_lead.contains(&0) || out_lead.contains(&0) {
+        return None;
+    }
+    fn strip_ones(dims: &[usize]) -> &[usize] {
+        let first = dims.iter().position(|&d| d != 1).unwrap_or(dims.len());
+        &dims[first..]
+    }
+    let (a_sig, b_sig, out_sig) = (strip_ones(a_lead), strip_ones(b_lead), strip_ones(out_lead));
+    if b_sig.is_empty() && a_sig == out_sig {
+        let total_m = a_lead.iter().try_fold(am, |acc, &d| acc.checked_mul(d))?;
+        Some([1, total_m, k, n])
+    } else if !transposed && a_sig == b_sig && a_sig == out_sig {
+        let batch = a_lead
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+        Some([batch, am, k, n])
+    } else {
+        None
+    }
+}
+
+/// An AIE target's plan of a matmul or dense contraction (POOT-1283, POOT-1665, POOT-1725): a dense
+/// `[..., M, K] x [..., K, N]` (or transposed `[..., M, K] x [N, K]`) product to F32, over exact F32/BF16
+/// operands or operands narrowed to bf16, cut as the NPU's lowering says fits the part. Non-trivial batch
+/// broadcasts, f16 or epilogue-carrying contractions, or contractions whose result is not F32 are refused.
 pub(super) fn plan_aie(
     ctx: &PlanCtx<'_>,
     target: AieTargetId,
@@ -360,22 +429,24 @@ pub(super) fn plan_aie(
 ) -> Result<Planned, PlanError> {
     let PlanCtx { g, eqn, .. } = *ctx;
     let site = ctx.site(target);
-    let OpKind::MatMul { precision, .. } = &eqn.op else {
-        return Err(site.refuse(Capability::GpuOnly));
+    let (precision, transposed) = match &eqn.op {
+        OpKind::MatMul { precision, .. } => (*precision, false),
+        OpKind::DenseContraction { precision, .. } => (*precision, true),
+        _ => return Err(site.refuse(Capability::GpuOnly)),
     };
     let multiply = aie_matmul_dtypes(g, eqn)
-        .and_then(|dtypes| aie_multiply(*precision, dtypes))
+        .and_then(|(dtypes, _)| aie_multiply(precision, dtypes, transposed))
         .ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
     let ids = value_ids(eqn);
     let shape = |position: usize| ids.get(position).map(|&id| g.aval(id).shape.as_slice());
-    let (Some(&[m, k]), Some(&[bk, n])) = (shape(0), shape(1)) else {
+    let (Some(a_shape), Some(b_shape)) = (shape(0), shape(1)) else {
         return Err(site.refuse(Capability::AieSchedule));
     };
-    if bk != k || *ctx.out_shape != [m, n] {
+    let Some(extents) = aie_contraction_extents(a_shape, b_shape, ctx.out_shape, transposed) else {
         return Err(site.refuse(Capability::AieSchedule));
-    }
+    };
     let tiling = npu
-        .tile_contraction([m, k, n], multiply, target, caps)
+        .tile_contraction(extents, multiply, target, caps)
         .map_err(|missing| site.refuse(missing))?;
     Planned::aie_contraction(site, tiling, multiply, target)
 }

@@ -70,8 +70,11 @@ def server_command(args, port, gguf=None):
         return cmd
     if args.framework == "llamacpp":
         # llama-server splits one context across its slots: `-c` holds every slot's positions.
-        return [args.server_bin, "-m", gguf, "--host", HOST, "--port", str(port), "-ngl", "99",
-                "--parallel", str(args.concurrency), "-c", str(args.concurrency * max_seq(args))]
+        cmd = [args.server_bin, "-m", gguf, "--host", HOST, "--port", str(port), "-ngl", "99",
+               "--parallel", str(args.concurrency), "-c", str(args.concurrency * max_seq(args))]
+        if getattr(args, "override_tensor", None):
+            cmd += ["--override-tensor", args.override_tensor]
+        return cmd
     raise ValueError(f"no server for {args.framework!r}")
 
 
@@ -180,6 +183,7 @@ def main():
     p.add_argument("--warmup-requests", type=int, required=True)
     p.add_argument("--requests", type=int, required=True)
     p.add_argument("--gpu-mem-util", type=float, default=0.85)
+    p.add_argument("--override-tensor", default=None, help="llama-server --override-tensor pattern")
     args = p.parse_args()
 
     port = free_port()

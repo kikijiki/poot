@@ -1,11 +1,12 @@
 //! Acquiring a pod: placement, price cap, CUDA floor and capacity retries.
 
 use super::{
-    Cancelled, CatalogPrice, Clock, CloudChoice, CloudType, CreateError, CreateHold, CreateSpec,
-    CudaVersion, Db, Duration, GpuCatalog, HashMap, ImageLabels, Instant, IntentOutcome, Pod,
-    PodApi, PodCreate, PodOwnerPrefix, PodSsh, PodStatus, RegistryV2Resolver, Result, RunArgs,
-    SpendRefusal, SystemTime, UNIX_EPOCH, Unrecoverable, anyhow, delete_pod_confirmed, gpu_class,
-    image_min_cuda, log, unresolved_create_warning,
+    Cancelled, CandidateDenied, CatalogPrice, Clock, CloudChoice, CloudType, CreateError,
+    CreateHold, CreateSpec, CudaVersion, Db, Duration, GpuCatalog, HashMap, ImageLabels, Instant,
+    IntentOutcome, Pod, PodApi, PodCreate, PodOwnerPrefix, PodSsh, PodStatus, RegistryV2Resolver,
+    Result, RunArgs, SpendRefusal, SystemTime, UNIX_EPOCH, Unrecoverable, anyhow,
+    delete_pod_confirmed, gpu_class, image_min_cuda, is_rate_limited, is_unauthorized, log,
+    unresolved_create_warning,
 };
 
 /// Provision settings shared by the bench sweep (`run`) and `exec`, both of which call `provision_pod`.
@@ -54,15 +55,19 @@ pub(super) enum CudaVerdict {
 }
 
 /// Read the pod back from the API, log its GPU and reported CUDA version, and judge it against `floor`.
+/// A `401` (`HaltKind::Key`) aborts provisioning immediately as [`Unrecoverable`].
 pub(super) fn pod_cuda_verdict<P: PodApi + ?Sized>(
     pods: &P,
     pod_id: &str,
     gpu: &str,
     floor: Option<CudaVersion>,
-) -> CudaVerdict {
+) -> Result<CudaVerdict> {
     let reported = match pods.get_pod(pod_id) {
         Ok(pod) => pod.reported_cuda(),
         Err(e) => {
+            if is_unauthorized(&e) {
+                return Err(Unrecoverable(format!("get_pod {pod_id}: {e:#}")).into());
+            }
             log(format!("  get_pod {pod_id}: {e}"));
             None
         }
@@ -72,19 +77,19 @@ pub(super) fn pod_cuda_verdict<P: PodApi + ?Sized>(
         reported.as_deref().unwrap_or("not reported yet")
     ));
     let Some(floor) = floor else {
-        return CudaVerdict::Fine;
+        return Ok(CudaVerdict::Fine);
     };
     let Some(text) = reported else {
-        return CudaVerdict::Unknown;
+        return Ok(CudaVerdict::Unknown);
     };
-    match text.parse::<CudaVersion>() {
+    Ok(match text.parse::<CudaVersion>() {
         Ok(found) if found >= floor => CudaVerdict::Fine,
         Ok(_) => CudaVerdict::Below(text),
         Err(e) => {
             log(format!("  {e}; the floor {floor} is not checked"));
             CudaVerdict::Unknown
         }
-    }
+    })
 }
 
 /// Terminate the pod when it reports less CUDA than the floor, record that as a capacity miss and pause briefly.
@@ -194,7 +199,12 @@ pub(crate) fn wait_for_ssh_endpoint(
                     last_beat = Instant::now();
                 }
             }
-            Err(e) => log(format!("  get_pod: {e}")),
+            Err(e) => {
+                if is_unauthorized(&e) {
+                    return Err(Unrecoverable(format!("get_pod {pod_id}: {e:#}")).into());
+                }
+                log(format!("  get_pod: {e}"));
+            }
         }
     }
     Err(anyhow!("no SSH endpoint within {}s", timeout.as_secs()))
@@ -273,20 +283,24 @@ pub(super) fn retry_strays<P: PodApi + ?Sized>(pods: &P, strays: &mut Vec<String
 }
 
 /// The hourly price of a freshly created pod. The create response carries it, but when it does not and a cap
-/// needs it, one read of the pod does. `None` is "RunPod did not say", never a price.
+/// needs it, one read of the pod does. `None` is "RunPod did not say", never a price. A `401` aborts as
+/// [`Unrecoverable`].
 pub(super) fn created_pod_price<P: PodApi + ?Sized>(
     pods: &P,
     pod: &Pod,
     capped: bool,
-) -> Option<f64> {
+) -> Result<Option<f64>> {
     if pod.cost_per_hr.is_some() || !capped {
-        return pod.cost_per_hr;
+        return Ok(pod.cost_per_hr);
     }
     match pods.get_pod(&pod.id) {
-        Ok(read) => read.cost_per_hr,
+        Ok(read) => Ok(read.cost_per_hr),
         Err(e) => {
+            if is_unauthorized(&e) {
+                return Err(Unrecoverable(format!("get_pod {}: {e:#}", pod.id)).into());
+            }
             log(format!("  get_pod {} for its price: {e}", pod.id));
-            None
+            Ok(None)
         }
     }
 }
@@ -304,8 +318,8 @@ pub(super) const INTENT_POLL: Duration = Duration::from_secs(15);
 
 /// Wait until create intent `intent`, of the pod `pod_name`, has an outcome, ticking meanwhile (the tick
 /// resolves due intents, and so may the ticker or another process). While the pod list cannot be read the
-/// intent stays open, so only `give_up_after` bounds the wait; the intent then stays open, the error says the
-/// pod may be billing, and it resolves at the next start.
+/// intent stays open, so only `give_up_after` bounds the wait; any exit before the intent resolves (give-up or
+/// a tick / database error) warns that `pod_name` may be billing.
 pub(super) fn await_intent<P: PodCreate + ?Sized>(
     pods: &P,
     intent: i64,
@@ -313,16 +327,25 @@ pub(super) fn await_intent<P: PodCreate + ?Sized>(
     clock: &dyn Clock,
     give_up_after: Option<Duration>,
 ) -> Result<IntentOutcome> {
+    let cannot_follow = |e: anyhow::Error| -> anyhow::Error {
+        let warning = unresolved_create_warning(pod_name);
+        log(&warning);
+        Unrecoverable(format!(
+            "the outcome of create intent i{intent} could not be followed: {e:#}. {warning}"
+        ))
+        .into()
+    };
     loop {
-        pods.tick()?;
-        match pods.intent_outcome(intent)? {
+        pods.tick().map_err(cannot_follow)?;
+        match pods.intent_outcome(intent).map_err(cannot_follow)? {
             IntentOutcome::Open => {}
             resolved => return Ok(resolved),
         }
         if give_up_after.is_some_and(|limit| clock.elapsed() >= limit) {
+            let warning = unresolved_create_warning(pod_name);
+            log(&warning);
             return Err(Cancelled(format!(
-                "gave up waiting for create intent i{intent}: it stays open and resolves at the next start. {}",
-                unresolved_create_warning(pod_name)
+                "gave up waiting for create intent i{intent}: it stays open and resolves at the next start. {warning}"
             ))
             .into());
         }
@@ -331,22 +354,32 @@ pub(super) fn await_intent<P: PodCreate + ?Sized>(
 }
 
 /// Resolve every open create intent before a command spends anything (design 5.7): a command that went ahead
-/// while a pod's fate was unknown could buy a second one beside it.
+/// while a pod's fate was unknown could buy a second one beside it. If the wait ends early, every remaining
+/// open intent's `may be billing` warning is logged before returning.
 pub(super) fn resolve_open_intents<P: PodCreate + ?Sized>(
     db: &Db,
     pods: &P,
     clock: &dyn Clock,
     give_up_after: Option<Duration>,
 ) -> Result<()> {
+    let open = db.open_intents()?;
+    if open.is_empty() {
+        return Ok(());
+    }
     let owner = db.pod_owner_prefix()?;
-    for intent in db.open_intents()? {
+    for (idx, intent) in open.iter().enumerate() {
         let pod_name = owner.intent_name(intent.id);
         log(format!(
             "create intent i{} of {} is unresolved (pod {pod_name} may exist); waiting for the pod list to \
              resolve it",
             intent.id, intent.plan_id
         ));
-        await_intent(pods, intent.id, &pod_name, clock, give_up_after)?;
+        if let Err(e) = await_intent(pods, intent.id, &pod_name, clock, give_up_after) {
+            for rest in &open[idx + 1..] {
+                log(unresolved_create_warning(&owner.intent_name(rest.id)));
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -364,16 +397,7 @@ fn rent<P: PodCreate + ?Sized>(
 ) -> Result<Pod> {
     let wait = |intent: i64| {
         let pod_name = spec.owner.intent_name(intent);
-        await_intent(pods, intent, &pod_name, clock, give_up_after).map_err(|e| {
-            if e.downcast_ref::<Cancelled>().is_some() {
-                e
-            } else {
-                Unrecoverable(format!(
-                    "the outcome of create intent i{intent} could not be followed: {e:#}"
-                ))
-                .into()
-            }
-        })
+        await_intent(pods, intent, &pod_name, clock, give_up_after)
     };
     loop {
         let error = match pods.create_pod(spec) {
@@ -413,6 +437,17 @@ fn rent<P: PodCreate + ?Sized>(
     }
 }
 
+/// Outcome when every cloud of one GPU candidate failed in [`create_in_first_cloud`].
+#[derive(Debug)]
+pub(super) struct CloudAttemptFailure {
+    pub(super) error: anyhow::Error,
+    /// True when at least one cloud failed for a reason waiting can fix (capacity, 403 24h candidate denial,
+    /// 429 rate limit, price cap, unresolved create, or transient API failure).
+    pub(super) can_wait: bool,
+    pub(super) saw_rate_limit: bool,
+    pub(super) saw_non_rate_limit_wait: bool,
+}
+
 /// Create the pod of one attempt in the first of `cfg.cloud`'s clouds that accepts it, and return it
 /// with where it landed. RunPod has no "any cloud" value, so `--cloud all` is this ordered fallback
 /// ([`CloudChoice::tiers`]); the error is the last cloud's refusal.
@@ -428,10 +463,12 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
     env: &HashMap<String, String>,
     gpu: &str,
     checks: &mut PriceCheck<'_>,
-) -> Result<(Pod, Placement)> {
+) -> std::result::Result<(Pod, Placement), CloudAttemptFailure> {
     let class = gpu_class(cfg.gpu_types);
     let mut last = anyhow!("no cloud to rent from");
-    let mut refused_for_good = true;
+    let mut can_wait = false;
+    let mut saw_rate_limit = false;
+    let mut saw_non_rate_limit_wait = false;
     for &cloud_type in cfg.cloud.tiers() {
         if let (Some(max), Some(catalog)) = (cfg.max_price_per_hour, checks.catalog) {
             match catalog.price(gpu, cloud_type, cfg.gpu_count) {
@@ -443,7 +480,8 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
                         pod_id: None,
                     };
                     log(format!("  {gpu} in {cloud_type}: {refusal}"));
-                    refused_for_good = false;
+                    can_wait = true;
+                    saw_non_rate_limit_wait = true;
                     last = refusal.into();
                     continue;
                 }
@@ -470,12 +508,38 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
             data_center_ids: cfg.data_center_ids,
         };
         match rent(pods, &spec, checks.clock, cfg.give_up_after) {
-            // A wait for an unresolved create ended without its outcome: no other cloud is tried.
-            Err(e) if ends_provisioning(&e) => return Err(e),
+            // A wait for an unresolved create ended without its outcome, or a request/key/account/halt refusal
+            // means no other cloud or GPU can succeed: stop immediately.
+            Err(e) if is_immediate_fatal(&e) => {
+                let fatal = if ends_provisioning(&e) {
+                    e
+                } else {
+                    Unrecoverable(format!("{e:#}")).into()
+                };
+                return Err(CloudAttemptFailure {
+                    error: fatal,
+                    can_wait: false,
+                    saw_rate_limit: false,
+                    saw_non_rate_limit_wait: false,
+                });
+            }
             Ok(pod) => {
+                let cost_per_hr =
+                    match created_pod_price(pods, &pod, cfg.max_price_per_hour.is_some()) {
+                        Ok(price) => price,
+                        Err(fatal) => {
+                            let _ = delete_pod_confirmed(pods, &pod.id);
+                            return Err(CloudAttemptFailure {
+                                error: fatal,
+                                can_wait: false,
+                                saw_rate_limit: false,
+                                saw_non_rate_limit_wait: false,
+                            });
+                        }
+                    };
                 let placement = Placement {
                     cloud: cloud_type,
-                    cost_per_hr: created_pod_price(pods, &pod, cfg.max_price_per_hour.is_some()),
+                    cost_per_hr,
                 };
                 log(format!("  pod {} created: {placement}", pod.id));
                 let (Some(max), Some(price)) = (cfg.max_price_per_hour, placement.cost_per_hr)
@@ -501,20 +565,29 @@ pub(super) fn create_in_first_cloud<P: PodCreate + ?Sized>(
                     ));
                     checks.strays.push(pod.id);
                 }
-                refused_for_good = false;
+                can_wait = true;
+                saw_non_rate_limit_wait = true;
                 last = refusal.into();
             }
             Err(e) => {
                 log(format!("  create in {cloud_type} failed: {e}"));
-                refused_for_good &= !is_capacity_error(&e);
+                if is_rate_limited(&e) {
+                    can_wait = true;
+                    saw_rate_limit = true;
+                } else if is_capacity_error(&e) {
+                    can_wait = true;
+                    saw_non_rate_limit_wait = true;
+                }
                 last = e;
             }
         }
     }
-    if refused_for_good {
-        return Err(Unrecoverable(format!("{last}")).into());
-    }
-    Err(last)
+    Err(CloudAttemptFailure {
+        error: last,
+        can_wait,
+        saw_rate_limit,
+        saw_non_rate_limit_wait,
+    })
 }
 
 /// An error no further attempt may follow.
@@ -522,16 +595,40 @@ fn ends_provisioning(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Unrecoverable>().is_some() || error.downcast_ref::<Cancelled>().is_some()
 }
 
-/// Can waiting fix this create failure? A refusal that is not a capacity one (bad GPU type, cloud value, auth,
-/// image) never can; a capacity refusal, an unresolved create that rented nothing and a failed read before the
-/// create can.
+/// Refusals that apply to the whole account, API key, state database, or request shape: trying another cloud or
+/// GPU never escapes them.
+fn is_immediate_fatal(error: &anyhow::Error) -> bool {
+    if ends_provisioning(error) || is_unauthorized(error) {
+        return true;
+    }
+    if let Some(refusal) = error.downcast_ref::<SpendRefusal>() {
+        return matches!(
+            refusal,
+            SpendRefusal::Halted(_)
+                | SpendRefusal::SchemaChanged
+                | SpendRefusal::Breaker(_)
+                | SpendRefusal::NoPodPrice { .. }
+        );
+    }
+    error
+        .downcast_ref::<CreateError>()
+        .is_some_and(|ce| matches!(ce.status, 401 | 402 | 413 | 422))
+}
+
+/// Can waiting fix this candidate failure? Capacity refusals, 403 (`CandidateDenied`, skipped for 24 h), 429
+/// rate limits, unresolved creates that rented nothing, and transient pre-create read errors can; non-capacity
+/// 400s and per-candidate `SpendRefusal`s cannot on the same candidate (though another candidate GPU/cloud in
+/// the pass is still tried).
 pub(super) fn is_capacity_error(error: &anyhow::Error) -> bool {
+    if error.downcast_ref::<CandidateDenied>().is_some() || is_rate_limited(error) {
+        return true;
+    }
     if error.downcast_ref::<SpendRefusal>().is_some() {
         return false;
     }
     error
         .downcast_ref::<CreateError>()
-        .is_none_or(CreateError::is_capacity)
+        .is_none_or(|ce| ce.is_capacity() || ce.is_candidate_denied())
 }
 
 /// The seconds to wait after the `pass`-th full pass over the GPU types found no capacity: 20 s, then x1.5 per
@@ -643,12 +740,16 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
         return Err(Unrecoverable("no gpu types given".into()).into());
     }
     let mut attempt = 0u32;
+    let mut capacity_pass = 0u32;
     let mut last = anyhow!("no attempt made");
-    for pass in 1u32.. {
+    for round in 1u32.. {
+        let mut pass_can_wait = false;
+        let mut pass_rate_limited = false;
+        let mut pass_non_rate_limit_wait = false;
         for gpu in &gpus {
             attempt += 1;
             log(format!(
-                "provision pass {pass}, try {attempt}: {gpu} ({}) image={}",
+                "provision pass {round}, try {attempt}: {gpu} ({}) image={}",
                 cfg.cloud, cfg.image
             ));
             retry_strays(pods, strays);
@@ -662,9 +763,17 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                 Ok((pod, placement)) => {
                     // What the API says about the pod it just created: logged on every create, and held
                     // against the CUDA floor when there is one.
-                    let mut verdict = pod_cuda_verdict(pods, &pod.id, gpu, cfg.min_cuda);
+                    let mut verdict = match pod_cuda_verdict(pods, &pod.id, gpu, cfg.min_cuda) {
+                        Ok(verdict) => verdict,
+                        Err(e) => {
+                            let _ = delete_pod_confirmed(pods, &pod.id);
+                            return Err(e);
+                        }
+                    };
                     if reject_below_floor(pods, &pod.id, &verdict, cfg.min_cuda, clock, &mut last)?
                     {
+                        pass_can_wait = true;
+                        pass_non_rate_limit_wait = true;
                         continue;
                     }
                     log(format!(
@@ -680,7 +789,13 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                         Ok((h, p)) => {
                             // The API reports no CUDA version until a host picks the pod up: ask again now that one has.
                             if matches!(verdict, CudaVerdict::Unknown) {
-                                verdict = pod_cuda_verdict(pods, &pod.id, gpu, cfg.min_cuda);
+                                verdict = match pod_cuda_verdict(pods, &pod.id, gpu, cfg.min_cuda) {
+                                    Ok(verdict) => verdict,
+                                    Err(e) => {
+                                        let _ = delete_pod_confirmed(pods, &pod.id);
+                                        return Err(e);
+                                    }
+                                };
                                 if reject_below_floor(
                                     pods,
                                     &pod.id,
@@ -689,6 +804,8 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                                     clock,
                                     &mut last,
                                 )? {
+                                    pass_can_wait = true;
+                                    pass_non_rate_limit_wait = true;
                                     continue;
                                 }
                             }
@@ -699,7 +816,13 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                                 placement,
                             });
                         }
+                        Err(e) if ends_provisioning(&e) => {
+                            let _ = delete_pod_confirmed(pods, &pod.id);
+                            return Err(e);
+                        }
                         Err(e) => {
+                            pass_can_wait = true;
+                            pass_non_rate_limit_wait = true;
                             last = e;
                             log(format!(
                                 "  try {attempt} did not boot in time; terminating pod {}",
@@ -710,25 +833,38 @@ pub(super) fn provision_attempts<P: PodCreate + ?Sized>(
                         }
                     }
                 }
-                Err(e) if ends_provisioning(&e) => return Err(e),
-                Err(e) => {
-                    log(format!("  create failed: {e}"));
-                    last = e;
+                Err(failure) if ends_provisioning(&failure.error) => return Err(failure.error),
+                Err(failure) => {
+                    log(format!("  create failed: {}", failure.error));
+                    pass_can_wait |= failure.can_wait;
+                    pass_rate_limited |= failure.saw_rate_limit;
+                    pass_non_rate_limit_wait |= failure.saw_non_rate_limit_wait;
+                    last = failure.error;
                 }
             }
+        }
+        if !pass_can_wait {
+            return Err(Unrecoverable(format!("{last}")).into());
         }
         let waited = clock.elapsed();
         if cfg.give_up_after.is_some_and(|limit| waited >= limit) {
             return Err(Cancelled(format!(
-                "gave up on capacity after {} min and {pass} pass(es) over {}: {last}",
+                "gave up on capacity after {} min and {round} pass(es) over {}: {last}",
                 waited.as_secs() / 60,
                 gpus.join(", ")
             ))
             .into());
         }
-        let pause = jittered(capacity_backoff_secs(pass));
-        log(wait_line(&last, &gpus, pause, pass, waited));
-        waiting(pass);
+        if pass_rate_limited && !pass_non_rate_limit_wait {
+            log(
+                "rate limited (429); retrying after client Retry-After pause without class backoff",
+            );
+            continue;
+        }
+        capacity_pass += 1;
+        let pause = jittered(capacity_backoff_secs(capacity_pass));
+        log(wait_line(&last, &gpus, pause, capacity_pass, waited));
+        waiting(capacity_pass);
         clock.sleep(pause);
     }
     unreachable!("the pass loop only ends by returning")

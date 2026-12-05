@@ -69,7 +69,7 @@ warmup_requests = 8
 requests = 32
 unsupported = { candle = "candle has no server: its runner is a single-stream binary", transformers = "transformers has no server that batches concurrent requests: its runner is single-stream (Hugging Face text-generation-inference is a different engine)" }
 
-# The large rows (27B, Flash-Next) sweep two contexts: a poot wgpu 27B repeat already takes ~37 min.
+# The large rows (Qwen4-35B-A3B) sweep two contexts: 128 and 8192 tokens.
 [[scenario]]
 id = "decode-curve-large"
 kind = "decode-curve"
@@ -400,85 +400,26 @@ frameworks.vllm         = { support = false, reason = "dropped from the standing
 frameworks.llamacpp     = { support = true, precision = "mxfp4", caveat = "gpt-oss has native GGUF/mxfp4 in llama.cpp - verify" }
 frameworks.candle       = { support = false, reason = "candle-transformers 0.10.2 has no gpt-oss model" }
 
-# Qwen3.8-27B-FP8 (Qwen3_5ForConditionalGeneration, block-scaled E4M3 projections, ~31 GB): poot and vLLM. The
-# checkpoint needs an 80 GB-class device (an H100 pod) or the Strix Halo's unified memory.
+# Qwen4-35B-A3B UD-Q6_K_XL (GGUF arch qwen4exp, 52.20 GB across two shards): shard 1 holds the 911 model and MTP
+# tensors (~28.4 GiB on device) and shard 2 holds the 20.27 GiB Q8_0 per_layer_token_embd.weight, which both poot and
+# llama.cpp host off-device (0 VRAM). poot's precision is the dtype most of the store's bytes are in: Q6_K (50.6 % of
+# the shards' bytes; Q8_0 49.1 %, F32 0.2 %, BF16 0.1 % and one F16 ple_conv1d tensor, from the tensor directories).
+# Shards at revision 85a51187d937d87d799be9a10fa30732ee31432c (size in bytes, sha256):
+#   -00001-of-00002.gguf   30450114624  078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d
+#   -00002-of-00002.gguf   21760489056  537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e
 [[model]]
-id = "qwen3.8-27b-fp8"
-arch = "Qwen3_5ForConditionalGeneration"
-hf_repo = "Qwen/Qwen3.8-27B-FP8"
-local_dir = "qwen3.8-27b-fp8"
-size_class = "xl"
-group = "dense"
-match_precision = "bf16"
-frameworks.poot         = { precision = "e4m3block128", caveat = "the FP8 projections are read as stored (E4M3 payload, 128x128 block scales) and the engine computes in f32; match_precision is the baselines' target" }
-frameworks.candle       = { support = false, reason = "candle-transformers has no Qwen3.5 gated-delta-net architecture" }
-frameworks.transformers = { support = false, reason = "not run on this box (31 GB checkpoint, one GPU shared with the owner's servers)" }
-frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
-frameworks.llamacpp     = { support = false, reason = "GGUF conversions of this model are separate checkpoints; not run here" }
-
-# Qwen3.8-Flash-Next UD-Q4_K_XL (GGUF arch qwen4exp, 111.3 GB in four shards): a pre-quantized checkpoint, fetched
-# as those four files only (the repo holds every quant) and handed to the runners as shard 1, which names the set.
-# One H200 (141 GB). poot's precision is the dtype most of the store's bytes are in: Q4_K (39.8 % of the file's
-# bytes; IQ4_NL 25.9 %, Q5_1 24.3 %, Q8_0 8.6 %, from the shards' tensor directories). Names: POOT-1185.
-[[model]]
-id = "qwen3.8-flash-next-q4"
+id = "qwen4-35b-a3b-q6"
 arch = "qwen4exp"
-hf_repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
-hf_include = ["UD-Q4_K_XL/*.gguf"]
-local_dir = "qwen3.8-flash-next-gguf"
-weights_file = "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
+hf_repo = "unsloth/Qwen4-35B-A3B-GGUF"
+hf_include = ["UD-Q6_K_XL/*.gguf"]
+hf_revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+local_dir = "Qwen4-35B-A3B-GGUF"
+weights_file = "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
 size_class = "xl"
 group = "moe"
-match_precision = "q4_k_xl"
-frameworks.poot         = { precision = "q4_k", caveat = "UD-Q4_K_XL stores Q4_K, IQ4_NL, Q5_1, Q8_0 and Q5_K tensors; the row's precision is the dominant one" }
+match_precision = "q6_k_xl"
+frameworks.poot         = { precision = "q6_k", caveat = "UD-Q6_K_XL stores Q6_K (50.6%), Q8_0 (49.1%, including the hosted 20.27 GiB per_layer_token_embd.weight), F32, BF16 and F16; the row's precision is the dominant one" }
 frameworks.candle       = { support = false, reason = "candle-transformers has no qwen4exp architecture" }
-frameworks.transformers = { support = false, reason = "transformers 5.20.2's GGUF loader has no qwen4exp mapping, and the FP8 repo (185 GB) does not fit one H200" }
+frameworks.transformers = { support = false, reason = "transformers 5.20.2's GGUF loader has no qwen4exp mapping" }
 frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
-frameworks.llamacpp     = { support = true, precision = "q4_k_xl", caveat = "the same quant files as poot; whether the image's llama.cpp tag knows qwen4exp is the cell's result" }
-
-# Qwen3.8-Flash-Next UD-Q2_K_XL (GGUF arch qwen4exp, 78.9 GB in three shards): the same repo and directory as the Q4
-# entry, a different include. It fits one RTX PRO 6000 Blackwell (96 GB), where the 111 GB Q4_K_XL needs an H200.
-# poot's precision is the dtype most of the store's bytes are in: IQ4_NL (65.2 % of the shards' bytes; IQ2_XS 28.9 %,
-# Q5_K 2.5 %, Q8_0 1.0 %, from the shards' tensor directories). Pinned to the repo's commit of 2026-10-06, the last
-# before unsloth re-quantised it in place on 2026-11-04 ("Better UD 3.1 quants": four shards, IQ2_XXS experts, which
-# poot does not read): both engines measure the same bytes, and the cell's earlier numbers stay comparable. The
-# shards at that revision (size in bytes, sha256 of the file):
-#   -00001-of-00003.gguf      10946624  a4f3b21e77353999829f2f767e9ac21ce9c71d29a74f2cc9eda48c9bf23c8b86  (metadata only)
-#   -00002-of-00003.gguf   49979779296  2e3bf1ee7d2a04e261e9f342a2d968f696cce5941d082b0e434deb9b1edc12c6
-#   -00003-of-00003.gguf   28878402944  ec8c106759fdf4f463039c34c0707718d7d8908d53d892bd4f002e71620803f9
-[[model]]
-id = "qwen3.8-flash-next-q2"
-arch = "qwen4exp"
-hf_repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
-hf_include = ["UD-Q2_K_XL/*.gguf"]
-hf_revision = "766911a6b7369840a91dbcd95f9f997acaab6cd6"
-local_dir = "qwen3.8-flash-next-gguf"
-weights_file = "UD-Q2_K_XL/Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00003.gguf"
-size_class = "xl"
-group = "moe"
-match_precision = "q2_k_xl"
-frameworks.poot         = { precision = "iq4_nl", caveat = "UD-Q2_K_XL stores IQ4_NL, IQ2_XS, Q5_K, Q8_0 and smaller shares of other types; the row's precision is the dominant one" }
-frameworks.candle       = { support = false, reason = "candle-transformers has no qwen4exp architecture" }
-frameworks.transformers = { support = false, reason = "transformers 5.20.2's GGUF loader has no qwen4exp mapping, and the FP8 repo (185 GB) does not fit one 96 GB card" }
-frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
-frameworks.llamacpp     = { support = true, precision = "q2_k_xl", caveat = "the same quant files as poot; whether the image's llama.cpp tag knows qwen4exp is the cell's result" }
-
-# Qwen3.8-27B UD-Q4_K_XL (GGUF arch qwen35, one 17.6 GB file): the quant side of the 27B comparison with the FP8
-# checkpoint above, on the same quant llama.cpp runs. Only that file is fetched (the repo holds every quant, 416 GB).
-# poot's precision is the dtype most of the file's bytes are in: Q5_K (45.2 %; IQ4_XS 17.8 %, Q4_K 17.4 %, Q6_K
-# 16.3 %, from the tensor directory of the file's header).
-[[model]]
-id = "qwen3.8-27b-q4"
-arch = "qwen35"
-hf_repo = "unsloth/Qwen3.8-27B-GGUF"
-hf_include = ["Qwen3.8-27B-UD-Q4_K_XL.gguf"]
-local_dir = "qwen3.8-27b-gguf"
-weights_file = "Qwen3.8-27B-UD-Q4_K_XL.gguf"
-size_class = "xl"
-group = "dense"
-match_precision = "q4_k_xl"
-frameworks.poot         = { precision = "q5_k", caveat = "UD-Q4_K_XL stores Q5_K, IQ4_XS, Q4_K, Q6_K and smaller shares of other types; the row's precision is the dominant one" }
-frameworks.candle       = { support = false, reason = "candle-transformers has no Qwen3.5 gated-delta-net architecture" }
-frameworks.transformers = { support = false, reason = "transformers 5.20.2's GGUF loader maps no qwen35 architecture" }
-frameworks.vllm         = { support = false, reason = "dropped from the standing grid (2026-10-24): too hard to run properly, llama.cpp is the reference" }
-frameworks.llamacpp     = { support = true, precision = "q4_k_xl", caveat = "the same quant file as poot" }
+frameworks.llamacpp     = { support = true, precision = "q6_k_xl", override_tensor = "per_layer_token_embd=CPU", caveat = "the same quant shards as poot, with per_layer_token_embd.weight hosted off-device (--override-tensor per_layer_token_embd=CPU)" }

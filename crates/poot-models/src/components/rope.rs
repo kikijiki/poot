@@ -53,12 +53,21 @@ enum RopePairing {
     Interleaved,
 }
 
+/// How sectioned ("mRoPE") rotary pairs map to the three position axes `[temporal, height, width]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SectionLayout {
+    /// Three contiguous bands `[0..s0)`, `[s0..s0+s1)`, `[s0+s1..half)` (Qwen2.5-VL).
+    Contiguous,
+    /// Interleaved `(T, H, W, ...)` across pairs (`GGML_ROPE_TYPE_IMROPE`; Qwen3-VL, Qwen4Exp).
+    Interleaved,
+}
+
 /// A checked RoPE: rotary width (even, non-zero), base and scaling flavor, and dim pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RopeParams {
     spec: RopeSpec,
     pairing: RopePairing,
-    sections: Option<[usize; 3]>,
+    sections: Option<([usize; 3], SectionLayout)>,
 }
 
 fn positive(field: &'static str, value: f32) -> Result<f32, ParamError> {
@@ -139,11 +148,25 @@ impl RopeParams {
         })
     }
 
-    /// Sectioned ("mRoPE") rotation: the rotary pairs split into temporal, height and width groups
-    /// of `sections` pairs each, every group rotating at its own axis of `Slot::MropePosition`
-    /// ([`rope_sectioned_rows`]). The widths sum to half the rotary width; an interleaved pairing has
+    /// Sectioned ("mRoPE") rotation: the rotary pairs split into contiguous temporal, height and width
+    /// groups of `sections` pairs each, every group rotating at its own axis of `Slot::MropePosition`
+    /// ([`apply_rope_sectioned`]). The widths sum to half the rotary width; an interleaved pairing has
     /// no sectioned form.
     pub fn sectioned(self, sections: [usize; 3]) -> Result<Self, ParamError> {
+        self.with_sections(sections, SectionLayout::Contiguous)
+    }
+
+    /// Interleaved sectioned ("IMRoPE") rotation: the three axes interleave across rotary pairs
+    /// `(T, H, W, ...)` (`GGML_ROPE_TYPE_IMROPE`; Qwen3-VL, Qwen4Exp).
+    pub fn sectioned_interleaved(self, sections: [usize; 3]) -> Result<Self, ParamError> {
+        self.with_sections(sections, SectionLayout::Interleaved)
+    }
+
+    fn with_sections(
+        self,
+        sections: [usize; 3],
+        layout: SectionLayout,
+    ) -> Result<Self, ParamError> {
         const FIELD: &str = "rope_scaling.mrope_section";
         if self.pairing != RopePairing::HalfSplit {
             return Err(ParamError::new(FIELD, ConfigReason::Unsupported));
@@ -162,14 +185,14 @@ impl RopeParams {
             ));
         }
         Ok(Self {
-            sections: Some(sections),
+            sections: Some((sections, layout)),
             ..self
         })
     }
 
     /// The section widths of a sectioned rotation, in rotary pairs.
     pub fn sections(self) -> Option<[usize; 3]> {
-        self.sections
+        self.sections.map(|(sections, _)| sections)
     }
 
     /// The same rotation over adjacent even/odd dim pairs ([`RopePairing::Interleaved`]).
@@ -484,7 +507,7 @@ pub fn apply_rope_sectioned(
     mrope: Traced,
     capacity: usize,
 ) -> Result<Traced, TraceError> {
-    let sections = p.sections.ok_or(WiringError::RopeNotSectioned)?;
+    let (sections, layout) = p.sections.ok_or(WiringError::RopeNotSectioned)?;
     let shape = b.aval(x)?.shape;
     let (rows, tokens) = (shape[0], shape[2]);
     let table = |table| {
@@ -498,14 +521,15 @@ pub fn apply_rope_sectioned(
             )
         })
         .collect::<Result<_, TraceError>>()?;
-    Ok(ops::rope_sectioned(
-        b,
-        x,
-        table(RopeTable::Cos)?,
-        table(RopeTable::Sin)?,
-        &axes,
-        &sections,
-    )?)
+    let (cos_table, sin_table) = (table(RopeTable::Cos)?, table(RopeTable::Sin)?);
+    match layout {
+        SectionLayout::Contiguous => Ok(ops::rope_sectioned(
+            b, x, cos_table, sin_table, &axes, &sections,
+        )?),
+        SectionLayout::Interleaved => Ok(ops::rope_sectioned_interleaved(
+            b, x, cos_table, sin_table, &axes, &sections,
+        )?),
+    }
 }
 
 /// The rows of `p`'s tables at positions `0, stride, 2 * stride, ..`, `count` of them, for `rows`
@@ -1102,6 +1126,116 @@ mod tests {
                 &back,
                 &x.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
                 1e-5,
+            );
+        }
+    }
+
+    /// Interleaved M-RoPE (`GGML_ROPE_TYPE_IMROPE`, e.g. Qwen4 `[11, 11, 10]`): matches an
+    /// independent f64 reference for both full and partial rotary widths, differs from contiguous
+    /// sectioned M-RoPE when axes diverge, and collapses to plain RoPE when `T == H == W`.
+    #[test]
+    fn interleaved_sectioned_rope_matches_imrope_reference_and_collapses_to_plain() {
+        let theta = 10_000.0f32;
+        let cap = 32usize;
+        for (head_dim, sections) in [(64usize, [11usize, 11, 10]), (16, [2, 2, 1])] {
+            let rotary = 2 * sections.iter().sum::<usize>();
+            let half = rotary / 2;
+            let (rows, heads, t) = (1usize, 2usize, 3usize);
+            let x = oracle::random(rows * heads * t * head_dim, 73 + head_dim as u64);
+            let pos_t = [0i32, 2, 5];
+            let pos_h = [0i32, 4, 7];
+            let pos_w = [0i32, 6, 9];
+            let mrope_pos: Vec<i32> = pos_t.iter().chain(&pos_h).chain(&pos_w).copied().collect();
+            let collapsed: Vec<i32> = pos_t.iter().chain(&pos_t).chain(&pos_t).copied().collect();
+
+            let p_interleaved = RopeParams::new(rotary, theta, &RopeFlavor::Plain)
+                .unwrap()
+                .sectioned_interleaved(sections)
+                .unwrap();
+            let p_contiguous = RopeParams::new(rotary, theta, &RopeFlavor::Plain)
+                .unwrap()
+                .sectioned(sections)
+                .unwrap();
+            let p_plain = RopeParams::new(rotary, theta, &RopeFlavor::Plain).unwrap();
+
+            let run_sectioned = |p: RopeParams, pos: &[i32]| {
+                let b = Builder::for_tests();
+                let xs = b
+                    .constant("x", TensorType::f32(vec![rows, heads, t, head_dim]))
+                    .unwrap();
+                let ps = b
+                    .slot(Slot::Pos, TensorType::new(vec![3, t], DType::I32))
+                    .unwrap();
+                let y = apply_rope_sectioned(&b, p, xs, ps, cap).unwrap();
+                Fx::new(0)
+                    .eval(
+                        &b.finish(y).unwrap(),
+                        &[("x", &x)],
+                        &[(Slot::Pos, pos)],
+                        &[],
+                    )
+                    .0
+            };
+            let got = run_sectioned(p_interleaved, &mrope_pos);
+            let got_contig = run_sectioned(p_contiguous, &mrope_pos);
+            assert_ne!(
+                got, got_contig,
+                "interleaved IMRoPE must differ from contiguous sectioned M-RoPE when axes diverge"
+            );
+
+            // Independent f64 IMRoPE reference matching llama.cpp `GGML_ROPE_TYPE_IMROPE`.
+            let mut want = vec![0.0f64; x.len()];
+            for h in 0..heads {
+                for tok in 0..t {
+                    let base = (h * t + tok) * head_dim;
+                    for j in 0..half {
+                        let axis_pos = if j % 3 == 1 && j < 3 * sections[1] {
+                            pos_h[tok]
+                        } else if j % 3 == 2 && j < 3 * sections[2] {
+                            pos_w[tok]
+                        } else {
+                            pos_t[tok]
+                        };
+                        let inv_freq = f64::from(theta).powf(-(2.0 * j as f64) / (rotary as f64));
+                        let angle = f64::from(axis_pos) * inv_freq;
+                        let (s, c) = angle.sin_cos();
+                        let x0 = f64::from(x[base + j]);
+                        let x1 = f64::from(x[base + j + half]);
+                        want[base + j] = x0 * c - x1 * s;
+                        want[base + j + half] = x1 * c + x0 * s;
+                    }
+                    for j in rotary..head_dim {
+                        want[base + j] = f64::from(x[base + j]);
+                    }
+                }
+            }
+            oracle::assert_matches_f64(&got, &want, 1e-5);
+
+            // Collapsed axes (`T == H == W`) must match plain RoPE.
+            let got_collapsed = run_sectioned(p_interleaved, &collapsed);
+            let got_plain = {
+                let b = Builder::for_tests();
+                let xs = b
+                    .constant("x", TensorType::f32(vec![rows, heads, t, head_dim]))
+                    .unwrap();
+                let ps = b
+                    .slot(Slot::Pos, TensorType::new(vec![rows, t], DType::I32))
+                    .unwrap();
+                let r = rope_rows(&b, p_plain, ps, cap).unwrap();
+                let y = apply_rope(&b, xs, &r).unwrap();
+                Fx::new(0)
+                    .eval(
+                        &b.finish(y).unwrap(),
+                        &[("x", &x)],
+                        &[(Slot::Pos, &pos_t)],
+                        &[],
+                    )
+                    .0
+            };
+            oracle::assert_matches_f64(
+                &got_collapsed,
+                &got_plain.iter().map(|&v| f64::from(v)).collect::<Vec<_>>(),
+                1e-6,
             );
         }
     }

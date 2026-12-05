@@ -65,11 +65,17 @@ def parse_memory_classes(log):
     return classes
 
 
-def probe_memory_classes(gguf, test_args):
+def override_args(args):
+    """Extra llama-bench tensor-placement flags (`--override-tensor`), so hosted tables match across engines."""
+    value = getattr(args, "override_tensor", None)
+    return ["--override-tensor", value] if value else []
+
+
+def probe_memory_classes(gguf, test_args, extra_flags=()):
     """`(classes, caveat)`: llama-bench's own device memory for the test `test_args` (the largest context of the run, whose
     KV cache is the largest), read from a separate verbose run. It runs before the measured invocations, so the observer's
     last load is still the measured one, and verbose logging never touches a timed run."""
-    cmd = [BENCH, "-m", gguf, "-ngl", "99", "-r", "1", "-o", "json", "-v"] + test_args
+    cmd = [BENCH, "-m", gguf, "-ngl", "99", *extra_flags, "-r", "1", "-o", "json", "-v"] + test_args
     log("llamacpp memory probe:", " ".join(cmd))
     r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode != 0:
@@ -247,13 +253,16 @@ def run_decode_curve(args):
                "ITL/TPOT is the llama-bench aggregate tg rate at depth (avg over -r reps), NOT a per-token distribution"]
     if args.precision.startswith("q") or "k_m" in args.precision:
         caveats.append(f"{args.precision} is a llama.cpp k-quant, not GPTQ/AWQ - bit-width parity only")
+    extra_flags = override_args(args)
     curve, version, backend = [], "unknown", None
-    memory_classes, memory_caveat = probe_memory_classes(gguf, ["-p", "0", "-n", str(osl), "-d", str(max(isls))])
+    memory_classes, memory_caveat = probe_memory_classes(
+        gguf, ["-p", "0", "-n", str(osl), "-d", str(max(isls))], extra_flags
+    )
     if memory_caveat:
         caveats.append(memory_caveat)
 
     def bench(extra, repetitions=None):
-        cmd = [BENCH, "-m", gguf, "-ngl", "99", "-r", str(repetitions or reps), "-o", "json"] + extra
+        cmd = [BENCH, "-m", gguf, "-ngl", "99", *extra_flags, "-r", str(repetitions or reps), "-o", "json"] + extra
         log("llamacpp:", " ".join(cmd))
         r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)
         if r.returncode != 0:
@@ -300,6 +309,7 @@ def main():
     p.add_argument("--isl-list", default="128,512,2048,8192")
     p.add_argument("--osl", type=int, default=128)
     p.add_argument("--synthetic", action="store_true")
+    p.add_argument("--override-tensor", default=None, help="llama-bench --override-tensor pattern")
     args = p.parse_args()
 
     if args.mode == "decode-curve":
@@ -323,11 +333,12 @@ def main():
     if args.precision.startswith("q") or "k_m" in args.precision:
         caveats.append(f"{args.precision} is a llama.cpp k-quant, not GPTQ/AWQ - bit-width parity only")
 
-    memory_classes, memory_caveat = probe_memory_classes(gguf, ["-p", str(p_tokens), "-n", str(n)])
+    extra_flags = override_args(args)
+    memory_classes, memory_caveat = probe_memory_classes(gguf, ["-p", str(p_tokens), "-n", str(n)], extra_flags)
     if memory_caveat:
         caveats.append(memory_caveat)
 
-    cmd = [BENCH, "-m", gguf, "-ngl", "99", "-p", str(p_tokens), "-n", str(n),
+    cmd = [BENCH, "-m", gguf, "-ngl", "99", *extra_flags, "-p", str(p_tokens), "-n", str(n),
            "-r", str(max(args.iters, 1)), "-o", "json"]
     log("llamacpp:", " ".join(cmd))
     r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL)

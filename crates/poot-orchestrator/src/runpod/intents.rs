@@ -43,14 +43,16 @@ pub(super) fn is_due(intent: &OpenIntent, now: i64) -> bool {
     now >= intent.sent_at + RESOLVE_AFTER_SECS
 }
 
-/// Judge every due open intent against `listed`, a SUCCESSFUL pod list whose request was sent at `listed_at`.
+/// Judge every due open intent, and any intent earlier closed `absent` whose pod appeared late, against
+/// `listed`, a SUCCESSFUL pod list whose request was sent at `listed_at`.
 pub(crate) fn resolve_intents(db: &Db, listed: &[Pod], listed_at: i64) -> Result<()> {
     let due: Vec<OpenIntent> = db
         .open_intents()?
         .into_iter()
         .filter(|intent| is_due(intent, listed_at))
         .collect();
-    if due.is_empty() {
+    let absent = db.absent_intents()?;
+    if due.is_empty() && absent.is_empty() {
         return Ok(());
     }
     let owner = db.pod_owner_prefix()?;
@@ -79,6 +81,20 @@ pub(crate) fn resolve_intents(db: &Db, listed: &[Pod], listed_at: i64) -> Result
                     ));
                 }
             }
+        }
+    }
+    for intent in absent {
+        let name = owner.intent_name(intent.id);
+        if let Some(pod) = listed.iter().find(|pod| pod.name == name) {
+            let price = pod
+                .cost_per_hr
+                .filter(|cost| *cost > 0.0)
+                .unwrap_or(intent.rate);
+            log(format!(
+                "  the create {name}, earlier judged absent, rented pod {} ({price:.2} per hour): marking for deletion",
+                pod.id
+            ));
+            db.intent_created(intent.id, &pod.id, price, listed_at)?;
         }
     }
     Ok(())

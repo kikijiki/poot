@@ -5,13 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     Cancelled, Clock, Context, Db, DigestResolver, Duration, ExecArgs, ExecOwner, HashMap, Instant,
-    PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodClaim, PodCreate, PodState, ProvisionCfg,
-    Provisioned, RegistryV2Resolver, Remote, Result, Run, RunArgs, RunPod, SpendGuard, SpendLimits,
-    SpendPolicy, SystemClock, SystemTime, TICK_INTERVAL, Ticker, UNIX_EPOCH, WarmExec, Write,
-    anyhow, bail, build_exec_create_env, cuda_floor, delete_pod_confirmed, expand_tilde,
-    iso_from_secs, log, log_taken_from, logs_dir, new_exec_run_id, now_iso, now_secs, pin_image,
-    pinned_digest, pod_state, provision_pod, reap, resolve_open_intents, runpod_api_key,
-    set_log_sink, sh, ssh, warm_pod_over_cap, warn_unresolved_creates,
+    MAX_POD_AGE, PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodClaim, PodCreate, PodState,
+    ProvisionCfg, Provisioned, RegistryV2Resolver, Remote, Result, Run, RunArgs, RunPod,
+    SpendGuard, SpendLimits, SpendPolicy, SystemClock, SystemTime, TICK_INTERVAL, Ticker,
+    UNIX_EPOCH, WarmExec, Write, anyhow, bail, build_exec_create_env, cuda_floor,
+    delete_pod_confirmed, expand_tilde, iso_from_secs, log, log_taken_from, logs_dir,
+    new_exec_run_id, now_iso, now_secs, pin_image, pinned_digest, pod_state, provision_pod, reap,
+    resolve_open_intents, runpod_api_key, set_log_sink, sh, ssh, warm_pod_over_cap,
+    warn_unresolved_creates,
 };
 
 /// Margin on top of `--max-cmd` and `--keep-warm` in the default pod TTL: the upload, patch and setup
@@ -42,12 +43,14 @@ pub(super) fn fresh_kernel_cache_command() -> String {
     format!("mkdir -p {POD_KERNEL_CACHES} && mktemp -d {POD_KERNEL_CACHES}/exec.XXXXXXXX")
 }
 
-/// How long the pod lives before it removes itself: `--pod-ttl`, else the longest this `exec` can run.
+/// How long the pod lives before it removes itself: `--pod-ttl`, else the longest this `exec` can run, capped at
+/// [`MAX_POD_AGE`] (12 h).
 pub(super) fn pod_ttl(a: &ExecArgs) -> Duration {
-    match a.pod_ttl {
-        Some(minutes) => Duration::from_secs(minutes * 60),
+    let raw = match a.pod_ttl {
+        Some(minutes) => Duration::from_secs(minutes.saturating_mul(60)),
         None => a.max_cmd + Duration::from_secs(a.keep_warm.unwrap_or(0) * 60) + POD_TTL_MARGIN,
-    }
+    };
+    raw.min(MAX_POD_AGE)
 }
 
 /// The remote command that makes the pod remove itself after `ttl`, independent of this machine: a
@@ -156,16 +159,21 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
     // The burn limit is checked before anything else happens: a plan without one never starts.
     let policy = a.spend.policy(
         a.max_price_per_hour,
-        pod_ttl(&a) + Duration::from_secs(a.provision_timeout_s),
+        pod_ttl(&a).saturating_add(Duration::from_secs(a.provision_timeout_s)),
     )?;
     let key = runpod_api_key()?;
+    // Track the exec like a sweep: a `runs` row (kind='exec') records the pod at creation and shows the
+    // job on the dashboard, plus a tailable log. `resumable_runs` filters kind='sweep', so it is never
+    // resumed; reap protects its pod while the row is non-terminal.
+    let run_id = new_exec_run_id();
     // Keeps ticking while `--cmd` runs, which can be hours.
     let (rp, ticker) = spend_session(
         db,
         state_db,
-        &key,
-        crate::runpod::BASE,
+        RunPod::with_base(key.clone(), crate::runpod::BASE)?,
         policy,
+        SpendLimits::for_jobs(1),
+        SessionPlan::Bound(&run_id),
         TICK_INTERVAL,
     )?;
     // A pod whose create has no known outcome is found or ruled out before anything else is done.
@@ -182,10 +190,6 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
         .map_err(|e| anyhow!("read {}.pub: {e}", a.ssh_key))?;
     let env = build_exec_create_env(pubkey.trim(), &a.env)?;
 
-    // Track the exec like a sweep: a `runs` row (kind='exec') records the pod at creation and shows the
-    // job on the dashboard, plus a tailable log. `resumable_runs` filters kind='sweep', so it is never
-    // resumed; reap protects its pod while the row is non-terminal.
-    let run_id = new_exec_run_id();
     let logpath = logs_dir().join(format!("{run_id}.log"));
     set_log_sink(&logpath);
     let scratch = Scratch::new("exec")?;
@@ -233,29 +237,38 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
     settle_exec_end(end, &finalized, &rp, ticker, &SystemClock::start())
 }
 
+/// How [`spend_session`] binds or seeds [`SpendGuard`]'s plan identity before starting [`Ticker`].
+pub(super) enum SessionPlan<'a> {
+    /// Known single plan id (`exec`): persist `plan_limits` and bind `SharedPlan` before [`Ticker::start`].
+    Bound(&'a str),
+    /// Dead-owner resumable sweep candidate id(s) (`run` before `resolve_run`): seed `SharedPlan` in memory before
+    /// [`Ticker::start`] without touching `plan_limits` until `admit_claim` or `bind_plan` commits.
+    Candidates(Vec<String>),
+}
+
 /// What every spending command runs under: the one guard that creates pods and the ticker that keeps looking at the
 /// account while the command blocks (an `exec`'s `--cmd`, a model download). Both commands start here, so neither
-/// can have the guard without the ticker. `base` is Runpod's v2 origin ([`crate::runpod::BASE`] in production).
+/// can have the guard without the ticker or start the ticker with an unbound `SharedPlan`.
 pub(super) fn spend_session<'a>(
     db: &'a Db,
     state_db: &str,
-    key: &str,
-    base: &str,
+    client: RunPod,
     policy: SpendPolicy,
+    limits: SpendLimits,
+    plan: SessionPlan<'_>,
     interval: Duration,
 ) -> Result<(SpendGuard<'a>, Ticker)> {
-    let guard = SpendGuard::new(
-        RunPod::with_base(key.to_string(), base)?,
-        db,
-        policy,
-        SpendLimits::STANDARD,
-        now_secs,
-    );
+    let guard = SpendGuard::new(client.clone(), db, policy, limits, now_secs);
+    match plan {
+        SessionPlan::Bound(run_id) => guard.bind_plan(run_id)?,
+        SessionPlan::Candidates(candidates) => guard.seed_candidates(candidates),
+    }
     let ticker = Ticker::start(
         state_db.to_string(),
-        RunPod::with_base(key.to_string(), base)?,
+        client,
         policy,
-        SpendLimits::STANDARD,
+        limits,
+        guard.shared_plan(),
         interval,
         now_secs,
     );
@@ -341,22 +354,24 @@ pub(super) fn exec_signal_teardown<P: PodApi + ?Sized>(
     run_id: &str,
     keep: bool,
 ) -> Result<()> {
-    let unresolved = warn_unresolved_creates(db, run_id);
     match (db.pod_id_for_run(run_id)?, keep) {
         (Some(pod_id), false) => {
             log(format!(
                 "signal received: tearing down pod {pod_id} for exec {run_id}"
             ));
-            finish_exec_pod(db, pods, run_id, &pod_id, "aborted")
+            let result = finish_exec_pod(db, pods, run_id, &pod_id, "aborted");
+            warn_unresolved_creates(db, run_id);
+            result
         }
         (Some(pod_id), true) => {
             log(format!(
                 "signal received: --keep leaves pod {pod_id} alive (reaped on the next run)"
             ));
+            warn_unresolved_creates(db, run_id);
             db.set_status(run_id, "aborted")
         }
         (None, _) => {
-            if !unresolved {
+            if !warn_unresolved_creates(db, run_id) {
                 log("signal received: no pod to tear down (not yet provisioned)");
             }
             db.set_status(run_id, "aborted")
@@ -617,9 +632,15 @@ fn arm_pod_ttl<R: Remote + ?Sized>(remote: &R, ttl: Duration) -> Result<Instant>
 }
 
 /// How long a sweep pod lives: every model's repeats at the full `--sweep-timeout-s`, plus the margin
-/// for upload and setup.
+/// for upload and setup, capped at [`MAX_POD_AGE`] (12 h).
 pub(super) fn sweep_pod_ttl(a: &RunArgs, models: usize) -> Duration {
-    Duration::from_secs(a.sweep_timeout_s) * (a.repeats * models as u32) + POD_TTL_MARGIN
+    let sweeps = a
+        .sweep_timeout_s
+        .saturating_mul(u64::from(a.repeats))
+        .saturating_mul(models as u64);
+    Duration::from_secs(sweeps)
+        .saturating_add(POD_TTL_MARGIN)
+        .min(MAX_POD_AGE)
 }
 
 /// The remote half of `exec`, on a pod [`ready_pod`] has readied. Setup and `--cmd` share one `--max-cmd`
@@ -1016,7 +1037,7 @@ pub(super) fn finish_exec_pod<P: PodApi + ?Sized>(
     status: &str,
 ) -> Result<()> {
     delete_pod_confirmed(pods, pod_id)?;
-    db.set_pod_status(pod_id, "terminated")?;
+    db.pod_confirmed_deleted(pod_id, now_secs())?;
     db.set_status(run_id, status)
 }
 

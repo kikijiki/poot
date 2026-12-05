@@ -105,7 +105,7 @@ pub(crate) enum ClaimRefused {
     PastLimit,
     #[error("the spend ledger holds no live create of it, so no limit would hold it")]
     Unrecorded,
-    #[error("taking it over would let it live longer, which is refused: {0}")]
+    #[error("spend guard refused the takeover: {0}")]
     Spend(#[source] SpendRefusal),
 }
 
@@ -1069,6 +1069,44 @@ impl Db {
             params![run_id, pod_id, now_iso()],
         )?;
         Ok(())
+    }
+
+    /// Whether `run_id` in `runs` is an active (nonterminal, non-`warm`) run without another live pod whose
+    /// recorded owner is not provably dead (`None` when `runs` holds no row for `run_id`). When `Some(false)`,
+    /// the creator ended, already holds another live pod, or died before learning of `pod_id`, so nothing will
+    /// arm a pod-side TTL on it.
+    pub(super) fn run_can_take_created_pod(
+        &self,
+        run_id: &str,
+        pod_id: &str,
+    ) -> Result<Option<bool>> {
+        let state: Option<(bool, bool)> = self
+            .conn
+            .query_row(
+                concat!(
+                    "SELECT (",
+                    unfinished!(),
+                    " AND status != 'warm'),
+                     EXISTS (
+                         SELECT 1 FROM pods p
+                         WHERE p.id = runs.pod_id AND p.id != ?2 AND p.status != 'terminated'
+                     )
+                     FROM runs WHERE id = ?1"
+                ),
+                params![run_id, pod_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((active, holds_other_live_pod)) = state else {
+            return Ok(None);
+        };
+        if !active || holds_other_live_pod {
+            return Ok(Some(false));
+        }
+        let dead = self
+            .run_owner(run_id)?
+            .is_some_and(|owner| owner.local_liveness() == OwnerLiveness::Dead);
+        Ok(Some(!dead))
     }
 
     /// Snapshot what protects a pod from a normal reap, after the cloud pod list has been read (the caller

@@ -43,8 +43,32 @@ pub(crate) fn kernel_dispatch_packet(
     }
 }
 
-/// The context-free half of [`LiveAqlChunkSink`]: everything `write_body` and `publish_header` touch - the ring pointer, the encoded packets, the completion signal and the
-/// header value - with no `RocmContext` field, so a model-free test can construct it over a synthetic
+/// Build the AQL header for packet `packet_index` of a `packet_count`-packet batch.
+///
+/// Every packet sets `BARRIER` so packets on the queue execute in order (without `BARRIER`,
+/// gfx1151 / ROCm 7.2.3 can dispatch out of order). The first packet acquires at `SYSTEM` scope so
+/// preceding host writes and `hsa_amd_memory_async_copy` transfers (whose DMA/SDMA engine may be
+/// outside the compute coherency domain, per `hsa_ext_amd.h`) are visible to GPU caches; the last
+/// packet releases at `SYSTEM` scope so GPU writes are flushed to system scope before host reads or
+/// `hsa_amd_memory_async_copy` downloads. Interior packet edges stay at `AGENT` scope.
+pub(crate) fn dispatch_packet_header(packet_index: usize, packet_count: usize) -> u16 {
+    let acquire = if packet_index == 0 {
+        bindings::HSA_FENCE_SCOPE_SYSTEM
+    } else {
+        bindings::HSA_FENCE_SCOPE_AGENT
+    };
+    let release = if packet_index + 1 == packet_count {
+        bindings::HSA_FENCE_SCOPE_SYSTEM
+    } else {
+        bindings::HSA_FENCE_SCOPE_AGENT
+    };
+    bindings::HSA_PACKET_TYPE_KERNEL_DISPATCH
+        | (1u16 << bindings::HSA_PACKET_HEADER_BARRIER)
+        | (acquire << bindings::HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE)
+        | (release << bindings::HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE)
+}
+
+/// The context-free half of [`LiveAqlChunkSink`]: everything `write_body` and `publish_header` touch - the ring pointer, the encoded packets and the completion signals - with no `RocmContext` field, so a model-free test can construct it over a synthetic
 /// ring and assert publication behavior instead of reading source (card 617).
 ///
 /// `ring` is the live queue's `base_address`, so every slot index passed here (masked by the
@@ -59,7 +83,6 @@ pub(crate) struct AqlRingWriter<'a> {
     /// dispatches are individually timed; empty otherwise, and those packets carry the null signal.
     pub(crate) dispatch_signals: &'a [bindings::hsa_signal_t],
     pub(crate) ring: *mut bindings::hsa_kernel_dispatch_packet_t,
-    pub(crate) header: u16,
 }
 
 impl AqlRingWriter<'_> {
@@ -93,13 +116,14 @@ impl AqlRingWriter<'_> {
 
     /// Release-store the header of the slot whose body `write_body` just wrote, so the packet
     /// processor reads the completed packet exactly once.
-    pub(crate) fn publish_header(&mut self, slot_index: u64) {
+    pub(crate) fn publish_header(&mut self, packet_index: usize, slot_index: u64) {
+        let header = dispatch_packet_header(packet_index, self.packets.len());
         // SAFETY: `slot_index` addresses the slot whose body `write_body` just wrote; the header is the
         // packet's first, 2-byte-aligned `u16`, which the packet processor reads atomically.
         unsafe {
             let slot = self.ring.add(slot_index as usize);
             let header_ptr = slot as *mut std::sync::atomic::AtomicU16;
-            (*header_ptr).store(self.header, std::sync::atomic::Ordering::Release);
+            (*header_ptr).store(header, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -176,8 +200,8 @@ impl publication::AqlChunkSink for LiveAqlChunkSink<'_> {
         Ok(())
     }
 
-    fn publish_header(&mut self, _packet_index: usize, slot_index: u64) -> Result<(), Self::Error> {
-        self.writer.publish_header(slot_index);
+    fn publish_header(&mut self, packet_index: usize, slot_index: u64) -> Result<(), Self::Error> {
+        self.writer.publish_header(packet_index, slot_index);
         Ok(())
     }
 

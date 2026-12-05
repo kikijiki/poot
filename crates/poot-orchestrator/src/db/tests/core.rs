@@ -31,11 +31,51 @@ impl Db {
             .unwrap();
     }
 
+    /// Make every read of the spend ledger fail, or (`broken` false) work again.
+    pub(crate) fn break_ledger_reads(&self, broken: bool) {
+        let (from, to) = if broken {
+            ("ledger", "ledger_away")
+        } else {
+            ("ledger_away", "ledger")
+        };
+        self.conn
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    }
+
     /// Stamp another schema version on the file, as a `state reset` under a running process would.
     pub(crate) fn stamp_schema(&self, version: i64) {
         self.conn
             .execute_batch(&format!("PRAGMA user_version = {version}"))
             .unwrap();
+    }
+
+    /// Overwrite `budget_usd` on an existing `budgets` row so tests can verify `check_budget` reads SQLite.
+    pub(crate) fn overwrite_budget_usd(&self, id: i64, budget_usd: f64) {
+        self.conn
+            .execute(
+                "UPDATE budgets SET budget_usd = ?2 WHERE id = ?1",
+                params![id, budget_usd],
+            )
+            .unwrap();
+    }
+
+    /// Every `budgets` row of `plan_id`, oldest first.
+    pub(crate) fn budgets_of_plan(&self, plan_id: &str) -> Result<Vec<super::spend::BudgetRow>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, plan_id, budget_usd, max_burn, created_at FROM budgets
+             WHERE plan_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![plan_id], |row| {
+            Ok(super::spend::BudgetRow {
+                id: row.get(0)?,
+                plan_id: row.get(1)?,
+                budget_usd: row.get(2)?,
+                max_burn: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 }
 
@@ -125,9 +165,12 @@ fn the_version_gate_refuses_every_other_schema_without_writing_to_it() {
     let made = shape(&fresh);
     assert_eq!(made.0, SCHEMA_VERSION);
     for table in [
+        "budgets",
         "create_intents",
+        "denied_candidates",
         "halts",
         "ledger",
+        "plan_limits",
         "pod_holders",
         "runs",
         "state_meta",
@@ -171,6 +214,52 @@ fn concurrent_opens_of_a_fresh_file_all_succeed() {
                 .collect()
         });
         assert!(failures.is_empty(), "round {round}: {failures:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// POOT-1684 (item 4): concurrent `Db::open` calls on a brand-new, uninitialized file path (where the file
+/// does not exist yet and has not been switched to WAL) serialize initial WAL mode setup so none fails with
+/// `database is locked`, and all callers converge on one WAL database and one `pod_owner_prefix`.
+/// Mutation: issue `PRAGMA journal_mode=WAL` directly without file-locking or busy retry.
+#[test]
+fn concurrent_opens_of_a_brand_new_uninitialized_file_all_succeed() {
+    let dir = std::env::temp_dir().join(format!("poot-orch-brand-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for round in 0..25 {
+        let path = dir.join(format!("brand-new-{round}.db"));
+        assert!(!path.exists(), "round {round} must start without the file");
+        let gate = std::sync::Barrier::new(16);
+        let outcomes: Vec<std::result::Result<crate::PodOwnerPrefix, String>> =
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            Db::open(path.to_str().unwrap())
+                                .and_then(|db| db.pod_owner_prefix())
+                                .map_err(|e| format!("{e:#}"))
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+        let failures: Vec<_> = outcomes
+            .iter()
+            .filter_map(|res| res.as_ref().err())
+            .collect();
+        assert!(failures.is_empty(), "round {round}: {failures:?}");
+        let first = outcomes[0].as_ref().unwrap();
+        for prefix in &outcomes {
+            assert_eq!(prefix.as_ref().unwrap(), first, "round {round}");
+        }
+        let conn = Connection::open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal", "round {round}");
+        assert_eq!(shape(&path).0, SCHEMA_VERSION, "round {round}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

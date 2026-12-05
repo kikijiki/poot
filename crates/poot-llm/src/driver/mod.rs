@@ -980,8 +980,7 @@ impl<S: State> Driver<S> {
         let model_slots = bind::slot_keys(&graph);
         let residency = Self::check_state_rows(&handle, &graph, key.shape)?;
         self.compose(FeatureSet::NONE.with_if(
-            matches!(key.role, ModelRole::Draft | ModelRole::Mtp)
-                && residency == StateResidency::Recurrent,
+            key.role == ModelRole::Draft && residency == StateResidency::Recurrent,
             Feature::RecurrentDraftState,
         ))?;
         let (graph, late, picked) = match key.role {
@@ -1062,7 +1061,12 @@ impl<S: State> Driver<S> {
             },
             (key.program, key.shape),
         )?;
-        if key.role != ModelRole::Draft && residency == StateResidency::Recurrent {
+        if key.role == ModelRole::Target && residency == StateResidency::Recurrent {
+            self.ledger.target_residency = StateResidency::Recurrent;
+            self.ledger.residency = StateResidency::Recurrent;
+        }
+        if key.role == ModelRole::Mtp && residency == StateResidency::Recurrent {
+            self.ledger.mtp_residency = StateResidency::Recurrent;
             self.ledger.residency = StateResidency::Recurrent;
         }
         self.ledger.entries.insert(key, entry.clone());

@@ -1,4 +1,64 @@
+use std::time::{Duration, Instant};
+
 use super::{Connection, Result, SCHEMA_VERSION};
+
+const OPEN_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn is_sqlite_busy(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(ffi, _))
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+/// Retry transient `SQLITE_BUSY` / `SQLITE_LOCKED` during initial WAL / schema open up to
+/// [`OPEN_BUSY_TIMEOUT`]: SQLite's `PRAGMA journal_mode = WAL` and initial WAL-index recovery bypass the
+/// connection's `busy_timeout` handler when processes create a brand-new database concurrently.
+fn with_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(e) if is_sqlite_busy(&e) && start.elapsed() < OPEN_BUSY_TIMEOUT => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Ensure `conn` at `path` runs in WAL mode without racing another process switching a fresh file to WAL,
+/// and without taking a write lock when the file is already in WAL mode.
+fn ensure_wal(path: &str, conn: &Connection) -> Result<()> {
+    let mode: String =
+        with_busy_retry(|| Ok(conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    if path.is_empty() || path == ":memory:" || path.starts_with("file:") {
+        conn.execute_batch("PRAGMA journal_mode=WAL")?;
+        return Ok(());
+    }
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock_file.lock()?;
+    let mode: String =
+        with_busy_retry(|| Ok(conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        with_busy_retry(|| Ok(conn.execute_batch("PRAGMA journal_mode=WAL")?))?;
+    }
+    Ok(())
+}
 
 pub(crate) struct Db {
     pub(super) conn: Connection,
@@ -121,12 +181,16 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             resolved_at INTEGER
         );
         -- The SpendGuard's ledger: one row per pod a create is known to have rented, with its explicit limit.
+        -- `deleted_at` stops accrual once a DELETE succeeds or a list past the grace omits the pod;
+        -- `delete_confirmed` is 1 only once Runpod accepted `DELETE /v2/pods/{id}` (2xx or 404), so `halt --now`
+        -- keeps sending DELETE by id across runs and list omissions until confirmed.
         CREATE TABLE ledger (
-            intent       INTEGER PRIMARY KEY,
-            pod_id       TEXT NOT NULL UNIQUE,
-            price_per_hr REAL NOT NULL,
-            expires_at   INTEGER NOT NULL,
-            deleted_at   INTEGER
+            intent           INTEGER PRIMARY KEY,
+            pod_id           TEXT NOT NULL UNIQUE,
+            price_per_hr     REAL NOT NULL,
+            expires_at       INTEGER NOT NULL,
+            deleted_at       INTEGER,
+            delete_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (delete_confirmed IN (0, 1))
         );
         -- Who held each ledger pod, and over which span (unix seconds). `intent_created` opens the creator's row
         -- at `sent_at`; each admitted claim closes the open row at the claim time and opens the claimant's. An
@@ -139,13 +203,45 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             held_until INTEGER
         );
         CREATE UNIQUE INDEX pod_holders_current ON pod_holders (pod_id) WHERE held_until IS NULL;
-        -- Every halt ever latched. A row with no `cleared_at` is latched; only a human clears it.
-        CREATE TABLE halts (
+        -- One row per invocation of a spending command (`run`, `exec`), recording the budget and maximum burn
+        -- rate the human passed on the command line. Never renews automatically.
+        CREATE TABLE budgets (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,
-            kind       TEXT NOT NULL,
-            reason     TEXT NOT NULL,
-            set_at     INTEGER NOT NULL,
-            cleared_at INTEGER
+            plan_id    TEXT NOT NULL,
+            budget_usd REAL NOT NULL,
+            max_burn   REAL NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX budgets_plan_id ON budgets (plan_id, id);
+        -- Each plan's burn limit (`--max-burn-usd-per-hour`, or `--max-price-per-hour` + margin). Lets a
+        -- concurrent plan credit other plans up to `min(db_live_rate(P), max_burn(P))` without multiplying
+        -- outside-spend slack; an unrecorded holder receives zero credit.
+        CREATE TABLE plan_limits (
+            plan_id    TEXT PRIMARY KEY,
+            max_burn   REAL NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        -- Candidates `(gpu, cloud)` Runpod answered 403 (`CandidateDenied`) to: skipped until `until` (unix
+        -- seconds, 24 h from the refusal).
+        CREATE TABLE denied_candidates (
+            gpu    TEXT NOT NULL,
+            cloud  TEXT NOT NULL,
+            until  INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            PRIMARY KEY (gpu, cloud)
+        );
+        -- Every halt ever latched. A row with no `cleared_at` is latched; only a human clears one, by id, with
+        -- a clear reason. `pod_id` identifies the stuck pod of a `teardown` halt (`NULL` for every other kind).
+        CREATE TABLE halts (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind         TEXT NOT NULL,
+            pod_id       TEXT,
+            reason       TEXT NOT NULL,
+            set_at       INTEGER NOT NULL,
+            cleared_at   INTEGER,
+            clear_reason TEXT,
+            CHECK (pod_id IS NULL OR kind = 'teardown'),
+            CHECK ((cleared_at IS NULL) = (clear_reason IS NULL))
         );
         "#,
     )?;
@@ -174,15 +270,17 @@ impl Db {
                 SchemaMismatch::Older { path, found }.into()
             }
         };
-        match schema_found(&conn)? {
+        match with_busy_retry(|| schema_found(&conn))? {
             SchemaFound::Version(SCHEMA_VERSION) => {}
             SchemaFound::Version(found) => return Err(refuse(found)),
             SchemaFound::Fresh => {
-                conn.execute_batch("PRAGMA journal_mode=WAL")?;
-                let tx = rusqlite::Transaction::new_unchecked(
-                    &conn,
-                    rusqlite::TransactionBehavior::Immediate,
-                )?;
+                ensure_wal(path, &conn)?;
+                let tx = with_busy_retry(|| {
+                    Ok(rusqlite::Transaction::new_unchecked(
+                        &conn,
+                        rusqlite::TransactionBehavior::Immediate,
+                    )?)
+                })?;
                 // Looked at again under the write lock: another process may have created it meanwhile.
                 match schema_found(&conn)? {
                     SchemaFound::Fresh => create_schema(&conn)?,
@@ -192,7 +290,7 @@ impl Db {
                 tx.commit()?;
             }
         }
-        conn.execute_batch("PRAGMA journal_mode=WAL")?;
+        ensure_wal(path, &conn)?;
         Ok(Db { conn })
     }
 

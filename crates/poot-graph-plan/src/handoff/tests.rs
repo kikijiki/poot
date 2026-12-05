@@ -623,7 +623,7 @@ impl NpuLowering for Rewriting {
 
     fn tile_contraction(
         &self,
-        _: [usize; 3],
+        _: [usize; 4],
         _: poot_kernelgen::AieMultiply,
         _: AieTargetId,
         _: &AieCaps,

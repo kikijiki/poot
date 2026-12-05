@@ -8,7 +8,7 @@
 //! `(1 + w)`, the value heads grouped by key head and `A_log`; llama.cpp's converter folds the one in,
 //! reorders every per-value-head tensor to tiled order (`_reorder_v_heads`) and stores `-exp(A_log)`.
 
-use poot_quant::weights::WeightKey;
+use poot_quant::weights::{WeightKey, WeightStore};
 use poot_weights::{GdnRole, WeightMapBuilder, WeightMapError, WeightRole, WeightView};
 
 use super::dims::{ConfigField, Fields};
@@ -56,7 +56,9 @@ pub(crate) struct GdnWeightConvention {
     pub(crate) decay_sign: DecaySign,
 }
 
-/// The input projections: one per quantity, or the two fused ones of HF `qwen3_next`.
+/// The input projections: one per quantity (with optional shared-input merges a GGUF converter
+/// writes when converting unquantized weights), or the two per-key-head fused ones of HF
+/// `qwen3_next`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GdnProjections {
     Fused {
@@ -66,8 +68,10 @@ pub(crate) enum GdnProjections {
     Split {
         qkv: &'static str,
         z: &'static str,
+        qkv_gate: Option<&'static str>,
         beta: &'static str,
         alpha: &'static str,
+        beta_alpha: Option<&'static str>,
     },
 }
 
@@ -94,17 +98,23 @@ impl GdnTable {
     pub(crate) const HF_SPLIT: Self = Self::hf(GdnProjections::Split {
         qkv: ".linear_attn.in_proj_qkv",
         z: ".linear_attn.in_proj_z",
+        qkv_gate: None,
         beta: ".linear_attn.in_proj_b",
         alpha: ".linear_attn.in_proj_a",
+        beta_alpha: None,
     });
 
-    /// llama.cpp's `qwen35`, `qwen35moe` and `qwen4exp`.
+    /// llama.cpp's `qwen35`, `qwen35moe` and `qwen4exp`. Unquantized sources merge `(attn_qkv,
+    /// attn_gate)` into `attn_qkv_gate` and `(ssm_beta, ssm_alpha)` into `ssm_beta_alpha` along the
+    /// output rows; pre-quantized FP8 sources keep them split.
     pub(crate) const GGUF: Self = Self {
         projections: GdnProjections::Split {
             qkv: ".attn_qkv",
             z: ".attn_gate",
+            qkv_gate: Some(".attn_qkv_gate"),
             beta: ".ssm_beta",
             alpha: ".ssm_alpha",
+            beta_alpha: Some(".ssm_beta_alpha"),
         },
         out: ".ssm_out",
         dt_bias: ".ssm_dt.bias",
@@ -161,51 +171,96 @@ impl GdnTable {
     }
 
     /// Maps layer `layer`'s GDN weights. `key` joins a layer suffix to the layer's tensor name;
-    /// `linear` is the stored key of a projection given its full stem. A tensor the store lacks is
-    /// [`WeightMapError::Missing`] naming its key.
+    /// `linear` is the stored key of a projection given its full stem. When `store` holds a merged
+    /// shared-input GGUF projection (`attn_qkv_gate` or `ssm_beta_alpha`), its two roles map to row
+    /// ranges of the merged owner sized from `params`; otherwise each role maps its split tensor. A
+    /// tensor the store lacks is [`WeightMapError::Missing`] naming its key.
     pub(crate) fn map_layer(
         &self,
         map: &mut WeightMapBuilder<'_>,
+        store: &WeightStore,
+        params: &GdnParams,
         layer: usize,
         key: &dyn Fn(&str) -> String,
         linear: &dyn Fn(&str) -> String,
     ) -> Result<(), WeightMapError> {
-        let mut put = |role: GdnRole, stored: String| {
+        let put = |map: &mut WeightMapBuilder<'_>, role: GdnRole, stored: String| {
             map.map(
                 WeightId::layer(layer, WeightRole::Gdn(role)),
                 WeightView::Stored(WeightKey::from(stored)),
             )
             .map(|_| ())
         };
+        let put_pair = |map: &mut WeightMapBuilder<'_>,
+                        first: (GdnRole, &str, usize),
+                        second: (GdnRole, &str, usize),
+                        merged: Option<&str>|
+         -> Result<(), WeightMapError> {
+            if let Some(merged_stem) = merged {
+                let merged_key = linear(&key(merged_stem));
+                if store.contains(&merged_key) {
+                    let key = WeightKey::from(merged_key);
+                    map.map(
+                        WeightId::layer(layer, WeightRole::Gdn(first.0)),
+                        WeightView::RowRange {
+                            key: key.clone(),
+                            rows: 0..first.2,
+                        },
+                    )?;
+                    map.map(
+                        WeightId::layer(layer, WeightRole::Gdn(second.0)),
+                        WeightView::RowRange {
+                            key,
+                            rows: first.2..first.2 + second.2,
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+            for (role, stem) in [(first.0, first.1), (second.0, second.1)] {
+                map.map(
+                    WeightId::layer(layer, WeightRole::Gdn(role)),
+                    WeightView::Stored(WeightKey::from(linear(&key(stem)))),
+                )?;
+            }
+            Ok(())
+        };
         match self.projections {
             GdnProjections::Fused { qkvz, ba } => {
-                put(GdnRole::Qkvz, linear(&key(qkvz)))?;
-                put(GdnRole::Ba, linear(&key(ba)))?;
+                put(map, GdnRole::Qkvz, linear(&key(qkvz)))?;
+                put(map, GdnRole::Ba, linear(&key(ba)))?;
             }
             GdnProjections::Split {
                 qkv,
                 z,
+                qkv_gate,
                 beta,
                 alpha,
+                beta_alpha,
             } => {
-                for (role, stem) in [
-                    (GdnRole::Qkv, qkv),
-                    (GdnRole::Z, z),
-                    (GdnRole::Beta, beta),
-                    (GdnRole::Alpha, alpha),
-                ] {
-                    put(role, linear(&key(stem)))?;
-                }
+                put_pair(
+                    map,
+                    (GdnRole::Qkv, qkv, params.conv_channels()),
+                    (GdnRole::Z, z, params.value_dim()),
+                    qkv_gate,
+                )?;
+                let hv = params.value_heads();
+                put_pair(
+                    map,
+                    (GdnRole::Beta, beta, hv),
+                    (GdnRole::Alpha, alpha, hv),
+                    beta_alpha,
+                )?;
             }
         }
-        put(GdnRole::Out, linear(&key(self.out)))?;
+        put(map, GdnRole::Out, linear(&key(self.out)))?;
         for (role, suffix) in [
             (GdnRole::DtBias, self.dt_bias),
             (GdnRole::Conv, self.conv),
             (GdnRole::A, self.a),
             (GdnRole::GateNorm, self.norm),
         ] {
-            put(role, key(suffix))?;
+            put(map, role, key(suffix))?;
         }
         Ok(())
     }
@@ -486,16 +541,28 @@ mod tests {
         prefix: &str,
         keys: &BTreeSet<String>,
     ) -> Result<BTreeSet<String>, WeightMapError> {
+        let params = table
+            .params(1, 2, 2, 4, NormParams::new(1e-6).unwrap())
+            .unwrap();
         let mut store = WeightStore::builder();
         for key in keys {
+            let rows = if key.ends_with("attn_qkv_gate.weight") {
+                params.conv_channels() + params.value_dim()
+            } else if key.ends_with("ssm_beta_alpha.weight") {
+                2 * params.value_heads()
+            } else {
+                2
+            };
             store
-                .insert(key.as_str(), f32_entry(vec![2, 2], &[0.0; 4]))
+                .insert(key.as_str(), f32_entry(vec![rows, 2], &vec![0.0; rows * 2]))
                 .unwrap();
         }
         let store = store.build();
         let mut map = WeightMap::builder(&store);
         table.map_layer(
             &mut map,
+            &store,
+            &params,
             0,
             &|suffix| format!("{prefix}0{suffix}"),
             &|stem| format!("{stem}.weight"),
@@ -541,7 +608,8 @@ mod tests {
             "ssm_beta.weight",
             "ssm_alpha.weight",
         ];
-        let cases: [(&str, &GdnTable, &str, BTreeSet<String>); 4] = [
+        let gguf_merged = ["attn_qkv_gate.weight", "ssm_beta_alpha.weight"];
+        let cases: [(&str, &GdnTable, &str, BTreeSet<String>); 5] = [
             (
                 "qwen3next HF",
                 &GdnTable::HF_FUSED,
@@ -568,25 +636,36 @@ mod tests {
                 layer_keys("model.layers.", &hf_split, &hf_rest),
             ),
             (
-                "qwen35, qwen3next and qwen4exp GGUF",
+                "qwen35, qwen3next and qwen4exp split GGUF",
                 &GdnTable::GGUF,
                 "blk.",
                 layer_keys("blk.", &gguf_projections, &gguf_rest),
             ),
+            (
+                "qwen4exp merged GGUF",
+                &GdnTable::GGUF,
+                "blk.",
+                layer_keys("blk.", &gguf_merged, &gguf_rest),
+            ),
         ];
         for (name, table, prefix, keys) in cases {
             assert_eq!(mapped(table, prefix, &keys).unwrap(), keys, "{name}");
-            let dropped = keys
-                .iter()
-                .find(|key| key.contains("ssm_beta") || key.contains("in_proj_b."));
-            let Some(dropped) = dropped.or_else(|| keys.iter().next()) else {
-                unreachable!()
+            let (dropped, expected_missing) = if keys.contains("blk.0.ssm_beta_alpha.weight") {
+                ("blk.0.ssm_beta_alpha.weight", "blk.0.ssm_beta.weight")
+            } else {
+                let d = keys
+                    .iter()
+                    .find(|key| key.contains("ssm_beta") || key.contains("in_proj_b."))
+                    .or_else(|| keys.iter().next())
+                    .unwrap()
+                    .as_str();
+                (d, d)
             };
             let mut short = keys.clone();
             short.remove(dropped);
             let err = mapped(table, prefix, &short).unwrap_err();
             assert!(
-                matches!(&err, WeightMapError::Missing { key, .. } if key.as_str() == dropped),
+                matches!(&err, WeightMapError::Missing { key, .. } if key.as_str() == expected_missing),
                 "{name}: {err}"
             );
         }

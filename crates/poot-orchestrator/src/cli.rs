@@ -67,9 +67,20 @@ pub(crate) enum CliError {
          or --max-burn-usd-per-hour"
     )]
     NoBurnLimit,
+    #[error("--reason must not be empty")]
+    EmptyHaltReason,
 }
 
-/// What the account may spend per hour beyond the most expensive pod the plan allows: storage and rounding.
+/// Parse `--reason` on `halt`: non-empty after trimming whitespace.
+pub(crate) fn parse_halt_reason(raw: &str) -> Result<String, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::EmptyHaltReason);
+    }
+    Ok(trimmed.to_string())
+}
+
+/// What a plan may burn per hour beyond the most expensive pod it allows: storage and rounding.
 pub(crate) const BURN_MARGIN_USD_PER_HOUR: f64 = 0.5;
 
 /// Parse `--max-cmd`: a whole number of seconds, minutes or hours, above zero and at most
@@ -189,25 +200,29 @@ pub(crate) struct SpendArgs {
     /// still counts against any later create or extension). It never renews: the next run needs its own budget.
     #[arg(long, value_name = "USD", value_parser = parse_usd)]
     pub(crate) budget_usd: f64,
-    /// latch a halt (no more creates) when the account's spend rate, which includes storage and pods made
-    /// elsewhere, rises above this many USD per hour. Without it the limit is `--max-price-per-hour` plus 0.5:
-    /// a plan has one pod at a time, so the dearest pod it may rent is the most it should burn. One of the two
-    /// is required.
+    /// the most this plan itself may burn per hour (USD per hour), including storage and untracked spend outside
+    /// this state database; without it the limit is `--max-price-per-hour` plus 0.5 (one of the two is required).
+    /// Recorded in `plan_limits`: a create or claim that pushes this plan's own live rate past it is refused, and
+    /// each tick or create latches a `burn` halt when `spendRate.current` exceeds
+    /// `max_burn(self) + sum_{P != self} min(db_live_rate(P), max_burn(P))` (unrecorded holders get zero credit, so
+    /// concurrent plans within their own limits do not trip each other while outside-spend slack never sums).
     #[arg(long, value_name = "USD_PER_HOUR", value_parser = parse_usd)]
     pub(crate) max_burn_usd_per_hour: Option<f64>,
 }
 
 impl SpendArgs {
-    /// The most the account may burn per hour before the guard latches a halt: the explicit flag, else the plan's
-    /// price cap (one live pod at a time) plus [`BURN_MARGIN_USD_PER_HOUR`]. A plan with neither has no
-    /// per-pod bound to derive it from and is refused.
+    /// The most this plan may burn per hour (including untracked outside spend) before the guard refuses a create
+    /// or latches a `burn` halt: the explicit flag, else the plan's price cap (one live pod at a time) plus
+    /// [`BURN_MARGIN_USD_PER_HOUR`]. Concurrent plans recorded in `plan_limits` add at most
+    /// `min(db_live_rate(P), max_burn(P))` to the account-wide ceiling. A plan with neither flag has no per-pod
+    /// bound to derive it from and is refused.
     pub(crate) fn max_burn(self, max_price_per_hour: Option<f64>) -> Result<f64, CliError> {
         self.max_burn_usd_per_hour
             .or(max_price_per_hour.map(|price| price + BURN_MARGIN_USD_PER_HOUR))
             .ok_or(CliError::NoBurnLimit)
     }
 
-    /// The guard's policy for pods that may live `max_pod_age`.
+    /// The guard's policy for pods that may live `max_pod_age` (capped at [`crate::runpod::MAX_POD_AGE`], 12 h).
     pub(crate) fn policy(
         self,
         max_price_per_hour: Option<f64>,
@@ -216,7 +231,7 @@ impl SpendArgs {
         Ok(crate::runpod::SpendPolicy {
             budget_usd: self.budget_usd,
             max_burn_usd_per_hour: self.max_burn(max_price_per_hour)?,
-            max_pod_age,
+            max_pod_age: max_pod_age.min(crate::runpod::MAX_POD_AGE),
         })
     }
 }
@@ -255,18 +270,33 @@ enum UsdError {
 pub(crate) struct HaltArgs {
     /// stop every create, and every claim that would move a pod's limit later (an adoption or reuse of a pod, or the
     /// resume of a dead run, that needs it longer than it may live); pods that are running finish their work and
-    /// tear down as usual.
-    #[arg(long)]
+    /// tear down as usual. Requires `--reason`.
+    #[arg(long, requires = "reason")]
     pub(crate) drain: bool,
-    /// stop every create and delete every pod this state database owns, now (gathering is not waited for).
-    #[arg(long)]
+    /// stop every create and delete every pod this state database owns, now (gathering is not waited for). Requires
+    /// `--reason`.
+    #[arg(long, requires = "reason")]
     pub(crate) now: bool,
-    /// lift the latch. Only a human does this, once the cause is understood.
-    #[arg(long)]
-    pub(crate) clear: bool,
-    /// print every halt ever latched: when, why, and when it was cleared.
+    /// lift one latched halt by its id (see `halt --list`). Only a human does this, once the cause is understood;
+    /// requires `--reason`, and clearing a `payment` halt requires a live balance read showing the reserve restored.
+    #[arg(
+        long,
+        value_name = "ID",
+        value_parser = clap::value_parser!(i64).range(1..),
+        requires = "reason"
+    )]
+    pub(crate) clear: Option<i64>,
+    /// print every halt ever latched: id, kind, when and why it was set, and when and why it was cleared.
     #[arg(long)]
     pub(crate) list: bool,
+    /// why the halt is being latched or cleared (recorded in `halts`).
+    #[arg(
+        long,
+        value_name = "TEXT",
+        conflicts_with = "list",
+        value_parser = parse_halt_reason
+    )]
+    pub(crate) reason: Option<String>,
 }
 
 #[derive(Args)]
@@ -577,14 +607,55 @@ mod tests {
         assert!(spend(None).policy(None, Duration::from_secs(60)).is_err());
     }
 
-    /// `halt` needs exactly one mode.
+    /// `halt` needs one mode, `--reason` on `--drain`, `--now`, and `--clear <id>`, and forbids `--reason` on
+    /// `--list`.
     #[test]
     fn halt_takes_one_mode() {
         assert!(Cli::try_parse_from(["poot-orchestrator", "halt"]).is_err());
-        assert!(Cli::try_parse_from(["poot-orchestrator", "halt", "--drain", "--now"]).is_err());
-        for mode in ["--drain", "--now", "--clear", "--list"] {
-            assert!(Cli::try_parse_from(["poot-orchestrator", "halt", mode]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "poot-orchestrator",
+                "halt",
+                "--drain",
+                "--now",
+                "--reason",
+                "x"
+            ])
+            .is_err()
+        );
+        for missing_reason in [
+            &["poot-orchestrator", "halt", "--drain"][..],
+            &["poot-orchestrator", "halt", "--now"],
+            &["poot-orchestrator", "halt", "--clear", "1"],
+            &["poot-orchestrator", "halt", "--clear", "--reason", "x"],
+            &["poot-orchestrator", "halt", "--clear", "0", "--reason", "x"],
+            &["poot-orchestrator", "halt", "--drain", "--reason", "   "],
+            &["poot-orchestrator", "halt", "--list", "--reason", "x"],
+        ] {
+            assert!(
+                Cli::try_parse_from(missing_reason).is_err(),
+                "{missing_reason:?} must be rejected"
+            );
         }
+        assert!(Cli::try_parse_from(["poot-orchestrator", "halt", "--list"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["poot-orchestrator", "halt", "--drain", "--reason", "pause"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["poot-orchestrator", "halt", "--now", "--reason", "stop"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "poot-orchestrator",
+                "halt",
+                "--clear",
+                "3",
+                "--reason",
+                "topped up"
+            ])
+            .is_ok()
+        );
     }
 
     /// Valid ids pass; invalid ids surface the typed `CliError::DataCenter`.

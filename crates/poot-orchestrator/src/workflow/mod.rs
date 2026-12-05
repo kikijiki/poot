@@ -33,9 +33,10 @@ use crate::image_resolve::{
 use crate::logging::{list_logs, log, logs_dir, read_log_tail, run_streaming, set_log_sink};
 use crate::manifest::{Model, parse_manifest_models, select_models};
 use crate::runpod::{
-    CatalogPrice, CloudType, CreateError, CreateHold, CreateSpec, GpuCatalog, Pod, PodNotFound,
-    PodSsh, PodStatus, RunPod, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL,
-    Ticker, gpu_class, resolve_intents,
+    CandidateDenied, CatalogPrice, CloudType, CreateError, CreateHold, CreateSpec, GpuCatalog,
+    MAX_POD_AGE, Pod, PodNotFound, PodSsh, PodStatus, RunPod, SpendGuard, SpendLimits, SpendPolicy,
+    SpendRefusal, TICK_INTERVAL, Ticker, gpu_class, is_rate_limited, is_unauthorized,
+    resolve_intents,
 };
 use crate::ssh::{self, Remote, SSH_UNREACHABLE};
 

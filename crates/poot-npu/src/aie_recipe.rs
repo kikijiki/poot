@@ -136,6 +136,17 @@ pub struct AieFifo {
     pub element: AieElement,
 }
 
+/// One tile-local mutable scratch buffer (an `aie.buffer` in L1 SRAM, not an object FIFO): uses zero DMA
+/// channels and persists across the steps of a multi-step tile program (for example, a 1-word step cursor
+/// for `GatherCut::Axis`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AieScratch {
+    /// Elements of the scratch buffer (must be positive and a whole multiple of `element.transfer_elements()`).
+    pub elements: u64,
+    /// Element kind of the scratch buffer.
+    pub element: AieElement,
+}
+
 /// One tile of a link recipe: the core placed on it runs its program once per invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AieTile {
@@ -145,6 +156,8 @@ pub struct AieTile {
     /// body `steps - 1` times. A port whose FIFO moves `steps` buffers takes the next one each step; a port
     /// whose FIFO moves one holds it for every step. One for a body that runs once over whole tensors.
     pub steps: u32,
+    /// Tile-local mutable scratch buffers appended after `ports` in the core body's parameter list.
+    pub scratch: Vec<AieScratch>,
 }
 
 /// The typed link recipe IRON links a region with: which body runs on each compute tile, the FIFO each of
@@ -341,6 +354,21 @@ impl AieLinkRecipe {
             return Err(stray.into());
         }
         for (tile, placed) in tiles.iter().enumerate() {
+            for scratch in &placed.scratch {
+                if scratch.elements == 0 {
+                    return Err(RecipeFault::Empty { fifo: tile }.into());
+                }
+                if !scratch
+                    .elements
+                    .is_multiple_of(scratch.element.transfer_elements())
+                {
+                    return Err(RecipeFault::Granularity {
+                        fifo: tile,
+                        element: scratch.element,
+                    }
+                    .into());
+                }
+            }
             let mut streams = 0;
             for (port, &fifo) in placed.ports.iter().enumerate() {
                 let fifo = &fifos[fifo];
@@ -459,15 +487,20 @@ impl AieLinkRecipe {
         canonical_field(&mut out, "target", &self.target.canonical());
         canonical_field(&mut out, "invocations", &self.invocations.to_string());
         for (index, tile) in self.tiles.iter().enumerate() {
-            canonical_field(
-                &mut out,
-                "tile",
-                &format!(
-                    "index={index};ports={};steps={}",
-                    join(tile.ports.iter()),
-                    tile.steps
-                ),
+            let mut record = format!(
+                "index={index};ports={};steps={}",
+                join(tile.ports.iter()),
+                tile.steps
             );
+            if !tile.scratch.is_empty() {
+                let scratch = join(
+                    tile.scratch
+                        .iter()
+                        .map(|s| format!("{}:{:?}", s.elements, s.element)),
+                );
+                record.push_str(&format!(";scratch={scratch}"));
+            }
+            canonical_field(&mut out, "tile", &record);
         }
         for (index, fifo) in self.fifos.iter().enumerate() {
             canonical_field(
@@ -501,12 +534,20 @@ pub(crate) fn busiest_tile_bytes(
 ) -> Result<u64, AieAbiMismatch> {
     let mut busiest = 0u64;
     for tile in tiles {
-        let reserved = tile.ports.iter().try_fold(0u64, |total, &fifo| {
+        let fifo_bytes = tile.ports.iter().try_fold(0u64, |total, &fifo| {
             let fifo = &fifos[fifo];
             let one = fifo
                 .elements
                 .checked_mul(fifo.element.byte_width() as u64)?;
             total.checked_add(one.checked_mul(u64::from(fifo.depth))?)
+        });
+        let reserved = fifo_bytes.and_then(|total| {
+            tile.scratch.iter().try_fold(total, |acc, scratch| {
+                let bytes = scratch
+                    .elements
+                    .checked_mul(scratch.element.byte_width() as u64)?;
+                acc.checked_add(bytes)
+            })
         });
         busiest = busiest.max(reserved.ok_or(AieAbiMismatch::TileLocalOverflow)?);
     }
@@ -607,12 +648,14 @@ impl AieLinkRecipe {
         if has_trap {
             return Err(AieAbiMismatch::Trap { tile });
         }
-        let ports = &self.tiles[tile].ports;
-        if args.len() != ports.len() {
+        let placed = &self.tiles[tile];
+        let ports = &placed.ports;
+        let expected_args = ports.len() + placed.scratch.len();
+        if args.len() != expected_args {
             return Err(AieAbiMismatch::Count {
                 tile,
                 body: args.len(),
-                recipe: ports.len(),
+                recipe: expected_args,
             });
         }
         for (port, (&(element, access), &fifo)) in args.iter().zip(ports).enumerate() {
@@ -632,6 +675,27 @@ impl AieLinkRecipe {
                     port,
                     body_writes: access == ArgAccess::Write,
                     fifo_writes: writes,
+                });
+            }
+        }
+        for (offset, (&(element, access), scratch)) in
+            args[ports.len()..].iter().zip(&placed.scratch).enumerate()
+        {
+            let port = ports.len() + offset;
+            if element != scratch.element.kind() {
+                return Err(AieAbiMismatch::Element {
+                    tile,
+                    port,
+                    body: element,
+                    fifo: scratch.element.kind(),
+                });
+            }
+            if access != ArgAccess::Write {
+                return Err(AieAbiMismatch::Access {
+                    tile,
+                    port,
+                    body_writes: false,
+                    fifo_writes: true,
                 });
             }
         }

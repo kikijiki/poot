@@ -35,7 +35,7 @@ impl NpuLowering for Lowering {
 
     fn tile_contraction(
         &self,
-        extents: [usize; 3],
+        extents: [usize; 4],
         multiply: AieMultiply,
         target: AieTargetId,
         caps: &AieCaps,

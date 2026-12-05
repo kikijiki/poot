@@ -16,7 +16,7 @@ const shots = [
   ["default", "", null, ["dark", "light", "narrow", "medium"]],
   ["another-model", "?model=qwen3-4b", null, ["dark", "narrow"]],
   ["rtx-pro-6000", "?hw=nvidia-rtx-pro-6000-blackwell", null, ["dark", "narrow"]],
-  ["compare", "?compare=1&hw=amd-radeon-8060s-graphics&model=qwen3-4b&hw2=nvidia-rtx-pro-6000-blackwell&model2=qwen3.8-flash-next-q2", null, ["dark", "narrow"]],
+  ["compare", "?compare=1&hw=amd-radeon-8060s-graphics&model=qwen3-4b&hw2=nvidia-rtx-pro-6000-blackwell&model2=qwen3-4b-q4km", null, ["dark", "narrow"]],
 ];
 const variants = { dark: [1440, "dark"], light: [1440, "light"], medium: [1100, "dark"], narrow: [500, "dark"] };
 

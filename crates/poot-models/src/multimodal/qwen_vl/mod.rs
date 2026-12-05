@@ -22,7 +22,7 @@ use crate::registry::{FamilyEntry, ModelParts, RawConfig};
 mod front;
 mod media;
 mod processor;
-mod tower;
+pub(crate) mod tower;
 
 /// The vision tower's name in the container.
 pub(crate) const VISION: TowerId = TowerId::new("vision");

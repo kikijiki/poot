@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use super::{
     Clock, Context, Db, ExecReapReport, ExpiredWarm, HaltKind, INTENT_POLL, LISTING_GRACE_SECS,
     Pod, PodApi, ReapProtection, Result, anyhow, bail, created_within_listing_grace,
-    delete_pod_confirmed, iso_from_secs, log, now_secs, reap_targets, resolve_intents,
+    delete_pod_confirmed, is_unauthorized, iso_from_secs, log, now_secs, reap_targets,
+    resolve_intents,
 };
 
 /// What one [`reconcile`] changed.
@@ -18,30 +19,59 @@ pub(crate) struct ReconcileReport {
 }
 
 /// The periodic pass (`poot-orchestrator reconcile`, which a timer runs with no session): delete the kept-warm
-/// pods whose window has ended, then record the pods RunPod no longer lists. The delete goes by id and needs no
-/// list, and neither half is skipped because the other failed.
+/// pods whose window has ended, record the pods RunPod no longer lists (resolving due create intents), and delete
+/// any ledger pod marked `reaping` (such as a pod whose create resolved after its run ended or died without
+/// arming a pod-side TTL, or after its intent closed `absent`). Neither half is skipped because another failed.
 pub(crate) fn reconcile<P: PodApi + ?Sized>(db: &Db, rp: &P) -> Result<ReconcileReport> {
     let deleted = delete_expired_warm_pods(db, now_secs(), |id| delete_pod_confirmed(rp, id));
     let gone = record_gone_pods(db, rp);
-    match (deleted, gone) {
-        (Ok(warm_pods_deleted), Ok(pods_gone)) => Ok(ReconcileReport {
-            warm_pods_deleted,
-            pods_gone,
-        }),
-        (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
-        (Err(delete), Err(list)) => Err(delete.context(format!("and {list:#}"))),
+    let reaping = delete_reaping_ledger_pods(db, now_secs(), |id| delete_pod_confirmed(rp, id));
+    let mut errors = Vec::new();
+    let warm_pods_deleted = match deleted {
+        Ok(ids) => ids,
+        Err(e) => {
+            errors.push(e);
+            Vec::new()
+        }
+    };
+    let pods_gone = match gone {
+        Ok(ids) => ids,
+        Err(e) => {
+            errors.push(e);
+            Vec::new()
+        }
+    };
+    if let Err(e) = reaping {
+        errors.push(e);
     }
+    let mut iter = errors.into_iter();
+    if let Some(mut first) = iter.next() {
+        for next in iter {
+            first = first.context(format!("and {next:#}"));
+        }
+        return Err(first);
+    }
+    Ok(ReconcileReport {
+        warm_pods_deleted,
+        pods_gone,
+    })
 }
 
 /// [`reconcile`] as the CLI runs it. Without a RunPod client nothing can be deleted, which for a kept-warm pod
-/// past its window is a failed delete like any other.
+/// past its window or a ledger pod marked `reaping` is a failed delete like any other.
 pub(crate) fn cmd_reconcile<P: PodApi>(db: &Db, rp: Result<P>) -> Result<()> {
     let rp = match rp {
         Ok(rp) => rp,
         Err(no_api) => {
-            delete_expired_warm_pods(db, now_secs(), |id| {
+            let now = now_secs();
+            let warm_err = delete_expired_warm_pods(db, now, |id| {
                 Err(anyhow!("no delete of pod {id} could be sent: {no_api:#}"))
-            })?;
+            });
+            let reaping_err = delete_reaping_ledger_pods(db, now, |id| {
+                Err(anyhow!("no delete of pod {id} could be sent: {no_api:#}"))
+            });
+            warm_err?;
+            reaping_err?;
             return Err(no_api.context("reconcile cannot reach RunPod, so it deleted nothing"));
         }
     };
@@ -52,6 +82,61 @@ pub(crate) fn cmd_reconcile<P: PodApi>(db: &Db, rp: Result<P>) -> Result<()> {
         report.pods_gone.len()
     ));
     Ok(())
+}
+
+/// Delete every ledger-backed pod marked `reaping` whose `DELETE` has not yet been confirmed (for example, an
+/// unresolved create adopted after its run ended or died without arming a pod-side TTL, or a pod that appeared
+/// after its intent closed `absent`). A failed delete latches a `teardown` halt when the ledger still counts the
+/// pod as live, and leaves the `reaping` status so the next pass retries by id.
+pub(crate) fn delete_reaping_ledger_pods(
+    db: &Db,
+    now: i64,
+    delete: impl Fn(&str) -> Result<()>,
+) -> Result<Vec<String>> {
+    let mut deleted = Vec::new();
+    let mut failed = Vec::new();
+    for pod_id in db.reaping_ledger_pods()? {
+        log(format!(
+            "deleting pod {pod_id}: marked reaping in the ledger with no confirmed delete"
+        ));
+        match delete(&pod_id) {
+            Ok(()) => {
+                db.pod_confirmed_deleted(&pod_id, now)?;
+                deleted.push(pod_id);
+            }
+            Err(e) => {
+                let detail = format!("marked reaping, it may still be billing: {e:#}");
+                let gone = db.spend_atomically(|| {
+                    let gone = db.spend_pod_is_gone(&pod_id)?;
+                    if !gone {
+                        db.latch_teardown_halt(&pod_id, &detail, now)?;
+                    }
+                    Ok(gone)
+                })?;
+                if gone {
+                    log(format!(
+                        "pod {pod_id} is already recorded gone, so its failed delete halts nothing; the next pass \
+                         tries again: {e:#}"
+                    ));
+                    continue;
+                }
+                log(format!(
+                    "SPEND HALT ({}): pod {pod_id} could not be deleted: {detail}. Creates stay refused until the \
+                     owner runs `poot-orchestrator halt --clear <id> --reason <text>`; running pods are left alone",
+                    HaltKind::Teardown
+                ));
+                failed.push(format!("pod {pod_id}: {detail}"));
+            }
+        }
+    }
+    if !failed.is_empty() {
+        bail!(
+            "{} reaping ledger pod(s) were not deleted, and the spend halt is latched: {}",
+            failed.len(),
+            failed.join("; ")
+        );
+    }
+    Ok(deleted)
 }
 
 /// Delete every pod whose keep-warm window has ended by `now`, through `delete`. The one place an expired warm pod
@@ -116,7 +201,7 @@ pub(crate) fn delete_expired_warm_pods(
                 }
                 log(format!(
                     "SPEND HALT ({}): pod {pod_id} could not be deleted: {detail}. Creates stay refused until the \
-                     owner runs `poot-orchestrator halt --clear`; running pods are left alone",
+                     owner runs `poot-orchestrator halt --clear <id> --reason <text>`; running pods are left alone",
                     HaltKind::Teardown
                 ));
                 failed.push(format!("pod {pod_id}: {detail}"));
@@ -141,6 +226,15 @@ pub(crate) fn record_gone_pods<P: PodApi + ?Sized>(db: &Db, rp: &P) -> Result<Ve
     let now = now_secs();
     let pods = rp
         .list_pods()
+        .inspect_err(|e| {
+            if is_unauthorized(e) {
+                let _ = db.latch_halt(
+                    HaltKind::Key,
+                    &format!("Runpod answered 401 on list_pods: {e:#}"),
+                    now,
+                );
+            }
+        })
         .context("reconcile could not list RunPod pods, so it recorded no pod gone")?;
     reconcile_listed(db, &pods, now)
 }
@@ -195,7 +289,20 @@ pub(crate) fn reap<P: PodApi + ?Sized>(db: &Db, rp: &P, force: bool) -> Result<u
     // exec may be provisioning in the same DB. `--all` overrides. Split into a helper so the DB half is
     // testable without a RunPod client.
     finalize_stale_claims(db, force)?;
-    let pass = delete_listed(db, rp, &list_for_reap(rp)?, force)?;
+    let pass = delete_listed(
+        db,
+        rp,
+        &list_for_reap(rp).inspect_err(|e| {
+            if is_unauthorized(e) {
+                let _ = db.latch_halt(
+                    HaltKind::Key,
+                    &format!("Runpod answered 401 on list_pods: {e:#}"),
+                    now_secs(),
+                );
+            }
+        })?,
+        force,
+    )?;
     let expired = expired?;
     if !pass.failed.is_empty() {
         bail!(
@@ -296,16 +403,18 @@ fn delete_listed<P: PodApi + ?Sized>(
 }
 
 /// `halt --now`: delete every pod of this database, listed or still to appear. Before the first list, and
-/// again before each later one, it sends a DELETE by id for every pod it has seen live in the ledger, and it
-/// keeps an id until a DELETE of it succeeds (a 404 counts): neither a list that omits the pod nor the ledger
-/// then recording it gone confirms anything. A create with no known outcome may have rented a pod nobody has
-/// seen. So it goes on until no id is left unconfirmed, a pass over a fresh list deletes all it targets, the
-/// ledger has no live pod and no intent is open. Only a first list that fails returns early, after those first
+/// again before each later one, it sends a DELETE by id for every pod in the ledger with no confirmed DELETE
+/// (`ledger.delete_confirmed = 0`), even if an earlier `status`, `reconcile`, or interrupted `halt --now`
+/// already recorded an omitted pod as gone (`deleted_at IS NOT NULL`): a list omission never stands in for a
+/// confirmed DELETE (a 404 counts). A create with no known outcome may have rented a pod nobody has seen. So
+/// it goes on until every ledger pod has a confirmed DELETE, a pass over a fresh list deletes all it targets,
+/// the ledger has no live pod and no intent is open. Deleted pod ids are deduplicated across by-id and list
+/// passes so one pod is never counted twice. Only a first list that fails returns early, after those first
 /// deletes, naming any pod not confirmed. Every later failure, a refused delete included, is logged and tried
 /// again.
 pub(crate) fn halt_now<P: PodApi + ?Sized>(db: &Db, rp: &P, clock: &dyn Clock) -> Result<usize> {
     let mut unconfirmed = BTreeSet::new();
-    let mut deleted = 0;
+    let mut deleted = BTreeSet::new();
     delete_known(db, rp, &mut unconfirmed, &mut deleted);
     let first = list_for_reap(rp).map_err(|e| {
         if unconfirmed.is_empty() {
@@ -321,7 +430,7 @@ pub(crate) fn halt_now<P: PodApi + ?Sized>(db: &Db, rp: &P, clock: &dyn Clock) -
     let mut listing = Some(first);
     loop {
         match halt_pass(db, rp, listing.as_ref(), &mut unconfirmed, &mut deleted) {
-            Ok(true) => return Ok(deleted),
+            Ok(true) => return Ok(deleted.len()),
             Ok(false) => {}
             Err(e) => log(format!("  {e:#}")),
         }
@@ -337,31 +446,33 @@ pub(crate) fn halt_now<P: PodApi + ?Sized>(db: &Db, rp: &P, clock: &dyn Clock) -
     }
 }
 
-/// Add every pod the ledger has live to `unconfirmed`. A read that fails keeps what was seen before.
-fn remember_live(db: &Db, unconfirmed: &mut BTreeSet<String>) {
-    match db.spend_live_pods() {
-        Ok(live) => unconfirmed.extend(live.into_iter().map(|pod| pod.pod_id)),
-        Err(e) => log(format!("  the ledger could not be read: {e:#}")),
-    }
+/// Add every ledger pod with `delete_confirmed = 0` to `unconfirmed`. Returns the read error so [`halt_pass`]
+/// never reconciles or declares completion when the ledger could not be read.
+fn remember_unconfirmed(db: &Db, unconfirmed: &mut BTreeSet<String>) -> Result<()> {
+    unconfirmed.extend(db.spend_unconfirmed_pods()?);
+    Ok(())
 }
 
-/// DELETE by id every pod the ledger has live and every one seen live before that no DELETE has confirmed. It
-/// needs no list and nothing of the database but the ledger, and an id comes only from there: the pods this
-/// database's creates rented.
+/// DELETE by id every pod the ledger created that has not had a confirmed DELETE (`delete_confirmed = 0`), plus
+/// any pod seen earlier whose confirmation write has not committed yet. It needs no list and nothing of the
+/// database but the ledger, and an id comes only from there: the pods this database's creates rented.
 fn delete_known<P: PodApi + ?Sized>(
     db: &Db,
     rp: &P,
     unconfirmed: &mut BTreeSet<String>,
-    deleted: &mut usize,
+    deleted: &mut BTreeSet<String>,
 ) {
-    remember_live(db, unconfirmed);
+    if let Err(e) = remember_unconfirmed(db, unconfirmed) {
+        log(format!("  the ledger could not be read: {e:#}"));
+    }
     unconfirmed.retain(|id| match delete_pod_confirmed(rp, id) {
         Ok(()) => {
-            *deleted += 1;
+            deleted.insert(id.clone());
             if let Err(e) = db.pod_confirmed_deleted(id, now_secs()) {
                 log(format!(
                     "  pod {id} is deleted but not recorded so yet: {e:#}"
                 ));
+                return true;
             }
             false
         }
@@ -373,22 +484,22 @@ fn delete_known<P: PodApi + ?Sized>(
 }
 
 /// One pass of [`halt_now`] over `listing`: delete what it shows, and say whether nothing is left. Without a
-/// list there is no saying so.
+/// list or a readable ledger there is no saying so.
 fn halt_pass<P: PodApi + ?Sized>(
     db: &Db,
     rp: &P,
     listing: Option<&Listing>,
     unconfirmed: &mut BTreeSet<String>,
-    deleted: &mut usize,
+    deleted: &mut BTreeSet<String>,
 ) -> Result<bool> {
-    // Remembered before the list is reconciled, which may record a live pod it omits as gone.
-    remember_live(db, unconfirmed);
+    // Propagate any ledger read failure here so nothing is reconciled over an unreadable ledger.
+    remember_unconfirmed(db, unconfirmed)?;
     finalize_stale_claims(db, true)?;
     let listed_clean = match listing {
         Some(listing) => {
             let pass = delete_listed(db, rp, listing, true)?;
-            *deleted += pass.confirmed.len();
             for id in &pass.confirmed {
+                deleted.insert(id.clone());
                 unconfirmed.remove(id);
             }
             pass.failed.is_empty()
@@ -396,18 +507,19 @@ fn halt_pass<P: PodApi + ?Sized>(
         None => false,
     };
     // A pod this pass adopted and could not delete is remembered too.
-    remember_live(db, unconfirmed);
+    remember_unconfirmed(db, unconfirmed)?;
     // The intents first: one that closes between the two reads has put its pod in the ledger.
     let open = db.open_intents()?.len();
     let live = db.spend_live_pods()?.len();
-    if open > 0 || live > 0 || !unconfirmed.is_empty() {
+    let unconfirmed_in_db = db.spend_unconfirmed_pods()?.len();
+    let remaining_unconfirmed = unconfirmed.len().max(unconfirmed_in_db);
+    if open > 0 || live > 0 || remaining_unconfirmed > 0 {
         log(format!(
-            "{} ledger pod(s) with no confirmed delete, {live} live in the ledger, {open} create(s) with no known \
-             outcome",
-            unconfirmed.len()
+            "{remaining_unconfirmed} ledger pod(s) with no confirmed delete, {live} live in the ledger, {open} \
+             create(s) with no known outcome"
         ));
     }
-    Ok(listed_clean && open == 0 && live == 0 && unconfirmed.is_empty())
+    Ok(listed_clean && open == 0 && live == 0 && unconfirmed_in_db == 0 && unconfirmed.is_empty())
 }
 
 /// Finalize dead-owner claims before the cloud snapshot: killed `exec` runs via `abort_stale_execs`.

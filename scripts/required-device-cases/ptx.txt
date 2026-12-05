@@ -144,6 +144,7 @@ poot-llm	driver::step::mtp_tests::mtp_all_accepted_equals_off_ptx
 poot-llm	driver::step::mtp_tests::mtp_greedy_equals_off_ptx
 poot-llm	driver::step::mtp_tests::mtp_prefill_catch_up_is_not_a_decode_pass_ptx
 poot-llm	driver::step::mtp_tests::mtp_proposals_equal_the_oracle_chain_ptx
+poot-llm	driver::step::mtp_tests::mtp_qwen4exp_recurrent_draft_equals_off_and_oracle_ptx
 poot-llm	driver::step::mtp_tests::mtp_serves_a_sampled_row_ptx
 poot-llm	driver::step::mtp_tests::mtp_two_rows_equal_off_ptx
 poot-llm::add_a_model	four_paged_rows_equal_single_row_runs_ptx

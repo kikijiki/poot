@@ -44,8 +44,8 @@ features! {
     DraftModel => "draft-model speculation",
     /// Speculation by the model's own multi-token-prediction layer.
     Mtp => "MTP speculation",
-    /// The program that proposes drafts (a draft model's or the MTP layer's) carries recurrent state.
-    RecurrentDraftState => "recurrent state in the draft program",
+    /// A draft model's program carries recurrent state.
+    RecurrentDraftState => "recurrent state in the draft model",
     /// The served model carries recurrent state that folds every token.
     RecurrentState => "recurrent state",
     /// A caller-named verify window of drafts, beside the driver's own speculative rounds.
@@ -169,8 +169,6 @@ const ONE_PLACEMENT: &str = "a driver has one placement";
 const NO_DRAFT_PROGRAM: &str = "prompt lookup runs no draft program";
 const DRAFT_PLACEMENT: &str =
     "the draft program's layers are not the target's, so the placement's cut names nothing in them";
-const MTP_ROLLBACK: &str = "a rejected draft cannot be rolled back out of the MTP program's \
-                            recurrent state, only the target's";
 const MTP_BASE_WEIGHTS: &str = "the MTP layer drafts for the base weights, and an adapter changes \
                                 the target's effective weights";
 const SPLIT_ONE_EXECUTABLE: &str = "a width split plans the homes of one executable's carried state, so no second \
@@ -204,7 +202,6 @@ pub(super) const TABLE: &[Row] = &[
     Row {
         feature: Feature::Mtp,
         refuses: &[
-            (Feature::RecurrentDraftState, MTP_ROLLBACK),
             (Feature::Adapters, MTP_BASE_WEIGHTS),
             (
                 Feature::PipelinePlacement,

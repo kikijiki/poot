@@ -84,6 +84,7 @@ fn region(tiles: &[Tile]) -> (AieShapeAbi, AieLinkRecipe) {
                 })
                 .collect(),
             steps: 1,
+            scratch: Vec::new(),
         })
         .collect();
     let recipe = AieLinkRecipe::new(AieTargetId::Xdna2, abi.clone(), placed, fifos).unwrap();

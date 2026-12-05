@@ -112,6 +112,12 @@ impl EmbedInputs {
         })
     }
 
+    /// The presence mask `[rows, tokens]` I32: nonzero where a caller row replaces the token's
+    /// embedding.
+    pub fn at(&self) -> Traced {
+        self.at
+    }
+
     /// `x` (`[rows, tokens, width]`, F32) with the caller's rows where the presence mask is set. A
     /// select, so the unused rows of the input (zeros at the other positions) never reach the result.
     pub fn scatter(&self, b: &Builder, x: Traced) -> Result<Traced, TraceError> {

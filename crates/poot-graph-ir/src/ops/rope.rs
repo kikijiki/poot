@@ -267,3 +267,99 @@ pub fn rope_sectioned_partial(
     let sin = b.concat(sin_last, &sin_first)?;
     rope_partial(b, x, cos, sin, d, rot, last)
 }
+
+/// Interleaved sectioned ("IMRoPE") RoPE on a per-head tensor `x[.., D]` (Qwen3-VL / Qwen4Exp):
+/// the three axes `[temporal, height, width]` interleave in frequency pairs `(T, H, W, T, H, W, ...)`
+/// across the leading `3 * min(sections)` pairs, with each remaining pair `j` taking axis 1 if
+/// `j % 3 == 1 && j < 3 * sections[1]`, axis 2 if `j % 3 == 2 && j < 3 * sections[2]`, else axis 0.
+/// Matches `llama.cpp`'s `GGML_ROPE_TYPE_IMROPE` and HF's `apply_interleaved_mrope`.
+pub fn rope_sectioned_interleaved(
+    b: &Builder,
+    x: Traced,
+    cos_table: Traced,
+    sin_table: Traced,
+    pos: &[Traced],
+    sections: &[usize; 3],
+) -> Result<Traced, BuilderError> {
+    if pos.len() != 3 {
+        return Err(BuilderError::Requirement {
+            operation: "rope_sectioned_interleaved",
+            requirement: Requirement::SectionCount {
+                expected: 3,
+                found: pos.len(),
+            },
+        });
+    }
+    let shape = b.aval(x)?.shape;
+    let d = super::last_axis("rope", &shape)?;
+    let last = shape.len() - 1;
+    let rot = super::last_axis("rope", &b.aval(cos_table)?.shape)?;
+    let total: usize = sections.iter().sum();
+    if total != rot / 2 {
+        return Err(BuilderError::Requirement {
+            operation: "rope_sectioned_interleaved",
+            requirement: Requirement::SectionWidths {
+                expected: rot / 2,
+                found: total,
+            },
+        });
+    }
+    let cos_secs = pos
+        .iter()
+        .map(|&p| b.gather(cos_table, 0, p))
+        .collect::<Result<Vec<Traced>, _>>()?;
+    let sin_secs = pos
+        .iter()
+        .map(|&p| b.gather(sin_table, 0, p))
+        .collect::<Result<Vec<Traced>, _>>()?;
+    let half = rot / 2;
+    let cos = assemble_interleaved_rows(b, &cos_secs, sections, half)?;
+    let sin = assemble_interleaved_rows(b, &sin_secs, sections, half)?;
+    rope_partial(b, x, cos, sin, d, rot, last)
+}
+
+/// Assemble one `[.., 2 * half]` cos or sin tensor from three `[.., 2 * half]` per-axis rows in
+/// interleaved `(T, H, W, ...)` pair order, mirrored identically across the two halves.
+fn assemble_interleaved_rows(
+    b: &Builder,
+    secs: &[Traced],
+    sections: &[usize; 3],
+    half: usize,
+) -> Result<Traced, BuilderError> {
+    let shape = b.aval(secs[0])?.shape;
+    let last = shape.len() - 1;
+    let triples = sections[0].min(sections[1]).min(sections[2]);
+    let prefix = 3 * triples;
+    let half_parts = |offset: usize| -> Result<Vec<Traced>, BuilderError> {
+        let mut parts = Vec::new();
+        if triples > 0 {
+            let mut triple_shape = shape[..last].to_vec();
+            triple_shape.extend([triples, 3]);
+            let mut flat_shape = shape[..last].to_vec();
+            flat_shape.push(prefix);
+            let cols: Vec<Traced> = (0..3)
+                .map(|axis| {
+                    let sliced = b.slice(secs[axis], last, offset, offset + prefix)?;
+                    let reshaped = b.reshape(sliced, triple_shape.clone())?;
+                    b.slice(reshaped, last + 1, axis, axis + 1)
+                })
+                .collect::<Result<_, _>>()?;
+            let joined = b.concat(last + 1, &cols)?;
+            parts.push(b.reshape(joined, flat_shape)?);
+        }
+        for j in prefix..half {
+            let axis = if j % 3 == 1 && j < 3 * sections[1] {
+                1
+            } else if j % 3 == 2 && j < 3 * sections[2] {
+                2
+            } else {
+                0
+            };
+            parts.push(b.slice(secs[axis], last, offset + j, offset + j + 1)?);
+        }
+        Ok(parts)
+    };
+    let mut all = half_parts(0)?;
+    all.extend(half_parts(half)?);
+    b.concat(last, &all)
+}

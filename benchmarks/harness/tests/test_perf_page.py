@@ -512,10 +512,35 @@ class NotRunGapsTests(unittest.TestCase):
         self.assertEqual((gap["backend"], gap["series"]), ("ptx", "poot (PTX)"))
         self.assertIn("MXFP4", gap["reason"])
 
-    def test_the_flash_next_poot_vulkan_gap_states_the_refusal(self):
+    def test_the_qwen4_35b_a3b_poot_vulkan_gap_states_the_refusal(self):
         gaps = perf_page.not_run_cells()["amd-radeon-8060s-graphics"]
-        (gap,) = [g for g in gaps if (g["model"], g["series"]) == ("qwen3.8-flash-next-q2", "poot (Vulkan)")]
+        (gap,) = [g for g in gaps if (g["model"], g["series"]) == ("qwen4-35b-a3b-q6", "poot (Vulkan)")]
         self.assertIn("PackedSourceAddressing", gap["reason"])
+
+    def test_hardware_and_models_outside_the_grid_are_filtered_out(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as bank_dir:
+            root = Path(tmp)
+            results = root / "results"
+            results.mkdir()
+            write_set(results, "kept", repeats(model="m", device="Test GPU"), env={"cpu": "CPU A"})
+            write_set(results, "retired", repeats(model="retired", device="Test GPU"), env={"cpu": "CPU B"})
+            write_set(results, "other-gpu", repeats(model="m", device="Other GPU"), env={"cpu": "CPU C"})
+            grid_file = root / "grid.toml"
+            manifest_file = root / "manifest.toml"
+            grid_file.write_text(
+                'repeats = 5\n[[machine]]\nid = "box"\nhardware = "test-gpu"\n'
+                '[[group]]\nmachine = "box"\nscenario = "curve"\nmodels = ["m"]\n'
+                'engines = [{ framework = "poot", backend = "wgpu" }]\n'
+            )
+            manifest_file.write_text(
+                '[performance]\nmin_trials = 5\n[[scenario]]\nid = "curve"\nisl = [128]\n'
+                '[[model]]\nid = "m"\n[model.frameworks.poot]\nprecision = "bf16"\n'
+            )
+            write_bank(bank_dir)
+            (entry,) = perf_page.generate(results, bank_dir, grid_path=grid_file, manifest_path=manifest_file)["hardware"]
+        self.assertEqual(entry["id"], "test-gpu")
+        self.assertEqual({p["model"] for p in entry["points"]}, {"m"})
+        self.assertEqual([h["label"] for h in entry["hosts"]], ["CPU A"])
 
     def test_every_hardware_entry_carries_its_gaps(self):
         with tempfile.TemporaryDirectory() as results, tempfile.TemporaryDirectory() as bank_dir:

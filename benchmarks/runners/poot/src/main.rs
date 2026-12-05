@@ -788,8 +788,11 @@ impl DriverCell {
             .executor
             .as_ref()
             .context("the cell has no executor to open a driver on")?;
+        let alignment = self.handle.capacity_granule().get();
+        let capacity = NonZeroUsize::new(workload.capacity.get().next_multiple_of(alignment))
+            .expect("nonzero");
         let options = driver_options(
-            workload.capacity,
+            capacity,
             workload.wanted.get(),
             self.recipe.kv_dtype,
             self.recipe.matmul_precision,

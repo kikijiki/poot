@@ -21,6 +21,7 @@ The list is generated from the flags the server declares (`just serve-readme-reg
 <!-- generated:flags:begin -->
 
 - `[MODEL]` - Model directory or GGUF file; default: `qwen2.5-0.5b` under `POOT_MODELS_DIR`
+- `--mmproj FILE` - Sidecar GGUF multimodal projector (`mmproj`) for a GGUF checkpoint. Refused for directory checkpoints, which bundle their vision towers beside their text weights
 - `[ADDR]` - Listen address. A request's `Host` must name it: a loopback address accepts `localhost`, `127.0.0.1` and `[::1]`, a specific address only itself, and a wildcard address (`0.0.0.0`, `[::]`) checks only the port, since it cannot know which names reach the machine (default `127.0.0.1:8080`)
 - `--backend BACKEND` - The device backend: wgpu, rocm, ptx, vulkan, vpu or xdna (an NPU, in a build with its feature), or auto (PTX if a CUDA device opens, else ROCm if an HSA GPU agent opens, else wgpu). A model the chosen backend refuses fails startup; no other backend is tried (default `auto`)
 - `--placement PLACEMENT` - Where the model runs: `single` (the backend's default device), `pipeline:ORD,ORD,...` (one layer stage per GPU ordinal, in order) or `tensor:ORD,ORD,...` (one tensor-parallel rank per ordinal). A group needs at least two distinct ordinals and the ptx backend; a backend that cannot group fails startup (default `single`)

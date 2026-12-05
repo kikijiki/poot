@@ -191,6 +191,10 @@ fn zero_state(aval: &poot_graph_ir::TensorType) -> HostTensor {
             let count = shape.iter().product();
             HostTensor::f16(shape, vec![0u16; count])
         }
+        DType::BF16 => {
+            let count = shape.iter().product();
+            HostTensor::bf16(shape, vec![0u16; count])
+        }
         other => panic!("the oracle has no zero state for {other:?}"),
     }
 }

@@ -881,6 +881,9 @@ enum BpePre {
     Llama3,
     /// `qwen2`: Qwen2/2.5/3.
     Qwen2,
+    /// `qwen35` / `qwen4`: Qwen3.5 and Qwen4 (`LLAMA_VOCAB_PRE_TYPE_QWEN35`, single-digit `\p{N}`
+    /// with combining marks `[\p{L}\p{M}]+`).
+    Qwen35,
     /// Anything else (including an absent key): the GPT-2 split, the `tokenizers` ByteLevel default.
     Gpt2,
 }
@@ -888,11 +891,13 @@ enum BpePre {
 impl BpePre {
     const LLAMA3_REGEX: &'static str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
     const QWEN2_REGEX: &'static str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    const QWEN35_REGEX: &'static str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
     fn from_gguf(g: &GgufVocab) -> Self {
         match g.pre.as_deref() {
             Some("llama-bpe" | "llama3" | "llama-v3") => Self::Llama3,
             Some("qwen2") => Self::Qwen2,
+            Some("qwen35" | "qwen4") => Self::Qwen35,
             _ => Self::Gpt2,
         }
     }
@@ -911,6 +916,7 @@ impl BpePre {
         let regex = match self {
             Self::Llama3 => Self::LLAMA3_REGEX,
             Self::Qwen2 => Self::QWEN2_REGEX,
+            Self::Qwen35 => Self::QWEN35_REGEX,
             // No prefix space, trim offsets, GPT-2 regex split.
             Self::Gpt2 => return Ok(ByteLevel::new(false, true, true).into()),
         };
@@ -1633,6 +1639,25 @@ mod gguf_special_policy_tests {
     fn an_explicit_add_bos_true_overrides_the_bpe_default() {
         let codec = bpe_codec("gpt-2", &[(ADD_BOS, true)]);
         assert_eq!(codec.encode("ab").unwrap(), [BOS, 2]);
+    }
+
+    #[test]
+    fn qwen4_pre_tokenizer_splits_digits_individually_unlike_gpt2_fallback() {
+        let make = |pre: &str| {
+            let vocab = GgufVocab {
+                model: Some("gpt2".into()),
+                pre: Some(pre.into()),
+                tokens: strings(&["1", "2", "12", "<s>", "</s>"]),
+                merges: strings(&["1 2"]),
+                bos_token_id: Some(3),
+                eos_token_id: Some(4),
+                ..GgufVocab::default()
+            };
+            TextCodec::from_gguf(&vocab, 4, ChatFormat::ChatML).unwrap()
+        };
+        assert_eq!(make("gpt-2").encode("12").unwrap(), [2]);
+        assert_eq!(make("qwen4").encode("12").unwrap(), [0, 1]);
+        assert_eq!(make("qwen35").encode("12").unwrap(), [0, 1]);
     }
 
     #[test]

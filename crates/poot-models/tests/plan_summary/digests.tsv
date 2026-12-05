@@ -107,6 +107,9 @@ spirv_vulkan	qwen4exp/packed.prefill_kv	plans	650	370	339bc59d5961387a
 spirv_vulkan	qwen4exp/finetune.decode	plans	491	275	286f1382725cbce3
 spirv_vulkan	qwen4exp/finetune.prefill	plans	501	283	7f847cce44203f22
 spirv_vulkan	qwen4exp/finetune.prefill_kv	plans	501	284	31f4ac17976b6ad9
+spirv_vulkan	qwen4exp/mtp.decode	plans	641	350	78fcc413b2ad4e67
+spirv_vulkan	qwen4exp/mtp.prefill	plans	659	367	945028d6cc26a038
+spirv_vulkan	qwen4exp/mtp.prefill_kv	plans	659	367	ba416ca782ab8a8d
 spirv_vulkan	glm53_flash.decode	plans	816	453	f0bb189adf92f51c
 spirv_vulkan	glm53_flash.prefill	plans	839	473	2ccf30c3e01554a4
 spirv_vulkan	glm53_flash.prefill_kv	plans	839	473	d8a0eed2ad5ffc03
@@ -239,6 +242,9 @@ vulkan	qwen4exp/packed.prefill_kv	plans	650	370	339bc59d5961387a
 vulkan	qwen4exp/finetune.decode	plans	491	274	a86233c8d6179032
 vulkan	qwen4exp/finetune.prefill	plans	501	282	7ae90405b1878170
 vulkan	qwen4exp/finetune.prefill_kv	plans	501	283	1bae3218002217bb
+vulkan	qwen4exp/mtp.decode	plans	641	350	78fcc413b2ad4e67
+vulkan	qwen4exp/mtp.prefill	plans	659	367	945028d6cc26a038
+vulkan	qwen4exp/mtp.prefill_kv	plans	659	367	ba416ca782ab8a8d
 vulkan	glm53_flash.decode	plans	816	453	07cabcf07d709024
 vulkan	glm53_flash.prefill	plans	839	473	ffbdcc3a9a8dc804
 vulkan	glm53_flash.prefill_kv	plans	839	473	0949c153d47ddc49
@@ -371,6 +377,9 @@ amd_gcn	qwen4exp/packed.prefill_kv	plans	650	370	c9ad7fd62f7602fe
 amd_gcn	qwen4exp/finetune.decode	plans	491	274	a86233c8d6179032
 amd_gcn	qwen4exp/finetune.prefill	plans	501	282	7ae90405b1878170
 amd_gcn	qwen4exp/finetune.prefill_kv	plans	501	283	1bae3218002217bb
+amd_gcn	qwen4exp/mtp.decode	plans	641	350	78fcc413b2ad4e67
+amd_gcn	qwen4exp/mtp.prefill	plans	659	367	945028d6cc26a038
+amd_gcn	qwen4exp/mtp.prefill_kv	plans	659	367	ba416ca782ab8a8d
 amd_gcn	glm53_flash.decode	plans	816	453	07cabcf07d709024
 amd_gcn	glm53_flash.prefill	plans	839	473	ffbdcc3a9a8dc804
 amd_gcn	glm53_flash.prefill_kv	plans	839	473	0949c153d47ddc49
@@ -503,6 +512,9 @@ nvptx	qwen4exp/packed.prefill_kv	plans	650	370	bda73f54fdc9a0b7
 nvptx	qwen4exp/finetune.decode	plans	491	274	10ed7abdf993ffe0
 nvptx	qwen4exp/finetune.prefill	plans	501	282	d1326dd6c7b2bc5b
 nvptx	qwen4exp/finetune.prefill_kv	plans	501	283	6ae3b0615c8d8ccc
+nvptx	qwen4exp/mtp.decode	plans	641	350	39e3b9d218bf1792
+nvptx	qwen4exp/mtp.prefill	plans	659	367	9b53515a29b50b5c
+nvptx	qwen4exp/mtp.prefill_kv	plans	659	367	0368eb96dfe49a7d
 nvptx	glm53_flash.decode	plans	816	453	b5f4519d3441977b
 nvptx	glm53_flash.prefill	plans	839	473	9f7dbac0b81fdfbd
 nvptx	glm53_flash.prefill_kv	plans	839	473	dec06d994ff3e46a

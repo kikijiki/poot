@@ -84,16 +84,27 @@ pub(super) fn unresolved_create_warning(pod_name: &str) -> String {
 }
 
 /// Say [`unresolved_create_warning`] for every open create intent of `run_id`. Returns whether there may be
-/// one. It cannot fail: it runs ahead of a signal's teardown, which must happen whatever this finds.
+/// one. Purely read-only (never writes to `state_meta`), so a contending writer cannot block signal teardown.
 pub(super) fn warn_unresolved_creates(db: &Db, run_id: &str) -> bool {
-    let read = db
-        .pod_owner_prefix()
-        .and_then(|owner| Ok((owner, db.open_intents()?)));
+    let read = db.open_intents().and_then(|open| {
+        let mine: Vec<_> = open
+            .into_iter()
+            .filter(|intent| intent.plan_id == run_id)
+            .collect();
+        if mine.is_empty() {
+            return Ok((None, mine));
+        }
+        Ok((db.existing_pod_owner_prefix()?, mine))
+    });
     match read {
-        Ok((owner, open)) => {
+        Ok((owner, mine)) => {
             let mut warned = false;
-            for intent in open.iter().filter(|intent| intent.plan_id == run_id) {
-                log(unresolved_create_warning(&owner.intent_name(intent.id)));
+            for intent in mine {
+                let pod_name = match &owner {
+                    Some(owner) => owner.intent_name(intent.id),
+                    None => format!("intent i{}", intent.id),
+                };
+                log(unresolved_create_warning(&pod_name));
                 warned = true;
             }
             warned

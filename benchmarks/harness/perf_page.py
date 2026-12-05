@@ -266,7 +266,17 @@ def host_entry(hosts, device, host_cpu, driver):
     return hosts[key]
 
 
-def collect_runs(results_dir, policy, hosts, known_path):
+def grid_models(grid_path=grid.GRID):
+    """The models the standing grid declares for each hardware id. Hardware and models outside the grid are not shown."""
+    grid_value = grid.load_toml(grid_path)
+    hardware = {m["id"]: m["hardware"] for m in grid_value["machine"]}
+    models = {hw: set() for hw in hardware.values()}
+    for group in grid_value.get("group", []):
+        models[hardware[group["machine"]]].update(group["models"])
+    return models
+
+
+def collect_runs(results_dir, policy, hosts, known_path, allowed=None):
     """Every committed run set as cells (or exclusions) of the host that ran it."""
     sets = bench.committed_sets(results_dir)
     listed = known_unverified.load(known_path)
@@ -281,6 +291,8 @@ def collect_runs(results_dir, policy, hosts, known_path):
         measured = {cell["key"]: cell for cell in bench.compare_cells(rows, rows, policy)}
         for key, cell_rows in cells.items():
             device = key[4] or "unknown"
+            if allowed is not None and key[0] not in allowed.get(slug(device_class(device)), ()):
+                continue
             entry = host_entry(hosts, device, key[5], key[6])
             entry["host_kernels"].update(row["host_kernel"] for row in cell_rows if row.get("host_kernel"))
             known = listed.get(key)
@@ -545,16 +557,18 @@ def not_run_cells(grid_path=grid.GRID, manifest_path=grid.MANIFEST):
     }
 
 
-def generate(results_dir=None, bank_root=None, known_path=None):
-    """The page data from `results_dir`, by default the committed baseline of `results_root.py`."""
+def generate(results_dir=None, bank_root=None, known_path=None, grid_path=None, manifest_path=grid.MANIFEST):
+    """The page data from `results_dir`, by default the committed baseline of `results_root.py` filtered to `grid.toml`."""
     policy = receipts.load_policy()
     hosts = {}
     if results_dir is None:  # the committed baseline, with the committed list of its known-unverified cells
         results_dir = results_lookup.committed_root()
         known_path = known_path or known_unverified.committed_path()
-    collect_runs(Path(results_dir), policy, hosts, known_path)
+        grid_path = grid_path or grid.GRID
+    allowed = grid_models(grid_path) if grid_path is not None else None
+    collect_runs(Path(results_dir), policy, hosts, known_path, allowed=allowed)
     classes = hardware_classes(hosts, collect_kernels(bank_root), declared_lengths())
-    gaps = not_run_cells()
+    gaps = not_run_cells(grid_path or grid.GRID, manifest_path)
     return {
         "schema": SCHEMA,
         "policy": {"min_repeats": policy["min_trials"], "max_uncertainty": policy["metrics"][policy["headline_metric"]]["max_uncertainty"]},

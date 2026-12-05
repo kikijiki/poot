@@ -161,6 +161,15 @@ impl MropeConfigMetadata {
         })
     }
 
+    /// Marker metadata for a checkpoint whose marker ids were resolved externally (such as a GGUF
+    /// checkpoint paired with a vision sidecar).
+    pub(crate) const fn from_ids(special_token_ids: MropeSpecialTokenIds) -> Self {
+        Self {
+            special_token_ids,
+            temporal_tokens_per_second: None,
+        }
+    }
+
     /// The marker ids the config declares.
     pub(crate) const fn special_token_ids(&self) -> MropeSpecialTokenIds {
         self.special_token_ids

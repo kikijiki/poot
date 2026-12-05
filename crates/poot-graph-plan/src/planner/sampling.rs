@@ -14,12 +14,14 @@
 //! change the answer.
 
 use super::{
-    Capability, ContractionHead, DType, Eqn, ImportedKernel, OpKind, PlanError, Planned, value_ids,
+    Capability, ContractionHead, DType, Eqn, ImportedKernel, KernelRequest, Lowering, OpKind,
+    PlanError, Planned, value_ids,
 };
 use crate::planner::{GraphTables, PlanCtx, StorageDtypes};
 use crate::refusal::refusal_at;
 use crate::types::{Binding, ScratchDecl, ScratchId, Sink, Source};
 use poot_graph_ir::op::SampleRule;
+use poot_kernelgen::GreedyPickSpec;
 use poot_target::{Backend, BufferStorage, DeviceCaps};
 
 /// Logits one `ArgmaxChunk` workgroup reduces: 16 per lane of its 64. Few enough that a 150K row spreads
@@ -99,6 +101,51 @@ fn greedy(
 /// packed E4M3FN payload is refused by name.
 pub(super) fn admits_dtypes(dtypes: StorageDtypes) -> Result<(), Capability> {
     dtypes.refuse_unwired()
+}
+
+/// An AIE target's plan of a sampling op: greedy `SampleToken` lowers under the serialized one-core
+/// schedule; `RandomUniform` and stochastic draws are refused with [`Capability::GpuOnly`].
+pub(super) fn plan_aie(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned, PlanError> {
+    let PlanCtx { g, eqn, odt, .. } = *ctx;
+    let site = ctx.site(lowering.id());
+    match &eqn.op {
+        OpKind::SampleToken {
+            rule: SampleRule::Greedy,
+        } => {
+            debug_assert_eq!(odt, DType::I32, "SampleToken output is always I32");
+            let ids = value_ids(eqn);
+            let logits_shape = &g.aval(ids[0]).shape;
+            let (&vocab, leading) = logits_shape
+                .split_last()
+                .expect("SampleToken logits has rank >= 1");
+            let Some(rows) = leading.iter().try_fold(1usize, |a, &d| a.checked_mul(d)) else {
+                return Err(site.refuse(Capability::ElementCountOverflow {
+                    shape: logits_shape.clone(),
+                }));
+            };
+            let request = KernelRequest::GreedyPick(GreedyPickSpec { rows, vocab });
+            Planned::lowered(site, request, lowering)
+        }
+        OpKind::RandomUniform { .. }
+        | OpKind::SampleToken {
+            rule: SampleRule::Gumbel | SampleRule::GumbelTopK | SampleRule::GumbelTopKTopP,
+        } => Err(site.refuse(Capability::GpuOnly)),
+        OpKind::Iota { .. } => {
+            unreachable!("plan_eqn refuses an unfolded Iota before dispatching to a family")
+        }
+        imported_ops!()
+        | side_output_ops!()
+        | packed_ops!()
+        | moe_ops!()
+        | elementwise_ops!()
+        | matmul_ops!()
+        | attention_ops!()
+        | scan_ops!()
+        | block_top_k_ops!()
+        | stable_rank_ops!()
+        | cast_ops!()
+        | movement_ops!() => unreachable!("plan_eqn routes only sampling ops here"),
+    }
 }
 
 /// Plan one sampling-family equation (`RandomUniform`/`SampleToken`).

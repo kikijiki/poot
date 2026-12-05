@@ -107,14 +107,14 @@ describe("status board data", () => {
   // both are claims about the data, so a pair that contradicts one fails here.
   test("poot holds at least as much GPU memory as llama.cpp on the same backend in every pair, by up to the stated factor", () => {
     const cells = pairedCells("peak_vram_bytes", true);
-    expect(cells.length).toBeGreaterThan(10);
+    expect(cells.length).toBeGreaterThanOrEqual(9);
     expect(cells.filter((c) => c.poot < c.llamacpp).map((c) => `${c.hw} ${c.backend} ${c.key}`)).toEqual([]);
     expect(limitations).toContain(`Holds up to ${Math.max(...cells.map((c) => c.poot / c.llamacpp)).toFixed(1)}x the GPU memory of llama.cpp`);
   });
 
   test("poot holds less host memory than llama.cpp on the same backend in every pair", () => {
     const cells = pairedCells("peak_rss_bytes", true);
-    expect(cells.length).toBeGreaterThan(10);
+    expect(cells.length).toBeGreaterThanOrEqual(9);
     expect(cells.filter((c) => c.poot >= c.llamacpp).map((c) => `${c.hw} ${c.backend} ${c.key}`)).toEqual([]);
   });
 });

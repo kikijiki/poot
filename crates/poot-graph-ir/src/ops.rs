@@ -51,7 +51,8 @@ pub use rank::{
     canonical_router_scores, stable_descending_rank, stable_descending_rank_masked, top_k_keep_mask,
 };
 pub use rope::{
-    SectionRows, SectionedRope, rope, rope_partial, rope_sectioned, rope_sectioned_partial,
+    SectionRows, SectionedRope, rope, rope_partial, rope_sectioned, rope_sectioned_interleaved,
+    rope_sectioned_partial,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use rope::{rope_batched, rope_sectioned_batched};

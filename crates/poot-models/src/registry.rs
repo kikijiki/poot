@@ -255,8 +255,11 @@ impl Fixture {
 pub struct Tower {
     /// The name the front end runs the tower under.
     pub id: TowerId,
-    /// The tower's model, built over the checkpoint's own weights.
+    /// The tower's model, built over the checkpoint's own weights or its sidecar `store`.
     pub model: Box<dyn Model>,
+    /// The weights the tower reads when it comes from a sidecar file (a GGUF `mmproj`); `None`
+    /// when it reads the checkpoint's own weights.
+    pub store: Option<WeightStore>,
 }
 
 /// What a family's entry builds from a checkpoint (the model container, ADR-0117 d6): the served
@@ -294,10 +297,30 @@ impl ModelParts {
         self
     }
 
-    /// Add the tower `id` the front end runs.
+    /// Add the tower `id` the front end runs, reading the checkpoint's own weights.
     #[must_use]
     pub fn with_tower(mut self, id: TowerId, model: Box<dyn Model>) -> Self {
-        self.towers.push(Tower { id, model });
+        self.towers.push(Tower {
+            id,
+            model,
+            store: None,
+        });
+        self
+    }
+
+    /// Add the tower `id` the front end runs, reading its own sidecar `store`.
+    #[must_use]
+    pub fn with_tower_store(
+        mut self,
+        id: TowerId,
+        model: Box<dyn Model>,
+        store: WeightStore,
+    ) -> Self {
+        self.towers.push(Tower {
+            id,
+            model,
+            store: Some(store),
+        });
         self
     }
 

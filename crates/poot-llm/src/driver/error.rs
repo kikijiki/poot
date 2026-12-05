@@ -598,6 +598,9 @@ pub enum ModelLoadError {
     /// The chat template given in place of the checkpoint's own is refused.
     #[error(transparent)]
     ChatTemplate(#[from] ChatTemplateError),
+    /// A sidecar GGUF multimodal projector was passed for a non-GGUF checkpoint.
+    #[error("a sidecar mmproj file requires a GGUF checkpoint")]
+    MmprojRequiresGguf,
 }
 
 /// Every failure the driver returns, by class; [`DriverError::class`] says how a caller should

@@ -21,8 +21,11 @@ const COMPLETION_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_mi
 /// How [`await_below_one`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Awaited {
-    /// The signal dropped below 1.
+    /// The signal reached 0.
     Completed,
+    /// The signal turned negative: `hsa_ext_amd.h` specifies that `hsa_amd_memory_async_copy`
+    /// reports an asynchronous error by setting `completion_signal` to a negative number.
+    SignaledError(i64),
     /// The timeout elapsed first.
     TimedOut,
     /// The device reported a fault, so the signal will not drop.
@@ -31,9 +34,10 @@ pub(crate) enum Awaited {
 
 /// The wait policy of [`RocmContext::wait_completion_bounded`], over the signal's two reads: polls
 /// `load` (a relaxed signal load) for `spin_window`, then repeats `blocked` (a bounded blocked wait that
-/// returns the signal value) until the signal is below 1 ([`Awaited::Completed`]), `device_lost`
-/// reports a fault ([`Awaited::DeviceLost`]) or `timeout` elapses ([`Awaited::TimedOut`]). The spin
-/// window is clamped by `timeout`, so a zero timeout never spins.
+/// returns the signal value) until the signal reaches 0 ([`Awaited::Completed`]), turns negative
+/// ([`Awaited::SignaledError`]), `device_lost` reports a fault ([`Awaited::DeviceLost`]) or
+/// `timeout` elapses ([`Awaited::TimedOut`]). The spin window is clamped by `timeout`, so a zero
+/// timeout never spins.
 /// A signal that drops inside the window never reaches `blocked`, which on this stack sleeps its whole
 /// hint even for a finished signal.
 pub(crate) fn await_below_one(
@@ -46,11 +50,15 @@ pub(crate) fn await_below_one(
     let start = std::time::Instant::now();
     let spin_window = spin_window.min(timeout);
     while start.elapsed() < spin_window {
-        if load() < 1 {
+        let value = load();
+        if value == 0 {
             // Pairs with the device's release store of the signal: what the packet or copy wrote is
             // visible to the caller's reads.
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             return Awaited::Completed;
+        }
+        if value < 0 {
+            return Awaited::SignaledError(value);
         }
         if device_lost() {
             return Awaited::DeviceLost;
@@ -58,8 +66,12 @@ pub(crate) fn await_below_one(
         std::hint::spin_loop();
     }
     loop {
-        if blocked() < 1 {
+        let value = blocked();
+        if value == 0 {
             return Awaited::Completed;
+        }
+        if value < 0 {
+            return Awaited::SignaledError(value);
         }
         if device_lost() {
             return Awaited::DeviceLost;
@@ -547,9 +559,13 @@ impl RocmContext {
         Ok(held)
     }
 
-    /// Wait for `completion` to drop below 1, under the context's bound. The signal is left as it
-    /// is: the caller destroys it on success, or abandons it with what it covers.
-    fn await_signal(&self, completion: bindings::hsa_signal_t) -> Result<(), WaitFailure> {
+    /// Wait for `completion` to reach 0, under the context's bound. A negative value is reported
+    /// as [`WaitFailure::SignaledError`] (`hsa_ext_amd.h`'s asynchronous error contract). The signal
+    /// is left as it is: the caller destroys it on success, or abandons it with what it covers.
+    pub(crate) fn await_signal(
+        &self,
+        completion: bindings::hsa_signal_t,
+    ) -> Result<(), WaitFailure> {
         let started = std::time::Instant::now();
         let awaited = await_below_one(
             self.wait_timeout,
@@ -573,6 +589,7 @@ impl RocmContext {
         self.record_blocked(started.elapsed());
         match awaited {
             Awaited::Completed => Ok(()),
+            Awaited::SignaledError(value) => Err(WaitFailure::SignaledError(value)),
             Awaited::TimedOut => Err(WaitFailure::TimedOut),
             Awaited::DeviceLost => Err(self
                 .timeouts
@@ -672,10 +689,6 @@ impl RocmContext {
         let queue_size = q.size as u64;
         let ring = q.base_address as *mut bindings::hsa_kernel_dispatch_packet_t;
 
-        // AQL header: KERNEL_DISPATCH + BARRIER + SCACQUIRE/RELEASE = AGENT. Without BARRIER the kernel
-        // can dispatch out of order relative to other packets on the queue, which on gfx1151 / ROCm
-        // 7.2.3 shows as workgroup_size being ignored (only `grid_size_x` work-items launch).
-        let header: u16 = 2u16 | (1u16 << 8) | (1u16 << 9) | (1u16 << 11);
         let mut publisher = LiveAqlChunkSink {
             context: self,
             doorbell: q.doorbell_signal,
@@ -684,7 +697,6 @@ impl RocmContext {
                 completion,
                 dispatch_signals: &dispatch_signals,
                 ring,
-                header,
             },
         };
         let published = publication::publish_chunks(block.len(), queue_size, &mut publisher);
@@ -692,6 +704,7 @@ impl RocmContext {
             signal: completion,
             held: Held {
                 staging: None,
+                shared_staging: None,
                 block: Some(block.clone()),
                 dispatch_signals,
             },

@@ -16,8 +16,8 @@ use std::num::NonZeroUsize;
 use poot_load::gguf::GgufIndex;
 use poot_quant::weights::{WeightKey, WeightStore};
 use poot_weights::{
-    AttnRole, ExpertProj, HyperRole, HyperSite, PleRole, QsaRole, WeightId, WeightMap, WeightRole,
-    WeightView,
+    AttnRole, ExpertProj, HyperRole, HyperSite, MtpRole, PleRole, QsaRole, WeightId, WeightMap,
+    WeightRole, WeightView,
 };
 
 use super::gated_residual::HyperParams;
@@ -26,7 +26,7 @@ use super::{FAMILY, LayerKind};
 use crate::components::attention::{AttentionParams, QkNorm};
 use crate::components::dims::{ConfigField, DenseDims, DenseSpec, Fields, dense_keys};
 use crate::components::gdn::{GdnParams, OutputGate};
-use crate::components::gdn_names::GdnTable;
+use crate::components::gdn_names::{GdnTable, nextn_field, trunk_layers};
 use crate::components::moe::{GateUpForm, MoeParams};
 use crate::components::norm::NormParams;
 use crate::components::ple::{NgramHash, PleParams, PleSpec};
@@ -34,7 +34,9 @@ use crate::components::rope::RopeParams;
 use crate::components::router::RouterKind;
 use crate::components::standard::ParamError;
 use crate::model::{ConfigReason, ModelError};
-use crate::names::{ExpertNames, MoeNames, SharedNames, TensorRows, linear_key, map_moe_layer};
+use crate::names::{
+    ExpertNames, MoeNames, SharedNames, TensorRows, linear_key, map_moe_layer, map_moe_layer_at,
+};
 use crate::registry::RawConfig;
 
 /// The config facts the HF `qwen4_exp` class defaults; a GGUF must name its RoPE base.
@@ -88,6 +90,8 @@ const NGRAM_HEADS: ConfigField =
     ConfigField::new("heads_per_ngram", "qwen4exp.ple.heads_per_ngram");
 const NGRAM_DIVISIBLE: ConfigField = ConfigField::hf("make_ngram_vocab_size_divisible_by");
 const NGRAM_SEED: ConfigField = ConfigField::hf("seed");
+const MTP_LAYERS_HF: ConfigField = ConfigField::hf("mtp_num_hidden_layers");
+const NEXTN_LAYERS: ConfigField = nextn_field!("qwen4exp");
 
 /// The GGUF metadata only a GGUF carries: the per-layer compress ratios (zero on a linear-attention
 /// layer, the indexer's block width on a full-attention one), the layer interval they must agree
@@ -97,9 +101,11 @@ const GGUF_INTERVAL: ConfigField = ConfigField::new("", "qwen4exp.full_attention
 const GGUF_PLE_LAYERS: &str = "qwen4exp.ple.layers";
 const GGUF_PLE_ROW: ConfigField = ConfigField::new("", "qwen4exp.embedding_length_per_layer_input");
 const GGUF_PLE_EOS: ConfigField = ConfigField::new("", "qwen4exp.ple.eos_token_id");
+const GGUF_PLE_IMAGE_TOKEN: ConfigField = ConfigField::new("", "qwen4exp.ple.image_token_id");
 const GGUF_PLE_MULTIPLIERS: &str = "qwen4exp.ple.layer_multipliers";
 const GGUF_PLE_OFFSETS: &str = "qwen4exp.ple.head_offsets";
 const GGUF_PLE_VOCABS: &str = "qwen4exp.ple.head_vocab_sizes";
+const GGUF_ROPE_SECTIONS: &str = "qwen4exp.rope.dimension_sections";
 
 /// The reference model's default hash seed (`configuration_qwen4_exp.py`).
 const DEFAULT_SEED: u64 = 1234;
@@ -115,11 +121,7 @@ pub(super) enum Layout {
 }
 
 impl Layout {
-    /// The format's GDN tensor names and stored conventions. Unlike `qwen35` and `qwen3next`, the
-    /// `qwen4exp` GGUF reader has no multi-token-prediction rule: no `qwen4exp.nextn_predict_layers`
-    /// key is known (llama.cpp's pinned release has no `qwen4exp` architecture, and the real
-    /// UD-Q2_K_XL tensor list has no `nextn` tensors), so `block_count` is the stack's depth. A file
-    /// that appends such blocks would need `trunk_layers` applied here, with a fixture row.
+    /// The format's GDN tensor names and stored conventions.
     fn gdn(self) -> GdnTable {
         match self {
             Self::Hf => GdnTable::HF_SPLIT,
@@ -136,6 +138,9 @@ pub(crate) struct Qwen4ExpParams {
     pub(super) width: usize,
     pub(super) max_positions: usize,
     pub(crate) kinds: Vec<LayerKind>,
+    /// Whether the checkpoint carries one QSA multi-token-prediction block after `kinds` (layer
+    /// index `kinds.len()`).
+    pub(crate) mtp: bool,
     pub(super) attention: AttentionParams,
     pub(super) qsa: QsaParams,
     pub(super) gdn: GdnParams,
@@ -143,7 +148,7 @@ pub(crate) struct Qwen4ExpParams {
     pub(super) hyper: HyperParams,
     /// One per layer: the PLE block in front of it, for the layers the checkpoint names.
     pub(crate) ple: Vec<Option<PleParams>>,
-    /// `indexer_compress_ratio`: the prefill granule, and the width of an indexer block.
+    /// `indexer_compress_ratio`: the width of an indexer block.
     pub(super) ratio: NonZeroUsize,
     pub(super) head_required: bool,
     pub(super) eos: BTreeSet<u32>,
@@ -164,7 +169,12 @@ fn text_config(config: &serde_json::Value) -> Result<serde_json::Value, ModelErr
         .ok_or(wrong(ConfigReason::Missing))?
         .clone();
     let object = text.as_object_mut().ok_or(wrong(ConfigReason::WrongType))?;
-    for key in ["eos_token_id", "bos_token_id", "tie_word_embeddings"] {
+    for key in [
+        "eos_token_id",
+        "bos_token_id",
+        "tie_word_embeddings",
+        "mtp_num_hidden_layers",
+    ] {
         if let Some(value) = config.get(key).filter(|v| !v.is_null()) {
             object.insert(key.to_string(), value.clone());
         }
@@ -215,12 +225,29 @@ impl Qwen4ExpParams {
                 }
             }
         }
+        let trunk = trunk_layers(&fields, NEXTN_LAYERS, dims.layers)?;
+        let mtp = match raw {
+            RawConfig::HfJson { .. } => {
+                let count = fields.opt_u64(MTP_LAYERS_HF)?.unwrap_or(0);
+                if count > 1 {
+                    return Err(fields.error(MTP_LAYERS_HF.hf, ConfigReason::Unsupported));
+                }
+                count == 1
+            }
+            RawConfig::Gguf(_) => {
+                let count = dims.layers - trunk;
+                if count > 1 {
+                    return Err(fields.error(fields.key(NEXTN_LAYERS), ConfigReason::Unsupported));
+                }
+                count == 1
+            }
+        };
         let (kinds, ratio) = match raw {
             RawConfig::HfJson { .. } => (
-                layer_kinds(text, dims.layers, &fields)?,
+                layer_kinds(text, trunk, &fields)?,
                 fields.count(INDEX_RATIO, None)?,
             ),
-            RawConfig::Gguf(gguf) => gguf_layer_kinds(gguf, dims.layers, &fields)?,
+            RawConfig::Gguf(gguf) => gguf_layer_kinds(gguf, dims.layers, trunk, &fields)?,
         };
 
         // HF stores every `Qwen4ExpTextRMSNorm` scale as an offset from one; a GGUF folds the one in.
@@ -242,6 +269,10 @@ impl Qwen4ExpParams {
             RawConfig::Gguf(_) => fields.count(ROTARY_DIM, None)?,
         };
         let rope = dims.rope(&fields, &SPEC, rotary)?;
+        let rope = match mrope_sections(raw, text, &fields)? {
+            Some(sections) => rope.sectioned_interleaved(sections).map_err(param_error)?,
+            None => rope,
+        };
         let attention = AttentionParams::new(dims.heads, dims.kv_heads, dims.head_dim, false, rope)
             .and_then(|a| a.with_output_gate())
             .map_err(param_error)?
@@ -311,6 +342,7 @@ impl Qwen4ExpParams {
             width: dims.width,
             max_positions: dims.max_positions,
             kinds,
+            mtp,
             attention,
             qsa,
             gdn,
@@ -322,6 +354,67 @@ impl Qwen4ExpParams {
             eos: dims.eos,
             bos: dims.bos,
         })
+    }
+}
+
+/// Optional interleaved M-RoPE section widths `[temporal, height, width]` from GGUF
+/// `qwen4exp.rope.dimension_sections` (length 3, or length 4 with trailing 0) or HF
+/// `rope_scaling.mrope_section` / `rope_parameters.mrope_section`.
+fn mrope_sections(
+    raw: &RawConfig<'_>,
+    text: &serde_json::Value,
+    fields: &Fields<'_>,
+) -> Result<Option<[usize; 3]>, ModelError> {
+    match raw {
+        RawConfig::Gguf(gguf) => {
+            let Some(values) = gguf_u64s(gguf, fields, GGUF_ROPE_SECTIONS)? else {
+                return Ok(None);
+            };
+            let [s0, s1, s2] = match values[..] {
+                [s0, s1, s2] => [s0, s1, s2],
+                [s0, s1, s2, 0] => [s0, s1, s2],
+                [_, _, _, _] => {
+                    return Err(fields.error(GGUF_ROPE_SECTIONS, ConfigReason::Unsupported));
+                }
+                _ => {
+                    return Err(
+                        fields.error(GGUF_ROPE_SECTIONS, ConfigReason::Length { expected: 4 })
+                    );
+                }
+            };
+            if s0 == 0 && s1 == 0 && s2 == 0 {
+                return Ok(None);
+            }
+            let to_usize = |v| {
+                usize::try_from(v)
+                    .map_err(|_| fields.error(GGUF_ROPE_SECTIONS, ConfigReason::WrongType))
+            };
+            Ok(Some([to_usize(s0)?, to_usize(s1)?, to_usize(s2)?]))
+        }
+        RawConfig::HfJson { .. } => {
+            const KEY: &str = "rope_scaling.mrope_section";
+            let Some(section) = ["rope_scaling", "rope_parameters"]
+                .iter()
+                .filter_map(|block| text.get(block)?.get("mrope_section"))
+                .find(|v| !v.is_null())
+            else {
+                return Ok(None);
+            };
+            let widths = section
+                .as_array()
+                .ok_or_else(|| fields.error(KEY, ConfigReason::WrongType))?;
+            if widths.len() != 3 {
+                return Err(fields.error(KEY, ConfigReason::Length { expected: 3 }));
+            }
+            let mut out = [0usize; 3];
+            for (slot, width) in out.iter_mut().zip(widths) {
+                *slot = width
+                    .as_u64()
+                    .and_then(|w| usize::try_from(w).ok())
+                    .ok_or_else(|| fields.error(KEY, ConfigReason::WrongType))?;
+            }
+            Ok(Some(out))
+        }
     }
 }
 
@@ -411,12 +504,14 @@ fn gguf_u64s(
         .transpose()
 }
 
-/// Which layers are full attention, and the indexer's block width: the per-layer compress ratios,
-/// zero on a linear-attention layer and the one block width on a full-attention layer. The layer
-/// interval a GGUF may also state must agree with them.
+/// Which trunk layers are full attention, and the indexer's block width: the per-layer compress
+/// ratios, zero on a linear-attention layer and the one block width on a full-attention layer. Any
+/// appended MTP block (`trunk..layers`) must also be full attention at that block width, and the
+/// layer interval a GGUF may state must agree with the trunk layers.
 fn gguf_layer_kinds(
     gguf: &GgufIndex,
     layers: usize,
+    trunk: usize,
     fields: &Fields<'_>,
 ) -> Result<(Vec<LayerKind>, usize), ModelError> {
     let ratios = gguf_u64s(gguf, fields, GGUF_RATIOS)?
@@ -425,21 +520,28 @@ fn gguf_layer_kinds(
         return Err(fields.error(GGUF_RATIOS, ConfigReason::Length { expected: layers }));
     }
     let mut ratio = None;
-    let mut kinds = Vec::with_capacity(layers);
+    let mut all = Vec::with_capacity(layers);
     for &r in &ratios {
         if r == 0 {
-            kinds.push(LayerKind::LinearAttention);
+            all.push(LayerKind::LinearAttention);
             continue;
         }
         if *ratio.get_or_insert(r) != r {
-            // One block width: the prefill granule and the indexer's pooling share it.
+            // One block width: the indexer's pooling shares it across all QSA layers.
             return Err(fields.error(GGUF_RATIOS, ConfigReason::Unsupported));
         }
-        kinds.push(LayerKind::FullAttention);
+        all.push(LayerKind::FullAttention);
     }
     let ratio = ratio.ok_or(fields.error(GGUF_RATIOS, ConfigReason::Unsupported))?;
     let ratio =
         usize::try_from(ratio).map_err(|_| fields.error(GGUF_RATIOS, ConfigReason::WrongType))?;
+    if all[trunk..]
+        .iter()
+        .any(|&kind| kind != LayerKind::FullAttention)
+    {
+        return Err(fields.error(GGUF_RATIOS, ConfigReason::Unsupported));
+    }
+    let kinds = all[..trunk].to_vec();
     if let Some(interval) = fields.opt_u64(GGUF_INTERVAL)? {
         let interval = usize::try_from(interval)
             .ok()
@@ -504,6 +606,7 @@ fn ple_params(
             },
             vocab: dims.vocab,
             eos,
+            image_token_id: fields.token(ConfigField::hf("image_token_id"))?,
             norm,
             ordinal,
         })
@@ -577,6 +680,7 @@ fn gguf_ple_params(
     let eos = fields
         .token(GGUF_PLE_EOS)?
         .ok_or(fields.error(fields.key(GGUF_PLE_EOS), ConfigReason::Missing))?;
+    let image_token_id = fields.token(GGUF_PLE_IMAGE_TOKEN)?;
     let spec = PleSpec {
         width: dims.width,
         streams,
@@ -592,6 +696,7 @@ fn gguf_ple_params(
         },
         vocab: dims.vocab,
         eos,
+        image_token_id,
         norm,
         ordinal: 0,
     };
@@ -600,12 +705,14 @@ fn gguf_ple_params(
 }
 
 /// One Hyper-Connections gate's tensor names: the grouped norm scale, the two low-rank
-/// projections and, for a layer's gate, the per-stream injection.
+/// projections and, for a layer's gate, the per-stream injection (or a merged `down | inject`
+/// projection when the converter wrote one).
 struct HyperNames {
     norm: &'static str,
     down: &'static str,
     up: &'static str,
     inject: &'static str,
+    down_inject: Option<&'static str>,
 }
 
 /// A checkpoint format's tensor names. A layer's tensors are `{layers}{l}{suffix}`; the model-level
@@ -770,6 +877,7 @@ const HF_GATE: HyperNames = HyperNames {
     down: ".input_mix_weight_down",
     up: ".input_mix_weight_up",
     inject: ".block_inject_weight",
+    down_inject: None,
 };
 
 /// The HF checkpoint's names. The routed experts' layout is the store's to decide
@@ -784,12 +892,14 @@ const HF_NAMES: Names = Names {
         down: ".attn_hyper_connection.input_mix_weight_down",
         up: ".attn_hyper_connection.input_mix_weight_up",
         inject: ".attn_hyper_connection.block_inject_weight",
+        down_inject: None,
     },
     mlp_gate: HyperNames {
         norm: ".mlp_hyper_connection.hc_norm.weight",
         down: ".mlp_hyper_connection.input_mix_weight_down",
         up: ".mlp_hyper_connection.input_mix_weight_up",
         inject: ".mlp_hyper_connection.block_inject_weight",
+        down_inject: None,
     },
     attention: AttentionNames {
         q: ".self_attn.q_proj",
@@ -825,6 +935,7 @@ const GGUF_NAMES: Names = Names {
         down: "output_hc_down",
         up: "output_hc_up",
         inject: "",
+        down_inject: None,
     },
     layers: GGUF_LAYERS,
     attn_gate: HyperNames {
@@ -832,12 +943,14 @@ const GGUF_NAMES: Names = Names {
         down: ".hc_attn_down",
         up: ".hc_attn_up",
         inject: ".hc_attn_inject",
+        down_inject: Some(".hc_attn_down_inject"),
     },
     mlp_gate: HyperNames {
         norm: ".hc_ffn_norm.weight",
         down: ".hc_ffn_down",
         up: ".hc_ffn_up",
         inject: ".hc_ffn_inject",
+        down_inject: Some(".hc_ffn_down_inject"),
     },
     attention: AttentionNames {
         q: ".attn_q",
@@ -917,14 +1030,90 @@ pub(super) fn weights_of(
                  inject: bool|
      -> Result<(), ModelError> {
         rows.put(id(HyperRole::Norm), format!("{stem}{}", gate.norm))?;
-        for (role, suffix) in [(HyperRole::MixDown, gate.down), (HyperRole::MixUp, gate.up)] {
-            rows.put(id(role), linear(&format!("{stem}{suffix}")))?;
-        }
+        rows.put(id(HyperRole::MixUp), linear(&format!("{stem}{}", gate.up)))?;
         if inject {
+            if let Some(merged_suffix) = gate.down_inject {
+                let merged = linear(&format!("{stem}{merged_suffix}"));
+                if store.contains(&merged) {
+                    let key = WeightKey::from(merged);
+                    let rank = p.hyper.rank();
+                    rows.add(
+                        id(HyperRole::MixDown),
+                        WeightView::RowRange {
+                            key: key.clone(),
+                            rows: 0..rank,
+                        },
+                    )?;
+                    rows.add(
+                        id(HyperRole::Inject),
+                        WeightView::RowRange {
+                            key,
+                            rows: rank..rank + p.hyper.streams(),
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+            rows.put(
+                id(HyperRole::MixDown),
+                linear(&format!("{stem}{}", gate.down)),
+            )?;
             rows.put(
                 id(HyperRole::Inject),
                 linear(&format!("{stem}{}", gate.inject)),
             )?;
+        } else {
+            rows.put(
+                id(HyperRole::MixDown),
+                linear(&format!("{stem}{}", gate.down)),
+            )?;
+        }
+        Ok(())
+    };
+    let full_attention = |rows: &mut TensorRows<'_>,
+                          l: usize,
+                          layer: &dyn Fn(&str) -> String|
+     -> Result<(), ModelError> {
+        let id = |role| WeightId::layer(l, role);
+        let a = &names.attention;
+        for (role, stem) in [
+            (AttnRole::Q, a.q),
+            (AttnRole::K, a.k),
+            (AttnRole::V, a.v),
+            (AttnRole::O, a.o),
+        ] {
+            rows.put(id(WeightRole::Attn(role)), linear(&layer(stem)))?;
+        }
+        for (role, key) in [(AttnRole::QNorm, a.q_norm), (AttnRole::KNorm, a.k_norm)] {
+            rows.put(id(WeightRole::Attn(role)), layer(key))?;
+        }
+        match a.indexer.proj {
+            // The query and key rows are one fused projection, query rows first.
+            IndexerProj::Fused(stem) => {
+                let fused = linear(&layer(stem));
+                let query_rows = p.qsa.query_rows();
+                for (role, range) in [
+                    (QsaRole::Q, 0..query_rows),
+                    (QsaRole::K, query_rows..query_rows + p.qsa.dim()),
+                ] {
+                    let view = WeightView::RowRange {
+                        key: WeightKey::from(fused.as_str()),
+                        rows: range,
+                    };
+                    rows.add(id(WeightRole::Qsa(role)), view)?;
+                }
+            }
+            IndexerProj::Split { q, k } => {
+                for (role, stem) in [(QsaRole::Q, q), (QsaRole::K, k)] {
+                    rows.put(id(WeightRole::Qsa(role)), linear(&layer(stem)))?;
+                }
+            }
+        }
+        for (role, key) in [
+            (QsaRole::QNorm, a.indexer.q_norm),
+            (QsaRole::KNorm, a.indexer.k_norm),
+        ] {
+            rows.put(id(WeightRole::Qsa(role)), layer(key))?;
         }
         Ok(())
     };
@@ -997,50 +1186,12 @@ pub(super) fn weights_of(
             }
         }
         match kind {
-            LayerKind::FullAttention => {
-                let a = &names.attention;
-                for (role, stem) in [
-                    (AttnRole::Q, a.q),
-                    (AttnRole::K, a.k),
-                    (AttnRole::V, a.v),
-                    (AttnRole::O, a.o),
-                ] {
-                    rows.put(id(WeightRole::Attn(role)), linear(&layer(stem)))?;
-                }
-                for (role, key) in [(AttnRole::QNorm, a.q_norm), (AttnRole::KNorm, a.k_norm)] {
-                    rows.put(id(WeightRole::Attn(role)), layer(key))?;
-                }
-                match a.indexer.proj {
-                    // The query and key rows are one fused projection, query rows first.
-                    IndexerProj::Fused(stem) => {
-                        let fused = linear(&layer(stem));
-                        let query_rows = p.qsa.query_rows();
-                        for (role, range) in [
-                            (QsaRole::Q, 0..query_rows),
-                            (QsaRole::K, query_rows..query_rows + p.qsa.dim()),
-                        ] {
-                            let view = WeightView::RowRange {
-                                key: WeightKey::from(fused.as_str()),
-                                rows: range,
-                            };
-                            rows.add(id(WeightRole::Qsa(role)), view)?;
-                        }
-                    }
-                    IndexerProj::Split { q, k } => {
-                        for (role, stem) in [(QsaRole::Q, q), (QsaRole::K, k)] {
-                            rows.put(id(WeightRole::Qsa(role)), linear(&layer(stem)))?;
-                        }
-                    }
-                }
-                for (role, key) in [
-                    (QsaRole::QNorm, a.indexer.q_norm),
-                    (QsaRole::KNorm, a.indexer.k_norm),
-                ] {
-                    rows.put(id(WeightRole::Qsa(role)), layer(key))?;
-                }
-            }
+            LayerKind::FullAttention => full_attention(&mut rows, l, &layer)?,
             LayerKind::LinearAttention => {
-                let mapped = p.layout.gdn().map_layer(&mut rows.map, l, &layer, &linear);
+                let mapped =
+                    p.layout
+                        .gdn()
+                        .map_layer(&mut rows.map, store, &p.gdn, l, &layer, &linear);
                 mapped.map_err(|source| rows.error(source))?;
             }
         }
@@ -1048,6 +1199,90 @@ pub(super) fn weights_of(
     for l in 0..p.kinds.len() {
         let mapped = map_moe_layer(&mut rows.map, store, moe_names, l, p.moe.experts());
         mapped.map_err(|source| rows.error(source))?;
+    }
+    if p.mtp {
+        let l = p.kinds.len();
+        let id = |role| WeightId::layer(l, role);
+        let layer = |suffix: &str| match p.layout {
+            Layout::Hf => format!("mtp.layers.0{suffix}"),
+            Layout::Gguf => format!("blk.{l}{suffix}"),
+        };
+        for (site, gate) in [
+            (HyperSite::Attn, &names.attn_gate),
+            (HyperSite::Mlp, &names.mlp_gate),
+        ] {
+            hyper(
+                &mut rows,
+                &|role| id(WeightRole::Hyper(site, role)),
+                &layer(""),
+                gate,
+                true,
+            )?;
+        }
+        full_attention(&mut rows, l, &layer)?;
+        match p.layout {
+            Layout::Hf => {
+                let mtp_moe = MoeNames {
+                    prefix: "mtp.layers.",
+                    ..*moe_names
+                };
+                map_moe_layer_at(&mut rows.map, store, &mtp_moe, l, 0, p.moe.experts())
+                    .map_err(|source| rows.error(source))?;
+                hyper(
+                    &mut rows,
+                    &|role| id(WeightRole::Hyper(HyperSite::Final, role)),
+                    "mtp.hyper_connection_mixer",
+                    &HF_GATE,
+                    false,
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::ENorm)),
+                    "mtp.pre_fc_norm_embedding.weight".to_string(),
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::HNorm)),
+                    "mtp.pre_fc_norm_hidden.weight".to_string(),
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::FcEmbed)),
+                    linear("mtp.fc_embedding"),
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::FcHidden)),
+                    linear("mtp.fc_hidden"),
+                )?;
+            }
+            Layout::Gguf => {
+                const NEXTN_HEAD: HyperNames = HyperNames {
+                    norm: "hc_head_norm.weight",
+                    down: "hc_head_down",
+                    up: "hc_head_up",
+                    inject: "",
+                    down_inject: None,
+                };
+                map_moe_layer(&mut rows.map, store, moe_names, l, p.moe.experts())
+                    .map_err(|source| rows.error(source))?;
+                hyper(
+                    &mut rows,
+                    &|role| id(WeightRole::Hyper(HyperSite::Final, role)),
+                    &format!("blk.{l}.nextn."),
+                    &NEXTN_HEAD,
+                    false,
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::ENorm)),
+                    format!("blk.{l}.nextn.enorm.weight"),
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::HNorm)),
+                    format!("blk.{l}.nextn.hnorm.weight"),
+                )?;
+                rows.put(
+                    id(WeightRole::Mtp(MtpRole::EhProj)),
+                    linear(&format!("blk.{l}.nextn.eh_proj")),
+                )?;
+            }
+        }
     }
     Ok(rows.finish())
 }

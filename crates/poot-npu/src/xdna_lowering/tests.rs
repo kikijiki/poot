@@ -23,6 +23,7 @@ use poot_target::aie::RegionLimits;
 use poot_target::{AieCaps, AieTargetId, Queried, TargetId, VpuCaps};
 use poot_tensor::DType;
 
+use super::contraction::{contraction_chunk_abi as contraction_abi, contraction_recipe};
 use super::{aie_shape_abi, validate_linked_artifact};
 use crate::test_support::{scripted_toolchain, single_tile_recipe};
 use crate::{AieCompileError, FifoEnd, compile_aie, npu_lowering};
@@ -504,12 +505,16 @@ fn plan_eqn_refuses_for_aie_what_has_no_serialized_schedule() {
         b.reduce(RedOp::Sum, x, 1, false).unwrap()
     });
     assert_eq!(kernel_gen(aie_refusal(&bf16_rows)).0, "serialized_schedule");
-    // A data movement other than a gather reads GPU capabilities.
-    let transpose = graph_of(|b| {
-        let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
-        b.transpose(x, vec![1, 0]).unwrap()
+    // A scatter update remains GPU-only on AIE.
+    let scatter = graph_of(|b| {
+        let base = b.constant("base", TensorType::f32(vec![4, 2])).unwrap();
+        let src = b.constant("src", TensorType::f32(vec![2, 2])).unwrap();
+        let inv = b
+            .constant("inv", TensorType::new(vec![2], DType::I32))
+            .unwrap();
+        b.scatter_update(base, src, inv).unwrap()
     });
-    assert_eq!(aie_refusal(&transpose), Capability::GpuOnly);
+    assert_eq!(aie_refusal(&scatter), Capability::GpuOnly);
     // A collective is a cut between stage programs on every target.
     let reduce = graph_of(|b| {
         let x = b.constant("x", TensorType::f32(vec![2, 3])).unwrap();
@@ -606,9 +611,8 @@ fn a_contraction_is_cut_only_as_far_as_the_tile_memory_requires() {
     // that leave room for a run.
     let (tiles, steps) = planned_tiling([64, 64, 512]);
     assert_eq!((tiles, steps), (8, 4));
-    // `A` alone over one run of one element, 16384 x 1 x 8 bytes, plus the narrowest output column, is past
-    // the tile: no tiling exists, because `M` is not cut.
-    let refused = matmul_graph(vec![8192, 4], vec![4, 4], DType::F32);
+    // Prime M = 8191 (> 4096) and prime K = 8191 cannot be cut across invocations, tiles, or runs: no tiling exists.
+    let refused = matmul_graph(vec![8191, 8191], vec![8191, 4], DType::F32);
     match plan_aie_with(&refused, xdna_like_caps()) {
         Err(PlanError::Refused(refusal)) => assert_eq!(refusal.missing, Capability::AieSchedule),
         other => panic!(
@@ -639,7 +643,8 @@ fn the_shim_bounds_are_on_the_loops_the_driver_passes() {
     assert_eq!(planned_tiling([8, 2048, 2048]), (8, 128));
     assert_eq!(planned_tiling([64, 2048, 512]), (8, 128));
     assert_eq!(planned_tiling([1100, 1, 8]), (2, 1));
-    assert_eq!(matmul_refusal([2000, 4, 1]), Capability::AieSchedule);
+    // Prime M = 5003 (> MAX_INVOCATIONS) with K = 8192 (too wide for Mode M) has no tiling.
+    assert_eq!(matmul_refusal([5003, 8192, 1]), Capability::AieSchedule);
 }
 
 /// POOT-1283: the transfers on each side of the shim's loop bound, as `aiecc` was measured to take them
@@ -769,7 +774,8 @@ fn compiled_matmul_with(
 #[test]
 fn a_matrix_unit_fit_refusal_is_reported_by_its_own_cause() {
     use poot_graph_ir::MatmulPrecision;
-    for extents in [[4, 8, 8128], [1020, 8, 8], [36, 520, 1000]] {
+    // Non-multiple-of-8 K or N, or prime M > MAX_INVOCATIONS with K too wide to fit Mode M.
+    for extents in [[4, 12, 8], [4, 16, 12], [5003, 8192, 8]] {
         assert_eq!(
             compile_refusal(compiled_matmul(
                 extents,
@@ -781,10 +787,10 @@ fn a_matrix_unit_fit_refusal_is_reported_by_its_own_cause() {
         );
     }
     let mut short = xdna_like_caps();
-    short.region.core_work_per_run = Queried::Known(256);
+    short.region.core_work_per_run = Queried::Known(64);
     let limited = |weight| {
         compiled_matmul_with(
-            [4, 8, 16],
+            [1, 8, 16],
             weight,
             MatmulPrecision::DEFAULT,
             short,
@@ -795,8 +801,8 @@ fn a_matrix_unit_fit_refusal_is_reported_by_its_own_cause() {
         compile_refusal(limited(DType::BF16)),
         Capability::AieLimit(AieLimitRefusal::Exceeded {
             resource: "core work per run",
-            needed: 320,
-            available: 256,
+            needed: 80,
+            available: 64,
         })
     );
     // The scalar schedule cuts the 16 columns over 4 tiles of 4, under the limit, which the matrix unit's whole
@@ -830,14 +836,16 @@ impl NpuLowering for FaultyMatrixUnit {
 
     fn tile_contraction(
         &self,
-        extents: [usize; 3],
+        extents: [usize; 4],
         multiply: AieMultiply,
         target: AieTargetId,
         caps: &AieCaps,
     ) -> Result<ContractionTiling, Capability> {
         match multiply {
-            AieMultiply::Bf16Fragments { .. } => Err(recipe_fault()),
-            AieMultiply::ScalarF32 => self
+            AieMultiply::Bf16Fragments { .. } | AieMultiply::Bf16FragmentsTransposed { .. } => {
+                Err(recipe_fault())
+            }
+            AieMultiply::ScalarF32 | AieMultiply::ScalarTransposed { .. } => self
                 .0
                 .lowering()
                 .tile_contraction(extents, multiply, target, caps),
@@ -997,8 +1005,8 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
         contraction_of(&program),
         (OperandPrecision::Exact, AieMultiply::ScalarF32, (1, 1)),
     );
-    // Rows, `K` and columns that are not whole 4 x 8 x 8 fragments: the pass leaves each exact.
-    for extents in [[6, 16, 8], [4, 12, 8], [4, 16, 12]] {
+    // `K` and columns that are not whole 8-element fragments: the pass leaves F32 exact and refuses BF16.
+    for extents in [[4, 12, 8], [4, 16, 12]] {
         let program = compiled_matmul(extents, DType::F32, MatmulPrecision::DEFAULT).unwrap();
         assert_eq!(
             contraction_of(&program),
@@ -1012,6 +1020,15 @@ fn a_narrowed_matmul_plans_on_the_aie_matrix_unit() {
                 MatmulPrecision::DEFAULT
             )),
             Capability::AieSchedule,
+            "{extents:?}"
+        );
+    }
+    // Non-multiple-of-4 rows (including M=1 vocab head) now plan on the matrix unit.
+    for extents in [[1, 16, 8], [6, 16, 8]] {
+        let program = compiled_matmul(extents, DType::BF16, MatmulPrecision::DEFAULT).unwrap();
+        assert_eq!(
+            contraction_of(&program),
+            (narrow, fragments(FragmentOperand::Bf16), (1, 1)),
             "{extents:?}"
         );
     }
@@ -1069,9 +1086,8 @@ fn the_matrix_units_windows_deliver_its_fragment_blocks() {
         a: FragmentOperand::F32,
         b: FragmentOperand::Bf16,
     };
-    let abi = super::contraction_abi(tiling, multiply).unwrap();
-    let recipe =
-        super::contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2).unwrap();
+    let abi = contraction_abi(tiling, multiply).unwrap();
+    let recipe = contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2).unwrap();
     let host = |fifo: usize| match recipe.fifos()[fifo].producer {
         FifoEnd::Host { binding, window } => (binding, window),
         FifoEnd::Tile { .. } => panic!("FIFO {fifo} is not the host's to fill"),
@@ -1108,7 +1124,7 @@ fn the_matrix_units_windows_deliver_its_fragment_blocks() {
             let b_run = &b_runs[step * run_k * tile_n..][..run_k * tile_n];
             let k0 = step * run_k;
             for kb in 0..blocks.k_blocks {
-                for mb in 0..blocks.row_blocks {
+                for mb in 0..blocks.full_row_blocks() {
                     for i in 0..32 {
                         let (row, column) = (mb * 4 + i / 8, k0 + kb * 8 + i % 8);
                         assert_eq!(
@@ -1176,9 +1192,9 @@ fn a_run_count_past_the_recipes_range_is_refused_by_name() {
     let steps = 1usize << 32;
     let tiling = poot_kernelgen::ContractionTiling::new(1, steps, 1, 1, steps).unwrap();
     let multiply = poot_kernelgen::AieMultiply::ScalarF32;
-    let abi = super::contraction_abi(tiling, multiply).unwrap();
+    let abi = contraction_abi(tiling, multiply).unwrap();
     assert_eq!(
-        super::contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2),
+        contraction_recipe(tiling, multiply, abi, [0, 1, 2], AieTargetId::Xdna2),
         Err(AieAbiRefusal::Recipe(AieAbiMismatch::RunCount {
             steps: 1 << 32
         }))
@@ -1203,10 +1219,10 @@ fn a_contraction_longer_than_a_run_may_be_is_split_further_or_refused() {
     assert_eq!(planned_tiling([4, 61440, 720]), (15, 480));
     assert_eq!(planned_tiling([32, 1 << 18, 1]).0, 1);
     assert_eq!(
-        matmul_refusal([32, 1 << 19, 1]),
+        matmul_refusal([1, 1 << 24, 1]),
         Capability::AieLimit(AieLimitRefusal::Exceeded {
             resource: "core work per run",
-            needed: 32 * ((1 << 19) + 2 * 4096),
+            needed: (1 << 24) + 2 * 8192,
             available: 12_000_000
         })
     );
@@ -1233,7 +1249,14 @@ fn a_contraction_longer_than_a_run_may_be_is_split_further_or_refused() {
 /// memory cap). Either one alone leaves it answering.
 #[test]
 fn a_contraction_of_any_number_of_rows_is_refused_without_listing_them() {
-    assert_eq!(matmul_refusal([1 << 40, 64, 15]), Capability::AieSchedule);
+    assert_eq!(matmul_refusal([1 << 40, 8191, 15]), Capability::AieSchedule);
+    assert!(matches!(
+        matmul_refusal([1 << 40, 64, 15]),
+        Capability::AieLimit(AieLimitRefusal::Exceeded {
+            resource: "core work per run",
+            ..
+        })
+    ));
 }
 
 /// The refusal the planner gives `[m, k] x [k, n]` on [`xdna_like_caps`].
@@ -1257,15 +1280,16 @@ fn matmul_refusal([m, k, n]: [usize; 3]) -> Capability {
 fn a_transfer_stride_past_the_shim_bound_is_refused() {
     let k = 1 << 20;
     assert_eq!(planned_tiling([2, k, 1]), (1, 2048));
-    assert_eq!(matmul_refusal([2, k + 512, 1]), Capability::AieSchedule);
+    // Prime M = 5003 (> MAX_INVOCATIONS = 4096) cannot split M across invocations, so A's row stride stays k + 512 > 2^20.
+    assert_eq!(matmul_refusal([5003, k + 512, 1]), Capability::AieSchedule);
 }
 
-/// POOT-1283: what has no AIE contraction schedule is refused by name, through the ordinary planner: a batched
-/// matmul, a narrow-float one, and (a limit nobody measured) any of them on an unmeasured part.
+/// POOT-1283: what has no AIE contraction schedule is refused by name, through the ordinary planner: a
+/// non-trivial broadcast batch matmul, a narrow-float one, and any of them on an unmeasured part.
 #[test]
 fn a_contraction_with_no_aie_schedule_is_a_typed_refusal() {
-    let batched = matmul_graph(vec![2, 3, 4], vec![2, 4, 5], DType::F32);
-    assert_eq!(aie_refusal(&batched), Capability::AieSchedule);
+    let broadcast_batched = matmul_graph(vec![2, 1, 3, 4], vec![1, 3, 4, 5], DType::F32);
+    assert_eq!(aie_refusal(&broadcast_batched), Capability::AieSchedule);
     let bf16 = matmul_graph(vec![2, 3], vec![3, 4], DType::BF16);
     assert_eq!(aie_refusal(&bf16), Capability::DtypeLowering);
     let plain = matmul_graph(vec![2, 3], vec![3, 4], DType::F32);
@@ -1704,4 +1728,468 @@ fn validate_shim_transfer_enforces_outer_repeat_and_inner_loop_bounds() {
     assert!(check([4, 1, 1023, 16], [0, 0, 32, 1]).is_ok());
     assert!(check([4, 1, 1024, 16], [0, 0, 32, 1]).is_err());
     assert!(check([4, 2000, 2, 16], [0, 64, 32, 1]).is_ok());
+}
+
+/// POOT-1724: reshape aliases with zero dispatch, and oversized broadcast, slice (including odd-offset BF16),
+/// transpose (F32 activations and BF16 weights up to `[151936, 896]`), and concat (2-way core and 3-way
+/// disjoint-drain) all build valid XDNA2 link recipes within every hardware limit.
+#[test]
+fn aie_movement_ops_plan_and_tile_within_xdna2_limits() {
+    use poot_graph_plan::{AieSchedule, Plan};
+    use poot_kernelgen::{AieRunTiling, ConcatCut, SliceCut};
+
+    let caps = xdna_like_caps();
+
+    // Reshape -> Plan::Alias (F32 and scalar I32).
+    let reshape_g = graph_of(|b| {
+        let x = b
+            .constant("x", TensorType::new(vec![1, 1], DType::I32))
+            .unwrap();
+        b.reshape(x, vec![]).unwrap()
+    });
+    let planned = plan_aie_with(&reshape_g, caps).unwrap();
+    assert!(matches!(planned.plan, Plan::Alias(_)));
+
+    // Broadcast `[1, 2, 1, 256, 64] -> [1, 2, 7, 256, 64]` -> Prefix tiling with outer stride-0 repeat.
+    let bcast_g = graph_of(|b| {
+        let x = b
+            .constant("x", TensorType::f32(vec![1, 2, 1, 256, 64]))
+            .unwrap();
+        b.broadcast(x, vec![1, 2, 7, 256, 64]).unwrap()
+    });
+    let prog = compile_aie_program(&bcast_g, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Run(run),
+            ..
+        } if matches!(run.tiling, AieRunTiling::Prefix { .. })
+    ));
+
+    // Odd-offset BF16 slice `[512, 64] -> [512, 16]` at start=3 -> SliceCut::AlignedOuter.
+    let slice_g = graph_of(|b| {
+        let x = b
+            .constant("x", TensorType::new(vec![512, 64], DType::BF16))
+            .unwrap();
+        b.slice(x, 1, 3, 19).unwrap()
+    });
+    let prog = compile_aie_program(&slice_g, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Run(run),
+            ..
+        } if matches!(run.tiling, AieRunTiling::Slice { cut: SliceCut::AlignedOuter { .. }, .. })
+    ));
+
+    // Vocab BF16 transpose `[151936, 896] -> [896, 151936]` -> Transpose2d within XDNA2 limits.
+    let tx_g = graph_of(|b| {
+        let w = b
+            .constant("w", TensorType::new(vec![151_936, 896], DType::BF16))
+            .unwrap();
+        b.transpose(w, vec![1, 0]).unwrap()
+    });
+    let prog = compile_aie_program(&tx_g, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Run(run),
+            ..
+        } if matches!(run.tiling, AieRunTiling::Transpose2d { .. })
+    ));
+
+    // 3-way concat (exceeds tile_input_channels = 2) -> ConcatCut::DisjointDrain.
+    let concat_g = graph_of(|b| {
+        let a = b.constant("a", TensorType::f32(vec![8, 16])).unwrap();
+        let c = b.constant("b", TensorType::f32(vec![8, 32])).unwrap();
+        let d = b.constant("c", TensorType::f32(vec![8, 16])).unwrap();
+        b.concat(1, &[a, c, d]).unwrap()
+    });
+    let prog = compile_aie_program(&concat_g, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Run(run),
+            ..
+        } if matches!(run.tiling, AieRunTiling::Concat { cut: ConcatCut::DisjointDrain { .. }, .. })
+    ));
+}
+
+/// POOT-1724: BF16 embedding gather `BF16[151936, 896]` by `I32[1, 64]` cuts via `GatherCut::Axis` with a
+/// 1-word `I32` tile-local scratch cursor (`AieScratch`), serialized in canonical text and validated by
+/// `check_tile` (refusing missing or read-only scratch).
+#[test]
+fn aie_bf16_embedding_gather_uses_axis_cut_with_tile_scratch() {
+    use poot_graph_plan::AieSchedule;
+    use poot_kernelgen::{AieRunTiling, GatherCut};
+    use poot_target::{ArgAccess, ElementKind};
+
+    let caps = xdna_like_caps();
+    let g = graph_of(|b| {
+        let table = b
+            .constant("embed", TensorType::new(vec![151_936, 896], DType::BF16))
+            .unwrap();
+        let ids = b
+            .constant("ids", TensorType::new(vec![1, 64], DType::I32))
+            .unwrap();
+        b.gather(table, 0, ids).unwrap()
+    });
+    let prog = compile_aie_program(&g, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, programs) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Run(run),
+            ..
+        } if matches!(run.tiling, AieRunTiling::Gather { cut: GatherCut::Axis { .. }, .. })
+    ));
+    assert!(recipe.canonical().contains(";scratch=1:I32"));
+    assert_eq!(programs.len(), recipe.tiles().len());
+    for (tile_idx, program) in programs.iter().enumerate() {
+        assert!(
+            program.carried.is_some(),
+            "GatherCut::Axis must provide a carried body"
+        );
+        for body in [program.body, program.carried.unwrap()] {
+            let args: Vec<_> = poot_codegen::try_arg_schema(body)
+                .unwrap()
+                .iter()
+                .map(|a| (a.element(), a.access()))
+                .collect();
+            recipe.check_tile(tile_idx, body.has_trap(), &args).unwrap();
+        }
+    }
+    // Check that `check_tile` refuses a body that omits the scratch parameter or binds it read-only.
+    let bad_missing = vec![
+        (ElementKind::Bf16, ArgAccess::Read),
+        (ElementKind::I32, ArgAccess::Read),
+        (ElementKind::Bf16, ArgAccess::Write),
+    ];
+    assert!(recipe.check_tile(0, false, &bad_missing).is_err());
+    let bad_readonly = vec![
+        (ElementKind::Bf16, ArgAccess::Read),
+        (ElementKind::I32, ArgAccess::Read),
+        (ElementKind::Bf16, ArgAccess::Write),
+        (ElementKind::I32, ArgAccess::Read),
+    ];
+    assert!(recipe.check_tile(0, false, &bad_readonly).is_err());
+}
+
+/// POOT-1724: runtime-index `DynamicUpdateSlice` into F32 and BF16 KV state `[1, 2, 256, 64]` uses a 3-tile
+/// pipeline (`mask`, `place`, `merge`) per group so every tile respects `tile_input_channels = 2` while
+/// broadcasting the runtime `I32` index on-chip and keeping intermediate FIFOs off host memory.
+#[test]
+fn aie_runtime_dynamic_update_slice_uses_three_tile_pipeline_within_two_input_channels() {
+    use poot_graph_plan::AieSchedule;
+    use poot_kernelgen::AieRunTiling;
+
+    let caps = xdna_like_caps();
+    for kv_dtype in [DType::F32, DType::BF16] {
+        let g = graph_of(|b| {
+            let base = b
+                .constant("kv", TensorType::new(vec![1, 2, 256, 64], kv_dtype))
+                .unwrap();
+            let upd = b
+                .constant("upd", TensorType::f32(vec![1, 2, 64, 64]))
+                .unwrap();
+            let pos = b
+                .constant("pos", TensorType::new(vec![], DType::I32))
+                .unwrap();
+            b.dynamic_update_slice_dyn(base, upd, pos, 2).unwrap()
+        });
+        let prog = compile_aie_program(&g, caps);
+        let [region] = prog.regions() else {
+            panic!("one region expected for {kv_dtype:?}");
+        };
+        let (recipe, programs) = super::region_link(&prog, region).unwrap();
+        super::validate_region_recipe(&recipe, &caps).unwrap();
+        assert!(matches!(
+            prog.kernel_choice(last_eqn(prog.graph())),
+            KernelChoice::Serialized {
+                schedule: AieSchedule::Run(run),
+                ..
+            } if matches!(
+                run.tiling,
+                AieRunTiling::UpdateSlice {
+                    runtime_index: true,
+                    ..
+                }
+            )
+        ));
+        assert!(recipe.tiles().len().is_multiple_of(3));
+        for (tile_idx, program) in programs.iter().enumerate() {
+            let (reads, writes) = recipe.tile_streams(tile_idx);
+            assert!(reads <= 2 && writes <= 2);
+            let args: Vec<_> = poot_codegen::try_arg_schema(program.body)
+                .unwrap()
+                .iter()
+                .map(|a| (a.element(), a.access()))
+                .collect();
+            recipe
+                .check_tile(tile_idx, program.body.has_trap(), &args)
+                .unwrap();
+        }
+    }
+}
+
+/// POOT-1724: `MatMul(x, Transpose([1, 0], w))` over a BF16 checkpoint weight folds into `DenseContraction`
+/// on AIE (eliminating `Transpose` with zero per-step copy) and reads `[N, K]` with a 3-loop shim transfer.
+#[test]
+fn aie_dense_contraction_folds_transposed_bf16_weight_with_three_loop_dma() {
+    use poot_graph_ir::{MatmulPrecision, OpKind};
+    use poot_graph_plan::{AieSchedule, CompileLimits, CompileOptions, compile};
+
+    let caps = xdna_like_caps();
+    let g = graph_of(|b| {
+        let x = b.constant("x", TensorType::f32(vec![16, 128])).unwrap();
+        let w = b
+            .constant("w", TensorType::new(vec![64, 128], DType::BF16))
+            .unwrap();
+        let wt = b.transpose(w, vec![1, 0]).unwrap();
+        b.matmul(x, wt).unwrap()
+    });
+    for precision in [MatmulPrecision::Narrow, MatmulPrecision::Exact] {
+        let prog = compile(
+            &g,
+            &Target::Npu(NpuTarget::Aie {
+                target: AieTargetId::Xdna2,
+                caps,
+            }),
+            &CompileOptions {
+                npu: Some(crate::npu_lowering()),
+                matmul_precision: precision,
+                ..CompileOptions::new(CompileLimits::STANDARD)
+            },
+        )
+        .unwrap();
+        assert!(
+            !prog
+                .graph()
+                .eqns()
+                .iter()
+                .any(|e| matches!(e.op, OpKind::Transpose { .. })),
+            "{precision:?}: Transpose must be folded away"
+        );
+        let [region] = prog.regions() else {
+            panic!("one region expected");
+        };
+        let (recipe, _) = super::region_link(&prog, region).unwrap();
+        super::validate_region_recipe(&recipe, &caps).unwrap();
+        let dc = prog
+            .graph()
+            .eqns()
+            .iter()
+            .find(|e| matches!(e.op, OpKind::DenseContraction { .. }))
+            .unwrap();
+        let KernelChoice::Serialized {
+            schedule: AieSchedule::Contraction(c),
+            ..
+        } = prog.kernel_choice(dc)
+        else {
+            panic!("expected contraction schedule");
+        };
+        assert!(c.multiply.b_transposed());
+        // Weight binding is `[64, 128]` (checkpoint `[N, K]`, not transposed `[128, 64]`).
+        assert_eq!(recipe.abi().bindings()[1].dims(), &[64, 128]);
+        // Every shim window on the weight binding has at most 3 loops.
+        for window in recipe.host_windows() {
+            assert!(window.loops().count() <= 3);
+        }
+    }
+}
+
+/// POOT-1726: greedy `SampleToken` plans uncut when it fits one tile, row-cut when multiple rows exceed
+/// tile SRAM while one row fits, and vocab-streamed with a 5-word `I32` scratch state across Qwen2.5-0.5B
+/// vocabulary size `151_936`; stochastic rules stay refused with `Capability::GpuOnly` and zero-element
+/// logits are refused by the AIE ABI.
+#[test]
+fn aie_greedy_pick_plans_whole_row_cut_and_vocab_stream_with_scratch() {
+    use poot_graph_ir::op::SampleRule;
+    use poot_graph_plan::AieSchedule;
+    use poot_kernelgen::{AieRunTiling, ErrorBound, GreedyPickCut};
+    use poot_target::{ArgAccess, ElementKind};
+
+    let caps = xdna_like_caps();
+
+    // 1. Small `[3, 1000] -> [3, 2]` stays uncut (`AieSchedule::Whole`).
+    let small = graph_of(|b| {
+        let logits = b
+            .constant("logits", TensorType::f32(vec![3, 1000]))
+            .unwrap();
+        b.sample_token(SampleRule::Greedy, logits, None, None, None)
+            .unwrap()
+    });
+    let prog = compile_aie_program(&small, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected for small greedy pick");
+    };
+    let (recipe, programs) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Whole,
+            contract,
+            ..
+        } if contract.bound == ErrorBound::Exact
+    ));
+    assert_eq!(programs.len(), 1);
+    assert!(programs[0].carried.is_none());
+
+    // 2. Multi-row `[4, 5000] -> [4, 2]` cuts across rows (`GreedyPickCut::Rows`).
+    let row_cut = graph_of(|b| {
+        let logits = b
+            .constant("logits", TensorType::f32(vec![4, 5000]))
+            .unwrap();
+        b.sample_token(SampleRule::Greedy, logits, None, None, None)
+            .unwrap()
+    });
+    let prog = compile_aie_program(&row_cut, caps);
+    let [region] = prog.regions() else {
+        panic!("one region expected for row-cut greedy pick");
+    };
+    let (recipe, programs) = super::region_link(&prog, region).unwrap();
+    super::validate_region_recipe(&recipe, &caps).unwrap();
+    assert!(matches!(
+        prog.kernel_choice(last_eqn(prog.graph())),
+        KernelChoice::Serialized {
+            schedule: AieSchedule::Run(run),
+            ..
+        } if matches!(
+            run.tiling,
+            AieRunTiling::GreedyPick {
+                cut: GreedyPickCut::Rows { .. },
+                ..
+            }
+        )
+    ));
+    for (tile_idx, program) in programs.iter().enumerate() {
+        assert!(program.carried.is_none());
+        let args: Vec<_> = poot_codegen::try_arg_schema(program.body)
+            .unwrap()
+            .iter()
+            .map(|a| (a.element(), a.access()))
+            .collect();
+        recipe
+            .check_tile(tile_idx, program.body.has_trap(), &args)
+            .unwrap();
+    }
+
+    // 3. Qwen2.5-0.5B `[1, 1, 151_936] -> [1, 1, 2]` and `[4, 151_936] -> [4, 2]` stream along vocab
+    //    with a 5-word `I32` tile-local scratch state and first/carried bodies.
+    for shape in [vec![1, 1, 151_936], vec![4, 151_936]] {
+        let vocab_g = graph_of(|b| {
+            let logits = b
+                .constant("logits", TensorType::f32(shape.clone()))
+                .unwrap();
+            b.sample_token(SampleRule::Greedy, logits, None, None, None)
+                .unwrap()
+        });
+        let prog = compile_aie_program(&vocab_g, caps);
+        let [region] = prog.regions() else {
+            panic!("one region expected for {shape:?}");
+        };
+        let (recipe, programs) = super::region_link(&prog, region).unwrap();
+        super::validate_region_recipe(&recipe, &caps).unwrap();
+        assert!(matches!(
+            prog.kernel_choice(last_eqn(prog.graph())),
+            KernelChoice::Serialized {
+                schedule: AieSchedule::Run(run),
+                ..
+            } if matches!(
+                run.tiling,
+                AieRunTiling::GreedyPick {
+                    cut: GreedyPickCut::Vocab { chunk_v: 4748 },
+                    ..
+                }
+            )
+        ));
+        assert!(recipe.canonical().contains(";scratch=5:I32"));
+        assert_eq!(programs.len(), recipe.tiles().len());
+        for (tile_idx, program) in programs.iter().enumerate() {
+            let carried = program
+                .carried
+                .expect("GreedyPickCut::Vocab must provide a carried body");
+            for body in [program.body, carried] {
+                let args: Vec<_> = poot_codegen::try_arg_schema(body)
+                    .unwrap()
+                    .iter()
+                    .map(|a| (a.element(), a.access()))
+                    .collect();
+                recipe.check_tile(tile_idx, body.has_trap(), &args).unwrap();
+            }
+        }
+        // check_tile refuses a body missing the scratch buffer.
+        let bad = vec![
+            (ElementKind::F32, ArgAccess::Read),
+            (ElementKind::I32, ArgAccess::Write),
+        ];
+        assert!(recipe.check_tile(0, false, &bad).is_err());
+    }
+
+    // 4. Non-greedy rules remain refused with Capability::GpuOnly.
+    for rule in [
+        SampleRule::Gumbel,
+        SampleRule::GumbelTopK,
+        SampleRule::GumbelTopKTopP,
+    ] {
+        let g = graph_of(|b| {
+            let logits = b.constant("logits", TensorType::f32(vec![2, 16])).unwrap();
+            let noise = b.constant("noise", TensorType::f32(vec![2, 16])).unwrap();
+            let params_cols = if rule == SampleRule::GumbelTopKTopP {
+                4
+            } else {
+                3
+            };
+            let params = b
+                .constant("params", TensorType::f32(vec![2, params_cols]))
+                .unwrap();
+            let top_k = if rule == SampleRule::Gumbel {
+                None
+            } else {
+                Some(
+                    b.constant("top_k", TensorType::new(vec![2], DType::I32))
+                        .unwrap(),
+                )
+            };
+            b.sample_token(rule, logits, Some(noise), Some(params), top_k)
+                .unwrap()
+        });
+        assert_eq!(aie_refusal(&g), Capability::GpuOnly, "{rule:?}");
+    }
+
+    // 5. Zero-element logits are refused by the AIE ABI.
+    let empty = graph_of(|b| {
+        let logits = b.constant("logits", TensorType::f32(vec![1, 0])).unwrap();
+        b.sample_token(SampleRule::Greedy, logits, None, None, None)
+            .unwrap()
+    });
+    assert!(
+        matches!(aie_refusal(&empty), Capability::AieAbi(_)),
+        "expected AieAbi refusal for empty vocab"
+    );
 }

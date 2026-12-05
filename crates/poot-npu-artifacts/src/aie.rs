@@ -558,16 +558,172 @@ pub fn check_aie_bindings(
     Ok(())
 }
 
+/// How one linked contraction artifact is replayed across sequential chunks of a larger contraction
+/// `[batch, m, k] x [batch, k, n]` (or `[m, k] x [n, k]` when `b_transposed` is true).
+///
+/// The linked xclbin and instruction stream are specialized for one chunk `[cb, cm, k] x [cb, k, cn]`
+/// (with `cb = batch / inv_b`, `cm = m / inv_m`, `cn = n / inv_n`), keeping one hardware context while
+/// staying within the device's per-run work and DMA limits. Invariant: `inv_m == 1 || cb == 1`, so each
+/// chunk of `A` is one contiguous host slice and each chunk of `C` is one contiguous or 2D-strided host
+/// slice; `b_transposed` requires `batch == 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AieContractionChunks {
+    batch: u64,
+    m: u64,
+    k: u64,
+    n: u64,
+    inv_b: u32,
+    inv_m: u32,
+    inv_n: u32,
+    b_transposed: bool,
+    same_operand: bool,
+}
+
+impl AieContractionChunks {
+    /// Construct validated chunk metadata for a multi-invocation contraction (`inv_b * inv_m * inv_n > 1`)
+    /// over `extents = [batch, m, k, n]` and `invocations = [inv_b, inv_m, inv_n]`.
+    /// Returns `None` if any extent or split is zero, a split does not divide its extent, total invocations
+    /// is 1 or overflows `u32`, `inv_m > 1 && batch / inv_b > 1`, `b_transposed && batch > 1`, or any element
+    /// product overflows `u64`.
+    pub fn new(
+        [batch, m, k, n]: [u64; 4],
+        [inv_b, inv_m, inv_n]: [u32; 3],
+        b_transposed: bool,
+        same_operand: bool,
+    ) -> Option<Self> {
+        let inv_b64 = u64::from(inv_b);
+        let inv_m64 = u64::from(inv_m);
+        let inv_n64 = u64::from(inv_n);
+        if [batch, m, k, n, inv_b64, inv_m64, inv_n64].contains(&0) {
+            return None;
+        }
+        let invocations = inv_b.checked_mul(inv_m)?.checked_mul(inv_n)?;
+        if invocations <= 1 {
+            return None;
+        }
+        if !batch.is_multiple_of(inv_b64)
+            || !m.is_multiple_of(inv_m64)
+            || !n.is_multiple_of(inv_n64)
+        {
+            return None;
+        }
+        let cb = batch / inv_b64;
+        if inv_m > 1 && cb > 1 {
+            return None;
+        }
+        if b_transposed && batch > 1 {
+            return None;
+        }
+        // Check whole-tensor element products fit in u64 (chunk products are <= whole products).
+        batch.checked_mul(m)?.checked_mul(k)?;
+        batch.checked_mul(k)?.checked_mul(n)?;
+        batch.checked_mul(m)?.checked_mul(n)?;
+        Some(Self {
+            batch,
+            m,
+            k,
+            n,
+            inv_b,
+            inv_m,
+            inv_n,
+            b_transposed,
+            same_operand,
+        })
+    }
+
+    /// Whole batch extent.
+    pub const fn batch(&self) -> u64 {
+        self.batch
+    }
+
+    /// Whole row extent.
+    pub const fn m(&self) -> u64 {
+        self.m
+    }
+
+    /// Contracted extent.
+    pub const fn k(&self) -> u64 {
+        self.k
+    }
+
+    /// Whole column extent.
+    pub const fn n(&self) -> u64 {
+        self.n
+    }
+
+    /// Sequential invocations along batch.
+    pub const fn inv_b(&self) -> u32 {
+        self.inv_b
+    }
+
+    /// Sequential invocations along `M`.
+    pub const fn inv_m(&self) -> u32 {
+        self.inv_m
+    }
+
+    /// Sequential invocations along `N`.
+    pub const fn inv_n(&self) -> u32 {
+        self.inv_n
+    }
+
+    /// Total sequential invocations of the chunk kernel (`inv_b * inv_m * inv_n`).
+    pub const fn invocations(&self) -> u32 {
+        self.inv_b * self.inv_m * self.inv_n
+    }
+
+    /// Batch elements per chunk (`batch / inv_b`).
+    pub const fn chunk_b(&self) -> u64 {
+        self.batch / self.inv_b as u64
+    }
+
+    /// Rows per chunk (`m / inv_m`).
+    pub const fn chunk_m(&self) -> u64 {
+        self.m / self.inv_m as u64
+    }
+
+    /// Columns per chunk (`n / inv_n`).
+    pub const fn chunk_n(&self) -> u64 {
+        self.n / self.inv_n as u64
+    }
+
+    /// Whether `B` is stored in transposed `[N, K]` layout (`DenseContraction`).
+    pub const fn b_transposed(&self) -> bool {
+        self.b_transposed
+    }
+
+    /// Whether the dispatch binds one input buffer for both `A` and `B` (`x @ x`).
+    pub const fn same_operand(&self) -> bool {
+        self.same_operand
+    }
+
+    /// Whole-tensor element counts `[A, B, C]`.
+    pub const fn whole_elements(&self) -> [u64; 3] {
+        [
+            self.batch * self.m * self.k,
+            self.batch * self.k * self.n,
+            self.batch * self.m * self.n,
+        ]
+    }
+
+    /// Per-chunk element counts `[A_chunk, B_chunk, C_chunk]` matching the linked artifact's ABI.
+    pub const fn chunk_elements(&self) -> [u64; 3] {
+        let (cb, cm, cn) = (self.chunk_b(), self.chunk_m(), self.chunk_n());
+        [cb * cm * self.k, cb * self.k * cn, cb * cm * cn]
+    }
+}
+
 /// One run of an AIE kernel: its instruction stream executes once over the dispatch's host buffer objects
 /// (the `inputs` then the `output`, in the kernel's shape-ABI binding order) and ends; there is no grid.
 /// It names the target the kernel was linked for and the stream's length in 32-bit instruction words (a
-/// loaded artifact's stream is validated non-empty and word-aligned). A device implementation (POOT-641)
-/// must read `instruction_words` and refuse an invocation that disagrees with the stream of the kernel it
-/// loaded; the GPU devices read only `target`, to refuse the launch kind.
+/// loaded artifact's stream is validated non-empty and word-aligned). When a contraction is split across
+/// sequential chunks of one linked artifact, `chunks` describes how host slices map onto the chunk ABI.
+/// A device implementation (POOT-641) must read `instruction_words` and refuse an invocation that disagrees
+/// with the stream of the kernel it loaded; the GPU devices read only `target`, to refuse the launch kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AieInvocation {
     target: AieTargetId,
     instruction_words: NonZeroU32,
+    chunks: Option<AieContractionChunks>,
 }
 
 impl AieInvocation {
@@ -576,7 +732,14 @@ impl AieInvocation {
         Self {
             target,
             instruction_words,
+            chunks: None,
         }
+    }
+
+    /// Attach multi-invocation chunk metadata to this invocation.
+    pub const fn with_chunks(mut self, chunks: AieContractionChunks) -> Self {
+        self.chunks = Some(chunks);
+        self
     }
 
     /// The target the kernel was linked for.
@@ -587,5 +750,10 @@ impl AieInvocation {
     /// The instruction stream's length, in 32-bit words.
     pub const fn instruction_words(&self) -> NonZeroU32 {
         self.instruction_words
+    }
+
+    /// Multi-invocation contraction chunk metadata, if this dispatch replays one chunk artifact over slices.
+    pub const fn chunks(&self) -> Option<AieContractionChunks> {
+        self.chunks
     }
 }

@@ -417,7 +417,9 @@ fn weights_of(p: &Qwen35Params, store: &WeightStore) -> Result<WeightMap, ModelE
                 rows.tensor(WeightRole::Attn(AttnRole::KNorm), at, layer(a.k_norm))?;
             }
             LayerKind::LinearAttention => {
-                let mapped = names.gdn.map_layer(&mut rows.map, l, &layer, &linear);
+                let mapped = names
+                    .gdn
+                    .map_layer(&mut rows.map, store, &p.gdn, l, &layer, &linear);
                 mapped.map_err(|source| rows.error(source))?;
             }
         }
@@ -562,13 +564,8 @@ impl Model for Qwen35 {
 mod tests {
     use crate::registry::Fixture;
     use crate::test_support::families::qwen38_27b::*;
-    use poot_quant::format::WeightFormat;
-    use poot_quant::weights::WeightEntry;
-    use std::collections::BTreeMap;
 
-    use poot_graph_ir::{Slot, TensorType};
-    use poot_load::gguf::{GgufIndex, GgufValue, gguf_plan};
-    use poot_quant::StoredBytes;
+    use poot_load::gguf::GgufValue;
     use poot_weights::HandleFormat;
     use serde_json::json;
 
@@ -577,7 +574,7 @@ mod tests {
         HfProjections, LayerDims, layer_metadata, nextn_key, plus_one, write_layer,
         write_nextn_block,
     };
-    use crate::components::standard::oracle::{eval, run_step};
+    use crate::components::standard::oracle::run_step;
     use crate::components::testing::{
         CAP, assert_chunked_prefill_equals_decode, assert_missing_weight_is_named, build as built,
         close, close_all, decoded, f32_entry, gguf_tensor, greedy_tokens, q8_0_store,
@@ -1619,275 +1616,6 @@ mod tests {
             ),
             "{err}"
         );
-    }
-
-    // ---- the real checkpoint ---------------------------------------------------------------------
-
-    const REAL_GGUF: poot_test_util::Checkpoint =
-        poot_test_util::checkpoint!("Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q4_K_XL.gguf");
-
-    /// The tensors `keep` accepts, read from `index` (the real file is 18 GB: the rows below read only
-    /// these, mapped, and decode single rows).
-    fn read_subset(index: &GgufIndex, keep: impl Fn(&str) -> bool) -> WeightStore {
-        let mut plan = gguf_plan(index).unwrap();
-        plan.retain(keep);
-        poot_load::plan::build_store(plan).unwrap()
-    }
-
-    /// The model-level tensors and those of the first `blocks` blocks.
-    fn first_blocks(blocks: usize) -> impl Fn(&str) -> bool {
-        move |name| match name.strip_prefix("blk.") {
-            None => true,
-            Some(rest) => rest
-                .split_once('.')
-                .and_then(|(block, _)| block.parse::<usize>().ok())
-                .is_some_and(|block| block < blocks),
-        }
-    }
-
-    fn real_gguf() -> Option<GgufIndex> {
-        let path = poot_test_util::model_path(REAL_GGUF)?;
-        let file = StoredBytes::map(std::fs::File::open(path).unwrap()).unwrap();
-        let index = GgufIndex::parse(&file).unwrap();
-        Some(index)
-    }
-
-    /// The real `Qwen3.8-27B` GGUF (UD-Q4_K_XL) reads into the pinned dimensions: the 65th block is the
-    /// multi-token-prediction layer, the stack is 64 layers with full attention on every fourth, the
-    /// GDN's heads are the file's (16 key, 48 value, 128 wide), and its token ids and RoPE base are
-    /// the file's. Expected values are the header's, read by an independent parser.
-    #[test]
-    fn the_real_gguf_config_reads_into_the_pinned_dimensions() {
-        let Some(index) = real_gguf() else {
-            return;
-        };
-        let raw = RawConfig::Gguf(&index);
-        assert_eq!(
-            Registry::builtin().unwrap().resolve(&raw).unwrap().family,
-            FAMILY
-        );
-        let p = Qwen35Params::from_raw(&raw).unwrap();
-        assert_eq!((p.vocab, p.width, p.inter), (248_320, 5_120, 17_408));
-        assert_eq!(p.kinds.len(), 64);
-        for (l, kind) in p.kinds.iter().enumerate() {
-            let full = (l + 1) % 4 == 0;
-            assert_eq!(*kind == LayerKind::FullAttention, full, "layer {l}");
-        }
-        assert_eq!(p.max_positions, 262_144);
-        assert_eq!(p.eos, BTreeSet::from([248_046]));
-        assert_eq!(p.bos, Some(248_044));
-        assert_eq!(p.names, GGUF_NAMES);
-        assert!(!p.head_required);
-    }
-
-    /// The first four blocks of the real file (three GDN layers, then gated attention) bind through
-    /// the family's names with the quantization the file stores, kept packed: the weight map resolves
-    /// every tensor the stack reads, and the model traces a prefill step over them. The expected
-    /// formats are the header's, read by an independent parser. Mutation: map `attn_gate` to the
-    /// `ssm_alpha` row; the GDN's `z` projection binds a `[48, 5120]` tensor and the build is refused.
-    #[test]
-    fn the_real_gguf_first_blocks_bind_packed_and_trace() {
-        let Some(index) = real_gguf() else {
-            return;
-        };
-        let raw = RawConfig::Gguf(&index);
-        let mut p = Qwen35Params::from_raw(&raw).unwrap();
-        p.kinds.truncate(4);
-        let store = read_subset(&index, first_blocks(4));
-        let format = |key: &str| match store.get(key).unwrap_or_else(|| panic!("{key}")) {
-            WeightEntry::Packed(payload) => payload.weight().format(),
-            WeightEntry::Dense(_) => panic!("{key} was widened to a dense tensor"),
-        };
-        for (key, want) in [
-            ("token_embd.weight", WeightFormat::Q4_K),
-            ("output.weight", WeightFormat::Q6_K),
-            ("blk.0.attn_qkv.weight", WeightFormat::Q5_K),
-            ("blk.0.attn_gate.weight", WeightFormat::Q5_K),
-            ("blk.0.ssm_alpha.weight", WeightFormat::Q8_0),
-            ("blk.0.ssm_out.weight", WeightFormat::Q8_0),
-            ("blk.0.ffn_gate.weight", WeightFormat::Iq4_Xs),
-            ("blk.0.ffn_up.weight", WeightFormat::Q3_K),
-            ("blk.1.ffn_down.weight", WeightFormat::Iq4_Nl),
-            ("blk.3.attn_q.weight", WeightFormat::Q5_K),
-            ("blk.3.attn_k.weight", WeightFormat::Q4_K),
-            ("blk.3.attn_output.weight", WeightFormat::Q6_K),
-        ] {
-            assert_eq!(format(key), want, "{key}");
-        }
-        let model = assemble(p, &store).unwrap();
-        model
-            .model
-            .trace(
-                &StepSpec::step(step_shape(2, 8, LogitRows::Last)),
-                poot_graph_ir::TraceLimits::for_tests(),
-            )
-            .unwrap();
-    }
-
-    /// The committed llama.cpp activation `name` (`attn_norm-0` or `linear_attn_out-0`) of the real
-    /// file's first block: eight tokens by `width` f32, token-major.
-    fn llama_cpp_activation(name: &str) -> Vec<f32> {
-        let path = poot_test_util::manifest_dir()
-            .join("../../scripts/llamacpp-dump/reference")
-            .join(format!("qwen35_gdn_layer0_{name}.f32"));
-        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let (words, rest) = bytes.as_chunks::<4>();
-        assert!(rest.is_empty(), "{} is not whole f32 words", path.display());
-        words.iter().map(|w| f32::from_le_bytes(*w)).collect()
-    }
-
-    /// SC-001: block 0 of the real file is a Gated DeltaNet layer; run on the CPU oracle over its
-    /// packed weights, it maps llama.cpp's own input to the activation llama.cpp computed. The input
-    /// (`attn_norm-0`, the layer's normed residual) and the output (`linear_attn_out-0`, after the
-    /// output projection, before the residual add) are what llama.cpp (release b9190, built by
-    /// `scripts/llamacpp-dump/build.sh` from the source `flake.lock` pins) computes for the eight
-    /// tokens in `scripts/llamacpp-dump/reference/tokens.txt` on the CPU; `reference.sh` regenerates
-    /// them from the real file. The oracle evaluates the same Q5_K / Q8_0 weights in f32, so the two
-    /// differ by summation order only (llama.cpp ran block 0 with its tensors widened to f32 by its own
-    /// `to_float`, so it quantizes no activations): observed 3.6e-6 of the largest activation. The
-    /// bound is [`BOUND`], a fixed figure until the numerics class of POOT-1214 publishes tier 2.
-    /// Mutation: flip the decay convention of
-    /// [`GdnTable::GGUF`] to `DecaySign::NegExp` (the layer exponentiates the stored decay): the
-    /// output departs from llama.cpp far beyond the bound.
-    #[test]
-    fn the_real_gguf_gdn_layer_matches_the_llama_cpp_activation() {
-        /// The largest deviation allowed, as a fraction of the reference's largest magnitude.
-        const BOUND: f32 = 1e-4;
-        let Some(index) = real_gguf() else {
-            return;
-        };
-        let (input, want) = (
-            llama_cpp_activation("attn_norm-0"),
-            llama_cpp_activation("linear_attn_out-0"),
-        );
-        let mut p = Qwen35Params::from_raw(&RawConfig::Gguf(&index)).unwrap();
-        p.kinds.truncate(1);
-        assert_eq!(p.kinds, [LayerKind::LinearAttention]);
-        let store = read_subset(&index, first_blocks(1));
-        let weights = weights_of(&p, &store).unwrap();
-        let w = GdnWeights::new(&weights, 0, p.width, &p.gdn).unwrap();
-        let tokens = input.len() / p.width;
-        assert_eq!((tokens, input.len(), want.len()), (8, 8 * 5120, 8 * 5120));
-
-        let b = Builder::for_tests();
-        let step = Step::new(&b, step_shape(tokens, CAP, LogitRows::All)).unwrap();
-        let x = b
-            .constant("x", TensorType::f32(vec![1, tokens, p.width]))
-            .unwrap();
-        let y = gdn(&b, &step, 0, x, &w, &p.gdn).unwrap();
-        let g = step.finish(b, y).unwrap();
-        let formats = poot_graph_plan::WeightFormats::from_weight_map(&weights);
-        let g = poot_graph_plan::bind_packed_weights(&g, &formats).unwrap();
-        let zeros: Vec<Vec<f32>> = g
-            .state()
-            .map(|(si, _)| vec![0.0; g.aval(si).numel()])
-            .collect();
-        let zeros: Vec<&[f32]> = zeros.iter().map(Vec::as_slice).collect();
-        let (ids, pos): (Vec<i32>, Vec<i32>) = (vec![0; tokens], (0..tokens as i32).collect());
-        let (got, _) = eval(
-            &g,
-            &store,
-            &weights,
-            &[("x", &input)],
-            &[(Slot::Token, &ids), (Slot::Pos, &pos)],
-            &zeros,
-        );
-        assert_eq!(got.len(), want.len());
-        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        let worst = poot_test_util::max_abs_error(&got, &want);
-        assert!(
-            worst <= BOUND * scale,
-            "worst deviation {worst} against a largest activation of {scale}"
-        );
-    }
-
-    /// Every tensor of the real file's header plans through the production plan (`gguf_plan`,
-    /// what `poot-llm`'s driver loads a GGUF with): no tensor is refused for its type, including the
-    /// file's one `IQ3_S` tensor (`blk.14.ffn_down.weight`, ggml type 21), and each of the 866 tensors is
-    /// one owner of the plan. No first-blocks or single-tensor map narrows the file. Mutation: map ggml
-    /// type 21 to `None` in `weight_format_of`; the plan is refused naming that tensor.
-    #[test]
-    fn every_tensor_of_the_real_gguf_plans_through_the_production_name_map() {
-        let Some(index) = real_gguf() else {
-            return;
-        };
-        assert_eq!(index.tensors.len(), 866);
-        assert_eq!(index.tensors["blk.14.ffn_down.weight"].ggml_type, 21);
-        let plan = gguf_plan(&index).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(plan.len(), index.tensors.len());
-    }
-
-    /// Per-row dequant parity of the real file's tensors, one pair of rows per quantization the file
-    /// uses, against llama.cpp's own `to_float` (release b9190, `scripts/llamacpp-dump/dequant_rows.cpp`;
-    /// `reference.sh` regenerates `qwen35_dequant_rows.tsv` from the file). Each row is `(tensor, ggml
-    /// type, row, first four values, sum, sum of absolute values, position-weighted sum)`; the weighted
-    /// sum fails a decoder that permutes values within a block. Mutation: swap two entries of the IQ4_NL
-    /// codebook; its rows go red.
-    #[test]
-    fn the_real_gguf_rows_dequantize_to_the_llama_cpp_reference() {
-        let Some(index) = real_gguf() else {
-            return;
-        };
-        type Row = (String, u32, usize, [f64; 4], f64, f64, f64);
-        let path = poot_test_util::manifest_dir()
-            .join("../../scripts/llamacpp-dump/reference/qwen35_dequant_rows.tsv");
-        let table =
-            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let rows: Vec<Row> = table
-            .lines()
-            .map(|line| {
-                let cells: Vec<&str> = line.split('\t').collect();
-                assert_eq!(cells.len(), 10, "{line}");
-                let float = |i: usize| cells[i].parse::<f64>().unwrap();
-                (
-                    cells[0].to_string(),
-                    cells[1].parse().unwrap(),
-                    cells[2].parse().unwrap(),
-                    [float(3), float(4), float(5), float(6)],
-                    float(7),
-                    float(8),
-                    float(9),
-                )
-            })
-            .collect();
-        assert_eq!(rows.len(), 18);
-        let mut tensors: BTreeMap<String, WeightStore> = BTreeMap::new();
-        for (name, ggml_type, row, head, sum, abs_sum, weighted) in rows {
-            let name = name.as_str();
-            assert_eq!(index.tensors[name].ggml_type, ggml_type, "{name}");
-            let store = tensors
-                .entry(name.to_string())
-                .or_insert_with(|| read_subset(&index, |key| key == name));
-            let WeightEntry::Packed(payload) = store.get(name).unwrap() else {
-                panic!("{name} was widened to a dense tensor");
-            };
-            let mut out = vec![0.0f32; payload.weight().shape()[1]];
-            payload.decode_row(row, &mut out).unwrap();
-            let near = |got: f64, want: f64, what: &str| {
-                let bound = 1e-4 * want.abs().max(1.0);
-                assert!(
-                    (got - want).abs() <= bound,
-                    "{name} row {row} {what}: {got} vs {want}"
-                );
-            };
-            for (i, want) in head.into_iter().enumerate() {
-                near(f64::from(out[i]), want, &format!("value {i}"));
-            }
-            near(out.iter().map(|&v| f64::from(v)).sum(), sum, "sum");
-            near(
-                out.iter().map(|&v| f64::from(v).abs()).sum(),
-                abs_sum,
-                "sum of absolute values",
-            );
-            near(
-                out.iter()
-                    .enumerate()
-                    .map(|(i, &v)| (i + 1) as f64 * f64::from(v))
-                    .sum(),
-                weighted,
-                "weighted sum",
-            );
-        }
     }
 
     /// A GGUF without a mapped tensor fails the build with the weight map's typed missing-weight

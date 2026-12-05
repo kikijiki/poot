@@ -4,12 +4,14 @@
 //!                     Fields are only ever added (`scripts/status-board` reads `runs[].id/status/models[].model` and
 //!                     `pods[].id/gpu_type/cloud/status`). A run adds `repeats`, `has_sets`, `sets_done`,
 //!                     `sets_total`, `eta_secs` (while it has not ended), `wait` (while it waits for capacity: the
-//!                     last `{pass, waited_min, retry_secs, price_cap}` its log reported) and `cost_usd` (its pod's
-//!                     estimate). A pod adds `uptime_secs`, `accrued_usd` (its price times its lifetime: an
-//!                     estimate, there is no billing API) and `verified` (RunPod's own pod list, listed every 30 s on
-//!                     a background thread: `confirmed`, `gone`, `unverified` with the reason, or `terminated`).
+//!                     last `{pass, waited_min, retry_secs, price_cap}` its log reported), `cost_usd` (accrued in
+//!                     the `SpendGuard` ledger across its holder spans and open intents) and `budget_usd` (from
+//!                     `budgets`). A pod adds `uptime_secs`, `accrued_usd` (from the `SpendGuard` ledger) and
+//!                     `verified` (RunPod's own pod list, listed every 30 s on a background thread: `confirmed`,
+//!                     `gone`, `unverified` with the reason, or `terminated`).
 //!   GET  /api/overview  JSON: `{spend_24h_usd, burn_usd_per_hr, billing_pods, failures:[{run, status, at, reason,
-//!                     replacements}], replacements_24h}`: what the overview page shows.
+//!                     replacements}], replacements_24h}`: what the overview page shows (spend, burn and billing
+//!                     pod count read from the `SpendGuard` ledger, not `pods`).
 //!   GET  /api/logfiles  JSON: log files (name, size, mtime, kind, state), newest first
 //!   GET  /api/log     text/plain: the tail of one log, by name (path-traversal guarded)
 //!   GET  /api/results   JSON `{sets, reason}`: a run's result sets (rows of the sets gathered, failed or being
@@ -358,13 +360,9 @@ fn state_json(
         let status = run["status"].as_str().unwrap_or_default().to_string();
         let active = unfinished.contains(&id);
         run["has_sets"] = (run["kind"] == "sweep").into();
-        if let Some((pod, verified)) = checked
-            .iter()
-            .find(|(p, _)| run["pod_id"].as_str() == Some(p.id.as_str()))
-        {
-            run["cost_usd"] = derive::meter(pod, verified, now)
-                .and_then(|m| m.accrued_usd)
-                .into();
+        run["cost_usd"] = db.plan_ledger_spend(&id, now)?.into();
+        if let Some(budget) = db.latest_budget(&id)? {
+            run["budget_usd"] = budget.budget_usd.into();
         }
         if active && status.starts_with("provisioning (waiting for capacity") {
             let log = crate::logging::read_log_tail(&format!("{id}.log"), 400).unwrap_or_default();
@@ -398,16 +396,18 @@ fn state_json(
     }
     let pods: Vec<_> = checked
         .iter()
-        .map(|(pod, verified)| {
+        .map(|(pod, verified)| -> Result<serde_json::Value> {
             let mut v = serde_json::to_value(pod).unwrap_or_default();
             v["verified"] = serde_json::to_value(verified).unwrap_or_default();
-            if let Some(m) = derive::meter(pod, verified, now) {
-                v["uptime_secs"] = m.uptime_secs.into();
-                v["accrued_usd"] = m.accrued_usd.into();
+            if let Some(uptime_secs) = derive::uptime_secs(pod, verified, now) {
+                v["uptime_secs"] = uptime_secs.into();
             }
-            v
+            if let Some((_, accrued_usd)) = db.pod_ledger_meter(&pod.id, now)? {
+                v["accrued_usd"] = accrued_usd.into();
+            }
+            Ok(v)
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(serde_json::json!({ "runs": runs, "pods": pods }).to_string())
 }
 
@@ -432,18 +432,14 @@ impl derive::LogSource for StateDirLogs {
 /// that window are read through `cache`, so a poll re-reads only a log that has grown.
 fn overview_json(
     db: &crate::db::Db,
-    view: Option<&derive::RunpodView>,
+    _view: Option<&derive::RunpodView>,
     now: i64,
     logs: &dyn derive::LogSource,
     cache: &mut derive::LogCache,
 ) -> Result<String> {
-    let pods = db.all_pods(200)?;
-    let checked = pods_with_checks(&pods, view, now);
-    let live = checked
-        .iter()
-        .filter(|(p, v)| derive::is_billing(p, v))
-        .count();
     let since = now - 24 * 3600;
+    let spend_24h_usd = db.ledger_spend_since(since, now)?;
+    let (burn_usd_per_hr, billing_pods) = db.ledger_burn_and_pods()?;
     let mut failures = Vec::new();
     let mut replacements_24h = 0;
     for run in db.dashboard(200)? {
@@ -462,9 +458,9 @@ fn overview_json(
         }
     }
     Ok(serde_json::json!({
-        "spend_24h_usd": derive::spend_24h(&checked, now),
-        "burn_usd_per_hr": derive::burn_per_hr(&checked),
-        "billing_pods": live,
+        "spend_24h_usd": spend_24h_usd,
+        "burn_usd_per_hr": burn_usd_per_hr,
+        "billing_pods": billing_pods,
         "failures": failures,
         "replacements_24h": replacements_24h,
     })
@@ -846,16 +842,22 @@ mod tests {
         let results = tmp.0.join("results");
         let (db, id) = run_of_two_repeats("sweeping");
         write_set(&results, C1, &[OK]);
-        db.create_pod_record(
-            "pod-a",
-            "NVIDIA GeForce RTX 3090",
-            "COMMUNITY",
-            Some(0.5),
-            "img",
-        )
-        .unwrap();
-        db.set_pod(&id, "pod-a", None, None).unwrap();
-        let now = now_secs() + 7200;
+        let sent_at = now_secs();
+        let intent = db
+            .insert_intent(
+                &crate::db::NewIntent {
+                    plan_id: &id,
+                    class: "NVIDIA GeForce RTX 3090",
+                    gpu: "NVIDIA GeForce RTX 3090",
+                    cloud: "COMMUNITY",
+                    rate: 0.5,
+                    expires_at: sent_at + 4 * 3600,
+                },
+                sent_at,
+            )
+            .unwrap();
+        db.intent_created(intent, "pod-a", 0.5, sent_at).unwrap();
+        let now = sent_at + 7200;
         let listed = derive::RunpodView {
             checked_at: now,
             pods: Ok(std::collections::HashMap::from([(
@@ -890,23 +892,40 @@ mod tests {
             serde_json::from_str(&state_json(&db, Some(&results), Some(&empty), now).unwrap())
                 .unwrap();
         assert_eq!(state["pods"][0]["verified"]["state"], "gone");
-        // Gone pods stop accruing at their last DB update: seconds, not two hours.
+        // Gone pods stop counting display uptime at their last DB update: seconds, not two hours.
         assert!(state["pods"][0]["uptime_secs"].as_i64().unwrap() < 5);
     }
 
-    /// The overview totals the spend and burn of the pods and lists the runs that failed.
+    /// The overview totals the spend and burn of the guard's ledger (ignoring unledgered `pods` rows) and lists
+    /// the runs that failed.
     #[test]
     fn overview_totals_spend_and_lists_failures() {
         let (db, id) = run_of_two_repeats("failed");
+        let sent_at = now_secs();
+        let intent = db
+            .insert_intent(
+                &crate::db::NewIntent {
+                    plan_id: &id,
+                    class: "NVIDIA GeForce RTX 3090",
+                    gpu: "NVIDIA GeForce RTX 3090",
+                    cloud: "COMMUNITY",
+                    rate: 2.0,
+                    expires_at: sent_at + 4 * 3600,
+                },
+                sent_at,
+            )
+            .unwrap();
+        db.intent_created(intent, "pod-a", 2.0, sent_at).unwrap();
+        // An unledgered `pods` row must NOT inflate the dashboard's spend, burn, or billing_pods count.
         db.create_pod_record(
-            "pod-a",
-            "NVIDIA GeForce RTX 3090",
-            "COMMUNITY",
-            Some(2.0),
+            "pod-unledgered",
+            "NVIDIA H100 80GB HBM3",
+            "SECURE",
+            Some(99.0),
             "img",
         )
         .unwrap();
-        let now = now_secs() + 3600;
+        let now = sent_at + 3600;
         let listed = derive::RunpodView {
             checked_at: now,
             pods: Ok(std::collections::HashMap::from([(
@@ -931,6 +950,158 @@ mod tests {
         assert_eq!(v["billing_pods"], 1);
         assert_eq!(v["failures"][0]["run"], id.as_str());
         assert_eq!(v["failures"][0]["status"], "failed");
+    }
+
+    /// POOT-1683 (item 4): `/api/overview` and `/api/state` read spend, burn, billing pod count, per-run
+    /// `cost_usd` / `budget_usd`, and per-pod `accrued_usd` from the `SpendGuard` ledger (`pod_holders`,
+    /// `ledger`, `create_intents`, `budgets`) over a mock-backed session, completely ignoring `pods.cost_per_hr`.
+    #[test]
+    fn dashboard_spend_reads_the_guards_ledger_and_ignores_pods() {
+        use crate::runpod::mock::Mock;
+        use crate::runpod::{CloudType, CreateSpec, RunPod, SpendGuard, SpendLimits, SpendPolicy};
+        use crate::workflow::PodCreate as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicI64, Ordering};
+
+        let mock = Mock::start();
+        {
+            let mut state = mock.state.lock().unwrap();
+            state.balance = Some(100.0);
+            state.gpu_price = 0.40;
+        }
+        let db = Db::open(":memory:").unwrap();
+        let owner = crate::db::ExecOwner::current().unwrap();
+        for id in ["run-1", "run-2"] {
+            db.create_run_with_owner(
+                &Run {
+                    id: id.into(),
+                    kind: "sweep".into(),
+                    git_ref: "abc".into(),
+                    scenario: "decode-curve".into(),
+                    repeats: 1,
+                    models: vec!["qwen3-4b".into()],
+                    gpu_types: "NVIDIA GeForce RTX 3090".into(),
+                    image: "img".into(),
+                    status: "sweeping".into(),
+                    pod_id: None,
+                },
+                Some(&owner),
+            )
+            .unwrap();
+        }
+        let t0 = now_secs() - 3 * 3600;
+        let clock = Arc::new(AtomicI64::new(t0));
+        let c1 = Arc::clone(&clock);
+        let guard1 = SpendGuard::new(
+            RunPod::with_base("key".into(), mock.base.clone()).unwrap(),
+            &db,
+            SpendPolicy {
+                budget_usd: 10.0,
+                max_burn_usd_per_hour: 3.0,
+                max_pod_age: std::time::Duration::from_secs(6 * 3600),
+            },
+            SpendLimits::STANDARD,
+            move || c1.load(Ordering::SeqCst),
+        );
+        guard1.bind_plan("run-1").unwrap();
+        let prefix = db.pod_owner_prefix().unwrap();
+        let env = std::collections::HashMap::new();
+        let pod = guard1
+            .create_pod(&CreateSpec {
+                owner: &prefix,
+                run_id: "run-1",
+                class: "NVIDIA GeForce RTX 3090",
+                image: "img",
+                gpu_type_id: "NVIDIA GeForce RTX 3090",
+                cloud_type: CloudType::Community,
+                gpu_count: 1,
+                container_disk_gb: 10,
+                ports: &["22/tcp"],
+                env: &env,
+                network_volume_id: None,
+                data_center_ids: &[],
+            })
+            .unwrap();
+
+        // After 1 h (`0.40` USD for `run-1`), `run-1` finishes and releases `pod-1` to `idle`; `run-2` claims it
+        // and holds it for 2 h (`0.80` USD for `run-2`).
+        clock.store(t0 + 3600, Ordering::SeqCst);
+        db.set_status("run-1", "done").unwrap();
+        db.release_pod(&pod.id).unwrap();
+        let c2 = Arc::clone(&clock);
+        let guard2 = SpendGuard::new(
+            RunPod::with_base("key".into(), mock.base.clone()).unwrap(),
+            &db,
+            SpendPolicy {
+                budget_usd: 12.0,
+                max_burn_usd_per_hour: 3.0,
+                max_pod_age: std::time::Duration::from_secs(6 * 3600),
+            },
+            SpendLimits::STANDARD,
+            move || c2.load(Ordering::SeqCst),
+        );
+        db.claim_pod(
+            &crate::db::PodClaim {
+                run_id: "run-2",
+                recorded: &owner,
+                owner: &owner,
+                pod_id: &pod.id,
+                endpoint: Some(("1.2.3.4", 40001)),
+                warm: None,
+            },
+            guard2.claim_admission(),
+        )
+        .unwrap()
+        .unwrap();
+
+        // Also seed an open create intent (`0.60/h` for 0.5 h = `0.30` USD) AND poison `pods` with fake rates.
+        let now = t0 + 3 * 3600;
+        db.insert_intent(
+            &crate::db::NewIntent {
+                plan_id: "run-open",
+                class: "other",
+                gpu: "NVIDIA H100 80GB HBM3",
+                cloud: "SECURE",
+                rate: 0.60,
+                expires_at: now + 3600,
+            },
+            now - 1800,
+        )
+        .unwrap();
+        db.create_pod_record("pod-fake", "H100", "SECURE", Some(100.0), "img")
+            .unwrap();
+
+        let logs = FakeLogs::new(&[]);
+        let overview: serde_json::Value = serde_json::from_str(
+            &overview_json(&db, None, now, &logs, &mut derive::LogCache::default()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            (overview["spend_24h_usd"].as_f64().unwrap() - 1.50).abs() < 1e-9,
+            "{overview}"
+        );
+        assert!(
+            (overview["burn_usd_per_hr"].as_f64().unwrap() - 1.00).abs() < 1e-9,
+            "{overview}"
+        );
+        assert_eq!(overview["billing_pods"], 2);
+
+        let state: serde_json::Value =
+            serde_json::from_str(&state_json(&db, None, None, now).unwrap()).unwrap();
+        let runs = state["runs"].as_array().unwrap();
+        let r1 = runs.iter().find(|r| r["id"] == "run-1").unwrap();
+        let r2 = runs.iter().find(|r| r["id"] == "run-2").unwrap();
+        assert!((r1["cost_usd"].as_f64().unwrap() - 0.40).abs() < 1e-9);
+        assert_eq!(r1["budget_usd"], 10.0);
+        assert!((r2["cost_usd"].as_f64().unwrap() - 0.80).abs() < 1e-9);
+        assert_eq!(r2["budget_usd"], 12.0);
+        let p1 = state["pods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == pod.id)
+            .unwrap();
+        assert!((p1["accrued_usd"].as_f64().unwrap() - 1.20).abs() < 1e-9);
     }
 
     /// Run logs held in memory, counting how often each is read.

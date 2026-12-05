@@ -7,8 +7,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 /// Which native pool a ROCm allocation lives in (Card 547a): `Weight`/`Activation`/`State` allocate
-/// from the coarse-grained device pool, `Input`/`Output`/`Meta`/`Staging` from the fine-grained system
-/// pool. Fixed for an allocation's whole life (unlike [`RocmBuffer::storage`], which a caller may
+/// from the GPU agent's coarse-grained pool, `Input`/`Output`/`Meta`/`Staging` from the GPU agent's
+/// fine-grained pool (on gfx1151, its `EXTENDED_SCOPE_FINE_GRAINED` pool, not a CPU agent's system
+/// pool). Fixed for an allocation's whole life (unlike [`RocmBuffer::storage`], which a caller may
 /// retag): it decides how [`RocmContext::upload_bytes_role_aware`]/[`RocmContext::download_bytes_role_aware`]
 /// reach the buffer, not what it logically holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

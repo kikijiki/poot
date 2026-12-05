@@ -6,7 +6,7 @@ sidebar_position: 8
 
 # Multimodal
 
-`poot-serve` takes image input on `/v1/chat/completions` when the served checkpoint's family has a vision front end (see [Vision-language](../develop/models.md#vision-language)), and answers with the text the decoder generates from the images.
+`poot-serve` takes image input on `/v1/chat/completions` when the served checkpoint's family has a vision front end (see [Vision-language](../develop/models.md#vision-language)) or when a GGUF checkpoint is paired with a sidecar multimodal projector via `--mmproj` (`clip` `qwen3vl_merger` projectors), and answers with the text the decoder generates from the images. Passing `--mmproj` with a directory checkpoint is refused at startup.
 
 ## Request shape
 
@@ -38,4 +38,12 @@ cargo run --release -p poot-llm --features cli --bin poot -- \
   caption <path-to-checkpoint> <image> "Describe this image." --backend wgpu
 ```
 
-`--backend` is `wgpu`, `rocm`, `ptx`, `vulkan` or `auto` (the default). The library path is `ModelHandle::load` and `poot_llm::FrontEndSession`.
+For a GGUF checkpoint paired with a sidecar `mmproj` file, pass `--mmproj`:
+
+```bash
+cargo run --release -p poot-llm --features cli --bin poot -- \
+  caption <path-to-model.gguf> <image> "Describe this image." \
+  --mmproj <path-to-mmproj.gguf> --backend rocm
+```
+
+`--backend` is `wgpu`, `rocm`, `ptx`, `vulkan` or `auto` (the default). The library path is `ModelHandle::load` (with `LoadOptions::mmproj` for GGUF sidecar projectors) and `poot_llm::FrontEndSession`.

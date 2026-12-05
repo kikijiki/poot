@@ -24,7 +24,7 @@ export function findHardware(report: PerformanceData, id: string): Hardware | un
 // The page opens on the AMD Radeon 8060S (Strix Halo), the box poot is developed on; any other first entry if it is absent.
 const DEFAULT_HARDWARE = "amd-radeon-8060s-graphics";
 
-// The size of a model in billions of parameters, read from the `<n>b` token of its id ("qwen3-0.6b" is 0.6, "qwen3.8-27b-q4" is 27); the data
+// The size of a model in billions of parameters, read from the `<n>b` token of its id ("qwen3-0.6b" is 0.6, "qwen4-35b-a3b-q6" is 35); the data
 // carries no parameter count. A model whose id has no such token has an unknown size and counts as the largest.
 export function modelSize(model: string): number {
   const size = /(?:^|[-_])(\d+(?:\.\d+)?)b(?=$|[-_])/.exec(model);

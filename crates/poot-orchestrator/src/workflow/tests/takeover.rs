@@ -390,8 +390,63 @@ fn a_refused_resume_leaves_the_run_and_its_pod() {
         assert_eq!((account.creates(), account.deletes()), (1, 0));
     }
 
-    account.db.clear_halt(now_secs()).unwrap();
+    account
+        .db
+        .clear_halt_by_id(1, "lifted", now_secs())
+        .unwrap();
     assert_eq!(resolve(&account, &guard, &args).unwrap().0.id, "run-1");
+}
+
+/// POOT-1684 (item 1): when `get_pod` fails (`PodState::Unknown` -> `Resume::Leave`) on a dead-owner sweep's
+/// recorded pod, `resolve_run` refuses as `Unrecoverable` without creating a second run row or buying a second
+/// pod beside the possibly live one, leaving `run-1` and `pod-1` intact so a rerun reattaches once `get_pod`
+/// answers again. Mutation: log and continue on `Resume::Leave` instead of returning an error.
+#[test]
+fn a_resume_whose_pod_cannot_be_read_refuses_instead_of_starting_a_new_run() {
+    let account = Account::new();
+    let args = run_args_3090(&[]);
+    account.dead_sweep(&args, 3.0, 60);
+    {
+        let mut state = account.mock.state.lock().unwrap();
+        state
+            .next_gets
+            .push_back(crate::runpod::mock::MockReply::problem(
+                503,
+                "gateway unavailable",
+            ));
+        state
+            .next_gets
+            .push_back(crate::runpod::mock::MockReply::problem(
+                503,
+                "gateway unavailable",
+            ));
+    }
+    let (guard, _) = account.plan(3.0, 100.0);
+
+    for _ in 0..2 {
+        let error = refused(resolve(&account, &guard, &args));
+        for part in ["run-1", "pod-1", "may still be alive", "nothing is rented"] {
+            assert!(error.contains(part), "no {part:?} in {error}");
+        }
+        assert_eq!(account.status("run-1"), "sweeping");
+        assert_eq!(account.db.run_owner("run-1").unwrap(), Some(dead_owner()));
+        assert_eq!(
+            account.db.pod_id_for_run("run-1").unwrap().as_deref(),
+            Some("pod-1")
+        );
+        assert_eq!(
+            account.db.recent_runs(10).unwrap().len(),
+            1,
+            "no second run row may be created while pod-1's state is unknown"
+        );
+        assert_eq!((account.creates(), account.deletes()), (1, 0));
+    }
+
+    let (resumed, endpoint) = resolve(&account, &guard, &args).unwrap();
+    assert_eq!(resumed.id, "run-1");
+    assert_eq!(resumed.pod_id.as_deref(), Some("pod-1"));
+    assert!(endpoint.is_some());
+    assert_eq!((account.creates(), account.deletes()), (1, 0));
 }
 
 /// A resumed run's budget has its own pod in it already, so the claim adds only the time it gains: an hour spent
@@ -546,7 +601,10 @@ fn a_run_refused_the_idle_pod_goes_on_to_provision() {
     assert_eq!(limit_of_pod_1(&account.db), limit);
 
     // The pod was picked and refused, not overlooked: with the halt cleared the next run takes it.
-    account.db.clear_halt(now_secs()).unwrap();
+    account
+        .db
+        .clear_halt_by_id(1, "lifted", now_secs())
+        .unwrap();
     next_second();
     let (taken, _) = resolve(&account, &guard, &run_args_3090(&["--repeats", "2"])).unwrap();
     assert_eq!(taken.pod_id.as_deref(), Some("pod-1"));

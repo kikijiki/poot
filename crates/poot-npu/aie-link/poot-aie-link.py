@@ -446,7 +446,20 @@ def check_recipe(recipe, platform, objects_dir=None):
         listed = [as_integer(p, f"{what}: port", 0) for p in ports.split(",")] if ports else []
         if not listed:
             raise DriverError(f"{what} has no port")
-        tiles.append({"ports": listed, "steps": integer(tile, "steps", what, minimum=1)})
+        scratch = []
+        if "scratch" in tile and tile["scratch"]:
+            for entry in tile["scratch"].split(","):
+                raw_elems, sep, raw_elem = entry.partition(":")
+                if not sep:
+                    raise DriverError(f"{what}: malformed scratch {entry!r}")
+                elem = known_element(raw_elem, f"{what}: scratch")
+                elems = as_integer(raw_elems, f"{what}: scratch elements", 1)
+                if elems % transfer_elements(elem):
+                    raise DriverError(
+                        f"{what}: scratch of {elems} {elem} elements is not whole {TRANSFER_BYTES}-byte transfers"
+                    )
+                scratch.append({"elems": elems, "element": elem})
+        tiles.append({"ports": listed, "steps": integer(tile, "steps", what, minimum=1), "scratch": scratch})
 
     fifos = []
     host_ends = [0] * len(bindings)
@@ -572,7 +585,7 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
     # The IRON imports are deferred: --version/--platforms must not need the compiler stack.
     import numpy as np
     from aie.helpers.taplib import TensorAccessPattern
-    from aie.iron import Kernel, ObjectFifo, Program, Runtime, Worker
+    from aie.iron import Buffer, Kernel, ObjectFifo, Program, Runtime, Worker
     from aie.iron.controlflow import range_
     from aie.iron.device import NPU2
     from aie.utils.compile import compile_mlir_module
@@ -597,9 +610,17 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
         kernels = {}
         for index, tile in enumerate(tiles):
             ports = tile["ports"]
+            scratch = tile["scratch"]
             kernel_args = []
             for fifo_index in ports:
                 kernel_args += [fifo_type(fifos[fifo_index]), np.int32]
+            scratch_bufs = []
+            scratch_lengths = []
+            for s_idx, s in enumerate(scratch):
+                s_ty = np.ndarray[(s["elems"],), np.dtype[dtype(s["element"])]]
+                kernel_args += [s_ty, np.int32]
+                scratch_bufs.append(Buffer(s_ty, name=f"s{index}_{s_idx}"))
+                scratch_lengths.append(s["elems"])
 
             # One kernel per core object: the symbol is global to the IRON module, so tiles that run the
             # same body share it. (Same object, same body, same ports: the types agree.)
@@ -621,10 +642,19 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
             streamed = [fifos[fifo_index]["per_run"] != 1 for fifo_index in ports]
 
             # A held port's buffer is acquired before the first step and released after the last; a streamed
-            # port takes a new one every step.
-            def core_body(*handles_and_kernels, lengths=lengths, streamed=streamed, steps=tile["steps"]):
-                core_handles = handles_and_kernels[: len(lengths)]
-                funcs = handles_and_kernels[len(lengths) :]
+            # port takes a new one every step. Tile-local scratch buffers persist across all steps.
+            def core_body(
+                *handles_and_kernels,
+                lengths=lengths,
+                scratch_lengths=scratch_lengths,
+                streamed=streamed,
+                steps=tile["steps"],
+            ):
+                n_ports = len(lengths)
+                n_scratch = len(scratch_lengths)
+                core_handles = handles_and_kernels[:n_ports]
+                core_scratches = handles_and_kernels[n_ports : n_ports + n_scratch]
+                funcs = handles_and_kernels[n_ports + n_scratch :]
                 held = {port: handle.acquire(1) for port, handle in enumerate(core_handles) if not streamed[port]}
 
                 def step(func):
@@ -635,6 +665,8 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                     call = []
                     for element, length in zip(elements, lengths):
                         call += [element, length]
+                    for s_buf, s_len in zip(core_scratches, scratch_lengths):
+                        call += [s_buf, s_len]
                     func(*call)
                     for port, handle in enumerate(core_handles):
                         if streamed[port]:
@@ -653,7 +685,9 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                     if not streamed[port]:
                         handle.release(1)
 
-            workers.append(Worker(core_body, fn_args=[*handles, *programs], stack_size=CORE_STACK_BYTES))
+            workers.append(
+                Worker(core_body, fn_args=[*handles, *scratch_bufs, *programs], stack_size=CORE_STACK_BYTES)
+            )
 
         # The host side: one shim transfer per host end, a window of its binding at the arena offset.
         arena_types = [np.ndarray[(a["elements"],), np.dtype[dtype(a["element"])]] for a in arenas]
@@ -808,6 +842,25 @@ def self_test():
     refused(recipe(tiles=["index=0;ports=0,1,x;steps=1", "index=1;ports=2,3,4;steps=1"]), needle="port is 'x'")
     refused(recipe(tiles=["index=0;ports=0,1,9;steps=1", "index=1;ports=2,3,4;steps=1"]), needle="lists fifo 9")
     refused(recipe(tiles=["index=0;ports=0,1;steps=1", "index=1;ports=2,3,4;steps=1"]), needle="tile 0 port 2 does not exist")
+    # tile scratch
+    _, _, scratch_tiles, _, _ = check_recipe(
+        parse_recipe(recipe(tiles=["index=0;ports=0,1,2;steps=1;scratch=1:I32", "index=1;ports=2,3,4;steps=1"])),
+        "npu2",
+    )
+    assert scratch_tiles[0]["scratch"] == [{"elems": 1, "element": "I32"}]
+    assert scratch_tiles[1]["scratch"] == []
+    refused(
+        recipe(tiles=["index=0;ports=0,1,2;steps=1;scratch=0:I32", "index=1;ports=2,3,4;steps=1"]),
+        needle="expected an integer >= 1",
+    )
+    refused(
+        recipe(tiles=["index=0;ports=0,1,2;steps=1;scratch=1:Bf16", "index=1;ports=2,3,4;steps=1"]),
+        needle="not whole 4-byte transfers",
+    )
+    refused(
+        recipe(tiles=["index=0;ports=0,1,2;steps=1;scratch=bad", "index=1;ports=2,3,4;steps=1"]),
+        needle="malformed scratch",
+    )
     # fifos
     one = "index=0;producer=host.0.0.1x1x1x6.0x0x0x1;consumers=tile.0.0;depth=2;elems=6;per_run=1;elem=F32"
     rest = good_fifos = [

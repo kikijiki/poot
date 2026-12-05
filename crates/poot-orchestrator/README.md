@@ -17,36 +17,48 @@ It is a CLI you run locally in `nix develop`, which provides `cargo`/`pootc` to 
 
 Every pod is created through one `SpendGuard` (the raw `POST /v2/pods` is private to the `runpod` module tree, so no
 other path can rent a pod). `run` and `exec` need `--budget-usd`, the most the run may spend across the pods it creates
-and the pods it takes over (see "A pod's limit"); there is no default and it never renews. They also need a burn limit:
-`--max-burn-usd-per-hour`, or else it is derived as `--max-price-per-hour` plus 0.5 (a plan has one live pod, so its
-dearest allowed pod is the most it should burn). A plan with neither is refused before anything is built or rented
+and the pods it takes over (see "A pod's limit"); there is no default and it never renews. They also need a per-plan
+burn limit (`max_burn(self)`): `--max-burn-usd-per-hour`, or else it is derived as `--max-price-per-hour` plus 0.5 (a
+plan has one live pod, so its dearest allowed pod plus storage margin is the most it should burn). Each invocation of `run` or `exec` persists one row in `budgets` (`plan_id`, `budget_usd`, `max_burn`, `created_at`)
+and upserts its burn limit in `plan_limits`. A plan with neither burn flag is refused before anything is built or rented
 (`--dry-run` rents nothing and needs neither). A pod has at least one GPU, and a pod the catalog prices at zero is not
 rented.
 
 Before each create the guard refuses when
 
-- a halt is latched (`halt --drain`, `halt --now`, a 401, 402, 413 or 422 answer to a create, a created pod with no
-  price, a breaker, a burn above the limit, a balance mismatch after a drain, a kept-warm pod past its window that
-  could not be deleted); only `halt --clear` lifts them (see "Halts");
+- a halt is latched (`halt --drain --reason`, `halt --now --reason`, a 401 on any API call, a 402, 413 or 422 answer to
+  a create, a created pod with no price, a breaker, a burn above the limit, a balance mismatch after a drain, a
+  kept-warm pod past its window that could not be deleted); only `halt --clear <id> --reason <text>` lifts one (see
+  "Halts");
+- the `(gpu, cloud)` candidate is inside a 24 h skip recorded in `denied_candidates` after an earlier 403
+  (`CandidateDenied`);
 - an earlier create of the same GPU class has no known outcome (see below);
 - the catalog does not price the GPU, or the created pod reports no price (the pod is deleted and a halt latched);
-- a breaker is spent (8 creates per run, 6 per hour across runs);
-- the budget cannot cover the pod's price over its maximum age, or `GET /v2/billing/balance` cannot be read, or the
-  balance minus what live pods and unresolved creates may still bill is below the reserve (gather and delete every live
-  pod, plus 1 USD).
+- a breaker is spent (`2 * jobs + 2` creates per plan -- 4 for `exec` or a one-model `run`, `2 * models + 2` for a
+  multi-model `run` -- or 4 creates per hour across the state database);
+- the budget (read from `budgets` once recorded) cannot cover the pod's price over its maximum age (capped at 12 h), or
+  `GET /v2/billing/balance` cannot be read (or omits / reports an unknown `billingMode`), or on a `PREPAID` account the
+  balance minus what live pods and unresolved creates may still bill is below the reserve (10 minutes of gather and
+  delete across every live pod and open intent, plus 1 USD; a `POSTPAID` account skips the balance floor while keeping
+  budgets, breakers and burn limits);
+- `GET /v2/account/limits` cannot be read, or `db_live_rate(self)` plus the new pod's price exceeds `max_burn(self)`,
+  or `spendRate.current` already exceeds `effective_burn_limit(self)` (which latches a `burn` halt), or
+  `spendRate.current` plus the new pod's price exceeds Runpod's `spendRate.limit` (when `spendRate.limit > 0`).
 
-The class, breaker, budget and reserve checks and the insert of the new create intent are one `BEGIN IMMEDIATE`
-transaction on the state database, so two orchestrator processes on one database cannot both pass the same room. The
-network reads (catalog, balance) happen before it, never inside it.
+The class, breaker, budget, reserve and burn checks, the `budgets` insert (one per invocation), the `plan_limits`
+upsert and the insert of the new create intent are one `BEGIN IMMEDIATE` transaction on the state database, so two
+orchestrator processes on one database cannot both pass the same room. The network reads (catalog, balance, account
+limits) happen before it, never inside it.
 
 ### A pod's limit
 
 Every pod has its own limit, the instant it may live to, and every process judges the pod by it: the create records it
 from its plan's **maximum pod age** (the longest the pod-side timer of that command can run, plus
-`--provision-timeout-s`; for `exec` that is `--pod-ttl`, else `--max-cmd` plus `--keep-warm` plus 30 minutes, and for
-`run` every model's repeats at `--sweep-timeout-s` plus 30 minutes), counted from the create. A tick deletes a pod past
-its limit whatever its own plan's maximum is, and the budget, reserve and `settle` figures count every pod and
-unresolved create up to its own limit.
+`--provision-timeout-s`, capped at **12 hours**: for `exec` that is `--pod-ttl`, else `--max-cmd` plus `--keep-warm`
+plus 30 minutes, capped at 12 h; for `run` every model's repeats at `--sweep-timeout-s` plus 30 minutes, capped at
+12 h), counted from the create, and never later than `created_at + 12 h`. A tick deletes a pod past its limit whatever
+its own plan's maximum is, and the budget, reserve and `settle` figures count every pod and unresolved create up to its
+own limit.
 
 A process that takes over a pod another process left (an `exec` adopting a warm pod, `run` reusing one, a `run`
 resuming a dead sweep and its pod, booting or up) takes it through one claim and holds it for its own maximum pod age
@@ -54,7 +66,8 @@ from then. If that is later than the pod's limit, the claim moves the limit, and
 is latched, the claiming run's budget covers what the claim gives it, and the balance keeps the reserve. For a resumed
 sweep that still holds its own pod, whose budget already counts the pod up to the limit, that is the time added; for
 any other run it is the pod's price over the whole time from the claim. A claim inside the pod's existing limit moves
-nothing and commits no new liability, so it needs no spend room at the takeover.
+nothing and commits no new liability, so it needs no budget or reserve room at the takeover; every claim still requires
+the claiming run's live rate with the pod to stay within its `max_burn` and records `max_burn` in `plan_limits`.
 
 Running the same `run` command again therefore always asks for a later limit than the pod has: the pod's was counted
 from its create, the resume counts from now. While a halt is latched such a resume is always refused, and a
@@ -89,27 +102,40 @@ of its GPU class is sent. Until the manifest names classes, a class is **the sam
 and the underscore spelling ignored): lists that only overlap (`A` and `A,B`) do not block each other, and a catalog
 display name and its id are two classes. Only concurrent plans can meet that, because every start resolves all open
 intents first. A successful pod list read at least 120 s after the POST resolves it:
-a pod of its name is **adopted** (it enters the ledger and becomes its run's pod); two such lists at least 60 s apart
-without it close it **absent**. A list that fails resolves nothing. `run` and `exec` wait for the resolution
-(`--give-up-after-min` bounds the wait and leaves the intent open), and each start resolves every open intent before it
-does anything else. `tick`, `reconcile`, `status` and `reap` resolve due intents from the lists they read, and `reap`
-never takes a pod whose intent is open.
+a pod of its name is **adopted** into the ledger (becoming its run's pod when that run is still active with no other
+live pod and its owner is not provably dead, or marked `reaping` when the run already ended, holds another live pod, or
+died before arming a pod-side TTL); two such lists at least 60 s apart without it close it **absent**. If a pod carrying
+an `absent` intent's name appears on a later list anyway, it enters the ledger as `reaping` too. `tick`, `reconcile`,
+`reap` and `halt --now` delete every `reaping` pod at once. A list that fails resolves nothing. `run` and `exec` wait
+for the resolution (`--give-up-after-min` bounds the wait and leaves the intent open; any exit over an open intent emits
+the `may be billing` warning), and each start resolves every open intent before it does anything else. `tick`,
+`reconcile`, `status` and `reap` resolve due intents from the lists they read, and `reap` never takes a pod whose intent
+is open.
 
 A background ticker calls the guard's `tick` every minute for the whole of `run` and `exec`, including while `--cmd` or a
-setup download runs: it reads `GET /v2/account/limits` (`spendRate.current` includes storage and pods made elsewhere) and
-latches a halt above the burn limit, resolves due intents, deletes pods past their own limit, and stops live pods
-when a halt in force says so (see "Halts"). The intents, the ledger, the holder spans and the halts live in the state
-database (`create_intents`, `ledger`, `pod_holders`, `halts`), so `halt` works with no scheduler running.
+setup download runs. For any plan `P`, `db_live_rate(P)` is the sum of `price_per_hr` across live `ledger` pods
+(`deleted_at IS NULL`) whose current open `pod_holders` holder is `P` (including an idle kept-warm pod until claimed or
+deleted), plus open `create_intents` of `P`. Each tick first requires `db_live_rate(self) <= max_burn(self)`, then reads
+`GET /v2/account/limits` (`spendRate.current` includes storage and pods made elsewhere) and compares `spendRate.current`
+against `effective_burn_limit(self) = max_burn(self) + sum_{P != self} min(db_live_rate(P), max_burn(P))`, where any
+holder with no `plan_limits` entry defaults to `max_burn(P) = 0` (zero credit). Concurrent plans that each stay within
+their own `max_burn` therefore do not halt one another, a crashed sibling exceeding its own `max_burn(P)` gets credit
+capped at `max_burn(P)`, and untracked outside spend slack is never multiplied across plans. Above either bound the tick
+latches a `burn` halt; it also resolves due intents, deletes pods past their own limit, and stops live pods when a halt
+in force says so (see "Halts"). The intents, the ledger, the holder spans, the invocation budgets, the plan limits, the
+denied candidates and the halts live in the state database (`create_intents`, `ledger`, `pod_holders`, `budgets`,
+`plan_limits`, `denied_candidates`, `halts`), so `halt` works with no scheduler running.
 
-After a run drains, `settle` compares the balance fall with the ledger. Runpod posts pod charges to the balance in steps
-about every five minutes, so a fall still short of `ledger - tolerance` (or a transient balance read failure) is polled
-every 15 s for up to 8 minutes until the step lands; a fall already above `ledger + tolerance` latches at once, while a
-balance that stays unreadable across the whole window logs `spend not settled` without latching a false mismatch. It is
-account-wide: the baseline is the balance at the run's first create or admitted pod claim, compared against holder spans
-and unresolved creates from then on, so pods or storage created or billed elsewhere in the window (another orchestrator,
-the console, a volume), or a charge that still has not posted after the 8-minute window, can make the two differ and
-latch a `mismatch` halt. Only `halt --clear`, typed by a human, lifts it, and until then live pods are deleted after the
-gather window.
+After a run drains on a `PREPAID` account, `settle` compares the balance fall with the ledger against a tolerance of
+`max(0.10 USD, 10%)`. Runpod posts pod charges to the balance in steps about every five minutes, so a fall still short
+of `ledger - tolerance` (or a transient balance read failure) is polled every 15 s for up to 8 minutes until the step
+lands; a fall already above `ledger + tolerance` latches at once, while a balance that stays unreadable across the whole
+window logs `spend not settled` without latching a false mismatch (`POSTPAID` accounts have no prepaid credit balance to
+diff). It is account-wide: the baseline is the balance at the run's first create or admitted pod claim, compared against
+holder spans and unresolved creates from then on, so pods or storage created or billed elsewhere in the window (another
+orchestrator, the console, a volume), or a charge that still has not posted after the 8-minute window, can make the two
+differ and latch a `mismatch` halt. Only `halt --clear <id> --reason <text>`, typed by a human, lifts it, and until then
+live pods are deleted after the 10-minute gather window.
 
 ### Halts
 
@@ -119,29 +145,33 @@ does to the pods already running depends on its kind:
 | Kind                                                                 | Running pods                                 |
 | -------------------------------------------------------------------- | -------------------------------------------- |
 | `drain`, `teardown`                                                  | left alone                                   |
-| `burn`, `payment`, `key`, `contract`, `breaker`, `mismatch`, `price` | 30 minutes to gather, then every one deleted |
+| `burn`, `payment`, `key`, `contract`, `breaker`, `mismatch`, `price` | 10 minutes to gather, then every one deleted |
 | `now`                                                                | every one deleted at once                    |
 
-One halt of each kind is in force at a time, `teardown` one per pod that could not be deleted: a later latch of the same
-kind neither adds to it nor moves its date, and no kind hides another. While several are in force the strictest decides
-what happens to running pods, and each stays on record. `halt --clear` lifts them all; `halt --list` shows them.
+One halt of each kind is in force at a time, `teardown` one per `pod_id` (`halts.pod_id`) that could not be deleted: a
+later latch of the same kind (or the same `pod_id` for `teardown`) neither adds to it nor moves its date, and no kind
+hides another. While several are in force the strictest decides what happens to running pods, each stays on record, and
+every refused create or extending claim (and `halt --clear` while other halts remain) names all active halts in force so
+an older `drain` never hides a stuck `teardown` pod. `--drain` and `--now` require `--reason <text>`; `--clear <id>
+--reason <text>` lifts only the named halt row and records why it was cleared (`halt --list` shows ids, kinds, set
+reasons and clear reasons). Clearing a `payment` halt also requires `RUNPOD_API_KEY` and a live
+`GET /v2/billing/balance` read confirming that the balance reserve is restored.
 
 ```sh
-cargo run -p poot-orchestrator --release -- halt --drain   # no more creates, running work finishes
-cargo run -p poot-orchestrator --release -- halt --now     # no more creates, delete every pod now
-cargo run -p poot-orchestrator --release -- halt --clear   # a human lifts the latch
-cargo run -p poot-orchestrator --release -- halt --list    # every halt ever latched, and when it was cleared
+cargo run -p poot-orchestrator --release -- halt --drain --reason "pause after sweep"   # no more creates, running work finishes
+cargo run -p poot-orchestrator --release -- halt --now --reason "abort everything"      # no more creates, delete every pod now
+cargo run -p poot-orchestrator --release -- halt --list                                  # every halt id, when/why set, when/why cleared
+cargo run -p poot-orchestrator --release -- halt --clear 1 --reason "topped up balance" # lift one halt by id
 ```
 
-`halt --now` first sends a DELETE by id for every pod the ledger has, before it reads any list, and keeps each id until
-a DELETE of it succeeds (a 404 counts): a list that omits a pod does not stand in for its delete. Until then, and while
-a delete or a later list fails or a create has no known outcome, it does not succeed: it tries again every 15 s and
-deletes the pod when it appears, so it can take a few minutes after an ambiguous create. Only a first list that fails
-ends it early, after those first deletes, with an error that names any pod not confirmed deleted.
-
-That holds within one run. The ids it is still waiting on are kept in memory, and the ledger may meanwhile record an
-omitted pod as gone, so after an interrupted run a later one that succeeds does not prove the earlier pod was deleted:
-check the RunPod dashboard.
+`halt --now` first sends a DELETE by id for every pod in `ledger` that has not had a confirmed DELETE
+(`ledger.delete_confirmed = 0`), before it reads any list, and keeps each id until a DELETE of it succeeds (a 404
+counts): a list omission (`status`, `reconcile`, or an earlier interrupted `halt --now` setting `deleted_at`) never
+stands in for a confirmed DELETE, so rerunning `halt --now` after an interruption still deletes every unconfirmed pod of
+this database. Until every ledger pod has `delete_confirmed = 1`, and while a delete, a ledger read or a later list
+fails or a create has no known outcome, it does not succeed: it tries again every 15 s and deletes the pod when it
+appears, deduplicating deleted pod ids across by-id and list passes so one pod is never counted twice. Only a first list
+that fails ends it early, after those first deletes, with an error that names any pod not confirmed deleted.
 
 ## Schema changes: `state reset`
 
@@ -175,7 +205,8 @@ refuses is refused before Runpod is asked for its list.
 
 A create of schema 4 that got no answer is resolved by the reset itself, because that build resolved one only from
 inside a `run` or `exec`, which then went on to rent (its `reap` and `halt --now` leave the row). The create must be at
-least 120 s old, and two lists 60 s apart must not show a pod of its name; the reset waits between them without holding
+least 250 s old (120 s after the POST plus the 130 s schema-4 pre-POST margin before its catalog, balance and write-lock
+reads), and two lists 60 s apart must not show a pod of its name; the reset waits between them without holding
 the database. A listed one refuses the reset: delete the pod first, on the RunPod dashboard or with `reap --all` of the
 build that made it.
 
@@ -245,7 +276,7 @@ session. Two independent things remove the pod (POOT-ADR-0121: the pod-side dead
   `reap` of every `run` and `exec`. Only a pod the spend ledger shows this database created is deleted, by id, so a
   pod list that fails or omits it does not matter. A delete that fails, or that cannot be sent for lack of an API key,
   **latches a `teardown` spend halt**, keeps the record, and is tried again by the next pass. The halt refuses new
-  creates and touches no running pod; only `halt --clear` lifts it. A pod the ledger already has as gone when its
+  creates and touches no running pod; only `halt --clear <id> --reason <text>` lifts it. A pod the ledger already has as gone when its
   delete fails latches nothing, but keeps its record, since a list can omit a live pod: the next pass tries again, and
   a delete that succeeds (a 404 counts) closes it.
 
@@ -284,8 +315,8 @@ cargo run -p poot-orchestrator --release -- run --budget-usd 3 --max-price-per-h
 cargo run -p poot-orchestrator --release -- reap
 cargo run -p poot-orchestrator --release -- reap --all
 
-# the periodic pass, safe for a timer: delete the kept-warm pods past their window (no other pod), then record pods
-# RunPod no longer lists as terminated (a failed list records nothing). `reap` does both too; `status` only records:
+# the periodic pass, safe for a timer: delete kept-warm pods past their window and un-TTL'd `reaping` ledger pods, then
+# record pods RunPod no longer lists as terminated (a failed list records nothing). `reap` does all three; `status` only records:
 cargo run -p poot-orchestrator --release -- reconcile
 
 # what runs exist + their phase (reconciles first when RUNPOD_API_KEY is set):
@@ -369,12 +400,15 @@ loudly, retried later and left for `reap`). A pod whose price RunPod never repor
 kept-warm `exec` pod is reused only when its recorded price is within the cap, and `--reuse-pod` of a dearer one is
 refused. The `--cloud all` order is fixed (COMMUNITY, then SECURE), not computed per GPU type. When a whole pass finds no capacity it waits 20 s, then 1.5x longer after every pass
 up to 5 minutes, with up to 10% jitter, and tries again; the run's status reads
-`provisioning (waiting for capacity, pass k)`. A refusal counts as no capacity when it is a 429 or RunPod's own
-no-capacity 400 ("no instances available with the requested specifications"); so do an ambiguous create that
-resolved absent and a pod that does not boot in time. A 5xx or a transport error is not a refusal: it is an
-ambiguous create (above). Any other refusal (a bad GPU type or cloud value, auth, an unavailable image) cannot be fixed by
-waiting and fails the run at once with RunPod's message, but only when every cloud refused for good: one cloud
-refusing while another only lacks capacity keeps waiting.
+`provisioning (waiting for capacity, pass k)`. A refusal counts as waitable when it is RunPod's no-capacity 400 ("no instances available with the requested
+specifications"), an HTTP 403 (`CandidateDenied`, which skips that `(gpu, cloud)` pair for 24 h in `denied_candidates`
+and keeps trying remaining clouds and GPUs without failing the run merely because every cloud refused with 403), or an
+HTTP 429 (`RateLimited`, which pauses the whole `RunPod` client for `Retry-After` seconds -- defaulting to 10 s and
+capped at 300 s -- on both reads and creates without advancing class capacity backoff); so do an ambiguous create that
+resolved absent and a pod that does not boot in time. HTTP 401 on any read, delete or create latches a `key` halt and
+stops at once, as do 402 (`payment`) and 413/422 (`contract`). A 5xx or a transport error on create is an ambiguous
+create (above). A per-candidate non-capacity refusal (such as an unknown GPU 400) tries the remaining clouds and GPUs in
+the pass and fails the run only when every candidate across all requested GPUs and clouds failed for good.
 
 **CUDA floor.** There is no CUDA filter by default. A pod's CUDA driver is the host's, while the CUDA toolkit is the
 image's, so a floor only means "a host driver new enough for the image's CUDA". `--min-cuda-version V`
@@ -408,8 +442,10 @@ proves nothing).
   and changes nothing) and reattached (setup and sweeps already done are skipped); one still booting is claimed and
   waited for (up to `--provision-timeout-s`, so no second pod is bought beside it), and deleted if it publishes no
   endpoint; one past its limit is deleted and its run aborted; one that is gone is replaced; and no pod yet means
-  provision. When RunPod cannot be asked about the pod, the run is left alone. With `--reuse-pod` a resumed run takes
-  the named pod or the command fails, and a dead run that holds another pod is left alone,
+  provision. When RunPod cannot be asked about the pod, the command fails and rents nothing, leaving the dead run and
+  its pod alone until RunPod answers again (never starting a new run or buying a second pod beside a possibly live
+  one). With `--reuse-pod` a resumed run takes the named pod or the command fails, and a dead run that holds another pod
+  is left alone,
 - a **cancelled**, **abandoned** or **failed** run of the same request within 24 hours lends its result set: the
   new run keeps the name `<set>-<model>-rN` of the old one, so the repeats of both are one set and the repeats
   already gathered are not run again.
@@ -438,9 +474,10 @@ One `run` invocation is one run row, however many times it waits or replaces a p
   row skips that repeat: the orchestrator writes it as a complete set holding one `error` row, with an `env.json`
   note and a `report.md`, and the run continues.
 - **Pod-side crash.** `bench.py` turns an exception in one cell into that cell's `error` row; the sweep goes on.
-- **Signals.** SIGINT and SIGTERM, and a panic or early return, finalize the run as `cancelled`: the pod is
-  deleted (or released with `--keep-pod`) and recorded terminated first. A refused delete still ends the run
-  `cancelled`, and `reap` takes the pod later.
+- **Signals.** SIGINT and SIGTERM, and a panic or early return, finalize the run as `cancelled`: the pod `DELETE` is
+  sent before any SQLite write (and `warn_unresolved_creates` is read-only) so a contending database writer cannot delay
+  teardown by `busy_timeout`, then the pod is recorded terminated (or released with `--keep-pod`). A refused delete
+  still ends the run `cancelled`, and `reap` takes the pod later.
 
 ## Zombie runs
 
@@ -519,8 +556,10 @@ ever gains fields (`scripts/status-board` reads it).
   `incomplete: <model valid/requested>` run is amber and says which models are short of sets.
 - Pods are checked against RunPod's own list (read-only `GET /pods`, every 30 s on a background thread, needs
   `RUNPOD_API_KEY` in the environment of `serve`). A pod the DB calls live that RunPod does not list reads
-  "missing at RunPod" and stops accruing; one RunPod could not be asked about reads "unverified" with the reason.
-  Costs are estimates (pod price x lifetime): RunPod has no billing API.
+  "missing at RunPod" and stops counting display uptime; one RunPod could not be asked about reads "unverified" with
+  the reason. Spend (`spend_24h_usd`, `burn_usd_per_hr`, `billing_pods` on `/api/overview`, and `cost_usd` /
+  `accrued_usd` on `/api/state`) is read from the `SpendGuard` ledger (`pod_holders`, `ledger`, `create_intents`), not
+  from `pods`.
 - A run waiting for capacity shows the last pass its log reported (`/api/state` `wait`).
 - The view is kept in the URL (`?view=&run=&tab=&sub=&image=&cmp=`), so a reload, the back/forward buttons and a
   shared link keep it; unknown values fall back to the defaults.

@@ -136,9 +136,11 @@ fn main() -> Result<()> {
     let prompt_tokens = target.text().encode(&prompt)?;
 
     let granule = target.config().prefill_granule.get();
+    let alignment = target.capacity_granule().get();
     let chunk = NonZeroUsize::new(128usize.div_ceil(granule) * granule).expect("nonzero");
     let options = DriverOptions::generation(
-        NonZeroUsize::new(prompt_tokens.len() + new).expect("nonzero"),
+        NonZeroUsize::new((prompt_tokens.len() + new).next_multiple_of(alignment))
+            .expect("nonzero"),
         chunk,
     )
     .with_draft(policy);

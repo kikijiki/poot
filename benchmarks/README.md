@@ -84,7 +84,7 @@ derives each of them from `website/src/data/performance.json` and fails `just te
 - A cell is `(hardware, backend pair, model, input length)`. The pairs are poot Vulkan with llama.cpp Vulkan, poot ROCm with
   llama.cpp ROCm, poot PTX with llama.cpp CUDA; a framework is never paired with another backend.
 - Precision is not part of the cell: each engine runs the precision it supports (bf16 against f16, q4_k against q4_k_m, and on
-  qwen3.8-27b-q4 poot q5_k against llama.cpp q4_k_xl). The list output names both.
+  qwen4-35b-a3b-q6 poot q6_k against llama.cpp q6_k_xl). The list output names both.
 - A side with several `latest` points is the median of their medians.
 - Decode ratio is llama.cpp tok/s over poot tok/s; first-token ratio is poot ms over llama.cpp ms; memory ratio is poot peak VRAM
   over llama.cpp's, in the `inference` scope. Above 1 is poot behind.

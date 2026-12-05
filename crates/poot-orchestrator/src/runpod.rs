@@ -7,27 +7,129 @@
 //! parsed here and nowhere else.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::db::PodOwnerPrefix;
+use crate::logging::log;
 
 mod intents;
 #[cfg(test)]
 pub(crate) mod mock;
-mod spend;
+pub(crate) mod spend;
 pub(crate) use intents::{CreateHold, MISS_SPACING_SECS, RESOLVE_AFTER_SECS, resolve_intents};
-pub(crate) use spend::{SpendGuard, SpendLimits, SpendPolicy, SpendRefusal, TICK_INTERVAL, Ticker};
+pub(crate) use spend::{
+    CandidateDenied, MAX_POD_AGE, SpendGuard, SpendLimits, SpendPolicy, SpendRefusal,
+    TICK_INTERVAL, Ticker, format_halts, verify_reserve_for_payment_clear,
+};
 
 pub(crate) const BASE: &str = "https://api.runpod.io/v2";
 
+/// Bounded default pause when Runpod answers 429 without a valid positive integer `Retry-After` header.
+pub(crate) const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// Upper bound on a `Retry-After` pause so a malformed or extreme header cannot wedge the client indefinitely.
+pub(crate) const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// Monotonic clock and sleep seam for [`RunPod`]'s client-wide 429 `Retry-After` limiter. Production uses
+/// [`SystemRateClock`]; tests inject a virtual clock so multi-second `Retry-After` windows run deterministically
+/// without wall-clock sleeps.
+pub(crate) trait RateClock: Send + Sync {
+    fn now_ms(&self) -> u64;
+    fn sleep(&self, duration: Duration);
+}
+
+struct SystemRateClock {
+    epoch: Instant,
+}
+
+impl SystemRateClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+
+impl RateClock for SystemRateClock {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Client-wide 429 `Retry-After` gate shared across [`RunPod`] clones (e.g. a [`SpendGuard`] and its
+/// background [`Ticker`]).
+struct RateLimiter {
+    paused_until_ms: Mutex<u64>,
+    clock: Arc<dyn RateClock>,
+}
+
+impl RateLimiter {
+    fn new(clock: Arc<dyn RateClock>) -> Self {
+        Self {
+            paused_until_ms: Mutex::new(0),
+            clock,
+        }
+    }
+
+    fn wait_if_paused(&self) {
+        loop {
+            let now = self.clock.now_ms();
+            let until = *self.paused_until_ms.lock().unwrap();
+            if now >= until {
+                return;
+            }
+            self.clock.sleep(Duration::from_millis(until - now));
+        }
+    }
+
+    fn pause_on_429(&self, headers: &reqwest::header::HeaderMap) -> Duration {
+        let wait = parse_retry_after(headers);
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let target = self.clock.now_ms().saturating_add(wait_ms);
+        {
+            let mut until = self.paused_until_ms.lock().unwrap();
+            if target > *until {
+                *until = target;
+            }
+        }
+        log(format!(
+            "RunPod answered 429; pausing client for {}s",
+            wait.as_secs()
+        ));
+        self.wait_if_paused();
+        wait
+    }
+}
+
+/// Parse Runpod's integer-seconds `Retry-After` header, falling back to [`DEFAULT_RETRY_AFTER`] when absent,
+/// non-numeric, or zero, and clamping to [`MAX_RETRY_AFTER`].
+pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Duration {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map_or(DEFAULT_RETRY_AFTER, |secs| {
+            Duration::from_secs(secs).min(MAX_RETRY_AFTER)
+        })
+}
+
+#[derive(Clone)]
 pub(crate) struct RunPod {
     client: reqwest::blocking::Client,
     key: String,
     /// REST v2 origin including the `/v2` prefix. Production always uses [`BASE`]; host tests may point at a
     /// loopback fixture with [`RunPod::with_base`] to observe real request paths.
     base: String,
+    limiter: Arc<RateLimiter>,
 }
 
 /// A pod's lifecycle state, as Runpod's `status` reports the actual state (not a desired one).
@@ -133,6 +235,12 @@ impl CreateError {
         matches!(self.status, 400 | 401 | 402 | 403 | 413 | 422 | 429)
     }
 
+    /// Whether Runpod answered 403 (`CandidateDenied`): skip this `(gpu, cloud)` candidate for 24 h and keep
+    /// going.
+    pub(crate) fn is_candidate_denied(&self) -> bool {
+        self.status == 403
+    }
+
     /// Whether waiting could fix this refusal: a rate limit, or the 400 Runpod answers when no machine matches
     /// (a 400 carries no machine-readable code, only that text). Any other refusal (a rule violation, an
     /// unknown GPU type, auth, balance) never fixes itself. A 5xx is not a refusal at all.
@@ -146,6 +254,38 @@ impl CreateError {
             || (self.refused_for_certain()
                 && NO_CAPACITY.iter().any(|message| body.contains(message)))
     }
+}
+
+/// Non-2xx response from a Runpod v2 read or delete call.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{op} failed ({status}): {body}")]
+pub(crate) struct ApiError {
+    pub(crate) op: String,
+    pub(crate) status: u16,
+    pub(crate) body: String,
+}
+
+/// Extract the HTTP status code from a [`CreateError`] or [`ApiError`] anywhere in `error`'s causal chain.
+pub(crate) fn api_status(error: &anyhow::Error) -> Option<u16> {
+    for cause in error.chain() {
+        if let Some(err) = cause.downcast_ref::<ApiError>() {
+            return Some(err.status);
+        }
+        if let Some(err) = cause.downcast_ref::<CreateError>() {
+            return Some(err.status);
+        }
+    }
+    None
+}
+
+/// Whether Runpod answered 401 (`Unauthorized`) on this call.
+pub(crate) fn is_unauthorized(error: &anyhow::Error) -> bool {
+    api_status(error) == Some(401)
+}
+
+/// Whether Runpod answered 429 (`Too Many Requests`) on this call.
+pub(crate) fn is_rate_limited(error: &anyhow::Error) -> bool {
+    api_status(error) == Some(429)
 }
 
 /// Runpod answered 404: the pod does not exist (any other `get_pod` failure says nothing about the pod).
@@ -333,11 +473,49 @@ impl GpuCatalog {
     }
 }
 
-/// `GET /v2/billing/balance`: the prepaid balance in USD.
+/// Account billing mode reported by `GET /v2/billing/balance` (design 5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BillingMode {
+    /// Prepaid credit balance: the balance reserve floor applies, and `settle` compares the balance delta with
+    /// the ledger.
+    Prepaid,
+    /// Postpaid account (no balance stop): skips the balance reserve floor while keeping per-plan budgets,
+    /// breakers, and burn limits.
+    Postpaid,
+}
+
+/// Parsed `GET /v2/billing/balance` response.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BillingBalance {
+    pub(crate) amount: f64,
+    pub(crate) mode: BillingMode,
+}
+
+/// Wire shape of `GET /v2/billing/balance`.
 #[derive(Deserialize)]
-struct Balance {
+struct RawBalance {
     #[serde(rename = "balanceAmount")]
     amount: f64,
+    #[serde(rename = "billingMode")]
+    mode: Option<String>,
+}
+
+fn parse_billing_balance(text: &str) -> Result<BillingBalance> {
+    let raw: RawBalance =
+        serde_json::from_str(text).with_context(|| format!("parse balance: {text}"))?;
+    if !raw.amount.is_finite() {
+        bail!("parse balance: non-finite balanceAmount in {text}");
+    }
+    let mode = match raw.mode.as_deref() {
+        Some("PREPAID") => BillingMode::Prepaid,
+        Some("POSTPAID") => BillingMode::Postpaid,
+        Some(other) => bail!("parse balance: unsupported billingMode {other:?} in {text}"),
+        None => bail!("parse balance: missing billingMode in {text}"),
+    };
+    Ok(BillingBalance {
+        amount: raw.amount,
+        mode,
+    })
 }
 
 /// `GET /v2/account/limits`, as far as spend goes.
@@ -347,9 +525,12 @@ struct AccountLimits {
     spend_rate: SpendRate,
 }
 
-#[derive(Deserialize)]
-struct SpendRate {
-    current: f64,
+/// `spendRate` from `GET /v2/account/limits` (USD per hour).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub(crate) struct SpendRate {
+    pub(crate) current: f64,
+    #[serde(default)]
+    pub(crate) limit: Option<f64>,
 }
 
 /// One page of `GET /v2/pods`: the wrapped pods and the cursor of the next page.
@@ -417,6 +598,15 @@ impl RunPod {
     /// Build a client against an alternate v2 origin (scheme, host and the `/v2` prefix). Host tests use this
     /// to serve loopback responses; production callers use [`RunPod::new`].
     pub(crate) fn with_base(key: String, base: impl Into<String>) -> Result<RunPod> {
+        Self::with_base_and_clock(key, base, Arc::new(SystemRateClock::new()))
+    }
+
+    /// Build a client with an explicit [`RateClock`] for deterministic 429 `Retry-After` tests.
+    pub(crate) fn with_base_and_clock(
+        key: String,
+        base: impl Into<String>,
+        clock: Arc<dyn RateClock>,
+    ) -> Result<RunPod> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()?;
@@ -424,22 +614,36 @@ impl RunPod {
             client,
             key,
             base: base.into(),
+            limiter: Arc::new(RateLimiter::new(clock)),
         })
     }
 
-    fn auth(&self, rb: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
-        rb.bearer_auth(&self.key)
+    /// Wait out any active client-wide 429 `Retry-After` window, send `rb` with Bearer auth, and if Runpod
+    /// answers 429, pause the whole client for `Retry-After` before returning the response.
+    fn send(
+        &self,
+        rb: reqwest::blocking::RequestBuilder,
+        what: &str,
+    ) -> Result<reqwest::blocking::Response> {
+        self.limiter.wait_if_paused();
+        let resp = rb
+            .bearer_auth(&self.key)
+            .send()
+            .with_context(|| format!("{what} request"))?;
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.limiter.pause_on_429(resp.headers());
+        }
+        Ok(resp)
     }
 
     /// `POST /v2/pods`: rent a pod named `name`. Private, so only this module and its children can call it: the
     /// one production caller is [`spend::SpendGuard`], and no create can bypass the spend checks.
     fn post_pod(&self, spec: &CreateSpec, name: &str) -> Result<Pod> {
         let body = create_pod_body(spec, name);
-        let resp = self
-            .auth(self.client.post(format!("{}/pods", self.base)))
-            .json(&body)
-            .send()
-            .context("create_pod request")?;
+        let resp = self.send(
+            self.client.post(format!("{}/pods", self.base)).json(&body),
+            "create_pod",
+        )?;
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         if !status.is_success() {
@@ -453,70 +657,62 @@ impl RunPod {
             .with_context(|| format!("parse create_pod response: {text}"))
     }
 
-    /// The account balance in USD (`GET /v2/billing/balance`).
-    pub(crate) fn balance(&self) -> Result<f64> {
+    /// The account balance and billing mode (`GET /v2/billing/balance`).
+    pub(crate) fn balance(&self) -> Result<BillingBalance> {
         let text = self.get_text("billing/balance", "balance")?;
-        serde_json::from_str::<Balance>(&text)
-            .map(|balance| balance.amount)
-            .with_context(|| format!("parse balance: {text}"))
+        parse_billing_balance(&text)
     }
 
-    /// The account's current spend rate in USD per hour (`GET /v2/account/limits`). It counts storage and pods
-    /// created outside this orchestrator, which no local ledger can see.
-    pub(crate) fn spend_rate(&self) -> Result<f64> {
+    /// The account's current spend rate and spend-rate ceiling in USD per hour (`GET /v2/account/limits`).
+    /// `current` counts storage and pods created outside this orchestrator, which no local ledger can see.
+    pub(crate) fn spend_rate(&self) -> Result<SpendRate> {
         let text = self.get_text("account/limits", "account limits")?;
         serde_json::from_str::<AccountLimits>(&text)
-            .map(|limits| limits.spend_rate.current)
+            .map(|limits| limits.spend_rate)
             .with_context(|| format!("parse account limits: {text}"))
     }
 
-    /// GET a v2 path and return its body; a non-2xx answer is an error carrying the problem text.
+    /// GET a v2 path and return its body; a non-2xx answer is a typed [`ApiError`] carrying the status and
+    /// problem text.
     fn get_text(&self, path: &str, what: &str) -> Result<String> {
-        let resp = self
-            .auth(self.client.get(format!("{}/{path}", self.base)))
-            .send()
-            .with_context(|| format!("{what} request"))?;
+        let resp = self.send(self.client.get(format!("{}/{path}", self.base)), what)?;
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         if !status.is_success() {
-            return Err(anyhow!("{what} failed ({status}): {}", problem_text(&text)));
+            return Err(ApiError {
+                op: what.to_string(),
+                status: status.as_u16(),
+                body: problem_text(&text),
+            }
+            .into());
         }
         Ok(text)
     }
 
     /// The GPU catalog with each cloud's hourly price per GPU.
     pub(crate) fn gpu_catalog(&self) -> Result<GpuCatalog> {
-        let resp = self
-            .auth(self.client.get(format!("{}/catalog/gpus", self.base)))
-            .send()
-            .context("gpu catalog request")?;
-        let status = resp.status();
-        let text = resp.text().unwrap_or_default();
-        if !status.is_success() {
-            return Err(anyhow!(
-                "gpu catalog failed ({status}): {}",
-                problem_text(&text)
-            ));
-        }
+        let text = self.get_text("catalog/gpus", "gpu catalog")?;
         parse_gpu_catalog(&text)
     }
 
     /// Read one pod by id: the only read that carries the live ssh mapping.
     pub(crate) fn get_pod(&self, id: &str) -> Result<Pod> {
-        let resp = self
-            .auth(self.client.get(format!("{}/pods/{id}", self.base)))
-            .send()
-            .context("get_pod request")?;
+        let resp = self.send(
+            self.client.get(format!("{}/pods/{id}", self.base)),
+            "get_pod",
+        )?;
         let status = resp.status();
         let text = resp.text().unwrap_or_default();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(PodNotFound(id.to_string()).into());
         }
         if !status.is_success() {
-            return Err(anyhow!(
-                "get_pod {id} failed ({status}): {}",
-                problem_text(&text)
-            ));
+            return Err(ApiError {
+                op: format!("get_pod {id}"),
+                status: status.as_u16(),
+                body: problem_text(&text),
+            }
+            .into());
         }
         serde_json::from_str::<Pod>(&text).with_context(|| format!("parse get_pod: {text}"))
     }
@@ -527,18 +723,20 @@ impl RunPod {
         let mut pods = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let mut request = self.auth(self.client.get(format!("{}/pods", self.base)));
+            let mut request = self.client.get(format!("{}/pods", self.base));
             if let Some(cursor) = &cursor {
                 request = request.query(&[("cursor", cursor)]);
             }
-            let resp = request.send().context("list_pods request")?;
+            let resp = self.send(request, "list_pods")?;
             let status = resp.status();
             let text = resp.text().unwrap_or_default();
             if !status.is_success() {
-                return Err(anyhow!(
-                    "list_pods failed ({status}): {}",
-                    problem_text(&text)
-                ));
+                return Err(ApiError {
+                    op: "list_pods".to_string(),
+                    status: status.as_u16(),
+                    body: problem_text(&text),
+                }
+                .into());
             }
             let page = parse_pod_page(&text)?;
             pods.extend(page.pods);
@@ -554,18 +752,20 @@ impl RunPod {
 
     /// Permanently delete a pod. A 404 counts as already gone.
     pub(crate) fn delete_pod(&self, id: &str) -> Result<()> {
-        let resp = self
-            .auth(self.client.delete(format!("{}/pods/{id}", self.base)))
-            .send()
-            .context("delete_pod request")?;
+        let resp = self.send(
+            self.client.delete(format!("{}/pods/{id}", self.base)),
+            "delete_pod",
+        )?;
         let status = resp.status();
         if delete_status_is_gone(status.as_u16()) {
             return Ok(());
         }
-        Err(anyhow!(
-            "delete_pod {id} failed ({status}): {}",
-            problem_text(&resp.text().unwrap_or_default())
-        ))
+        Err(ApiError {
+            op: format!("delete_pod {id}"),
+            status: status.as_u16(),
+            body: problem_text(&resp.text().unwrap_or_default()),
+        }
+        .into())
     }
 }
 
@@ -1158,5 +1358,52 @@ mod tests {
             requests.recv().unwrap().lines().next().unwrap(),
             "GET /v2/catalog/gpus HTTP/1.1"
         );
+    }
+
+    /// `spend_rate` GETs `/v2/account/limits` and parses `spendRate.current` with numeric, `null`, and omitted `spendRate.limit`.
+    #[test]
+    fn spend_rate_reads_current_and_limit_from_account_limits() {
+        let (base, requests) = serve(vec![
+            (
+                200,
+                r#"{"serverlessWorkers":{"limit":10},"spendRate":{"current":1.25,"limit":80}}"#,
+            ),
+            (
+                200,
+                r#"{"serverlessWorkers":{"limit":10},"spendRate":{"current":0.7,"limit":null}}"#,
+            ),
+            (
+                200,
+                r#"{"serverlessWorkers":{"limit":10},"spendRate":{"current":0.0}}"#,
+            ),
+        ]);
+        let rp = RunPod::with_base("k".into(), base).unwrap();
+        assert_eq!(
+            rp.spend_rate().unwrap(),
+            SpendRate {
+                current: 1.25,
+                limit: Some(80.0),
+            }
+        );
+        assert_eq!(
+            rp.spend_rate().unwrap(),
+            SpendRate {
+                current: 0.7,
+                limit: None,
+            }
+        );
+        assert_eq!(
+            rp.spend_rate().unwrap(),
+            SpendRate {
+                current: 0.0,
+                limit: None,
+            }
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                requests.recv().unwrap().lines().next().unwrap(),
+                "GET /v2/account/limits HTTP/1.1"
+            );
+        }
     }
 }

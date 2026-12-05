@@ -35,29 +35,194 @@ use crate::{ErrorBound, NumericalContract, serialized_schedule};
 pub(crate) use fragment::tile_program as fragment_tile_program;
 pub use fragment::{FRAGMENT, FragmentBlocks, FragmentOperand};
 
-/// How a `[M, K] x [K, N]` contraction is cut for AIE cores: `tiles` cores over `N`, `steps` runs over `K`.
-/// Every constructed value cuts evenly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ContractionTiling {
+/// One run's scalar F32 tile program over a transposed checkpoint weight `W[N, K]`:
+/// `C[m, n] = A[m, k] @ W[n, k]^T` (or `+=` when `carried`). When `b == FragmentOperand::Bf16`,
+/// each BF16 weight element is widened to F32 on load.
+pub(crate) fn scalar_transposed_tile_program(
+    name: &str,
+    b: FragmentOperand,
     m: usize,
     k: usize,
     n: usize,
-    tiles: usize,
-    steps: usize,
+    carried: bool,
+) -> Body {
+    use crate::data_movement::Cfg;
+    use crate::emit::{copy, cu};
+    use crate::helpers::{elem, ld, local, slice_dtype, slice_f32};
+    use poot_kernel_ir::{BinOp, Constant, Operand, Place, Rvalue, Ty};
+
+    let params = vec![
+        ld(Ty::Unit, false),
+        ld(slice_f32(false), false),
+        ld(slice_dtype(b.ty(), false), false),
+        ld(slice_f32(true), true),
+    ];
+    let (a_buf, b_buf, out_buf) = (local(1), local(2), local(3));
+    let mut cfg = Cfg::new(params);
+    let r = cfg.var(Ty::Usize, Rvalue::Use(cu(0)));
+    cfg.while_(
+        |cfg| cfg.bin(Ty::Bool, BinOp::Lt, copy(r), cu(m)),
+        |cfg| {
+            let a_row = cfg.bin(Ty::Usize, BinOp::Mul, copy(r), cu(k));
+            let c_row = cfg.bin(Ty::Usize, BinOp::Mul, copy(r), cu(n));
+            let c = cfg.var(Ty::Usize, Rvalue::Use(cu(0)));
+            cfg.while_(
+                |cfg| cfg.bin(Ty::Bool, BinOp::Lt, copy(c), cu(n)),
+                |cfg| {
+                    let b_row = cfg.bin(Ty::Usize, BinOp::Mul, copy(c), cu(k));
+                    let c_idx = cfg.bin(Ty::Usize, BinOp::Add, copy(c_row), copy(c));
+                    let init = if carried {
+                        cfg.let_(Ty::F32, Rvalue::Use(Operand::Copy(elem(out_buf, c_idx))))
+                    } else {
+                        cfg.let_(Ty::F32, Rvalue::Use(Operand::Const(Constant::F32(0.0))))
+                    };
+                    let acc = cfg.var(Ty::F32, Rvalue::Use(copy(init)));
+                    let p = cfg.var(Ty::Usize, Rvalue::Use(cu(0)));
+                    cfg.while_(
+                        |cfg| cfg.bin(Ty::Bool, BinOp::Lt, copy(p), cu(k)),
+                        |cfg| {
+                            let a_idx = cfg.bin(Ty::Usize, BinOp::Add, copy(a_row), copy(p));
+                            let b_idx = cfg.bin(Ty::Usize, BinOp::Add, copy(b_row), copy(p));
+                            let av =
+                                cfg.let_(Ty::F32, Rvalue::Use(Operand::Copy(elem(a_buf, a_idx))));
+                            let bv = match b {
+                                FragmentOperand::F32 => cfg
+                                    .let_(Ty::F32, Rvalue::Use(Operand::Copy(elem(b_buf, b_idx)))),
+                                FragmentOperand::Bf16 => {
+                                    let raw = cfg.let_(
+                                        Ty::BF16,
+                                        Rvalue::Use(Operand::Copy(elem(b_buf, b_idx))),
+                                    );
+                                    cfg.let_(
+                                        Ty::F32,
+                                        Rvalue::Cast {
+                                            to: Ty::F32,
+                                            operand: copy(raw),
+                                        },
+                                    )
+                                }
+                            };
+                            let prod = cfg.bin(Ty::F32, BinOp::Mul, copy(av), copy(bv));
+                            let sum = cfg.bin(Ty::F32, BinOp::Add, copy(acc), copy(prod));
+                            cfg.assign(Place::local(acc), Rvalue::Use(copy(sum)));
+                            let next_p = cfg.bin(Ty::Usize, BinOp::Add, copy(p), cu(1));
+                            cfg.assign(Place::local(p), Rvalue::Use(copy(next_p)));
+                        },
+                    );
+                    cfg.assign(elem(out_buf, c_idx), Rvalue::Use(copy(acc)));
+                    let next_c = cfg.bin(Ty::Usize, BinOp::Add, copy(c), cu(1));
+                    cfg.assign(Place::local(c), Rvalue::Use(copy(next_c)));
+                },
+            );
+            let next_r = cfg.bin(Ty::Usize, BinOp::Add, copy(r), cu(1));
+            cfg.assign(Place::local(r), Rvalue::Use(copy(next_r)));
+        },
+    );
+    let mut body = cfg.finish(name);
+    body.workgroup_size = [1, 1, 1];
+    body
+}
+
+/// How a `[B, M, K] x [B, K, N]` (or `[M, K] x [N, K]` when transposed) contraction is cut for AIE cores:
+///
+/// - Sequential host invocations `[inv_b, inv_m, inv_n]` replay one linked chunk artifact over disjoint slices
+///   of `[B, M, N]` (`inv_m == 1 || chunk_b == 1`).
+/// - Inside one invocation, a 3D compute-tile grid `[tiles_b, tiles_m, tiles_n]` splits the chunk across
+///   `tiles_b * tiles_m * tiles_n` cores.
+/// - Inside one tile, at most one streaming dimension (`b_per_tile`, `m_steps`, `n_steps`, or `k_steps`) runs
+///   multiple steps per invocation: only `k_steps > 1` accumulates into a held output via a `carried` body.
+///
+/// Every constructed value cuts evenly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContractionTiling {
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    inv_b: usize,
+    inv_m: usize,
+    inv_n: usize,
+    tiles_b: usize,
+    tiles_m: usize,
+    tiles_n: usize,
+    m_steps: usize,
+    n_steps: usize,
+    k_steps: usize,
 }
 
 impl ContractionTiling {
     /// The cut of `[m, k] x [k, n]` into `tiles` slices of `n` and `steps` runs of `k`; `None` unless every
     /// extent is positive, `tiles` divides `n` and `steps` divides `k`.
     pub fn new(m: usize, k: usize, n: usize, tiles: usize, steps: usize) -> Option<Self> {
-        let positive = [m, k, n, tiles, steps].iter().all(|&extent| extent > 0);
-        (positive && n.is_multiple_of(tiles) && k.is_multiple_of(steps)).then_some(Self {
+        Self::with_grid([1, m, k, n], [1, 1, 1], [1, 1, tiles], [1, 1, steps])
+    }
+
+    /// The general cut of `[batch, m, k, n]` into sequential invocations `[inv_b, inv_m, inv_n]`, a per-invocation
+    /// tile grid `[tiles_b, tiles_m, tiles_n]`, and per-tile streaming `[m_steps, n_steps, k_steps]` (with
+    /// `b_per_tile = (batch / inv_b) / tiles_b` streaming batch slices when `> 1`).
+    ///
+    /// Returns `None` unless every extent and split is positive, every split divides its extent evenly,
+    /// `inv_m == 1 || batch / inv_b == 1`, at most one per-tile streaming count (`b_per_tile`, `m_steps`,
+    /// `n_steps`, `k_steps`) exceeds 1, and neither the invocation count nor the tile count overflows `usize`.
+    pub fn with_grid(
+        [batch, m, k, n]: [usize; 4],
+        [inv_b, inv_m, inv_n]: [usize; 3],
+        [tiles_b, tiles_m, tiles_n]: [usize; 3],
+        [m_steps, n_steps, k_steps]: [usize; 3],
+    ) -> Option<Self> {
+        let positive = [
+            batch, m, k, n, inv_b, inv_m, inv_n, tiles_b, tiles_m, tiles_n, m_steps, n_steps,
+            k_steps,
+        ]
+        .iter()
+        .all(|&extent| extent > 0);
+        if !positive {
+            return None;
+        }
+        inv_b.checked_mul(inv_m)?.checked_mul(inv_n)?;
+        tiles_b.checked_mul(tiles_m)?.checked_mul(tiles_n)?;
+        let inv_tiles_b = inv_b.checked_mul(tiles_b)?;
+        let inv_tiles_m = inv_m.checked_mul(tiles_m)?.checked_mul(m_steps)?;
+        let inv_tiles_n = inv_n.checked_mul(tiles_n)?.checked_mul(n_steps)?;
+        if !batch.is_multiple_of(inv_tiles_b)
+            || !m.is_multiple_of(inv_tiles_m)
+            || !n.is_multiple_of(inv_tiles_n)
+            || !k.is_multiple_of(k_steps)
+        {
+            return None;
+        }
+        let chunk_b = batch / inv_b;
+        if inv_m > 1 && chunk_b > 1 {
+            return None;
+        }
+        let b_per_tile = chunk_b / tiles_b;
+        let streamed_axes = [b_per_tile > 1, m_steps > 1, n_steps > 1, k_steps > 1]
+            .into_iter()
+            .filter(|&streamed| streamed)
+            .count();
+        if streamed_axes > 1 {
+            return None;
+        }
+        Some(Self {
+            batch,
             m,
             k,
             n,
-            tiles,
-            steps,
+            inv_b,
+            inv_m,
+            inv_n,
+            tiles_b,
+            tiles_m,
+            tiles_n,
+            m_steps,
+            n_steps,
+            k_steps,
         })
+    }
+
+    /// Leading batch extent.
+    pub const fn batch(&self) -> usize {
+        self.batch
     }
 
     /// Output rows.
@@ -75,46 +240,169 @@ impl ContractionTiling {
         self.n
     }
 
-    /// Compute tiles the output columns are split over.
+    /// Sequential invocations along batch.
+    pub const fn inv_b(&self) -> usize {
+        self.inv_b
+    }
+
+    /// Sequential invocations along `M`.
+    pub const fn inv_m(&self) -> usize {
+        self.inv_m
+    }
+
+    /// Sequential invocations along `N`.
+    pub const fn inv_n(&self) -> usize {
+        self.inv_n
+    }
+
+    /// Total sequential invocations of the linked chunk artifact (`inv_b * inv_m * inv_n`).
+    pub const fn invocations(&self) -> usize {
+        self.inv_b * self.inv_m * self.inv_n
+    }
+
+    /// Batch extent of one invocation (`batch / inv_b`).
+    pub const fn chunk_b(&self) -> usize {
+        self.batch / self.inv_b
+    }
+
+    /// Row extent of one invocation (`m / inv_m`).
+    pub const fn chunk_m(&self) -> usize {
+        self.m / self.inv_m
+    }
+
+    /// Column extent of one invocation (`n / inv_n`).
+    pub const fn chunk_n(&self) -> usize {
+        self.n / self.inv_n
+    }
+
+    /// Compute tiles along batch inside one invocation.
+    pub const fn tiles_b(&self) -> usize {
+        self.tiles_b
+    }
+
+    /// Compute tiles along `M` inside one invocation.
+    pub const fn tiles_m(&self) -> usize {
+        self.tiles_m
+    }
+
+    /// Compute tiles along `N` inside one invocation.
+    pub const fn tiles_n(&self) -> usize {
+        self.tiles_n
+    }
+
+    /// Total compute tiles placed per invocation (`tiles_b * tiles_m * tiles_n`).
     pub const fn tiles(&self) -> usize {
-        self.tiles
+        self.tiles_b * self.tiles_m * self.tiles_n
     }
 
-    /// Runs the contracted extent is streamed in.
+    /// Batch slices streamed per tile (`chunk_b / tiles_b`).
+    pub const fn b_per_tile(&self) -> usize {
+        self.chunk_b() / self.tiles_b
+    }
+
+    /// Row slices streamed per tile.
+    pub const fn m_steps(&self) -> usize {
+        self.m_steps
+    }
+
+    /// Column slices streamed per tile.
+    pub const fn n_steps(&self) -> usize {
+        self.n_steps
+    }
+
+    /// Contracted slices streamed per tile.
+    pub const fn k_steps(&self) -> usize {
+        self.k_steps
+    }
+
+    /// Runs executed per tile in one invocation (the single active streaming count, or 1).
     pub const fn steps(&self) -> usize {
-        self.steps
+        self.b_per_tile() * self.m_steps * self.n_steps * self.k_steps
     }
 
-    /// The contracted extent of one run.
-    pub const fn run_k(&self) -> usize {
-        self.k / self.steps
+    /// Output rows owned by one tile across its `m_steps` runs (`chunk_m / tiles_m`).
+    pub const fn tile_m(&self) -> usize {
+        self.chunk_m() / self.tiles_m
     }
 
-    /// The output columns of one tile.
+    /// Output columns owned by one tile across its `n_steps` runs (`chunk_n / tiles_n`).
     pub const fn tile_n(&self) -> usize {
-        self.n / self.tiles
+        self.chunk_n() / self.tiles_n
     }
 
-    /// The matrix-unit blocks of one tile's run; `None` unless the rows, a run of `K` and a tile's columns are
-    /// each whole fragments.
+    /// Output rows computed in one run of one tile (`tile_m / m_steps`).
+    pub const fn run_m(&self) -> usize {
+        self.tile_m() / self.m_steps
+    }
+
+    /// The contracted extent of one run (`k / k_steps`).
+    pub const fn run_k(&self) -> usize {
+        self.k / self.k_steps
+    }
+
+    /// Output columns computed in one run of one tile (`tile_n / n_steps`).
+    pub const fn run_n(&self) -> usize {
+        self.tile_n() / self.n_steps
+    }
+
+    /// Whether the entire contraction executes in one invocation on one tile in one step.
+    pub const fn is_single_tile_whole(&self) -> bool {
+        self.invocations() == 1 && self.tiles() == 1 && self.steps() == 1
+    }
+
+    /// The matrix-unit blocks of one tile's run; `None` unless the run's rows are positive and its `K` and
+    /// columns are positive multiples of 8.
     pub fn fragment_blocks(&self) -> Option<FragmentBlocks> {
-        FragmentBlocks::new(self.m, self.run_k(), self.tile_n())
+        FragmentBlocks::new(self.run_m(), self.run_k(), self.run_n())
     }
 }
 
 /// What the tiles of an AIE contraction multiply with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AieMultiply {
-    /// The core's scalar F32 multiply-add, on exact F32 operands.
+    /// The core's scalar F32 multiply-add, on exact F32 operands (`A[M, K] @ B[K, N]`).
     ScalarF32,
+    /// The core's scalar F32 multiply-add over a transposed checkpoint weight `W[N, K]`
+    /// (`DenseContraction`, reading `W` directly without copying or transposing it): `b` is F32 or BF16
+    /// (widened to F32 on load).
+    ScalarTransposed {
+        /// How the `[N, K]` weight is bound.
+        b: FragmentOperand,
+    },
     /// The core's bf16 matrix unit, `C[4, 8] += A[4, 8] @ B[8, 8]` into f32 accumulators, on operands read as
-    /// bf16, each as bound.
+    /// bf16, each as bound (`A[M, K] @ B[K, N]`).
     Bf16Fragments {
         /// How the left operand is bound.
         a: FragmentOperand,
         /// How the right operand is bound.
         b: FragmentOperand,
     },
+    /// The core's bf16 matrix unit over a transposed checkpoint weight `W[N, K]` (`DenseContraction`),
+    /// reading `W` directly without transposing it into a separate buffer.
+    Bf16FragmentsTransposed {
+        /// How the left operand is bound.
+        a: FragmentOperand,
+        /// How the `[N, K]` right operand is bound.
+        b: FragmentOperand,
+    },
+}
+
+impl AieMultiply {
+    /// Whether the right operand is bound in transposed `[N, K]` checkpoint layout (`DenseContraction`).
+    pub const fn b_transposed(self) -> bool {
+        matches!(
+            self,
+            Self::ScalarTransposed { .. } | Self::Bf16FragmentsTransposed { .. }
+        )
+    }
+
+    /// Whether this multiply uses the bf16 matrix unit.
+    pub const fn is_fragments(self) -> bool {
+        matches!(
+            self,
+            Self::Bf16Fragments { .. } | Self::Bf16FragmentsTransposed { .. }
+        )
+    }
 }
 
 /// The numerical contract of a serial F32 contraction over `k` terms on an AIE core. Each of the `k` products
@@ -182,13 +470,18 @@ pub fn aie_contraction_schedule(
     multiply: AieMultiply,
     limits: &BodyLimits,
 ) -> Result<AieContractionSchedule, KernelGenError> {
-    let (m, run_k, tile_n) = (tiling.m, tiling.run_k(), tiling.tile_n());
-    let shapes = MatmulShapes {
-        out_shape: vec![m, tile_n],
-        a_shape: vec![m, run_k],
-        b_shape: vec![run_k, tile_n],
+    let (m, run_k, run_n) = (tiling.run_m(), tiling.run_k(), tiling.run_n());
+    let b_shape = if multiply.b_transposed() {
+        vec![run_n, run_k]
+    } else {
+        vec![run_k, run_n]
     };
-    let fold = Fold::flat(m.saturating_mul(tile_n));
+    let shapes = MatmulShapes {
+        out_shape: vec![m, run_n],
+        a_shape: vec![m, run_k],
+        b_shape,
+    };
+    let fold = Fold::flat(m.saturating_mul(run_n));
     // The request of a run: the first one's, or a carried one's.
     let run = |carried: bool| {
         KernelRequest::Contraction(match multiply {
@@ -202,10 +495,25 @@ pub fn aie_contraction_schedule(
                 shapes: shapes.clone(),
                 fold,
             },
+            AieMultiply::ScalarTransposed { b } => ContractionSpec::AieScalarTransposed {
+                b,
+                shapes: shapes.clone(),
+                carried,
+            },
             AieMultiply::Bf16Fragments { a, b } => {
                 ContractionSpec::AieFragment(AieFragmentContraction {
                     a,
                     b,
+                    b_transposed: false,
+                    shapes: shapes.clone(),
+                    carried,
+                })
+            }
+            AieMultiply::Bf16FragmentsTransposed { a, b } => {
+                ContractionSpec::AieFragment(AieFragmentContraction {
+                    a,
+                    b,
+                    b_transposed: true,
                     shapes: shapes.clone(),
                     carried,
                 })
@@ -215,10 +523,14 @@ pub fn aie_contraction_schedule(
     let request = run(false);
     let mut first = serialized_schedule(&request, limits)?;
     first.contract = match multiply {
-        AieMultiply::ScalarF32 => contraction_contract(tiling.k),
-        AieMultiply::Bf16Fragments { .. } => fragment_contraction_contract(tiling.k),
+        AieMultiply::ScalarF32 | AieMultiply::ScalarTransposed { .. } => {
+            contraction_contract(tiling.k)
+        }
+        AieMultiply::Bf16Fragments { .. } | AieMultiply::Bf16FragmentsTransposed { .. } => {
+            fragment_contraction_contract(tiling.k)
+        }
     };
-    let carried = (tiling.steps > 1)
+    let carried = (tiling.k_steps() > 1)
         .then(|| serialized_schedule(&run(true), limits).map(|schedule| schedule.body))
         .transpose()?;
     Ok(AieContractionSchedule {

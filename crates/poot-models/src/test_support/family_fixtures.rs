@@ -110,6 +110,7 @@ pub const FIXTURES: &[FamilyFixtures] = &[
         &[
             ("packed", families::qwen38::packed_fixture),
             ("finetune", families::qwen38::finetune_fixture),
+            ("mtp", families::qwen38::mtp_fixture),
         ],
     ),
     row(

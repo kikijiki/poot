@@ -107,7 +107,7 @@ pub use passes::{
     rope_fusion, routed_expert_sites, slice_of_concat, with_operand_precision,
 };
 pub use planner::{
-    AieContraction, AieSchedule, KernelChoice, NoDispatch, Planned, region_member_work,
+    AieContraction, AieRun, AieSchedule, KernelChoice, NoDispatch, Planned, region_member_work,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use planner::{plan_eqn, plan_eqn_choice, plan_eqn_views};

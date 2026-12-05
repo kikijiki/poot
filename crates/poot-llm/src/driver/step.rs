@@ -795,17 +795,25 @@ impl Driver<Serving> {
         }
         self.mirror_prefill(rows, &plans)?;
 
-        let recurrent = self.ledger.residency == StateResidency::Recurrent;
+        let target_recurrent = self.ledger.target_residency == StateResidency::Recurrent;
+        let mtp_recurrent = self.ledger.mtp_residency == StateResidency::Recurrent;
+        let mtp_drafts: Vec<bool> = rows
+            .iter()
+            .map(|row| self.drafts_for(&self.state.seqs[&row.seq].inputs))
+            .collect();
         let serving = &mut self.state;
         let mut results = Vec::with_capacity(rows.len());
         let mut settled = Vec::new();
-        for ((row, plan), tokens) in rows.iter_mut().zip(&plans).zip(picked) {
+        for (row_idx, ((row, plan), tokens)) in rows.iter_mut().zip(&plans).zip(picked).enumerate()
+        {
             let seq = serving.seqs.get_mut(&row.seq).expect("planned above");
             let consumed = if plan.prefill { plan.feed.len() } else { 0 };
             seq.done += consumed;
             seq.seeded = true;
             seq.pending.clone_from(&tokens);
-            seq.folded = if recurrent && !plan.drafts().is_empty() {
+            seq.folded = if (target_recurrent && !plan.drafts().is_empty())
+                || (mtp_recurrent && mtp_drafts[row_idx] && !tokens.is_empty())
+            {
                 tokens.len()
             } else {
                 0

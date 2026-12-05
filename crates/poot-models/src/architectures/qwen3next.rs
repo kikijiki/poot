@@ -437,7 +437,9 @@ fn weights_of(
                 rows.tensor(WeightRole::Attn(AttnRole::KNorm), at, layer(a.k_norm))?;
             }
             LayerKind::LinearAttention => {
-                let mapped = names.gdn.map_layer(&mut rows.map, l, &layer, &linear);
+                let mapped = names
+                    .gdn
+                    .map_layer(&mut rows.map, store, &p.gdn, l, &layer, &linear);
                 mapped.map_err(|source| rows.error(source))?;
             }
         }

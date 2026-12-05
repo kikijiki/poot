@@ -359,17 +359,21 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         let out = b.cast(x, poot_tensor::DType::BF16).unwrap();
         b.finish(out).unwrap()
     };
-    let leading_reduce = {
+    let scatter_update = {
         let b = Builder::for_tests();
-        let x = b.constant("x", f32s(&[2, 3])).unwrap();
-        let out = b.reduce(RedOp::Sum, x, 0, false).unwrap();
+        let base = b.constant("base", f32s(&[4, 2])).unwrap();
+        let src = b.constant("src", f32s(&[2, 2])).unwrap();
+        let slots = b
+            .constant("slots", TensorType::new(vec![2], poot_tensor::DType::I32))
+            .unwrap();
+        let out = b.scatter_update(base, src, slots).unwrap();
         b.finish(out).unwrap()
     };
-    // A plain [M, K] x [K, N] matmul has a schedule (`aie_contraction.rs`); a batched one has none.
+    // A dense or matching-batch matmul has a schedule (`aie_contraction.rs`); a non-trivial batch broadcast has none.
     let matmul = {
         let b = Builder::for_tests();
-        let x = b.constant("x", f32s(&[2, 2, 3])).unwrap();
-        let y = b.constant("y", f32s(&[2, 3, 2])).unwrap();
+        let x = b.constant("x", f32s(&[2, 1, 2, 3])).unwrap();
+        let y = b.constant("y", f32s(&[1, 3, 3, 2])).unwrap();
         let out = b.matmul(x, y).unwrap();
         b.finish(out).unwrap()
     };
@@ -386,11 +390,11 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         Capability::DtypeLowering,
         "{narrowing_cast:?}"
     );
-    let leading_reduce = refusal_of(leading_reduce, target);
+    let scatter_update = refusal_of(scatter_update, target);
     assert_eq!(
-        leading_reduce.missing,
-        Capability::NonLastAxisReduce { axis: 0 },
-        "{leading_reduce:?}"
+        scatter_update.missing,
+        Capability::GpuOnly,
+        "{scatter_update:?}"
     );
     let matmul = refusal_of(matmul, target);
     assert_eq!(matmul.missing, Capability::AieSchedule, "{matmul:?}");
@@ -400,7 +404,7 @@ fn equations_the_npu_cannot_lower_are_refused_with_typed_capabilities() {
         Capability::CollectiveInStage,
         "{collective:?}"
     );
-    for refusal in [&narrowing_cast, &leading_reduce, &matmul, &collective] {
+    for refusal in [&narrowing_cast, &scatter_update, &matmul, &collective] {
         assert_eq!(
             refusal.target,
             poot_target::TargetId::Aie(poot_target::AieTargetId::Xdna2)

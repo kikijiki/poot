@@ -14,7 +14,7 @@ use crate::driver::placed_tests::{
     witness_draft_model_placement, witness_mtp_placement, witness_split_adapters,
     witness_split_encode, witness_tensor_adapters, witness_tensor_encode,
 };
-use crate::driver::step::mtp_tests::{witness_mtp_adapters, witness_mtp_recurrent_draft_state};
+use crate::driver::step::mtp_tests::witness_mtp_adapters;
 use crate::driver::{Feature, Incompatible};
 
 use super::serving_tests::{witness_recurrent_verify_windows, witness_resume_with_inputs};
@@ -46,7 +46,6 @@ fn observe(first: Feature, second: Feature) -> Observed {
         (DraftModel, placed @ (PipelinePlacement | TensorPlacement | StepWidthPlacement)) => {
             driven(witness_draft_model_placement(placed))
         }
-        (Mtp, RecurrentDraftState) => driven(witness_mtp_recurrent_draft_state()),
         (Mtp, Adapters) => driven(witness_mtp_adapters()),
         (Mtp, placed @ (PipelinePlacement | TensorPlacement | StepWidthPlacement)) => {
             driven(witness_mtp_placement(placed))
@@ -102,5 +101,5 @@ fn the_driver_refuses_exactly_the_pairs_the_table_refuses() {
             }
         }
     }
-    assert!(driven >= 16, "{driven} refused pairs were driven");
+    assert!(driven >= 15, "{driven} refused pairs were driven");
 }

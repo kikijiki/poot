@@ -10,6 +10,7 @@ use poot_kernel_ir::{
     Statement, Terminator, Ty, UnOp,
 };
 
+mod aie;
 mod builder;
 mod expert_group;
 mod generate;
@@ -17,6 +18,10 @@ mod rope;
 mod spec;
 mod topk;
 
+pub(crate) use aie::{
+    gather_axis_chunk_body, update_slice_mask_body, update_slice_merge_body,
+    update_slice_place_body,
+};
 pub(crate) use builder::Cfg;
 pub(crate) use expert_group::{expert_group, expert_group_lanes, expert_group_scan_steps};
 pub use generate::movement_body;

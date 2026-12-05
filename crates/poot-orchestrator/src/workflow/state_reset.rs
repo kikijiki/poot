@@ -35,6 +35,14 @@ pub(super) const DASHBOARD_UNITS: [&str; 3] = [
 /// starts it.
 const STARTED_AGAIN: [&str; 2] = ["poot-dashboard.service", "poot-reconcile.timer"];
 
+/// How much later than `spend_creates.created_at` a schema-4 create could send its POST: that build read the
+/// clock before fetching the GPU catalog and balance (60 s client timeout each) and before taking the 10 s
+/// database write lock.
+pub(super) const SCHEMA_4_PRE_POST_SECS: i64 = 130;
+
+/// Minimum age of a schema-4 unanswered create before a pod list may judge it (`120 + 130 = 250` s).
+pub(super) const UNANSWERED_RESOLVE_AFTER_SECS: i64 = RESOLVE_AFTER_SECS + SCHEMA_4_PRE_POST_SECS;
+
 /// How long after the switch the version is read again. A writer that was waiting for the write lock tries
 /// again only when SQLite's busy handler wakes it, and that sleeps up to 100 ms between tries; this is well past
 /// that, and the read takes the write lock, so it waits for that writer's commit. A process that reaches its
@@ -127,8 +135,8 @@ pub(super) enum ResetRefusal {
     #[error("these runs have a live process: {}. Stop it first", .0.join(", "))]
     LiveRuns(Vec<String>),
     #[error(
-        "these creates of the old database got no answer, and Runpod's list cannot judge one until {RESOLVE_AFTER_SECS} \
-         s after it was sent: {}. Run `state reset` again then",
+        "these creates of the old database got no answer, and Runpod's list cannot judge one until \
+         {UNANSWERED_RESOLVE_AFTER_SECS} s after it was recorded: {}. Run `state reset` again then",
         .0.join(", ")
     )]
     UnansweredTooRecent(Vec<String>),
@@ -233,7 +241,7 @@ fn first_look<P: PodApi + ?Sized>(
     if facts.unanswered.is_empty() {
         return Ok(Vec::new());
     }
-    refuse_unanswered(&facts, |u| u.sent_at > now - RESOLVE_AFTER_SECS)?;
+    refuse_unanswered(&facts, |u| u.sent_at > now - UNANSWERED_RESOLVE_AFTER_SECS)?;
     refuse_listed(&facts, pods)?;
     log(format!(
         "{} create(s) of the old database got no answer and no list shows them; looking again in \

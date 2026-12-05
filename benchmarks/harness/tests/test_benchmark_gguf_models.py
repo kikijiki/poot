@@ -85,6 +85,10 @@ class ManifestWeightsFileTests(unittest.TestCase):
             with self.subTest(model=model["id"]):
                 self.assertNotIn(model["frameworks"]["poot"]["precision"], ("bf16", "f16", "f32"))
 
+    def test_qwen4_hosts_per_layer_token_embd_on_cpu_in_llamacpp(self):
+        qwen4 = next(m for m in self.models() if m["id"] == "qwen4-35b-a3b-q6")
+        self.assertEqual(qwen4["frameworks"]["llamacpp"].get("override_tensor"), "per_layer_token_embd=CPU")
+
 
 if __name__ == "__main__":
     unittest.main()

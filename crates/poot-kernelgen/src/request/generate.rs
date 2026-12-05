@@ -178,6 +178,10 @@ pub(super) fn build(req: &KernelRequest, caps: &DeviceCaps) -> Result<Generated,
             expert_group(ENTRY, spec.experts, spec.block),
             KernelLaunch::flat(expert_group_lanes()),
         ),
+        KernelRequest::GreedyPick(_) => Err(unsupported(
+            "greedy_pick",
+            "greedy pick is an AIE serialized schedule; GPU targets use the imported argmax kernels",
+        )),
     }
 }
 
@@ -335,10 +339,12 @@ pub(super) fn contraction(
             ),
             caps,
         ),
-        ContractionSpec::AieFragment(_) => Err(unsupported(
-            "contraction",
-            "an AIE core's fragment program has no thread-grid schedule: serialized_schedule builds it",
-        )),
+        ContractionSpec::AieFragment(_) | ContractionSpec::AieScalarTransposed { .. } => {
+            Err(unsupported(
+                "contraction",
+                "an AIE core's tile program has no thread-grid schedule: serialized_schedule builds it",
+            ))
+        }
         ContractionSpec::DenseGemv {
             weight,
             schedule,

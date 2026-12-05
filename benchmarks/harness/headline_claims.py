@@ -14,7 +14,7 @@ THE PAIRING RULE (the one place it is written down; `benchmarks/README.md` repea
   llama.cpp Vulkan, poot ROCm with llama.cpp ROCm, poot PTX with llama.cpp CUDA. A framework is never paired with a
   different backend. poot wgpu, candle and transformers have no twin and are in no cell.
 * Precision is NOT part of the cell. poot and llama.cpp run a model in the precision each supports (bf16 against f16,
-  q4_k against q4_k_m, and on qwen3.8-27b-q4 poot q5_k against llama.cpp q4_k_xl), so the pairing is by model, as the
+  q4_k against q4_k_m, and on qwen4-35b-a3b-q6 poot q6_k against llama.cpp q6_k_xl), so the pairing is by model, as the
   page's legend is. The cell is reported with both precisions so a cross-precision cell is visible.
 * A cell needs a point on both sides. When one side has several `latest` points (two sets on one cell) the side's
   value is the median of their medians. Every number is the point's `metrics.<name>.median`.

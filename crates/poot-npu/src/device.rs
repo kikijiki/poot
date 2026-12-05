@@ -34,7 +34,7 @@ use std::time::Duration;
 use poot_codegen::{CompiledKernel, KernelCode};
 use poot_executor::{Arg, Device, DeviceDispatch, DeviceTime, LaunchKind, RegionLoader};
 use poot_graph_plan::{NpuTarget, Target};
-use poot_npu_artifacts::{AieInvocation, AieLinkedArtifact};
+use poot_npu_artifacts::{AieContractionChunks, AieInvocation, AieLinkedArtifact};
 use poot_runtime_common::{AllocGuard, BufferRole, MemoryCounterSnapshot, MemoryCounters};
 use poot_target::ArgAccess;
 use poot_target::aie::RegionLimits;
@@ -363,6 +363,8 @@ enum Op {
         arenas: Vec<XdnaBuffer>,
         /// The kernel's run object over those arenas, built at record; every replay starts it.
         run: XrtRun,
+        /// Multi-invocation contraction chunk metadata, when one linked chunk artifact runs over slices.
+        chunks: Option<AieContractionChunks>,
     },
     Copy {
         src: XdnaBuffer,
@@ -489,22 +491,43 @@ impl XdnaDevice {
         self.open.as_mut().ok_or(XdnaError::NotRecording)
     }
 
-    /// Run one dispatch to completion: gather what the region reads into its arenas, run the stream once,
-    /// scatter what it wrote back to the buffers the dispatch named. On failure the device is poisoned and
-    /// the dispatch's buffers and arenas are quarantined.
+    /// Run one dispatch to completion: gather what the region reads into its arenas, run the stream once
+    /// (or once per chunk for a multi-invocation contraction), scatter what it wrote back to the buffers the
+    /// dispatch named. On failure the device is poisoned and the dispatch's buffers and arenas are quarantined.
     fn run(
         &mut self,
         kernel: &LoadedKernel,
         run: &XrtRun,
         buffers: &[XdnaBuffer],
         arenas: &[XdnaBuffer],
+        chunks: Option<AieContractionChunks>,
     ) -> Result<(), XdnaError> {
         let timeout_us = u64::try_from(self.run_timeout.as_micros()).unwrap_or(u64::MAX);
         #[cfg(any(test, feature = "test-support"))]
-        {
-            self.runs += 1;
-        }
-        let ran = stage_and_run(kernel, run, buffers, arenas, timeout_us, &mut self.blocked);
+        let runs_counter = &mut self.runs;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let mut ignored_runs = 0u64;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let runs_counter = &mut ignored_runs;
+
+        let ran = match chunks {
+            None => {
+                *runs_counter += 1;
+                stage_and_run(kernel, run, buffers, arenas, timeout_us, &mut self.blocked)
+            }
+            Some(chunks) => stage_and_run_chunked(
+                ChunkedDispatch {
+                    kernel,
+                    run,
+                    buffers,
+                    arenas,
+                    chunks,
+                },
+                timeout_us,
+                &mut self.blocked,
+                runs_counter,
+            ),
+        };
         if let Err(error) = &ran {
             tracing::warn!(kernel = %kernel.key, %error, "XDNA run failed; the device is poisoned");
             self.poisoned = true;
@@ -574,6 +597,163 @@ fn stage_and_run(
                 .map_err(xrt("bo sync"))?;
         }
     }
+    Ok(())
+}
+
+/// Borrowed resources of one chunked contraction dispatch.
+struct ChunkedDispatch<'a> {
+    kernel: &'a LoadedKernel,
+    run: &'a XrtRun,
+    buffers: &'a [XdnaBuffer],
+    arenas: &'a [XdnaBuffer],
+    chunks: AieContractionChunks,
+}
+
+/// Replay one linked contraction chunk artifact across all `(ib, im, in_)` chunks described by `chunks`:
+/// copies only changed input slices into the read arenas, runs `run` once per chunk, scatters each output
+/// chunk into `buffers[2]`, and syncs the completed output buffer once at the end.
+fn stage_and_run_chunked(
+    dispatch: ChunkedDispatch<'_>,
+    timeout_us: u64,
+    blocked: &mut Duration,
+    runs: &mut u64,
+) -> Result<(), XdnaError> {
+    let ChunkedDispatch {
+        kernel,
+        run,
+        buffers,
+        arenas,
+        chunks,
+    } = dispatch;
+    let [buf_a, buf_b, buf_c] = buffers else {
+        unreachable!("check_bindings guarantees 3 buffers for a chunked contraction");
+    };
+    let [bind_a, bind_b, bind_c] = kernel.bindings.as_slice() else {
+        unreachable!("check_bindings guarantees 3 bindings for a chunked contraction");
+    };
+    let width_a = bind_a.storage.element().byte_width();
+    let width_b = bind_b.storage.element().byte_width();
+    let width_c = bind_c.storage.element().byte_width();
+    let (m, k, n) = (
+        chunks.m() as usize,
+        chunks.k() as usize,
+        chunks.n() as usize,
+    );
+    let (cb, cm, cn) = (
+        chunks.chunk_b() as usize,
+        chunks.chunk_m() as usize,
+        chunks.chunk_n() as usize,
+    );
+
+    let mut last_a: Option<(u32, u32)> = None;
+    let mut last_b: Option<(u32, u32)> = None;
+    let mut dirty = vec![false; arenas.len()];
+
+    for ib in 0..chunks.inv_b() {
+        for im in 0..chunks.inv_m() {
+            for in_ in 0..chunks.inv_n() {
+                dirty.fill(false);
+                if last_a != Some((ib, im)) {
+                    let a_elem_off = (ib as usize * cb * m + im as usize * cm) * k;
+                    arenas[bind_a.arena].0.bo.copy_range_from(
+                        bind_a.byte_offset(),
+                        &buf_a.0.bo,
+                        a_elem_off * width_a,
+                        bind_a.byte_len(),
+                    );
+                    dirty[bind_a.arena] = true;
+                    last_a = Some((ib, im));
+                }
+                if last_b != Some((ib, in_)) {
+                    if chunks.b_transposed() {
+                        let b_elem_off = in_ as usize * cn * k;
+                        arenas[bind_b.arena].0.bo.copy_range_from(
+                            bind_b.byte_offset(),
+                            &buf_b.0.bo,
+                            b_elem_off * width_b,
+                            bind_b.byte_len(),
+                        );
+                    } else if chunks.inv_n() == 1 {
+                        let b_elem_off = ib as usize * cb * k * n;
+                        arenas[bind_b.arena].0.bo.copy_range_from(
+                            bind_b.byte_offset(),
+                            &buf_b.0.bo,
+                            b_elem_off * width_b,
+                            bind_b.byte_len(),
+                        );
+                    } else {
+                        let rows = cb * k;
+                        let row_bytes = cn * width_b;
+                        let dst_base = bind_b.byte_offset();
+                        let src_base_elem = ib as usize * cb * k * n + in_ as usize * cn;
+                        for r in 0..rows {
+                            arenas[bind_b.arena].0.bo.copy_range_from(
+                                dst_base + r * row_bytes,
+                                &buf_b.0.bo,
+                                (src_base_elem + r * n) * width_b,
+                                row_bytes,
+                            );
+                        }
+                    }
+                    dirty[bind_b.arena] = true;
+                    last_b = Some((ib, in_));
+                }
+
+                for ((arena, declared), &is_dirty) in arenas.iter().zip(&kernel.arenas).zip(&dirty)
+                {
+                    if declared.access == ArgAccess::Read && is_dirty {
+                        arena
+                            .0
+                            .bo
+                            .sync_to_device(0, declared.byte_len())
+                            .map_err(xrt("bo sync"))?;
+                    }
+                }
+
+                *runs += 1;
+                run.start_and_wait(timeout_us, blocked)
+                    .map_err(xrt("kernel run"))?;
+
+                let out_arena = &arenas[bind_c.arena];
+                let out_declared = &kernel.arenas[bind_c.arena];
+                out_arena
+                    .0
+                    .bo
+                    .sync_from_device(0, out_declared.byte_len())
+                    .map_err(xrt("bo sync"))?;
+
+                let r0 = ib as usize * cb * m + im as usize * cm;
+                if chunks.inv_n() == 1 {
+                    buf_c.0.bo.copy_range_from(
+                        r0 * n * width_c,
+                        &out_arena.0.bo,
+                        bind_c.byte_offset(),
+                        bind_c.byte_len(),
+                    );
+                } else {
+                    let rows = cb * cm;
+                    let row_bytes = cn * width_c;
+                    let src_base = bind_c.byte_offset();
+                    let col_off = in_ as usize * cn;
+                    for r in 0..rows {
+                        buf_c.0.bo.copy_range_from(
+                            ((r0 + r) * n + col_off) * width_c,
+                            &out_arena.0.bo,
+                            src_base + r * row_bytes,
+                            row_bytes,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let whole_c_bytes = chunks.whole_elements()[2] as usize * width_c;
+    buf_c
+        .0
+        .bo
+        .sync_to_device(0, whole_c_bytes)
+        .map_err(xrt("bo sync"))?;
     Ok(())
 }
 
@@ -700,8 +880,8 @@ impl Device for XdnaDevice {
             .iter()
             .chain(std::iter::once(&dispatch.output))
             .collect();
-        check_bindings(&kernel, &args)?;
-        let buffers = args.iter().map(|arg| arg.buffer.clone()).collect();
+        let chunks = invocation.chunks();
+        let buffers = check_bindings(&kernel, &args, chunks)?;
         // The arenas this dispatch runs over: one host buffer each, owned by the recording and freed with it.
         let arenas = kernel
             .arenas
@@ -721,6 +901,7 @@ impl Device for XdnaDevice {
             buffers,
             arenas,
             run,
+            chunks,
         });
         Ok(())
     }
@@ -762,7 +943,8 @@ impl Device for XdnaDevice {
                     buffers,
                     arenas,
                     run,
-                } => self.run(kernel, run, buffers, arenas)?,
+                    chunks,
+                } => self.run(kernel, run, buffers, arenas, *chunks)?,
                 Op::Copy { src, dst } => {
                     // A failed sync leaves `dst` half updated or the source not visible, which no later
                     // step can tell from a good state: the device is poisoned and keeps both buffers.
@@ -954,11 +1136,76 @@ fn check_invocation(kernel: &LoadedKernel, invocation: AieInvocation) -> Result<
 /// is large enough for that count is not asked here: the engine bounds every argument by
 /// [`Device::buffer_elems`] before any device sees the dispatch
 /// ([`poot_executor::DispatchError::ArgExceedsBuffer`]).
-fn check_bindings(kernel: &LoadedKernel, args: &[&Arg<'_, XdnaDevice>]) -> Result<(), XdnaError> {
+fn check_bindings(
+    kernel: &LoadedKernel,
+    args: &[&Arg<'_, XdnaDevice>],
+    chunks: Option<AieContractionChunks>,
+) -> Result<Vec<XdnaBuffer>, XdnaError> {
     let refuse = |reason: String| XdnaError::Bindings {
         key: kernel.key.clone(),
         reason,
     };
+    if let Some(chunks) = chunks {
+        if kernel.bindings.len() != 3
+            || kernel.bindings[0].access != ArgAccess::Read
+            || kernel.bindings[1].access != ArgAccess::Read
+            || kernel.bindings[2].access != ArgAccess::Write
+        {
+            return Err(refuse(format!(
+                "a chunked contraction expects 3 bindings (read, read, write), the kernel has {}",
+                kernel.bindings.len()
+            )));
+        }
+        let chunk_elems = chunks.chunk_elements();
+        for (index, (binding, &expected)) in kernel.bindings.iter().zip(&chunk_elems).enumerate() {
+            if binding.elements != expected {
+                return Err(refuse(format!(
+                    "chunk binding {index} expects {expected} elements, the kernel ABI declares {}",
+                    binding.elements
+                )));
+            }
+        }
+        let expected_args = if chunks.same_operand() { 2 } else { 3 };
+        if args.len() != expected_args {
+            return Err(refuse(format!(
+                "chunked contraction expects {expected_args} dispatch arguments, got {}",
+                args.len()
+            )));
+        }
+        let mapped: [&Arg<'_, XdnaDevice>; 3] = if chunks.same_operand() {
+            [args[0], args[0], args[1]]
+        } else {
+            [args[0], args[1], args[2]]
+        };
+        let whole_elems = chunks.whole_elements();
+        for (index, ((arg, binding), &expected)) in mapped
+            .iter()
+            .zip(&kernel.bindings)
+            .zip(&whole_elems)
+            .enumerate()
+        {
+            if arg.offset != 0 {
+                return Err(XdnaError::OffsetBinding {
+                    key: kernel.key.clone(),
+                    param: index,
+                    offset: arg.offset,
+                });
+            }
+            if arg.buffer.1 != binding.storage {
+                return Err(refuse(format!(
+                    "binding {index} is {:?}, the bound buffer is {:?}",
+                    binding.storage, arg.buffer.1
+                )));
+            }
+            if arg.elems as u64 != expected {
+                return Err(refuse(format!(
+                    "binding {index} expects {expected} whole elements, the dispatch binds {}",
+                    arg.elems
+                )));
+            }
+        }
+        return Ok(mapped.iter().map(|arg| arg.buffer.clone()).collect());
+    }
     if args.len() != kernel.bindings.len() {
         return Err(refuse(format!(
             "the shape ABI declares {} bindings, the dispatch binds {}",
@@ -987,5 +1234,5 @@ fn check_bindings(kernel: &LoadedKernel, args: &[&Arg<'_, XdnaDevice>]) -> Resul
             )));
         }
     }
-    Ok(())
+    Ok(args.iter().map(|arg| arg.buffer.clone()).collect())
 }

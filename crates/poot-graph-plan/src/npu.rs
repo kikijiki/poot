@@ -63,17 +63,18 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
     /// The [`Capability`] the target lacks.
     fn finalize_serialized(&self, choice: &KernelChoice, caps: &AieCaps) -> Result<(), Capability>;
 
-    /// AMD: how to cut the dense contraction `[m, k] x [k, n]` (`extents`) to F32, multiplied with
-    /// `multiply`, over the part's tiles and runs of `k`, so that its link recipe fits `caps`: the fewest
-    /// tiles, then the fewest runs. The same fit [`NpuLowering::region_fits`] asks of a region. A tiling of
-    /// the matrix unit cuts into whole fragments.
+    /// AMD: how to cut the dense contraction `[batch, m, k] x [batch, k, n]` (`extents`, or `[m, k] x [n, k]`
+    /// with `batch = 1` when transposed) to F32, multiplied with `multiply`, over sequential invocations,
+    /// compute tiles, and per-tile runs so that its link recipe fits `caps`. The same fit
+    /// [`NpuLowering::region_fits`] asks of a region. A tiling of the matrix unit cuts `K` and `N` into whole
+    /// 8-element fragments.
     ///
     /// # Errors
     ///
     /// [`Capability::AieSchedule`] when no tiling fits, or the limit that is not measured.
     fn tile_contraction(
         &self,
-        extents: [usize; 3],
+        extents: [usize; 4],
         multiply: AieMultiply,
         target: AieTargetId,
         caps: &AieCaps,

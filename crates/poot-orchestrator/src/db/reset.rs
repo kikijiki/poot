@@ -30,7 +30,9 @@ pub(crate) struct Unanswered {
     row: i64,
     /// The pod name the create asked for. One name can repeat across rows.
     pub(crate) name: String,
-    /// Unix seconds, taken just before the POST.
+    /// Unix seconds `spend_creates.created_at` recorded: schema 4 read the clock before fetching the GPU
+    /// catalog and the balance (60 s client timeout each) and before taking the 10 s database write lock, so the
+    /// POST could leave up to 130 s after this timestamp.
     pub(crate) sent_at: i64,
 }
 
@@ -52,6 +54,13 @@ pub(crate) struct ResetFacts {
     /// The latched halts, carried over.
     pub(crate) halts: Vec<Halt>,
     intent_sequence: i64,
+}
+
+/// Extract `pod_id` from a schema-4..8 `teardown` halt's `reason` (`"pod <id> could not be deleted: ..."`).
+fn teardown_pod_from_reason(reason: &str) -> Option<String> {
+    let rest = reason.strip_prefix("pod ")?;
+    let (pod_id, _) = rest.split_once(" could not be deleted: ")?;
+    (!pod_id.is_empty()).then(|| pod_id.to_string())
 }
 
 /// The schema the file at `path` has now, read under the write lock: a commit in progress is waited for, not
@@ -91,24 +100,56 @@ impl ResetSource {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    fn halts_from(&self, sql: &str) -> Result<Vec<Halt>> {
+    fn halts_from(&self, sql: &str, has_pod_id: bool) -> Result<Vec<Halt>> {
         let mut statement = self.old.conn.prepare(sql)?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (kind, reason, at) = row?;
-            Ok(Halt {
-                kind: HaltKind::from_stored(&kind),
-                reason,
-                at,
+        if has_pod_id {
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (kind, pod_id, reason, at) = row?;
+                let kind = HaltKind::from_stored(&kind);
+                let pod_id = pod_id.or_else(|| {
+                    (kind == HaltKind::Teardown)
+                        .then(|| teardown_pod_from_reason(&reason))
+                        .flatten()
+                });
+                Ok(Halt {
+                    kind,
+                    pod_id,
+                    reason,
+                    at,
+                })
             })
-        })
-        .collect()
+            .collect()
+        } else {
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (kind, reason, at) = row?;
+                let kind = HaltKind::from_stored(&kind);
+                let pod_id = (kind == HaltKind::Teardown)
+                    .then(|| teardown_pod_from_reason(&reason))
+                    .flatten();
+                Ok(Halt {
+                    kind,
+                    pod_id,
+                    reason,
+                    at,
+                })
+            })
+            .collect()
+        }
     }
 
     /// Read what decides the reset. A table an old schema does not have holds nothing: schema 4 kept creates
@@ -151,7 +192,7 @@ impl ResetSource {
             )?);
         }
         if self.has_column("spend_halt", "kind")? {
-            halts.extend(self.halts_from("SELECT kind, reason, at FROM spend_halt")?);
+            halts.extend(self.halts_from("SELECT kind, reason, at FROM spend_halt", false)?);
         }
         if self.has_column("create_intents", "state")? {
             let ids: Vec<i64> = {
@@ -181,9 +222,17 @@ impl ResetSource {
             )?;
         }
         if self.has_column("halts", "cleared_at")? {
-            halts.extend(self.halts_from(
-                "SELECT kind, reason, set_at FROM halts WHERE cleared_at IS NULL ORDER BY id",
-            )?);
+            if self.has_column("halts", "pod_id")? {
+                halts.extend(self.halts_from(
+                    "SELECT kind, pod_id, reason, set_at FROM halts WHERE cleared_at IS NULL ORDER BY id",
+                    true,
+                )?);
+            } else {
+                halts.extend(self.halts_from(
+                    "SELECT kind, reason, set_at FROM halts WHERE cleared_at IS NULL ORDER BY id",
+                    false,
+                )?);
+            }
         }
         // Carried in the order they were latched.
         halts.sort_by_key(|halt| halt.at);
@@ -240,9 +289,13 @@ impl ResetSource {
             )?;
         }
         for halt in &facts.halts {
+            let pod_id = halt
+                .pod_id
+                .as_deref()
+                .filter(|_| halt.kind == HaltKind::Teardown);
             conn.execute(
-                "INSERT INTO halts (kind, reason, set_at) VALUES (?1, ?2, ?3)",
-                params![halt.kind.as_str(), halt.reason, halt.at],
+                "INSERT INTO halts (kind, pod_id, reason, set_at) VALUES (?1, ?2, ?3, ?4)",
+                params![halt.kind.as_str(), pod_id, halt.reason, halt.at],
             )?;
         }
         conn.execute(

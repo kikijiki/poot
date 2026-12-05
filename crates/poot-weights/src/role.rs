@@ -68,8 +68,10 @@ pub enum WeightRole {
     /// The bias of the output head (a classifier's), `[out]`.
     HeadBias,
     /// A vision tower's patch embedding, the stored convolution `[width, channels, patch, patch]`,
-    /// and its bias.
+    /// its optional second temporal frame convolution (Qwen3-VL's `v.patch_embd.weight.1`), and its bias.
     Patch,
+    /// The second temporal frame's patch convolution weight (`v.patch_embd.weight.1`).
+    PatchTemporal,
     /// The bias of [`WeightRole::Patch`].
     PatchBias,
     /// A modality connector's projection `[text_width, vision_width * scale^2]`.
@@ -412,9 +414,14 @@ pub enum KdaRole {
 pub enum MtpRole {
     /// The fusing projection `[width, 2 * width]` over `concat(enorm(embed), hnorm(hidden))`.
     EhProj,
+    /// The embedding half `[width, width]` of a split input fusion (HF `mtp.fc_embedding`).
+    FcEmbed,
+    /// The hidden-state half `[width, width]` of a split input fusion (HF `mtp.fc_hidden`).
+    FcHidden,
     /// The RMSNorm scale `[width]` of the next token's embedding (`enorm`).
     ENorm,
-    /// The RMSNorm scale `[width]` of the position's hidden state (`hnorm`).
+    /// The RMSNorm scale `[width]` (or `[streams * width]` across Hyper-Connection streams) of the
+    /// position's hidden state (`hnorm`).
     HNorm,
     /// The RMSNorm scale `[width]` applied to the block's output before the shared head.
     HeadNorm,
@@ -632,6 +639,8 @@ impl WeightRole {
             },
             WeightRole::Mtp(role) => match role {
                 MtpRole::EhProj => "mtp.eh_proj",
+                MtpRole::FcEmbed => "mtp.fc_embed",
+                MtpRole::FcHidden => "mtp.fc_hidden",
                 MtpRole::ENorm => "mtp.enorm",
                 MtpRole::HNorm => "mtp.hnorm",
                 MtpRole::HeadNorm => "mtp.head_norm",
@@ -747,6 +756,7 @@ impl WeightRole {
             WeightRole::PoolerBias => "pooler_bias",
             WeightRole::HeadBias => "head_bias",
             WeightRole::Patch => "patch",
+            WeightRole::PatchTemporal => "patch_temporal",
             WeightRole::PatchBias => "patch_bias",
             WeightRole::Connector => "connector",
             WeightRole::ConnectorBias => "connector_bias",

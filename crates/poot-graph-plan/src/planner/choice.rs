@@ -59,6 +59,24 @@ impl Hash for AieContraction {
     }
 }
 
+/// A non-contraction equation cut over AIE compute tiles and runs per tile: its tiling, chosen by the NPU's
+/// lowering from the part's limits, and the tile core bodies generated for it.
+#[derive(Clone, Debug)]
+pub struct AieRun {
+    /// How the equation is cut over compute tiles and runs per tile.
+    pub tiling: poot_kernelgen::AieRunTiling,
+    /// The core bodies each tile runs (uniform first/carried, or per-role).
+    pub programs: poot_kernelgen::AieRunPrograms,
+}
+
+/// The tile bodies are generated from the tiling (and the whole request the choice holds), so the tiling is
+/// the identity.
+impl Hash for AieRun {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tiling.hash(state);
+    }
+}
+
 /// How an AIE serialized equation is placed on compute tiles and runs per tile.
 #[derive(Clone, Debug, Hash)]
 pub enum AieSchedule {
@@ -67,7 +85,7 @@ pub enum AieSchedule {
     /// A contraction cut over compute tiles and runs of `K`; a region of its own unless one scalar tile in one run.
     Contraction(Box<AieContraction>),
     /// A non-contraction equation cut over compute tiles and runs per tile; a region of its own.
-    Run(Box<poot_kernelgen::AieRunTiling>),
+    Run(Box<AieRun>),
 }
 
 /// The kernel the planner chose for one equation.
@@ -399,20 +417,19 @@ fn build_serialized(
         .zip(dims)
         .map(|(access, dims)| access.over(dims))
         .collect();
-    let (body, schedule) = match npu
+    let schedule = match npu
         .tile_serialized(&request, &bindings, target, caps)
         .map_err(|missing| site.refuse(missing))?
     {
         Some(tiling) => {
-            let tile_request = tiling
-                .tile_request(&request)
+            let programs = tiling
+                .build_programs(&request, site.limits())
                 .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
-            let tiled = poot_kernelgen::serialized_schedule(&tile_request, site.limits())
-                .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
-            (tiled.body, AieSchedule::Run(Box::new(tiling)))
+            AieSchedule::Run(Box::new(AieRun { tiling, programs }))
         }
-        None => (sequential.body, AieSchedule::Whole),
+        None => AieSchedule::Whole,
     };
+    let body = sequential.body;
     let launch = poot_kernelgen::KernelLaunch {
         grid: [1, 1, 1],
         meta: None,

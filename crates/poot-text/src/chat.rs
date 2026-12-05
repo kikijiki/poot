@@ -621,9 +621,339 @@ fn chat_environment<'source>() -> minijinja::Environment<'source> {
     env
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HfScope {
+    Generation,
+    If,
+    Other(&'static str),
+}
+
+fn hf_syntax_error(detail: &'static str) -> minijinja::Error {
+    minijinja::Error::new(minijinja::ErrorKind::SyntaxError, detail)
+}
+
+/// Advance `i` past the closing `quote` (`b'\''` or `b'"'`), skipping `\` escapes.
+fn skip_quoted(bytes: &[u8], mut i: usize, quote: u8) -> Option<usize> {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                let ch_len = std::str::from_utf8(&bytes[i..])
+                    .ok()
+                    .and_then(|s| s.chars().next())
+                    .map_or(1, char::len_utf8);
+                i += ch_len;
+            }
+            b if b == quote => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Find the end byte offset (past `}}`) of a `{{ ... }}` expression starting at `start`,
+/// respecting string literals and nested `{ ... }` dict literals.
+fn find_expr_end(template: &str, start: usize) -> Option<usize> {
+    let bytes = template.as_bytes();
+    let mut i = start + 2;
+    if i < bytes.len() && matches!(bytes[i], b'-' | b'+') {
+        i += 1;
+    }
+    let mut braces = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => i = skip_quoted(bytes, i + 1, bytes[i])?,
+            b'{' => {
+                braces += 1;
+                i += 1;
+            }
+            b'}' if braces > 0 => {
+                braces -= 1;
+                i += 1;
+            }
+            b'-' | b'+' if braces == 0 && bytes[i + 1..].starts_with(b"}}") => {
+                return Some(i + 3);
+            }
+            b'}' if braces == 0 && bytes[i + 1..].starts_with(b"}") => {
+                return Some(i + 2);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Find `(open_end, close_start, end)` of a `{% ... %}` statement starting at `start`, respecting
+/// string literals inside the tag.
+fn find_stmt_bounds(template: &str, start: usize) -> Option<(usize, usize, usize)> {
+    let bytes = template.as_bytes();
+    let mut open_end = start + 2;
+    if open_end < bytes.len() && matches!(bytes[open_end], b'-' | b'+') {
+        open_end += 1;
+    }
+    let mut i = open_end;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => i = skip_quoted(bytes, i + 1, bytes[i])?,
+            b'-' | b'+' if bytes[i + 1..].starts_with(b"%}") => {
+                return Some((open_end, i, i + 3));
+            }
+            b'%' if bytes[i + 1..].starts_with(b"}") => {
+                return Some((open_end, i, i + 2));
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Find the byte offset past the `{% endraw %}` tag closing a raw block whose body starts at `pos`.
+fn find_raw_end(template: &str, mut pos: usize) -> Option<usize> {
+    let bytes = template.as_bytes();
+    while let Some(rel) = template[pos..].find("{%") {
+        let tag_start = pos + rel;
+        let after_open = tag_start + 2;
+        let end_rel = template[after_open..].find("%}")?;
+        let close_pct = after_open + end_rel;
+        let tag_end = close_pct + 2;
+        let open_end = if matches!(bytes.get(after_open), Some(b'-' | b'+')) {
+            after_open + 1
+        } else {
+            after_open
+        };
+        let close_start =
+            if close_pct > open_end && matches!(bytes.get(close_pct - 1), Some(b'-' | b'+')) {
+                close_pct - 1
+            } else {
+                close_pct
+            };
+        if template[open_end..close_start].trim() == "endraw" {
+            return Some(tag_end);
+        }
+        pos = tag_end;
+    }
+    None
+}
+
+/// Whether `inner` (beginning with `"set"`) is an inline assignment (`{% set x = ... %}`) rather
+/// than a block capture (`{% set x %}...{% endset %}`).
+fn is_assignment_set(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut i = 3;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let Some(next) = skip_quoted(bytes, i + 1, bytes[i]) else {
+                    return false;
+                };
+                i = next;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'=' if depth == 0 => {
+                let prev = bytes.get(i.wrapping_sub(1)).copied().unwrap_or(b' ');
+                let next = bytes.get(i + 1).copied().unwrap_or(b' ');
+                if !matches!(prev, b'=' | b'!' | b'<' | b'>') && next != b'=' {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Rewrite HuggingFace's `{% generation %}` / `{% endgeneration %}` assistant-mask block markers
+/// (used by Qwen4 and newer HF chat templates for `return_assistant_tokens_mask`) into no-op
+/// `{% if true %}` / `{% endif %}` blocks while skipping comments, `{{ ... }}` expressions, and
+/// `{% raw %}...{% endraw %}` blocks, and validating block nesting so `generation` and `if` tags
+/// cannot cross-close each other.
+fn normalize_hf_extensions(
+    template: &str,
+) -> std::result::Result<std::borrow::Cow<'_, str>, minijinja::Error> {
+    #[derive(Clone, Copy)]
+    enum Delim {
+        Comment,
+        Expr,
+        Stmt,
+    }
+
+    if !template.contains("generation") {
+        return Ok(std::borrow::Cow::Borrowed(template));
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut stack: Vec<HfScope> = Vec::new();
+    let mut pos = 0usize;
+    while pos < template.len() {
+        let rest = &template[pos..];
+        let next = [
+            rest.find("{#").map(|o| (pos + o, Delim::Comment)),
+            rest.find("{{").map(|o| (pos + o, Delim::Expr)),
+            rest.find("{%").map(|o| (pos + o, Delim::Stmt)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&(idx, _)| idx);
+
+        let Some((start, kind)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&template[pos..start]);
+        match kind {
+            Delim::Comment => {
+                if let Some(rel) = template[start + 2..].find("#}") {
+                    let end = start + 2 + rel + 2;
+                    out.push_str(&template[start..end]);
+                    pos = end;
+                } else {
+                    out.push_str(&template[start..]);
+                    break;
+                }
+            }
+            Delim::Expr => {
+                if let Some(end) = find_expr_end(template, start) {
+                    out.push_str(&template[start..end]);
+                    pos = end;
+                } else {
+                    out.push_str(&template[start..]);
+                    break;
+                }
+            }
+            Delim::Stmt => {
+                let Some((open_end, close_start, end)) = find_stmt_bounds(template, start) else {
+                    out.push_str(&template[start..]);
+                    break;
+                };
+                let open = &template[start..open_end];
+                let inner = template[open_end..close_start].trim();
+                let close = &template[close_start..end];
+                if inner == "raw" {
+                    if let Some(raw_end) = find_raw_end(template, end) {
+                        out.push_str(&template[start..raw_end]);
+                        pos = raw_end;
+                    } else {
+                        out.push_str(&template[start..]);
+                        break;
+                    }
+                    continue;
+                }
+                let keyword = inner
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                match keyword {
+                    "generation" => {
+                        if inner != "generation" {
+                            return Err(hf_syntax_error("unexpected token in generation tag"));
+                        }
+                        stack.push(HfScope::Generation);
+                        out.push_str(open);
+                        out.push_str(" if true ");
+                        out.push_str(close);
+                    }
+                    "endgeneration" => {
+                        if inner != "endgeneration" {
+                            return Err(hf_syntax_error("unexpected token in endgeneration tag"));
+                        }
+                        if stack.pop() != Some(HfScope::Generation) {
+                            return Err(hf_syntax_error("unexpected endgeneration"));
+                        }
+                        out.push_str(open);
+                        out.push_str(" endif ");
+                        out.push_str(close);
+                    }
+                    "if" => {
+                        stack.push(HfScope::If);
+                        out.push_str(&template[start..end]);
+                    }
+                    "elif" => {
+                        if stack.last() != Some(&HfScope::If) {
+                            return Err(hf_syntax_error("unexpected elif"));
+                        }
+                        out.push_str(&template[start..end]);
+                    }
+                    "else" => {
+                        if stack.last() == Some(&HfScope::Generation) {
+                            return Err(hf_syntax_error("unexpected else in generation block"));
+                        }
+                        out.push_str(&template[start..end]);
+                    }
+                    "endif" => {
+                        if stack.pop() != Some(HfScope::If) {
+                            return Err(hf_syntax_error("unexpected endif"));
+                        }
+                        out.push_str(&template[start..end]);
+                    }
+                    "for" => {
+                        stack.push(HfScope::Other("endfor"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "with" => {
+                        stack.push(HfScope::Other("endwith"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "autoescape" => {
+                        stack.push(HfScope::Other("endautoescape"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "filter" => {
+                        stack.push(HfScope::Other("endfilter"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "block" => {
+                        stack.push(HfScope::Other("endblock"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "macro" => {
+                        stack.push(HfScope::Other("endmacro"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "call" => {
+                        stack.push(HfScope::Other("endcall"));
+                        out.push_str(&template[start..end]);
+                    }
+                    "set" => {
+                        if !is_assignment_set(inner) {
+                            stack.push(HfScope::Other("endset"));
+                        }
+                        out.push_str(&template[start..end]);
+                    }
+                    "endfor" | "endwith" | "endautoescape" | "endfilter" | "endblock"
+                    | "endmacro" | "endcall" | "endset" => {
+                        if !matches!(stack.pop(), Some(HfScope::Other(expected)) if expected == keyword)
+                        {
+                            return Err(hf_syntax_error("mismatched end tag"));
+                        }
+                        out.push_str(&template[start..end]);
+                    }
+                    _ => out.push_str(&template[start..end]),
+                }
+                pos = end;
+            }
+        }
+    }
+    if stack.contains(&HfScope::Generation) {
+        return Err(hf_syntax_error("unclosed generation block"));
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 /// Whether `template` compiles in the chat environment, without rendering it.
 fn check_compiles(template: &str) -> std::result::Result<(), minijinja::Error> {
-    chat_environment().add_template("chat", template)
+    let normalized = normalize_hf_extensions(template)?;
+    chat_environment().add_template("chat", &normalized)
 }
 
 /// Shared jinja render: build the environment, bind `messages` (already a jinja value), `tools`,
@@ -639,9 +969,10 @@ fn render_jinja_core(
     budget: RenderBudget,
 ) -> std::result::Result<String, ChatTemplateError> {
     use minijinja::{ErrorKind, context, value::Value};
+    let normalized = normalize_hf_extensions(template).map_err(ChatTemplateError::Invalid)?;
     let mut env = chat_environment();
     env.set_fuel(Some(budget.fuel));
-    env.add_template("chat", template)
+    env.add_template("chat", &normalized)
         .map_err(ChatTemplateError::Invalid)?;
     let tmpl = env.get_template("chat").expect("just added");
     // `tools` is undefined when absent so templates take their `{%- if tools %}` no-tools branch.
@@ -995,6 +1326,90 @@ mod jinja_chat_template {
         let out = render_value(tmpl, &messages, None)
             .expect("a .get()-using template must render, not fall back to ChatFormat");
         assert_eq!(out, "system:Be terse.:DEFAULT\nuser:hi:DEFAULT\n");
+    }
+
+    #[test]
+    fn hf_generation_block_extension_compiles_and_preserves_whitespace() {
+        let tmpl = "{%- for m in messages -%}\
+            {%- if m.get('role') == 'user' -%}\
+                {{- '<|im_start|>user\\n' + m.get('content') + '<|im_end|>\\n' -}}\
+            {%- elif m.get('role') == 'assistant' -%}\
+                {{- '<|im_start|>assistant\\n' -}}\
+                {%- generation -%}\
+                {{- '<think></think>' + m.get('content') + '<|im_end|>' -}}\
+                {%- endgeneration -%}\
+                {{- '\\n' -}}\
+            {%- endif -%}\
+            {%- endfor -%}\
+            {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\\n<think>' -}}{%- endif -%}";
+        super::check_compiles(tmpl).expect("generation block compiles");
+        let messages = serde_json::json!([
+            {"role": "user", "content": "2+2?"},
+            {"role": "assistant", "content": "4"},
+            {"role": "user", "content": "And +1?"},
+        ]);
+        let out = render_value(tmpl, &messages, None).unwrap();
+        assert_eq!(
+            out,
+            "<|im_start|>user\n2+2?<|im_end|>\n<|im_start|>assistant\n<think></think>4<|im_end|>\n<|im_start|>user\nAnd +1?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        let unclosed = "{%- generation -%}oops";
+        assert!(super::check_compiles(unclosed).is_err());
+    }
+
+    #[test]
+    fn hf_generation_extension_ignores_expressions_and_raw_blocks() {
+        let messages = serde_json::json!([{"role": "user", "content": "hi"}]);
+        for (tmpl, want) in [
+            ("{{ \"{% generation %}\" }}", "{% generation %}"),
+            ("{{ '{% endgeneration %}' }}", "{% endgeneration %}"),
+            (
+                "{{ \"quote \\\"{% generation %}\\\" end\" }}",
+                "quote \"{% generation %}\" end",
+            ),
+            ("{{ {'k': '{% generation %}'}['k'] }}", "{% generation %}"),
+            (
+                "{% raw %}{% generation %}hi{% endgeneration %}{% endraw %}",
+                "{% generation %}hi{% endgeneration %}",
+            ),
+            (
+                "{%- raw -%}{% generation %}{%- endraw -%}",
+                "{% generation %}",
+            ),
+        ] {
+            super::check_compiles(tmpl).unwrap_or_else(|e| panic!("{tmpl} failed to compile: {e}"));
+            let out = render_value(tmpl, &messages, None)
+                .unwrap_or_else(|e| panic!("{tmpl} failed to render: {e}"));
+            assert_eq!(out, want, "template: {tmpl}");
+        }
+    }
+
+    #[test]
+    fn hf_generation_extension_rejects_mismatched_and_stray_tags() {
+        let messages = serde_json::json!([{"role": "user", "content": "hi"}]);
+        for malformed in [
+            "{% generation %}hi{% endif %}",
+            "{% if true %}hi{% endgeneration %}",
+            "{% endgeneration %}",
+            "hi{%- endgeneration -%}",
+            "{% for m in messages %}{% generation %}{{ m.content }}{% endfor %}",
+            "{% generation %}a{% else %}b{% endgeneration %}",
+            "{% generation %}a{% elif true %}b{% endgeneration %}",
+            "{% generation extra %}hi{% endgeneration %}",
+            "{% generation %}hi{% endgeneration extra %}",
+        ] {
+            assert!(
+                super::check_compiles(malformed).is_err(),
+                "malformed template compiled: {malformed}"
+            );
+            assert!(
+                matches!(
+                    render_value(malformed, &messages, None),
+                    Err(ChatTemplateError::Invalid(_))
+                ),
+                "malformed template rendered instead of failing syntax check: {malformed}"
+            );
+        }
     }
 
     #[test]

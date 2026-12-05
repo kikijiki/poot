@@ -76,7 +76,7 @@ class RunnerMemoryTest(unittest.TestCase):
         {"backends": "Vulkan", "n_prompt": 0, "n_gen": 8, "avg_ts": 50.0, "samples_ts": [50.0] * 4, "build_commit": "b"},
     ]
 
-    def run_curve(self, probe_stderr, probe_returncode=0):
+    def run_curve(self, probe_stderr, probe_returncode=0, extra_argv=()):
         runner = llamacpp_runner()
         calls = []
 
@@ -87,7 +87,7 @@ class RunnerMemoryTest(unittest.TestCase):
                              stderr=probe_stderr if verbose else "")
 
         argv = ["run.py", "--gguf", "m.gguf", "--prompt-file", __file__, "--mode", "decode-curve",
-                "--isl-list", "128,512", "--osl", "8"]
+                "--isl-list", "128,512", "--osl", "8", *extra_argv]
         with (
             mock.patch.object(sys, "argv", argv),
             mock.patch.object(runner, "resolve_gguf", return_value="m.gguf"),
@@ -97,6 +97,13 @@ class RunnerMemoryTest(unittest.TestCase):
             runner.main()
         printed = "".join(call.args[0] for call in out.write.call_args_list)
         return json.loads(printed.strip()), calls
+
+    def test_override_tensor_is_passed_to_probe_and_every_bench_call(self):
+        _, calls = self.run_curve(VULKAN_LOG, extra_argv=["--override-tensor", "per_layer_token_embd=CPU"])
+        self.assertTrue(calls)
+        for call in calls:
+            idx = call.index("--override-tensor")
+            self.assertEqual(call[idx + 1], "per_layer_token_embd=CPU")
 
     def test_the_probe_runs_the_largest_context_first_and_its_classes_reach_the_result(self):
         result, calls = self.run_curve(VULKAN_LOG)

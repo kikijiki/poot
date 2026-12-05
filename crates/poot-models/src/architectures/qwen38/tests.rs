@@ -977,6 +977,8 @@ fn chunked_prefill_and_decode_continue_to_the_same_logits_and_state() {
         vec![4, 4],
         vec![2, 2, 4],
         vec![6, 2],
+        vec![3, 5],
+        vec![1, 3, 2, 2],
         vec![4, 1, 1, 1, 1],
         vec![2, 1, 1, 1, 1, 1, 1],
     ] {
@@ -988,16 +990,17 @@ fn chunked_prefill_and_decode_continue_to_the_same_logits_and_state() {
     }
 }
 
-/// SC-008 (the model's half): a step off the granule, and a cache that is not a whole number of
-/// blocks, are typed `ShapeUnsupported { Granule }` refusals from `Model::trace`, which builds no
-/// graph (so nothing can dispatch); a decode is never off the granule. Mutation: drop the granule
-/// check from `Qwen4Exp::trace`; the odd step traces and the refusal assertions go red.
+/// SC-008 (the model's half): a cache that is not a whole number of blocks is a typed
+/// `ShapeUnsupported { Granule }` refusal from `Model::trace`, which builds no graph (so nothing
+/// can dispatch); any step width over a block-aligned cache traces (the incremental block-key
+/// cache pools arbitrary step widths). Mutation: drop the capacity granule check from
+/// `Qwen4Exp::trace_into`; the unaligned cache traces and the refusal assertions go red.
 #[test]
 fn a_shape_off_the_granule_is_a_typed_refusal() {
     use crate::model::{ShapeReason, TraceError};
 
     let model = built(&fixture());
-    assert_eq!(model.config().prefill_granule.get(), 2);
+    assert_eq!(model.config().prefill_granule.get(), 1);
     let shape = |tokens: usize, capacity: usize| {
         StepShape::new(
             NonZeroUsize::MIN,
@@ -1006,13 +1009,13 @@ fn a_shape_off_the_granule_is_a_typed_refusal() {
         )
         .with_logits(LogitRows::All)
     };
-    for (tokens, capacity) in [(3, 8), (4, 7)] {
+    for (tokens, capacity) in [(4, 7), (1, 7)] {
         let refusal = model
             .trace(
                 &StepSpec::step(shape(tokens, capacity)),
                 poot_graph_ir::TraceLimits::for_tests(),
             )
-            .expect_err("an off-granule shape is refused");
+            .expect_err("an off-granule cache capacity is refused");
         assert!(
             matches!(
                 refusal,
@@ -1024,14 +1027,16 @@ fn a_shape_off_the_granule_is_a_typed_refusal() {
             "{tokens} tokens over {capacity}: {refusal:?}"
         );
     }
-    assert!(
-        model
-            .trace(
-                &StepSpec::step(shape(4, 8)),
-                poot_graph_ir::TraceLimits::for_tests()
-            )
-            .is_ok()
-    );
+    for tokens in [3, 4] {
+        assert!(
+            model
+                .trace(
+                    &StepSpec::step(shape(tokens, 8)),
+                    poot_graph_ir::TraceLimits::for_tests()
+                )
+                .is_ok()
+        );
+    }
     assert!(
         model
             .trace(
@@ -1759,4 +1764,31 @@ fn a_hosted_ple_program_equals_the_unhosted_graph_over_chunked_prefill_and_decod
             at += len;
         }
     }
+}
+
+/// POOT-1736: a `qwen4exp` checkpoint with only `FullAttention` layers (no `LinearAttention`
+/// layers to declare `StateSpec::recurrent("gdn")`) still declares `StateSpec::recurrent("index_tail")`
+/// on `step`, so tracing succeeds and chunked execution matches the plain-loop reference.
+///
+/// Mutation: omit `StateSpec::recurrent("index_tail")` under `LayerKind::FullAttention` on `step`;
+/// `Model::trace` fails with `TraceError::StateMismatch { source: Undeclared { role: Recurrent } }`.
+#[test]
+fn a_full_attention_only_config_traces_and_matches_the_reference() {
+    let mut config = fixture_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    text.insert("num_hidden_layers".into(), serde_json::json!(1));
+    text.insert("layer_types".into(), serde_json::json!(["full_attention"]));
+    text.insert("ple_layer_ids".into(), serde_json::json!([]));
+    let only_full = Fixture::bf16(config.clone(), hf_shapes(&config, Experts::Fused));
+
+    let reference = Reference::new(&only_full);
+    let model = built(&only_full);
+    let case = Case {
+        fixture: only_full,
+        tokens: TOKENS.to_vec(),
+        cap: CAP,
+    };
+    let (logits, _) = case.run(&*model, &[3, 5]);
+    let want = reference.forward(&TOKENS, CAP);
+    assert_logits("full_attention only", 48, &logits, &want.logits, 0);
 }

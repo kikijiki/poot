@@ -1231,10 +1231,10 @@ fn the_aie_reduction_and_gather_schedules_compute_what_the_grid_bodies_compute()
     assert!(got[2].to_f32s().unwrap().iter().all(|v| !v.is_nan()));
 }
 
-/// What the AIE row and gather schedules refuse is a typed `Unsupported`, never a body: a cooperative
+/// What the AIE row and movement schedules refuse is a typed `Unsupported`, never a body: a cooperative
 /// row kernel, a norm with a step that has no derived bound (a subtraction can cancel, `exp` is a
 /// pointwise contract not a row one, a `sqrt` of something that may be zero), a reduction other than
-/// sum or max, a non-F32 row, and a data movement that is not a gather.
+/// sum or max, a non-F32 row, a scatter movement that has no serialized schedule, and an F16 movement.
 ///
 /// Mutation: add `BinOp::Sub` to the `Mul` arm of `row_contract`; the refusal row turns `Ok`.
 #[test]
@@ -1318,19 +1318,19 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
         workgroup: Workgroup::Narrow,
     });
     assert!(unsupported(&half).contains("F32"));
-    // A transpose is a data movement, but not a gather.
-    let transpose = KernelRequest::Movement(MovementSpec::new(
+    // A scatter-rows update has no AIE serialized movement schedule.
+    let scatter = KernelRequest::Movement(MovementSpec::new(
         LaneStorage::Elements { carrier: Ty::F32 },
-        vec![3, 2],
-        MovementOp::Copy {
-            source: vec![2, 3],
-            from: crate::Layout::contiguous(&[2, 3]).permuted(&[1, 0]),
+        vec![4, 2],
+        MovementOp::ScatterRows {
+            src_shape: vec![2, 2],
+            window: None,
         },
     ));
-    assert!(unsupported(&transpose).contains("gather"));
-    // A gather of bf16 elements.
-    let bf16 = KernelRequest::Movement(MovementSpec::new(
-        LaneStorage::Elements { carrier: Ty::BF16 },
+    assert!(unsupported(&scatter).contains("ScatterRows"));
+    // A gather of F16 elements has no AIE element type.
+    let f16 = KernelRequest::Movement(MovementSpec::new(
+        LaneStorage::Elements { carrier: Ty::F16 },
         vec![3, 2],
         MovementOp::Gather {
             in_shape: vec![4, 2],
@@ -1338,7 +1338,7 @@ fn the_aie_row_and_gather_schedules_refuse_what_has_no_proved_bound() {
             index_numel: 3,
         },
     ));
-    assert!(unsupported(&bf16).contains("F32 or I32"));
+    assert!(unsupported(&f16).contains("F32, I32 or BF16"));
 }
 
 /// The schedule states its iteration space, bindings and contract, and its entry symbol is the AIE

@@ -14,7 +14,9 @@ use poot_graph_ir::builder::Resumed;
 use poot_graph_ir::op::SampleRule;
 use poot_graph_ir::{Atom, Graph, OpKind};
 use poot_graph_plan::test_support::{EveryRefusal, every_refusal};
-use poot_graph_plan::{Capability, CompileLimits, CompileOptions, NpuTarget, Refusal, Target};
+use poot_graph_plan::{
+    Capability, CompileLimits, CompileOptions, NpuTarget, Refusal, Target, compile,
+};
 use poot_kernelgen::KernelGenError;
 use poot_models::model::{KvDtype, StepShape, StepSpec};
 use poot_models::test_support::dense::{Dense, Family};
@@ -172,108 +174,17 @@ fn print(title: &str, table: &BTreeMap<String, usize>) {
 }
 
 /// The planner refusals both cache dtypes share.
-const PLANNING_SHARED: &[(usize, &str)] = &[
-    (
-        2,
-        "broadcast F32[1, 2, 1, 256, 64] -> F32[1, 2, 7, 256, 64]: GpuOnly",
-    ),
-    (2, "broadcast F32[128] -> F32[1, 64, 128]: GpuOnly"),
-    (1, "broadcast F32[896] -> F32[1, 64, 896]: GpuOnly"),
-    (
-        1,
-        "concat F32[1, 14, 64, 32] F32[1, 14, 64, 32] -> F32[1, 14, 64, 64]: GpuOnly",
-    ),
-    (
-        1,
-        "concat F32[1, 2, 64, 32] F32[1, 2, 64, 32] -> F32[1, 2, 64, 64]: GpuOnly",
-    ),
-    (
-        1,
-        "gather BF16[151936, 896] I32[1, 64] -> BF16[1, 64, 896]: only a gather of F32 or I32 elements has an AIE schedule",
-    ),
-    (
-        1,
-        "matmul F32[1, 1, 896] BF16[896, 151936] -> F32[1, 1, 151936]: AieSchedule",
-    ),
-    (
-        1,
-        "matmul F32[1, 14, 64, 256] F32[1, 14, 256, 64] -> F32[1, 14, 64, 64]: AieSchedule",
-    ),
-    (
-        1,
-        "matmul F32[1, 14, 64, 64] F32[1, 14, 64, 256] -> F32[1, 14, 64, 256]: AieSchedule",
-    ),
-    (
-        1,
-        "matmul F32[1, 64, 4864] BF16[4864, 896] -> F32[1, 64, 896]: AieSchedule",
-    ),
-    (
-        2,
-        "matmul F32[1, 64, 896] BF16[896, 128] -> F32[1, 64, 128]: AieSchedule",
-    ),
-    (
-        2,
-        "matmul F32[1, 64, 896] BF16[896, 4864] -> F32[1, 64, 4864]: AieSchedule",
-    ),
-    (
-        2,
-        "matmul F32[1, 64, 896] BF16[896, 896] -> F32[1, 64, 896]: AieSchedule",
-    ),
-    (
-        2,
-        "reshape F32[1, 2, 256, 64] -> F32[1, 2, 1, 256, 64]: GpuOnly",
-    ),
-    (
-        2,
-        "reshape F32[1, 2, 7, 256, 64] -> F32[1, 14, 256, 64]: GpuOnly",
-    ),
-    (2, "reshape F32[1, 64, 128] -> F32[1, 64, 2, 64]: GpuOnly"),
-    (1, "reshape F32[1, 64, 14, 64] -> F32[1, 64, 896]: GpuOnly"),
-    (2, "reshape F32[1, 64, 64] -> F32[1, 1, 64, 64]: GpuOnly"),
-    (1, "reshape F32[1, 64, 896] -> F32[1, 64, 14, 64]: GpuOnly"),
-    (1, "reshape F32[1, 64] -> F32[1, 1, 64, 1]: GpuOnly"),
-    (1, "reshape F32[256] -> F32[1, 1, 1, 256]: GpuOnly"),
-    (1, "reshape I32[1, 1] -> I32[]: GpuOnly"),
-    (1, "sample_token F32[1, 1, 151936] -> I32[1, 1, 2]: GpuOnly"),
-    (2, "slice F32[1, 14, 64, 64] -> F32[1, 14, 64, 32]: GpuOnly"),
-    (2, "slice F32[1, 2, 64, 64] -> F32[1, 2, 64, 32]: GpuOnly"),
-    (1, "slice F32[1, 64, 896] -> F32[1, 1, 896]: GpuOnly"),
-    (1, "slice I32[1, 64] -> I32[1, 1]: GpuOnly"),
-    (2, "transpose BF16[128, 896] -> BF16[896, 128]: GpuOnly"),
-    (
-        1,
-        "transpose BF16[151936, 896] -> BF16[896, 151936]: GpuOnly",
-    ),
-    (2, "transpose BF16[4864, 896] -> BF16[896, 4864]: GpuOnly"),
-    (1, "transpose BF16[896, 4864] -> BF16[4864, 896]: GpuOnly"),
-    (2, "transpose BF16[896, 896] -> BF16[896, 896]: GpuOnly"),
-    (
-        1,
-        "transpose F32[1, 14, 256, 64] -> F32[1, 14, 64, 256]: GpuOnly",
-    ),
-    (
-        1,
-        "transpose F32[1, 14, 64, 64] -> F32[1, 64, 14, 64]: GpuOnly",
-    ),
-    (
-        1,
-        "transpose F32[1, 64, 14, 64] -> F32[1, 14, 64, 64]: GpuOnly",
-    ),
-    (
-        2,
-        "transpose F32[1, 64, 2, 64] -> F32[1, 2, 64, 64]: GpuOnly",
-    ),
-];
+/// POOT-1724: every movement op (reshape, broadcast, transpose, slice, concat), embedding gather and
+/// runtime-index KV state update plans on AIE.
+/// POOT-1725: every matmul and folded transposed BF16 dense contraction of the step (leading batch, M=1 vocab
+/// head, large FFN budgets, and two runtime F32 attention operands) plans and packages on AIE.
+/// POOT-1726: greedy `SampleToken` (`F32[1, 1, 151936] -> I32[1, 1, 2]`) plans and packages on AIE; zero
+/// refusals remain across the entire traced Qwen2.5-0.5B step graph.
+const PLANNING_SHARED: &[(usize, &str)] = &[];
 /// The planner refusals only the F32 cache has.
-const PLANNING_F32_KV: &[(usize, &str)] = &[(
-    2,
-    "dynamic_update_slice F32[1, 2, 256, 64] F32[1, 2, 64, 64] I32[] -> F32[1, 2, 256, 64]: GpuOnly",
-)];
+const PLANNING_F32_KV: &[(usize, &str)] = &[];
 /// The planner refusals only the BF16 cache has.
-const PLANNING_BF16_KV: &[(usize, &str)] = &[(
-    2,
-    "dynamic_update_slice BF16[1, 2, 256, 64] F32[1, 2, 64, 64] I32[] -> BF16[1, 2, 256, 64]: GpuOnly",
-)];
+const PLANNING_BF16_KV: &[(usize, &str)] = &[];
 
 /// The equations that plan and fit no region of their own, which both cache dtypes share.
 /// POOT-1730: every elementwise (unary, binary, broadcast, literal), cast, reduce, fused norm and gather
@@ -288,14 +199,14 @@ const PACKAGING_BF16_KV: &[(usize, &str)] = &[];
 /// equation, and which of the equations it plans fit no region.
 ///
 /// Mutation: in `plan_aie_eqn` give `cast_ops!` back to the `GpuOnly` arm; the casts come back as planner
-/// refusals. Mutation: in `serialized_pointwise` refuse a literal operand, or an operand whose shape is not the
-/// output's; the binaries of that kind come back as planner refusals. Mutation: in `choose_run_tiling` return
-/// `Ok(None)`; all 33 (35 with BF16 KV) oversized equations come back as packaging refusals.
+/// refusals. Mutation: in `movement::plan_serialized` refuse `OpKind::DynamicUpdateSlice` or `OpKind::Transpose`;
+/// those movement equations come back as planner refusals. Mutation: in `choose_run_tiling` return `Ok(None)`;
+/// oversized equations and 3-input updates come back as packaging refusals.
 #[test]
 fn the_traced_qwen2_step_is_refused_on_xdna2_line_by_line() {
     let cases = [
-        (KvDtype::F32, 94, PLANNING_F32_KV, PACKAGING_F32_KV),
-        (KvDtype::Bf16, 96, PLANNING_BF16_KV, PACKAGING_BF16_KV),
+        (KvDtype::F32, 86, PLANNING_F32_KV, PACKAGING_F32_KV),
+        (KvDtype::Bf16, 88, PLANNING_BF16_KV, PACKAGING_BF16_KV),
     ];
     let mut mismatches = Vec::new();
     for (kv, equations, planning, packaging) in cases {
@@ -319,4 +230,28 @@ fn the_traced_qwen2_step_is_refused_on_xdna2_line_by_line() {
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// POOT-1726: with zero planning and packaging refusals remaining, the whole traced Qwen2.5-0.5B one-layer
+/// step graph (both F32 and BF16 KV caches, with the greedy sampling head appended) compiles end-to-end
+/// through [`compile`] on `Target::Aie`.
+#[test]
+fn the_traced_qwen2_step_compiles_for_xdna2() {
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps: caps(),
+    });
+    let options = CompileOptions {
+        npu: Some(poot_npu::npu_lowering()),
+        ..CompileOptions::new(CompileLimits::STANDARD)
+    };
+    for kv in [KvDtype::F32, KvDtype::Bf16] {
+        let program = compile(&step_graph(kv), &target, &options).unwrap_or_else(|e| {
+            panic!("KV {kv:?}: whole step graph failed to compile for XDNA2: {e}")
+        });
+        assert!(
+            !program.regions().is_empty(),
+            "KV {kv:?}: compiled program has regions"
+        );
+    }
 }

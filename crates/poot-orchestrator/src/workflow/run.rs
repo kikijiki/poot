@@ -7,14 +7,14 @@ use super::{
     ClaimRefused, Clock, Context, Cursor, Db, DigestResolver, Duration, ExecOwner, Healing,
     LocalFault, Model, Offer, Outcome, OwnerLiveness, PROVISION_POLL_INTERVAL, Path, PodApi,
     PodClaim, PodCreate, PodState, RegistryV2Resolver, Replacement, Result, Resume, Run, RunArgs,
-    RunPod, SSH_GRACE, Scratch, SpendGuard, SystemClock, SystemTime, TICK_INTERVAL, Ticker,
-    UNIX_EPOCH, Unrecoverable, Watch, bail, build_poot_runner, expand_tilde, gather, hardware,
-    heal, iso_from_secs, log, log_taken_from, logs_dir, offered_pod, over_price_cap,
-    parse_manifest_models, patchelf_for_pod, pin_image, pod_state, postprocess, provision,
-    ready_pod, reap, repo_root, resolve_open_intents, results_dir, resume_decision, runpod_api_key,
-    select_models, set_log_sink, settle_spend, setup_pod, sh, spend_session, ssh,
-    stop_sweep_command, sweep, sweep_pod_ttl, sweep_run_id, terminate_recorded_pod,
-    wait_for_ssh_endpoint, warn_unresolved_creates,
+    RunPod, SSH_GRACE, Scratch, SessionPlan, SpendGuard, SpendLimits, SystemClock, SystemTime,
+    TICK_INTERVAL, Ticker, UNIX_EPOCH, Unrecoverable, Watch, bail, build_poot_runner,
+    delete_pod_confirmed, expand_tilde, gather, hardware, heal, iso_from_secs, log, log_taken_from,
+    logs_dir, now_secs, offered_pod, over_price_cap, parse_manifest_models, patchelf_for_pod,
+    pin_image, pod_state, postprocess, provision, ready_pod, reap, repo_root, resolve_open_intents,
+    results_dir, resume_decision, runpod_api_key, select_models, set_log_sink, settle_spend,
+    setup_pod, sh, spend_session, ssh, stop_sweep_command, sweep, sweep_pod_ttl, sweep_run_id,
+    terminate_recorded_pod, wait_for_ssh_endpoint, warn_unresolved_creates,
 };
 
 pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
@@ -71,31 +71,12 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
     // sweep records it in `env.json`, so a result names the image it ran.
     let a = pin_run_image(&RegistryV2Resolver::new()?, a)?;
     let key = runpod_api_key()?;
-    let policy = a.spend.policy(
-        a.max_price_per_hour,
-        sweep_pod_ttl(&a, models.len()) + Duration::from_secs(a.provision_timeout_s),
-    )?;
-    // Keeps ticking through setup, downloads and gathers, which the sweep's own probe does not cover.
-    let (rp, ticker) = spend_session(
-        &db,
-        &state_db,
-        &key,
-        crate::runpod::BASE,
-        policy,
-        TICK_INTERVAL,
-    )?;
-    // A pod whose create has no known outcome is found or ruled out before anything else is done.
-    resolve_open_intents(
-        &db,
-        &rp,
-        &SystemClock::start(),
-        a.give_up_after_min.map(|m| Duration::from_secs(m * 60)),
-    )?;
-    // Reap orphans from a previous dead run (also finalizes killed exec rows).
-    reap(&db, &rp, false)?;
-
-    // Resume an in-progress run or create a new one.
-    let (run, endpoint) = resolve_run(&db, &rp, &a, &models, &sha, PROVISION_POLL_INTERVAL)?;
+    let SweepSession {
+        rp,
+        ticker,
+        run,
+        endpoint,
+    } = open_sweep_session(&db, &state_db, &key, crate::runpod::BASE, &a, &models, &sha)?;
     // Tee progress to a log file for the dashboard and `logs`.
     set_log_sink(&logs_dir().join(format!("{}.log", run.id)));
 
@@ -247,20 +228,32 @@ pub(super) fn keep_pod_after(result: &Result<Outcome>, keep_pod: bool) -> bool {
 }
 
 /// A run that is being interrupted (SIGINT/SIGTERM, a panic, an early return): delete or release its pod and
-/// record it `cancelled`. A pod the API will not delete is logged and left to `reap`, which takes it as soon
-/// as its run is terminal; the run is `cancelled` either way, never left looking busy.
+/// record it `cancelled`. The pod `DELETE` is sent before any SQLite write so a contending database writer
+/// cannot delay teardown by `busy_timeout`. A pod the API will not delete is logged and left to `reap`, which
+/// takes it as soon as its run is terminal; the run is `cancelled` either way, never left looking busy.
 pub(crate) fn finalize_on_signal<P: PodApi + ?Sized>(
     db: &Db,
     pods: &P,
     run_id: &str,
     keep_pod: bool,
 ) -> Result<()> {
+    let pod_id = db.pod_id_for_run(run_id)?;
+    let deleted = match (&pod_id, keep_pod) {
+        (Some(pid), false) => match delete_pod_confirmed(pods, pid) {
+            Ok(()) => true,
+            Err(e) => {
+                log(format!("  {e:#}"));
+                false
+            }
+        },
+        _ => false,
+    };
     warn_unresolved_creates(db, run_id);
-    if let Some(pid) = db.pod_id_for_run(run_id)? {
+    if let Some(pid) = &pod_id {
         if keep_pod {
-            db.release_pod(&pid)?;
-        } else if let Err(e) = terminate_recorded_pod(db, pods, &pid) {
-            log(format!("  {e:#}"));
+            db.release_pod(pid)?;
+        } else if deleted {
+            db.pod_confirmed_deleted(pid, now_secs())?;
         }
     }
     db.set_status(run_id, "cancelled")
@@ -547,6 +540,96 @@ pub(super) fn pin_run_image(resolver: &dyn DigestResolver, mut a: RunArgs) -> Re
     Ok(a)
 }
 
+/// Dead-owner unfinished sweeps of the same request that [`resolve_run`] may resume.
+pub(super) fn resumable_candidate_ids(
+    db: &Db,
+    a: &RunArgs,
+    models: &[Model],
+    sha: &str,
+) -> Result<Vec<String>> {
+    let probe = requested_run(a, models, sha, String::new());
+    Ok(db
+        .resumable_runs(&probe, |o| o.local_liveness())?
+        .into_iter()
+        .filter(|(candidate, _)| match a.reuse_pod.as_deref() {
+            Some(named) => !candidate
+                .pod_id
+                .as_deref()
+                .is_some_and(|held| held != named),
+            None => true,
+        })
+        .map(|(run, _)| run.id)
+        .collect())
+}
+
+pub(super) struct SweepSession<'a> {
+    pub(super) rp: SpendGuard<'a>,
+    pub(super) ticker: Ticker,
+    pub(super) run: Run,
+    pub(super) endpoint: Option<(String, u16)>,
+}
+
+/// Start a `run`'s spend session (seeding `SharedPlan` in memory with `PlanScope::Candidates` before [`Ticker::start`],
+/// without writing `plan_limits` yet), resolve open create intents, reap orphans, resolve or create the sweep run, and
+/// bind `SharedPlan` to `PlanScope::Bound(run.id)` via `bind_plan`.
+pub(super) fn open_sweep_session<'a>(
+    db: &'a Db,
+    state_db: &str,
+    key: &str,
+    base: &str,
+    a: &RunArgs,
+    models: &[Model],
+    sha: &str,
+) -> Result<SweepSession<'a>> {
+    let policy = a.spend.policy(
+        a.max_price_per_hour,
+        sweep_pod_ttl(a, models.len()).saturating_add(Duration::from_secs(a.provision_timeout_s)),
+    )?;
+    let limits = SpendLimits::for_jobs(u32::try_from(models.len()).unwrap_or(u32::MAX));
+    let candidates = resumable_candidate_ids(db, a, models, sha)?;
+    // Keeps ticking through setup, downloads and gathers, which the sweep's own probe does not cover.
+    let (rp, ticker) = spend_session(
+        db,
+        state_db,
+        RunPod::with_base(key.to_string(), base)?,
+        policy,
+        limits,
+        SessionPlan::Candidates(candidates),
+        TICK_INTERVAL,
+    )?;
+    // A pod whose create has no known outcome is found or ruled out before anything else is done.
+    resolve_open_intents(
+        db,
+        &rp,
+        &SystemClock::start(),
+        a.give_up_after_min.map(|m| Duration::from_secs(m * 60)),
+    )?;
+    // Reap orphans from a previous dead run (also finalizes killed exec rows).
+    reap(db, &rp, false)?;
+
+    // Resume an in-progress run or create a new one.
+    let (run, endpoint) = resolve_run(db, &rp, a, models, sha, PROVISION_POLL_INTERVAL)?;
+    if endpoint.is_none() {
+        let halts = db.spend_halts()?;
+        if !halts.is_empty() {
+            let _ = db.set_status(&run.id, "failed");
+            return Err(Unrecoverable(format!(
+                "run {}: {}",
+                run.id,
+                crate::runpod::SpendRefusal::Halted(halts),
+            ))
+            .into());
+        }
+    }
+    rp.bind_plan(&run.id)?;
+    Ok(SweepSession {
+        rp,
+        ticker,
+        run,
+        endpoint,
+    })
+}
+
 /// The run a `run` command line asks for, under `id`.
 pub(super) fn requested_run(a: &RunArgs, models: &[Model], sha: &str, id: String) -> Run {
     Run {
@@ -628,6 +711,15 @@ pub(super) fn resolve_run<P: PodCreate + ?Sized>(
                 return takeover.take_left_pod(candidate, &gone);
             }
             Resume::Reprovision => {
+                let halts = db.spend_halts()?;
+                if !halts.is_empty() {
+                    return Err(Unrecoverable(format!(
+                        "resuming run {}: {}; nothing is rented, run the same command again",
+                        candidate.id,
+                        crate::runpod::SpendRefusal::Halted(halts),
+                    ))
+                    .into());
+                }
                 log(format!(
                     "resuming run {} (no live pod yet; will provision)",
                     candidate.id
@@ -672,10 +764,16 @@ pub(super) fn resolve_run<P: PodCreate + ?Sized>(
                     }
                 }
             }
-            Resume::Leave => log(format!(
-                "RunPod could not be asked about run {}'s pod; leaving it alone",
-                candidate.id
-            )),
+            Resume::Leave => {
+                let pid = candidate.pod_id.as_deref().unwrap_or("?");
+                return Err(Unrecoverable(format!(
+                    "resuming run {}: RunPod could not be asked about its pod {pid}, so the pod may still be alive; \
+                     the run and its pod are left as they are and nothing is rented. Run the same command again once \
+                     RunPod answers",
+                    candidate.id
+                ))
+                .into());
+            }
         }
     }
     db.create_run_with_owner(&run, Some(&owner))?;

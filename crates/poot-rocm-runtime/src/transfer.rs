@@ -5,7 +5,8 @@ use crate::bindings::{
 };
 use crate::buffer::{Pool, RocmAlloc};
 use crate::context::{
-    Held, HsaShutdownGuard, StagingBuffer, TimeoutLeaks, UploadStrategy, memory_domain_for_pool,
+    Abandoned, Held, HsaShutdownGuard, StagingBuffer, TimeoutLeaks, UploadStrategy,
+    memory_domain_for_pool,
 };
 use crate::discovery::{
     GpuPicker, PoolState, agent_isa_name, agent_limits, agent_name, agent_vendor,
@@ -31,6 +32,20 @@ use poot_target::MemoryDomain;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use tracing::info;
+
+/// Why [`RocmContext::dma_copy_begin`] failed.
+pub(crate) enum CopyBeginError {
+    /// Failed before invoking `hsa_amd_memory_async_copy` (poisoned context or `hsa_signal_create`
+    /// failure): no copy was submitted and no signal exists.
+    BeforeSubmit(RocmError),
+    /// `hsa_amd_memory_async_copy` itself returned a non-success status. Whether an engine copy
+    /// (or a partial gang sub-copy in ROCr) is still pending on `dst`, `src` or `signal` is
+    /// uncertain, so the caller must abandon `signal` and its staging buffer and poison the context.
+    UncertainSubmit {
+        error: RocmError,
+        signal: bindings::hsa_signal_t,
+    },
+}
 
 impl RocmContext {
     /// Initialize HSA, pick the first GPU agent, walk its memory pools, and create one ordinary queue
@@ -99,8 +114,9 @@ impl RocmContext {
              wavefront={wavefront} isa={isa:?}"
         );
 
-        // Walk the GPU agent's memory pools: a coarse device pool (output buffers) and a fine system pool
-        // (kernarg; on Strix Halo also zero-copy H2D/D2H).
+        // Walk the GPU agent's memory pools: a coarse-grained pool (weights, activations, state)
+        // and a fine-grained pool (kernargs and I/O; on Strix Halo this is the GPU agent's
+        // extended-scope fine-grained pool, not a CPU agent's system pool, and is host-visible).
         let mut coarse_pool: Option<hsa_amd_memory_pool_t> = None;
         let mut fine_pool: Option<hsa_amd_memory_pool_t> = None;
         let mut pool_state = PoolState {
@@ -280,6 +296,7 @@ impl RocmContext {
             timeouts,
             pending: Mutex::default(),
             upload_ring: Mutex::default(),
+            zero_source: Mutex::default(),
             batch_waits: Arc::default(),
             dispatch_checks: std::sync::atomic::AtomicU64::new(0),
             blocked_nanos: std::sync::atomic::AtomicU64::new(0),
@@ -337,8 +354,9 @@ impl RocmContext {
     /// `after` is below 1.
     ///
     /// Card 602: the copy takes the staging buffer and hands it back once the copy is proven
-    /// complete, so the caller reads it only then. When the wait times out the staging buffer stays
-    /// pinned and allocated on the leak list.
+    /// complete, so the caller reads it only then. When submission is uncertain or the wait fails
+    /// (timeout, lost device or negative async signal), the signal and staging buffer stay on the
+    /// leak list and the context is poisoned.
     ///
     /// # Safety
     ///
@@ -355,7 +373,23 @@ impl RocmContext {
         // Every upload copy lands before another transfer starts: one may be the source of this one.
         self.drain_uploads("dma_copy")?;
         // SAFETY: the function contract is `dma_copy_begin`'s.
-        let completion = unsafe { self.dma_copy_begin(dst, src, size, after) }?;
+        let completion = match unsafe { self.dma_copy_begin(dst, src, size, after) } {
+            Ok(signal) => signal,
+            Err(CopyBeginError::BeforeSubmit(error)) => return Err(error),
+            Err(CopyBeginError::UncertainSubmit { error, signal }) => {
+                // `hsa_amd_memory_async_copy` failed with uncertain submission state: abandon the
+                // signal and staging buffer and poison the context so neither staging nor device
+                // memory is freed while a copy may still land.
+                self.timeouts.abandon(Abandoned {
+                    signal,
+                    held: Held {
+                        staging: Some(staging),
+                        ..Held::default()
+                    },
+                });
+                return Err(error);
+            }
+        };
         let held = self.wait_completion_bounded(
             completion,
             "dma_copy",
@@ -369,24 +403,31 @@ impl RocmContext {
             .expect("a completed wait hands back the staging buffer it was given"))
     }
 
-    /// Submit one `hsa_amd_memory_async_copy` and return its completion signal (created at 1, dropped to 0 by
-    /// the copy) without waiting: the caller proves completion with
-    /// [`Self::wait_completion_bounded`] and owns the signal until then. The copy starts once every signal in
-    /// `after` is below 1.
+    /// Submit one `hsa_amd_memory_async_copy` and return its fresh completion signal (created at 1,
+    /// decremented to 0 on completion or set negative on async error per `hsa_ext_amd.h`) without
+    /// waiting: the caller proves completion with [`Self::wait_completion_bounded`] or
+    /// [`Self::await_signal`] and owns the signal until then. The copy starts once every signal in
+    /// `after` is 0.
+    ///
+    /// Distinguishes pre-submission failures ([`CopyBeginError::BeforeSubmit`], where no copy was
+    /// passed to HSA) from a non-success return of `hsa_amd_memory_async_copy` itself
+    /// ([`CopyBeginError::UncertainSubmit`]), where ROCr may have already submitted a partial gang
+    /// sub-copy or left engine work pending on `dst`, `src` or `signal`.
     ///
     /// # Safety
     ///
     /// Both ranges must be valid for `size` bytes, one pinned (agent-accessible) runtime-owned staging memory
     /// and the other a live pool allocation of this runtime, and both must stay alive and unmoved until the
-    /// returned signal is proven complete.
+    /// returned signal is proven complete (or quarantined on uncertain failure).
     pub(crate) unsafe fn dma_copy_begin(
         &self,
         dst: *mut c_void,
         src: *const c_void,
         size: usize,
         after: &[bindings::hsa_signal_t],
-    ) -> Result<bindings::hsa_signal_t, RocmError> {
-        self.ensure_not_poisoned("dma_copy")?;
+    ) -> Result<bindings::hsa_signal_t, CopyBeginError> {
+        self.ensure_not_poisoned("dma_copy")
+            .map_err(CopyBeginError::BeforeSubmit)?;
         let mut completion = bindings::hsa_signal_t { handle: 0 };
         // SAFETY: zero consumers with a null list is allowed; `completion` is a valid out-pointer.
         unsafe {
@@ -395,7 +436,8 @@ impl RocmContext {
                 0,
                 std::ptr::null(),
                 &mut completion,
-            ))?;
+            ))
+            .map_err(CopyBeginError::BeforeSubmit)?;
         }
         let after_count = u32::try_from(after.len()).expect("DMA dependency count fits in u32");
         // SAFETY: both ranges are valid for `size` bytes and stay alive until the copy is proven complete
@@ -417,11 +459,10 @@ impl RocmContext {
             )
         };
         if status != bindings::HSA_STATUS_SUCCESS {
-            // SAFETY: the copy was not submitted, so nothing waits on `completion`; destroyed once.
-            unsafe {
-                let _ = (self.hsa.funcs.hsa_signal_destroy)(completion);
-            }
-            return Err(RocmError::Driver(HsaStatus { code: status }));
+            return Err(CopyBeginError::UncertainSubmit {
+                error: RocmError::Driver(HsaStatus { code: status }),
+                signal: completion,
+            });
         }
         Ok(completion)
     }
@@ -611,9 +652,17 @@ impl RocmContext {
         storage: BufferStorage,
         role: BufferRole,
     ) -> Result<RocmBuffer, RocmError> {
+        let pool = Pool::for_role(role);
+        // Non-host-addressable allocations zero through `hsa_amd_memory_async_copy`, which a
+        // poisoned context refuses to touch; check before allocating so we do not leak fresh VRAM.
+        if !self.is_host_addressable(pool) {
+            self.ensure_not_poisoned(op)?;
+        }
         let buf = self.allocate_uninit(op, elems, storage, role)?;
         // SAFETY: `buf` is a fresh allocation of exactly `byte_capacity()` bytes, 4-byte aligned (a pool
-        // allocation).
+        // allocation). If `zero_fill` fails with uncertain hardware completion, it poisons the
+        // context before returning `Err`, so dropping `buf` leaks the backing memory instead of
+        // recycling it to the pool while a fill may still land.
         unsafe {
             self.zero_fill(buf.pool(), buf.alloc.as_ptr(), buf.byte_capacity())?;
         }
@@ -639,10 +688,11 @@ impl RocmContext {
     /// states the role; this no longer hardcodes `Activation`). `Pool::for_role(role)` decides which
     /// native pool backs it: `Weight`/`Activation`/`State` resolve to the coarse-grained device pool,
     /// so a later write bridges through a staged DMA ([`Self::ring_copy`]); `Input`/`Output`/`Meta`/
-    /// `Staging` resolve to the fine-grained system pool, so a later write on Strix Halo (APU, HMM) is
-    /// a plain host `ptr::copy_nonoverlapping`. Callers on the hot per-token path (`poot-rocm-device`'s
-    /// per-step Token/Pos/Mask/SlotMap/TokenEmbed slots) must pass `BufferRole::Input` to
-    /// get that plain write; passing `Activation` there pays a staged-DMA per token instead.
+    /// `Staging` resolve to the GPU agent's fine-grained pool (extended-scope fine-grained on Strix
+    /// Halo), so a later write on Strix Halo (APU) is a plain host `ptr::copy_nonoverlapping`. Callers
+    /// on the hot per-token path (`poot-rocm-device`'s per-step Token/Pos/Mask/SlotMap/TokenEmbed
+    /// slots) must pass `BufferRole::Input` to get that plain write; passing `Activation` there pays
+    /// a staged-DMA per token instead.
     pub fn allocate_f32(&self, elems: usize, role: BufferRole) -> Result<RocmBuffer, RocmError> {
         self.allocate_zeroed("allocate_f32", elems, BufferStorage::f32(), role)
     }

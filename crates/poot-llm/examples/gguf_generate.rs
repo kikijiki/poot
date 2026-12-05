@@ -38,9 +38,10 @@ fn main() -> anyhow::Result<()> {
     let tokens = handle.text().encode(&prompt)?;
     let max_new = 32;
     let granule = handle.config().prefill_granule.get();
+    let alignment = handle.capacity_granule().get();
     let chunk = NonZeroUsize::new(128usize.div_ceil(granule) * granule).expect("nonzero");
     let options = DriverOptions::generation(
-        NonZeroUsize::new(tokens.len() + max_new).expect("nonzero"),
+        NonZeroUsize::new((tokens.len() + max_new).next_multiple_of(alignment)).expect("nonzero"),
         chunk,
     );
     let mut driver = Driver::new(

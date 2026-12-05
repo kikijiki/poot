@@ -192,6 +192,43 @@ pub(crate) fn hf_shapes(config: &serde_json::Value, experts: Experts) -> Vec<(St
             ]);
         }
     }
+    if params.mtp {
+        shapes.extend([
+            ("mtp.pre_fc_norm_embedding.weight".to_string(), vec![w]),
+            ("mtp.pre_fc_norm_hidden.weight".to_string(), vec![stream]),
+            ("mtp.fc_embedding.weight".to_string(), vec![w, w]),
+            ("mtp.fc_hidden.weight".to_string(), vec![w, w]),
+        ]);
+        shapes.extend(gate("mtp.hyper_connection_mixer".to_string(), false));
+        let k = |s: &str| format!("mtp.layers.0.{s}");
+        shapes.extend(gate(k("attn_hyper_connection"), true));
+        shapes.extend(gate(k("mlp_hyper_connection"), true));
+        shapes.extend([
+            (k("self_attn.q_proj.weight"), vec![2 * heads * hd, w]),
+            (k("self_attn.k_proj.weight"), vec![kv * hd, w]),
+            (k("self_attn.v_proj.weight"), vec![kv * hd, w]),
+            (k("self_attn.o_proj.weight"), vec![w, heads * hd]),
+            (k("self_attn.q_norm.weight"), vec![hd]),
+            (k("self_attn.k_norm.weight"), vec![hd]),
+            (
+                k("self_attn.indexer.index_qk_proj.weight"),
+                vec![(hi + 1) * di, w],
+            ),
+            (k("self_attn.indexer.q_layernorm.weight"), vec![di]),
+            (k("self_attn.indexer.k_layernorm.weight"), vec![di]),
+            (k("mlp.gate.weight"), vec![e, w]),
+            (k("mlp.shared_expert.gate_proj.weight"), vec![shared, w]),
+            (k("mlp.shared_expert.up_proj.weight"), vec![shared, w]),
+            (k("mlp.shared_expert.down_proj.weight"), vec![w, shared]),
+            (k("mlp.shared_expert_gate.weight"), vec![1, w]),
+        ]);
+        if experts == Experts::Fused {
+            shapes.extend([
+                (k("mlp.experts.gate_up_proj"), vec![e, 2 * inter, w]),
+                (k("mlp.experts.down_proj"), vec![e, w, inter]),
+            ]);
+        }
+    }
     shapes
 }
 
@@ -201,10 +238,18 @@ pub(crate) fn fixture() -> Fixture {
     Fixture::bf16(config, shapes)
 }
 
+/// The base fixture with one QSA multi-token-prediction block (`mtp_num_hidden_layers = 1`).
+pub fn mtp_fixture() -> Fixture {
+    let mut config = fixture_config();
+    config["mtp_num_hidden_layers"] = serde_json::json!(1);
+    let shapes = hf_shapes(&config, Experts::Fused);
+    Fixture::bf16(config, shapes)
+}
+
 /// A checkpoint of the same architecture at sizes no shipped one has: two layers (the PLE on the
 /// first), three experts routed one per token, three hyper-connection streams, blocks of four
 /// positions and another head layout. No manifest, no pinned count: nothing about it is special.
-pub(crate) fn finetune_fixture() -> Fixture {
+pub fn finetune_fixture() -> Fixture {
     let mut config = fixture_config();
     let text = config["text_config"].as_object_mut().unwrap();
     for (key, value) in [

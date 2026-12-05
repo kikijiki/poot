@@ -135,6 +135,7 @@ poot-llm	driver::step::mtp_tests::mtp_all_accepted_equals_off_rocm
 poot-llm	driver::step::mtp_tests::mtp_greedy_equals_off_rocm
 poot-llm	driver::step::mtp_tests::mtp_prefill_catch_up_is_not_a_decode_pass_rocm
 poot-llm	driver::step::mtp_tests::mtp_proposals_equal_the_oracle_chain_rocm
+poot-llm	driver::step::mtp_tests::mtp_qwen4exp_recurrent_draft_equals_off_and_oracle_rocm
 poot-llm	driver::step::mtp_tests::mtp_serves_a_sampled_row_rocm
 poot-llm	driver::step::mtp_tests::mtp_two_rows_equal_off_rocm
 poot-llm::add_a_model	four_paged_rows_equal_single_row_runs_rocm
@@ -338,6 +339,7 @@ poot-rocm-device::strided_read	read_rate_rises_with_the_dram_channels_a_stride_r
 poot-rocm-runtime	context::caps_tests::a_live_agent_reports_the_limits_rocminfo_prints
 poot-rocm-runtime	tests::a_bound_kernarg_survives_a_zero_fill_that_lands_late
 poot-rocm-runtime	tests::a_buffer_past_u32_elements_allocates_and_its_tail_is_writable
+poot-rocm-runtime	tests::a_coarse_allocation_failing_zero_copy_preserves_cause_and_never_recycles_memory
 poot-rocm-runtime	tests::a_fault_with_nothing_pending_is_named_by_every_refused_call
 poot-rocm-runtime	tests::a_freed_buffer_with_copies_in_flight_does_not_dirty_the_next_allocation
 poot-rocm-runtime	tests::a_kernel_handle_keeps_its_module_alive_after_the_caller_drops_it

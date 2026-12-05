@@ -4,7 +4,7 @@
 //! `scripts/kv-drift/compare.py`).
 //!
 //!   poot-score --model <dir|gguf> (--tokens <ids.txt> | --text <file>) --start <S> [--top 20] [--greedy 64]
-//!              [--backend ptx] [--kv-dtype f16|bf16|f32] --out <json>
+//!              [--mtp 0] [--backend ptx] [--kv-dtype f16|bf16|f32] --out <json>
 //!
 //! `ids.txt` holds whitespace-separated token ids (the ones `llama-perplexity --save-all-logits` wrote into its
 //! reference, see `scripts/flash-next-correctness/compare.py`); `--text` encodes a file with the checkpoint's own
@@ -32,12 +32,14 @@ use serde_json::json;
 use poot_llm::driver::capacity::{chunk_candidates, fit_prefill_chunk, Observation};
 use poot_llm::driver::error::DriverError;
 use poot_llm::driver::{
-    open_executor, AdmittedKvLayout, BackendChoice, Conversation, Driver, DriverOptions,
-    EntrySuffix, GenerateRequest, LoadOptions, ModelHandle, PreparedSetLimits, ServingShapes,
+    open_executor, AdmittedKvLayout, BackendChoice, Conversation, DraftPolicy, Driver,
+    DriverOptions, EntrySuffix, GenerateRequest, LoadOptions, ModelHandle, PreparedSetLimits,
+    ServingShapes,
 };
 use poot_llm::{GenerationControl, Sampler};
 use poot_models::model::KvDtype;
 use poot_models::registry::Registry;
+use poot_runtime_common::BufferRole;
 
 /// Where the scored sequence comes from.
 enum Sequence {
@@ -54,12 +56,13 @@ struct Args {
     start: usize,
     top: usize,
     greedy: usize,
+    mtp: usize,
     backend: BackendChoice,
     out: PathBuf,
 }
 
 /// Every flag takes a value. Anything else is an error: a typo (`--gredy 0`) must not run with the default.
-const FLAGS: [&str; 9] = [
+const FLAGS: [&str; 10] = [
     "--model",
     "--tokens",
     "--text",
@@ -67,6 +70,7 @@ const FLAGS: [&str; 9] = [
     "--start",
     "--top",
     "--greedy",
+    "--mtp",
     "--backend",
     "--out",
 ];
@@ -113,6 +117,7 @@ fn parse_args() -> anyhow::Result<Args> {
         start: take("--start")?.parse().context("--start")?,
         top: number("--top", 20)?,
         greedy: number("--greedy", 64)?,
+        mtp: number("--mtp", 0)?,
         backend: values
             .get("--backend")
             .map_or("ptx", String::as_str)
@@ -142,6 +147,22 @@ fn request(prompt: &[u32], max_new: usize, sampler: Sampler, ignore_eos: bool) -
         stops: Vec::new(),
         ignore_eos,
     }
+}
+
+/// Size the driver's cache capacity and prefill chunk to `handle` for `tokens` scored positions
+/// plus `greedy` continuation tokens. Capacity rounds up to [`ModelHandle::capacity_granule`];
+/// `wanted` stays a multiple of `prefill_granule` so any tail below one granule runs as decode.
+fn score_shapes(
+    handle: &ModelHandle,
+    tokens: usize,
+    greedy: usize,
+) -> (NonZeroUsize, NonZeroUsize) {
+    let granule = handle.config().prefill_granule;
+    let alignment = handle.capacity_granule().get();
+    let capacity =
+        NonZeroUsize::new((tokens + greedy).next_multiple_of(alignment)).expect("nonzero");
+    let wanted = NonZeroUsize::new(tokens / granule * granule.get()).unwrap_or(granule);
+    (capacity, wanted)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -175,16 +196,17 @@ fn main() -> anyhow::Result<()> {
     );
     // The capacity and a prefill chunk are multiples of the model's prefill granule; a tail below one granule runs
     // as decode steps.
-    let granule = handle.config().prefill_granule;
-    let capacity = NonZeroUsize::new((tokens.len() + args.greedy).next_multiple_of(granule.get()))
-        .expect("nonzero");
+    let (capacity, wanted) = score_shapes(&handle, tokens.len(), args.greedy);
     let executor = open_executor(args.backend).context("open the executor")?;
     let device = executor
         .device_identity()
         .context("the device cannot name its adapter and driver")?;
 
+    let draft = match NonZeroUsize::new(args.mtp) {
+        Some(k) => DraftPolicy::Mtp { k },
+        None => DraftPolicy::Off,
+    };
     let scored = || Sampler::greedy().with_logprobs(args.top);
-    let wanted = NonZeroUsize::new(tokens.len() / granule * granule.get()).unwrap_or(granule);
     let options = DriverOptions {
         trace: poot_llm::driver::serving_trace_limits(capacity),
         prepared: PreparedSetLimits {
@@ -192,6 +214,8 @@ fn main() -> anyhow::Result<()> {
             max_retained_bytes: NonZeroU64::new(8 << 30).expect("nonzero"),
         },
         kv_dtype: args.kv_dtype,
+        hidden_window: draft.carry_window(),
+        draft,
         ..DriverOptions::generation(capacity, wanted)
     };
     // The turns extend the prepared set to the admitted pieces of both heads: the chunk is fitted to that set,
@@ -252,18 +276,89 @@ fn main() -> anyhow::Result<()> {
         },
     )?;
 
-    let report = json!({
+    let weights_bytes: u64 = driver
+        .live_role_bytes()
+        .into_iter()
+        .filter(|&(role, _)| role == BufferRole::Weight)
+        .map(|(_, bytes)| bytes)
+        .sum();
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kib_of = |key: &str| -> Option<u64> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.split_whitespace().next()?.parse().ok())
+    };
+    let stats = driver.stats();
+    let mut report = json!({
         "adapter": device.adapter,
         "driver": device.driver,
         "kv_dtype": driver.kv_dtype().as_str(),
         "prefill_chunk": fitted.chunk.get(),
+        "weights_bytes": weights_bytes,
+        "host_memory_kib": {
+            "vm_rss": kib_of("VmRSS:"),
+            "rss_anon": kib_of("RssAnon:"),
+            "rss_file": kib_of("RssFile:"),
+            "vm_hwm": kib_of("VmHWM:"),
+        },
         "tokens": tokens.len(),
         "ids": tokens,
         "start": args.start,
         "positions": positions,
         "greedy": { "ids": ids, "text": text },
     });
+    if args.mtp > 0 {
+        report["mtp"] = json!({
+            "k": args.mtp,
+            "rounds": stats.speculation.rounds,
+            "proposed": stats.speculation.proposed,
+            "accepted": stats.speculation.accepted,
+        });
+    }
     std::fs::write(&args.out, serde_json::to_vec(&report)?)
         .with_context(|| format!("write {}", args.out.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poot_models::model::{LogitRows, StepShape, StepSpec};
+    use poot_models::test_support::families::qwen38::finetune_fixture;
+    use poot_models::test_support::qwen4_35b_a3b::SparseSet;
+
+    /// POOT-1736: `qwen4exp` sets `prefill_granule = 1` while `index_blocks` carries
+    /// `StateRole::Blocked { ratio: 4 }`, so `(tokens + greedy) % 4 != 0` must round `capacity` up
+    /// to a multiple of 4 while keeping `wanted` at the unaligned prompt length.
+    ///
+    /// Mutation: align `capacity` to `prefill_granule` alone; `score_shapes(&handle, 47, 64)`
+    /// returns `capacity = 111` (`111 % 4 != 0`) and `Model::trace` refuses `(5, 2)` (`capacity = 7`)
+    /// with `ShapeReason::Granule { granule: 4 }`.
+    #[test]
+    fn unaligned_token_counts_round_capacity_to_blocked_state_granule() {
+        let set = SparseSet::create();
+        let registry = Registry::builtin().unwrap();
+        let handle = ModelHandle::load(&set.paths[0], &registry, &LoadOptions::default()).unwrap();
+        assert_eq!(handle.config().prefill_granule.get(), 1);
+
+        let (capacity, wanted) = score_shapes(&handle, 47, 64);
+        assert_eq!((capacity.get(), wanted.get()), (112, 47));
+
+        let (small_cap, small_wanted) = score_shapes(&handle, 5, 2);
+        assert_eq!((small_cap.get(), small_wanted.get()), (8, 5));
+
+        let fixture = finetune_fixture();
+        let model = registry
+            .build(&fixture.raw(), &fixture.store)
+            .unwrap()
+            .model;
+        let prefill =
+            StepShape::new(NonZeroUsize::MIN, small_wanted, small_cap).with_logits(LogitRows::All);
+        model
+            .trace(
+                &StepSpec::step(prefill),
+                poot_llm::driver::serving_trace_limits(small_cap),
+            )
+            .expect("aligned capacity with unaligned prefill chunk traces cleanly");
+    }
 }

@@ -14,6 +14,7 @@ use poot_kernelgen::{ErrorBound, NumericalContract};
 ///   allowance is not a finite number of positive sign.
 ///
 /// Panics on an empty result, or one whose length is not the oracle's: neither can be judged.
+#[must_use]
 pub fn worst_against(
     contract: &NumericalContract,
     operands: &[&[f32]],
@@ -196,13 +197,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "result and oracle lengths differ")]
     fn a_result_of_another_length_than_the_oracle_is_refused() {
-        worst_against(&contract(ErrorBound::Exact), &[], &[], &[1.0], &[1.0, 2.0]);
+        let _ = worst_against(&contract(ErrorBound::Exact), &[], &[], &[1.0], &[1.0, 2.0]);
     }
 
     /// Mutation: drop the emptiness assertion: an empty result is judged to agree.
     #[test]
     #[should_panic(expected = "nothing to compare")]
     fn an_empty_result_is_refused() {
-        worst_against(&contract(ErrorBound::Exact), &[], &[], &[], &[]);
+        let _ = worst_against(&contract(ErrorBound::Exact), &[], &[], &[], &[]);
     }
 }

@@ -3437,6 +3437,157 @@ mod checkpoint {
         })
     }
 
+    /// `Qwen4-35B-A3B-UD-Q6_K_XL` device receipt: on `wgpu`, asserts the planner hosts the 20.27 GiB
+    /// `per_layer_token_embd.weight` and then refuses `output.weight` (`[248_320, 2048]` `Q8_0` =
+    /// `4,322,754,592` bits) typed with `Capability::PackedSourceAddressing`. On `Rocm` and `Ptx`,
+    /// verifies built-in MTP speculative decode (`DraftPolicy::Mtp { k: 2 }`), plain decode coherence
+    /// (`" Paris"`), exact token equality between MTP and plain decode, `weights_bytes` (~27.85 GiB with
+    /// MTP / 26.99 GiB without, 0 VRAM for the 20.27 GiB engram table), and `RssFile` release.
+    fn qwen4_35b_a3b_device_receipt(path: &std::path::Path, choice: BackendChoice) {
+        let handle = load(path);
+        let executor = match open(choice) {
+            Some(executor) => executor,
+            None => return,
+        };
+        let capacity = 64;
+        let mut limits = options(8, capacity);
+        limits.prepared.max_retained_bytes = NonZeroU64::new(1 << 38).unwrap();
+        if matches!(choice, BackendChoice::Wgpu) {
+            let targets = executor.target_set();
+            let device_opts = executor.device_options(limits.prefill.limits);
+            let shapes = crate::driver::ServingShapes::turn(
+                AdmittedKvLayout::Contiguous,
+                &[crate::driver::EntrySuffix::GREEDY],
+            );
+            let err = match crate::driver::capacity::Planner::new(
+                Arc::clone(&handle),
+                &targets,
+                crate::driver::placement::Placement::Single,
+                device_opts,
+            )
+            .unwrap()
+            .plan(limits, &shapes, &[])
+            {
+                Ok(_) => panic!("wgpu must refuse output.weight over u32::MAX bits"),
+                Err(err) => err,
+            };
+            let crate::driver::capacity::CandidatePlanError::Driver(
+                crate::driver::error::DriverError::Unsupported(
+                    crate::driver::error::Unsupported::Plan(refusal),
+                ),
+            ) = &err
+            else {
+                panic!("expected Driver(Unsupported(Plan(..))), got {err}");
+            };
+            assert_eq!(
+                refusal.missing,
+                poot_graph_plan::Capability::PackedSourceAddressing {
+                    format: poot_quant::format::WeightFormat::Q8_0,
+                    source_bits: 4_322_754_592,
+                    max_bits: 4_294_967_295,
+                },
+                "{err}"
+            );
+            return;
+        }
+
+        let ids = handle.text().encode(CAPITAL).unwrap();
+        let mut mtp_limits = limits.clone();
+        mtp_limits.draft = crate::driver::DraftPolicy::Mtp {
+            k: NonZeroUsize::new(2).unwrap(),
+        };
+        mtp_limits.hidden_window = mtp_limits.draft.carry_window();
+        let mut mtp_driver = Driver::new(Arc::clone(&handle), executor, mtp_limits)
+            .unwrap()
+            .serve(AdmittedKvLayout::Contiguous);
+        let t0 = std::time::Instant::now();
+        let mtp_gen = mtp_driver
+            .generate(
+                GenerateRequest {
+                    prompt: ids.clone(),
+                    max_new: 16,
+                    sampler: Sampler::greedy(),
+                    stops: Vec::new(),
+                    ignore_eos: false,
+                },
+                &mut |_: u32, _: &str| GenerationControl::Continue(()),
+            )
+            .unwrap();
+        let mtp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mtp_weights = live_weight_bytes(mtp_driver.live_role_bytes());
+        eprintln!(
+            "RECEIPT mtp live_weight_bytes={mtp_weights} ({:.3} GiB)",
+            mtp_weights as f64 / (1u64 << 30) as f64
+        );
+        assert_eq!(
+            mtp_weights, 29_899_651_280,
+            "20.27 GiB per_layer_token_embd.weight must stay off-device (0 VRAM)"
+        );
+        let mtp_stats = mtp_driver.stats();
+        eprintln!(
+            "RECEIPT mtp stats elapsed_ms={mtp_ms:.1} rounds={} proposed={} accepted={} tokens={:?}",
+            mtp_stats.speculation.rounds,
+            mtp_stats.speculation.proposed,
+            mtp_stats.speculation.accepted,
+            mtp_gen.tokens
+        );
+        assert!(
+            mtp_stats.speculation.rounds > 0 && mtp_stats.speculation.proposed > 0,
+            "MTP draft loop must execute: {mtp_stats:?}"
+        );
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in status
+            .lines()
+            .filter(|l| l.starts_with("VmRSS") || l.starts_with("Rss") || l.starts_with("VmHWM"))
+        {
+            eprintln!("RECEIPT host memory ({line})");
+        }
+        let executor = mtp_driver.into_executor().unwrap();
+
+        let mut plain_driver = Driver::new(Arc::clone(&handle), executor, limits)
+            .unwrap()
+            .serve(AdmittedKvLayout::Contiguous);
+        assert_runs_the_oracles_program(&plain_driver, driver_kv(&handle));
+        let t1 = std::time::Instant::now();
+        let plain_gen = plain_driver
+            .generate(
+                GenerateRequest {
+                    prompt: ids.clone(),
+                    max_new: 16,
+                    sampler: Sampler::greedy().with_logprobs(5),
+                    stops: Vec::new(),
+                    ignore_eos: false,
+                },
+                &mut |_: u32, _: &str| GenerationControl::Continue(()),
+            )
+            .unwrap();
+        let plain_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let plain_weights = live_weight_bytes(plain_driver.live_role_bytes());
+        eprintln!(
+            "RECEIPT plain live_weight_bytes={plain_weights} ({:.3} GiB)",
+            plain_weights as f64 / (1u64 << 30) as f64
+        );
+        assert_eq!(plain_weights, 28_984_482_948);
+        drop(plain_driver);
+        let text = handle.text().decode(&plain_gen.tokens).unwrap();
+        eprintln!("RECEIPT prompt {CAPITAL:?} ids {ids:?}");
+        eprintln!(
+            "RECEIPT plain elapsed_ms={plain_ms:.1} generated {:?} text {text:?}",
+            plain_gen.tokens
+        );
+        eprintln!("RECEIPT first-token top5 {:?}", plain_gen.logprobs[0].top);
+        assert_eq!(
+            mtp_gen.tokens, plain_gen.tokens,
+            "MTP speculative decode must match plain greedy decode token-for-token"
+        );
+        let first = handle.text().decode(&plain_gen.tokens[..1]).unwrap();
+        assert_eq!(
+            first, " Paris",
+            "the documented answer; the text was {text:?}"
+        );
+        print_peak_host_memory();
+    }
+
     /// The process's peak resident memory, as a `RECEIPT` line.
     fn print_peak_host_memory() {
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -3538,15 +3689,9 @@ mod checkpoint {
     }
 
     rows! {
-        // Device half only: the checkpoint's CPU oracle needs more than 64 GB of host RAM, so its comparison
-        // (top-five ids and log-probabilities within 1e-3) is a separate row that waits for the oracle
-        // fixture recorded on the PTX pod (POOT-1184).
-        qwen35_27b_fp8_receipt: "qwen3.8-27b-fp8",
-            |path, choice| {
-                generates_paris(path, choice);
-                print_peak_host_memory();
-            },
-            "loads the real Qwen3.8-27B-FP8 checkpoint (about 28 GB) onto the GPU; needs >= 40Gi available and all of the lane's real-checkpoint guards";
+        qwen4_35b_a3b_gguf_receipt: "Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
+            qwen4_35b_a3b_device_receipt,
+            "loads the real Qwen4-35B-A3B-UD-Q6_K_XL checkpoint (~28 GiB device weights + 20.27 GiB hosted Q8_0 engram); needs >= 40Gi available and all of the lane's real-checkpoint guards";
         smollm3_gguf_oracle: "smollm3-3b-gguf/smollm3-3b-bf16.gguf",
             smollm3_gguf_continues_like_the_safetensors_checkpoint,
             "loads the real SmolLM3-3B bf16 GGUF (6 GB, f32 on the CPU oracle) onto the GPU; needs >= 40Gi available";
@@ -6987,30 +7132,54 @@ per_backend!(
     qwen4exp_out_of_vocab_token_is_refused_at_the_driver_ptx
 );
 
-/// SC-008 (the driver's half): a prefill chunk the family's granule does not divide is a typed
-/// option error before anything is traced, compiled or dispatched. Mutation: drop the granule check
-/// from the options; the driver is built and the first generate asks the model for an off-granule
-/// prefill, which the model refuses, so the assertion on the construction error goes red.
+/// POOT-1736 / POOT-1143: Qwen4Exp's QSA indexer pools arbitrary step widths through `index_tail`
+/// and `index_blocks` (`prefill_granule == 1`), so a prefill chunk of three (not a multiple of the
+/// two-position block width) runs on `wgpu` and generates the recorded tokens, while a capacity off
+/// the block width (`31`) is still refused typed before execution.
 #[test]
-fn qwen4exp_chunk_off_the_granule_is_a_typed_option_error_wgpu() {
-    use crate::driver::error::InvalidOptions;
-    let handle = qwen4exp_handle();
-    let Some(executor) = open(BackendChoice::Wgpu) else {
+fn qwen4exp_unaligned_chunk_and_capacity_on_wgpu() {
+    use crate::driver::error::Unsupported;
+    use poot_models::model::{ShapeReason, TraceError};
+
+    let recorded = RECORDED
+        .iter()
+        .find(|recorded| recorded.family == "qwen4exp")
+        .unwrap();
+    let handle = recorded_family_handle(recorded);
+    assert_eq!(handle.config().prefill_granule.get(), 1);
+    let Some(bad_exec) = open(BackendChoice::Wgpu) else {
         return;
     };
-    let error = Driver::new(handle, executor, options(3, CAPACITY))
+    let Some(mut unaligned) = driver(BackendChoice::Wgpu, &handle, 3, CAPACITY) else {
+        return;
+    };
+    let bad = Driver::new(Arc::clone(&handle), bad_exec, options(4, 31)).unwrap();
+    let err = bad
+        .prepare(&ServingShapes {
+            layout: AdmittedKvLayout::Contiguous,
+            rows: &[nz(1)],
+            heads: &[EntrySuffix::GREEDY],
+            warm: Warm::Admitted,
+            windows: &[],
+            adapters: &[],
+            chain: None,
+        })
         .map(|_| ())
-        .expect_err("a chunk of three is not a whole number of two-position blocks");
+        .expect_err("capacity 31 is not a multiple of QSA block width 2");
     assert!(
         matches!(
-            error,
-            DriverError::InvalidOptions(InvalidOptions::ChunkNotGranuleAligned {
-                chunk: 3,
-                granule: 2
-            })
+            err.error,
+            DriverError::Unsupported(Unsupported::Trace(TraceError::ShapeUnsupported {
+                shape,
+                reason: ShapeReason::Granule { granule: 2 },
+                ..
+            })) if shape.capacity.get() == 31
         ),
-        "{error:?}"
+        "{:?}",
+        err.error
     );
+    let got = generate(&mut unaligned, recorded.prompt, 24, Sampler::greedy());
+    assert_eq!(got, recorded.tokens, "qwen4exp chunk=3 on Wgpu");
 }
 
 /// The greedy tokens of four distinct prompts on qwen2, 24 new each, from single-row `Driver::generate`

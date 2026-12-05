@@ -1463,27 +1463,30 @@ fn an_enqueued_replay_keeps_its_buffers_until_the_host_completes_it() {
     );
 }
 
-/// The fills [`late_fill`] accepted and has not written yet, each `(address, 32-bit words)`.
-static LATE_FILLS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// The async copies [`late_async_copy`] accepted and has not written yet, each `(dst, bytes)`.
+static LATE_COPIES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-/// An `hsa_amd_memory_fill` of zeros that reports success before they are in memory: it records the range,
-/// and the row writes it later.
-unsafe extern "C" fn late_fill(
-    ptr: *mut c_void,
-    value: u32,
-    count: usize,
+/// An `hsa_amd_memory_async_copy` that records the destination range without writing it, used on
+/// a `HostWrite` context to verify host-visible kernargs never submit an async copy to zero or bind.
+unsafe extern "C" fn late_async_copy(
+    dst: *mut c_void,
+    _dst_agent: bindings::hsa_agent_t,
+    _src: *const c_void,
+    _src_agent: bindings::hsa_agent_t,
+    size: usize,
+    _num_dep_signals: u32,
+    _dep_signals: *const bindings::hsa_signal_t,
+    _completion_signal: bindings::hsa_signal_t,
 ) -> bindings::hsa_status_t {
-    assert_eq!(value, 0, "the runtime only fills zeros");
-    LATE_FILLS.lock().unwrap().push((ptr as usize, count));
+    LATE_COPIES.lock().unwrap().push((dst as usize, size));
     bindings::HSA_STATUS_SUCCESS
 }
 
-/// POOT-1659: on gfx1151 `hsa_amd_memory_fill`, a dispatch on ROCr's own queue, returned success while its
-/// zeros were not in memory yet. A fill that lands after the host wrote the allocation zeroes what was
-/// written, and in a kernarg segment those are the buffer pointers the kernel then reads through. So the
-/// host zeroes a host-visible allocation itself and leaves no fill to land. The fake stands for the late
-/// fill: it succeeds at once, and the row writes what it deferred after the bind. Mutation: in `zero_fill`,
-/// send a host-visible allocation to `hsa_amd_memory_fill`; the landed fill zeroes the bound pointers.
+/// POOT-1659 / POOT-1673: a host-visible kernarg segment (`Pool::Fine` under `HostWrite`) is
+/// zeroed and written on the host, never through `hsa_amd_memory_fill` (removed) or an async copy.
+/// Intercepting `hsa_amd_memory_async_copy` records zero calls and the segment holds `written()`.
+/// Mutation: route host-visible `zero_fill` into `zero_fill_dma`; the fake copy hangs/records a
+/// copy instead of host zeroing.
 #[test]
 fn a_bound_kernarg_survives_a_zero_fill_that_lands_late() {
     let Some(mut ctx) = open_context_or_skip("a_bound_kernarg_survives_a_zero_fill") else {
@@ -1494,11 +1497,12 @@ fn a_bound_kernarg_survives_a_zero_fill_that_lands_late() {
         UploadStrategy::HostWrite,
         "the row is about the host-visible pool"
     );
+    LATE_COPIES.lock().unwrap().clear();
     Arc::get_mut(&mut ctx.hsa)
         .expect("a context that has allocated nothing is its runtime's only owner")
         .hsa
         .funcs
-        .hsa_amd_memory_fill = late_fill;
+        .hsa_amd_memory_async_copy = late_async_copy;
     let data = ctx
         .allocate_f32(4, BufferRole::Input)
         .expect("allocate the bound buffer");
@@ -1507,10 +1511,10 @@ fn a_bound_kernarg_survives_a_zero_fill_that_lands_late() {
     let bound = ctx
         .bind_kernarg(&kernel, &[KernargSlot::at_base(&data, 4)])
         .expect("bind");
-    for (address, words) in LATE_FILLS.lock().unwrap().drain(..) {
-        // SAFETY: each range is a fine-pool allocation the row still holds, which is host-visible.
-        unsafe { std::ptr::write_bytes(address as *mut u32, 0, words) };
-    }
+    assert!(
+        LATE_COPIES.lock().unwrap().is_empty(),
+        "host-visible allocation and kernarg bind must not submit an async copy"
+    );
 
     // SAFETY: the segment is a live host-visible allocation of at least `written().len()` bytes, and
     // nothing runs on the device.
@@ -1639,13 +1643,14 @@ fn staged_dma_transfers_round_trip_every_byte() {
     assert!(!ctx.is_poisoned());
 }
 
-/// POOT-1100: `allocate` hands back zeroed memory without a host buffer of zeros: the device fills a
-/// device-pool allocation (`hsa_amd_memory_fill`, the tail of fewer than four bytes through the ring) and the
-/// host zeroes a host-visible one (POOT-1659). Each round writes a non-zero pattern over a whole buffer of
-/// each pool and frees it, so the next allocation of the same size can land on the dirtied memory; every
-/// allocation, of an odd byte length too (three bytes of tail), must read back all zero.
-/// Mutation: make `zero_fill` return before the `hsa_amd_memory_fill` call, or before the host's
-/// `write_bytes`; whether this goes red depends on the pool handing back dirtied memory (recorded in the
+/// POOT-1100 / POOT-1673: `allocate` hands back zeroed memory: a non-host-addressable allocation
+/// is zeroed by signal-ordered `hsa_amd_memory_async_copy` from the context's read-only pinned
+/// zero source, and a host-visible allocation is zeroed on the host (POOT-1659). Each round writes
+/// a non-zero pattern over a whole buffer of each pool and frees it, so the next allocation of the
+/// same size can land on the dirtied memory; every allocation, of an odd byte length too, must read
+/// back all zero.
+/// Mutation: make `zero_fill` return before `zero_fill_dma`, or before the host's `write_bytes`;
+/// whether this goes red depends on the pool handing back dirtied memory (recorded in the
 /// POOT-1100 report).
 #[test]
 fn allocate_returns_zeroed_device_memory_after_dirty_reuse() {
@@ -2066,7 +2071,6 @@ fn ring_writer_write_body_copies_the_prepared_packet() {
         completion: bindings::hsa_signal_t { handle: 7 },
         dispatch_signals: &[],
         ring: ring.as_mut_ptr(),
-        header: 0xFFFF,
     };
 
     writer.write_body(0, 1, true);
@@ -2101,7 +2105,6 @@ fn ring_writer_completion_signal_rides_only_the_final_packet() {
         completion: bindings::hsa_signal_t { handle: 7 },
         dispatch_signals: &[],
         ring: ring.as_mut_ptr(),
-        header: 0,
     };
 
     writer.write_body(0, 0, false);
@@ -2940,7 +2943,6 @@ fn ring_writer_gives_each_timed_packet_its_own_completion_signal() {
         completion: bindings::hsa_signal_t { handle: 13 },
         dispatch_signals: &signals,
         ring: ring.as_mut_ptr(),
-        header: 0,
     };
     for packet in 0..3 {
         timed.write_body(packet, packet as u64, packet == 2);
@@ -2954,7 +2956,6 @@ fn ring_writer_gives_each_timed_packet_its_own_completion_signal() {
         completion: bindings::hsa_signal_t { handle: 13 },
         dispatch_signals: &[],
         ring: ring.as_mut_ptr(),
-        header: 0,
     };
     for packet in 0..3 {
         untimed.write_body(packet, packet as u64, packet == 2);
@@ -3549,4 +3550,1082 @@ fn subgroup_shuffle_xor_matches_the_interpreter_on_rocm() {
             .collect();
         assert_eq!(got, subgroup_shuffle_xor_expected(&ty, THREADS), "{name}");
     }
+}
+
+/// POOT-1673: `await_below_one` treats `0` as `Completed` and any negative value as
+/// `SignaledError(value)` on both the spin-poll and blocked-wait paths, matching `hsa_ext_amd.h`'s
+/// asynchronous error contract for `hsa_amd_memory_async_copy`. Mutation: revert `value == 0` /
+/// `value < 0` to `value < 1`; both assertions read `Awaited::Completed` and go red.
+#[test]
+fn completion_wait_policy_reports_negative_signal_as_error() {
+    let spin_err = await_below_one(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(50),
+        || -1,
+        || panic!("a negative signal seen during spinning must not reach the blocked wait"),
+        || false,
+    );
+    assert_eq!(spin_err, Awaited::SignaledError(-1));
+
+    let blocked_err = await_below_one(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::ZERO,
+        || panic!("an expired spin window must not poll"),
+        || -3,
+        || false,
+    );
+    assert_eq!(blocked_err, Awaited::SignaledError(-3));
+}
+
+/// POOT-1673: AQL packet publication sets `SCACQUIRE = SYSTEM` on the first packet of a batch and
+/// `SCRELEASE = SYSTEM` on the last packet so host writes and `hsa_amd_memory_async_copy` transfers
+/// (which may run on SDMA outside GPU cache coherency per `hsa_ext_amd.h`) are visible across
+/// batch boundaries, while interior packet edges stay at `AGENT` scope. Mutation: publish every
+/// packet with `AGENT` acquire and release scope; the boundary assertions go red.
+#[test]
+fn ring_writer_sets_system_scope_fences_at_batch_boundaries() {
+    let acquire_scope =
+        |header: u16| (header >> bindings::HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) & 0x3;
+    let release_scope =
+        |header: u16| (header >> bindings::HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE) & 0x3;
+    let barrier = |header: u16| (header >> bindings::HSA_PACKET_HEADER_BARRIER) & 0x1;
+
+    let kernel = KernelHandle::for_test(0x1111_2222_3333_4444, 16, 32, 64, &[]);
+
+    // Single-packet batch: packet 0 is both first and last -> SYSTEM acquire and SYSTEM release.
+    let single = [synthetic_packet(&kernel, 0x55u8 as *mut c_void)];
+    let mut ring = synthetic_ring(1);
+    let mut writer = AqlRingWriter {
+        packets: &single,
+        completion: bindings::hsa_signal_t { handle: 7 },
+        dispatch_signals: &[],
+        ring: ring.as_mut_ptr(),
+    };
+    writer.write_body(0, 0, true);
+    writer.publish_header(0, 0);
+    assert_eq!(barrier(ring[0].header), 1);
+    assert_eq!(
+        acquire_scope(ring[0].header),
+        bindings::HSA_FENCE_SCOPE_SYSTEM
+    );
+    assert_eq!(
+        release_scope(ring[0].header),
+        bindings::HSA_FENCE_SCOPE_SYSTEM
+    );
+
+    // Three-packet batch: SYSTEM acquire on 0, AGENT inside, SYSTEM release on 2.
+    let triple = [synthetic_packet(&kernel, 0x55u8 as *mut c_void); 3];
+    let mut ring = synthetic_ring(3);
+    let mut writer = AqlRingWriter {
+        packets: &triple,
+        completion: bindings::hsa_signal_t { handle: 9 },
+        dispatch_signals: &[],
+        ring: ring.as_mut_ptr(),
+    };
+    for i in 0..3 {
+        writer.write_body(i, i as u64, i == 2);
+        writer.publish_header(i, i as u64);
+    }
+    assert_eq!(
+        (acquire_scope(ring[0].header), release_scope(ring[0].header)),
+        (
+            bindings::HSA_FENCE_SCOPE_SYSTEM,
+            bindings::HSA_FENCE_SCOPE_AGENT
+        )
+    );
+    assert_eq!(
+        (acquire_scope(ring[1].header), release_scope(ring[1].header)),
+        (
+            bindings::HSA_FENCE_SCOPE_AGENT,
+            bindings::HSA_FENCE_SCOPE_AGENT
+        )
+    );
+    assert_eq!(
+        (acquire_scope(ring[2].header), release_scope(ring[2].header)),
+        (
+            bindings::HSA_FENCE_SCOPE_AGENT,
+            bindings::HSA_FENCE_SCOPE_SYSTEM
+        )
+    );
+}
+
+/// Deterministic model-free fake HSA runtime for POOT-1673: exercises the real `RocmContext`
+/// allocation, zeroing, upload ring, DMA download and quarantine/poison paths without requiring a
+/// GPU or `libhsa-runtime64.so.1`, and without sleeps or timing races.
+mod fake_hsa {
+    use super::*;
+    use crate::discovery::AgentLimits;
+    use crate::ffi::{Funcs, Hsa};
+    use crate::owner::HsaRuntimeOwner;
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    static SERIALIZE: Mutex<()> = Mutex::new(());
+    static STATE: Mutex<Option<FakeState>> = Mutex::new(None);
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum CopyPlan {
+        /// Defer copying `src -> dst` and decrementing the signal to `0` until the signal has been
+        /// polled `polls` times.
+        Deferred { polls: usize },
+        /// Return `HSA_STATUS_SUCCESS` synchronously, then set the completion signal to the
+        /// negative `signal_value` on poll `polls` without completing the copy.
+        AsyncError { polls: usize, signal_value: i64 },
+        /// Return `status != HSA_STATUS_SUCCESS` synchronously from `hsa_amd_memory_async_copy`.
+        SyncError { status: bindings::hsa_status_t },
+    }
+
+    struct PendingCopy {
+        dst: usize,
+        src: usize,
+        size: usize,
+        signal: u64,
+        polls_remaining: usize,
+        /// `None` => copy bytes and set signal to `0`; `Some(v)` => set signal to `v` (negative error).
+        async_error: Option<i64>,
+    }
+
+    struct FakeSignal {
+        value: i64,
+    }
+
+    /// Static 64-byte dummy backing for fake `hsa_queue_t` pointers so `&*ctx.queue` is always
+    /// aligned and valid without touching hardware.
+    static FAKE_QUEUE_STORAGE: [u64; 8] = [0; 8];
+
+    pub(super) struct FakeState {
+        next_signal: u64,
+        signals: HashMap<u64, FakeSignal>,
+        pub(super) destroyed_signals: Vec<u64>,
+        /// Pool allocations backed by owned `Vec<u8>` initialized dirty (`0xA5`).
+        allocations: HashMap<usize, Vec<u8>>,
+        pub(super) allocated_ptrs: Vec<usize>,
+        pub(super) freed_ptrs: Vec<usize>,
+        locked_ptrs: HashSet<usize>,
+        pub(super) unlocked_ptrs: Vec<usize>,
+        pending_copies: Vec<PendingCopy>,
+        copy_plans: VecDeque<CopyPlan>,
+        default_plan: CopyPlan,
+        pub(super) copy_calls: usize,
+    }
+
+    impl FakeState {
+        fn new(default_plan: CopyPlan) -> Self {
+            Self {
+                next_signal: 1,
+                signals: HashMap::new(),
+                destroyed_signals: Vec::new(),
+                allocations: HashMap::new(),
+                allocated_ptrs: Vec::new(),
+                freed_ptrs: Vec::new(),
+                locked_ptrs: HashSet::new(),
+                unlocked_ptrs: Vec::new(),
+                pending_copies: Vec::new(),
+                copy_plans: VecDeque::new(),
+                default_plan,
+                copy_calls: 0,
+            }
+        }
+
+        pub(super) fn pending_copy_count(&self) -> usize {
+            self.pending_copies.len()
+        }
+
+        pub(super) fn allocation_bytes(&self, ptr: usize) -> Option<&[u8]> {
+            self.allocations.get(&ptr).map(Vec::as_slice)
+        }
+    }
+
+    pub(super) struct FakeSession {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl FakeSession {
+        pub(super) fn start(
+            default_plan: CopyPlan,
+            plans: impl IntoIterator<Item = CopyPlan>,
+        ) -> Self {
+            let lock = SERIALIZE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = FakeState::new(default_plan);
+            state.copy_plans.extend(plans);
+            *STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+            Self { _lock: lock }
+        }
+
+        pub(super) fn with_state<R>(&self, f: impl FnOnce(&mut FakeState) -> R) -> R {
+            let mut guard = STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(guard.as_mut().expect("fake HSA session is active"))
+        }
+
+        pub(super) fn context(&self, memory_domain: MemoryDomain) -> RocmContext {
+            let queue_ptr =
+                (&raw const FAKE_QUEUE_STORAGE as *const bindings::hsa_queue_t).cast_mut();
+            RocmContext {
+                hsa: Arc::new(HsaRuntimeOwner {
+                    hsa: Hsa::from_fake_funcs(fake_funcs()),
+                    memory: MemoryCounters::new(),
+                    uploads_in_flight: Mutex::default(),
+                }),
+                gpu_agent: bindings::hsa_agent_t { handle: 1 },
+                isa_name: "amdgcn-amd-amdhsa--gfx1151".to_string(),
+                wavefront: 32,
+                fine_pool: bindings::hsa_amd_memory_pool_t { handle: 1 },
+                coarse_pool: bindings::hsa_amd_memory_pool_t { handle: 2 },
+                memory_domain,
+                queue: queue_ptr,
+                vram_total_bytes: 1 << 30,
+                unified_memory: memory_domain == MemoryDomain::Host,
+                compute_units: Some(40),
+                limits: AgentLimits {
+                    workgroup_max_dim: [1024, 1024, 1024],
+                    workgroup_max_size: 1024,
+                    grid_max_dim: [u32::MAX, u32::MAX, u32::MAX],
+                    group_segment_bytes: 65_536,
+                },
+                timeouts: TimeoutLeaks::default(),
+                pending: Mutex::default(),
+                upload_ring: Mutex::default(),
+                zero_source: Mutex::default(),
+                batch_waits: Arc::default(),
+                dispatch_checks: std::sync::atomic::AtomicU64::new(0),
+                blocked_nanos: std::sync::atomic::AtomicU64::new(0),
+                wait_timeout: std::time::Duration::from_secs(2),
+                device_timing: None,
+            }
+        }
+    }
+
+    impl Drop for FakeSession {
+        fn drop(&mut self) {
+            *STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    fn poll_signal(signal: bindings::hsa_signal_t) -> i64 {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = guard.as_mut() else {
+            return 0;
+        };
+        let mut completed = Vec::new();
+        for (idx, copy) in state.pending_copies.iter_mut().enumerate() {
+            if copy.signal == signal.handle {
+                if copy.polls_remaining > 0 {
+                    copy.polls_remaining -= 1;
+                }
+                if copy.polls_remaining == 0 {
+                    completed.push(idx);
+                }
+            }
+        }
+        for idx in completed.into_iter().rev() {
+            let copy = state.pending_copies.remove(idx);
+            if let Some(err_val) = copy.async_error {
+                if let Some(sig) = state.signals.get_mut(&copy.signal) {
+                    sig.value = err_val;
+                }
+            } else {
+                // SAFETY: `copy.src` and `copy.dst` come from live fake pool / staging allocations
+                // of at least `copy.size` bytes and do not overlap.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        copy.src as *const u8,
+                        copy.dst as *mut u8,
+                        copy.size,
+                    );
+                }
+                if let Some(sig) = state.signals.get_mut(&copy.signal) {
+                    sig.value -= 1;
+                }
+            }
+        }
+        state.signals.get(&signal.handle).map_or(0, |s| s.value)
+    }
+
+    unsafe extern "C" fn fake_shut_down() -> bindings::hsa_status_t {
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_signal_create(
+        initial_value: bindings::hsa_signal_value_t,
+        _num_consumers: u32,
+        _consumers: *const bindings::hsa_agent_t,
+        signal: *mut bindings::hsa_signal_t,
+    ) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_mut().expect("fake HSA session active");
+        let handle = state.next_signal;
+        state.next_signal += 1;
+        state.signals.insert(
+            handle,
+            FakeSignal {
+                value: initial_value,
+            },
+        );
+        // SAFETY: `signal` is a valid out-pointer from `dma_copy_begin`.
+        unsafe { *signal = bindings::hsa_signal_t { handle } };
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_signal_destroy(
+        signal: bindings::hsa_signal_t,
+    ) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.destroyed_signals.push(signal.handle);
+            state.signals.remove(&signal.handle);
+        }
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_signal_load_relaxed(
+        signal: bindings::hsa_signal_t,
+    ) -> bindings::hsa_signal_value_t {
+        poll_signal(signal)
+    }
+
+    unsafe extern "C" fn fake_signal_wait_scacquire(
+        signal: bindings::hsa_signal_t,
+        _condition: u32,
+        _compare_value: bindings::hsa_signal_value_t,
+        _timeout_hint: u64,
+        _wait_state_hint: u32,
+    ) -> bindings::hsa_signal_value_t {
+        poll_signal(signal)
+    }
+
+    unsafe extern "C" fn fake_pool_allocate(
+        _pool: bindings::hsa_amd_memory_pool_t,
+        size: usize,
+        _flags: u32,
+        ptr: *mut *mut c_void,
+    ) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_mut().expect("fake HSA session active");
+        // Fill with non-zero bytes so an incomplete or skipped zero-fill is immediately visible.
+        let mut buf = vec![0xA5u8; size.max(4)];
+        let raw = buf.as_mut_ptr() as usize;
+        state.allocations.insert(raw, buf);
+        state.allocated_ptrs.push(raw);
+        // SAFETY: `ptr` is a valid out-pointer from `pool_alloc`.
+        unsafe { *ptr = raw as *mut c_void };
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_pool_free(ptr: *mut c_void) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            let raw = ptr as usize;
+            state.freed_ptrs.push(raw);
+            state.allocations.remove(&raw);
+        }
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_memory_lock(
+        host_ptr: *mut c_void,
+        _size: usize,
+        _agents: *mut bindings::hsa_agent_t,
+        _num_agent: std::ffi::c_int,
+        agent_ptr: *mut *mut c_void,
+    ) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_mut().expect("fake HSA session active");
+        state.locked_ptrs.insert(host_ptr as usize);
+        // SAFETY: `agent_ptr` is a valid out-pointer from `dma_staging`.
+        unsafe { *agent_ptr = host_ptr };
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_memory_unlock(host_ptr: *mut c_void) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = guard.as_mut() {
+            state.unlocked_ptrs.push(host_ptr as usize);
+            state.locked_ptrs.remove(&(host_ptr as usize));
+        }
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_async_copy(
+        dst: *mut c_void,
+        _dst_agent: bindings::hsa_agent_t,
+        src: *const c_void,
+        _src_agent: bindings::hsa_agent_t,
+        size: usize,
+        _num_dep_signals: u32,
+        _dep_signals: *const bindings::hsa_signal_t,
+        completion_signal: bindings::hsa_signal_t,
+    ) -> bindings::hsa_status_t {
+        let mut guard = STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard.as_mut().expect("fake HSA session active");
+        state.copy_calls += 1;
+        let plan = state.copy_plans.pop_front().unwrap_or(state.default_plan);
+        match plan {
+            CopyPlan::SyncError { status } => status,
+            CopyPlan::Deferred { polls } => {
+                state.pending_copies.push(PendingCopy {
+                    dst: dst as usize,
+                    src: src as usize,
+                    size,
+                    signal: completion_signal.handle,
+                    polls_remaining: polls,
+                    async_error: None,
+                });
+                bindings::HSA_STATUS_SUCCESS
+            }
+            CopyPlan::AsyncError {
+                polls,
+                signal_value,
+            } => {
+                state.pending_copies.push(PendingCopy {
+                    dst: dst as usize,
+                    src: src as usize,
+                    size,
+                    signal: completion_signal.handle,
+                    polls_remaining: polls,
+                    async_error: Some(signal_value),
+                });
+                bindings::HSA_STATUS_SUCCESS
+            }
+        }
+    }
+
+    unsafe extern "C" fn fake_queue_destroy(
+        _queue: *mut bindings::hsa_queue_t,
+    ) -> bindings::hsa_status_t {
+        bindings::HSA_STATUS_SUCCESS
+    }
+
+    unsafe extern "C" fn fake_queue_load_read_index(_queue: *const bindings::hsa_queue_t) -> u64 {
+        0
+    }
+
+    unsafe extern "C" fn fake_queue_add_write_index(
+        _queue: *const bindings::hsa_queue_t,
+        _value: u64,
+    ) -> u64 {
+        0
+    }
+
+    unsafe extern "C" fn fake_signal_store_release(
+        _signal: bindings::hsa_signal_t,
+        _value: bindings::hsa_signal_value_t,
+    ) {
+        unreachable!("unexpected fake_signal_store_release")
+    }
+
+    macro_rules! unused_fn {
+        ($name:ident, $ret:ty $(, $arg:ident : $ty:ty)*) => {
+            unsafe extern "C" fn $name($($arg: $ty),*) -> $ret {
+                unreachable!(concat!("unexpected fake HSA call: ", stringify!($name)))
+            }
+        };
+    }
+
+    unused_fn!(unused_init, bindings::hsa_status_t);
+    unused_fn!(
+        unused_iterate_agents,
+        bindings::hsa_status_t,
+        _cb: Option<unsafe extern "C" fn(bindings::hsa_agent_t, *mut c_void) -> bindings::hsa_status_t>,
+        _data: *mut c_void
+    );
+    unused_fn!(
+        unused_agent_get_info,
+        bindings::hsa_status_t,
+        _a: bindings::hsa_agent_t,
+        _attr: u32,
+        _val: *mut c_void
+    );
+    unused_fn!(
+        unused_agent_iterate_regions,
+        bindings::hsa_status_t,
+        _a: bindings::hsa_agent_t,
+        _cb: Option<bindings::HsaRegionIterateCb>,
+        _data: *mut c_void
+    );
+    unused_fn!(
+        unused_region_get_info,
+        bindings::hsa_status_t,
+        _r: bindings::hsa_region_t,
+        _attr: u32,
+        _val: *mut c_void
+    );
+    unused_fn!(
+        unused_isa_get_info_alt,
+        bindings::hsa_status_t,
+        _isa: bindings::hsa_isa_t,
+        _attr: u32,
+        _val: *mut c_void
+    );
+    unused_fn!(
+        unused_system_get_info,
+        bindings::hsa_status_t,
+        _attr: u32,
+        _val: *mut c_void
+    );
+    unused_fn!(
+        unused_profiling_set,
+        bindings::hsa_status_t,
+        _q: *mut bindings::hsa_queue_t,
+        _en: std::ffi::c_int
+    );
+    unused_fn!(
+        unused_profiling_get,
+        bindings::hsa_status_t,
+        _a: bindings::hsa_agent_t,
+        _s: bindings::hsa_signal_t,
+        _t: *mut bindings::hsa_amd_profiling_dispatch_time_t
+    );
+    unused_fn!(
+        unused_queue_create,
+        bindings::hsa_status_t,
+        _a: bindings::hsa_agent_t,
+        _sz: u32,
+        _ty: bindings::hsa_queue_type32_t,
+        _cb: Option<unsafe extern "C" fn(bindings::hsa_status_t, *mut bindings::hsa_queue_t, *mut c_void)>,
+        _data: *mut c_void,
+        _priv_sz: u32,
+        _grp_sz: u32,
+        _out: *mut *mut bindings::hsa_queue_t
+    );
+    unused_fn!(
+        unused_iterate_pools,
+        bindings::hsa_status_t,
+        _a: bindings::hsa_agent_t,
+        _cb: Option<unsafe extern "C" fn(bindings::hsa_amd_memory_pool_t, *mut c_void) -> bindings::hsa_status_t>,
+        _data: *mut c_void
+    );
+    unused_fn!(
+        unused_pool_get_info,
+        bindings::hsa_status_t,
+        _p: bindings::hsa_amd_memory_pool_t,
+        _attr: u32,
+        _val: *mut c_void
+    );
+    unused_fn!(
+        unused_reg_sys_event,
+        bindings::hsa_status_t,
+        _cb: bindings::HsaAmdSystemEventCb,
+        _data: *mut c_void
+    );
+    unused_fn!(
+        unused_reader_create,
+        bindings::hsa_status_t,
+        _p: *const c_void,
+        _sz: usize,
+        _out: *mut bindings::hsa_code_object_reader_t
+    );
+    unused_fn!(
+        unused_reader_destroy,
+        bindings::hsa_status_t,
+        _r: bindings::hsa_code_object_reader_t
+    );
+    unused_fn!(
+        unused_exec_create,
+        bindings::hsa_status_t,
+        _prof: bindings::hsa_profile_t,
+        _rm: bindings::hsa_default_float_rounding_mode_t,
+        _opt: *const std::ffi::c_char,
+        _out: *mut bindings::hsa_executable_t
+    );
+    unused_fn!(
+        unused_exec_load,
+        bindings::hsa_status_t,
+        _e: bindings::hsa_executable_t,
+        _a: bindings::hsa_agent_t,
+        _r: bindings::hsa_code_object_reader_t,
+        _opt: *const std::ffi::c_char,
+        _out: *mut bindings::hsa_loaded_code_object_t
+    );
+    unused_fn!(
+        unused_exec_freeze,
+        bindings::hsa_status_t,
+        _e: bindings::hsa_executable_t,
+        _opt: *const std::ffi::c_char
+    );
+    unused_fn!(
+        unused_exec_destroy,
+        bindings::hsa_status_t,
+        _e: bindings::hsa_executable_t
+    );
+    unused_fn!(
+        unused_exec_get_sym,
+        bindings::hsa_status_t,
+        _e: bindings::hsa_executable_t,
+        _name: *const std::ffi::c_char,
+        _a: *const bindings::hsa_agent_t,
+        _out: *mut bindings::hsa_executable_symbol_t
+    );
+    unused_fn!(
+        unused_sym_get_info,
+        bindings::hsa_status_t,
+        _s: bindings::hsa_executable_symbol_t,
+        _attr: u32,
+        _val: *mut c_void
+    );
+    unused_fn!(
+        unused_exec_iter_syms,
+        bindings::hsa_status_t,
+        _e: bindings::hsa_executable_t,
+        _cb: bindings::hsa_executable_iterate_symbols_cb_t,
+        _data: *mut c_void
+    );
+
+    fn fake_funcs() -> Funcs {
+        Funcs {
+            hsa_init: unused_init,
+            hsa_shut_down: fake_shut_down,
+            hsa_iterate_agents: unused_iterate_agents,
+            hsa_agent_get_info: unused_agent_get_info,
+            hsa_agent_iterate_regions: unused_agent_iterate_regions,
+            hsa_region_get_info: unused_region_get_info,
+            hsa_isa_get_info_alt: unused_isa_get_info_alt,
+            hsa_system_get_info: unused_system_get_info,
+            hsa_amd_profiling_set_profiler_enabled: unused_profiling_set,
+            hsa_amd_profiling_get_dispatch_time: unused_profiling_get,
+            hsa_signal_create: fake_signal_create,
+            hsa_signal_destroy: fake_signal_destroy,
+            hsa_signal_store_release: fake_signal_store_release,
+            hsa_signal_load_relaxed: fake_signal_load_relaxed,
+            hsa_signal_wait_scacquire: fake_signal_wait_scacquire,
+            hsa_queue_create: unused_queue_create,
+            hsa_queue_destroy: fake_queue_destroy,
+            hsa_queue_load_read_index_scacquire: fake_queue_load_read_index,
+            hsa_queue_load_read_index_relaxed: fake_queue_load_read_index,
+            hsa_queue_add_write_index_relaxed: fake_queue_add_write_index,
+            hsa_queue_add_write_index_acq_rel: fake_queue_add_write_index,
+            hsa_amd_agent_iterate_memory_pools: unused_iterate_pools,
+            hsa_amd_memory_pool_get_info: unused_pool_get_info,
+            hsa_amd_memory_pool_allocate: fake_pool_allocate,
+            hsa_amd_memory_pool_free: fake_pool_free,
+            hsa_amd_memory_async_copy: fake_async_copy,
+            hsa_amd_memory_lock: fake_memory_lock,
+            hsa_amd_memory_unlock: fake_memory_unlock,
+            hsa_amd_register_system_event_handler: unused_reg_sys_event,
+            hsa_code_object_reader_create_from_memory: unused_reader_create,
+            hsa_code_object_reader_destroy: unused_reader_destroy,
+            hsa_executable_create_alt: unused_exec_create,
+            hsa_executable_load_agent_code_object: unused_exec_load,
+            hsa_executable_freeze: unused_exec_freeze,
+            hsa_executable_destroy: unused_exec_destroy,
+            hsa_executable_get_symbol_by_name: unused_exec_get_sym,
+            hsa_executable_symbol_get_info: unused_sym_get_info,
+            hsa_executable_iterate_symbols: unused_exec_iter_syms,
+        }
+    }
+}
+
+/// POOT-1673 Acceptance 1 (model-free): for allocations the host cannot address (both `Pool::Coarse`
+/// and `Pool::Fine` under `UploadStrategy::Dma`, e.g. a discrete GPU's kernarg pool), a zero-fill
+/// copy that completes late (after several signal polls) MUST be proven complete before `allocate`
+/// returns, leaving zero pending copies and all-zero memory before any subsequent write or first
+/// use, including multi-chunk allocations larger than `ZERO_CHUNK_BYTES * 4`.
+/// Mutation: return from `zero_fill_dma` without awaiting `in_flight` signals; the pool allocation
+/// still holds dirty `0xA5` bytes and pending copies remain in flight (red).
+#[test]
+fn non_host_addressable_allocation_waits_for_late_zero_copy_before_first_use() {
+    let session = fake_hsa::FakeSession::start(fake_hsa::CopyPlan::Deferred { polls: 5 }, []);
+    let ctx = session.context(MemoryDomain::Local);
+    assert_eq!(ctx.upload_strategy(), UploadStrategy::Dma);
+
+    // 1. Coarse pool allocation: dirty 0xA5 memory must be fully zeroed and have 0 pending copies
+    //    the instant `allocate` returns.
+    let activation = ctx
+        .allocate(BufferRole::Activation, BufferStorage::i32(), 64)
+        .expect("coarse allocate");
+    session.with_state(|state| {
+        assert_eq!(
+            state.pending_copy_count(),
+            0,
+            "zero_fill must not return while a zero copy is still pending"
+        );
+        let bytes = state
+            .allocation_bytes(activation.alloc.ptr)
+            .expect("coarse allocation live");
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "coarse allocation must already be all zero on return (first non-zero: {:?})",
+            bytes.iter().position(|&b| b != 0)
+        );
+    });
+
+    // 2. Non-host-addressable fine pool (`Pool::Fine` under `UploadStrategy::Dma`, discrete GPU
+    //    kernarg): zeroing completes before `bind_kernarg` submits its pointer copy, so no late
+    //    zero can clobber the bound pointers.
+    let kernel = KernelHandle::for_test(0, 64, 0, 0, &[]);
+    let bound = ctx
+        .bind_kernarg(&kernel, &[KernargSlot::at_base(&activation, 64)])
+        .expect("bind_kernarg under Dma");
+    ctx.drain_uploads("test").expect("drain kernarg write");
+    session.with_state(|state| {
+        assert_eq!(state.pending_copy_count(), 0);
+        let bytes = state
+            .allocation_bytes(bound.kernarg().alloc.ptr)
+            .expect("kernarg live");
+        assert_eq!(
+            &bytes[..bound.written().len()],
+            bound.written(),
+            "bound kernarg pointers must not be clobbered by a late zero fill"
+        );
+        assert!(
+            bytes[bound.written().len()..].iter().all(|&b| b == 0),
+            "kernarg tail beyond written slots must be zero"
+        );
+    });
+
+    // 3. Multi-chunk allocation exceeding `ZERO_CHUNK_BYTES * 4` (pipelining + odd final chunk).
+    let multi_bytes = crate::upload::ZERO_CHUNK_BYTES * 5 + 12;
+    let large = ctx
+        .allocate(BufferRole::State, BufferStorage::i32(), multi_bytes / 4)
+        .expect("multi-chunk allocate");
+    session.with_state(|state| {
+        assert_eq!(state.pending_copy_count(), 0);
+        let bytes = state
+            .allocation_bytes(large.alloc.ptr)
+            .expect("large allocation live");
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "every chunk of a multi-chunk allocation must be zeroed before return"
+        );
+    });
+
+    drop((large, bound, activation, ctx));
+}
+
+/// POOT-1673 Acceptance 2 (model-free, synchronous copy error): when `hsa_amd_memory_async_copy`
+/// returns `HSA_STATUS_ERROR` (`0x1000`), `allocate` fails with that exact typed cause and does
+/// NOT free/recycle the backing allocation, does NOT destroy the uncertain signal, and does NOT
+/// unlock the pinned zero source, for both `Pool::Coarse` and `Pool::Fine` under `Dma`.
+/// Mutation: destroy `signal` in `dma_copy_begin` and do not abandon/poison on non-success copy
+/// status; `hsa_amd_memory_pool_free` is called immediately (memory recycled) and the row goes red.
+#[test]
+fn a_synchronous_zero_copy_error_fails_allocation_with_cause_and_quarantines_memory() {
+    for role in [BufferRole::Activation, BufferRole::Meta] {
+        let session =
+            fake_hsa::FakeSession::start(fake_hsa::CopyPlan::SyncError { status: 0x1000 }, []);
+        let ctx = session.context(MemoryDomain::Local);
+        let err = ctx
+            .allocate(role, BufferStorage::i32(), 64)
+            .err()
+            .expect("failing zero copy must fail the allocation");
+        assert!(
+            matches!(err, RocmError::Driver(HsaStatus { code: 0x1000 })),
+            "{role:?}: expected Driver(0x1000), got {err:?}"
+        );
+        assert!(
+            ctx.is_poisoned(),
+            "{role:?}: uncertain copy failure must poison the context"
+        );
+        assert_eq!(
+            ctx.hsa.memory.total_live_bytes(),
+            256,
+            "{role:?}: quarantined allocation must stay charged as live"
+        );
+        session.with_state(|state| {
+            assert_eq!(state.allocated_ptrs.len(), 1);
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "{role:?}: memory that a failed fill may still write must never be freed/recycled"
+            );
+            assert!(
+                state.destroyed_signals.is_empty(),
+                "{role:?}: signal of an uncertain copy must not be destroyed"
+            );
+            assert!(
+                state.unlocked_ptrs.is_empty(),
+                "{role:?}: pinned zero source of an uncertain copy must not be unlocked"
+            );
+        });
+        // A later non-host-addressable allocation is refused before allocating fresh VRAM.
+        let refused = ctx.allocate(role, BufferStorage::i32(), 64).err();
+        assert!(
+            matches!(refused, Some(RocmError::ContextPoisoned { op: "allocate" })),
+            "{role:?}: later allocation on poisoned context must be refused, got {refused:?}"
+        );
+        session.with_state(|state| {
+            assert_eq!(
+                state.allocated_ptrs.len(),
+                1,
+                "refused allocation must not call hsa_amd_memory_pool_allocate"
+            );
+        });
+        drop(ctx);
+        session.with_state(|state| {
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "{role:?}: dropping the poisoned context must not free the quarantined allocation"
+            );
+            assert!(
+                state.unlocked_ptrs.is_empty(),
+                "{role:?}: dropping the poisoned context must not unlock the abandoned zero source"
+            );
+        });
+    }
+
+    // Multi-chunk failure: chunk 0 is still in flight when chunk 1 fails synchronously with 0x1000;
+    // both signals, the shared zero source and the backing allocation must be quarantined.
+    let session = fake_hsa::FakeSession::start(
+        fake_hsa::CopyPlan::Deferred { polls: 5 },
+        [
+            fake_hsa::CopyPlan::Deferred { polls: 5 },
+            fake_hsa::CopyPlan::SyncError { status: 0x1000 },
+        ],
+    );
+    let ctx = session.context(MemoryDomain::Local);
+    let two_chunks_elems = (crate::upload::ZERO_CHUNK_BYTES + 64) / 4;
+    let err = ctx
+        .allocate(
+            BufferRole::Activation,
+            BufferStorage::i32(),
+            two_chunks_elems,
+        )
+        .err()
+        .expect("second chunk 0x1000 must fail the allocation");
+    assert!(matches!(err, RocmError::Driver(HsaStatus { code: 0x1000 })));
+    assert!(ctx.is_poisoned());
+    assert_eq!(
+        ctx.hsa.memory.total_live_bytes(),
+        (two_chunks_elems * 4) as u64
+    );
+    session.with_state(|state| {
+        assert_eq!(state.copy_calls, 2);
+        assert!(state.freed_ptrs.is_empty());
+        assert!(state.destroyed_signals.is_empty());
+        assert!(state.unlocked_ptrs.is_empty());
+    });
+    drop(ctx);
+}
+
+/// POOT-1673 Acceptance 2 (model-free, asynchronous negative-signal error): when
+/// `hsa_amd_memory_async_copy` reports an asynchronous error by setting `completion_signal` to a
+/// negative value (`hsa_ext_amd.h`), `allocate` fails with `RocmError::AsyncSignalError` and
+/// quarantines the backing allocation, signal and zero source instead of treating `< 1` as success
+/// or recycling the memory.
+/// Mutation: treat any signal value `< 1` as `Awaited::Completed` in `await_below_one`; `allocate`
+/// returns `Ok(buf)` with dirty `0xA5` bytes and this row goes red.
+#[test]
+fn an_asynchronous_negative_signal_fails_allocation_with_cause_and_quarantines_memory() {
+    let session = fake_hsa::FakeSession::start(
+        fake_hsa::CopyPlan::AsyncError {
+            polls: 3,
+            signal_value: -1,
+        },
+        [],
+    );
+    let ctx = session.context(MemoryDomain::Local);
+    let err = ctx
+        .allocate(BufferRole::State, BufferStorage::i32(), 64)
+        .err()
+        .expect("negative async signal must fail the allocation");
+    assert!(
+        matches!(
+            err,
+            RocmError::AsyncSignalError {
+                op: "zero_fill",
+                signal_value: -1
+            }
+        ),
+        "expected AsyncSignalError(-1), got {err:?}"
+    );
+    assert!(ctx.is_poisoned());
+    assert_eq!(ctx.hsa.memory.total_live_bytes(), 256);
+    session.with_state(|state| {
+        assert_eq!(state.allocated_ptrs.len(), 1);
+        assert!(
+            state.freed_ptrs.is_empty(),
+            "memory whose zero copy reported an async error must not be freed"
+        );
+        assert!(
+            state.destroyed_signals.is_empty(),
+            "errored completion signal must not be destroyed"
+        );
+        assert!(
+            state.unlocked_ptrs.is_empty(),
+            "pinned zero source must not be unlocked after an async copy error"
+        );
+    });
+    drop(ctx);
+}
+
+/// POOT-1673 async-copy audit (model-free): every other `hsa_amd_memory_async_copy` path
+/// (`ring_write` + `drain_uploads` and `dma_download` -> `dma_copy`) treats both synchronous copy
+/// errors and negative completion signals as failures, poisons the context, and prevents the
+/// destination/source buffer and staging memory from being freed while a copy may still run.
+#[test]
+fn a_failing_async_copy_fails_ring_write_and_dma_download_without_freeing_memory() {
+    // 1. `ring_write` synchronous copy error (`0x1000`):
+    {
+        let session = fake_hsa::FakeSession::start(
+            fake_hsa::CopyPlan::Deferred { polls: 1 },
+            [
+                fake_hsa::CopyPlan::Deferred { polls: 1 }, // allocate zero_fill
+                fake_hsa::CopyPlan::SyncError { status: 0x1000 }, // ring_write
+            ],
+        );
+        let ctx = session.context(MemoryDomain::Local);
+        let buf = ctx
+            .allocate(BufferRole::Weight, BufferStorage::i32(), 16)
+            .expect("allocate");
+        let err =
+            write_host_bytes(&ctx, &buf, 0, &[1u8; 64]).expect_err("failing ring_write must fail");
+        assert!(matches!(err, RocmError::Driver(HsaStatus { code: 0x1000 })));
+        assert!(ctx.is_poisoned());
+        drop(buf);
+        session.with_state(|state| {
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "dropping destination buffer after failed ring_write must not free it"
+            );
+        });
+        drop(ctx);
+    }
+
+    // 2. `ring_write` asynchronous negative signal (`-2`) observed on `drain_uploads`:
+    {
+        let session = fake_hsa::FakeSession::start(
+            fake_hsa::CopyPlan::Deferred { polls: 1 },
+            [
+                fake_hsa::CopyPlan::Deferred { polls: 1 }, // allocate zero_fill
+                fake_hsa::CopyPlan::AsyncError {
+                    polls: 2,
+                    signal_value: -2,
+                }, // ring_write
+            ],
+        );
+        let ctx = session.context(MemoryDomain::Local);
+        let buf = ctx
+            .allocate(BufferRole::Weight, BufferStorage::i32(), 16)
+            .expect("allocate");
+        write_host_bytes(&ctx, &buf, 0, &[2u8; 64]).expect("ring_write submits");
+        let err = ctx
+            .drain_uploads("test")
+            .expect_err("negative async copy signal must fail drain_uploads");
+        assert!(matches!(
+            err,
+            RocmError::AsyncSignalError {
+                op: "test",
+                signal_value: -2
+            }
+        ));
+        assert!(ctx.is_poisoned());
+        drop(buf);
+        session.with_state(|state| {
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "dropping destination buffer after negative async copy signal must not free it"
+            );
+        });
+        drop(ctx);
+    }
+
+    // 3. `dma_download` (`read_bytes`) asynchronous negative signal (`-5`):
+    {
+        let session = fake_hsa::FakeSession::start(
+            fake_hsa::CopyPlan::Deferred { polls: 1 },
+            [
+                fake_hsa::CopyPlan::Deferred { polls: 1 }, // allocate zero_fill
+                fake_hsa::CopyPlan::AsyncError {
+                    polls: 2,
+                    signal_value: -5,
+                }, // dma_download
+            ],
+        );
+        let ctx = session.context(MemoryDomain::Local);
+        let buf = ctx
+            .allocate(BufferRole::Weight, BufferStorage::i32(), 16)
+            .expect("allocate");
+        let mut out = [0xEEu8; 64];
+        let err = ctx
+            .read_bytes(&buf, &mut out)
+            .expect_err("negative signal must fail read_bytes");
+        assert!(matches!(
+            err,
+            RocmError::AsyncSignalError {
+                op: "dma_copy",
+                signal_value: -5
+            }
+        ));
+        assert!(
+            out.iter().all(|&b| b == 0xEE),
+            "caller read buffer must remain untouched on failed dma_download"
+        );
+        assert!(ctx.is_poisoned());
+        drop(buf);
+        session.with_state(|state| {
+            assert!(
+                state.freed_ptrs.is_empty(),
+                "dropping source buffer after negative dma_download signal must not free it"
+            );
+        });
+        drop(ctx);
+    }
+}
+
+/// An `hsa_amd_memory_async_copy` that always fails with `HSA_STATUS_ERROR` (`0x1000`), for the
+/// live-device quarantine test.
+unsafe extern "C" fn failing_async_copy(
+    _dst: *mut c_void,
+    _dst_agent: bindings::hsa_agent_t,
+    _src: *const c_void,
+    _src_agent: bindings::hsa_agent_t,
+    _size: usize,
+    _num_dep_signals: u32,
+    _dep_signals: *const bindings::hsa_signal_t,
+    _completion_signal: bindings::hsa_signal_t,
+) -> bindings::hsa_status_t {
+    0x1000
+}
+
+/// POOT-1673 Acceptance 2 (live ROCm): on a live `RocmContext`, a failing zero copy (`0x1000`) on a
+/// coarse-pool allocation fails `allocate` with `RocmError::Driver(HsaStatus { code: 0x1000 })`,
+/// poisons the context, and leaves the allocated bytes charged as live (never freed back to the
+/// HSA pool).
+#[test]
+fn a_coarse_allocation_failing_zero_copy_preserves_cause_and_never_recycles_memory() {
+    let Some(mut ctx) = open_context_or_skip(
+        "a_coarse_allocation_failing_zero_copy_preserves_cause_and_never_recycles_memory",
+    ) else {
+        return;
+    };
+    Arc::get_mut(&mut ctx.hsa)
+        .expect("a context that has allocated nothing is its runtime's only owner")
+        .hsa
+        .funcs
+        .hsa_amd_memory_async_copy = failing_async_copy;
+    let err = ctx
+        .allocate(BufferRole::Activation, BufferStorage::i32(), 64)
+        .err()
+        .expect("failing zero copy must fail coarse allocation");
+    assert!(
+        matches!(err, RocmError::Driver(HsaStatus { code: 0x1000 })),
+        "expected Driver(0x1000), got {err:?}"
+    );
+    assert!(ctx.is_poisoned());
+    assert_eq!(
+        ctx.hsa.memory.total_live_bytes(),
+        256,
+        "failed coarse allocation must remain quarantined (live) and not be freed back to the pool"
+    );
 }

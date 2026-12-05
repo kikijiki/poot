@@ -715,10 +715,12 @@ fn core_object(
 /// are arguments), so the symbol names the body's fingerprint and the element counts of the tile's ports:
 /// two tiles share an object exactly when they run the same body over the same shapes.
 fn core_symbol(recipe: &AieLinkRecipe, tile: usize, body: &Body) -> String {
-    let sizes: Vec<String> = recipe.tiles()[tile]
+    let placed = &recipe.tiles()[tile];
+    let sizes: Vec<String> = placed
         .ports
         .iter()
         .map(|&fifo| recipe.fifos()[fifo].elements.to_string())
+        .chain(placed.scratch.iter().map(|s| format!("s{}", s.elements)))
         .collect();
     format!(
         "{}_{:016x}_{}",

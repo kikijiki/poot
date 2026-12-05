@@ -108,11 +108,12 @@ engines = [
 ]
 
 # The large rows. The same-backend pair is poot ROCm <-> llama.cpp ROCm (HIP, benchmarks/nix/llamacpp-hip.nix); the
-# llama.cpp Vulkan cells stay as extras whose poot Vulkan twin is a not-run gap below.
+# llama.cpp Vulkan cell stays as an extra whose poot Vulkan twin is a not-run gap below.
 [[group]]
 machine = "strix-halo"
 scenario = "decode-curve-large"
-models = ["qwen3.8-27b-q4"]
+status = "pending"
+models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "poot", backend = "rocm" },
   { framework = "llamacpp", backend = "rocm" },
@@ -122,37 +123,9 @@ engines = [
 [[group]]
 machine = "strix-halo"
 scenario = "decode-curve-large"
-models = ["qwen3.8-flash-next-q2"]
-engines = [
-  { framework = "llamacpp", backend = "vulkan" },
-]
-
-[[group]]
-machine = "strix-halo"
-scenario = "decode-curve-large"
-models = ["qwen3.8-flash-next-q2"]
-engines = [
-  { framework = "poot", backend = "rocm" },
-  { framework = "llamacpp", backend = "rocm" },
-]
-
-[[group]]
-machine = "strix-halo"
-scenario = "decode-curve-large"
 status = "not-run"
-reason = "too slow (a poot wgpu 27B repeat takes ~37 min)"
-models = ["qwen3.8-27b-q4"]
-engines = [
-  { framework = "poot", backend = "wgpu" },
-  { framework = "poot", backend = "vulkan" },
-]
-
-[[group]]
-machine = "strix-halo"
-scenario = "decode-curve-large"
-status = "not-run"
-reason = "refused at plan time (measured 2026-10-27, 18-34 s): the 26.8 GiB per-layer embedding table is a packed source of 230401105952 bits, over the 4294967295 bits the SPIR-V kernels address (PackedSourceAddressing), so the prefill chunk cannot be fitted; it is not a speed limit"
-models = ["qwen3.8-flash-next-q2"]
+reason = "refused at plan time: per_layer_token_embd.weight (20.27 GiB Q8_0) is hosted off-device, then output.weight ([248320, 2048] Q8_0, 4322754592 bits) exceeds the 4294967295-bit limit the SPIR-V kernels address (PackedSourceAddressing)"
+models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "poot", backend = "wgpu" },
   { framework = "poot", backend = "vulkan" },
@@ -222,18 +195,8 @@ engines = [
 [[group]]
 machine = "nvidia-rtx-pro-6000"
 scenario = "decode-curve-large"
-models = ["qwen3.8-27b-q4"]
-engines = [
-  { framework = "poot", backend = "ptx" },
-  { framework = "llamacpp", backend = "cuda" },
-]
-
-# Measured and verified on the RTX PRO 6000 Server (4 lengths x 5 repeats): the two lengths of the large scenario are
-# among them, so the cells are satisfied by the existing data.
-[[group]]
-machine = "nvidia-rtx-pro-6000"
-scenario = "decode-curve-large"
-models = ["qwen3.8-flash-next-q2"]
+status = "pending"
+models = ["qwen4-35b-a3b-q6"]
 engines = [
   { framework = "poot", backend = "ptx" },
   { framework = "llamacpp", backend = "cuda" },

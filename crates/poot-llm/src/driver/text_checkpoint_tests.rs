@@ -214,6 +214,47 @@ mod chat_template_checkpoints {
             "the turns are out of order: {out}"
         );
     }
+
+    #[test]
+    fn real_qwen4_35b_a3b_chat_template_and_qwen4_pre_tokenizer_load_from_gguf() {
+        let Some(path) = poot_test_util::model_path(poot_test_util::checkpoint!(
+            "Qwen4-35B-A3B-GGUF/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf"
+        )) else {
+            return;
+        };
+        let shards: Vec<poot_quant::StoredBytes> = poot_load::gguf::shard_paths(&path)
+            .iter()
+            .map(|p| poot_quant::StoredBytes::map(std::fs::File::open(p).unwrap()).unwrap())
+            .collect();
+        let g = GgufIndex::parse_shards(&shards).expect("load Qwen4-35B-A3B GGUF headers");
+        assert_eq!(
+            g.get("tokenizer.ggml.pre").and_then(|v| v.as_str()),
+            Some("qwen4")
+        );
+        let vocab = crate::driver::gguf_vocab::gguf_vocab(&g).expect("gguf vocab");
+        let codec =
+            TextCodec::from_gguf(&vocab, vocab.eos_token_id.unwrap_or(0), ChatFormat::ChatML)
+                .expect("build Qwen4 GGUF tokenizer");
+        assert_eq!(
+            codec.encode("2026").unwrap().len(),
+            4,
+            "qwen4 pre-tokenizer splits ASCII digits individually"
+        );
+        let messages = serde_json::json!([
+            {"role": "user", "content": "What is the capital of France?"},
+            {"role": "assistant", "content": "Paris."},
+        ]);
+        let out = codec
+            .render_chat_value(&messages, None)
+            .expect("Qwen4-35B-A3B chat_template with {% generation %} renders via Jinja")
+            .prompt;
+        assert!(
+            out.contains("Reasoning effort is set to high.<|im_end|>")
+                && out.contains("<|im_start|>user\nWhat is the capital of France?<|im_end|>")
+                && out.contains("<|im_start|>assistant\n<think></think>Paris.<|im_end|>"),
+            "unexpected Qwen4 rendered prompt: {out}"
+        );
+    }
 }
 
 mod phi3_gguf_inspect_legacy {

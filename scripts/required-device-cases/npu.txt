@@ -22,6 +22,17 @@
 # Oversized elementwise (unary, binary, literal, broadcast including operands past tile memory), cast, row
 # reduction, fused RMSNorm, and gather at Qwen2.5-0.5B shapes cut into runs/tiles and match the F32 CPU oracle
 # under their contracts (POOT-1730).
+# AIE movement ops (zero-copy reshape alias, broadcast, slice, concat, transpose including BF16 weights up to
+# vocab size, zero-copy transposed BF16 checkpoint weight reads in DenseContraction, axis-cut BF16 embedding
+# gather with tile-local scratch, and 3-tile runtime-index DynamicUpdateSlice into F32 and BF16 KV state)
+# match the CPU oracle bit for bit (POOT-1724).
+# AIE contractions at Qwen2.5-0.5B model shapes (3D projections, oversized FFN gate/up/down via multi-invocation
+# chunking, M=1 vocabulary head [1, 1, 896] x [896, 151936] and transposed [151936, 896] via Mode N streaming,
+# 4D batched two-runtime-F32-operand attention Q@K^T and probs@V under narrow and exact policies, M-splitting
+# and non-multiple-of-4 tail rows) run in 1 hardware context and meet their numerical contracts (POOT-1725).
+# AIE greedy SampleToken (uncut, row-cut, and vocab-streamed with 5-word tile-local scratch over 151,936 logits)
+# matches the CPU oracle bit for bit including chunk-boundary ties, signed zeros and non-finite flagging;
+# stochastic rules stay refused with GpuOnly (POOT-1726).
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu
 poot-npu::aie_bf16	bf16_bindings_move_as_stored_on_the_npu
 poot-npu::aie_contraction	a_contraction_longer_than_a_run_may_be_is_refused_or_split_further
@@ -32,11 +43,26 @@ poot-npu::aie_contraction	a_matrix_unit_contraction_keeps_its_four_loop_transfer
 poot-npu::aie_contraction	a_narrowed_contraction_runs_on_the_matrix_unit_and_meets_its_contract
 poot-npu::aie_contraction	a_one_tile_contraction_chains_and_a_tiled_one_is_a_region_of_its_own
 poot-npu::aie_contraction	a_streamed_and_a_multi_tile_contraction_meet_the_same_contract
+poot-npu::aie_contraction	model_shape_batched_runtime_f32_attention_contractions_run_on_the_npu
+poot-npu::aie_contraction	model_shape_m_splitting_and_tail_rows_run_on_the_npu
+poot-npu::aie_contraction	model_shape_projections_and_ffn_run_on_the_npu
+poot-npu::aie_contraction	model_shape_vocab_head_runs_on_the_npu
 poot-npu::aie_contraction	past_the_f32_range_the_matrix_unit_need_not_match_the_oracle
 poot-npu::aie_contraction	the_matrix_unit_contract_holds_on_a_heavy_tailed_bank
 poot-npu::aie_contraction	the_matrix_unit_reads_subnormal_operands_exactly
 poot-npu::aie_fragments	a_fragment_body_past_the_cores_stack_is_refused_before_linking
 poot-npu::aie_fragments	bf16_fragment_tile_programs_equal_the_oracle_on_the_npu
+poot-npu::aie_greedy	greedy_pick_parity_bank_is_exact_on_the_npu
+poot-npu::aie_greedy	non_greedy_sample_rules_are_refused_with_gpu_only_on_the_npu
+poot-npu::aie_greedy	qwen2_vocab_greedy_pick_replays_ties_and_non_finite_across_chunks_on_the_npu
+poot-npu::aie_movement	bf16_embedding_gather_at_qwen2_vocab_runs_exact_on_the_npu
+poot-npu::aie_movement	broadcasts_at_qwen2_shapes_run_exact_on_the_npu
+poot-npu::aie_movement	concats_at_qwen2_shapes_and_multi_input_run_exact_on_the_npu
+poot-npu::aie_movement	reshapes_are_zero_copy_aliases_on_the_npu
+poot-npu::aie_movement	runtime_index_dynamic_update_slice_f32_and_bf16_kv_state_replays_exact_on_the_npu
+poot-npu::aie_movement	slices_at_qwen2_shapes_run_exact_on_the_npu
+poot-npu::aie_movement	transposed_bf16_checkpoint_weight_contraction_reads_without_copying_on_the_npu
+poot-npu::aie_movement	transposes_at_qwen2_activation_and_bf16_weight_shapes_run_exact_on_the_npu
 poot-npu::aie_operands	a_cast_of_bf16_to_f32_is_exact_on_the_npu
 poot-npu::aie_operands	a_cast_of_i32_to_f32_is_exact_on_the_npu
 poot-npu::aie_operands	broadcast_and_literal_binaries_meet_their_contracts_on_the_npu

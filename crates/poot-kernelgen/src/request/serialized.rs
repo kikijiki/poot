@@ -3,12 +3,13 @@
 use super::{
     AIE_ENTRY, AieFragmentContraction, AieOp, BinOp, Body, BodyBudget, BodyLimits, BodySize,
     BodyStage, BufferStorage, CastSpec, ContractionSpec, ENTRY, ElementKind, ErrorBound,
-    FragmentBlocks, FusedInput, FusedScalarOp, Generated, Grid, KernelGenError, KernelLaunch,
-    KernelRequest, LaneStorage, Layout, LeafTy, MatmulShapes, MovementOp, MovementSpec,
-    NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions, RowGrid, RowSpec, Ty,
-    cast_bf16_to_f32, cast_i32_to_f32, fragment_tile_program, fused_row_parallel_views,
-    fused_views, leaf_layouts, leaf_shapes, matmul_batched_accumulate_grid, matmul_batched_dt_grid,
-    movement_body, product, reduce_last_dt, row_contract, serialize_grid, unsupported, with,
+    FragmentBlocks, FragmentOperand, FusedInput, FusedScalarOp, Generated, GreedyPickSpec, Grid,
+    KernelGenError, KernelLaunch, KernelRequest, LaneStorage, Layout, LeafTy, MatmulShapes,
+    MovementOp, MovementSpec, NumericalContract, PointwiseForm, PointwiseSpec, RoundingConversions,
+    RowGrid, RowSpec, Ty, UpdateIndex, cast_bf16_to_f32, cast_i32_to_f32, fragment_tile_program,
+    fused_row_parallel_views, fused_views, greedy_pick_whole_body, leaf_layouts, leaf_shapes,
+    matmul_batched_accumulate_grid, matmul_batched_dt_grid, movement_body, product, reduce_last_dt,
+    row_contract, scalar_transposed_tile_program, serialize_grid, unsupported, with,
 };
 
 /// The AIE schedule of an ordinary request (POOT-1161, POOT-1174): the request the GPU planner builds,
@@ -30,9 +31,18 @@ pub fn serialized_schedule(
     limits: &BodyLimits,
 ) -> Result<SerializedGenerated, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
-    // The matrix unit's program is already one thread's loop nest: it has no grid to serialize.
-    if let KernelRequest::Contraction(ContractionSpec::AieFragment(spec)) = req {
-        return aie_fragment_schedule(spec, limits);
+    // The matrix unit's program, transposed scalar contraction and greedy pick are already one thread's loop nest.
+    match req {
+        KernelRequest::Contraction(ContractionSpec::AieFragment(spec)) => {
+            return aie_fragment_schedule(spec, limits);
+        }
+        KernelRequest::Contraction(ContractionSpec::AieScalarTransposed { b, shapes, carried }) => {
+            return aie_scalar_transposed_schedule(*b, shapes, *carried, limits);
+        }
+        KernelRequest::GreedyPick(spec) => {
+            return aie_greedy_pick_schedule(*spec, limits);
+        }
+        _ => {}
     }
     let scheduled = match req {
         KernelRequest::Pointwise(spec) => serialized_pointwise(spec)?,
@@ -397,26 +407,109 @@ pub(super) fn serialized_row(spec: &RowSpec) -> Result<Scheduled, KernelGenError
     }
 }
 
-/// The `[m, k, n]` of one tile's run, `[m, k] x [k, n] -> [m, n]`.
-fn tile_extents(shapes: &MatmulShapes) -> Result<[usize; 3], KernelGenError> {
+/// One whole-tensor greedy pick over `[rows, vocab]` F32 logits to `[rows, 2]` I32 pairs on an AIE core.
+fn aie_greedy_pick_schedule(
+    spec: GreedyPickSpec,
+    limits: &BodyLimits,
+) -> Result<SerializedGenerated, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
-    let (&[m, n], &[am, k], &[bk, bn]) = (
+    let body = greedy_pick_whole_body(AIE_ENTRY, spec.rows, spec.vocab).ok_or_else(|| {
+        KernelGenError::ExceedsBound {
+            generator: GENERATOR,
+            what: "vocabulary size against i32 token index".into(),
+            value: spec.vocab,
+            bound: i32::MAX as usize,
+        }
+    })?;
+    BodyBudget::new(*limits).reserve(GENERATOR, BodyStage::Finished, BodySize::of(&body))?;
+    let rows = spec.rows as u64;
+    let vocab = spec.vocab as u64;
+    Ok(SerializedGenerated {
+        body,
+        contract: NumericalContract {
+            id: "greedy-pick-f32-exact-v1",
+            bound: ErrorBound::Exact,
+            domain: (f32::MIN, f32::MAX),
+        },
+        accesses: vec![
+            read_f32(rows.saturating_mul(vocab)),
+            SerializedAccess {
+                element: ElementKind::I32,
+                writes: true,
+                accessed: rows.saturating_mul(2),
+            },
+        ]
+        .into(),
+    })
+}
+
+/// The `[m, k, n]` of one tile's run, `[m, k] x [k, n] -> [m, n]` (or `[m, k] x [n, k] -> [m, n]` when
+/// `b_transposed` is true).
+fn tile_extents_oriented(
+    shapes: &MatmulShapes,
+    b_transposed: bool,
+) -> Result<[usize; 3], KernelGenError> {
+    const GENERATOR: &str = "serialized_schedule";
+    let (&[m, n], &[am, k], &[b0, b1]) = (
         shapes.out_shape.as_slice(),
         shapes.a_shape.as_slice(),
         shapes.b_shape.as_slice(),
     ) else {
         return Err(unsupported(
             GENERATOR,
-            "an AIE contraction is [M, K] x [K, N]: batch dimensions have no tile schedule",
+            "an AIE contraction is [M, K] x [K, N] (or [N, K]): batch dimensions have no tile schedule",
         ));
     };
-    if am != m || bk != k || bn != n {
+    let b_ok = if b_transposed {
+        b0 == n && b1 == k
+    } else {
+        b0 == k && b1 == n
+    };
+    if am != m || !b_ok {
         return Err(unsupported(
             GENERATOR,
-            "the contraction's shapes are not [M, K] x [K, N] -> [M, N]",
+            "the contraction's shapes do not match the expected 2-D matrix extents",
         ));
     }
     Ok([m, k, n])
+}
+
+/// The `[m, k, n]` of one tile's run, `[m, k] x [k, n] -> [m, n]`.
+fn tile_extents(shapes: &MatmulShapes) -> Result<[usize; 3], KernelGenError> {
+    tile_extents_oriented(shapes, false)
+}
+
+/// One run's program of a scalar F32 contraction over a transposed `[N, K]` checkpoint weight.
+fn aie_scalar_transposed_schedule(
+    b: FragmentOperand,
+    shapes: &MatmulShapes,
+    carried: bool,
+    limits: &BodyLimits,
+) -> Result<SerializedGenerated, KernelGenError> {
+    const GENERATOR: &str = "serialized_schedule";
+    let [m, k, n] = tile_extents_oriented(shapes, true)?;
+    let body = scalar_transposed_tile_program(AIE_ENTRY, b, m, k, n, carried);
+    BodyBudget::new(*limits).reserve(GENERATOR, BodyStage::Finished, BodySize::of(&body))?;
+    let read = |element, accessed| SerializedAccess {
+        element,
+        writes: false,
+        accessed,
+    };
+    let (m, k, n) = (m as u64, k as u64, n as u64);
+    Ok(SerializedGenerated {
+        body,
+        contract: crate::contraction_contract(k as usize),
+        accesses: vec![
+            read(ElementKind::F32, m * k),
+            read(b.element(), n * k),
+            SerializedAccess {
+                element: ElementKind::F32,
+                writes: true,
+                accessed: m * n,
+            },
+        ]
+        .into(),
+    })
 }
 
 /// One run's program of a contraction over the AIE core's matrix unit ([`ContractionSpec::AieFragment`]):
@@ -426,14 +519,22 @@ fn aie_fragment_schedule(
     limits: &BodyLimits,
 ) -> Result<SerializedGenerated, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
-    let [m, k, n] = tile_extents(&spec.shapes)?;
+    let [m, k, n] = tile_extents_oriented(&spec.shapes, spec.b_transposed)?;
     let layout = FragmentBlocks::new(m, k, n).ok_or_else(|| {
         unsupported(
             GENERATOR,
-            "a fragment run's rows, K and columns are whole 4 x 8 x 8 fragments",
+            "a fragment run's rows must be positive and its K and columns whole 8-element fragments",
         )
     })?;
-    let body = fragment_tile_program(AIE_ENTRY, spec.a, spec.b, layout, n, spec.carried);
+    let body = fragment_tile_program(
+        AIE_ENTRY,
+        spec.a,
+        spec.b,
+        spec.b_transposed,
+        layout,
+        n,
+        spec.carried,
+    );
     BodyBudget::new(*limits).reserve(GENERATOR, BodyStage::Finished, BodySize::of(&body))?;
     let read = |element, accessed| SerializedAccess {
         element,
@@ -526,27 +627,18 @@ pub(super) fn serialized_contraction(spec: &ContractionSpec) -> Result<Scheduled
     })
 }
 
-/// A gather of F32 or I32 elements: a bit copy through an I32 index buffer.
+/// Data movement over F32, I32 or BF16 elements: copy (broadcast, slice, transpose), gather, concat, or
+/// dynamic slice update (including F32-to-BF16 narrowing update).
 pub(super) fn serialized_movement(spec: &MovementSpec) -> Result<Scheduled, KernelGenError> {
     const GENERATOR: &str = "serialized_schedule";
-    let MovementOp::Gather {
-        in_shape,
-        index_numel,
-        ..
-    } = &spec.op
-    else {
-        return Err(unsupported(
-            GENERATOR,
-            "only a gather has an AIE schedule among the data movements",
-        ));
-    };
     let element = match &spec.storage {
         LaneStorage::Elements { carrier: Ty::F32 } => ElementKind::F32,
         LaneStorage::Elements { carrier: Ty::I32 } => ElementKind::I32,
+        LaneStorage::Elements { carrier: Ty::BF16 } => ElementKind::Bf16,
         _ => {
             return Err(unsupported(
                 GENERATOR,
-                "only a gather of F32 or I32 elements has an AIE schedule",
+                "only F32, I32 or BF16 element movements have an AIE schedule",
             ));
         }
     };
@@ -556,29 +648,130 @@ pub(super) fn serialized_movement(spec: &MovementSpec) -> Result<Scheduled, Kern
             "a 2-D folded launch has no AIE schedule; the core loops the whole tensor",
         ));
     }
-    let body = movement_body(ENTRY, spec, None)?;
     let access = |element, writes, accessed| SerializedAccess {
         element,
         writes,
         accessed,
     };
+    let out_elems = product(&spec.out_shape);
+    let (contract, accesses) = match &spec.op {
+        MovementOp::Copy { source, .. } => {
+            if spec.written.is_some() {
+                return Err(unsupported(
+                    GENERATOR,
+                    "a copy has no narrowing conversion on AIE",
+                ));
+            }
+            (
+                NumericalContract {
+                    id: "movement-copy-v1",
+                    bound: ErrorBound::Exact,
+                    domain: (f32::MIN, f32::MAX),
+                },
+                vec![
+                    access(element, false, product(source)),
+                    access(element, true, out_elems),
+                ],
+            )
+        }
+        MovementOp::Gather {
+            in_shape,
+            index_numel,
+            ..
+        } => {
+            if spec.written.is_some() {
+                return Err(unsupported(
+                    GENERATOR,
+                    "a gather has no narrowing conversion on AIE",
+                ));
+            }
+            (
+                // A gather copies bits, so the result is the source element whatever its value. The index is
+                // promised in range; as on the GPU kernel, an index outside the axis is not checked.
+                NumericalContract {
+                    id: "gather-copy-v1",
+                    bound: ErrorBound::Exact,
+                    domain: (f32::MIN, f32::MAX),
+                },
+                vec![
+                    access(element, false, product(in_shape)),
+                    access(ElementKind::I32, false, *index_numel as u64),
+                    access(element, true, out_elems),
+                ],
+            )
+        }
+        MovementOp::Concat { inputs, .. } => {
+            if spec.written.is_some() {
+                return Err(unsupported(
+                    GENERATOR,
+                    "a concat has no narrowing conversion on AIE",
+                ));
+            }
+            let mut acc: Vec<SerializedAccess> = inputs
+                .iter()
+                .map(|input| access(element, false, product(&input.source)))
+                .collect();
+            acc.push(access(element, true, out_elems));
+            (
+                NumericalContract {
+                    id: "movement-copy-v1",
+                    bound: ErrorBound::Exact,
+                    domain: (f32::MIN, f32::MAX),
+                },
+                acc,
+            )
+        }
+        MovementOp::UpdateSlice {
+            update_shape,
+            index,
+            ..
+        } => {
+            let (update_elem, contract_id) = match (&spec.written, element) {
+                (None, _) => (element, "movement-copy-v1"),
+                // Every core sets round-to-nearest-even in its entry prologue (`AIE_CORE_PROLOGUE`),
+                // matching the CPU oracle's F32 -> BF16 rounding bit for bit.
+                (Some(Ty::F32), ElementKind::Bf16) => {
+                    (ElementKind::F32, "update-slice-bf16-narrow-v1")
+                }
+                _ => {
+                    return Err(unsupported(
+                        GENERATOR,
+                        "only F32-to-BF16 narrowing is supported in AIE UpdateSlice",
+                    ));
+                }
+            };
+            let mut acc = vec![
+                access(element, false, out_elems),
+                access(update_elem, false, product(update_shape)),
+            ];
+            if matches!(index, UpdateIndex::Runtime) {
+                acc.push(access(ElementKind::I32, false, 1));
+            }
+            acc.push(access(element, true, out_elems));
+            (
+                NumericalContract {
+                    id: contract_id,
+                    bound: ErrorBound::Exact,
+                    domain: (f32::MIN, f32::MAX),
+                },
+                acc,
+            )
+        }
+        MovementOp::WriteSlice { .. } | MovementOp::ScatterRows { .. } => {
+            return Err(unsupported(
+                GENERATOR,
+                "in-place WriteSlice and ScatterRows have no AIE schedule",
+            ));
+        }
+    };
+    let body = movement_body(ENTRY, spec, None)?;
     Ok(Scheduled {
         generated: Generated {
             body,
             launch: KernelLaunch::flat(spec.fold.numel),
         },
-        // A gather copies bits, so the result is the source element whatever its value. The index is
-        // promised in range; as on the GPU kernel, an index outside the axis is not checked.
-        contract: NumericalContract {
-            id: "gather-copy-v1",
-            bound: ErrorBound::Exact,
-            domain: (f32::MIN, f32::MAX),
-        },
-        accesses: vec![
-            access(element, false, product(in_shape)),
-            access(ElementKind::I32, false, *index_numel as u64),
-            access(element, true, product(&spec.out_shape)),
-        ],
+        contract,
+        accesses,
     })
 }
 

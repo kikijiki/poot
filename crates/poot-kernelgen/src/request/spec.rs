@@ -350,6 +350,9 @@ pub enum KernelRequest {
     BlockTopK(BlockTopKSpec),
     /// The stable descending rank along the last axis of F32 scores: a bitonic sort of each row in workgroup memory.
     StableRank(StableRankSpec),
+    /// Greedy token pick (`SampleRule::Greedy`) over `[rows, vocab] F32 -> [rows, 2] I32`:
+    /// `(token_id, non_finite_index)` per row (AIE serialized schedule).
+    GreedyPick(GreedyPickSpec),
 }
 
 impl KernelRequest {
@@ -442,7 +445,8 @@ impl KernelRequest {
             | Self::Packed(_)
             | Self::ExpertGroup(_)
             | Self::BlockTopK(_)
-            | Self::StableRank(_) => LaunchOwnership::OwnsLaunch,
+            | Self::StableRank(_)
+            | Self::GreedyPick(_) => LaunchOwnership::OwnsLaunch,
         }
     }
 
@@ -472,6 +476,7 @@ impl KernelRequest {
             Self::ExpertGroup(_) => "expert_group",
             Self::BlockTopK(_) => "block_top_k",
             Self::StableRank(_) => "stable_rank",
+            Self::GreedyPick(_) => "greedy_pick",
         }
     }
 }
@@ -781,6 +786,16 @@ pub enum ContractionSpec {
         /// How the launch folds past the device's x-grid cap.
         fold: Fold,
     },
+    /// One run's program of a scalar F32 contraction over a transposed `[N, K]` checkpoint weight on an AIE core
+    /// ([`crate::aie_contraction_schedule`]). Only [`crate::serialized_schedule`] builds it.
+    AieScalarTransposed {
+        /// How the `[N, K]` weight is bound (`F32` or `Bf16`).
+        b: FragmentOperand,
+        /// This run's operands (`[M, K]`, `[N, K]`) and the output tile (`[M, N]`).
+        shapes: MatmulShapes,
+        /// Whether the program adds to the partial sums the output tile holds (every run after the first).
+        carried: bool,
+    },
     /// One run's program of a contraction over an AIE core's bf16 matrix unit, to F32 sums
     /// ([`crate::aie_contraction_schedule`]). Only [`crate::serialized_schedule`] builds it: it is one thread's
     /// loop nest over operands that arrive in the unit's blocks, with no launch of a thread grid.
@@ -794,6 +809,8 @@ pub struct AieFragmentContraction {
     pub a: FragmentOperand,
     /// How the right operand's run is bound.
     pub b: FragmentOperand,
+    /// Whether the right operand is bound in transposed `[N, K]` checkpoint layout (`DenseContraction`).
+    pub b_transposed: bool,
     /// This run's operands and the whole output tile.
     pub shapes: MatmulShapes,
     /// Whether the program adds to the partial sums the output tile holds (every run after the first).
@@ -812,7 +829,10 @@ impl ContractionSpec {
             | Self::DenseTiled(_)
             | Self::Packed(_)
             | Self::Indexed(_) => true,
-            Self::AttnScoresVGemv { .. } | Self::Accumulate { .. } | Self::AieFragment(_) => false,
+            Self::AttnScoresVGemv { .. }
+            | Self::Accumulate { .. }
+            | Self::AieScalarTransposed { .. }
+            | Self::AieFragment(_) => false,
         }
     }
 
@@ -826,6 +846,7 @@ impl ContractionSpec {
             Self::Packed(_) => "packed",
             Self::Indexed(_) => "indexed",
             Self::Accumulate { .. } => "accumulate",
+            Self::AieScalarTransposed { .. } => "aie_scalar_transposed",
             Self::AieFragment(_) => "aie_fragment",
         }
     }
@@ -977,4 +998,14 @@ pub struct ExpertGroupSpec {
     pub experts: usize,
     /// Positions per tile.
     pub block: usize,
+}
+
+/// Greedy token pick (`SampleRule::Greedy`) over `[rows, vocab]` F32 logits to `[rows, 2]` I32 pairs
+/// `(token_id, non_finite_index)`. Only [`crate::serialized_schedule`] builds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GreedyPickSpec {
+    /// Flattened leading row count.
+    pub rows: usize,
+    /// Vocabulary width (last axis of `logits`).
+    pub vocab: usize,
 }

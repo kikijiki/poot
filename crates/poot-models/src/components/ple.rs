@@ -120,6 +120,10 @@ pub struct PleSpec {
     pub vocab: usize,
     /// The end-of-sequence id: the fill of the hash's out-of-segment context.
     pub eos: u32,
+    /// The token id hashed in place of caller-supplied embeddings (`qwen4exp.ple.image_token_id`
+    /// for multimodal image positions). When absent or zero, caller-embedding positions hash `eos`,
+    /// matching `llama.cpp`'s `llm_graph_input_qwen4exp_ple`.
+    pub image_token_id: Option<u32>,
     /// The layer's grouped norms: their epsilon, and whether the stored scales are offsets from one
     /// ([`NormKind::RmsPlusOne`], HF) or the scale itself ([`NormKind::Rms`], a GGUF that folded the one in).
     pub norm: NormParams,
@@ -146,6 +150,7 @@ struct NgramTables {
 pub struct PleParams {
     spec: PleSpec,
     eos: i32,
+    embed_token: i32,
     conv: ConvParams,
     tables: NgramTables,
 }
@@ -184,6 +189,17 @@ impl PleParams {
                 },
             )
         })?;
+        let embed_token = match spec.image_token_id.filter(|&id| id != 0) {
+            Some(id) => i32::try_from(id).map_err(|_| {
+                ParamError::new(
+                    "ple.image_token_id",
+                    ConfigReason::Exceeds {
+                        max: i32::MAX as usize,
+                    },
+                )
+            })?,
+            None => eos,
+        };
         // A token id enters the hash as an I32 and the n-gram ids index the table as I32.
         let vocab_ok = i32::try_from(spec.vocab).is_ok();
         if !vocab_ok {
@@ -199,6 +215,7 @@ impl PleParams {
         Ok(Self {
             spec,
             eos,
+            embed_token,
             conv,
             tables,
         })
@@ -658,12 +675,22 @@ fn row_ids(
 }
 
 /// The n-gram ids of the step's tokens, `[rows, tokens, heads]` I32; carries each row's history as
-/// the step's state `ple.l{layer}.history` and declares the token-range witness.
+/// the step's state `ple.l{layer}.history` and declares the token-range witness. Positions carrying
+/// caller-supplied embeddings (`step.embeds()`) hash `p.embed_token` (`ple.image_token_id` when
+/// nonzero, else `eos`), matching `llama.cpp`'s `llm_graph_input_qwen4exp_ple`.
 fn ngram_ids(b: &Builder, step: &Step, layer: usize, p: &PleParams) -> Result<Traced, TraceError> {
     let shape = step.shape();
     let (rows, t) = (shape.rows.get(), shape.tokens.get());
     let (ctx, heads) = (p.context(), p.heads());
-    let guard = b.guard_index_bounds(step.tokens(), p.spec.vocab)?;
+    let raw_tokens = match step.embeds() {
+        Some(embeds) => {
+            let zero = b.binary_scalar(ElementwiseBinOp::And, step.tokens(), Scalar::I32(0))?;
+            let img = b.binary_scalar(ElementwiseBinOp::Or, zero, Scalar::I32(p.embed_token))?;
+            b.select(embeds.at(), img, step.tokens())?
+        }
+        None => step.tokens(),
+    };
+    let guard = b.guard_index_bounds(raw_tokens, p.spec.vocab)?;
     step.validate(
         PleWitness::id(layer)?,
         format!("ple_tokens_in_vocab.l{layer}"),
@@ -1040,6 +1067,7 @@ mod tests {
             },
             vocab: 11,
             eos: 5,
+            image_token_id: None,
             norm: NormParams::of(NormKind::RmsPlusOne, 1e-6).unwrap(),
             ordinal: 0,
         }

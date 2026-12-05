@@ -30,9 +30,12 @@ fn movement_storage(dtype: DType) -> Option<LaneStorage> {
     }
 }
 
-/// Plan a gather for an AIE core (POOT-1174): the movement request every target plans, under the target's
-/// serialized one-core schedule. A gather copies bits through an `I32` index, so it runs on the core for any
-/// `F32` or `I32` data; every other data movement reads GPU capabilities and is refused as such.
+/// Plan a data-movement equation for an AIE core (POOT-1174, POOT-1724):
+/// - `Reshape` is a zero-copy alias (`Plan::Alias`).
+/// - `Broadcast`, `Transpose`, `Slice`, `Concat`, `Gather`, and `DynamicUpdateSlice` (static or runtime
+///   `I32` index, including F32-to-BF16 narrowing update) plan through the shared `MovementSpec` request
+///   under the target's serialized one-core schedule (and run/tile cutting when oversized or > 2 inputs).
+/// - Collectives are stage cuts; `ScatterUpdate` remains GPU-only.
 pub(super) fn plan_serialized(
     g: GraphTables<'_>,
     eqn: &Eqn,
@@ -42,30 +45,133 @@ pub(super) fn plan_serialized(
     limits: BodyLimits,
 ) -> Result<Planned, PlanError> {
     let site = Site::new(g, eqn, lowering.id(), limits);
-    let axis = match &eqn.op {
-        OpKind::Gather { axis } => axis,
-        // A collective is a cut between stage programs on every target; any other movement's lowering
-        // reads GPU capabilities.
-        OpKind::AllReduce { .. } | OpKind::AllGather { .. } => {
-            return Err(site.refuse(Capability::CollectiveInStage));
-        }
-        _ => return Err(site.refuse(Capability::GpuOnly)),
-    };
-    let ids = value_ids(eqn);
-    if g.aval(ids[1]).dtype != DType::I32 {
-        return Err(site.refuse(Capability::IndexOperand));
+    if matches!(eqn.op, OpKind::AllReduce { .. } | OpKind::AllGather { .. }) {
+        return Err(site.refuse(Capability::CollectiveInStage));
     }
-    let data = g.aval(ids[0]).shape.clone();
-    let spec = MovementSpec::new(
-        movement_storage(odt).ok_or_else(|| site.refuse(Capability::DtypeLowering))?,
-        out_shape.to_vec(),
-        MovementOp::Gather {
-            index_numel: numel(&g.aval(ids[1]).shape),
-            in_shape: data,
-            axis: *axis,
-        },
-    );
-    Planned::lowered(site, KernelRequest::Movement(spec), lowering)
+    if matches!(eqn.op, OpKind::ScatterUpdate) {
+        return Err(site.refuse(Capability::GpuOnly));
+    }
+    if !matches!(odt, DType::F32 | DType::I32 | DType::BF16) {
+        return Err(site.refuse(Capability::DtypeLowering));
+    }
+    let storage = movement_storage(odt).ok_or_else(|| site.refuse(Capability::DtypeLowering))?;
+    let ids = value_ids(eqn);
+    let shape = |vid: ValueId| g.aval(vid).shape.clone();
+
+    let copy = || {
+        let in_shape = shape(ids[0]);
+        let in_layout = Layout::contiguous(&in_shape);
+        let from = compose_movement(&eqn.op, &in_shape, &in_layout, out_shape)
+            .ok_or_else(|| site.refuse(Capability::OperandLayout { value: ids[0] }))?;
+        let spec = MovementSpec::new(
+            storage.clone(),
+            out_shape.to_vec(),
+            MovementOp::Copy {
+                source: in_shape,
+                from,
+            },
+        );
+        Planned::lowered(site, KernelRequest::Movement(spec), lowering)
+    };
+
+    match &eqn.op {
+        OpKind::Reshape { .. } => Ok(Planned::alias(ids[0])),
+        OpKind::Broadcast { .. } | OpKind::Transpose { .. } | OpKind::Slice { .. } => copy(),
+        OpKind::Concat { axis } => {
+            if ids.len() == 1 {
+                return Ok(Planned::alias(ids[0]));
+            }
+            let inputs = ids
+                .iter()
+                .map(|&id| {
+                    let s = shape(id);
+                    MovementRead {
+                        from: Layout::contiguous(&s),
+                        source: s.clone(),
+                        shape: s,
+                    }
+                })
+                .collect();
+            let spec = MovementSpec::new(
+                storage,
+                out_shape.to_vec(),
+                MovementOp::Concat {
+                    axis: *axis,
+                    inputs,
+                },
+            );
+            Planned::lowered(site, KernelRequest::Movement(spec), lowering)
+        }
+        OpKind::Gather { axis } => {
+            if g.aval(ids[1]).dtype != DType::I32 {
+                return Err(site.refuse(Capability::IndexOperand));
+            }
+            let spec = MovementSpec::new(
+                storage,
+                out_shape.to_vec(),
+                MovementOp::Gather {
+                    index_numel: numel(&g.aval(ids[1]).shape),
+                    in_shape: shape(ids[0]),
+                    axis: *axis,
+                },
+            );
+            Planned::lowered(site, KernelRequest::Movement(spec), lowering)
+        }
+        OpKind::DynamicUpdateSlice { axis } => {
+            let operand_shape = shape(ids[0]);
+            let update_shape = shape(ids[1]);
+            let update_dtype = g.aval(ids[1]).dtype;
+            let written = if update_dtype == odt {
+                None
+            } else if odt == DType::BF16 && update_dtype == DType::F32 {
+                Some(poot_kernel_ir::Ty::F32)
+            } else {
+                return Err(site.refuse(Capability::DtypeLowering));
+            };
+            let index = match &eqn.inputs[2] {
+                Atom::Lit(Scalar::I32(index)) => {
+                    let Ok(index) = usize::try_from(*index) else {
+                        return Err(site.refuse(Capability::IndexOperand));
+                    };
+                    UpdateIndex::Static(index)
+                }
+                Atom::Value(idx_id) => {
+                    if g.aval(*idx_id).dtype != DType::I32 {
+                        return Err(site.refuse(Capability::IndexOperand));
+                    }
+                    UpdateIndex::Runtime
+                }
+                _ => return Err(site.refuse(Capability::IndexOperand)),
+            };
+            if let UpdateIndex::Static(start) = index {
+                let axis_len = operand_shape[*axis];
+                let extent = update_shape[*axis];
+                if start.checked_add(extent).is_none_or(|end| end > axis_len) {
+                    let mut expected = operand_shape.clone();
+                    expected[*axis] = start.saturating_add(extent).max(axis_len);
+                    return Err(site.refuse(Capability::OperandShape {
+                        value: ids[0],
+                        shape: operand_shape,
+                        expected,
+                    }));
+                }
+            }
+            let mut spec = MovementSpec::new(
+                storage,
+                out_shape.to_vec(),
+                MovementOp::UpdateSlice {
+                    update_shape,
+                    axis: *axis,
+                    index,
+                },
+            );
+            if let Some(ty) = written {
+                spec = spec.writing(ty);
+            }
+            Planned::lowered(site, KernelRequest::Movement(spec), lowering)
+        }
+        _ => Err(site.refuse(Capability::GpuOnly)),
+    }
 }
 
 /// Whether this family lowers `op` over these storage dtypes. Movement is dtype-agnostic bytes, so a packed

@@ -57,10 +57,24 @@ pub enum RocmError {
     /// by this error.
     #[error("GPU queue wait timed out after {0}s ({1}) - dispatch hung or stalled")]
     QueueWaitTimeout(u64, &'static str),
-    /// An earlier bounded wait timed out, so its packet may still be in flight and its resources were
-    /// leaked instead of freed. The context refuses every later submission before touching the queue.
-    /// A context whose device reported a fault refuses with [`RocmError::DeviceLost`] instead.
-    #[error("{op} refused: an earlier GPU wait timed out, so this ROCm context is poisoned")]
+    /// An asynchronous HSA operation (such as `hsa_amd_memory_async_copy`) set its completion signal
+    /// to a negative value, reporting an asynchronous error (`hsa_ext_amd.h`). Whether hardware
+    /// writes are still pending is uncertain, so the signal, staging memory and allocations are
+    /// quarantined and the context is poisoned.
+    #[error("{op} failed asynchronously: completion signal turned negative ({signal_value})")]
+    AsyncSignalError {
+        /// The runtime entry point that observed the negative signal.
+        op: &'static str,
+        /// The negative `hsa_signal_value_t` read from the completion signal.
+        signal_value: i64,
+    },
+    /// An earlier bounded wait timed out or an asynchronous transfer failed with uncertain
+    /// completion, so its work may still be in flight and its resources were leaked instead of freed.
+    /// The context refuses every later submission before touching the queue or DMA engine. A context
+    /// whose device reported a fault refuses with [`RocmError::DeviceLost`] instead.
+    #[error(
+        "{op} refused: an earlier GPU wait timed out or async transfer failed, so this ROCm context is poisoned"
+    )]
     ContextPoisoned {
         /// The runtime entry point that refused.
         op: &'static str,

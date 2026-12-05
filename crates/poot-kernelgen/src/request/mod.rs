@@ -25,11 +25,12 @@ use crate::block_top_k::{BlockTopKSpec, block_top_k_body};
 use crate::contraction::{
     DenseTiledWeight, Epilogue, FragmentBlocks, FragmentOperand, GemvActivation, Schedule,
     StagedWeight, TiledExtents, TiledRead, dense_contraction, dense_tiled_contraction,
-    fragment_tile_program, indexed_contraction,
+    fragment_tile_program, indexed_contraction, scalar_transposed_tile_program,
 };
 use crate::data_movement::{
-    LaneStorage, MovementOp, MovementSpec, arg_top_k_dt, expert_group, expert_group_lanes,
-    movement_body, rope_dt,
+    LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex, arg_top_k_dt, expert_group,
+    expert_group_lanes, gather_axis_chunk_body, movement_body, rope_dt, update_slice_mask_body,
+    update_slice_merge_body, update_slice_place_body,
 };
 use crate::elementwise::{
     ELEMENTWISE_2D_WORKGROUP_SIZE, cast_bf16_to_f32, cast_f16_to_f32, cast_f32_to_bf16,
@@ -42,6 +43,7 @@ use crate::fused::{
     fused_i32_views_grid_pack, fused_row_parallel_views, fused_views, pointwise_size, row_size,
 };
 use crate::gemv::attn_scores_v_gemv_lds;
+use crate::greedy_pick::{greedy_pick_chunk_body, greedy_pick_whole_body};
 use crate::helpers::{BodyBudget, BodyLimits, BodySize, Layout, WeightLayout};
 use crate::matmul::{
     matmul_batched_accumulate_grid, matmul_batched_dt_grid, matmul_batched_epilogue_dt_grid,

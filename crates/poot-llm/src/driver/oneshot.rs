@@ -213,8 +213,14 @@ fn plan(handle: &ModelHandle, request: &TextRequest) -> Result<Plan, OneShotErro
         .into());
     }
     let max_new = GenerateRequest::max_new_within(prompt.len(), window, request.max_new)?;
-    // An explicit window is the capacity asked for; otherwise only what the run can use.
-    let capacity = request.ctx.unwrap_or(prompt.len() + max_new);
+    // An explicit window is the capacity asked for; otherwise only what the run can use, rounded up
+    // to the model's capacity granule within `max_positions`.
+    let capacity = request.ctx.unwrap_or_else(|| {
+        let alignment = handle.capacity_granule().get();
+        (prompt.len() + max_new)
+            .next_multiple_of(alignment)
+            .min(max_positions)
+    });
     let capacity = NonZeroUsize::new(capacity).expect("the prompt is nonempty");
     Ok(Plan {
         framed,
@@ -681,6 +687,176 @@ mod plan_tests {
                 max_new: 1,
                 max
             }
+        );
+    }
+
+    /// A family whose `prefill_granule` is 1 (or 6) and whose `step` schema carries a
+    /// `StateRole::Blocked` state of ratio 4 rounds an unsized (`ctx: None`) capacity up to the
+    /// least common multiple of both, so `(prompt + max_new) % 4 != 0` traces cleanly.
+    #[test]
+    fn an_unsized_run_rounds_capacity_to_the_blocked_state_granule() {
+        use crate::driver::device_tests::fixture_text;
+        use poot_graph_ir::{StateRole, TensorType};
+        use poot_models::components::standard::Step;
+        use poot_models::io::{ModelSchema, ProgramId, ProgramSpec, StateSpec};
+        use poot_models::model::{
+            FamilyKey, Model, ModelConfig, ModelOutput, ShapeReason, StepShape, StepSpec,
+            TraceError,
+        };
+        use poot_models::registry::{ConfigSource, FamilyEntry, ModelParts, RawConfig, Registry};
+
+        const BLOCKED_FAMILY: FamilyKey = FamilyKey::new("poot_fixture_blocked_toy");
+        const VOCAB: usize = 64;
+        const RATIO: usize = 4;
+
+        #[derive(Debug)]
+        struct BlockedToy {
+            config: ModelConfig,
+            schema: ModelSchema,
+            weights: poot_weights::WeightMap,
+        }
+
+        impl Model for BlockedToy {
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn schema(&self) -> &ModelSchema {
+                &self.schema
+            }
+            fn weights(&self) -> &poot_weights::WeightMap {
+                &self.weights
+            }
+            fn trace_into(
+                &self,
+                spec: &StepSpec,
+                b: poot_graph_ir::Builder,
+            ) -> Result<poot_graph_ir::Graph, TraceError> {
+                let shape = spec.shape;
+                if !shape.capacity.get().is_multiple_of(RATIO) {
+                    return Err(TraceError::ShapeUnsupported {
+                        family: BLOCKED_FAMILY,
+                        shape,
+                        reason: ShapeReason::Granule { granule: RATIO },
+                    });
+                }
+                let step = Step::new(&b, shape)?;
+                let blocks = b.state_input(
+                    "index_blocks",
+                    TensorType::f32(vec![shape.rows.get(), 1, shape.capacity.get() / RATIO, 4]),
+                    StateRole::Blocked {
+                        axis: 2,
+                        ratio: std::num::NonZeroU32::new(RATIO as u32).unwrap(),
+                    },
+                )?;
+                step.carry(blocks, blocks);
+                let tok = b
+                    .guard_index_bounds(step.tokens(), VOCAB)
+                    .expect("rank-2 I32 tokens")
+                    .guarded;
+                let seed = b.cast(tok, poot_tensor::DType::F32)?;
+                let last = b.slice(seed, 1, shape.tokens.get() - 1, shape.tokens.get())?;
+                let logits = b.broadcast(
+                    b.reshape(last, vec![shape.rows.get(), 1, 1])?,
+                    vec![shape.rows.get(), 1, VOCAB],
+                )?;
+                Ok(step.finish(b, logits)?)
+            }
+        }
+
+        let make_handle = |prefill_granule: usize| -> ModelHandle {
+            let registry = Registry::of(&[FamilyEntry {
+                family: BLOCKED_FAMILY,
+                keys: &[(ConfigSource::HfModelType, "poot_fixture_blocked_toy")],
+                build: |raw, _| {
+                    let RawConfig::HfJson { config, .. } = raw else {
+                        panic!("HF json fixture");
+                    };
+                    let pg = config["prefill_granule"].as_u64().unwrap() as usize;
+                    let step =
+                        ProgramSpec::new(ProgramId::STEP, ModelOutput::Logits { vocab: VOCAB })
+                            .carrying(StateSpec::new(
+                                "index_blocks",
+                                StateRole::Blocked {
+                                    axis: 2,
+                                    ratio: std::num::NonZeroU32::new(RATIO as u32).unwrap(),
+                                },
+                            ));
+                    Ok(ModelParts::new(Box::new(BlockedToy {
+                        schema: ModelSchema::builder()
+                            .step(step)
+                            .build_for(BLOCKED_FAMILY)?,
+                        config: ModelConfig {
+                            family: BLOCKED_FAMILY,
+                            vocab: VOCAB,
+                            max_positions: 128,
+                            eos: std::collections::BTreeSet::new(),
+                            bos: None,
+                            prompt_bos: None,
+                            prefill_granule: NonZeroUsize::new(pg).unwrap(),
+                            kv_dtype: None,
+                            chat: poot_text::ChatFormat::ChatML,
+                            tool_codec: None,
+                        },
+                        weights: poot_weights::WeightMap::default(),
+                    })))
+                },
+            }])
+            .unwrap();
+            let json = serde_json::json!({
+                "model_type": "poot_fixture_blocked_toy",
+                "prefill_granule": prefill_granule,
+            });
+            let raw = RawConfig::HfJson {
+                config: &json,
+                generation: None,
+                preprocessor: None,
+            };
+            ModelHandle::from_checkpoint(
+                &raw,
+                poot_quant::weights::WeightStore::default(),
+                &registry,
+                |_| Ok(fixture_text()),
+            )
+            .unwrap()
+        };
+
+        // `prefill_granule == 1`, `Blocked { ratio: 4 }` -> `capacity_granule == 4`;
+        // 7 prompt tokens + 4 new tokens = 11 (`11 % 4 != 0`), rounded up to 12.
+        let blocked = make_handle(1);
+        assert_eq!(blocked.config().prefill_granule.get(), 1);
+        assert_eq!(blocked.capacity_granule().get(), 4);
+        let planned = plan(&blocked, &request(Some(4), None)).unwrap();
+        assert_eq!(
+            (
+                planned.prompt.len(),
+                planned.max_new,
+                planned.capacity.get()
+            ),
+            (7, 4, 12)
+        );
+        blocked
+            .model()
+            .trace(
+                &StepSpec::step(StepShape::new(
+                    NonZeroUsize::MIN,
+                    NonZeroUsize::MIN,
+                    planned.capacity,
+                )),
+                poot_graph_ir::TraceLimits::for_tests(),
+            )
+            .expect("rounded capacity traces");
+
+        // `lcm(6, 4) == 12` (not `max(6, 4) == 6`): 7 prompt + 6 new = 13 rounds up to 24.
+        let lcm_handle = make_handle(6);
+        assert_eq!(lcm_handle.capacity_granule().get(), 12);
+        let lcm_planned = plan(&lcm_handle, &request(Some(6), None)).unwrap();
+        assert_eq!(
+            (
+                lcm_planned.prompt.len(),
+                lcm_planned.max_new,
+                lcm_planned.capacity.get()
+            ),
+            (7, 6, 24)
         );
     }
 }

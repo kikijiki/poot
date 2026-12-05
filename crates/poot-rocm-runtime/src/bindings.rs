@@ -200,6 +200,19 @@ pub(crate) const HSA_AMD_MEMORY_POOL_GLOBAL_FLAG_EXTENDED_SCOPE_FINE_GRAINED: u3
 ///   bits 11..12 = HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE (0/1/2)
 pub(crate) type hsa_packet_header_t = u16;
 
+/// `hsa_packet_type_t::HSA_PACKET_TYPE_KERNEL_DISPATCH` (`hsa.h`).
+pub(crate) const HSA_PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
+/// Bit offset of `HSA_PACKET_HEADER_BARRIER` (`hsa.h`).
+pub(crate) const HSA_PACKET_HEADER_BARRIER: u16 = 8;
+/// Bit offset of `HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE` (`hsa.h`).
+pub(crate) const HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE: u16 = 9;
+/// Bit offset of `HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE` (`hsa.h`).
+pub(crate) const HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE: u16 = 11;
+/// `hsa_fence_scope_t::HSA_FENCE_SCOPE_AGENT` (`hsa.h`).
+pub(crate) const HSA_FENCE_SCOPE_AGENT: u16 = 1;
+/// `hsa_fence_scope_t::HSA_FENCE_SCOPE_SYSTEM` (`hsa.h`).
+pub(crate) const HSA_FENCE_SCOPE_SYSTEM: u16 = 2;
+
 /// Bit field of `setup` for a kernel dispatch packet:
 ///   bits 0..1 = number of dimensions - 1 (1-D = 0, 2-D = 1, 3-D = 2)
 pub(crate) type hsa_kernel_dispatch_packet_setup_t = u16;
@@ -579,7 +592,6 @@ unsafe extern "C" {
         dep_signals: *const hsa_signal_t,
         completion_signal: hsa_signal_t,
     ) -> hsa_status_t;
-    pub(crate) fn hsa_amd_memory_fill(ptr: *mut c_void, value: u32, count: usize) -> hsa_status_t;
     pub(crate) fn hsa_amd_memory_lock(
         host_ptr: *mut c_void,
         size: usize,

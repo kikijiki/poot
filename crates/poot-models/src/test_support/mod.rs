@@ -7,6 +7,7 @@ pub mod dense;
 pub mod families;
 pub mod family_fixtures;
 pub mod flash_next;
+pub mod qwen4_35b_a3b;
 pub mod real_dims;
 pub mod vlm;
 pub mod weight_map;

@@ -64,9 +64,9 @@ fn planned_run(
     match program.kernel_choice(eqn) {
         KernelChoice::Serialized {
             contract,
-            schedule: AieSchedule::Run(tiling),
+            schedule: AieSchedule::Run(run),
             ..
-        } => (*contract, (**tiling).clone()),
+        } => (*contract, run.tiling.clone()),
         other => panic!("{name}: expected AieSchedule::Run, got {other:?}"),
     }
 }

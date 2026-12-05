@@ -1,11 +1,14 @@
 //! The spend ledger and the halt latch (the durable half of the `SpendGuard`).
 //!
-//! `ledger` holds one row per pod a create is known to have rented, with its explicit limit (`expires_at`), and
-//! `pod_holders` records each run that held the pod and over which span; a create whose outcome is not known is an
-//! open row of `create_intents` (the `intents` module). `halts` keeps every halt ever latched: a row with no
-//! `cleared_at` is in force, every create is refused while one is, and only a human clears them.
+//! `ledger` holds one row per pod a create is known to have rented, with its explicit limit (`expires_at`),
+//! `pod_holders` records each run that held the pod and over which span, `budgets` records one row per
+//! invocation of a spending command, `plan_limits` records each plan's maximum burn rate, and
+//! `denied_candidates` records `(gpu, cloud)` pairs skipped after HTTP 403; a create whose outcome is not
+//! known is an open row of `create_intents` (the `intents` module). `halts` keeps every halt ever latched: a
+//! row with no `cleared_at` is in force, every create is refused while one is, and only a human clears one by
+//! id with a reason.
 
-use super::{Db, Result, params};
+use super::{Db, OptionalExtension, Result, params};
 
 /// What a latched halt does to the pods already running; every halt refuses new creates. Ordered from the mildest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -27,7 +30,8 @@ pub(crate) enum HaltKind {
     Now,
     /// Runpod answered 402: the account cannot pay.
     Payment,
-    /// `spendRate.current` rose above the plan's maximum burn.
+    /// A plan's own live spend rate rose above its `max_burn`, or `spendRate.current` rose above the plan's
+    /// effective burn limit (`max_burn(self) + sum_{P != self} min(db_live_rate(P), max_burn(P))`).
     Burn,
     /// A runaway breaker (creates per plan or per hour) tripped.
     Breaker,
@@ -103,9 +107,11 @@ impl std::fmt::Display for HaltKind {
 }
 
 /// A latched halt.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Halt {
     pub(crate) kind: HaltKind,
+    /// Stuck pod id for [`HaltKind::Teardown`]; `None` for every other kind.
+    pub(crate) pod_id: Option<String>,
     pub(crate) reason: String,
     /// Unix seconds the latch was set.
     pub(crate) at: i64,
@@ -118,6 +124,32 @@ pub(crate) struct HaltRecord {
     pub(crate) halt: Halt,
     /// Unix seconds a human cleared it; `None` while it is latched.
     pub(crate) cleared_at: Option<i64>,
+    /// Why a human cleared it; `None` while it is latched.
+    pub(crate) clear_reason: Option<String>,
+}
+
+/// Outcome of clearing one halt row by id (`halt --clear <id> --reason <text>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClearHaltOutcome {
+    /// Row `id` was latched and is now cleared.
+    Cleared(HaltKind),
+    /// Row `id` exists and was already cleared earlier.
+    AlreadyCleared {
+        cleared_at: i64,
+        clear_reason: String,
+    },
+    /// No row in `halts` has `id`.
+    NotFound,
+}
+
+/// One row of `budgets`: the budget and burn ceiling passed to one invocation of a spending command.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BudgetRow {
+    pub(crate) id: i64,
+    pub(crate) plan_id: String,
+    pub(crate) budget_usd: f64,
+    pub(crate) max_burn: f64,
+    pub(crate) created_at: i64,
 }
 
 /// One ledger row: a pod a create is known to have rented.
@@ -140,6 +172,13 @@ pub(crate) struct LedgerPod {
     pub(crate) expires_at: i64,
 }
 
+impl LedgerPod {
+    /// What this live pod may still bill before its own limit.
+    pub(crate) fn remaining_commitment(&self, now: i64) -> f64 {
+        self.price_per_hr * (self.expires_at - now).max(0) as f64 / 3600.0
+    }
+}
+
 /// One span a run held a rented pod for. The creator's span opens at `created_at` (`create_intents.sent_at`);
 /// each admitted claim closes the open span at the claim time and opens the claimant's. An open span
 /// (`held_until` `None`) runs until `deleted_at`, or `now` while the pod is live.
@@ -154,18 +193,57 @@ pub(crate) struct PodHold {
     pub(crate) expires_at: i64,
 }
 
+impl PodHold {
+    /// Unix second this holder span stops accruing at, evaluated at `now`.
+    pub(crate) fn end_at(&self, now: i64) -> i64 {
+        match (self.held_until, self.deleted_at) {
+            (Some(until), Some(deleted)) => until.min(deleted),
+            (Some(until), None) => until,
+            (None, Some(deleted)) => deleted,
+            (None, None) => now,
+        }
+    }
+
+    /// What this holder span has billed in `[since, now]`, at the pod's price.
+    pub(crate) fn accrued_since(&self, since: i64, now: i64) -> f64 {
+        let from = self.held_from.max(since);
+        self.price_per_hr * (self.end_at(now) - from).max(0) as f64 / 3600.0
+    }
+
+    /// What this holder span has billed over its whole span up to `now`, at the pod's price.
+    pub(crate) fn accrued(&self, now: i64) -> f64 {
+        self.accrued_since(self.held_from, now)
+    }
+
+    /// What an open holder span on a live pod may still bill before the pod's limit.
+    pub(crate) fn remaining_commitment(&self, now: i64) -> f64 {
+        self.price_per_hr * (self.expires_at - now).max(0) as f64 / 3600.0
+    }
+}
+
+/// One plan's live hourly rate in the database (live `ledger` pods whose current open `pod_holders` row is
+/// `plan_id`, plus open `create_intents` of `plan_id`) and its recorded `plan_limits.max_burn` (`0.0` when
+/// `plan_limits` has no entry for `plan_id`, so unknown holders receive zero credit).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlanBurn {
+    pub(crate) plan_id: String,
+    pub(crate) live_rate: f64,
+    pub(crate) max_burn: f64,
+}
+
 impl Db {
     /// Every halt in force, the strictest first: by what it does to running pods, then the older.
     pub(crate) fn spend_halts(&self) -> Result<Vec<Halt>> {
         let mut statement = self.conn.prepare(
-            "SELECT kind, reason, set_at FROM halts WHERE cleared_at IS NULL ORDER BY id",
+            "SELECT kind, pod_id, reason, set_at FROM halts WHERE cleared_at IS NULL ORDER BY id",
         )?;
         let mut halts = statement
             .query_map([], |row| {
                 Ok(Halt {
                     kind: HaltKind::from_stored(&row.get::<_, String>(0)?),
-                    reason: row.get(1)?,
-                    at: row.get(2)?,
+                    pod_id: row.get(1)?,
+                    reason: row.get(2)?,
+                    at: row.get(3)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -173,31 +251,52 @@ impl Db {
         Ok(halts)
     }
 
-    /// The strictest halt in force, if any: while there is one, nothing is created.
-    pub(crate) fn spend_halt(&self) -> Result<Option<Halt>> {
-        Ok(self.spend_halts()?.into_iter().next())
-    }
-
     /// Every halt ever latched, oldest first.
     pub(crate) fn halt_history(&self) -> Result<Vec<HaltRecord>> {
-        let mut statement = self
-            .conn
-            .prepare("SELECT id, kind, reason, set_at, cleared_at FROM halts ORDER BY id")?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, kind, pod_id, reason, set_at, cleared_at, clear_reason FROM halts ORDER BY id",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok(HaltRecord {
                 id: row.get(0)?,
                 halt: Halt {
                     kind: HaltKind::from_stored(&row.get::<_, String>(1)?),
-                    reason: row.get(2)?,
-                    at: row.get(3)?,
+                    pod_id: row.get(2)?,
+                    reason: row.get(3)?,
+                    at: row.get(4)?,
                 },
-                cleared_at: row.get(4)?,
+                cleared_at: row.get(5)?,
+                clear_reason: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Latch a halt of `kind`. One halt of each kind is in force until a human clears them all: a kind already in
+    /// Read one halt row by `id`, whether latched or cleared.
+    pub(crate) fn halt_by_id(&self, id: i64) -> Result<Option<HaltRecord>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, kind, pod_id, reason, set_at, cleared_at, clear_reason FROM halts WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(HaltRecord {
+                        id: row.get(0)?,
+                        halt: Halt {
+                            kind: HaltKind::from_stored(&row.get::<_, String>(1)?),
+                            pod_id: row.get(2)?,
+                            reason: row.get(3)?,
+                            at: row.get(4)?,
+                        },
+                        cleared_at: row.get(5)?,
+                        clear_reason: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Latch a halt of `kind`. One halt of each kind is in force until a human clears it: a kind already in
     /// force is neither added again nor re-dated, and no kind hides another.
     pub(crate) fn latch_halt(&self, kind: HaltKind, reason: &str, at: i64) -> Result<()> {
         self.conn.execute(
@@ -208,31 +307,111 @@ impl Db {
         Ok(())
     }
 
-    /// Latch the `teardown` halt of `pod_id`, which could not be deleted. One is in force per pod, so every stuck pod
-    /// is on record, once, with its first failure: the reason starts by naming the pod, and a reason that starts the
-    /// same way is the same pod's.
+    /// Latch the `teardown` halt of `pod_id`, which could not be deleted. One is in force per `pod_id` column, so
+    /// every stuck pod is on record, once, with its first failure.
     pub(crate) fn latch_teardown_halt(&self, pod_id: &str, detail: &str, at: i64) -> Result<()> {
-        let subject = format!("pod {pod_id} could not be deleted: ");
+        let reason = format!("pod {pod_id} could not be deleted: {detail}");
         self.conn.execute(
-            "INSERT INTO halts (kind, reason, set_at)
-             SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
-                 SELECT 1 FROM halts WHERE cleared_at IS NULL AND kind = ?1 AND instr(reason, ?4) = 1)",
-            params![
-                HaltKind::Teardown.as_str(),
-                format!("{subject}{detail}"),
-                at,
-                subject
-            ],
+            "INSERT INTO halts (kind, pod_id, reason, set_at)
+             SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (
+                 SELECT 1 FROM halts WHERE cleared_at IS NULL AND kind = ?1 AND pod_id = ?2)",
+            params![HaltKind::Teardown.as_str(), pod_id, reason, at],
         )?;
         Ok(())
     }
 
-    /// Lift every latched halt. Called only by `halt --clear`, which a human types.
-    pub(crate) fn clear_halt(&self, at: i64) -> Result<bool> {
-        Ok(self.conn.execute(
-            "UPDATE halts SET cleared_at = ?1 WHERE cleared_at IS NULL",
-            params![at],
-        )? > 0)
+    /// Lift one latched halt row `id` with `reason` at `at` (unix seconds). Other latched halts stay in force.
+    /// Called only by `halt --clear <id> --reason <text>`, which a human types.
+    pub(crate) fn clear_halt_by_id(
+        &self,
+        id: i64,
+        reason: &str,
+        at: i64,
+    ) -> Result<ClearHaltOutcome> {
+        let Some(record) = self.halt_by_id(id)? else {
+            return Ok(ClearHaltOutcome::NotFound);
+        };
+        if let Some(cleared_at) = record.cleared_at {
+            return Ok(ClearHaltOutcome::AlreadyCleared {
+                cleared_at,
+                clear_reason: record.clear_reason.unwrap_or_default(),
+            });
+        }
+        self.conn.execute(
+            "UPDATE halts SET cleared_at = ?2, clear_reason = ?3 WHERE id = ?1 AND cleared_at IS NULL",
+            params![id, at, reason],
+        )?;
+        Ok(ClearHaltOutcome::Cleared(record.halt.kind))
+    }
+
+    /// Record one invocation's budget (`budget_usd`) and burn ceiling (`max_burn`, USD per hour) for `plan_id` at
+    /// `created_at` (unix seconds).
+    pub(crate) fn insert_budget(
+        &self,
+        plan_id: &str,
+        budget_usd: f64,
+        max_burn: f64,
+        created_at: i64,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO budgets (plan_id, budget_usd, max_burn, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![plan_id, budget_usd, max_burn, created_at],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The newest `budgets` row of `plan_id`, if any.
+    pub(crate) fn latest_budget(&self, plan_id: &str) -> Result<Option<BudgetRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, plan_id, budget_usd, max_burn, created_at FROM budgets
+                 WHERE plan_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![plan_id],
+                |row| {
+                    Ok(BudgetRow {
+                        id: row.get(0)?,
+                        plan_id: row.get(1)?,
+                        budget_usd: row.get(2)?,
+                        max_burn: row.get(3)?,
+                        created_at: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Record that candidate `(gpu, cloud)` was denied with 403 until `until` (unix seconds).
+    pub(crate) fn record_candidate_denied(
+        &self,
+        gpu: &str,
+        cloud: &str,
+        until: i64,
+        reason: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO denied_candidates (gpu, cloud, until, reason) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(gpu, cloud) DO UPDATE SET until = excluded.until, reason = excluded.reason",
+            params![gpu, cloud, until, reason],
+        )?;
+        Ok(())
+    }
+
+    /// Active `(until, reason)` 403 denial for `(gpu, cloud)` at `now`, if `now < until`.
+    pub(crate) fn candidate_denial(
+        &self,
+        gpu: &str,
+        cloud: &str,
+        now: i64,
+    ) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT until, reason FROM denied_candidates WHERE gpu = ?1 AND cloud = ?2 AND until > ?3",
+                params![gpu, cloud, now],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Whether the ledger already has `pod_id` as gone.
@@ -244,13 +423,38 @@ impl Db {
         )?)
     }
 
-    /// Runpod confirmed the pod is gone, or a successful list no longer shows it: it stops accruing.
+    /// A successful pod list past the grace no longer shows `pod_id`: it stops accruing in the ledger, while
+    /// `delete_confirmed` stays `0` until a `DELETE /v2/pods/{id}` succeeds.
     pub(crate) fn spend_pod_deleted(&self, pod_id: &str, at: i64) -> Result<()> {
         self.conn.execute(
             "UPDATE ledger SET deleted_at = ?2 WHERE pod_id = ?1 AND deleted_at IS NULL",
             params![pod_id, at],
         )?;
         Ok(())
+    }
+
+    /// Runpod accepted `DELETE /v2/pods/{pod_id}` (2xx or 404): mark `delete_confirmed = 1` and end accrual if it
+    /// had not ended already.
+    pub(crate) fn spend_confirm_pod_deleted(&self, pod_id: &str, at: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ledger SET deleted_at = COALESCE(deleted_at, ?2), delete_confirmed = 1 WHERE pod_id = ?1",
+            params![pod_id, at],
+        )?;
+        Ok(())
+    }
+
+    /// Every pod id this database's ledger created for which no `DELETE /v2/pods/{id}` has yet been confirmed,
+    /// oldest first, including pods a list omission already marked gone (`deleted_at IS NOT NULL`).
+    pub(crate) fn spend_unconfirmed_pods(&self) -> Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT l.pod_id
+             FROM ledger l
+             JOIN create_intents i ON i.id = l.intent
+             WHERE l.delete_confirmed = 0
+             ORDER BY i.sent_at, i.id",
+        )?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Create calls of `plan_id` that may have rented a pod: every one Runpod did not definitely refuse. One
@@ -377,5 +581,127 @@ impl Db {
             .spend_live_pods()?
             .into_iter()
             .find(|pod| pod.pod_id == pod_id))
+    }
+
+    /// Record or update `plan_id`'s burn limit (`max_burn`, USD per hour) at `updated_at` (unix seconds).
+    pub(crate) fn upsert_plan_limit(
+        &self,
+        plan_id: &str,
+        max_burn: f64,
+        updated_at: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO plan_limits (plan_id, max_burn, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(plan_id) DO UPDATE SET max_burn = excluded.max_burn, updated_at = excluded.updated_at",
+            params![plan_id, max_burn, updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// Every plan with at least one live pod in `ledger` (`deleted_at IS NULL`, attributed to its current open
+    /// `pod_holders` holder) or open `create_intents` row, paired with its summed live rate and recorded
+    /// `plan_limits.max_burn` (`0.0` when unrecorded). Read in one `SELECT` so a concurrent `intent_created` or
+    /// `spend_claim_pod` commit is observed atomically before or after, never halfway.
+    pub(crate) fn spend_plan_burns(&self) -> Result<Vec<PlanBurn>> {
+        let mut statement = self.conn.prepare(
+            "SELECT active.plan_id,
+                    SUM(active.rate) AS live_rate,
+                    COALESCE(p.max_burn, 0.0) AS max_burn
+             FROM (
+                 SELECT COALESCE(h.run_id, i.plan_id) AS plan_id, l.price_per_hr AS rate
+                 FROM ledger l
+                 JOIN create_intents i ON i.id = l.intent
+                 LEFT JOIN pod_holders h ON h.pod_id = l.pod_id AND h.held_until IS NULL
+                 WHERE l.deleted_at IS NULL
+                 UNION ALL
+                 SELECT plan_id, rate
+                 FROM create_intents
+                 WHERE state = 'open'
+             ) active
+             LEFT JOIN plan_limits p ON p.plan_id = active.plan_id
+             GROUP BY active.plan_id
+             ORDER BY active.plan_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(PlanBurn {
+                plan_id: row.get(0)?,
+                live_rate: row.get(1)?,
+                max_burn: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// What the guard's ledger says was spent in `[since, now]` across active holder spans and open create intents
+    /// (each capped at its own limit). Shared by [`crate::runpod::SpendGuard::settle`] and the dashboard's
+    /// `/api/overview`.
+    pub(crate) fn ledger_spend_since(&self, since: i64, now: i64) -> Result<f64> {
+        Ok(self
+            .spend_holds(None, Some(since))?
+            .iter()
+            .map(|hold| hold.accrued_since(since, now))
+            .chain(
+                self.open_intents()?
+                    .iter()
+                    .filter(|intent| intent.expires_at > since)
+                    .map(|intent| intent.accrued_since(since, now)),
+            )
+            .fold(0.0, |total, cost| total + cost))
+    }
+
+    /// Current hourly burn rate (USD per hour) and count of billing pods/intents in the guard's ledger.
+    pub(crate) fn ledger_burn_and_pods(&self) -> Result<(f64, usize)> {
+        let live = self.spend_live_pods()?;
+        let open = self.open_intents()?;
+        let burn = live
+            .iter()
+            .map(|pod| pod.price_per_hr)
+            .chain(open.iter().map(|intent| intent.rate))
+            .fold(0.0, |total, rate| total + rate);
+        Ok((burn, live.len() + open.len()))
+    }
+
+    /// Total USD accrued by `plan_id` in the guard's ledger up to `now` (`None` when `plan_id` has neither holder
+    /// spans nor open intents).
+    pub(crate) fn plan_ledger_spend(&self, plan_id: &str, now: i64) -> Result<Option<f64>> {
+        let holds = self.spend_holds(Some(plan_id), None)?;
+        let open: Vec<_> = self
+            .open_intents()?
+            .into_iter()
+            .filter(|intent| intent.plan_id == plan_id)
+            .collect();
+        if holds.is_empty() && open.is_empty() {
+            return Ok(None);
+        }
+        let total = holds
+            .iter()
+            .map(|hold| hold.accrued(now))
+            .chain(
+                open.iter()
+                    .map(|intent| intent.accrued_since(intent.sent_at, now)),
+            )
+            .fold(0.0, |sum, cost| sum + cost);
+        Ok(Some(total))
+    }
+
+    /// `(uptime_secs, accrued_usd)` of `pod_id` in the guard's ledger at `now` (`None` when `pod_id` is not in
+    /// `ledger`).
+    pub(crate) fn pod_ledger_meter(&self, pod_id: &str, now: i64) -> Result<Option<(i64, f64)>> {
+        let row: Option<(f64, i64, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT l.price_per_hr, i.sent_at, l.deleted_at
+                 FROM ledger l
+                 JOIN create_intents i ON i.id = l.intent
+                 WHERE l.pod_id = ?1",
+                params![pod_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(price_per_hr, sent_at, deleted_at)| {
+            let end = deleted_at.unwrap_or(now);
+            let uptime_secs = (end - sent_at).max(0);
+            (uptime_secs, price_per_hr * uptime_secs as f64 / 3600.0)
+        }))
     }
 }

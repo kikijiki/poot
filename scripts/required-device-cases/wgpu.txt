@@ -112,13 +112,13 @@ poot-llm	driver::device_tests::qwen3next_decode_reuses_one_program_across_positi
 poot-llm	driver::device_tests::qwen3next_first_step_matches_the_oracle_wgpu
 poot-llm	driver::device_tests::qwen3next_sampled_differs_from_greedy_wgpu
 poot-llm	driver::device_tests::qwen4exp_bf16_owners_are_not_widened_per_step_wgpu
-poot-llm	driver::device_tests::qwen4exp_chunk_off_the_granule_is_a_typed_option_error_wgpu
 poot-llm	driver::device_tests::qwen4exp_finetune_first_step_matches_the_oracle_wgpu
 poot-llm	driver::device_tests::qwen4exp_first_step_matches_the_oracle_wgpu
 poot-llm	driver::device_tests::qwen4exp_out_of_vocab_token_is_refused_at_the_driver_wgpu
 poot-llm	driver::device_tests::qwen4exp_packed_first_step_matches_the_oracle_wgpu
 poot-llm	driver::device_tests::qwen4exp_ple_histories_match_the_reference_wgpu
 poot-llm	driver::device_tests::qwen4exp_sharded_ple_table_matches_the_reference_wgpu
+poot-llm	driver::device_tests::qwen4exp_unaligned_chunk_and_capacity_on_wgpu
 poot-llm	driver::device_tests::readmit_nemotron_h_wgpu
 poot-llm	driver::device_tests::readmit_qwen3next_wgpu
 poot-llm	driver::device_tests::recorded_bloom_tokens_wgpu
@@ -161,6 +161,7 @@ poot-llm	driver::step::mtp_tests::mtp_all_accepted_equals_off_wgpu
 poot-llm	driver::step::mtp_tests::mtp_greedy_equals_off_wgpu
 poot-llm	driver::step::mtp_tests::mtp_prefill_catch_up_is_not_a_decode_pass_wgpu
 poot-llm	driver::step::mtp_tests::mtp_proposals_equal_the_oracle_chain_wgpu
+poot-llm	driver::step::mtp_tests::mtp_qwen4exp_recurrent_draft_equals_off_and_oracle_wgpu
 poot-llm	driver::step::mtp_tests::mtp_serves_a_sampled_row_wgpu
 poot-llm	driver::step::mtp_tests::mtp_two_rows_equal_off_wgpu
 poot-llm::add_a_model	four_paged_rows_equal_single_row_runs_wgpu

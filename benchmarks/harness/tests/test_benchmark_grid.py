@@ -190,11 +190,11 @@ class CommittedGridTests(unittest.TestCase):
         for entry in mutated["hardware"]:
             entry["points"] = [
                 p for p in entry["points"]
-                if (p["model"], p["framework"], p["backend"]) != ("qwen3.8-flash-next-q2", "poot", "ptx")
+                if (p["model"], p["framework"], p["backend"]) != ("qwen3-4b-q4km", "poot", "ptx")
             ]
         report = grid.judge(grid.load_toml(grid.GRID), grid.load_toml(grid.MANIFEST), mutated)
         self.assertEqual(len(report.failures), 1)
-        self.assertIn("qwen3.8-flash-next-q2 / poot ptx / decode-curve-large", report.failures[0])
+        self.assertIn("qwen3-4b-q4km / poot ptx / decode-curve", report.failures[0])
 
     def test_every_committed_model_has_a_same_backend_pair(self):
         grid_value, manifest = grid.load_toml(grid.GRID), grid.load_toml(grid.MANIFEST)

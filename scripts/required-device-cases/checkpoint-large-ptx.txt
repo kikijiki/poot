@@ -8,4 +8,4 @@
 poot-llm	driver::device_tests::checkpoint::deepseek2_lite::ptx
 poot-llm	driver::device_tests::checkpoint::gptoss_20b_gguf::ptx
 poot-llm	driver::device_tests::checkpoint::mixtral_8x7b_gguf::ptx
-poot-llm	driver::device_tests::checkpoint::qwen35_27b_fp8_receipt::ptx
+poot-llm	driver::device_tests::checkpoint::qwen4_35b_a3b_gguf_receipt::ptx

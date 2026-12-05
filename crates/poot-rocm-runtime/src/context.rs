@@ -127,8 +127,10 @@ pub struct RocmContext {
     /// wave-dependent lowering (lane masks, workgroup caps) instead of a hardcoded constant. Not `pub`
     /// for the same reason as `isa_name`.
     pub(crate) wavefront: u32,
-    /// Fine-grained system pool (kernarg; on APU/HMM the pointer is host-visible, so `upload_f32`
-    /// allocates here for zero-copy).
+    /// The GPU agent's fine-grained pool (`EXTENDED_SCOPE_FINE_GRAINED` on gfx1151, not a CPU
+    /// agent's system pool; `FINE_GRAINED` on other GPUs). Holds kernargs and `Input`/`Output`/
+    /// `Meta`/`Staging` buffers; host-visible when `memory_domain == MemoryDomain::Host`, otherwise
+    /// reached through `hsa_amd_memory_async_copy`.
     pub(crate) fine_pool: hsa_amd_memory_pool_t,
     /// Coarse-grained GPU device pool (Card 547a): `Weight`/`Activation`/`State` allocate here.
     /// Discovered at construction alongside `fine_pool` but previously discarded after its one-time
@@ -171,6 +173,11 @@ pub struct RocmContext {
     /// of any submission, synchronize and DMA. Its copies' signals are also listed in the runtime owner,
     /// which is what a free waits on.
     pub(crate) upload_ring: Mutex<crate::upload::UploadRing>,
+    /// Read-only pinned zero buffer used by [`RocmContext::zero_fill`] for non-host-addressable
+    /// pools (`Pool::Coarse`, and `Pool::Fine` under `UploadStrategy::Dma`). Lazily allocated and
+    /// grown up to [`crate::upload::ZERO_CHUNK_BYTES`]; never mutated after creation, so multiple
+    /// concurrent `hsa_amd_memory_async_copy` chunks may read it simultaneously.
+    pub(crate) zero_source: Mutex<Option<std::rc::Rc<StagingBuffer>>>,
     /// How many times the host waited on an enqueued batch's completion signal
     /// ([`RocmContext::batch_waits`]).
     pub(crate) batch_waits: Arc<std::sync::atomic::AtomicU64>,
@@ -445,6 +452,8 @@ impl DevicePoison {
 #[derive(Default)]
 pub(crate) struct Held {
     pub(crate) staging: Option<StagingBuffer>,
+    /// A shared read-only pinned staging buffer (the zero source) held by an abandoned zero copy.
+    pub(crate) shared_staging: Option<std::rc::Rc<StagingBuffer>>,
     /// The block of an enqueued batch: until the batch completes, its packets run its kernels' code
     /// objects and read its kernargs and the data buffers they address.
     pub(crate) block: Option<PacketBlock>,
@@ -468,6 +477,10 @@ impl std::fmt::Debug for Held {
             .field(
                 "staging_bytes",
                 &self.staging.as_ref().map(StagingBuffer::len),
+            )
+            .field(
+                "shared_staging_bytes",
+                &self.shared_staging.as_ref().map(|s| s.len()),
             )
             .field("dispatches", &self.block.as_ref().map(PacketBlock::len))
             .field("dispatch_signals", &self.dispatch_signals.len())
@@ -503,6 +516,8 @@ impl From<PendingSubmission> for Abandoned {
 pub(crate) enum WaitFailure {
     /// The device reported this fault, so what was waited for will not happen.
     Lost(DeviceFault),
+    /// The completion signal turned negative (`hsa_ext_amd.h`'s asynchronous error indication).
+    SignaledError(i64),
     /// The wait bound elapsed first.
     TimedOut,
 }
@@ -613,6 +628,13 @@ impl Drop for TimeoutLeaks {
 }
 
 impl RocmContext {
+    /// Whether `pool` is directly addressable by the host (the fine pool under
+    /// [`UploadStrategy::HostWrite`]). Coarse-pool allocations and discrete-GPU fine-pool
+    /// allocations are not host-addressable and use DMA transfers.
+    pub(crate) fn is_host_addressable(&self, pool: Pool) -> bool {
+        pool == Pool::Fine && self.upload_strategy() == UploadStrategy::HostWrite
+    }
+
     /// The native HSA pool handle `pool` names (Card 547a scope).
     pub(crate) fn native_pool(&self, pool: Pool) -> hsa_amd_memory_pool_t {
         match pool {
@@ -696,18 +718,26 @@ impl RocmContext {
 
     /// The error of a wait that gave up on `unfinished`. All of it moves to the leak list, which poisons
     /// the context, before the error is built, so a loss is reported once, over everything abandoned.
-    /// `tag` names the wait in a timeout.
+    /// `tag` names the wait in a timeout or async signal error.
     pub(crate) fn give_up(
         &self,
         failure: WaitFailure,
         tag: &'static str,
         unfinished: impl IntoIterator<Item = Abandoned>,
     ) -> RocmError {
+        self.timeouts.poison();
         for submission in unfinished {
             self.timeouts.abandon(submission);
         }
         match failure {
             WaitFailure::Lost(fault) => self.device_lost(fault),
+            WaitFailure::SignaledError(signal_value) => match self.timeouts.fault() {
+                Some(fault) => self.device_lost(fault),
+                None => RocmError::AsyncSignalError {
+                    op: tag,
+                    signal_value,
+                },
+            },
             WaitFailure::TimedOut => RocmError::QueueWaitTimeout(self.wait_timeout.as_secs(), tag),
         }
     }

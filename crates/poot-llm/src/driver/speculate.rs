@@ -25,13 +25,16 @@
 //! committed result, and the last position's argmax is the first draft of the sequence's next
 //! round. The round's other `k - 1` drafts are one-token chain steps at `propose`, each feeding the
 //! draft before it and the state the step before left in column 0 of the carry. Drafts are point
-//! masses, so a sampled row verifies by `u < p(d)` like prompt lookup. The layer's cache is
-//! positional: a stale write past the committed prefix is masked until the next catch-up, which
-//! always begins at the query position, overwrites it. A result committed in part leaves a draft that
-//! followed a dropped token, so the sequence proposes nothing the next round. Prefix reuse is
-//! refused (a block's last position depends on the token after it), a resumed sequence reuses one
-//! position less, and a recurrent MTP program, adapters, embedding prompts and a
-//! non-single placement are refused typed.
+//! masses, so a sampled row verifies by `u < p(d)` like prompt lookup. Positional cache entries past
+//! the committed prefix are masked until the next catch-up, which always begins at the query position,
+//! overwrites them; when the `draft` program also carries `StateRole::Recurrent` state, `propose_mtp`
+//! snapshots and restores the chaining slots on `ProgramRole::Draft` around the chain steps so
+//! unverified chain tokens never stay folded. A result committed in part leaves a draft that followed
+//! a dropped token, so the sequence proposes nothing the next round (or, when the target or MTP
+//! program is recurrent, refuses a further step as `RecurrentStateAhead`). Prefix reuse is refused (a
+//! block's last position depends on the token after it), a resumed sequence reuses one position less
+//! (or restarts from zero when recurrent), prompts carrying inputs the draft does not read decode
+//! unspeculated (`NotSpeculated::Inputs`), and adapters and a non-single placement are refused typed.
 //!
 //! A target with `StateRole::Recurrent` state rolls back by copy (POOT-631, POOT-647): before the
 //! window runs, the rows that hold drafts are copied into a shadow state set ([`super::snapshot`]).
@@ -521,7 +524,7 @@ impl Driver<Serving> {
     /// honor.
     pub(super) fn check_speculation_state(&self) -> Result<(), DriverError> {
         if self.speculation.policy.caps().is_none()
-            || self.ledger.residency != StateResidency::Recurrent
+            || self.ledger.target_residency != StateResidency::Recurrent
         {
             return Ok(());
         }
@@ -598,7 +601,7 @@ impl Driver<Serving> {
                 // would fold into recurrent state, so a recurrent model's window is as wide as its
                 // drafts; its rows are grouped by width and each width is a prepared entry.
                 plan.feed.extend_from_slice(&proposal.drafts);
-                if self.ledger.residency != StateResidency::Recurrent {
+                if self.ledger.target_residency != StateResidency::Recurrent {
                     let window = self
                         .speculation
                         .policy
@@ -617,19 +620,20 @@ impl Driver<Serving> {
         self.snapshot_rows(rows, plans)
     }
 
-    /// The rollback entry of `role` over `kv`: one program per executable, whatever the row count of
-    /// the steps it serves, because a recurrent value's row axis is the pool's sequence slots (or the
-    /// one private row), not the step's rows.
+    /// The rollback entry of `role` for `program` over `kv`: one program per executable, whatever
+    /// the row count of the steps it serves, because a recurrent value's row axis is the pool's
+    /// sequence slots (or the one private row), not the step's rows.
     fn rollback_key(
         &self,
         role: ModelRole,
+        program: ProgramRole,
         kv: KvLayout,
         adapters: Option<GenerationId>,
     ) -> EntryKey {
         EntryKey {
             chain: 0,
             role,
-            program: ProgramRole::Step,
+            program,
             shape: self
                 .settings
                 .step_shape(NonZeroUsize::MIN, NonZeroUsize::MIN)
@@ -646,7 +650,7 @@ impl Driver<Serving> {
     /// reads is indexed by the step's columns, so a left-padded row would hand the layer the wrong
     /// positions: both need every row at exactly its own width.
     pub(super) fn groups_rows_by_width(&self) -> bool {
-        self.ledger.residency == StateResidency::Recurrent
+        self.ledger.target_residency == StateResidency::Recurrent
             || matches!(self.speculation.policy, DraftPolicy::Mtp { .. })
     }
 
@@ -678,7 +682,7 @@ impl Driver<Serving> {
         if !self.groups_rows_by_width() {
             return Ok(());
         }
-        let recurrent = self.ledger.residency == StateResidency::Recurrent;
+        let recurrent = self.ledger.target_residency == StateResidency::Recurrent;
         let sampled = shapes.heads.iter().any(|&head| head != EntrySuffix::GREEDY);
         let heads: &[EntrySuffix] = if sampled {
             &[EntrySuffix::GREEDY, EntrySuffix::Logits]
@@ -688,7 +692,7 @@ impl Driver<Serving> {
         for adapters in std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some)) {
             if recurrent {
                 for role in [ModelRole::Snapshot, ModelRole::Restore] {
-                    self.prepared(self.rollback_key(role, kv, adapters))?;
+                    self.prepared(self.rollback_key(role, ProgramRole::Step, kv, adapters))?;
                 }
             }
             let (capacity, kv_dtype) = (self.settings.options.capacity, self.settings.kv_dtype);
@@ -807,19 +811,25 @@ impl Driver<Serving> {
                 })?;
             }
         }
+        if self.ledger.mtp_residency == StateResidency::Recurrent {
+            for role in [ModelRole::Snapshot, ModelRole::Restore] {
+                self.prepared(self.rollback_key(role, ProgramRole::Draft, kv, None))?;
+            }
+        }
         Ok(())
     }
 
     /// Copy the recurrent state of the sequence slots `slots` between live state and the shadow set,
-    /// by `role`. Every other slot keeps its own row.
+    /// by `role` and `program`. Every other slot keeps its own row.
     fn copy_state_rows(
         &mut self,
         role: ModelRole,
+        program: ProgramRole,
         adapter: Option<GenerationId>,
         slots: &[usize],
     ) -> Result<(), DriverError> {
         let kv = self.state.kv();
-        let key = self.rollback_key(role, kv, adapter);
+        let key = self.rollback_key(role, program, kv, adapter);
         let entry = self
             .ledger
             .entries
@@ -841,9 +851,7 @@ impl Driver<Serving> {
             state_rows: copy_rows(rows, slots),
             ..StepColumns::default()
         };
-        let started = self
-            .settings
-            .time_phases
+        let started = (self.settings.time_phases && program == ProgramRole::Step)
             .then(|| self.runtime.executor.stats().timing.mark());
         self.execute(&entry, &columns, &RequestFrame::empty(), &mut NoLate)?;
         if let Some(started) = started {
@@ -866,7 +874,7 @@ impl Driver<Serving> {
         rows: &[StepRow<'_>],
         plans: &[RowPlan],
     ) -> Result<(), DriverError> {
-        if self.ledger.residency != StateResidency::Recurrent {
+        if self.ledger.target_residency != StateResidency::Recurrent {
             return Ok(());
         }
         let serving = &self.state;
@@ -883,7 +891,7 @@ impl Driver<Serving> {
             .chain(speculating)
             .map(|seq| seq.slot)
             .collect();
-        self.copy_state_rows(ModelRole::Snapshot, adapter, &slots)
+        self.copy_state_rows(ModelRole::Snapshot, ProgramRole::Step, adapter, &slots)
     }
 
     /// Settle the recurrent state of the rows a step verified: `settled` is `(seq, committed, proposed,
@@ -894,7 +902,7 @@ impl Driver<Serving> {
         &mut self,
         settled: &[(SeqId, usize, usize, usize)],
     ) -> Result<(), DriverError> {
-        if self.ledger.residency != StateResidency::Recurrent || settled.is_empty() {
+        if self.ledger.target_residency != StateResidency::Recurrent || settled.is_empty() {
             return Ok(());
         }
         let serving = &self.state;
@@ -917,7 +925,7 @@ impl Driver<Serving> {
         if replays.is_empty() {
             return Ok(());
         }
-        self.copy_state_rows(ModelRole::Restore, adapter, &slots)?;
+        self.copy_state_rows(ModelRole::Restore, ProgramRole::Step, adapter, &slots)?;
         self.stats.speculation.restored += replays.len() as u64;
         self.stats.speculation.replayed += replays
             .iter()
@@ -1222,14 +1230,31 @@ impl Driver<Serving> {
                 chains.push((row.seq, tokens.len(), spec.room, vec![next.draft]));
             }
         }
-        loop {
+        let chaining_slots: Vec<usize> = if self.ledger.mtp_residency == StateResidency::Recurrent {
+            chains
+                .iter()
+                .filter(|(_, _, room, drafts)| drafts.len() < *room)
+                .map(|(seq, _, _, _)| self.state.seqs[seq].slot)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !chaining_slots.is_empty() {
+            self.copy_state_rows(
+                ModelRole::Snapshot,
+                ProgramRole::Draft,
+                None,
+                &chaining_slots,
+            )?;
+        }
+        let chain_result: Result<(), DriverError> = loop {
             // The chain step that follows `drafts.len()` drafts feeds the last at the position after
             // the layer's last catch-up position, which is the query token's own.
             let live: Vec<usize> = (0..chains.len())
                 .filter(|&i| chains[i].3.len() < chains[i].2)
                 .collect();
             if live.is_empty() {
-                break;
+                break Ok(());
             }
             let seqs: Vec<SeqId> = live.iter().map(|&i| chains[i].0).collect();
             let steps: Vec<RowPlan> = live
@@ -1246,11 +1271,23 @@ impl Driver<Serving> {
                     }
                 })
                 .collect();
-            let picked = self.run_mtp(&seqs, &steps, 1, true)?;
+            let picked = match self.run_mtp(&seqs, &steps, 1, true) {
+                Ok(picked) => picked,
+                Err(error) => break Err(error),
+            };
             for (&i, tokens) in live.iter().zip(picked) {
                 chains[i].3.push(tokens[0]);
             }
+        };
+        if !chaining_slots.is_empty() {
+            self.copy_state_rows(
+                ModelRole::Restore,
+                ProgramRole::Draft,
+                None,
+                &chaining_slots,
+            )?;
         }
+        chain_result?;
         Ok(chains
             .into_iter()
             .map(|(seq, _, _, drafts)| (seq, drafts))

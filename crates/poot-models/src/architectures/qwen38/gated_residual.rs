@@ -63,8 +63,16 @@ impl HyperParams {
         self.streams
     }
 
-    fn stream_width(&self) -> usize {
+    pub(super) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub(super) fn stream_width(&self) -> usize {
         self.streams * self.width
+    }
+
+    pub(super) fn norm(&self) -> NormParams {
+        self.norm
     }
 
     /// The embedding widened to every stream: `[.., width]` tiled `streams` times along the last

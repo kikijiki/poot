@@ -26,13 +26,19 @@ const TEXT_PREFILL_CHUNK: usize = 256;
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
-    /// The checkpoint directory.
+    /// The checkpoint directory or GGUF file.
     model_dir: PathBuf,
     /// The image, or an animated PNG as a video.
     image: PathBuf,
     /// What to ask about it.
     #[arg(default_value = "Can you describe this image?")]
     question: String,
+    /// Sidecar GGUF multimodal projector (`mmproj`) for a GGUF checkpoint.
+    #[arg(long, value_name = "FILE")]
+    mmproj: Option<PathBuf>,
+    /// Maximum tokens to generate.
+    #[arg(long, default_value_t = 64)]
+    max_new: usize,
     #[command(flatten)]
     device: DeviceArgs,
 }
@@ -42,12 +48,18 @@ pub(crate) fn run(args: Args) -> Result<()> {
         model_dir,
         image: image_path,
         question,
+        mmproj,
+        max_new,
         device,
     } = args;
     let choice = device.backend;
 
+    let load_options = LoadOptions {
+        mmproj,
+        ..LoadOptions::default()
+    };
     let handle = Arc::new(
-        ModelHandle::load(&model_dir, &Registry::builtin()?, &LoadOptions::default())
+        ModelHandle::load(&model_dir, &Registry::builtin()?, &load_options)
             .context("load the checkpoint")?,
     );
     let mut session = FrontEndSession::open(Arc::clone(&handle), |_, positions| {
@@ -100,7 +112,7 @@ pub(crate) fn run(args: Args) -> Result<()> {
         .generate_with_inputs(
             GenerateRequest {
                 prompt: prepared.prompt,
-                max_new: 64,
+                max_new,
                 sampler: Sampler::greedy(),
                 stops: Vec::new(),
                 ignore_eos: false,

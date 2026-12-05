@@ -27,14 +27,14 @@ def stated(old, new):
 
 
 class CommittedTextTests(unittest.TestCase):
-    def test_the_committed_text_reproduces_except_the_declared_gap(self):
+    def test_the_committed_text_reproduces_with_no_declared_gap(self):
         checks, fails = hc.run(PERFORMANCE, LIMITATIONS, GAPS)
         self.assertEqual(fails, [])
-        self.assertEqual([c.claim for c in checks if not c.reproduces], ["first-token-max"])
+        self.assertEqual([c.claim for c in checks if not c.reproduces], [])
 
-    def test_the_37_cells_are_the_same_backend_pairs_only(self):
+    def test_the_27_cells_are_the_same_backend_pairs_only(self):
         cells = hc.cells(PERFORMANCE)
-        self.assertEqual(len(cells), 37)
+        self.assertEqual(len(cells), 27)
         self.assertEqual({c.pair for c in cells}, {"vulkan", "rocm", "cuda"})
 
 
@@ -47,22 +47,25 @@ class ChangedClaimTests(unittest.TestCase):
         self.assert_red(stated("from 1.04x", "from 1.05x"), "decode-low")
         self.assert_red(stated("to 3.6x slower", "to 3.7x slower"), "decode-high")
 
-    def test_a_changed_first_token_count_fails(self):
-        self.assert_red(stated("in 26 of 37", "in 25 of 37"), "first-token-behind-cells")
-        self.assert_red(stated("in 26 of 37", "in 26 of 36"), "first-token-cells")
+    def test_a_changed_first_token_count_or_max_fails(self):
+        self.assert_red(stated("in 16 of 27", "in 15 of 27"), "first-token-behind-cells")
+        self.assert_red(stated("in 16 of 27", "in 16 of 26"), "first-token-cells")
+        self.assert_red(stated("up to 2.7x slower", "up to 2.8x slower"), "first-token-max")
 
     def test_a_changed_gap_number_fails_even_though_it_was_declared(self):
-        fails = failures(stated("up to 3.5x slower", "up to 4.0x slower"))
+        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.5", "derived": "2.7"}}
+        fails = failures(stated("up to 2.7x slower", "up to 4.0x slower"), gaps=gap)
         self.assertTrue(any("review the entry" in f for f in fails), fails)
 
     def test_the_gap_fails_when_the_prose_is_fixed_to_the_data(self):
-        fails = failures(stated("up to 3.5x slower", "up to 4.5x slower"))
+        gap = {"first-token-max": {"claim": "first-token-max", "stated": "2.5", "derived": "2.7"}}
+        fails = failures(LIMITATIONS, gaps=gap)
         self.assertTrue(any("delete the entry" in f for f in fails), fails)
 
     def test_a_changed_memory_or_grid_number_fails(self):
-        self.assert_red(stated("up to 1.5x", "up to 1.6x"), "memory-max")
+        self.assert_red(stated("up to 1.3x", "up to 1.4x"), "memory-max")
         self.assert_red(stated("two machines", "three machines"), "grid-machines")
-        self.assert_red(stated("five models", "six models"), "grid-models")
+        self.assert_red(stated("three models", "four models"), "grid-models")
 
     def test_a_new_number_without_a_derivation_fails(self):
         fails = failures(LIMITATIONS + ["Decodes at 40 tok/s."])
