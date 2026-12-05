@@ -1,16 +1,20 @@
 //! `run`: one sweep from resolving the run to finalizing it.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{
-    ClaimRefused, Context, Cursor, Db, DigestResolver, Duration, ExecOwner, Healing, LocalFault,
-    Model, Outcome, OwnerLiveness, PROVISION_POLL_INTERVAL, Path, PodApi, PodClaim, PodCreate,
-    PodState, RegistryV2Resolver, Replacement, Result, Resume, Run, RunArgs, RunPod, SSH_GRACE,
-    Scratch, SpendGuard, SystemClock, SystemTime, TICK_INTERVAL, UNIX_EPOCH, Unrecoverable, Watch,
-    bail, build_poot_runner, expand_tilde, gather, hardware, heal, iso_from_secs, log,
-    log_taken_from, logs_dir, over_price_cap, parse_manifest_models, patchelf_for_pod, pin_image,
-    pod_state, postprocess, provision, ready_pod, reap, repo_root, resolve_open_intents,
-    results_dir, resume_decision, runpod_api_key, select_models, set_log_sink, settle_spend,
-    setup_pod, sh, spend_session, ssh, stop_sweep_command, sweep, sweep_pod_ttl, sweep_run_id,
-    terminate_recorded_pod, wait_for_ssh_endpoint, warn_unresolved_creates,
+    ClaimRefused, Clock, Context, Cursor, Db, DigestResolver, Duration, ExecOwner, Healing,
+    LocalFault, Model, Offer, Outcome, OwnerLiveness, PROVISION_POLL_INTERVAL, Path, PodApi,
+    PodClaim, PodCreate, PodState, RegistryV2Resolver, Replacement, Result, Resume, Run, RunArgs,
+    RunPod, SSH_GRACE, Scratch, SpendGuard, SystemClock, SystemTime, TICK_INTERVAL, Ticker,
+    UNIX_EPOCH, Unrecoverable, Watch, bail, build_poot_runner, expand_tilde, gather, hardware,
+    heal, iso_from_secs, log, log_taken_from, logs_dir, offered_pod, over_price_cap,
+    parse_manifest_models, patchelf_for_pod, pin_image, pod_state, postprocess, provision,
+    ready_pod, reap, repo_root, resolve_open_intents, results_dir, resume_decision, runpod_api_key,
+    select_models, set_log_sink, settle_spend, setup_pod, sh, spend_session, ssh,
+    stop_sweep_command, sweep, sweep_pod_ttl, sweep_run_id, terminate_recorded_pod,
+    wait_for_ssh_endpoint, warn_unresolved_creates,
 };
 
 pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
@@ -101,29 +105,17 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
     // a dedicated thread, so the DB read and network delete are safe. Best-effort; failures fall back to
     // resume / `reap --all` / manual delete. `--keep-pod` is honored. The pod id is read from a fresh Db
     // connection because it is only known after provisioning.
+    let finalized = Arc::new(AtomicBool::new(false));
     {
         let state_db = state_db.clone();
         let key = key.clone();
         let run_id = run.id.clone();
         let keep_pod = a.keep_pod;
+        let finalized = Arc::clone(&finalized);
         if let Err(e) = ctrlc::set_handler(move || {
-            log(format!(
-                "signal received: finalizing run {run_id} as cancelled"
-            ));
-            match (Db::open(&state_db), RunPod::new(key.clone())) {
-                (Ok(hdb), Ok(hrp)) => {
-                    if let Err(e) = finalize_on_signal(&hdb, &hrp, &run_id, keep_pod) {
-                        log(format!("  {e:#}"));
-                    }
-                }
-                (Ok(hdb), Err(e)) => {
-                    log(format!(
-                        "  RunPod client: {e:#}; the pod was not deleted and may still be billing"
-                    ));
-                    let _ = hdb.set_status(&run_id, "cancelled");
-                }
-                _ => log("  could not open the state database to finalize the run"),
-            }
+            run_signal_handler(&finalized, &state_db, &run_id, keep_pod, || {
+                RunPod::new(key.clone())
+            });
             std::process::exit(130);
         }) {
             log(format!(
@@ -136,6 +128,7 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
     let mut guard = RunGuard {
         state_db: state_db.clone(),
         key: key.clone(),
+        base: crate::runpod::BASE.to_string(),
         run_id: run.id.clone(),
         keep_pod: a.keep_pod,
         armed: true,
@@ -198,9 +191,14 @@ pub(crate) fn cmd_run(db: Db, state_db: String, a: RunArgs) -> Result<()> {
         }
     };
     let finished = finish_run(&db, &rp, &run.id, pid.as_deref(), keep_pod, &status);
-    drop(ticker);
-    settle_spend(&rp);
-    guard.armed = false;
+    let finished = settle_finished_run(
+        finished,
+        &finalized,
+        &mut guard,
+        &rp,
+        ticker,
+        &SystemClock::start(),
+    );
     if let Err(teardown_error) = finished {
         return Err(match result {
             Ok(_) => teardown_error,
@@ -413,11 +411,12 @@ pub(super) fn gc_orphan_partials(db: &Db) {
 
 /// Finalizes the run as `cancelled` if `cmd_run` is left any way but the normal end (a panic, an early `?`).
 pub(super) struct RunGuard {
-    state_db: String,
-    key: String,
-    run_id: String,
-    keep_pod: bool,
-    armed: bool,
+    pub(super) state_db: String,
+    pub(super) key: String,
+    pub(super) base: String,
+    pub(super) run_id: String,
+    pub(super) keep_pod: bool,
+    pub(super) armed: bool,
 }
 
 impl Drop for RunGuard {
@@ -425,9 +424,67 @@ impl Drop for RunGuard {
         if !self.armed {
             return;
         }
-        if let (Ok(db), Ok(rp)) = (Db::open(&self.state_db), RunPod::new(self.key.clone())) {
+        if let (Ok(db), Ok(rp)) = (
+            Db::open(&self.state_db),
+            RunPod::with_base(self.key.clone(), &self.base),
+        ) {
             let _ = finalize_on_signal(&db, &rp, &self.run_id, self.keep_pod);
         }
+    }
+}
+
+/// Post-run settlement for `cmd_run`: once [`finish_run`] succeeded, disarm signal teardown and [`RunGuard`]
+/// before waiting on [`settle_spend`], then stop `ticker`.
+pub(super) fn settle_finished_run(
+    finished: Result<()>,
+    finalized: &AtomicBool,
+    guard: &mut RunGuard,
+    rp: &SpendGuard<'_>,
+    ticker: Ticker,
+    clock: &dyn Clock,
+) -> Result<()> {
+    if finished.is_ok() {
+        finalized.store(true, Ordering::SeqCst);
+        guard.armed = false;
+    }
+    settle_spend(rp, clock);
+    drop(ticker);
+    guard.armed = false;
+    finished
+}
+
+/// Signal handler body for `cmd_run`: skip [`finalize_on_signal`] once [`finish_run`] has finalized the pod and
+/// run status, so a signal during [`settle_spend`] does not delete a `LocalFault` pod, release an adopted
+/// `--keep-pod` pod, or overwrite `"done"`.
+pub(super) fn run_signal_handler<P: PodApi>(
+    finalized: &AtomicBool,
+    state_db: &str,
+    run_id: &str,
+    keep_pod: bool,
+    make_rp: impl FnOnce() -> Result<P>,
+) {
+    if finalized.load(Ordering::SeqCst) {
+        log(format!(
+            "signal received while settling spend for run {run_id}; run is already finalized"
+        ));
+        return;
+    }
+    log(format!(
+        "signal received: finalizing run {run_id} as cancelled"
+    ));
+    match (Db::open(state_db), make_rp()) {
+        (Ok(hdb), Ok(hrp)) => {
+            if let Err(e) = finalize_on_signal(&hdb, &hrp, run_id, keep_pod) {
+                log(format!("  {e:#}"));
+            }
+        }
+        (Ok(hdb), Err(e)) => {
+            log(format!(
+                "  RunPod client: {e:#}; the pod was not deleted and may still be billing"
+            ));
+            let _ = hdb.set_status(run_id, "cancelled");
+        }
+        _ => log("  could not open the state database to finalize the run"),
     }
 }
 
@@ -670,10 +727,11 @@ impl<P: PodCreate + ?Sized> Takeover<'_, P> {
         self.take_left_pod(run, self.owner)
     }
 
-    /// Give `run`, recorded with the owner `recorded`, the pod `--reuse-pod` names, or without it the idle pod of
-    /// the run's image if there is one: this skips the image pull and model download (spec 030). With
-    /// `--reuse-pod` anything but taking that pod is an error; without it a pod that cannot be taken is passed over
-    /// and the run provisions, and an idle pod RunPod no longer has is recorded terminated.
+    /// Give `run`, recorded with the owner `recorded`, the pod `--reuse-pod` names, or without it the oldest idle pod
+    /// of the run's image that it can take: this skips the image pull and model download (spec 030). With
+    /// `--reuse-pod` anything but taking that pod is an error. Without it a pod that cannot be taken is passed over
+    /// for the next, and the run provisions when none is left. A pod passed over stays recorded as it was, so `reap`
+    /// goes on sparing an idle one; only one RunPod answers is gone ([`Offer::Gone`]) is recorded terminated.
     fn take_left_pod(
         &self,
         mut run: Run,
@@ -682,61 +740,66 @@ impl<P: PodCreate + ?Sized> Takeover<'_, P> {
         let (db, a) = (self.db, self.a);
         let named = a.reuse_pod.as_deref();
         let live = db.live_pods()?;
-        let pod = match named {
-            Some(id) => live.iter().find(|p| p.id == id).ok_or_else(|| {
+        let offered: Vec<_> = match named {
+            Some(id) => vec![live.iter().find(|p| p.id == id).ok_or_else(|| {
                 Unrecoverable(format!(
                     "--reuse-pod {id}: this state database has no such live pod"
                 ))
-            })?,
-            None => match crate::db::pick_idle_pod(&live, &run.image) {
-                Some(pod) => pod,
-                None => return Ok((run, None)),
-            },
+            })?],
+            None => crate::db::idle_pods(&live, &run.image).collect(),
         };
-        let passed_over = |why: String| -> Result<()> {
-            if named.is_some() {
-                return Err(Unrecoverable(format!("--reuse-pod {}: {why}", pod.id)).into());
+        for pod in offered {
+            let passed_over = |why: String| -> Result<()> {
+                if named.is_some() {
+                    return Err(Unrecoverable(format!("--reuse-pod {}: {why}", pod.id)).into());
+                }
+                log(format!("idle pod {} not adopted: {why}", pod.id));
+                Ok(())
+            };
+            if over_price_cap(pod.cost_per_hr, a.max_price_per_hour).is_some() {
+                passed_over(format!(
+                    "it bills {:.2} per hour, over --max-price-per-hour {}",
+                    pod.cost_per_hr.unwrap_or_default(),
+                    a.max_price_per_hour.unwrap_or_default()
+                ))?;
+                continue;
             }
-            log(format!("idle pod {} not adopted: {why}", pod.id));
-            Ok(())
-        };
-        if over_price_cap(pod.cost_per_hr, a.max_price_per_hour).is_some() {
-            passed_over(format!(
-                "it bills {:.2} per hour, over --max-price-per-hour {}",
-                pod.cost_per_hr.unwrap_or_default(),
-                a.max_price_per_hour.unwrap_or_default()
-            ))?;
-            return Ok((run, None));
+            let (host, port) = match offered_pod(self.rp, &pod.id) {
+                Offer::Up(host, port) => (host, port),
+                Offer::NotNow(why) => {
+                    passed_over(why)?;
+                    continue;
+                }
+                Offer::Gone => {
+                    passed_over("RunPod says it is gone".into())?;
+                    if db.mark_pod_gone(&pod.id)? {
+                        log(format!("pod {} is recorded terminated", pod.id));
+                    }
+                    continue;
+                }
+            };
+            let claim = PodClaim {
+                run_id: &run.id,
+                recorded,
+                owner: self.owner,
+                pod_id: &pod.id,
+                endpoint: Some((&host, port)),
+                warm: None,
+            };
+            match db.claim_pod(&claim, self.rp.claim_admission())? {
+                Ok(aborted) => {
+                    log_taken_from(&aborted, &pod.id, &run.id);
+                    log(format!(
+                        "adopting pod {} for run {} ({host}:{port})",
+                        pod.id, run.id
+                    ));
+                    run.pod_id = Some(pod.id.clone());
+                    return Ok((run, Some((host, port))));
+                }
+                Err(refused) => passed_over(refused.to_string())?,
+            }
         }
-        let Some((host, port)) = self.rp.get_pod(&pod.id).ok().and_then(|x| x.ssh_endpoint())
-        else {
-            passed_over("RunPod has no running pod with an SSH endpoint under that id".into())?;
-            let _ = db.set_pod_status(&pod.id, "terminated");
-            return Ok((run, None));
-        };
-        let claim = PodClaim {
-            run_id: &run.id,
-            recorded,
-            owner: self.owner,
-            pod_id: &pod.id,
-            endpoint: Some((&host, port)),
-            warm: None,
-        };
-        match db.claim_pod(&claim, self.rp.claim_admission())? {
-            Ok(aborted) => {
-                log_taken_from(&aborted, &pod.id, &run.id);
-                log(format!(
-                    "adopting pod {} for run {} ({host}:{port})",
-                    pod.id, run.id
-                ));
-                run.pod_id = Some(pod.id.clone());
-                Ok((run, Some((host, port))))
-            }
-            Err(refused) => {
-                passed_over(refused.to_string())?;
-                Ok((run, None))
-            }
-        }
+        Ok((run, None))
     }
 
     /// Delete the pod of a sweep whose pod is gone, unreachable or past its limit, then abort the run, provided it

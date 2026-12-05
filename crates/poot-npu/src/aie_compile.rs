@@ -99,7 +99,8 @@ use stack::check_core_stack;
 pub struct AieTileProgram<'a> {
     /// The body of the first step (of the only step, for a tile that runs one).
     pub body: &'a Body,
-    /// The body of every later step: `Some` exactly when the tile's [`crate::AieTile::steps`] is above one.
+    /// The body of every later step when it differs from `body` (e.g. a contraction accumulating into a held
+    /// output); `None` when every step runs `body`. Always `None` when [`crate::AieTile::steps`] is one.
     pub carried: Option<&'a Body>,
 }
 
@@ -727,7 +728,7 @@ fn core_symbol(recipe: &AieLinkRecipe, tile: usize, body: &Body) -> String {
     )
 }
 
-/// One program per tile, with a carried body exactly for a tile of several steps, each body the core its
+/// One program per tile, with no carried body on a one-step tile, each body the core its
 /// tile's ports describe.
 fn check_programs(
     programs: &[AieTileProgram<'_>],
@@ -740,7 +741,7 @@ fn check_programs(
         });
     }
     for (tile, (program, placed)) in programs.iter().zip(recipe.tiles()).enumerate() {
-        if program.carried.is_some() != (placed.steps > 1) {
+        if program.carried.is_some() && placed.steps == 1 {
             return Err(AieAbiMismatch::CarriedBody {
                 tile,
                 steps: placed.steps,

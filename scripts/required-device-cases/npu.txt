@@ -19,6 +19,9 @@
 # need not match the oracle, and the contract's judge says so (POOT-1665).
 # Binary ops over broadcast and literal operands meet their contracts, and the casts of BF16 and I32 to F32 are
 # exact (POOT-1723).
+# Oversized elementwise (unary, binary, literal, broadcast including operands past tile memory), cast, row
+# reduction, fused RMSNorm, and gather at Qwen2.5-0.5B shapes cut into runs/tiles and match the F32 CPU oracle
+# under their contracts (POOT-1730).
 poot-npu::aie_bf16	a_cast_to_bf16_rounds_to_nearest_even_on_the_npu
 poot-npu::aie_bf16	bf16_bindings_move_as_stored_on_the_npu
 poot-npu::aie_contraction	a_contraction_longer_than_a_run_may_be_is_refused_or_split_further
@@ -41,6 +44,11 @@ poot-npu::aie_pointwise	every_pointwise_op_meets_its_numerical_contract_on_the_n
 poot-npu::aie_pointwise	executables_over_one_graph_and_different_data_each_compute_their_own_on_the_npu
 poot-npu::aie_rows	a_gather_returns_its_rows_bit_for_bit_on_the_npu
 poot-npu::aie_rows	every_row_op_meets_its_numerical_contract_on_the_npu
+poot-npu::aie_runs	model_shape_broadcast_binaries_including_oversized_operands_run_on_the_npu
+poot-npu::aie_runs	model_shape_casts_run_exact_in_runs_on_the_npu
+poot-npu::aie_runs	model_shape_gathers_over_oversized_tables_run_exact_on_the_npu
+poot-npu::aie_runs	model_shape_reductions_and_norms_run_in_runs_on_the_npu
+poot-npu::aie_runs	model_shape_unary_and_same_shape_binaries_run_in_runs_on_the_npu
 poot-npu::xdna_device	a_byte_artifact_kernel_is_refused_at_load
 poot-npu::xdna_device	a_dispatch_that_is_not_the_kernels_abi_is_refused_before_it_runs
 poot-npu::xdna_device	a_run_that_misses_its_deadline_poisons_the_device_and_keeps_its_buffers

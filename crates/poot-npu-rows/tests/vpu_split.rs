@@ -1,18 +1,18 @@
-//! POOT-1710: the width split over the Intel NPU (wide) and the Intel Arc iGPU over wgpu (narrow), producing
-//! tokens on Qwen2.5-0.5B-Instruct (its F16 GGUF) over contiguous KV.
+//! POOT-1710 and POOT-1711: the width split over the Intel NPU (wide) and the Intel Arc iGPU over wgpu
+//! (narrow), producing tokens on Qwen2.5-0.5B-Instruct (its F16 GGUF) over contiguous KV, and its row buckets
+//! over the paged pool a server prepares.
 //!
-//! The prompts are 192 tokens and the NPU is configured for steps of 64 and 128 tokens, so every prompt step is
-//! the NPU's (a piece of 128 and one of 64, each with the greedy head) and every one-token step is the iGPU's.
-//! The two devices share each state's one allocation, which the NPU exports and the iGPU imports (POOT-1279),
-//! so no handoff runs. The tokens must be the all-iGPU run's exactly, on a prose prompt and on a counting one,
-//! and the KV the iGPU reads after the NPU's prefill must be the all-iGPU prefill's within tier 2, head by
-//! head.
+//! The prompts are 193 tokens and the NPU is configured for steps of 64 and 128 tokens. The NPU never picks:
+//! it runs the pieces of 128 and 64, and the iGPU the prompt's last token, which picks the first token, and every
+//! decode step. The two devices share each state's one allocation, which the NPU exports and the iGPU imports
+//! (POOT-1279), so no handoff runs. The tokens must be the all-iGPU run's exactly, on a prose prompt and on a
+//! counting one, and the KV the iGPU reads after the NPU's prefill must be the all-iGPU prefill's within tier 2,
+//! head by head.
 //!
-//! **Near ties.** The NPU picks the first token from logits it computed in FP16, so it can differ from the
-//! iGPU's pick where the two largest logits are closer than the narrowing error, and every later token reads KV
-//! the NPU computed. The token rows hold exact tokens on their two pinned prompts, with no tie rule, and print
-//! the iGPU's margin between its two largest logits at each pick; a third row prints the two devices' logits at
-//! the NPU's pick on the prose prompt.
+//! **Near ties.** Every token is the iGPU's pick from its own logits, over KV the NPU computed in FP16, so it can
+//! differ from the all-iGPU run's where the two largest logits are closer than that error moves them. The token
+//! rows hold exact tokens on their two pinned prompts, with no tie rule, and print the iGPU's margin between its
+//! two largest logits at each pick; a third row prints the two runs' logprobs at the first pick.
 //!
 //! The rows need the NPU, a wgpu adapter and the checkpoint, and a box without them fails them in the lane.
 //!
@@ -34,20 +34,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{Counted, Seen};
-use poot_executor::{
-    Coordinator, CoordinatorDevice, Device, DeviceGroup, Engine, Executor, NoSync,
-};
-use poot_executor_parity::token_step::TokenStep;
+use poot_executor::{Coordinator, CoordinatorDevice, Device, DeviceGroup, Engine, Executor};
 use poot_graph_plan::multi_device::DeviceId;
+use poot_graph_plan::staged::StagedCompileError;
 use poot_graph_plan::test_support::compile_single;
-use poot_graph_plan::{CompileLimits, WeightFormats, bind_packed_weights};
+use poot_graph_plan::{
+    CompileError, CompileLimits, CompileOptions, PlanError, Target, WeightFormats,
+    bind_packed_weights,
+};
 use poot_llm::driver::placement::Placement;
 use poot_llm::driver::{
-    AdmittedKvLayout, BackendChoice, Driver, DriverOptions, GenerateRequest, Generation,
-    HandoffStats, ModelHandle, Serving, WidthSplit, open_executor, open_split,
+    AdapterRef, Admission, AdmittedKvLayout, BackendChoice, Driver, DriverOptions, EntrySuffix,
+    GenerateRequest, Generation, HandoffStats, ModelHandle, PoolShape, RowWork, SeqRequest,
+    Serving, ServingShapes, StepRow, Unprepared, Warm, WidthSplit, open_executor, open_split,
 };
 use poot_llm::{GenerationControl, Sampler};
-use poot_models::model::{KvDtype, StepShape, StepSpec};
+use poot_models::model::{KV_BLOCK, KvDtype, KvLayout, StepShape, StepSpec};
 use poot_npu::{VpuConfig, VpuDevice};
 use poot_runtime_common::DeviceBackend;
 use poot_runtime_common::device_skip::open_or_skip;
@@ -55,15 +57,15 @@ use poot_target::StepWidths;
 use poot_tensor::float::f16_to_f32;
 use poot_wgpu_device::device::WgpuDevice;
 
-/// The prompt's tokens: a piece of 128 and one of 64.
-const PROMPT: usize = 192;
+/// The prompt's tokens: a piece of 128 and one of 64 on the NPU, and the last on the iGPU.
+const PROMPT: usize = 193;
 /// The tokens generated.
 const NEW: usize = 32;
 /// Cache positions.
 const CAPACITY: usize = 256;
 /// The prompt's largest piece.
 const CHUNK: usize = 128;
-/// The fewest tokens of a step the NPU runs: every prompt piece, no one-token step.
+/// The fewest tokens of a step the NPU runs: every prompt piece before the last token, no one-token step.
 const WIDE_FROM: usize = 2;
 /// Qwen2.5-0.5B: layers, key/value heads and the head width.
 const LAYERS: usize = 24;
@@ -138,10 +140,15 @@ fn open_stated(
 }
 
 fn npu(cache: PathBuf) -> Option<VpuDevice> {
+    npu_of(widths(), cache)
+}
+
+/// The NPU configured for steps of `widths`.
+fn npu_of(widths: StepWidths, cache: PathBuf) -> Option<VpuDevice> {
     let config = VpuConfig {
         run_timeout: Duration::from_secs(120),
         cache_dir: Some(cache),
-        step_widths: widths(),
+        step_widths: widths,
     };
     open_or_skip(DeviceBackend::IntelNpu, VpuDevice::open_with(config))
 }
@@ -151,7 +158,7 @@ fn igpu() -> Option<WgpuDevice> {
 }
 
 /// The split's coordinator over the two devices, each logging into `seen`, the iGPU keeping its states when
-/// `keep` says so: what `open_split` assembles, with the devices counted.
+/// `keep` says so: what `open_split` assembles, with the devices counted, serving contiguous KV.
 fn counted_split(
     handle: &Arc<ModelHandle>,
     devices: (VpuDevice, WgpuDevice),
@@ -159,6 +166,17 @@ fn counted_split(
     capacity: usize,
     keep: bool,
 ) -> Driver<Serving> {
+    counted_placed(handle, devices, seen, capacity, keep).serve(AdmittedKvLayout::Contiguous)
+}
+
+/// [`counted_split`] before a KV layout is admitted.
+fn counted_placed(
+    handle: &Arc<ModelHandle>,
+    devices: (VpuDevice, WgpuDevice),
+    seen: &Rc<RefCell<Seen>>,
+    capacity: usize,
+    keep: bool,
+) -> Driver<Unprepared> {
     let (wide, narrow) = devices;
     let group: Box<dyn DeviceGroup> = Box::new(
         Coordinator::new(vec![
@@ -174,7 +192,6 @@ fn counted_split(
     };
     Driver::placed(Arc::clone(handle), group, options(capacity), placement)
         .expect("the split opens")
-        .serve(AdmittedKvLayout::Contiguous)
 }
 
 /// The all-iGPU driver over the iGPU counted into `seen`.
@@ -297,8 +314,8 @@ fn split_gives_the_all_igpu_tokens(handle: &Arc<ModelHandle>, prompt: &[u32]) ->
 }
 
 /// SC-001: the split gives exactly the all-iGPU run's tokens, through the production opener and over the same
-/// devices counted: the NPU replays the two prompt pieces, the iGPU every one-token step, and no handoff entry
-/// runs or stages. The prompt is prose whose continuation copies a paragraph it holds, so its tokens say little
+/// devices counted: the NPU replays the two prompt pieces before the last token, the iGPU that token's step,
+/// which picks the first token, and every decode step (POOT-1711), and no handoff entry runs or stages. The prompt is prose whose continuation copies a paragraph it holds, so its tokens say little
 /// about where the cache's rows sit: the counting row does.
 ///
 /// Mutations, each red: leave `DmaBuf` out of the imports `WgpuContext::memory_topology` declares (each state
@@ -334,8 +351,9 @@ fn the_split_over_the_intel_npu_and_the_igpu_gives_the_all_igpu_runs_tokens() {
     let seen = seen.borrow();
     assert_eq!(
         (seen.replays("npu"), seen.replays("igpu")),
-        // The NPU: the pieces of 128 and 64. The iGPU: the one-token steps of every token after the first.
-        (2, NEW - 1),
+        // The NPU: the pieces of 128 and 64. The iGPU: the prompt's last token, then the step of every token
+        // after the first.
+        (2, NEW),
         "replays by device"
     );
 }
@@ -542,109 +560,270 @@ fn the_igpu_reads_the_npu_prefills_kv_through_the_shared_homes() {
     );
 }
 
-/// The evidence behind SC-001's exact tokens: the NPU and the iGPU run the split prompt's two pieces as the
-/// same programs over one cache, and the last position's logits are compared. The greedy token must agree, a NaN
-/// logit or an infinity on one device only fails, and the receipt states the iGPU's margin between its two
-/// largest logits beside the devices' largest difference.
+/// SC-001's evidence at the first token, which the iGPU picks from its own logits over the KV the NPU wrote
+/// (POOT-1711): the all-iGPU run and the split each generate one token with its two largest logprobs. The picks
+/// must agree, and the receipt states both runs' figures.
 ///
-/// Mutation: lower `RedOp::Sum` as `ReduceMax` in the NPU's `opset_op`; its attention and norms are wrong and
-/// its pick differs.
+/// Mutation: lower `RedOp::Sum` as `ReduceMax` in the NPU's `opset_op`; the NPU's attention and norms are wrong,
+/// so is the KV the iGPU reads, and the pick differs.
 #[test]
-fn the_npu_picks_the_igpus_greedy_token_at_the_split_prompts_end() {
+fn the_split_picks_the_igpus_first_token_over_the_npus_kv() {
+    let Some((_lock, _, handle)) = setup() else {
+        return;
+    };
+    let prompt = common::prompt(&handle, PROMPT);
+    let first = |driver: &mut Driver<Serving>| {
+        let generation = generate(driver, &prompt, 1, Sampler::greedy().with_logprobs(2)).0;
+        generation
+            .logprobs
+            .into_iter()
+            .next()
+            .expect("a record per token")
+    };
+    let Some(device) = igpu() else {
+        return;
+    };
+    let seen = Rc::new(RefCell::new(Seen::default()));
+    let on_igpu = first(&mut counted_whole(&handle, device, &seen, CAPACITY, false));
+    let Some(devices) = npu(fresh_cache("first")).zip(igpu()) else {
+        return;
+    };
+    let on_split = first(&mut counted_split(&handle, devices, &seen, CAPACITY, false));
+    println!(
+        "RECEIPT first pick: iGPU {} of {:?}; split {} of {:?}",
+        on_igpu.token, on_igpu.top, on_split.token, on_split.top
+    );
+    assert_eq!(on_split.token, on_igpu.token, "the first token");
+}
+
+/// The two sequences of the row-bucket row, one slot of [`CAPACITY`] positions each in a paged pool, with the
+/// two-row buckets a server of two rows prepares.
+fn two_row_shapes() -> ServingShapes<'static> {
+    static ROWS: [NonZeroUsize; 1] = [NonZeroUsize::MIN.saturating_add(1)];
+    ServingShapes {
+        layout: AdmittedKvLayout::Paged(PoolShape {
+            blocks: nz(2 * CAPACITY / KV_BLOCK),
+            max_seqs: nz(2),
+        }),
+        rows: &ROWS,
+        heads: &[EntrySuffix::GREEDY],
+        warm: Warm::Admitted,
+        windows: &[],
+        adapters: &[],
+        chain: None,
+    }
+}
+
+/// `prompts`, of one length, fed together to `driver`, each row to its prompt's end, then [`NEW`] tokens
+/// decoded together: each row's tokens.
+fn drive_two(driver: &mut Driver<Serving>, prompts: [&[u32]; 2]) -> [Vec<u32>; 2] {
+    let seqs = prompts.map(|prompt| {
+        match driver
+            .open(SeqRequest::new(prompt, NEW, AdapterRef::Base))
+            .expect("the sequence opens")
+        {
+            Admission::Opened { seq, .. } => seq,
+            refused @ Admission::NoRoom { .. } => panic!("the pool has room: {refused:?}"),
+        }
+    });
+    let mut samplers = [Sampler::greedy(), Sampler::greedy()];
+    let mut tokens = [Vec::new(), Vec::new()];
+    while tokens.iter().any(|row| row.len() < NEW) {
+        let work = |row: usize| {
+            if tokens[row].is_empty() {
+                RowWork::Prefill {
+                    upto: prompts[row].len(),
+                }
+            } else {
+                RowWork::Decode { ahead: &[] }
+            }
+        };
+        let (first, second) = (work(0), work(1));
+        let [a, b] = &mut samplers;
+        let results = driver
+            .step(&mut [
+                StepRow {
+                    seq: seqs[0],
+                    work: first,
+                    sampler: a,
+                },
+                StepRow {
+                    seq: seqs[1],
+                    work: second,
+                    sampler: b,
+                },
+            ])
+            .expect("the step runs");
+        for (row, result) in results.into_iter().enumerate() {
+            if let Some(&token) = result.tokens.first() {
+                driver
+                    .commit(seqs[row], 1, &mut samplers[row])
+                    .expect("the pick commits");
+                tokens[row].push(token);
+            }
+        }
+    }
+    tokens
+}
+
+/// The planner's refusal of the paged step of `rows` rows of `tokens` tokens for the NPU `target`.
+fn npu_refuses_step(path: &Path, target: Target, rows: usize, tokens: usize) -> PlanError {
+    let (model, _) = common::model(path);
+    let formats = WeightFormats::from_weight_map(model.weights());
+    let shape = StepShape::new(nz(rows), nz(tokens), nz(CAPACITY))
+        .with_kv_dtype(KvDtype::F16)
+        .with_kv(KvLayout::Paged {
+            pool_slots: nz(rows * CAPACITY),
+            seqs: nz(rows),
+        });
+    let traced = model
+        .trace(
+            &StepSpec::step(shape),
+            poot_graph_ir::TraceLimits::for_tests_with_tokens(nz(rows * tokens)),
+        )
+        .expect("the step traces");
+    let traced = bind_packed_weights(&traced, &formats).expect("the weights bind");
+    let options = CompileOptions {
+        npu: Some(poot_npu::npu_lowering()),
+        ..CompileOptions::new(CompileLimits::STANDARD)
+    };
+    match compile_single(&traced, target, &options) {
+        Err(StagedCompileError::Compile(CompileError::Plan(refusal))) => *refusal,
+        other => panic!("the NPU planned {rows} rows of {tokens} tokens: {other:?}"),
+    }
+}
+
+/// POOT-1711 (the row-bucket filter of POOT-1281, against a real width refusal): the NPU compiles the widths it
+/// is configured for, counted as rows times tokens, so configured for 64 alone it takes a 64-token piece of one
+/// row and refuses the two-row one, a step of width 128, by name. A split prepared with a server's two-row
+/// buckets over a paged pool prepares no two-row entry on the NPU: two sequences prefilling together run each
+/// piece of 64 as two one-row replays on the NPU, and their last prompt tokens and every decode step as two-row
+/// steps on the iGPU. Their tokens are the all-iGPU run's, driven the same way.
+///
+/// Mutation: prepare every named row bucket on the wide device (`ChunkPolicy::prepares` ignores the declared
+/// widths); the NPU refuses the two-row piece of 64 as a step of width 128 and the split does not prepare.
+#[test]
+fn two_rows_run_on_the_npu_only_in_the_widths_it_compiles() {
     let Some((_lock, path, handle)) = setup() else {
         return;
     };
-    let prompt: Vec<i32> = common::prompt(&handle, PROMPT)
-        .into_iter()
-        .map(|id| i32::try_from(id).expect("a token id"))
-        .collect();
-    drop(handle);
-    let Some(npu) = npu(fresh_cache("logits")) else {
-        return;
-    };
-    let Some(igpu) = igpu() else {
-        return;
-    };
-    let on_npu = last_logits(&path, Engine::new(npu), &prompt);
-    let on_igpu = last_logits(&path, Engine::new(igpu), &prompt);
-    let argmax = |v: &[f32]| {
-        v.iter()
-            .enumerate()
-            .fold(0, |best, (i, &x)| if x > v[best] { i } else { best })
-    };
-    let first = argmax(&on_igpu);
-    let second = on_igpu
-        .iter()
-        .enumerate()
-        .filter(|&(i, _)| i != first)
-        .fold((0, f32::NEG_INFINITY), |best, (i, &x)| {
-            if x > best.1 { (i, x) } else { best }
-        })
-        .0;
-    let difference = poot_test_util::max_abs_error(&on_npu, &on_igpu);
-    let scale = on_igpu.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    println!(
-        "RECEIPT last-position logits: iGPU top {first} ({:.4}), second {second} ({:.4}), margin {:.4}; NPU at \
-         those {:.4}, {:.4}; largest |NPU - iGPU| over the vocabulary {difference:.4}, relative to the iGPU's \
-         largest magnitude {:.3e}",
-        on_igpu[first],
-        on_igpu[second],
-        on_igpu[first] - on_igpu[second],
-        on_npu[first],
-        on_npu[second],
-        difference / scale
+    let (prose, count) = (
+        common::prompt(&handle, PROMPT),
+        common::counting_prompt(&handle, PROMPT),
     );
-    assert_eq!(argmax(&on_npu), first, "the greedy token");
+    let Some(device) = igpu() else {
+        return;
+    };
+    let seen = Rc::new(RefCell::new(Seen::default()));
+    let whole: Box<dyn Executor> =
+        Box::new(Engine::new(Counted::new(device, "igpu", &seen, false)));
+    let mut whole = Driver::new(Arc::clone(&handle), whole, options(CAPACITY))
+        .expect("the iGPU driver opens")
+        .prepare(&two_row_shapes())
+        .expect("the iGPU prepares");
+    let reference = drive_two(&mut whole, [&prose, &count]);
+    drop(whole);
+
+    let alone = StepWidths::new([64]).expect("a power of two");
+    let Some(devices) = npu_of(alone, fresh_cache("rows")).zip(igpu()) else {
+        return;
+    };
+    let refusal = npu_refuses_step(&path, devices.0.target(), 2, 64);
+    println!("RECEIPT the NPU's refusal of two rows of 64 tokens: {refusal}");
+    assert!(
+        matches!(
+            &refusal,
+            PlanError::StepWidth { width: 128, configured } if *configured == alone
+        ),
+        "{refusal:?}"
+    );
+    let seen = Rc::new(RefCell::new(Seen::default()));
+    let mut split = counted_placed(&handle, devices, &seen, CAPACITY, false)
+        .prepare(&two_row_shapes())
+        .expect("the split prepares no width the NPU refuses");
+    let got = drive_two(&mut split, [&prose, &count]);
+    assert_eq!(
+        got, reference,
+        "the split's tokens against the all-iGPU run's"
+    );
+    assert_eq!(split.handoff_stats(), HandoffStats::default());
+    let seen = seen.borrow();
+    assert_eq!(
+        (seen.replays("npu"), seen.replays("igpu")),
+        // The NPU: three pieces of 64, each as two one-row entries. The iGPU: the two last prompt tokens
+        // together, then each decode step of the two rows.
+        (6, NEW),
+        "replays by device"
+    );
 }
 
-/// The last position's logits after `prompt` runs on `engine` as the split's two pieces, 128 tokens then 64,
-/// over one cache of [`CAPACITY`] positions: the driver's own prompt steps, with the logits published.
-fn last_logits<D: Device + 'static>(
-    path: &Path,
-    mut engine: Engine<D>,
-    prompt: &[i32],
-) -> Vec<f32> {
-    let (model, store) = common::model(path);
-    let map = Arc::new(model.weights().clone());
-    let exe = engine
-        .load_weights(store, Arc::clone(&map), None)
-        .expect("the weights load");
-    let target = engine.device().target();
-    let options = engine.compile_options(CompileLimits::STANDARD);
-    let mut logits = Vec::new();
-    let mut from = 0;
-    for width in [128, 64] {
-        let shape =
-            StepShape::new(NonZeroUsize::MIN, nz(width), nz(CAPACITY)).with_kv_dtype(KvDtype::F16);
-        let traced = model
-            .trace(
-                &StepSpec::step(shape),
-                poot_graph_ir::TraceLimits::for_tests_with_tokens(nz(CHUNK)),
-            )
-            .expect("the step traces");
-        let traced = bind_packed_weights(&traced, &WeightFormats::from_weight_map(&map))
-            .expect("the weights bind");
-        let program = compile_single(&traced, target, &options).expect("the step compiles");
-        let entry = engine.add_entry(exe, &program).expect("the entry loads");
-        let step = TokenStep::new(&prompt[from..from + width], from);
-        logits = engine
-            .step(exe, entry, &step.inputs(), &mut NoSync)
-            .expect("the step runs")
-            .to_host()
-            .expect("the logits read")
-            .to_f32()
-            .expect("F32 logits")
-            .into_owned();
-        from += width;
-    }
-    engine.unload(exe).expect("unloads");
-    logits
+/// POOT-1735: configured for widths 64 and 128 (`--wide-step-widths 64,128`) with two-row buckets (`--rows 2`, as
+/// when `poot-serve` memory fitting halves `--rows 4` to `2`) over a paged pool on Qwen2.5-0.5B-Instruct (14 query
+/// heads, 2 KV heads), `2 * 64 = 128` is a declared width, so the NPU compiles and prepares the two-row 64-token
+/// entry alongside its one-row entries of 64 and 128. Two 193-token sequences prefilling together run their
+/// 128-token pieces as two one-row NPU replays (`2 * 128` is not declared), step their 64-token pieces together in
+/// one two-row NPU replay (`2 * 64 = 128`), and run their last prompt tokens and decode steps together on the iGPU
+/// over the shared paged pool, producing the all-iGPU run's tokens.
+///
+/// Mutation: lower `VpuOp::Add` with `auto_broadcast="numpy"` and no explicit `Broadcast` (`binary(e, &name,
+/// "Add")` in `emit_vpu`); `prepare` aborts inside `vpux-compiler` 8.3 (`Got non broadcastable dimensions pair :
+/// '28' and 4'`).
+#[test]
+fn two_rows_step_together_on_the_npu_when_their_product_is_a_declared_width() {
+    let Some((_lock, _, handle)) = setup() else {
+        return;
+    };
+    let (prose, count) = (
+        common::prompt(&handle, PROMPT),
+        common::counting_prompt(&handle, PROMPT),
+    );
+    let Some(device) = igpu() else {
+        return;
+    };
+    let seen = Rc::new(RefCell::new(Seen::default()));
+    let whole: Box<dyn Executor> =
+        Box::new(Engine::new(Counted::new(device, "igpu", &seen, false)));
+    let mut whole = Driver::new(Arc::clone(&handle), whole, options(CAPACITY))
+        .expect("the iGPU driver opens")
+        .prepare(&two_row_shapes())
+        .expect("the iGPU prepares");
+    let reference = drive_two(&mut whole, [&prose, &count]);
+    drop(whole);
+
+    let Some(devices) = npu_of(widths(), fresh_cache("two-rows")).zip(igpu()) else {
+        return;
+    };
+    let seen = Rc::new(RefCell::new(Seen::default()));
+    let mut split = counted_placed(&handle, devices, &seen, CAPACITY, false)
+        .prepare(&two_row_shapes())
+        .expect("the two-row 64-token entry compiles on the NPU");
+    let got = drive_two(&mut split, [&prose, &count]);
+    assert_eq!(
+        got, reference,
+        "the split's tokens against the all-iGPU run's"
+    );
+    assert_eq!(split.handoff_stats(), HandoffStats::default());
+    assert_eq!(
+        split.live_host_staging(),
+        0,
+        "nothing stages through the host"
+    );
+    let seen = seen.borrow();
+    assert_eq!(
+        (seen.replays("npu"), seen.replays("igpu")),
+        // The NPU: two one-row replays of 128 (`2 * 128` is not declared) and one two-row replay of 64 (`2 * 64 = 128`).
+        // The iGPU: the two last prompt tokens together, then each decode step of the two rows.
+        (3, NEW),
+        "replays by device"
+    );
 }
 
-/// Time to the first token at 128, 512 and 1024 prompt tokens, the split against the all-iGPU run with batched
+/// Time to the first token at 129, 513 and 1025 prompt tokens, the split against the all-iGPU run with batched
 /// prefill, unprofiled wall time on a shared machine, in one cache of 1088 positions: cold is a fresh driver's
-/// first request, warm the requests after it. Every split driver shares one blob cache that starts empty, so the
-/// first size's cold request pays the NPU's vendor compiles and the later sizes' load their blobs. The row holds
+/// first request, warm the requests after it. The NPU runs pieces of 128 and the iGPU the last token, whose step
+/// picks the first token (POOT-1711): each split request's receipt states the time from the NPU's last completed
+/// piece to the first token, which is that step. Every split driver shares one blob cache that starts empty, so
+/// the first size's cold request pays the NPU's vendor compiles and the later sizes' load their blobs. The row holds
 /// each split request to no handoff, the NPU to its prompt pieces, and the split's tokens to the all-iGPU run's,
 /// so a figure is never recorded for a split that generates something else. `just test-vpu-ttft` runs it, in
 /// release.
@@ -660,7 +839,7 @@ fn the_splits_time_to_first_token_is_recorded_beside_the_all_igpu_runs() {
         return;
     };
     let cache = fresh_cache("ttft");
-    for tokens in [128, 512, 1024] {
+    for tokens in [129, 513, 1025] {
         let prompt = common::prompt(&handle, tokens);
         let Some(device) = igpu() else {
             return;
@@ -704,10 +883,22 @@ fn the_splits_time_to_first_token_is_recorded_beside_the_all_igpu_runs() {
                 seen.borrow().replays("npu") - replays_before,
                 tokens / CHUNK
             );
+            let last_piece = seen
+                .borrow()
+                .events
+                .iter()
+                .rev()
+                .find(|&&(device, what, when)| {
+                    device == "npu" && what == "synchronized" && when < at[0]
+                })
+                .map(|&(_, _, when)| when)
+                .expect("the NPU completed its last piece before the first token");
             println!(
-                "RECEIPT split prompt {tokens} request {request}: TTFT {:?}, second token +{:?}, third +{:?}; \
-                 tokens {:?} all-iGPU {reference:?}",
+                "RECEIPT split prompt {tokens} request {request}: TTFT {:?}, of which the iGPU's one-token pick \
+                 after the NPU's last piece {:?}, second token +{:?}, third +{:?}; tokens {:?} all-iGPU \
+                 {reference:?}",
                 at[0] - started,
+                at[0] - last_piece,
                 at[1] - at[0],
                 at[2] - at[1],
                 generation.tokens
@@ -723,7 +914,7 @@ fn the_splits_time_to_first_token_is_recorded_beside_the_all_igpu_runs() {
 /// Set in the processes the receipt below starts: the blob cache each start is made over.
 const STARTS_CACHE: &str = "POOT_VPU_SPLIT_STARTS_CACHE";
 
-/// Time to first token of the split's first and second starts at a 128-token prompt in a cache of 1088
+/// Time to first token of the split's first and second starts at a 129-token prompt in a cache of 1088
 /// positions, each start a process of its own, through the production opener, on a shared machine: the first
 /// over an empty blob cache and an empty kernel cache, the second over what the first left. Each process loads
 /// the model, then times from before the open, and after its figures holds its tokens to the all-iGPU run's.
@@ -739,7 +930,7 @@ fn the_splits_first_and_second_starts_are_timed_at_1088_positions() {
         let began = Instant::now();
         let (_lock, _, handle) = setup().expect("the checkpoint the row's first process found");
         println!("RECEIPT model loaded in {:?}", began.elapsed());
-        let prompt = common::prompt(&handle, 128);
+        let prompt = common::prompt(&handle, 129);
         let split = start(&handle, &prompt, Path::new(&cache), LONG_CAPACITY)
             .expect("the devices the row's first process opened");
         println!("RECEIPT split start: {split}");

@@ -1,6 +1,7 @@
 //! The spend ledger and the halt latch (the durable half of the `SpendGuard`).
 //!
-//! `ledger` holds one row per pod a create is known to have rented; a create whose outcome is not known is an
+//! `ledger` holds one row per pod a create is known to have rented, with its explicit limit (`expires_at`), and
+//! `pod_holders` records each run that held the pod and over which span; a create whose outcome is not known is an
 //! open row of `create_intents` (the `intents` module). `halts` keeps every halt ever latched: a row with no
 //! `cleared_at` is in force, every create is refused while one is, and only a human clears them.
 
@@ -123,6 +124,8 @@ pub(crate) struct HaltRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LedgerPod {
     pub(crate) pod_id: String,
+    /// The run that currently holds the pod (its open `pod_holders` row).
+    pub(crate) holder: String,
     /// USD per hour: the create answer's price, else the catalog price the intent asked at.
     pub(crate) price_per_hr: f64,
     /// Unix seconds the create was sent: the pod bills from here.
@@ -132,10 +135,22 @@ pub(crate) struct LedgerPod {
     pub(crate) known_at: i64,
     /// `None` while the pod is live.
     pub(crate) deleted_at: Option<i64>,
-    /// Unix seconds the pod may live to, the one limit every process judges it by: `created_at` plus the time its
-    /// intent's `liability` pays for at its `rate`. The create set it from its plan's maximum pod age; a claim
-    /// that gives the pod more time raises it ([`Db::spend_extend_pod`]). An intent with a rate of zero records no
-    /// time it was admitted for, so its pod's limit is `created_at`: it is past it from the start.
+    /// Unix seconds the pod may live to, stored explicitly in `ledger.expires_at`: the create sets it from its
+    /// plan's maximum pod age, and a claim that gives the pod more time raises it ([`Db::spend_claim_pod`]).
+    pub(crate) expires_at: i64,
+}
+
+/// One span a run held a rented pod for. The creator's span opens at `created_at` (`create_intents.sent_at`);
+/// each admitted claim closes the open span at the claim time and opens the claimant's. An open span
+/// (`held_until` `None`) runs until `deleted_at`, or `now` while the pod is live.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PodHold {
+    pub(crate) pod_id: String,
+    pub(crate) run_id: String,
+    pub(crate) price_per_hr: f64,
+    pub(crate) held_from: i64,
+    pub(crate) held_until: Option<i64>,
+    pub(crate) deleted_at: Option<i64>,
     pub(crate) expires_at: i64,
 }
 
@@ -271,47 +286,89 @@ impl Db {
         Ok(value)
     }
 
-    /// Every ledger pod whose create was sent at or after `since`, oldest first; `plan_id` narrows it to one
-    /// plan.
-    pub(crate) fn spend_pods(&self, plan_id: Option<&str>, since: i64) -> Result<Vec<LedgerPod>> {
+    /// Every holder span active after `since` (unix seconds; `None` returns every span), oldest first; `run_id`
+    /// narrows it to one holder.
+    pub(crate) fn spend_holds(
+        &self,
+        run_id: Option<&str>,
+        since: Option<i64>,
+    ) -> Result<Vec<PodHold>> {
         let mut statement = self.conn.prepare(
-            "SELECT l.pod_id, l.price_per_hr, i.sent_at, l.deleted_at, i.resolved_at,
-                    i.sent_at + COALESCE(CAST(ROUND(3600.0 * i.liability / NULLIF(i.rate, 0)) AS INTEGER), 0)
-             FROM ledger l JOIN create_intents i ON i.id = l.intent
-             WHERE i.sent_at >= ?2 AND (?1 IS NULL OR i.plan_id = ?1)
-             ORDER BY i.sent_at, i.id",
+            "SELECT h.pod_id, h.run_id, l.price_per_hr, h.held_from, h.held_until, l.deleted_at, l.expires_at
+             FROM pod_holders h
+             JOIN ledger l ON l.pod_id = h.pod_id
+             WHERE (?2 IS NULL OR ((h.held_until IS NULL OR h.held_until > ?2)
+                                   AND (l.deleted_at IS NULL OR l.deleted_at > ?2)))
+               AND (?1 IS NULL OR h.run_id = ?1)
+             ORDER BY h.held_from, h.id",
         )?;
-        let rows = statement.query_map(params![plan_id, since], |row| {
-            Ok(LedgerPod {
+        let rows = statement.query_map(params![run_id, since], |row| {
+            Ok(PodHold {
                 pod_id: row.get(0)?,
-                price_per_hr: row.get(1)?,
-                created_at: row.get(2)?,
-                deleted_at: row.get(3)?,
-                known_at: row.get(4)?,
-                expires_at: row.get(5)?,
+                run_id: row.get(1)?,
+                price_per_hr: row.get(2)?,
+                held_from: row.get(3)?,
+                held_until: row.get(4)?,
+                deleted_at: row.get(5)?,
+                expires_at: row.get(6)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Let the pod `pod_id` live to `until`: its intent's liability becomes what it can bill from its create to
-    /// then. Only the spend guard calls this, for a claim it admitted.
-    pub(crate) fn spend_extend_pod(&self, pod_id: &str, until: i64) -> Result<()> {
+    /// Record an admitted claim of `pod_id` by `run_id` at `at` (unix seconds) with wanted limit `until`: raise
+    /// the pod's stored limit when `until` is later, close the previous open holder span at `at`, and open
+    /// `run_id`'s span there. Only the spend guard calls this, inside the claim's transaction.
+    pub(crate) fn spend_claim_pod(
+        &self,
+        pod_id: &str,
+        run_id: &str,
+        at: i64,
+        until: i64,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE create_intents SET liability = rate * (?2 - sent_at) / 3600.0
-             WHERE id = (SELECT intent FROM ledger WHERE pod_id = ?1)",
+            "UPDATE ledger SET expires_at = MAX(expires_at, ?2) WHERE pod_id = ?1",
             params![pod_id, until],
+        )?;
+        let prev_from: i64 = self.conn.query_row(
+            "SELECT held_from FROM pod_holders WHERE pod_id = ?1 AND held_until IS NULL",
+            params![pod_id],
+            |row| row.get(0),
+        )?;
+        let start = at.max(prev_from);
+        self.conn.execute(
+            "UPDATE pod_holders SET held_until = ?2 WHERE pod_id = ?1 AND held_until IS NULL",
+            params![pod_id, start],
+        )?;
+        self.conn.execute(
+            "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
+            params![pod_id, run_id, start],
         )?;
         Ok(())
     }
 
-    /// Ledger pods not yet confirmed gone, any plan.
+    /// Ledger pods not yet confirmed gone, any holder, oldest first.
     pub(crate) fn spend_live_pods(&self) -> Result<Vec<LedgerPod>> {
-        Ok(self
-            .spend_pods(None, 0)?
-            .into_iter()
-            .filter(|pod| pod.deleted_at.is_none())
-            .collect())
+        let mut statement = self.conn.prepare(
+            "SELECT l.pod_id, h.run_id, l.price_per_hr, i.sent_at, l.deleted_at, i.resolved_at, l.expires_at
+             FROM ledger l
+             JOIN create_intents i ON i.id = l.intent
+             JOIN pod_holders h ON h.pod_id = l.pod_id AND h.held_until IS NULL
+             WHERE l.deleted_at IS NULL
+             ORDER BY i.sent_at, i.id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(LedgerPod {
+                pod_id: row.get(0)?,
+                holder: row.get(1)?,
+                price_per_hr: row.get(2)?,
+                created_at: row.get(3)?,
+                deleted_at: row.get(4)?,
+                known_at: row.get(5)?,
+                expires_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// The live ledger pod `pod_id`, if the ledger holds one.

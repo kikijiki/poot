@@ -63,7 +63,7 @@ NEXTEST_CONFIG = ROOT / ".config" / "nextest.toml"
 # The features the device lanes build, named here so the listing sees the tests that exist only under them
 # (R2-L13-012). A lane may ask for no other, except through the NPU shell: `poot-npu/xdna` needs `nix develop .#npu`
 # (XRT), so its listings run there.
-FEATURES = "poot-npu/vpu"
+FEATURES = "poot-npu/vpu,poot-serve/vpu"
 NPU_FEATURES = "poot-npu/xdna,poot-npu/vpu"
 XDNA_FEATURE = "poot-npu/xdna"
 # A host with no NPU shell sets this to skip the xdna listings, as `just npu-build` does.

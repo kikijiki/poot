@@ -133,7 +133,8 @@ serves multiple configurations. The sampling kernels read their vocabulary and c
 `poot_graph_plan::compile(graph, target, options)` runs the passes and planning and returns a `Program`. A GPU `Target` pairs a
 backend with measured `DeviceCaps`; an AIE `Target` carries `AieCaps`. Every target runs every pass on every graph (no
 per-graph skip), and callers choose typed options, not pass sequences. An Intel NPU target first folds ranges, merges
-equal values and narrows the graph to its FP16 arithmetic ([NPU Offload](./npu.mdx)). The order:
+equal values, narrows the graph to its FP16 arithmetic and forms the two composites its compiler computes natively
+([NPU Offload](./npu.mdx#divides-and-norms)). The order:
 
 1. Canonicalization, CSE, iota folding.
 2. RoPE and attention recognition, DCE.

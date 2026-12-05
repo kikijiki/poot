@@ -10,7 +10,7 @@ pub(crate) struct Pod {
     /// What the pod bills per hour (USD), as RunPod reported it at create.
     pub cost_per_hr: Option<f64>,
     pub image: String,
-    pub status: String, // provisioning | idle | busy | terminated
+    pub status: String, // provisioning | idle | busy | unresponsive | reaping | terminated
     pub ssh_host: Option<String>,
     pub ssh_port: Option<u16>,
     pub current_run: Option<String>,
@@ -18,9 +18,10 @@ pub(crate) struct Pod {
     pub updated_at: String,
 }
 
-/// Pick the oldest `idle` pod with a matching image and an SSH endpoint, if any.
-pub(crate) fn pick_idle_pod<'a>(pods: &'a [Pod], image: &str) -> Option<&'a Pod> {
-    pods.iter().find(|p| {
+/// The `idle` pods with a matching image and an SSH endpoint, in the order of `pods` (oldest first from
+/// [`Db::live_pods`]).
+pub(crate) fn idle_pods<'a>(pods: &'a [Pod], image: &str) -> impl Iterator<Item = &'a Pod> {
+    pods.iter().filter(move |p| {
         p.status == "idle"
             && p.image == image
             && p.ssh_host.as_deref().is_some_and(|h| !h.is_empty())
@@ -38,6 +39,18 @@ impl Db {
         Ok(())
     }
 
+    /// Mark `id`'s record `reaping` before its `DELETE` is sent, so [`Self::claim_pod`] refuses a claim that
+    /// arrives while the delete is at RunPod (or after a delete was attempted). A `terminated` or already
+    /// `reaping` record is left as it is.
+    pub(crate) fn fence_pod_reaping(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pods SET status='reaping', current_run=NULL, updated_at=?2
+             WHERE id=?1 AND status NOT IN ('terminated', 'reaping')",
+            params![id, now_iso()],
+        )?;
+        Ok(())
+    }
+
     /// Runpod confirmed the delete of `id`: the ledger stops accruing it, and its record, if it has one, is
     /// `terminated`.
     pub(crate) fn pod_confirmed_deleted(&self, id: &str, at: i64) -> Result<()> {
@@ -49,8 +62,9 @@ impl Db {
         Ok(())
     }
 
-    /// Record a pod RunPod no longer lists as `terminated`, keeping `updated_at`: the dashboard ends the pod's
-    /// billing span there, so the time it was found gone must not stretch it. False when it was already terminated.
+    /// Record a pod RunPod no longer has (a successful list omits it, or a read of it answers that it is gone) as
+    /// `terminated`, keeping `updated_at`: the dashboard ends the pod's billing span there, so the time it was found
+    /// gone must not stretch it. False when it was already terminated.
     pub(crate) fn mark_pod_gone(&self, id: &str) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE pods SET status='terminated' WHERE id=?1 AND status != 'terminated'",

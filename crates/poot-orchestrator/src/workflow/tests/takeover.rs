@@ -124,11 +124,7 @@ fn every_refusal_of_a_reuse_closes_its_run() {
             &["--reuse-pod", "pod-1", "--max-price-per-hour", "0.1"],
             0,
         ),
-        (
-            "no running pod with an SSH endpoint",
-            &["--reuse-pod", "pod-1"],
-            99,
-        ),
+        ("with no SSH endpoint", &["--reuse-pod", "pod-1"], 99),
     ];
     for (why, extra, booting_reads) in cases {
         let account = Account::new();
@@ -554,4 +550,160 @@ fn a_run_refused_the_idle_pod_goes_on_to_provision() {
     next_second();
     let (taken, _) = resolve(&account, &guard, &run_args_3090(&["--repeats", "2"])).unwrap();
     assert_eq!(taken.pod_id.as_deref(), Some("pod-1"));
+}
+
+/// A pod an earlier `--keep-pod` run released to idle, billing `cost` per hour, recorded `at` (which orders the
+/// idle pods, oldest first).
+fn kept_pod(db: &Db, id: &str, cost: Option<f64>, at: &str) {
+    db.create_pod_record(id, "H100", "SECURE", cost, &run_args(&[]).image)
+        .unwrap();
+    db.set_pod_endpoint(id, "1.2.3.4", 40022).unwrap();
+    db.release_pod(id).unwrap();
+    db.set_pod_times(id, at, at).unwrap();
+}
+
+/// What RunPod answers a `run` that reads the idle pod it picked.
+#[derive(Debug, Clone, Copy)]
+enum IdleAnswer {
+    /// The read fails: nothing is said of the pod.
+    FailedRead,
+    /// Running, publishing no ssh endpoint.
+    NoEndpoint,
+    /// Stopped: the pod exists.
+    Exited,
+    /// 404.
+    NotFound,
+    /// The pod, permanently deleted.
+    Terminated,
+}
+
+/// A `run` that cannot take the idle pod it picked leaves it recorded idle, so no `reap` takes it, unless RunPod
+/// answered that the pod is gone. A gone pod's record keeps its time, where the dashboard ends its billing span.
+/// Mutations: record the pod terminated after any read that gives no endpoint; count a stopped pod as gone; count
+/// only a 404 as gone; record a gone pod with `set_pod_status`.
+#[test]
+fn only_an_answer_that_an_idle_pod_is_gone_ends_its_protection() {
+    const KEPT_AT: &str = "2026-01-01T00:00:00Z";
+    for answer in [
+        IdleAnswer::FailedRead,
+        IdleAnswer::NoEndpoint,
+        IdleAnswer::Exited,
+        IdleAnswer::NotFound,
+        IdleAnswer::Terminated,
+    ] {
+        let db = Db::open(":memory:").unwrap();
+        kept_pod(&db, "pod-kept", None, KEPT_AT);
+        let name = db.pod_owner_prefix().unwrap().intent_name(1);
+        let cloud = FakePods::default();
+        let mut gone = false;
+        match answer {
+            IdleAnswer::FailedRead => {
+                cloud.seed("pod-kept", &name, true);
+                cloud.refuse_next_reads.set(1);
+            }
+            IdleAnswer::NoEndpoint => cloud.seed("pod-kept", &name, false),
+            IdleAnswer::Exited => {
+                cloud.seed("pod-kept", &name, true);
+                cloud
+                    .statuses
+                    .borrow_mut()
+                    .insert("pod-kept".into(), PodStatus::Exited);
+            }
+            IdleAnswer::NotFound => gone = true,
+            IdleAnswer::Terminated => {
+                cloud.seed("pod-kept", &name, false);
+                cloud
+                    .statuses
+                    .borrow_mut()
+                    .insert("pod-kept".into(), PodStatus::Terminated);
+                gone = true;
+            }
+        }
+
+        let (run, endpoint) =
+            resolve_run(&db, &cloud, &run_args(&[]), &[], "abc", Duration::ZERO).unwrap();
+
+        assert_eq!((run.pod_id, endpoint), (None, None), "{answer:?}");
+        let record = db.pod_record("pod-kept").unwrap().unwrap();
+        let expected = if gone { "terminated" } else { "idle" };
+        assert_eq!(record.status, expected, "{answer:?}");
+        assert_eq!(
+            db.reap_protection()
+                .unwrap()
+                .pod_ids
+                .contains(&"pod-kept".to_string()),
+            !gone,
+            "{answer:?}"
+        );
+        if gone {
+            assert_eq!(record.updated_at, KEPT_AT, "{answer:?}");
+        } else {
+            reap(&db, &cloud, false).unwrap();
+            assert!(cloud.deleted.borrow().is_empty(), "{answer:?}: reaped");
+        }
+    }
+}
+
+/// Why a `run` cannot take the older of two idle pods.
+#[derive(Debug, Clone, Copy)]
+enum Untakeable {
+    OverThePriceCap,
+    FailedRead,
+    Gone,
+    /// A live run records it, so the claim is refused.
+    Held,
+}
+
+/// An idle pod a `run` cannot take does not hide a younger one: the run takes that and rents nothing. Mutation: give
+/// up on the idle pods at the first that cannot be taken, at each of the places one is passed over.
+#[test]
+fn an_idle_pod_that_cannot_be_taken_does_not_hide_the_next() {
+    for older in [
+        Untakeable::OverThePriceCap,
+        Untakeable::FailedRead,
+        Untakeable::Gone,
+        Untakeable::Held,
+    ] {
+        let db = Db::open(":memory:").unwrap();
+        let args = run_args(&["--max-price-per-hour", "1.0"]);
+        if matches!(older, Untakeable::Held) {
+            stored_sweep(&db, "run-live", &args, &[], &live_owner(), None);
+        }
+        let cost = matches!(older, Untakeable::OverThePriceCap).then_some(2.0);
+        kept_pod(&db, "pod-old", cost, "2026-01-01T00:00:00Z");
+        kept_pod(&db, "pod-new", None, "2026-01-02T00:00:00Z");
+        let cloud = FakePods::default();
+        if !matches!(older, Untakeable::Gone) {
+            cloud.seed("pod-old", "poot-orch-x-i1", true);
+        }
+        cloud.seed("pod-new", "poot-orch-x-i2", true);
+        match older {
+            Untakeable::OverThePriceCap | Untakeable::Gone => {}
+            Untakeable::FailedRead => cloud.refuse_next_reads.set(1),
+            Untakeable::Held => db.set_pod("run-live", "pod-old", None, None).unwrap(),
+        }
+
+        let (run, endpoint) = resolve_run(
+            &db,
+            &cloud,
+            &args,
+            &named_models(&["m"]),
+            "abc",
+            Duration::ZERO,
+        )
+        .unwrap();
+
+        assert_eq!(run.pod_id.as_deref(), Some("pod-new"), "{older:?}");
+        assert!(endpoint.is_some(), "{older:?}");
+        assert_eq!(cloud.created.get(), 0, "{older:?}");
+        let expected = match older {
+            Untakeable::Gone => "terminated",
+            _ => "idle",
+        };
+        assert_eq!(
+            db.pod_record("pod-old").unwrap().unwrap().status,
+            expected,
+            "{older:?}"
+        );
+    }
 }

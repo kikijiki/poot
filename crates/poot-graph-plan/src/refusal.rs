@@ -379,6 +379,26 @@ pub enum Capability {
         /// The rows of the pool being written.
         pool_slots: usize,
     },
+    /// A divide on an Intel NPU whose divisor is not one the device's divide is correct for (POOT-1704, POOT-1716):
+    /// a literal outside the finite-reciprocal range, or a computed value the graph does not prove inside
+    /// `[2^floor_log2, ceiling]` or `[-ceiling, -2^floor_log2]`. The vendor compiler clamps a computed FP16 divisor
+    /// from below, so a zero or smaller one returns a wrong finite value, and a value past `ceiling` can saturate an
+    /// FP16 overflow.
+    DivisorRange {
+        /// The least power of two a computed divisor's magnitude is proven at least.
+        floor_log2: i32,
+        /// The value its magnitude is proven at most, with one proven sign.
+        ceiling: u32,
+    },
+    /// A divide on an Intel NPU by a square root whose operand the graph does not prove inside
+    /// `[2^floor_log2, ceiling]` (POOT-1704): the vendor compiler clamps the value under a divisor's root to a range
+    /// inside that one, and the device's root of a smaller value can be zero.
+    RadicandRange {
+        /// The least power of two the value under the root is proven at least.
+        floor_log2: i32,
+        /// The value it is proven at most.
+        ceiling: u32,
+    },
 }
 
 /// What a fused region step cannot be lowered to, by the region's arithmetic.
@@ -802,6 +822,20 @@ impl fmt::Display for Capability {
             Capability::ScatterSlotRange { pool_slots } => write!(
                 f,
                 "the slot map of a row write into {pool_slots} rows is not declared inside [-1, {pool_slots}), and the target checks no index"
+            ),
+            Capability::DivisorRange {
+                floor_log2,
+                ceiling,
+            } => write!(
+                f,
+                "the target's divide is correct only for a finite literal divisor with a finite reciprocal or a divisor the graph proves inside [2^{floor_log2}, {ceiling}] or [-{ceiling}, -2^{floor_log2}], and this divisor is neither"
+            ),
+            Capability::RadicandRange {
+                floor_log2,
+                ceiling,
+            } => write!(
+                f,
+                "the target's divide by a square root is correct only where the graph proves the value under the root inside [2^{floor_log2}, {ceiling}], and it does not"
             ),
         }
     }

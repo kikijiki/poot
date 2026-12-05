@@ -57,18 +57,19 @@ impl VendorCompilerId {
 /// result of a region, `max |narrowed - reference| / max |reference|`. The F16 types of the narrowed graph describe
 /// the region's *interface* (what crosses its boundary), not a claim about every interior value: the interior
 /// precision of a narrowed region is the vendor compiler's, at the compiler version the device rows pin
-/// (`poot-npu/npu-stack.pin`). A vendor compiler may compute an interior chain wider than the graph declares, and
-/// the Intel NPU's does: the first rmsnorm of Qwen2.5-0.5B's layer 3 squares a massive activation (about 848, so
-/// 7.2e5) past F16's range, which a literal F16 evaluation of the graph turns into infinity (the CPU oracle's
-/// evaluation of the narrowed graph does exactly that and diverges from layer 3 on), while the device stays
-/// within the bound of the F32 evaluation. So the CPU evaluation of the narrowed graph is not the reference, and
-/// a compiler that does not keep that interior width is outside the contract until the rows are re-validated.
+/// (`poot-npu/npu-stack.pin`). A vendor compiler may compute an interior wider than the graph declares, and the
+/// Intel NPU's `RMS`, which a norm runs as (POOT-1704), does: the first rmsnorm of Qwen2.5-0.5B's layer 3 squares
+/// a massive activation (about 848, so 7.2e5) past F16's range, which a literal F16 evaluation of the graph turns
+/// into infinity (the CPU oracle's evaluation of the narrowed graph does exactly that and diverges from layer 3
+/// on), while the device stays within the bound of the F32 evaluation. So the CPU evaluation of the narrowed graph
+/// is not the reference, and a compiler that does not keep that interior width is outside the contract until the
+/// rows are re-validated.
 ///
 /// The bound is a measured tolerance of the region classes the hardware rows ran, recorded here, not a proof for
 /// any graph: a value with no contract is refused, never narrowed. Two figures are recorded, for two classes. The
 /// contract's own `max_relative_error_ppm` is the fragment-class figure (a block's MLP and attention core). The
 /// whole-step figure is wider: measured over 24 chained layers and two chunks of Qwen2.5-0.5B, the worst KV error is
-/// 1.9e-2 and the logits error 8.3e-3, held to a tier 2 bound of 4e-2 by `poot-npu-rows`'s `vpu_qwen_prompt`.
+/// 1.9e-2 and the logits error 6.0e-3, held to a tier 2 bound of 4e-2 by `poot-npu-rows`'s `vpu_qwen_prompt`.
 ///
 /// Literals (POOT-1180). A finite F32 literal past FP16's range is refused (`Capability::NarrowingRange`), except as the operand of an `Add`
 /// or `Sub` in a narrowed region: there a magnitude that large is a sentinel acting as an infinity (an attention
@@ -96,8 +97,19 @@ impl VendorCompilerId {
 ///
 /// What the checks do not see: they read only what crosses the region's boundary. An overflow inside the region can
 /// still saturate, and the result then lands anywhere (`(40000 + 40000) - 40000` returns 25504), so it is not
-/// detected (POOT-1703). Divide by a zero or very small divisor returns a wrong finite value, which no range
-/// check refuses (POOT-1704).
+/// detected (POOT-1703).
+///
+/// Divides (POOT-1704, POOT-1716). The vendor compiler clamps a computed FP16 divisor to `[1e-4, 65504]` (the
+/// value under the root where the divisor is a square root), so bare `Divide` returns a wrong finite value for a
+/// negative, zero or smaller divisor, and a divisor at or past `2^14` can return zero (its FP16 reciprocal flushes
+/// below `2^-14`); no check of a result refuses either. So a region's divides are decided at planning. The RMS norm
+/// (`x / sqrt(sum(x * x) / n + epsilon)` over the last axis, with a positive literal epsilon finite and nonzero in
+/// FP16 and each interior value read once) runs as the compiler's `RMS` op with per-row `0.125` pre-scaling when
+/// `max(|x|) > 8192` so rows of RMS up to `65504` stay accurate, and the SiLU runs as its `Swish`. Any other
+/// computed divisor is proven inside `[2^-13, 65504]` or `[-65504, -2^-13]` (above `2^14` or negative, both operands
+/// are pre-scaled by `+-0.125` where `|d| > 8192` and `+-1.0` otherwise; a square-root divisor's radicand is proven
+/// inside `[2^-13, 65504]`), a literal divisor is finite with a finite FP16 reciprocal, and everything else is
+/// refused (`Capability::DivisorRange`, `Capability::RadicandRange`).
 ///
 /// One interior value is held to the range all the same: the logits a greedy sampling pick reads never cross the
 /// boundary once the pick runs in the region, so the pick enforces the strict edge of results itself and takes a

@@ -631,6 +631,16 @@ impl NpuLowering for Rewriting {
         unreachable!("an Intel NPU tiles nothing")
     }
 
+    fn tile_serialized(
+        &self,
+        _: &poot_kernelgen::KernelRequest,
+        _: &[poot_kernelgen::SerializedBinding],
+        _: AieTargetId,
+        _: &AieCaps,
+    ) -> Result<Option<poot_kernelgen::AieRunTiling>, Capability> {
+        unreachable!("an Intel NPU tiles nothing")
+    }
+
     fn region_fits(
         &self,
         _: &Graph,
@@ -645,6 +655,10 @@ impl NpuLowering for Rewriting {
     fn narrow(&self, graph: &Graph, _: &VpuCaps) -> Result<Graph, EditError> {
         self.rewrites.fetch_add(1, AtomicOrdering::Relaxed);
         (self.rewrite)(graph)
+    }
+
+    fn form_native_ops(&self, graph: &Graph) -> Result<Graph, EditError> {
+        Ok(graph.clone())
     }
 
     fn supports_eqn(&self, _: &Graph, _: &Eqn, _: &VpuCaps) -> Result<(), Capability> {

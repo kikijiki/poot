@@ -2,8 +2,8 @@
 //! invocation can resume a sweep or reap the pod it recorded.
 //!
 //! Tables: `runs` (one row per sweep or exec, its pod, its phase), `model_runs` (per-model progress),
-//! `pods` (worker records), `create_intents`, `ledger` and `halts` (the spend side). A create intent is
-//! committed before the create call, so a pod can always be found again by its name.
+//! `pods` (worker records), `create_intents`, `ledger`, `pod_holders` and `halts` (the spend side). A create
+//! intent is committed before the create call, so a pod can always be found again by its name.
 //!
 //! Ownership is split by semantic area (ADR 0096): `core` owns the `Db` handle, the schema and the version
 //! gate, `reset` the one way to change schema, `runs` the sweep/exec run lifecycle, `pods` the worker records,
@@ -24,20 +24,20 @@ mod spend;
 
 pub(crate) use core::{Db, SchemaFound};
 pub(crate) use intents::{IntentOutcome, NewIntent, OpenIntent};
-pub(crate) use pods::{Pod, pick_idle_pod};
+pub(crate) use pods::{Pod, idle_pods};
 pub(crate) use reset::{ResetFacts, ResetSource, Unanswered, stored_schema};
 pub(crate) use runs::{
-    ClaimAdmission, ClaimRefused, ExecOwner, ExecReapReport, ExpiredWarm, PodClaim, ReapProtection,
-    Run, WarmExec,
+    ClaimAdmission, ClaimRefused, ExecOwner, ExecReapReport, ExpiredWarm, OnClaimCommitted,
+    PodClaim, ReapProtection, Run, WarmExec,
 };
-pub(crate) use spend::{Halt, HaltKind, LedgerPod, PodStop};
+pub(crate) use spend::{Halt, HaltKind, LedgerPod, PodHold, PodStop};
 
 /// Every pod this orchestrator creates is named `poot-orch-<state id>-i<create intent id>`.
 const POD_NAME_PREFIX: &str = "poot-orch-";
 
 /// The schema version this build writes. A database with another version is refused (no migrations):
 /// `state reset` is the only way to change it.
-pub(crate) const SCHEMA_VERSION: i64 = 5;
+pub(crate) const SCHEMA_VERSION: i64 = 6;
 
 /// The name prefix of every pod created against one state database: the only thing `reap` selects by.
 ///

@@ -77,7 +77,8 @@ A model that ships a chat template answers the prompt as a user turn of it and p
 
 :::note
 The AMD XDNA2 and Intel NPUs are experimental: `--backend xdna` or `vpu` opens one in a build with that feature, and no
-server or command runs a model on either yet. `poot-serve` can also split a model by step width over two devices (`--wide-device`); see
+server or command runs a whole model on either yet. `poot-serve` can also split a model by step width over two devices
+(`--wide-device`), an Intel NPU running the earlier pieces of each prompt; see
 [the width split](../architecture/npu.mdx#width-split).
 :::
 

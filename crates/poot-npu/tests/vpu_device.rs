@@ -262,8 +262,40 @@ fn f32_boundary() -> Row {
     }
 }
 
+/// `x / sum(exp(y - max(y)))` over two `[3, 5]` F16 slots: a divide by a computed divisor the lowering proves
+/// inside its range, a softmax's, one per row and broadcast along it.
+fn computed_divide_slots() -> Row {
+    let b = Builder::for_tests();
+    let x = b.slot_named(Slot::Activation, "x", f16(&[3, 5])).unwrap();
+    let y = b.slot_named(Slot::Activation, "y", f16(&[3, 5])).unwrap();
+    let maximum = b.reduce(RedOp::Max, y, 1, true).unwrap();
+    let shifted = b.binary(ElementwiseBinOp::Sub, y, maximum).unwrap();
+    let exponential = b.unary(ElementwiseUnOp::Exp, shifted).unwrap();
+    let divisor = b.reduce(RedOp::Sum, exponential, 1, true).unwrap();
+    let out = b.binary(ElementwiseBinOp::Div, x, divisor).unwrap();
+    let graph = b.finish(out).unwrap();
+    let steps = (0..2)
+        .map(|s| {
+            let mut step = x_step("x", &[3, 5], move |i| ((i + 3 * s) % 9) as f32 - 4.0);
+            step.extend(x_step("y", &[3, 5], move |i| {
+                ((i * 2 + s) % 7) as f32 * 0.5 + 0.5
+            }));
+            step
+        })
+        .collect();
+    Row {
+        fixture: Fixture {
+            name: "computed_divide_slots",
+            graph,
+            store: WeightStore::builder().build(),
+            steps,
+        },
+        exact: false,
+    }
+}
+
 /// `op(x, y)` over two `[3, 5]` F16 slots whose values stay small enough that every step is exactly
-/// representable (or, when `exact` is false, within FP16 tolerance). `y` is never zero, so a division is defined.
+/// representable (or, when `exact` is false, within FP16 tolerance).
 fn binary_slots(name: &'static str, op: ElementwiseBinOp, exact: bool) -> Row {
     let b = Builder::for_tests();
     let x = b.slot_named(Slot::Activation, "x", f16(&[3, 5])).unwrap();
@@ -463,7 +495,7 @@ fn bank() -> Vec<Row> {
         binary_slots("sub_slots", ElementwiseBinOp::Sub, true),
         binary_slots("max_slots", ElementwiseBinOp::Max, true),
         binary_slots("ge_slots", ElementwiseBinOp::Ge, true),
-        binary_slots("div_slots", ElementwiseBinOp::Div, false),
+        computed_divide_slots(),
         unary_slot("neg_slot", ElementwiseUnOp::Neg, true),
         unary_slot("sqrt_slot", ElementwiseUnOp::Sqrt, false),
         reduce_max_rows(),
@@ -544,6 +576,212 @@ fn a_gather_by_i32_indices_returns_its_rows_on_the_npu() {
         &oracle(&fixture.steps[0]),
         true,
     );
+}
+
+/// One step's I32 activation `name` of `shape`.
+fn i32_step(name: &str, shape: &[usize], words: Vec<i32>) -> poot_eval::test_support::StepFixture {
+    poot_eval::test_support::StepFixture {
+        key: vpu_common::slot_key(name),
+        tensor: poot_tensor::HostTensor::i32(shape.to_vec(), words),
+    }
+}
+
+/// I32 sums and products are exact words that wrap, over the whole range: past FP16's and FP32's exact
+/// integers, and past the ends of the range. Two operands from slots and one literal, as a block address is
+/// computed.
+///
+/// Mutation: lower the I32 `Multiply` to `VpuOp::Add` in `lower_eqn`'s word arm; the products differ.
+#[test]
+fn i32_sums_and_products_are_exact_words_that_wrap_on_the_npu() {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let b = Builder::for_tests();
+    let words = |name: &str| {
+        b.slot_named(
+            Slot::Activation,
+            name,
+            TensorType::new(vec![1, 12], DType::I32),
+        )
+        .unwrap()
+    };
+    let (x, y) = (words("x"), words("y"));
+    let sum = b.binary(ElementwiseBinOp::Add, x, y).unwrap();
+    let product = b.binary(ElementwiseBinOp::Mul, x, y).unwrap();
+    let address = b
+        .binary_scalar(ElementwiseBinOp::Mul, x, Scalar::I32(16))
+        .unwrap();
+    let out = b.concat(0, &[sum, product, address]).unwrap();
+    let graph = b.finish(out).unwrap();
+    let x_words = vec![
+        0,
+        1,
+        -1,
+        2047,
+        2049,
+        65_537,
+        16_777_217,
+        123_456_789,
+        1 << 30,
+        i32::MAX,
+        i32::MIN,
+        134_217_727,
+    ];
+    let y_words = vec![
+        7,
+        2_147_483_646,
+        -1,
+        2049,
+        2049,
+        65_537,
+        3,
+        -987_654_321,
+        5,
+        1,
+        -1,
+        16,
+    ];
+    let steps = [(x_words.clone(), y_words.clone()), (y_words, x_words)]
+        .into_iter()
+        .map(|(x, y)| vec![i32_step("x", &[1, 12], x), i32_step("y", &[1, 12], y)])
+        .collect();
+    let fixture = Fixture {
+        name: "i32_words",
+        graph,
+        store: WeightStore::builder().build(),
+        steps,
+    };
+    let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+    let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outputs.len(), fixture.steps.len());
+    for (step, (got, inputs)) in outputs.iter().zip(&fixture.steps).enumerate() {
+        assert_eq!(
+            got.as_i32().expect("I32 words"),
+            oracle(inputs).as_i32().expect("I32 words"),
+            "step {step}"
+        );
+    }
+}
+
+/// The paged cache's logical view, as the models trace it: the pool read through a block table, the slot of
+/// every position computed in I32 on the device. The pool holds 65536 slots, so a slot address computed in FP16
+/// would name another row, and the table names the last block, a block past FP16's exact integers' slots and the
+/// first.
+///
+/// Mutation: lower the I32 `Add` to `VpuOp::Multiply` in `lower_eqn`'s word arm; other rows are read.
+#[test]
+fn a_paged_cache_view_reads_the_blocks_its_table_names_on_the_npu() {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    const SLOTS: usize = 65_536;
+    const BLOCK: usize = 16;
+    let b = Builder::for_tests();
+    let pool = b.constant("pool", f16(&[SLOTS, 2, 4])).unwrap();
+    let table = b
+        .slot_named(
+            Slot::Activation,
+            "table",
+            TensorType::new(vec![2, 4], DType::I32),
+        )
+        .unwrap();
+    let view = poot_graph_ir::ops::paged_view(
+        &b,
+        pool,
+        table,
+        std::num::NonZeroUsize::new(BLOCK).unwrap(),
+    )
+    .unwrap();
+    let graph = b.finish(view).unwrap();
+    // Every value is an exact FP16 integer, and neighbouring slots differ.
+    let store = store(&[constant("pool", &[SLOTS, 2, 4], |i| (i % 2039) as f32)]);
+    let steps = [
+        vec![4095, 0, 2049, 257, 1, 4094, 128, 3000],
+        vec![7, 4095, 4095, 0, 2048, 2047, 513, 1025],
+    ]
+    .into_iter()
+    .map(|blocks| vec![i32_step("table", &[2, 4], blocks)])
+    .collect();
+    let fixture = Fixture {
+        name: "paged_view",
+        graph,
+        store,
+        steps,
+    };
+    let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+    let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outputs.len(), fixture.steps.len());
+    for (step, (got, inputs)) in outputs.iter().zip(&fixture.steps).enumerate() {
+        assert_matches(fixture.name, step, got, &oracle(inputs), true);
+    }
+}
+
+/// POOT-1735: updating a non-leading cache axis (`DynamicUpdateSlice` on `axis = 2`) from per-row slices of a
+/// transposed projection (`MatMul -> Reshape([2, 8, 2, 64]) -> Transpose([0, 2, 1, 3]) -> Slice(axis = 0)`) writes
+/// each row's own slice on the NPU.
+///
+/// Mutation: emit `ScatterUpdate` directly on `axis = 2` in `lower_update_slice` without flattening `0..=axis` into
+/// axis 0; `vpux-compiler` 8.3's `ResolveScatterUpdateByTranspose` + `UpstreamSlice` miscomputes the second row's
+/// slice offset as `1 * 64` instead of `1 * 8 * 2 * 64` and writes the first row's elements into row 1.
+#[test]
+fn a_sliced_transposed_row_updates_a_non_leading_axis_on_the_npu() {
+    let Some(mut npu) = npu() else { return };
+    let target = npu.engine.device().target();
+    let b = Builder::for_tests();
+    let x = b
+        .slot_named(Slot::Activation, "x", f16(&[2, 8, 128]))
+        .unwrap();
+    let st = b
+        .slot_named(Slot::Activation, "st", f16(&[2, 2, 32, 64]))
+        .unwrap();
+    let p0 = b
+        .slot_named(Slot::Activation, "p0", TensorType::new(vec![], DType::I32))
+        .unwrap();
+    let p1 = b
+        .slot_named(Slot::Activation, "p1", TensorType::new(vec![], DType::I32))
+        .unwrap();
+    let w = b.constant("w", f16(&[128, 128])).unwrap();
+    let mm = b.matmul(x, w).unwrap();
+    let rs = b.reshape(mm, vec![2, 8, 2, 64]).unwrap();
+    let tr = b.transpose(rs, vec![0, 2, 1, 3]).unwrap();
+    let s0 = b.slice(tr, 0, 0, 1).unwrap();
+    let s1 = b.slice(tr, 0, 1, 2).unwrap();
+    let c0 = b.slice(st, 0, 0, 1).unwrap();
+    let c1 = b.slice(st, 0, 1, 2).unwrap();
+    let u0 = b.dynamic_update_slice_dyn(c0, s0, p0, 2).unwrap();
+    let u1 = b.dynamic_update_slice_dyn(c1, s1, p1, 2).unwrap();
+    let out = b.concat(0, &[u0, u1]).unwrap();
+    let graph = b.finish(out).unwrap();
+    // Small integer inputs and weights keep every dot product exact in FP16.
+    let store = store(&[constant("w", &[128, 128], |i| ((i % 7) as f32) - 3.0)]);
+    let steps = [(0, 8), (4, 16)]
+        .into_iter()
+        .enumerate()
+        .map(|(s, (at0, at1))| {
+            let mut step = x_step("x", &[2, 8, 128], move |i| {
+                (((i + s * 17) % 11) as f32) - 5.0
+            });
+            step.extend(x_step("st", &[2, 2, 32, 64], move |i| {
+                ((i + s * 5) % 13) as f32
+            }));
+            step.push(i32_step("p0", &[], vec![at0]));
+            step.push(i32_step("p1", &[], vec![at1]));
+            step
+        })
+        .collect();
+    let fixture = Fixture {
+        name: "sliced_transposed_dus",
+        graph,
+        store,
+        steps,
+    };
+    let mut oracle = oracle_for(&fixture.graph, &fixture.store);
+    let outputs = poot_executor_parity::run_outputs(&mut npu.engine, target, &fixture)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(outputs.len(), fixture.steps.len());
+    for (step, (got, inputs)) in outputs.iter().zip(&fixture.steps).enumerate() {
+        assert_matches(fixture.name, step, got, &oracle(inputs), true);
+    }
 }
 
 /// The whole program is one graph: the vendor compiler runs once however many equations it holds, and each

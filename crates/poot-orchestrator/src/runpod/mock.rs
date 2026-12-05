@@ -19,6 +19,8 @@ pub(crate) struct MockState {
     pub(crate) next_creates: VecDeque<(u16, String)>,
     /// Whether the GPU catalog lists `NVIDIA GeForce RTX 3090`.
     pub(crate) catalog_lists_gpu: bool,
+    /// Hourly USD price of `NVIDIA GeForce RTX 3090` in the catalog and in default 201 create answers.
+    pub(crate) gpu_price: f64,
     /// `true` closes the connection on `POST /v2/pods` without answering: a create whose outcome is unknown.
     pub(crate) drop_create: bool,
     /// The body of `GET /v2/pods` while the mock rents nothing.
@@ -31,6 +33,8 @@ pub(crate) struct MockState {
     pub(crate) booting_reads: u32,
     /// `true` answers `GET /v2/pods` with a 503.
     pub(crate) list_fails: bool,
+    /// Run while `GET /v2/billing/balance` is served: overrides `balance` so a test can model late-posting steps.
+    pub(crate) on_balance: Option<Box<dyn FnMut() -> Option<f64> + Send>>,
     /// Run while `GET /v2/account/limits` is served: a test moves its clock here to make that read slow.
     pub(crate) on_limits: Option<Box<dyn FnMut() + Send>>,
     /// How many creates have made a pod: pod ids are `pod-1`, `pod-2`, and so on, never reused.
@@ -74,11 +78,13 @@ impl Mock {
             create: (201, POD_WITH_PRICE.to_string()),
             next_creates: VecDeque::new(),
             catalog_lists_gpu: true,
+            gpu_price: 0.22,
             drop_create: false,
             pods: NO_PODS.to_string(),
             rented: None,
             booting_reads: 0,
             list_fails: false,
+            on_balance: None,
             on_limits: None,
             pods_made: 0,
             requests: Vec::new(),
@@ -124,16 +130,22 @@ impl Mock {
                 let mut state = served.lock().unwrap();
                 state.requests.push(format!("{method} {path}"));
                 let (status, body) = match (method, path) {
-                    ("GET", "/v2/billing/balance") => match state.balance {
-                        Some(amount) => (
-                            200,
-                            format!(r#"{{"balanceAmount":{amount},"billingMode":"PREPAID"}}"#),
-                        ),
-                        None => (
-                            503,
-                            r#"{"title":"Unavailable","status":503,"detail":"down"}"#.into(),
-                        ),
-                    },
+                    ("GET", "/v2/billing/balance") => {
+                        let balance = match &mut state.on_balance {
+                            Some(hook) => hook(),
+                            None => state.balance,
+                        };
+                        match balance {
+                            Some(amount) => (
+                                200,
+                                format!(r#"{{"balanceAmount":{amount},"billingMode":"PREPAID"}}"#),
+                            ),
+                            None => (
+                                503,
+                                r#"{"title":"Unavailable","status":503,"detail":"down"}"#.into(),
+                            ),
+                        }
+                    }
                     ("GET", "/v2/account/limits") => {
                         if let Some(hook) = &mut state.on_limits {
                             hook();
@@ -147,10 +159,13 @@ impl Mock {
                         )
                     }
                     ("GET", "/v2/catalog/gpus") => {
+                        let price = state.gpu_price;
                         let gpus = if state.catalog_lists_gpu {
-                            r#"{"id":"NVIDIA GeForce RTX 3090","name":"RTX 3090","secure":true,"community":true,"price":{"community":0.22,"secure":0.22}}"#
+                            format!(
+                                r#"{{"id":"NVIDIA GeForce RTX 3090","name":"RTX 3090","secure":true,"community":true,"price":{{"community":{price},"secure":{price}}}}}"#
+                            )
                         } else {
-                            ""
+                            String::new()
                         };
                         (200, format!(r#"{{"gpus":[{gpus}]}}"#))
                     }
@@ -166,7 +181,8 @@ impl Mock {
                             let name = asked["name"].as_str().unwrap_or_default().to_string();
                             if status == 201 {
                                 body = format!(
-                                    r#"{{"id":"{id}","name":"{name}","status":"PROVISIONING","cost":0.22}}"#
+                                    r#"{{"id":"{id}","name":"{name}","status":"PROVISIONING","cost":{}}}"#,
+                                    state.gpu_price
                                 );
                             }
                             state.pods_made += 1;
@@ -175,7 +191,10 @@ impl Mock {
                             });
                         } else if status == 201 && body == POD_WITH_PRICE {
                             state.pods_made += 1;
-                            body = POD_WITH_PRICE.replace("pod-1", &id);
+                            body = format!(
+                                r#"{{"id":"{id}","name":"n","status":"PROVISIONING","cost":{}}}"#,
+                                state.gpu_price
+                            );
                         }
                         if state.drop_create {
                             continue;

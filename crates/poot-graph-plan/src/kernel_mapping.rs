@@ -547,6 +547,16 @@ mod tests {
             unreachable!("finalization asks no tiling question")
         }
 
+        fn tile_serialized(
+            &self,
+            _request: &poot_kernelgen::KernelRequest,
+            _bindings: &[poot_kernelgen::SerializedBinding],
+            _target: AieTargetId,
+            _caps: &AieCaps,
+        ) -> Result<Option<poot_kernelgen::AieRunTiling>, Capability> {
+            unreachable!("finalization asks no tiling question")
+        }
+
         fn region_fits(
             &self,
             _graph: &Graph,
@@ -563,6 +573,10 @@ mod tests {
             _graph: &Graph,
             _caps: &poot_target::VpuCaps,
         ) -> Result<Graph, poot_graph_ir::EditError> {
+            unreachable!("finalization asks no Intel question")
+        }
+
+        fn form_native_ops(&self, _graph: &Graph) -> Result<Graph, poot_graph_ir::EditError> {
             unreachable!("finalization asks no Intel question")
         }
 

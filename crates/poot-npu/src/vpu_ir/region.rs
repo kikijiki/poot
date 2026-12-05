@@ -83,6 +83,8 @@ impl VpuOp {
             VpuOp::Exp
             | VpuOp::Negative
             | VpuOp::Sqrt
+            | VpuOp::Rms { .. }
+            | VpuOp::Swish
             | VpuOp::ReduceSum { .. }
             | VpuOp::ReduceMax { .. }
             | VpuOp::Reshape
@@ -94,6 +96,7 @@ impl VpuOp {
             | VpuOp::Subtract
             | VpuOp::Multiply
             | VpuOp::Divide
+            | VpuOp::ScaledDivide { .. }
             | VpuOp::Maximum
             | VpuOp::GreaterEqual
             | VpuOp::GreedyPick
@@ -552,14 +555,40 @@ fn lower_node(e: &mut Emitter, node: &VpuNode) -> Result<(), VpuEmitError> {
         )
     };
     let out = match &node.op {
-        VpuOp::Add => binary(e, &name, "Add"),
+        VpuOp::Add => lower_add(e, node, &name, &operands, &shapes, &elems),
         VpuOp::Subtract => binary(e, &name, "Subtract"),
         VpuOp::Multiply => binary(e, &name, "Multiply"),
         VpuOp::Divide => binary(e, &name, "Divide"),
+        VpuOp::ScaledDivide { negative } => {
+            if elems[0] != node.out.elem || elems[1] != node.out.elem || elems[0] == VpuElem::I32 {
+                return Err(out_of_range());
+            }
+            lower_scaled_divide(e, node, &name, &operands, &shapes, *negative)
+        }
         VpuOp::Maximum => binary(e, &name, "Maximum"),
         VpuOp::Exp => e.op_layer(&name, "Exp", "opset1", "", &with(&operands), &node.out),
         VpuOp::Negative => e.op_layer(&name, "Negative", "opset1", "", &with(&operands), &node.out),
         VpuOp::Sqrt => e.op_layer(&name, "Sqrt", "opset1", "", &with(&operands), &node.out),
+        VpuOp::Swish => e.op_layer(&name, "Swish", "opset4", "", &with(&operands), &node.out),
+        VpuOp::Rms { epsilon } => {
+            let width = shapes[0].last().copied();
+            let (Some(width), true) = (
+                width,
+                shapes[0] == node.out.shape
+                    && elems[0] == node.out.elem
+                    && elems[0] != VpuElem::I32,
+            ) else {
+                return Err(out_of_range());
+            };
+            lower_rms(
+                e,
+                node,
+                &name,
+                &operands[0],
+                width,
+                f32::from_bits(*epsilon),
+            )
+        }
         VpuOp::GreaterEqual => {
             // The comparison is boolean; poot's `Ge` is the operands' element type holding 1 or 0.
             let flags = e.op_layer_as(
@@ -702,8 +731,16 @@ fn lower_node(e: &mut Emitter, node: &VpuNode) -> Result<(), VpuEmitError> {
         VpuOp::DynamicUpdateSlice { axis } => {
             let fits = *axis < shapes[0].len()
                 && shapes[1].len() == shapes[0].len()
+                && shapes[1][..*axis] == shapes[0][..*axis]
                 && shapes[1][*axis] <= shapes[0][*axis]
-                && shapes[2].is_empty();
+                && shapes[1][*axis + 1..] == shapes[0][*axis + 1..]
+                && shapes[2].is_empty()
+                && shapes[0][..=*axis]
+                    .iter()
+                    .copied()
+                    .try_fold(1usize, usize::checked_mul)
+                    .and_then(|rows| i32::try_from(rows).ok())
+                    .is_some();
             if !fits {
                 return Err(out_of_range());
             }
@@ -749,6 +786,330 @@ fn lower_node(e: &mut Emitter, node: &VpuNode) -> Result<(), VpuEmitError> {
     e.ports.push(out);
     e.types.push(node.out.clone());
     Ok(())
+}
+
+/// `Add`. When both operands are tensors and at least one is narrower than the sum, each narrower operand is
+/// expanded with an explicit `Broadcast` (`opset3`) to the sum's shape and the `Add` carries
+/// `auto_broadcast="none"`. With `auto_broadcast="numpy"`, OpenVINO's frontend strips an explicit `Broadcast`
+/// before `vpux-compiler` fuses and decomposes masked grouped-query attention (`rows >= 2`, `kv_heads <
+/// q_heads`), where `DecomposeAttention` (compiler 8.3) reshapes an unexpanded `[rows, 1, tokens, cap]` mask to
+/// `rows * kv_heads` heads beside `rows * q_heads` scores and aborts on `IE.Add` shape inference. Rank-0 scalar
+/// operands keep `auto_broadcast="numpy"` so constant folding does not materialize a full-tensor constant in the
+/// weight blob.
+fn lower_add(
+    e: &mut Emitter,
+    node: &VpuNode,
+    name: &str,
+    operands: &[Port],
+    shapes: &[Vec<usize>],
+    elems: &[VpuElem],
+) -> Port {
+    let inputs = [
+        (&operands[0], &shapes[0], elems[0]),
+        (&operands[1], &shapes[1], elems[1]),
+    ];
+    if shapes[0].is_empty()
+        || shapes[1].is_empty()
+        || (shapes[0] == node.out.shape && shapes[1] == node.out.shape)
+    {
+        return e.op_layer(
+            name,
+            "Add",
+            "opset1",
+            r#"<data auto_broadcast="numpy"/>"#,
+            &[
+                (operands[0].clone(), operands[0].precision),
+                (operands[1].clone(), operands[1].precision),
+            ],
+            &node.out,
+        );
+    }
+    let target = e.i64_vec(&node.out.shape);
+    let expand =
+        |e: &mut Emitter, side: &str, (port, shape, elem): (&Port, &Vec<usize>, VpuElem)| {
+            if *shape == node.out.shape {
+                return (port.clone(), port.precision);
+            }
+            let expanded = e.op_layer(
+                &format!("{name}_{side}"),
+                "Broadcast",
+                "opset3",
+                r#"<data mode="numpy"/>"#,
+                &[(port.clone(), port.precision), (target.clone(), "I64")],
+                &VpuTensor {
+                    elem,
+                    shape: node.out.shape.clone(),
+                },
+            );
+            let precision = expanded.precision;
+            (expanded, precision)
+        };
+    let lhs = expand(e, "lhs", inputs[0]);
+    let rhs = expand(e, "rhs", inputs[1]);
+    e.op_layer(
+        name,
+        "Add",
+        "opset1",
+        r#"<data auto_broadcast="none"/>"#,
+        &[lhs, rhs],
+        &node.out,
+    )
+}
+
+/// Threshold above which a computed divisor or row max-magnitude is pre-scaled by [`RESCALE_FACTOR`] so the
+/// hardware's FP16 reciprocal never reaches the `16384` subnormal-flush cliff (`65504 * 0.125 = 8188 < 16384`).
+const RESCALE_THRESHOLD: f32 = 8192.0;
+
+/// Exact power-of-two scale factor (`2^-3`) applied to large divisors and large-magnitude RMS rows.
+const RESCALE_FACTOR: f32 = 0.125;
+
+/// `ScaledDivide`: branch-free operand rescaling for a computed divisor proven in `[2^-13, 65504]`
+/// (`negative == false`) or `[-65504, -2^-13]` (`negative == true`).
+///
+/// Multiplies both numerator and divisor by `+-0.125` where `|d| > 8192` and `+-1.0` otherwise, so the hardware
+/// `Divide` always receives a positive divisor inside `[2^-13, 8188]` — safely above the vendor compiler's `1e-4`
+/// clamp and with a 2x margin below the `16384` reciprocal-flush cliff. Because `0.125` is an exact power of two,
+/// scaling loses zero mantissa bits for normal numerators `|a| >= 2^-11`, and any smaller numerator over `|d| > 8192`
+/// has true quotient `< 2^-24` (subnormal in FP16 regardless).
+fn lower_scaled_divide(
+    e: &mut Emitter,
+    node: &VpuNode,
+    name: &str,
+    operands: &[Port],
+    shapes: &[Vec<usize>],
+    negative: bool,
+) -> Port {
+    let elem = node.out.elem;
+    let broadcast = r#"<data auto_broadcast="numpy"/>"#;
+    let d_tensor = VpuTensor {
+        elem,
+        shape: shapes[1].clone(),
+    };
+    let (cmp_kind, threshold_val, scaled_val, unit_val) = if negative {
+        ("Less", -RESCALE_THRESHOLD, -RESCALE_FACTOR, -1.0f32)
+    } else {
+        ("Greater", RESCALE_THRESHOLD, RESCALE_FACTOR, 1.0f32)
+    };
+    let threshold = e.float_const(elem, threshold_val);
+    let large = e.op_layer_as(
+        &format!("{name}_large"),
+        cmp_kind,
+        "opset1",
+        broadcast,
+        &[
+            (operands[1].clone(), operands[1].precision),
+            (threshold, elem.precision()),
+        ],
+        &Output {
+            precision: "BOOL",
+            tensor: &d_tensor,
+        },
+    );
+    let scaled_factor = e.float_const(elem, scaled_val);
+    let unit_factor = e.float_const(elem, unit_val);
+    let scale = e.op_layer(
+        &format!("{name}_scale"),
+        "Select",
+        "opset1",
+        broadcast,
+        &[
+            (large, "BOOL"),
+            (scaled_factor, elem.precision()),
+            (unit_factor, elem.precision()),
+        ],
+        &d_tensor,
+    );
+    let scaled_a = e.op_layer(
+        &format!("{name}_num"),
+        "Multiply",
+        "opset1",
+        broadcast,
+        &[
+            (operands[0].clone(), operands[0].precision),
+            (scale.clone(), elem.precision()),
+        ],
+        &node.out,
+    );
+    let scaled_d = e.op_layer(
+        &format!("{name}_den"),
+        "Multiply",
+        "opset1",
+        broadcast,
+        &[
+            (operands[1].clone(), operands[1].precision),
+            (scale, elem.precision()),
+        ],
+        &d_tensor,
+    );
+    e.op_layer(
+        name,
+        "Divide",
+        "opset1",
+        broadcast,
+        &[(scaled_a, elem.precision()), (scaled_d, elem.precision())],
+        &node.out,
+    )
+}
+
+/// One vendor `RMS` layer over `values` using `gamma` (ones of shape `[width]`) and `epsilon`.
+fn emit_rms_layer(
+    e: &mut Emitter,
+    name: &str,
+    values: &Port,
+    gamma: &Port,
+    epsilon: f32,
+    out: &VpuTensor,
+) -> Port {
+    let elem = out.elem;
+    let data = format!(
+        r#"<data axis="-1" elementwise_affine="true" epsilon="{epsilon}" output_type="{}"/>"#,
+        elem.element_type(),
+        epsilon = f64::from(epsilon),
+    );
+    let inputs = [
+        (values.clone(), values.precision),
+        (gamma.clone(), elem.precision()),
+    ];
+    e.op_layer(name, "RMS", "ie_internal_opset", &data, &inputs, out)
+}
+
+/// The vendor compiler's `RMS` of `values` over its last axis, `width` wide: `values * gamma /
+/// sqrt(mean(values^2) + epsilon)` with `gamma` a constant vector of ones, which the compiler's frontend requires
+/// as the op's second input.
+///
+/// The vendor `RMS` kernel returns zero for rows whose root-mean-square reaches `16384` (where `1 / rms` drops to
+/// FP16's subnormal range and flushes to zero). To keep every finite FP16 row (`|x| <= 65504`) accurate without
+/// flushing small rows, any row with `max(|x|) > 8192` is pre-scaled by `0.125`, bounding its scaled RMS below
+/// `8189`. When `epsilon` is negligible compared to `8192^2 / width` (true for all standard norms such as
+/// `1e-6`/`1e-5`), one `RMS` op runs over the conditionally scaled tensor; for large `epsilon` where `64 * epsilon`
+/// would shift the root by more than `1e-4`, two `RMS` ops (`epsilon` and `epsilon / 64`) are selected per row.
+fn lower_rms(
+    e: &mut Emitter,
+    node: &VpuNode,
+    name: &str,
+    values: &Port,
+    width: usize,
+    epsilon: f32,
+) -> Port {
+    let elem = node.out.elem;
+    let axis = node.out.shape.len() - 1;
+    let one = match elem {
+        VpuElem::F16 => VpuScalar::F16(poot_tensor::float::f32_to_f16(1.0)),
+        VpuElem::F32 => VpuScalar::F32(1.0f32.to_bits()),
+        VpuElem::I32 => unreachable!("the caller has checked that the element type is a float"),
+    };
+    let gamma = e.const_layer(
+        elem.element_type(),
+        elem.precision(),
+        &[width],
+        &one.le_bytes().repeat(width),
+    );
+    let broadcast = r#"<data auto_broadcast="numpy"/>"#;
+    let mut reduced_shape = node.out.shape.clone();
+    reduced_shape[axis] = 1;
+    let reduced = VpuTensor {
+        elem,
+        shape: reduced_shape,
+    };
+    let abs_x = e.op_layer(
+        &format!("{name}_abs"),
+        "Abs",
+        "opset1",
+        "",
+        &[(values.clone(), values.precision)],
+        &node.out,
+    );
+    let axes = e.i64_vec(&[axis]);
+    let max_x = e.op_layer(
+        &format!("{name}_max"),
+        "ReduceMax",
+        "opset1",
+        r#"<data keep_dims="true"/>"#,
+        &[(abs_x, elem.precision()), (axes, "I64")],
+        &reduced,
+    );
+    let threshold = e.float_const(elem, RESCALE_THRESHOLD);
+    let large = e.op_layer_as(
+        &format!("{name}_large"),
+        "Greater",
+        "opset1",
+        broadcast,
+        &[(max_x, elem.precision()), (threshold, elem.precision())],
+        &Output {
+            precision: "BOOL",
+            tensor: &reduced,
+        },
+    );
+    // For a row with max(|x|) > 8192, mean(x^2) > 8192^2 / width. Leaving epsilon unscaled under a 0.125
+    // pre-scale replaces eps by 64 * eps inside the root, whose relative shift is at most 31.5 * eps / mean(x^2).
+    let eps_shift = 31.5 * f64::from(epsilon) * (width as f64)
+        / (f64::from(RESCALE_THRESHOLD) * f64::from(RESCALE_THRESHOLD));
+    if eps_shift <= 1.0e-4 {
+        let down = e.float_const(elem, RESCALE_FACTOR);
+        let unit = e.float_const(elem, 1.0);
+        let scale = e.op_layer(
+            &format!("{name}_scale"),
+            "Select",
+            "opset1",
+            broadcast,
+            &[
+                (large, "BOOL"),
+                (down, elem.precision()),
+                (unit, elem.precision()),
+            ],
+            &reduced,
+        );
+        let scaled_x = e.op_layer(
+            &format!("{name}_scaled_in"),
+            "Multiply",
+            "opset1",
+            broadcast,
+            &[
+                (values.clone(), values.precision),
+                (scale, elem.precision()),
+            ],
+            &node.out,
+        );
+        return emit_rms_layer(e, name, &scaled_x, &gamma, epsilon, &node.out);
+    }
+    let plain = emit_rms_layer(
+        e,
+        &format!("{name}_plain"),
+        values,
+        &gamma,
+        epsilon,
+        &node.out,
+    );
+    let down = e.float_const(elem, RESCALE_FACTOR);
+    let scaled_x = e.op_layer(
+        &format!("{name}_scaled_in"),
+        "Multiply",
+        "opset1",
+        broadcast,
+        &[(values.clone(), values.precision), (down, elem.precision())],
+        &node.out,
+    );
+    let scaled_eps = epsilon * (RESCALE_FACTOR * RESCALE_FACTOR);
+    let scaled = emit_rms_layer(
+        e,
+        &format!("{name}_scaled"),
+        &scaled_x,
+        &gamma,
+        scaled_eps,
+        &node.out,
+    );
+    e.op_layer(
+        name,
+        "Select",
+        "opset1",
+        broadcast,
+        &[
+            (large, "BOOL"),
+            (scaled, elem.precision()),
+            (plain, elem.precision()),
+        ],
+        &node.out,
+    )
 }
 
 /// `Gather`. The NPU faults on a rank-0 index (a rank-1 index is fine; measured on Lunar Lake, POOT-040),
@@ -822,9 +1183,13 @@ fn lower_gather(
     )
 }
 
-/// `DynamicUpdateSlice` as a `ScatterUpdate` of the update's rows at the indices `index..index + extent`:
-/// the indices are the constant range `0..extent` plus the scalar index, so a literal index is a constant
-/// the vendor compiler folds and a runtime index is read from its value.
+/// `DynamicUpdateSlice` as a `ScatterUpdate` along axis 0: the indices are the constant offsets plus the scalar
+/// index, so a literal index is a constant the vendor compiler folds and a runtime index is read from its value.
+/// When `axis > 0`, the leading axes `0..=axis` of both operands are flattened into axis 0 (`[outer * len,
+/// ..tail]` and `[outer * extent, ..tail]`, with offsets `o * len + step` for `o in 0..outer, step in 0..extent`)
+/// and reshaped back afterwards: `vpux-compiler` 8.3's `ResolveScatterUpdateByTranspose` + `UpstreamSlice`
+/// miscomputes the slice offset when `ScatterUpdate` on `axis > 0` is fed by `Slice(Transpose(...))` (as in a
+/// multi-row contiguous KV cache write).
 fn lower_update_slice(
     e: &mut Emitter,
     node: &VpuNode,
@@ -833,33 +1198,120 @@ fn lower_update_slice(
     shapes: &[Vec<usize>],
     axis: usize,
 ) -> Port {
+    let elem = node.out.elem;
+    let len = shapes[0][axis];
     let extent = shapes[1][axis];
-    let range: Vec<u8> = (0..extent as i32).flat_map(i32::to_le_bytes).collect();
-    let range = e.const_layer("i32", "I32", &[extent], &range);
+    if axis == 0 {
+        let range: Vec<u8> = (0..extent as i32).flat_map(i32::to_le_bytes).collect();
+        let range = e.const_layer("i32", "I32", &[extent], &range);
+        let indices_ty = VpuTensor {
+            elem: VpuElem::I32,
+            shape: vec![extent],
+        };
+        let indices = e.op_layer(
+            &format!("{name}_indices"),
+            "Add",
+            "opset1",
+            r#"<data auto_broadcast="numpy"/>"#,
+            &[(range, "I32"), (operands[2].clone(), operands[2].precision)],
+            &indices_ty,
+        );
+        let axis_const = e.i64_const(&[0], true);
+        return e.op_layer(
+            name,
+            "ScatterUpdate",
+            "opset3",
+            "",
+            &[
+                (operands[0].clone(), operands[0].precision),
+                (indices, "I32"),
+                (operands[1].clone(), operands[1].precision),
+                (axis_const, "I64"),
+            ],
+            &node.out,
+        );
+    }
+    let outer: usize = shapes[0][..axis].iter().product();
+    let tail = &shapes[0][axis + 1..];
+    let flat_shape = |rows: usize| {
+        let mut s = Vec::with_capacity(1 + tail.len());
+        s.push(rows);
+        s.extend_from_slice(tail);
+        s
+    };
+    let data_flat_ty = VpuTensor {
+        elem,
+        shape: flat_shape(outer * len),
+    };
+    let update_flat_ty = VpuTensor {
+        elem,
+        shape: flat_shape(outer * extent),
+    };
+    let data_shape = e.i64_vec(&data_flat_ty.shape);
+    let data_flat = e.op_layer(
+        &format!("{name}_data"),
+        "Reshape",
+        "opset1",
+        r#"<data special_zero="false"/>"#,
+        &[
+            (operands[0].clone(), operands[0].precision),
+            (data_shape, "I64"),
+        ],
+        &data_flat_ty,
+    );
+    let update_shape = e.i64_vec(&update_flat_ty.shape);
+    let update_flat = e.op_layer(
+        &format!("{name}_update"),
+        "Reshape",
+        "opset1",
+        r#"<data special_zero="false"/>"#,
+        &[
+            (operands[1].clone(), operands[1].precision),
+            (update_shape, "I64"),
+        ],
+        &update_flat_ty,
+    );
+    let offsets: Vec<u8> = (0..outer)
+        .flat_map(|o| (0..extent).map(move |step| ((o * len + step) as i32).to_le_bytes()))
+        .flatten()
+        .collect();
+    let offsets = e.const_layer("i32", "I32", &[outer * extent], &offsets);
     let indices_ty = VpuTensor {
         elem: VpuElem::I32,
-        shape: vec![extent],
+        shape: vec![outer * extent],
     };
     let indices = e.op_layer(
         &format!("{name}_indices"),
         "Add",
         "opset1",
         r#"<data auto_broadcast="numpy"/>"#,
-        &[(range, "I32"), (operands[2].clone(), operands[2].precision)],
+        &[
+            (offsets, "I32"),
+            (operands[2].clone(), operands[2].precision),
+        ],
         &indices_ty,
     );
-    let axis_const = e.i64_const(&[axis as i64], true);
-    e.op_layer(
-        name,
+    let axis_const = e.i64_const(&[0], true);
+    let scattered = e.op_layer(
+        &format!("{name}_scattered"),
         "ScatterUpdate",
         "opset3",
         "",
         &[
-            (operands[0].clone(), operands[0].precision),
+            (data_flat, elem.precision()),
             (indices, "I32"),
-            (operands[1].clone(), operands[1].precision),
+            (update_flat, elem.precision()),
             (axis_const, "I64"),
         ],
+        &data_flat_ty,
+    );
+    let out_shape = e.i64_vec(&node.out.shape);
+    e.op_layer(
+        name,
+        "Reshape",
+        "opset1",
+        r#"<data special_zero="false"/>"#,
+        &[(scattered, elem.precision()), (out_shape, "I64")],
         &node.out,
     )
 }
@@ -1100,6 +1552,10 @@ mod tests {
     fn each_op_emits_its_opset_layer() {
         let cases = [
             (
+                node(VpuOp::Add, &[0, 0], tensor(VpuElem::F16, &[2, 3])),
+                r#"type="Add" version="opset1"><data auto_broadcast="numpy"/>"#,
+            ),
+            (
                 node(VpuOp::MatMul, &[0, 1], tensor(VpuElem::F16, &[2, 4])),
                 r#"type="MatMul" version="opset1"><data transpose_a="false" transpose_b="false"/>"#,
             ),
@@ -1130,6 +1586,22 @@ mod tests {
             (
                 node(VpuOp::Divide, &[0, 0], tensor(VpuElem::F16, &[2, 3])),
                 r#"type="Divide" version="opset1"><data auto_broadcast="numpy"/>"#,
+            ),
+            (
+                node(
+                    VpuOp::ScaledDivide { negative: false },
+                    &[0, 0],
+                    tensor(VpuElem::F16, &[2, 3]),
+                ),
+                r#"type="Greater" version="opset1"><data auto_broadcast="numpy"/>"#,
+            ),
+            (
+                node(
+                    VpuOp::ScaledDivide { negative: true },
+                    &[0, 0],
+                    tensor(VpuElem::F16, &[2, 3]),
+                ),
+                r#"type="Less" version="opset1"><data auto_broadcast="numpy"/>"#,
             ),
             (
                 node(VpuOp::Maximum, &[0, 0], tensor(VpuElem::F16, &[2, 3])),
@@ -1430,6 +1902,202 @@ mod tests {
         blob.extend_from_slice(&0i32.to_le_bytes());
         blob.extend_from_slice(&(-1i32).to_le_bytes());
         assert_eq!(ir.weights, blob);
+    }
+
+    /// A `DynamicUpdateSlice` on `axis > 0` flattens the leading axes `0..=axis` of both operands into axis 0
+    /// (`[outer * len, ..tail]` and `[outer * extent, ..tail]`), scatters along axis 0 at `o * len + step +
+    /// index`, and reshapes back to the output shape.
+    /// Mutation: emit `ScatterUpdate` directly on `axis` without flattening; the layer list holds no `Reshape`
+    /// and the axis constant is `2` instead of `0`.
+    #[test]
+    fn a_non_leading_dynamic_update_slice_flattens_into_an_axis_zero_scatter() {
+        let input = |name: &str, elem, shape: &[usize]| VpuInput {
+            name: name.into(),
+            tensor: tensor(elem, shape),
+        };
+        let r = VpuRegion {
+            name: "dus_axis2".into(),
+            inputs: vec![
+                input("cache", VpuElem::F16, &[1, 2, 5, 4]),
+                input("part", VpuElem::F16, &[1, 2, 2, 4]),
+                input("pos", VpuElem::I32, &[]),
+            ],
+            nodes: vec![node(
+                VpuOp::DynamicUpdateSlice { axis: 2 },
+                &[0, 1, 2],
+                tensor(VpuElem::F16, &[1, 2, 5, 4]),
+            )],
+            outputs: vec![VpuValue(3)],
+        };
+        let ir = emit_vpu(&r).unwrap();
+        let layers: Vec<_> = ir
+            .xml
+            .split("<layer ")
+            .skip(1)
+            .map(|layer| {
+                let attribute = |name: &str| {
+                    let from = layer.split_once(&format!("{name}=\"")).unwrap().1;
+                    from.split_once('"').unwrap().0.to_owned()
+                };
+                (attribute("type"), attribute("name"))
+            })
+            .filter(|(kind, _)| !["Parameter", "Const", "Result"].contains(&kind.as_str()))
+            .collect();
+        assert_eq!(
+            layers
+                .iter()
+                .map(|(k, n)| (k.as_str(), n.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Reshape", "v9_data"),
+                ("Reshape", "v9_update"),
+                ("Add", "v9_indices"),
+                ("ScatterUpdate", "v9_scattered"),
+                ("Reshape", "v9"),
+            ]
+        );
+        let i64s =
+            |values: &[i64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let i32s =
+            |values: &[i32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut want_blob = Vec::new();
+        want_blob.extend(i64s(&[10, 4]));
+        want_blob.extend(i64s(&[4, 4]));
+        want_blob.extend(i32s(&[0, 1, 5, 6]));
+        want_blob.extend(i64s(&[0]));
+        want_blob.extend(i64s(&[1, 2, 5, 4]));
+        assert_eq!(ir.weights, want_blob);
+        assert_eq!(r.layers().collect::<Vec<_>>(), [("v9".to_string(), 9)]);
+        assert_eq!(r.output_names().collect::<Vec<_>>(), ["v9"]);
+    }
+
+    /// An `Add` of two tensors where at least one is narrower than the sum expands each narrower operand with an
+    /// explicit `Broadcast` (`opset3`) to the sum's shape and marks the `Add` `auto_broadcast="none"`, sharing one
+    /// target-shape constant when both operands expand. A rank-0 scalar operand stays `auto_broadcast="numpy"` so
+    /// constant folding does not materialize a full-tensor constant in the weight blob.
+    /// Mutation: lower `VpuOp::Add` with `binary(e, &name, "Add")`; the narrower-tensor cases emit no `Broadcast`
+    /// and leave `auto_broadcast="numpy"`.
+    #[test]
+    fn an_add_of_unequal_tensors_expands_the_narrower_operand_before_the_add() {
+        let input = |name: &str, elem, shape: &[usize]| VpuInput {
+            name: name.into(),
+            tensor: tensor(elem, shape),
+        };
+        let non_aux_layers = |xml: &str| -> Vec<(String, String)> {
+            xml.split("<layer ")
+                .skip(1)
+                .map(|layer| {
+                    let attribute = |name: &str| {
+                        let from = layer.split_once(&format!("{name}=\"")).unwrap().1;
+                        from.split_once('"').unwrap().0.to_owned()
+                    };
+                    (attribute("type"), attribute("name"))
+                })
+                .filter(|(kind, _)| !["Parameter", "Const", "Result"].contains(&kind.as_str()))
+                .collect()
+        };
+        let i64s =
+            |values: &[i64]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+
+        // Masked GQA score add: `[2, 14, 8, 16] + [2, 1, 8, 16] -> [2, 14, 8, 16]`.
+        let masked_gqa = VpuRegion {
+            name: "mask_add".into(),
+            inputs: vec![
+                input("scores", VpuElem::F16, &[2, 14, 8, 16]),
+                input("mask", VpuElem::F16, &[2, 1, 8, 16]),
+            ],
+            nodes: vec![node(
+                VpuOp::Add,
+                &[0, 1],
+                tensor(VpuElem::F16, &[2, 14, 8, 16]),
+            )],
+            outputs: vec![VpuValue(2)],
+        };
+        let ir = emit_vpu(&masked_gqa).unwrap();
+        let kinds: Vec<_> = non_aux_layers(&ir.xml);
+        assert_eq!(
+            kinds
+                .iter()
+                .map(|(k, n)| (k.as_str(), n.as_str()))
+                .collect::<Vec<_>>(),
+            [("Broadcast", "v9_rhs"), ("Add", "v9")]
+        );
+        assert!(
+            ir.xml.contains(
+                r#"name="v9_rhs" type="Broadcast" version="opset3"><data mode="numpy"/>"#
+            ),
+            "{}",
+            ir.xml
+        );
+        assert!(
+            ir.xml
+                .contains(r#"name="v9" type="Add" version="opset1"><data auto_broadcast="none"/>"#),
+            "{}",
+            ir.xml
+        );
+        assert_eq!(ir.weights, i64s(&[2, 14, 8, 16]));
+        assert_eq!(
+            masked_gqa.layers().collect::<Vec<_>>(),
+            [("v9".to_string(), 9)]
+        );
+        assert_eq!(masked_gqa.output_names().collect::<Vec<_>>(), ["v9"]);
+
+        // Both operands narrower than the sum: one shared target-shape constant.
+        let both = VpuRegion {
+            name: "both_add".into(),
+            inputs: vec![
+                input("lhs", VpuElem::F16, &[2, 1, 4]),
+                input("rhs", VpuElem::F16, &[1, 3, 4]),
+            ],
+            nodes: vec![node(VpuOp::Add, &[0, 1], tensor(VpuElem::F16, &[2, 3, 4]))],
+            outputs: vec![VpuValue(2)],
+        };
+        let ir = emit_vpu(&both).unwrap();
+        let kinds = non_aux_layers(&ir.xml);
+        assert_eq!(
+            kinds
+                .iter()
+                .map(|(k, n)| (k.as_str(), n.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("Broadcast", "v9_lhs"),
+                ("Broadcast", "v9_rhs"),
+                ("Add", "v9"),
+            ]
+        );
+        assert_eq!(ir.weights, i64s(&[2, 3, 4]));
+
+        // Rank-0 scalar operand: keeps `auto_broadcast="numpy"` without materializing a dense constant.
+        let scalar = VpuRegion {
+            name: "scalar_add".into(),
+            inputs: vec![input("x", VpuElem::F16, &[2, 3])],
+            nodes: vec![
+                node(
+                    VpuOp::Scalar(VpuScalar::F16(0x3c00)),
+                    &[],
+                    tensor(VpuElem::F16, &[]),
+                ),
+                node(VpuOp::Add, &[0, 1], tensor(VpuElem::F16, &[2, 3])),
+            ],
+            outputs: vec![VpuValue(2)],
+        };
+        let ir = emit_vpu(&scalar).unwrap();
+        let kinds = non_aux_layers(&ir.xml);
+        assert_eq!(
+            kinds
+                .iter()
+                .map(|(k, n)| (k.as_str(), n.as_str()))
+                .collect::<Vec<_>>(),
+            [("Add", "v9")]
+        );
+        assert!(
+            ir.xml.contains(
+                r#"name="v9" type="Add" version="opset1"><data auto_broadcast="numpy"/>"#
+            ),
+            "{}",
+            ir.xml
+        );
+        assert_eq!(ir.weights, 0x3c00u16.to_le_bytes());
     }
 
     /// The same region always yields the same text and blob: the vendor blob is cached under it.

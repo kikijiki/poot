@@ -48,11 +48,13 @@ fn the_stall_timeout_flag_reaches_the_engine_health() {
 /// width split the engine plan opens, the narrow device being `--backend`'s: an Intel NPU wide device beside
 /// wgpu. A device name no backend has is refused naming it, never read as the iGPU; `auto` is no wide device,
 /// nor is `xdna`, whose NPU declares no step widths; each of the two split flags needs the other, an Intel NPU
-/// needs its step widths and its blob cache, and a split excludes `--placement`.
+/// needs its step widths and its blob cache, and a split excludes `--placement`. A split from one token, which
+/// would leave the narrow device no step, is refused by name (POOT-1711).
 ///
 /// Mutations, each red: read an unknown wide device as wgpu (`parse_wide_device` falls back on an unknown
 /// name); admit `auto` or `xdna` as the wide device; drop `requires = "wide_from"`, either `requires_if("vpu",
-/// ..)` or `conflicts_with = "placement"`; give `placement_spec` a `wide_blob_cache` of `None`.
+/// ..)` or `conflicts_with = "placement"`; give `placement_spec` a `wide_blob_cache` of `None`; parse
+/// `--wide-from` as any positive integer.
 #[test]
 fn the_split_flags_name_the_typed_width_split() {
     let split = config(&[
@@ -122,6 +124,10 @@ fn the_split_flags_name_the_typed_width_split() {
         (
             &["--wide-device", "vpu", "--wide-from", "0"],
             "not a positive integer",
+        ),
+        (
+            &["--wide-device", "vpu", "--wide-from", "1"],
+            "the split starts at two tokens or more",
         ),
         (
             &[

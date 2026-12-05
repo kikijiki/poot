@@ -18,7 +18,7 @@ use crate::predicates::{
 use crate::refusal::Site;
 use crate::{Binding, Sink, Source};
 use poot_kernelgen::{LaneStorage, MovementOp, MovementRead, MovementSpec, UpdateIndex};
-use poot_target::{AieTargetId, Backend, DeviceCaps};
+use poot_target::{Backend, DeviceCaps};
 
 /// The storage a movement over values of `dtype` reads and writes: the packed byte rows of an E4M3FN
 /// value, else one element per value in its own element type (an I32 value keeps its i32 bits). `None` for a
@@ -37,11 +37,11 @@ pub(super) fn plan_serialized(
     g: GraphTables<'_>,
     eqn: &Eqn,
     out_shape: &[usize],
-    target: AieTargetId,
+    lowering: Lowering<'_>,
     odt: DType,
     limits: BodyLimits,
 ) -> Result<Planned, PlanError> {
-    let site = Site::new(g, eqn, target, limits);
+    let site = Site::new(g, eqn, lowering.id(), limits);
     let axis = match &eqn.op {
         OpKind::Gather { axis } => axis,
         // A collective is a cut between stage programs on every target; any other movement's lowering
@@ -65,7 +65,7 @@ pub(super) fn plan_serialized(
             axis: *axis,
         },
     );
-    Planned::lowered(site, KernelRequest::Movement(spec), Lowering::Aie(target))
+    Planned::lowered(site, KernelRequest::Movement(spec), lowering)
 }
 
 /// Whether this family lowers `op` over these storage dtypes. Movement is dtype-agnostic bytes, so a packed

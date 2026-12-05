@@ -11,7 +11,7 @@ use poot_blocks::sampling::{Adjust, SampleSpec, sample_head};
 use poot_graph_ir::op::SampleRule;
 use poot_graph_plan::staged::StagedCompileError;
 use poot_graph_plan::{Capability, CompileError, NpuTarget, PlanError, Target};
-use poot_models::model::{KvDtype, StepShape, StepSpec};
+use poot_models::model::{KvDtype, KvLayout, StepShape, StepSpec};
 use poot_models::registry::{RawConfig, Registry};
 use poot_models::test_support::dense::{Dense, Family};
 use poot_npu::vpu_refusals;
@@ -249,8 +249,13 @@ fn f16_gguf_store(dense: &Dense) -> WeightStore {
 }
 
 /// Qwen2.5-0.5B's step graph of `tokens` tokens against [`CAPACITY`] cache positions, over the F16 checkpoint's
-/// formats, with an F16 KV cache.
+/// formats, with a contiguous F16 KV cache.
 fn wide_step_graph(tokens: usize) -> poot_graph_ir::Graph {
+    step_graph(tokens, KvLayout::Contiguous)
+}
+
+/// [`wide_step_graph`] over the KV layout `kv`.
+fn step_graph(tokens: usize, kv: KvLayout) -> poot_graph_ir::Graph {
     let dense = qwen2_5_0_5b();
     let store = f16_gguf_store(&dense);
     let config = dense.config();
@@ -269,7 +274,8 @@ fn wide_step_graph(tokens: usize) -> poot_graph_ir::Graph {
         NonZeroUsize::new(tokens).unwrap(),
         NonZeroUsize::new(CAPACITY).unwrap(),
     )
-    .with_kv_dtype(KvDtype::F16);
+    .with_kv_dtype(KvDtype::F16)
+    .with_kv(kv);
     model
         .trace(
             &StepSpec::step(shape),
@@ -361,12 +367,14 @@ fn a_step_of_a_width_the_operator_did_not_configure_is_a_typed_refusal() {
 /// Qwen2.5-0.5B's wide step with the suffix of `spec` a driver appends, over a history pool of one row where
 /// the suffix adjusts the logits.
 fn wide_step_with_head(spec: SampleSpec) -> poot_graph_ir::Graph {
+    with_head(wide_step_graph(WIDE), spec)
+}
+
+/// `step` with the suffix of `spec` appended to its logits.
+fn with_head(step: poot_graph_ir::Graph, spec: SampleSpec) -> poot_graph_ir::Graph {
     use poot_graph_ir::builder::Resumed;
-    let Resumed { builder, outputs } = poot_graph_ir::Builder::resume(
-        wide_step_graph(WIDE),
-        poot_graph_ir::TraceLimits::for_tests(),
-    )
-    .unwrap();
+    let Resumed { builder, outputs } =
+        poot_graph_ir::Builder::resume(step, poot_graph_ir::TraceLimits::for_tests()).unwrap();
     let pool = (spec.adjust != Adjust::None).then_some(NonZeroUsize::MIN);
     let head = sample_head(&builder, outputs.result, spec, pool).unwrap();
     let mut outputs = poot_graph_ir::Outputs {
@@ -415,6 +423,49 @@ fn the_wide_step_with_the_greedy_head_plans_on_the_npu() {
     assert_eq!(picks, 1);
 }
 
+/// POOT-1711: the wide step as a server prepares it, over a paged KV pool, plans on the Intel NPU with the greedy
+/// head as one graph region: the block addresses of every layer's two paged views are `I32` sums and products
+/// the NPU computes.
+///
+/// Mutation: delete the word arm of `lower_eqn` (poot-npu `vpu_lowering`: `OpClass::Arithmetic` with an `I32`
+/// output); the first block address is refused as `Binary(Mul)`, `DtypeLowering`.
+#[test]
+fn the_paged_wide_step_with_the_greedy_head_plans_on_the_npu() {
+    let paged = KvLayout::Paged {
+        pool_slots: NonZeroUsize::new(CAPACITY).unwrap(),
+        seqs: NonZeroUsize::MIN,
+    };
+    let graph = with_head(
+        step_graph(WIDE, paged),
+        SampleSpec::draw(SampleRule::Greedy),
+    );
+    let staged = compile_staged_for(graph, wide_target(&[WIDE]))
+        .expect("the paged wide step with its pick plans");
+    let stages: Vec<_> = staged.stages().collect();
+    assert_eq!(stages.len(), 1, "one program");
+    let program = stages[0].2;
+    assert_eq!(program.regions().len(), 1, "one whole-graph region");
+    let graph = program.graph();
+    let words: Vec<_> = graph
+        .eqns()
+        .iter()
+        .filter(|eqn| graph.aval(eqn.out).dtype == DType::I32)
+        .filter_map(|eqn| match eqn.op {
+            poot_graph_ir::OpKind::Binary(op) => Some(op),
+            _ => None,
+        })
+        .collect();
+    // The compile shares one address computation among the views, which all read through one table.
+    assert_eq!(
+        words,
+        [
+            poot_graph_ir::ElementwiseBinOp::Mul,
+            poot_graph_ir::ElementwiseBinOp::Add
+        ],
+        "the paged views' block address, a product and a sum in I32"
+    );
+}
+
 /// A drawing head the Intel NPU does not lower is a typed refusal naming the first op without an opset op, not an
 /// invalid graph.
 ///
@@ -431,26 +482,41 @@ fn a_wide_step_with_a_drawing_head_is_a_typed_refusal_of_the_draw() {
 }
 
 /// A greedy head that does more than pick is a typed refusal too. The penalties and the logit bias, and guided
-/// decoding on top of them, lower op by op until the head counts the token it picked: that `I32` is converted
-/// back to a float, and no range declares it inside FP16's exact integers. Logprobs stop at the `log` the opset
-/// table has no arm for.
+/// decoding on top of them, stop first at the repetition penalty, which divides the logits by a value the request
+/// supplies, so nothing bounds the divisor (POOT-1704). The head also counts the token it picked, and that `I32`
+/// converted back to a float has no range declared inside FP16's exact integers, which the equation-by-equation
+/// listing shows behind the divide. Logprobs stop at the `log` the opset table has no arm for.
 ///
-/// Mutation: in `lower_eqn` take every integer-to-float `Cast` as exact; the adjusted and guided heads are not
-/// refused at the cast. Mutation: in `opset_op` give `log` the `exp` arm; the logprobs head is not refused at
-/// `log`.
+/// Mutation: in `lower_eqn` do not call `admit_divisor`; the first refusal of the adjusted and guided heads is no
+/// longer the divide. Mutation: in `lower_eqn` take every integer-to-float `Cast` as exact; the listing holds no
+/// cast refusal. Mutation: in `opset_op` give `log` the `exp` arm; the logprobs head is not refused at `log`.
 #[test]
 fn a_wide_step_with_penalties_bias_guidance_or_logprobs_is_a_typed_refusal() {
     let greedy = SampleSpec::draw(SampleRule::Greedy);
     for spec in [greedy.adjusted(), greedy.guided()] {
         let refusal = head_refusal(spec);
         assert!(
-            matches!(refusal.op, poot_graph_ir::OpKind::Cast { to: DType::F16 })
-                && refusal.missing
-                    == Capability::IntegerToFloat {
-                        to: DType::F16,
-                        exact_limit: 2048
-                    },
+            matches!(
+                refusal.op,
+                poot_graph_ir::OpKind::Binary(poot_graph_ir::ElementwiseBinOp::Div)
+            ) && matches!(refusal.missing, Capability::DivisorRange { .. }),
             "{spec:?}: {refusal:?}"
+        );
+        let caps = VpuCaps {
+            step_widths: StepWidths::new([WIDE]).unwrap(),
+            ..narrowing_caps()
+        };
+        let refusals = vpu_refusals(&wide_step_with_head(spec), &caps).unwrap();
+        assert!(
+            refusals.iter().any(|refusal| {
+                matches!(refusal.op, poot_graph_ir::OpKind::Cast { to: DType::F16 })
+                    && refusal.missing
+                        == Capability::IntegerToFloat {
+                            to: DType::F16,
+                            exact_limit: 2048,
+                        }
+            }),
+            "{spec:?}: {refusals:?}"
         );
     }
     let logprobs = greedy.with_logprobs(2);

@@ -8,6 +8,14 @@
 //! (attention stays its primitives and the vendor compiler fuses what it can): a recognizer would be a second
 //! semantic definition of the op.
 //!
+//! The one exception is the RMS norm and the SiLU (POOT-1704). Both end in a divide, and the vendor compiler
+//! clamps a computed divisor, so the device cannot be trusted with either as its primitives; it computes them
+//! correctly only as its own `RMS` and `Swish` ops, and whether its passes would form those from the chain is the
+//! compiler's choice. So a graph transform ahead of the planner (`form_native_ops`, in `vpu_native`) replaces
+//! exactly those chains by one composite equation each, whose steps are the primitives it replaced, and the table
+//! lowers the two composites to the two ops. Every other divide is admitted only where `vpu_bounds` proves its
+//! divisor inside the range the device's divide is correct over.
+//!
 //! Numerics (POOT-1178, POOT-ADR-0103). An Intel NPU computes in FP16, and a vendor compiler handed an F32
 //! graph narrows what it computes silently. Poot makes that step its own: when the target records a
 //! [`NarrowingContract`](poot_target::NarrowingContract), [`narrow_to_device_precision`] rewrites what the
@@ -26,6 +34,9 @@
 //! them, the range check of results never sees them: the pick itself takes a magnitude at the contract's range
 //! edge or past it as not finite, so a saturated overflow faults the request instead of winning.
 //!
+//! `I32` sums and products are computed as the words they are (POOT-1711): they wrap, nothing narrows them and
+//! no contract is needed. Every other `I32` arithmetic is refused.
+//!
 //! Data movement is bit exact (POOT-1694): a value the graph only moves is never narrowed, contract or not. For
 //! F32 that takes more than leaving its dtype alone, because the vendor compiler converts FP32 tensors it only
 //! moves too, so such a value crosses the device as I32 words ([`plan_vpu_region`]).
@@ -36,6 +47,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::vpu_bounds::admit_divisor;
+use crate::vpu_native::{NativeOp, native_op};
 use crate::{VpuElem, VpuInput, VpuNode, VpuOp, VpuRegion, VpuScalar, VpuTensor, VpuValue};
 use poot_graph_ir::op::{ElementwiseBinOp, ElementwiseUnOp, RedOp, SampleRule};
 use poot_graph_ir::{
@@ -65,6 +78,7 @@ pub fn vpu_refusals(
     let narrowed = poot_graph_plan::fold_iota(graph)
         .and_then(|folded| poot_graph_plan::cse(&folded))
         .and_then(|merged| narrow_to_device_precision(&merged, caps))
+        .and_then(|narrowed| crate::vpu_native::form_native_ops(&narrowed))
         .expect("preparing a valid graph is a valid graph");
     let graph = &narrowed;
     let target = Target::Npu(NpuTarget::Vpu {
@@ -249,6 +263,29 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             out: tensor(out_elem)?,
         })
     };
+    // I32 sums and products: exact words that wrap, as poot defines them and the device computes them (measured on
+    // NPU4, driver compiler 8.3, on operands up to both ends of the range). Nothing narrows them and no contract
+    // bounds them: they are the slot addresses a paged KV view computes.
+    let words = |op: VpuOp| -> Result<Lowered, Capability> {
+        let operands = eqn
+            .inputs
+            .iter()
+            .map(|operand| match operand {
+                Atom::Value(id) if g.aval(*id).dtype == DType::I32 => {
+                    Ok(LoweredOperand::Value(*id))
+                }
+                Atom::Lit(scalar @ Scalar::I32(_)) => {
+                    Ok(LoweredOperand::Scalar(carried_scalar(*scalar)))
+                }
+                Atom::Value(_) | Atom::Lit(_) => Err(Capability::DtypeLowering),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Lowered {
+            op,
+            operands,
+            out: tensor(out_elem)?,
+        })
+    };
     // Data movement: in any width the device carries; a literal keeps its own value and dtype. What keeps an F32
     // move bit exact is how `plan_vpu_region` carries its values.
     let movement = |op: VpuOp| -> Result<Lowered, Capability> {
@@ -271,11 +308,34 @@ pub(crate) fn lower_eqn(g: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<Lowered,
             out: tensor(out_elem)?,
         })
     };
+    match native_op(g, eqn) {
+        Some(NativeOp::Rms { epsilon }) => {
+            return arithmetic(VpuOp::Rms {
+                epsilon: epsilon.to_bits(),
+            });
+        }
+        Some(NativeOp::Swish) => return arithmetic(VpuOp::Swish),
+        None => {}
+    }
     let Some((op, class)) = opset_op(&eqn.op) else {
         return Err(unsupported(&eqn.op));
     };
     match class {
-        OpClass::Arithmetic => arithmetic(op),
+        OpClass::Arithmetic
+            if out.dtype == DType::I32 && matches!(op, VpuOp::Add | VpuOp::Multiply) =>
+        {
+            words(op)
+        }
+        OpClass::Arithmetic => {
+            let divides = op == VpuOp::Divide;
+            let mut lowered = arithmetic(op)?;
+            // The device's bare divide is correct only for some divisors; a proven divisor past `2^14` or with a
+            // negative sign lowers to `ScaledDivide`.
+            if divides {
+                lowered.op = admit_divisor(g, caps, eqn)?;
+            }
+            Ok(lowered)
+        }
         OpClass::Movement => movement(op),
         OpClass::Pick => {
             // The device compares in its arithmetic width, so an F32 operand is picked from only under the
@@ -1072,13 +1132,26 @@ mod tests {
     }
 
     /// Each newly lowered elementwise primitive is exactly one opset layer between its parameters and the
-    /// result, with the opset's name for it.
+    /// result, with the opset's name for it; a divide's divisor is a literal here, one the lowering admits.
     /// Mutation: lower `Sub` as `Add` in `opset_op`; the `Subtract` row fails.
     #[test]
     fn each_elementwise_primitive_lowers_to_its_opset_layer() {
+        let divide = graph_of(|b| {
+            let x = b.constant("x", f(DType::F16, &[2, 3])).unwrap();
+            b.binary_scalar(ElementwiseBinOp::Div, x, Scalar::F32(3.0))
+                .unwrap()
+        });
+        assert_eq!(
+            layer_kinds(&divide),
+            [
+                "Parameter/opset1",
+                "Const/opset1",
+                "Divide/opset1",
+                "Result/opset1"
+            ]
+        );
         for (op, layer) in [
             (ElementwiseBinOp::Sub, "Subtract"),
-            (ElementwiseBinOp::Div, "Divide"),
             (ElementwiseBinOp::Max, "Maximum"),
         ] {
             let g = graph_of(|b| {

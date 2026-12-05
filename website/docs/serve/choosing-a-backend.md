@@ -14,7 +14,7 @@ sidebar_position: 3
 | ROCm | AMD GPUs | Kernels compiled to AMD GCN code objects and dispatched through raw HSA; the HSA library is loaded at run time | `--backend rocm` | Verified on gfx1151 and gfx1100. |
 | PTX | NVIDIA GPUs | Kernels compiled to PTX and run through the CUDA driver | `--backend ptx` | The only backend that serves a model over several GPUs. Verified on NVIDIA data-center GPUs. |
 | Vulkan (raw) | Any Vulkan-capable GPU | The same SPIR-V kernels as wgpu, dispatched through raw Vulkan with no wgpu | `--backend vulkan` | `auto` never picks it, since it is the same hardware as wgpu. Verified on AMD (RADV) only. Serving needs `VK_EXT_memory_budget`. |
-| NPUs (AMD XDNA2, Intel NPU4) | The NPU of a Ryzen AI or Core Ultra processor | In development: experimental devices (`poot-npu`); no model is served on one | `--backend xdna` or `vpu`, in a build with that feature | `auto` never picks one. See [NPU offload](../architecture/npu.mdx). |
+| NPUs (AMD XDNA2, Intel NPU4) | The NPU of a Ryzen AI or Core Ultra processor | In development: experimental devices (`poot-npu`); no model is served on one alone, and the Intel NPU can run the earlier prompt pieces of a [width split](../architecture/npu.mdx#width-split) | `--backend xdna` or `vpu`, in a build with that feature | `auto` never picks one. See [NPU offload](../architecture/npu.mdx). |
 
 `--backend auto` is the default. Every GPU backend is in every build; an NPU only in a build with its feature. The design of each is on [Backends](../architecture/backends.mdx).
 

@@ -232,6 +232,16 @@ impl RowPlan {
         }
     }
 
+    /// Where the row reads its step: at every position when it picks at each (a verify window), else at the
+    /// last one.
+    pub(super) fn logits(&self) -> LogitRows {
+        if self.picks > 1 {
+            LogitRows::All
+        } else {
+            LogitRows::Last
+        }
+    }
+
     /// The drafts the row proposed, none for a row that does not speculate.
     pub(super) fn drafts(&self) -> &[u32] {
         self.spec
@@ -333,8 +343,10 @@ impl LateInputs for GuidedMask<'_, '_> {
 }
 
 /// What an executed entry returned for its live rows.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(super) enum Readback {
+    /// A step no row picks in: the count of live rows, nothing read back.
+    Unread(usize),
     /// The sampling suffix's tokens: per live row, one per pick.
     Tokens(Vec<Vec<u32>>),
     /// The logits head: `rows` holds `[entry rows, positions, vocab]` row-major.
@@ -354,15 +366,25 @@ impl Readback {
             return readbacks.remove(0);
         }
         let rows = groups.iter().map(Vec::len).sum::<usize>();
-        match readbacks.first() {
+        let picked = readbacks
+            .iter()
+            .find(|readback| !matches!(readback, Readback::Unread(_)));
+        match picked {
+            None => Readback::Unread(rows),
+            Some(Readback::Unread(_)) => unreachable!("filtered out above"),
             Some(Readback::Tokens(_)) => {
                 let mut tokens = vec![Vec::new(); rows];
                 for (readback, group) in readbacks.into_iter().zip(groups) {
-                    let Readback::Tokens(group_tokens) = readback else {
-                        unreachable!("every group of a step runs the same head")
-                    };
-                    for (&row, picked) in group.iter().zip(group_tokens) {
-                        tokens[row] = picked;
+                    match readback {
+                        Readback::Unread(n) => debug_assert_eq!(n, group.len()),
+                        Readback::Tokens(group_tokens) => {
+                            for (&row, picked) in group.iter().zip(group_tokens) {
+                                tokens[row] = picked;
+                            }
+                        }
+                        Readback::Logits { .. } => {
+                            unreachable!("every group of a step runs one head")
+                        }
                     }
                 }
                 Readback::Tokens(tokens)
@@ -375,31 +397,39 @@ impl Readback {
                 let positions = readbacks
                     .iter()
                     .map(|readback| match readback {
+                        Readback::Unread(_) => 0,
                         Readback::Logits { positions, .. } => *positions,
-                        Readback::Tokens(_) => unreachable!("every group of a step runs one head"),
+                        Readback::Tokens(_) => {
+                            unreachable!("every group of a step runs one head")
+                        }
                     })
                     .max()
                     .expect("a step runs at least one group");
                 let stride = positions * vocab;
                 let mut merged = vec![0.0; rows * stride];
                 for (readback, group) in readbacks.into_iter().zip(groups) {
-                    let Readback::Logits {
-                        rows: group_rows,
-                        vocab: group_vocab,
-                        positions: group_positions,
-                    } = readback
-                    else {
-                        unreachable!("every group of a step runs the same head")
-                    };
-                    assert_eq!(
-                        group_vocab, vocab,
-                        "the groups of a step share a vocabulary"
-                    );
-                    let group_stride = group_positions * vocab;
-                    for (k, &row) in group.iter().enumerate() {
-                        let end = (row + 1) * stride;
-                        merged[end - group_stride..end]
-                            .copy_from_slice(&group_rows[k * group_stride..(k + 1) * group_stride]);
+                    match readback {
+                        Readback::Unread(n) => debug_assert_eq!(n, group.len()),
+                        Readback::Logits {
+                            rows: group_rows,
+                            vocab: group_vocab,
+                            positions: group_positions,
+                        } => {
+                            assert_eq!(
+                                group_vocab, vocab,
+                                "the groups of a step share a vocabulary"
+                            );
+                            let group_stride = group_positions * vocab;
+                            for (k, &row) in group.iter().enumerate() {
+                                let end = (row + 1) * stride;
+                                merged[end - group_stride..end].copy_from_slice(
+                                    &group_rows[k * group_stride..(k + 1) * group_stride],
+                                );
+                            }
+                        }
+                        Readback::Tokens(_) => {
+                            unreachable!("every group of a step runs one head")
+                        }
                     }
                 }
                 Readback::Logits {
@@ -408,7 +438,6 @@ impl Readback {
                     positions,
                 }
             }
-            None => unreachable!("a step runs at least one group"),
         }
     }
 }
@@ -729,6 +758,7 @@ impl Driver<Serving> {
         let mut picked: Vec<Vec<u32>> = Vec::with_capacity(rows.len());
         let mut host_picks = false;
         match &readback {
+            Readback::Unread(n) => picked.resize(*n, Vec::new()),
             Readback::Tokens(tokens) => picked.clone_from(tokens),
             Readback::Logits {
                 rows: logits,
@@ -815,13 +845,16 @@ impl Driver<Serving> {
         let chunks = &self.settings.chunks;
         let width = |&row: &usize| {
             let plan = &plans[row];
-            if plan.picks > 1 {
-                (plan.feed.len(), LogitRows::All)
-            } else {
-                (chunks.entry_width(plan.feed.len()), LogitRows::Last)
-            }
+            let tokens = match plan.logits() {
+                LogitRows::All => plan.feed.len(),
+                LogitRows::Last => chunks.entry_width(plan.feed.len()),
+            };
+            (tokens, plan.logits())
         };
-        if !group.iter().any(|row| chunks.bounds_rows(width(row).0)) {
+        if !group.iter().any(|row| {
+            let (tokens, logits) = width(row);
+            chunks.bounds_rows(tokens, logits)
+        }) {
             return vec![group];
         }
         let mut widths: Vec<((usize, LogitRows), Vec<usize>)> = Vec::new();
@@ -879,7 +912,7 @@ impl Driver<Serving> {
             let alike = |group: &Vec<usize>| {
                 let first = &plans[group[0]];
                 (!grouped || first.feed.len() == plan.feed.len())
-                    && self.same_device(first.feed.len(), plan.feed.len())
+                    && self.row_runs_wide(first) == self.row_runs_wide(plan)
             };
             match groups.iter_mut().find(|group| alike(group)) {
                 Some(group) => group.push(i),
@@ -887,7 +920,7 @@ impl Driver<Serving> {
             }
         }
         // A width split runs the narrow group first: the rows that decode do not wait for a prompt piece.
-        groups.sort_by_key(|group| self.runs_wide(plans[group[0]].feed.len()));
+        groups.sort_by_key(|group| self.row_runs_wide(&plans[group[0]]));
         let groups: Vec<Vec<usize>> = groups
             .into_iter()
             .flat_map(|group| self.fit_row_buckets(group, plans))
@@ -917,6 +950,13 @@ impl Driver<Serving> {
             };
             let carried = self.carried_by(&group_lanes, &group_plans);
             let verifies = group_plans.iter().any(|plan| !plan.drafts().is_empty());
+            // A group no row of picks in runs under any prepared head of its shape: the earlier pieces of a
+            // prompt, which are all a width split's wide device runs.
+            let head = group_plans
+                .iter()
+                .any(|plan| plan.picks > 0)
+                .then_some(head)
+                .flatten();
             let ran = self
                 .step_entry(
                     ModelRole::Target,
@@ -1336,7 +1376,7 @@ impl Driver<Serving> {
         };
         // Nothing reads the output of a step no row picks in: no readback.
         if plans.iter().all(|plan| plan.picks == 0) {
-            return Ok(Readback::Tokens(vec![Vec::new(); lanes.len()]));
+            return Ok(Readback::Unread(lanes.len()));
         }
         let readback = match key.head {
             EntrySuffix::Sample(spec) => {
@@ -1613,7 +1653,13 @@ impl Driver<Serving> {
                     // A piece starts at and is sized in multiples of the granule; until the start is
                     // aligned (a reused prefix need not be) the row advances one token at a time.
                     let n = if seq.done.is_multiple_of(granule) {
-                        match self.settings.chunks.plan(upto - seq.done).first() {
+                        let ends_prompt = upto == seq.prompt_len;
+                        match self
+                            .settings
+                            .chunks
+                            .plan(upto - seq.done, ends_prompt)
+                            .first()
+                        {
                             Some(Piece::Prefill(n)) => n.get(),
                             _ => 1,
                         }
@@ -1810,5 +1856,67 @@ impl Driver<Serving> {
             }
             .into()
         })
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::Readback;
+
+    #[test]
+    fn unread_groups_merge_in_either_order_with_tokens_logits_or_unread() {
+        assert_eq!(
+            Readback::merge(
+                vec![Readback::Unread(1), Readback::Unread(2)],
+                &[vec![2], vec![0, 1]],
+            ),
+            Readback::Unread(3)
+        );
+        assert_eq!(
+            Readback::merge(
+                vec![Readback::Unread(1), Readback::Tokens(vec![vec![7]])],
+                &[vec![0], vec![1]],
+            ),
+            Readback::Tokens(vec![Vec::new(), vec![7]])
+        );
+        assert_eq!(
+            Readback::merge(
+                vec![Readback::Tokens(vec![vec![7]]), Readback::Unread(1)],
+                &[vec![1], vec![0]],
+            ),
+            Readback::Tokens(vec![Vec::new(), vec![7]])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "every group of a step runs one head")]
+    fn merging_picked_tokens_before_logits_panics() {
+        let _ = Readback::merge(
+            vec![
+                Readback::Tokens(vec![vec![3]]),
+                Readback::Logits {
+                    rows: vec![1.0, 2.0],
+                    vocab: 2,
+                    positions: 1,
+                },
+            ],
+            &[vec![0], vec![1]],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "every group of a step runs one head")]
+    fn merging_logits_before_picked_tokens_panics() {
+        let _ = Readback::merge(
+            vec![
+                Readback::Logits {
+                    rows: vec![1.0, 2.0],
+                    vocab: 2,
+                    positions: 1,
+                },
+                Readback::Tokens(vec![vec![3]]),
+            ],
+            &[vec![0], vec![1]],
+        );
     }
 }

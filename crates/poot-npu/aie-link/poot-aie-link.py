@@ -237,12 +237,17 @@ def dtype(element):
 
 def shim_loops(sizes, strides):
     """The (sizes, strides) the shim transfer is given: the window's loops of more than one element, outermost
-    first (poot-npu's DmaWindow::loops, which its limits count), after as many loops of one as make four.
+    first (poot-npu's DmaWindow::loops, which its limits count), padded to four with loops of one.
     aiecc counts a loop of one element left between two others as a loop of its own: a three-loop transfer
     then repeats as a four-loop one, whose outermost loop past 64 delivers wrong elements without a fault
-    (measured on XDNA2, POOT-1665). Loops of one in front change nothing."""
+    (measured on XDNA2, POOT-1665). Loops of one in front change nothing. An outermost loop with stride 0 is
+    the shim's hardware repeat (sizes[0]): aiecc refuses stride 0 on dims 1..3, so it stays at position 0 and
+    the inner positive-stride loops right-align into positions 1..4."""
     loops = [(size, stride) for size, stride in zip(sizes, strides) if size != 1]
-    padded = [(1, 0)] * (len(sizes) - len(loops)) + loops
+    if loops and loops[0][1] == 0:
+        padded = [loops[0]] + [(1, 0)] * (len(sizes) - len(loops)) + loops[1:]
+    else:
+        padded = [(1, 0)] * (len(sizes) - len(loops)) + loops
     return [size for size, _ in padded], [stride for _, stride in padded]
 
 
@@ -482,6 +487,8 @@ def check_recipe(recipe, platform, objects_dir=None):
                     raise DriverError(f"{what}: the window on host binding {end[1]} does not move {element} elements in whole {TRANSFER_BYTES}-byte transfers")
                 if offset + sum((size - 1) * stride for size, stride in zip(sizes, strides)) >= binding["elems"]:
                     raise DriverError(f"{what}: the window reaches outside host binding {end[1]} of {binding['elems']} elements")
+                if any(stride == 0 for _, stride in window_loops(end[2])[1:]):
+                    raise DriverError(f"{what}: host binding {end[1]} has a zero stride on an inner loop")
                 host_ends[end[1]] += 1
                 if not fills:
                     drains[end[1]].append(end[2])
@@ -514,7 +521,7 @@ def check_recipe(recipe, platform, objects_dir=None):
                 raise DriverError(f"tile {tile} port {port} is wired by {claimed[tile][port]} FIFO ends, not one")
             per_run = fifos[fifo]["per_run"]
             if per_run != 1:
-                if per_run != placed["steps"] or fifos[fifo]["producer"] == ("tile", tile, port):
+                if per_run != placed["steps"]:
                     raise DriverError(f"tile {tile} port {port} moves {per_run} buffers in a program of {placed['steps']} steps")
                 streams += 1
         if placed["steps"] > 1 and streams == 0:
@@ -550,8 +557,8 @@ def check_recipe(recipe, platform, objects_dir=None):
             raise DriverError(f"carried object {index} names tile {tile}, which has none to take")
         objects[tile]["carried"] = obj
     for tile, placed in enumerate(tiles):
-        if (objects[tile]["carried"] is not None) != (placed["steps"] > 1):
-            raise DriverError(f"tile {tile} runs {placed['steps']} steps; it has a carried object exactly when it runs several")
+        if objects[tile]["carried"] is not None and placed["steps"] == 1:
+            raise DriverError(f"tile {tile} runs 1 step; it takes no carried object")
     return arenas, bindings, tiles, fifos, objects
 
 
@@ -633,10 +640,15 @@ def link(platform, objects_dir, recipe_path, xclbin_path, insts_path):
                         if streamed[port]:
                             handle.release(1)
 
-                step(funcs[0])
-                if steps > 1:
+                if steps == 1:
+                    step(funcs[0])
+                elif len(funcs) == 2:
+                    step(funcs[0])
                     for _ in range_(steps - 1):
                         step(funcs[1])
+                else:
+                    for _ in range_(steps):
+                        step(funcs[0])
                 for port, handle in enumerate(core_handles):
                     if not streamed[port]:
                         handle.release(1)
@@ -769,10 +781,14 @@ def self_test():
     assert objects[1]["first"]["file"] == "core-b.o" and objects[1]["carried"] is None
 
     # A loop of one between two others goes to the front, where it is no loop; one already there stays.
+    # An outermost loop with stride 0 stays at position 0 (the hardware repeat dimension).
     assert shim_loops((128, 1, 512, 8), (8192, 8, 16, 1)) == ([1, 128, 512, 8], [0, 8192, 16, 1])
     assert shim_loops((1, 4, 64, 16), (0, 16, 64, 1)) == ([1, 4, 64, 16], [0, 16, 64, 1])
     assert shim_loops((4, 2, 512, 8), (8192, 8, 16, 1)) == ([4, 2, 512, 8], [8192, 8, 16, 1])
     assert shim_loops((1, 1, 1, 1), (0, 0, 0, 1)) == ([1, 1, 1, 1], [0, 0, 0, 0])
+    assert shim_loops((14, 1, 1, 16384), (0, 0, 0, 1)) == ([14, 1, 1, 16384], [0, 0, 0, 1])
+    assert shim_loops((1, 1, 14, 16384), (0, 0, 0, 1)) == ([14, 1, 1, 16384], [0, 0, 0, 1])
+    assert shim_loops((14, 1, 64, 256), (0, 0, 256, 1)) == ([14, 1, 64, 256], [0, 0, 256, 1])
 
     good = recipe().split("\n")
     refused(recipe(header="poot-aie-recipe-v3\n"), needle="recipe header")
@@ -886,15 +902,56 @@ def self_test():
     check_overlap_against_listing()
     three = [t.replace("steps=2", "steps=3") for t in streamed_tiles]
     refused(streamed(tiles=three), needle="moves 2 buffers in a program of 3 steps")
-    held_output = [*streamed_fifos[:3], streamed_fifos[3].replace("elems=6;per_run=1", "elems=3;per_run=2"), streamed_fifos[4]]
-    refused(streamed(fifos=held_output), needle="tile 0 port 2 moves 2 buffers")
+    # Streamed written port matching steps is valid (with or without a carried body); mismatched steps is refused.
+    streamed_out = [*streamed_fifos[:3], streamed_fifos[3].replace("elems=6;per_run=1", "elems=3;per_run=2"), streamed_fifos[4]]
+    check_recipe(parse_recipe(streamed(fifos=streamed_out, carried=[])), "npu2")
+    bad_out = [*streamed_fifos[:3], streamed_fifos[3].replace("elems=6;per_run=1", "elems=2;per_run=3"), streamed_fifos[4]]
+    refused(streamed(fifos=bad_out), needle="tile 0 port 2 moves 3 buffers")
+    # Outer repeat (stride 0 on outermost loop) on a read binding is valid; inner zero stride is refused.
+    repeat_read = [
+        "index=0;producer=host.0.0.2x1x1x6.0x0x0x1;consumers=tile.0.0;depth=2;elems=6;per_run=2;elem=F32",
+        "index=1;producer=tile.0.1;consumers=host.1.0.1x1x1x12.0x0x0x1;depth=2;elems=6;per_run=2;elem=F32",
+    ]
+    check_recipe(
+        parse_recipe(
+            recipe(
+                tiles=["index=0;ports=0,1;steps=2"],
+                fifos=repeat_read,
+                arenas=["index=0;access=Read;elem=F32;elements=6", "index=1;access=Write;elem=F32;elements=12"],
+                bindings=[
+                    "index=0;element=F32;access=Read;dims=[6];accessed=6;arena=0;offset=0",
+                    "index=1;element=F32;access=Write;dims=[12];accessed=12;arena=1;offset=0",
+                ],
+                objects=["tile=0;file=first.o;symbol=f"],
+            )
+        ),
+        "npu2",
+    )
+    inner_zero = [
+        "index=0;producer=host.0.0.1x2x2x3.0x3x0x1;consumers=tile.0.0;depth=2;elems=6;per_run=2;elem=F32",
+        "index=1;producer=tile.0.1;consumers=host.1.0.1x1x1x12.0x0x0x1;depth=2;elems=6;per_run=2;elem=F32",
+    ]
+    refused(
+        recipe(
+            tiles=["index=0;ports=0,1;steps=2"],
+            fifos=inner_zero,
+            arenas=["index=0;access=Read;elem=F32;elements=6", "index=1;access=Write;elem=F32;elements=12"],
+            bindings=[
+                "index=0;element=F32;access=Read;dims=[6];accessed=6;arena=0;offset=0",
+                "index=1;element=F32;access=Write;dims=[12];accessed=12;arena=1;offset=0",
+            ],
+            objects=["tile=0;file=first.o;symbol=f"],
+        ),
+        needle="zero stride on an inner loop",
+    )
     unstreamed = [f.replace("elems=4;per_run=2", "elems=8;per_run=1").replace("elems=6;per_run=2", "elems=12;per_run=1") for f in streamed_fifos]
     refused(streamed(fifos=unstreamed), needle="and no port of it is streamed")
     extra = "index=5;producer=host.0.0.1x2x2x2.0x2x4x1;consumers=tile.1.1;depth=2;elems=4;per_run=2;elem=F32"
     refused(streamed(fifos=[*streamed_fifos, extra]), needle="which the tile wires to another fifo")
-    refused(streamed(carried=streamed_carried[:1]), needle="tile 1 runs 2 steps")
+    # Multi-step tile without carried body is valid (runs first body every step).
+    check_recipe(parse_recipe(streamed(carried=streamed_carried[:1])), "npu2")
     refused(streamed(carried=[*streamed_carried, streamed_carried[0]]), needle="has none to take")
-    refused(recipe() + field("carried", "tile=0;file=core-a.o;symbol=s"), needle="tile 0 runs 1 steps")
+    refused(recipe() + field("carried", "tile=0;file=core-a.o;symbol=s"), needle="tile 0 runs 1 step")
     # BF16, moved as stored: two elements to a transfer unit
     half_bindings = [
         "index=0;element=Bf16;access=Read;dims=[3, 4];accessed=12;arena=0;offset=0",

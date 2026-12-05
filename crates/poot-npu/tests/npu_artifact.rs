@@ -967,7 +967,7 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
             port: 1
         }
     );
-    // A port that moves two buffers in a program of three steps, and a streamed written port.
+    // A port that moves a buffer count not matching steps, a streamed written port, and an inner zero stride.
     let streamed = |port_fifo: usize, per_run: u32| {
         let mut fifos = good_fifos();
         let fifo = &mut fifos[port_fifo];
@@ -981,6 +981,11 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
         "control: a streamed input under a held output"
     );
     assert_eq!(
+        build(vec![placed(vec![0, 1], 2)], streamed(1, 2)),
+        Ok(()),
+        "a streamed written port matching the tile's steps"
+    );
+    assert_eq!(
         fault(build(vec![placed(vec![0, 1], 3)], streamed(0, 2))),
         RecipeFault::PortRate {
             tile: 0,
@@ -990,13 +995,27 @@ fn a_wiring_that_is_not_a_region_is_a_typed_fault_at_construction() {
         }
     );
     assert_eq!(
-        fault(build(vec![placed(vec![0, 1], 2)], streamed(1, 2))),
+        fault(build(vec![placed(vec![0, 1], 3)], streamed(1, 2))),
         RecipeFault::PortRate {
             tile: 0,
             port: 1,
             per_run: 2,
-            steps: 2
+            steps: 3
         }
+    );
+    let mut inner_zero = streamed(0, 2);
+    inner_zero[0].producer = FifoEnd::Host {
+        binding: 0,
+        window: DmaWindow {
+            offset: 0,
+            sizes: [1, 2, 2, 3],
+            strides: [0, 3, 0, 1],
+        },
+    };
+    inner_zero[0].elements = 6;
+    assert_eq!(
+        fault(build(vec![placed(vec![0, 1], 2)], inner_zero)),
+        RecipeFault::InnerZeroStride { fifo: 0 }
     );
     assert_eq!(
         fault(build(vec![placed(vec![0, 1], 2)], good_fifos())),

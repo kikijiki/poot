@@ -7,6 +7,7 @@
 
 use crate::DispatchPlanError;
 use crate::ViewBinding;
+use crate::npu::NpuLowering;
 use crate::planner::Lowering;
 use crate::planner::kg::Layout;
 use crate::refusal::Site;
@@ -15,7 +16,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use poot_kernelgen::{KernelRequest, Workgroup, generate};
-use poot_target::{AieTargetId, Backend, DeviceCaps};
+use poot_target::{AieCaps, AieTargetId, Backend, DeviceCaps};
 
 use crate::{
     AieAbiRefusal, Binding, Capability, Dispatch, DispatchPlan, ImportedKernel, Plan, PlanError,
@@ -58,6 +59,17 @@ impl Hash for AieContraction {
     }
 }
 
+/// How an AIE serialized equation is placed on compute tiles and runs per tile.
+#[derive(Clone, Debug, Hash)]
+pub enum AieSchedule {
+    /// One compute tile running one step over the whole tensors; may share a region with neighboring equations.
+    Whole,
+    /// A contraction cut over compute tiles and runs of `K`; a region of its own unless one scalar tile in one run.
+    Contraction(Box<AieContraction>),
+    /// A non-contraction equation cut over compute tiles and runs per tile; a region of its own.
+    Run(Box<poot_kernelgen::AieRunTiling>),
+}
+
 /// The kernel the planner chose for one equation.
 // One record per planned equation, matched by value in many places: boxing the request would put a
 // `Box` pattern wall between every caller and the request it reads.
@@ -70,16 +82,16 @@ pub enum KernelChoice {
     /// generator proved of the body it produced (one per parameter, in binding order); the shape ABI the body
     /// is linked against is derived from them, so the body and its ABI come from one generation.
     Serialized {
-        /// The request that was generated.
+        /// The request that was generated (the whole-tensor request for `Whole` and `Run`, or one tile's first
+        /// run for `Contraction`).
         request: KernelRequest,
         /// The numerical contract the request's op runs under on the core. It is part of the choice, so
         /// the plan key tells two contracts apart.
         contract: poot_kernelgen::NumericalContract,
-        /// What the generator proved of each body parameter, in binding order.
+        /// What the generator proved of each body parameter, in binding order (whole-tensor dimensions).
         bindings: Box<[poot_kernelgen::SerializedBinding]>,
-        /// For a contraction, how it is cut over cores and runs of `K`; `request` and the dispatch's body are
-        /// then one tile's first run. `None` for a body that runs once over the whole tensors.
-        contraction: Option<Box<AieContraction>>,
+        /// How the equation is scheduled across compute tiles and runs per tile.
+        schedule: AieSchedule,
     },
     /// A shipped template body, bound with a metadata buffer of `meta_schema` words (zero for none). The
     /// count is read from the metadata the plan carries, never typed in a second place. `index` is the
@@ -361,12 +373,15 @@ fn build(
 }
 
 /// The same request under an AIE core's sequential one-core schedule: one invocation of a one-thread
-/// workgroup, with the access ranges the generator proved. Only the schedule is the target's; the request is
-/// the one every target plans.
+/// workgroup, with the access ranges the generator proved. When the whole tensors exceed one tile's memory,
+/// the NPU lowering chooses a run/tile cut and the core body is generated for one run's tile shapes while
+/// `bindings` keep the whole-tensor host ABI.
 fn build_serialized(
     site: Site<'_>,
     request: KernelRequest,
     target: AieTargetId,
+    caps: &AieCaps,
+    npu: &dyn NpuLowering,
 ) -> Result<Built, PlanError> {
     let sequential = poot_kernelgen::serialized_schedule(&request, site.limits())
         .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
@@ -378,12 +393,26 @@ fn build_serialized(
             eqn: site.eqn_out(),
         })));
     }
-    let bindings = sequential
+    let bindings: Box<[poot_kernelgen::SerializedBinding]> = sequential
         .accesses
         .iter()
         .zip(dims)
         .map(|(access, dims)| access.over(dims))
         .collect();
+    let (body, schedule) = match npu
+        .tile_serialized(&request, &bindings, target, caps)
+        .map_err(|missing| site.refuse(missing))?
+    {
+        Some(tiling) => {
+            let tile_request = tiling
+                .tile_request(&request)
+                .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
+            let tiled = poot_kernelgen::serialized_schedule(&tile_request, site.limits())
+                .map_err(|error| site.refuse(Capability::KernelGen(error)))?;
+            (tiled.body, AieSchedule::Run(Box::new(tiling)))
+        }
+        None => (sequential.body, AieSchedule::Whole),
+    };
     let launch = poot_kernelgen::KernelLaunch {
         grid: [1, 1, 1],
         meta: None,
@@ -392,12 +421,12 @@ fn build_serialized(
         request,
         contract: sequential.contract,
         bindings,
-        contraction: None,
+        schedule,
     };
     let key = choice.key(target.into());
     let label = choice.display_label();
     Ok(Built {
-        body: sequential.body,
+        body,
         launch,
         choice,
         key,
@@ -445,7 +474,7 @@ fn build_aie_contraction(
         request: schedule.request,
         contract: schedule.first.contract,
         bindings,
-        contraction: Some(Box::new(AieContraction {
+        schedule: AieSchedule::Contraction(Box::new(AieContraction {
             tiling,
             multiply,
             carried: schedule.carried,
@@ -533,7 +562,9 @@ impl Planned {
     ) -> Result<Self, PlanError> {
         match lowering {
             Lowering::Gpu { backend, caps } => Self::generated(site, request, backend, caps),
-            Lowering::Aie(target) => Self::serialized(site, request, target),
+            Lowering::Aie { target, caps, npu } => {
+                Self::serialized(site, request, target, caps, npu)
+            }
         }
     }
 
@@ -542,8 +573,11 @@ impl Planned {
         site: Site<'_>,
         request: KernelRequest,
         target: AieTargetId,
+        caps: &AieCaps,
+        npu: &dyn NpuLowering,
     ) -> Result<Self, PlanError> {
-        let PlannedDispatch { dispatch } = build_serialized(site, request, target)?.into_dispatch();
+        let PlannedDispatch { dispatch } =
+            build_serialized(site, request, target, caps, npu)?.into_dispatch();
         let choice = dispatch.choice().clone();
         Ok(Self {
             plan: single_plan(dispatch)?,

@@ -270,13 +270,13 @@ fn a_resume_of_a_pod_past_its_limit_leaves_a_run_claimed_meanwhile() {
     assert_ne!(own.id, "run-1");
 }
 
-/// [`FakePods`] on which something else happens while a pod is being deleted.
-struct DuringDelete<'a> {
-    pods: &'a FakePods,
-    happens: &'a dyn Fn(),
+/// A provider on which something else happens while a pod is being deleted.
+pub(super) struct DuringDelete<'a, P = FakePods> {
+    pub(super) pods: &'a P,
+    pub(super) happens: &'a dyn Fn(),
 }
 
-impl PodApi for DuringDelete<'_> {
+impl<P: PodApi> PodApi for DuringDelete<'_, P> {
     fn get_pod(&self, id: &str) -> Result<Pod> {
         self.pods.get_pod(id)
     }
@@ -292,7 +292,7 @@ impl PodApi for DuringDelete<'_> {
     }
 }
 
-impl PodCreate for DuringDelete<'_> {
+impl<P: PodCreate> PodCreate for DuringDelete<'_, P> {
     fn create_pod(&self, _spec: &CreateSpec<'_>) -> Result<Pod> {
         unimplemented!("nothing rents")
     }

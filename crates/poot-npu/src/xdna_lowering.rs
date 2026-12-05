@@ -12,14 +12,17 @@ use crate::AieTileProgram;
 use crate::aie_recipe::{AieFifo, AieLinkRecipe, AieTile, DmaWindow, FifoEnd, busiest_tile_bytes};
 use poot_graph_ir::{Graph, ValueId};
 use poot_graph_plan::{
-    AieAbiRefusal, Capability, Dispatch, KernelChoice, NpuTarget, Plan, Program, Region, Sink,
-    Source, Target, value_ids,
+    AieAbiRefusal, AieSchedule, Capability, Dispatch, KernelChoice, NpuTarget, Plan, Program,
+    Region, Sink, Source, Target, value_ids,
 };
 use poot_kernelgen::{self as kg, AieMultiply, ContractionTiling, FragmentOperand};
 use poot_npu_artifacts::{
     AieAbiMismatch, AieArtifactError, AieBinding, AieLimitRefusal, AieLinkedArtifact, AieShapeAbi,
 };
 use poot_target::{AieCaps, AieElement, AieTargetId, ArgAccess, ElementKind, Queried};
+
+mod run_tiling;
+pub(crate) use run_tiling::choose_run_tiling;
 
 fn within<T: Into<u64> + Copy>(
     limit: Queried<T>,
@@ -97,10 +100,23 @@ pub(crate) fn validate_region_recipe(
     check_shape_abi_limits(recipe.abi(), caps)
 }
 
+/// Whether `loops` (innermost first) form one contiguous run of elements starting at stride 1.
+fn is_one_run(loops: &[(u64, u64)]) -> bool {
+    loops
+        .iter()
+        .try_fold(1u64, |run, &(size, stride)| {
+            (stride == run).then(|| run.checked_mul(size)).flatten()
+        })
+        .is_some()
+}
+
 /// One shim transfer against the shim DMA's bounds, on the loops the link driver passes to `aiecc`
 /// ([`DmaWindow::loops`]). No transfer has more of them than were measured, and the outermost of four runs no
 /// more times than the shim repeats the three inside it: past that a transfer can deliver wrong elements
-/// without a fault, so it is bounded even for one run of consecutive elements. Past that, nothing bounds a
+/// without a fault, so it is bounded even for one run of consecutive elements. An outermost loop with stride 0
+/// is placed in the shim's hardware repeat dimension (`sizes[0]`), bounded by `shim_four_loop_repeats` (64);
+/// its inner loops are right-aligned into D2/D1/D0, where D0 and D1 (the innermost two) are bounded by
+/// `shim_loop_elements` unless the inner loops form one contiguous run. Past that, nothing bounds a
 /// transfer that is one run of consecutive elements. In any other,
 /// every loop inside the outermost one is bounded (the DMA descriptor holds its length in a field of its own;
 /// the outermost loop's follows from the transfer's length), a single strided loop is held to the same bound,
@@ -116,7 +132,32 @@ fn validate_shim_transfer(window: DmaWindow, caps: &AieCaps) -> Result<(), AieLi
         "shim transfer loops",
         loops.len() as u64,
     )?;
-    // `loops` is innermost first, so the fourth is the outermost.
+    // `loops` is innermost first, so the last element is the outermost non-trivial loop.
+    if let Some((&(repeats, 0), inner_loops)) = loops.split_last() {
+        within(
+            caps.region.shim_four_loop_repeats,
+            "shim four-loop repeats",
+            repeats,
+        )?;
+        if is_one_run(inner_loops) {
+            return Ok(());
+        }
+        for &(size, _) in inner_loops.iter().take(2) {
+            within(
+                caps.region.shim_loop_elements,
+                "shim transfer loop elements",
+                size,
+            )?;
+        }
+        for &(_, stride) in inner_loops {
+            within(
+                caps.region.shim_stride_elements,
+                "shim transfer stride elements",
+                stride,
+            )?;
+        }
+        return Ok(());
+    }
     if let [_, _, _, (repeats, _)] = loops.as_slice() {
         within(
             caps.region.shim_four_loop_repeats,
@@ -562,14 +603,19 @@ pub(crate) fn aie_region_recipe(
     region: &Region,
     target: AieTargetId,
 ) -> Result<AieLinkRecipe, AieAbiRefusal> {
+    /// A tiled equation that must occupy a region of its own.
+    enum Tiled<'a> {
+        Contraction(ContractionTiling, AieMultiply),
+        Run(&'a kg::KernelRequest, &'a kg::AieRunTiling),
+    }
     /// One member's dispatch seen as a tile program.
     struct Member<'a> {
         out: ValueId,
         reads: Vec<ValueId>,
         bindings: &'a [kg::SerializedBinding],
-        /// The tiling and multiply of a contraction that is a region of its own: one that runs on several
-        /// tiles or in several runs, or whose operands the host lays out in the matrix unit's blocks.
-        tiled: Option<(ContractionTiling, AieMultiply)>,
+        /// `Some` when the equation is cut over tiles or runs (or uses blocked matrix-unit operands) and
+        /// therefore occupies a region of its own.
+        tiled: Option<Tiled<'a>>,
     }
     let members = region
         .members()
@@ -595,8 +641,9 @@ pub(crate) fn aie_region_recipe(
                 .collect::<Option<Vec<_>>>()
                 .ok_or(AieAbiRefusal::NotOneDispatch { eqn: eqn.out })?;
             let KernelChoice::Serialized {
+                request,
                 bindings,
-                contraction,
+                schedule,
                 ..
             } = dispatch.choice()
             else {
@@ -610,14 +657,17 @@ pub(crate) fn aie_region_recipe(
             }
             // The matrix unit's operands arrive in its blocks, which only the shim lays out: no equation of
             // the region could feed them from a core's row-major output.
-            let tiled = contraction
-                .as_ref()
-                .map(|contraction| (contraction.tiling, contraction.multiply))
-                .filter(|&(tiling, multiply)| {
-                    tiling.tiles() > 1
+            let tiled = match schedule {
+                AieSchedule::Whole => None,
+                AieSchedule::Contraction(contraction) => {
+                    let (tiling, multiply) = (contraction.tiling, contraction.multiply);
+                    (tiling.tiles() > 1
                         || tiling.steps() > 1
-                        || matches!(multiply, AieMultiply::Bf16Fragments { .. })
-                });
+                        || matches!(multiply, AieMultiply::Bf16Fragments { .. }))
+                    .then_some(Tiled::Contraction(tiling, multiply))
+                }
+                AieSchedule::Run(run_tiling) => Some(Tiled::Run(request, run_tiling)),
+            };
             Ok(Member {
                 out: eqn.out,
                 reads,
@@ -656,17 +706,37 @@ pub(crate) fn aie_region_recipe(
     let abi = AieShapeAbi::new(host)?;
 
     if let Some(tiled) = members.iter().find(|member| member.tiled.is_some()) {
-        let ([member], Some((tiling, multiply))) = (members.as_slice(), tiled.tiled) else {
+        let [member] = members.as_slice() else {
             return Err(AieAbiRefusal::TiledNotAlone { eqn: tiled.out });
         };
+        if region.writes() != [member.out] {
+            return Err(AieAbiRefusal::Bindings { eqn: member.out });
+        }
         let host_of = |value: ValueId| region.reads().iter().position(|&read| read == value);
-        let (&[a, b], true) = (member.reads.as_slice(), region.writes() == [member.out]) else {
-            return Err(AieAbiRefusal::Bindings { eqn: member.out });
+        let read_hosts = member
+            .reads
+            .iter()
+            .map(|&value| host_of(value))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(AieAbiRefusal::Bindings { eqn: member.out })?;
+        let write_host = region.reads().len();
+        return match member.tiled.as_ref().expect("checked is_some above") {
+            Tiled::Contraction(tiling, multiply) => {
+                let &[a, b] = read_hosts.as_slice() else {
+                    return Err(AieAbiRefusal::Bindings { eqn: member.out });
+                };
+                contraction_recipe(*tiling, *multiply, abi, [a, b, write_host], target)
+            }
+            Tiled::Run(request, run_tiling) => Ok(run_tiling::run_recipe(
+                request,
+                member.bindings,
+                run_tiling,
+                abi,
+                &read_hosts,
+                write_host,
+                target,
+            )?),
         };
-        let (Some(a), Some(b)) = (host_of(a), host_of(b)) else {
-            return Err(AieAbiRefusal::Bindings { eqn: member.out });
-        };
-        return contraction_recipe(tiling, multiply, abi, [a, b, region.reads().len()], target);
     }
 
     // One FIFO per value: the region's reads first, then each equation's output.
@@ -758,7 +828,7 @@ pub fn region_link<'p>(
 fn tile_program(dispatch: &Dispatch) -> AieTileProgram<'_> {
     let carried = match dispatch.choice() {
         KernelChoice::Serialized {
-            contraction: Some(contraction),
+            schedule: AieSchedule::Contraction(contraction),
             ..
         } => contraction.carried.as_ref(),
         _ => None,

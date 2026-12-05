@@ -58,8 +58,10 @@ mod lowering;
 mod region_loader;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+mod vpu_bounds;
 mod vpu_ir;
 mod vpu_lowering;
+mod vpu_native;
 mod xdna_lowering;
 
 pub use aie_bundle::{decode_bundle, encode_bundle};

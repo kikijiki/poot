@@ -711,16 +711,25 @@ impl Driver<Serving> {
                     adapters,
                     carried: InputSet::EMPTY,
                 };
-                // A replay or window width on a wide device that declares widths and not that one is refused
-                // by its planner: a recurrent state takes no padding to a declared one.
+                // A replay width on a wide device that declares widths and not that one is refused by its
+                // planner: a recurrent state takes no padding to a declared one. A window picks, so it never
+                // runs there.
                 if recurrent {
                     for width in 1..=speculation.k.get() {
-                        if self.settings.chunks.prepares(rows, shapes.rows, width) {
+                        if self
+                            .settings
+                            .chunks
+                            .prepares(rows, shapes.rows, width, LogitRows::Last)
+                        {
                             self.prepared(key(width, LogitRows::Last, EntrySuffix::GREEDY))?;
                         }
                     }
                     for width in 2..=speculation.k.get() {
-                        if self.settings.chunks.prepares(rows, shapes.rows, width) {
+                        if self
+                            .settings
+                            .chunks
+                            .prepares(rows, shapes.rows, width, LogitRows::All)
+                        {
                             for &head in heads {
                                 self.prepared(key(width, LogitRows::All, head))?;
                             }
@@ -730,9 +739,17 @@ impl Driver<Serving> {
                 for &piece in pieces {
                     // The width the step asks for, as every other entry of the piece.
                     let (width, logits) = self.piece_key(piece);
-                    if self.settings.chunks.prepares(rows, shapes.rows, width) {
+                    if self
+                        .settings
+                        .chunks
+                        .prepares(rows, shapes.rows, width, logits)
+                    {
                         for &head in heads {
-                            self.prepared(key(width, logits, head))?;
+                            self.prepared(key(
+                                width,
+                                logits,
+                                self.entry_head((width, logits), head),
+                            ))?;
                         }
                     }
                 }
@@ -1081,6 +1098,7 @@ impl Driver<Serving> {
             (Some(_), Readback::Logits { rows, vocab, .. }) => {
                 Some(DraftOut::Logits(rows[..vocab].to_vec()))
             }
+            (Some(_), Readback::Unread(_)) => unreachable!("a step with a pick reads back"),
         })
     }
 
@@ -1170,6 +1188,7 @@ impl Driver<Serving> {
             |driver| driver.run_plans(&mut lanes, plans, key),
         )?;
         match readback {
+            Readback::Unread(n) => Ok(vec![Vec::new(); n]),
             Readback::Tokens(tokens) => Ok(tokens),
             Readback::Logits { .. } => unreachable!("the layer runs the greedy suffix"),
         }

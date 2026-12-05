@@ -26,7 +26,7 @@ use poot_graph_plan::{
 };
 use poot_weights::{WeightId, WeightMap, WeightRole, WeightView};
 
-use poot_models::model::StepShape;
+use poot_models::model::{LogitRows, StepShape};
 
 use crate::driver::ModelHandle;
 use crate::driver::error::{DriverError, InvalidOptions};
@@ -47,11 +47,17 @@ pub enum Placement {
         /// How each weight is divided across ranks.
         rule: ShardRule,
     },
-    /// A width split: a step that feeds at least `wide_from` tokens per row runs on rank `wide`, a narrower
-    /// one on rank `narrow`. The rule reads the entry's step shape alone (ADR-0118 decision 1); it names no
-    /// phase, device kind or model family. Both are ranks of the executor's target set and differ.
+    /// A width split: a step that feeds at least `wide_from` tokens per row and is read at its last position
+    /// alone runs on rank `wide`, any other on rank `narrow` ([`runs_wide`]). The rule reads the entry's step
+    /// shape alone (ADR-0118 decision 1); it names no phase, device kind or model family. Both are ranks of the
+    /// executor's target set and differ.
+    ///
+    /// **The wide device never picks.** The driver keeps a prompt's last token (granule) out of the wide
+    /// device's pieces, so the step that ends a prompt is the narrow device's, as every one-token step and
+    /// every step read at each position is. Only the narrow device runs a sampling head whose output is read.
     ByStepWidth {
-        /// The fewest tokens per row of a step the wide device runs.
+        /// The fewest tokens per row of a step the wide device runs, at least two: a split from one would
+        /// send every step to the wide device.
         wide_from: NonZeroUsize,
         /// The rank of the device that runs the wide steps.
         wide: usize,
@@ -92,6 +98,9 @@ impl Placed {
             }
             Placement::Tensor { .. } if devices == 0 => {
                 return Err(InvalidOptions::TensorWithoutDevices.into());
+            }
+            &Placement::ByStepWidth { wide_from, .. } if wide_from.get() == 1 => {
+                return Err(InvalidOptions::WideFromOne.into());
             }
             &Placement::ByStepWidth { wide, narrow, .. }
                 if wide == narrow || wide >= devices || narrow >= devices =>
@@ -166,7 +175,7 @@ impl Placed {
 
     /// The partition `compile_staged` plans for an entry of `shape`: the placement over these devices, with
     /// `weights` naming the roles a tensor placement divides by. A width split sends the entry to the one
-    /// device its width picks, and every entry compiles against the homes the plan gave its states.
+    /// device its step shape picks, and every entry compiles against the homes the plan gave its states.
     pub(crate) fn partition(
         &self,
         shape: StepShape,
@@ -181,7 +190,7 @@ impl Placed {
                 Placement::ByStepWidth { .. } => DevicePlacement::Single(
                     self.split()
                         .expect("a width split names its two devices")
-                        .device_for(shape.tokens.get()),
+                        .device_for(shape),
                 ),
                 Placement::Pipeline { after_layers } => DevicePlacement::Pipeline {
                     after_layers: after_layers.clone(),
@@ -211,14 +220,21 @@ pub(crate) struct Split {
 }
 
 impl Split {
-    /// The device that runs a step of `tokens` tokens per row.
-    pub(crate) fn device_for(&self, tokens: usize) -> DeviceId {
-        if tokens >= self.wide_from.get() {
+    /// The device that runs a step of `shape`.
+    pub(crate) fn device_for(&self, shape: StepShape) -> DeviceId {
+        if runs_wide(self.wide_from, shape.tokens.get(), shape.logits) {
             self.wide
         } else {
             self.narrow
         }
     }
+}
+
+/// Whether a step of `tokens` tokens per row read at `logits` runs on the wide device of a width split from
+/// `wide_from` tokens ([`Placement::ByStepWidth`]). A step read at every position (a verify window) picks at
+/// each of them, and the wide device never picks, so it is the narrow device's whatever its width.
+pub(crate) fn runs_wide(wide_from: NonZeroUsize, tokens: usize, logits: LogitRows) -> bool {
+    logits == LogitRows::Last && tokens >= wide_from.get()
 }
 
 /// The bytes the balance sees: one entry per layer, plus the owners fixed to the first and last device.

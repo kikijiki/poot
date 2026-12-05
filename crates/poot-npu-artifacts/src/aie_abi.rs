@@ -78,10 +78,8 @@ pub enum AieAbiMismatch {
     /// The recipe's wiring is not a region: see [`RecipeFault`].
     #[error("the link recipe is malformed: {0}")]
     Recipe(#[from] RecipeFault),
-    /// A tile of several steps was given no body for the later ones, or a tile of one step was given one.
-    #[error(
-        "tile {tile}: a program of {steps} steps has a carried body exactly when it has several"
-    )]
+    /// A tile of one step was given a carried body for later steps it does not run.
+    #[error("tile {tile}: a program of {steps} step takes no carried body")]
     CarriedBody {
         /// The tile.
         tile: usize,
@@ -177,6 +175,12 @@ pub enum RecipeFault {
         /// Elements the binding holds.
         elements: u64,
     },
+    /// A host end's DMA window has a zero stride on an inner loop: the shim repeats only its outermost loop.
+    #[error("FIFO {fifo}: the host window has a zero stride on an inner loop")]
+    InnerZeroStride {
+        /// The FIFO.
+        fifo: usize,
+    },
     /// A host binding is the host end of no FIFO.
     #[error("host binding {binding} is the host end of no FIFO")]
     UnboundBinding {
@@ -206,7 +210,7 @@ pub enum RecipeFault {
         element: u64,
     },
     /// A tile port moves a number of buffers its tile's program cannot take: neither one (held for every
-    /// step) nor one per step, or a stream into a port the tile writes.
+    /// step) nor one per step.
     #[error(
         "tile {tile} port {port}: {per_run} buffers per invocation for a program of {steps} steps"
     )]

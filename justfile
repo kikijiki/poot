@@ -501,6 +501,8 @@ kernels_package_selection := '(package(pootc) | package(poot-kernelgen))'
 ptx_named_rows := 'test(/_on_ptx(_kquant)?$/)'
 kernels_selection := kernels_package_selection + ' & not ' + ptx_named_rows
 npu_selection := 'package(poot-npu) | package(poot-npu-rows)'
+# The Intel NPU lane also runs the server over a width split with the NPU, which needs the server's binary.
+vpu_selection := npu_selection + ' | binary_id(=poot-serve::served_npu_split_hardware)'
 l0_selection := 'binary_id(=poot-l0-runtime::npu_graph)'
 ptx_2gpu_selection := '(' + ptx_multi_device_selection + ') & not test(/four_way/)'
 ptx_4gpu_selection := '(' + ptx_multi_device_selection + ') & test(/four_way/)'
@@ -517,7 +519,7 @@ ptx_lane := "-p poot-ptx-device -p poot-ptx-runtime -p poot-kernelgen -p pootc -
 ptx_2gpu_lane := "-p poot-llm -p poot-serve -E '" + ptx_2gpu_selection + "'"
 ptx_4gpu_lane := "-p poot-llm -E '" + ptx_4gpu_selection + "'"
 npu_lane := "-p poot-npu --features poot-npu/xdna -E '" + npu_selection + "'"
-vpu_lane := "-p poot-npu -p poot-npu-rows --features poot-npu/vpu -E '" + npu_selection + "'"
+vpu_lane := "-p poot-npu -p poot-npu-rows -p poot-serve --features poot-npu/vpu,poot-serve/vpu -E '" + vpu_selection + "'"
 l0_lane := "-p poot-l0-runtime --run-ignored only -E '" + l0_selection + "'"
 
 # poot-bench-runner is a binary with no library target, so its host tests (inventory rows of the `isolated` policy,
@@ -606,7 +608,7 @@ test-device-npu:
 # row takes `/tmp/poot-vpu.lock` itself, so the recipe does not. POOT_REQUIRE_INTEL_NPU=1 is set by the backend
 # wrapper: an absent device or driver stack fails the lane, it never skips; the required-case gate then checks
 # every row ran. The width split rows (POOT-1710) also drive the laptop's Arc iGPU over wgpu, which the lane
-# requires too.
+# requires too, as does the row that starts `poot-serve` over that split (POOT-1711).
 test-device-vpu:
     scripts/check-required-cases.py --self-test
     scripts/check-required-cases.py begin vpu {{results}}/device-vpu/results.xml

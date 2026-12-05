@@ -110,7 +110,11 @@ pub(crate) enum Lowering<'a> {
         backend: Backend,
         caps: &'a DeviceCaps,
     },
-    Aie(AieTargetId),
+    Aie {
+        target: AieTargetId,
+        caps: &'a AieCaps,
+        npu: &'a dyn NpuLowering,
+    },
 }
 
 impl Lowering<'_> {
@@ -118,7 +122,7 @@ impl Lowering<'_> {
     pub(crate) fn id(self) -> poot_target::TargetId {
         match self {
             Lowering::Gpu { backend, .. } => backend.into(),
-            Lowering::Aie(target) => target.into(),
+            Lowering::Aie { target, .. } => target.into(),
         }
     }
 
@@ -127,7 +131,7 @@ impl Lowering<'_> {
     pub(crate) fn workgroup(self, threads: usize) -> poot_kernelgen::Workgroup {
         match self {
             Lowering::Gpu { caps, .. } => poot_kernelgen::Workgroup::for_threads(threads, caps),
-            Lowering::Aie(_) => poot_kernelgen::Workgroup::Narrow,
+            Lowering::Aie { .. } => poot_kernelgen::Workgroup::Narrow,
         }
     }
 }
@@ -238,7 +242,7 @@ mod stable_rank;
 
 pub use choice::Planned;
 pub(crate) use choice::PlannedDispatch;
-pub use choice::{AieContraction, KernelChoice, NoDispatch};
+pub use choice::{AieContraction, AieSchedule, KernelChoice, NoDispatch};
 pub(crate) use matmul::epilogue_head_lowers;
 pub(crate) use moe::grouping_candidate;
 pub(crate) use packed_dequant::packed_grouping_candidate;
@@ -759,13 +763,14 @@ fn plan_aie_eqn(
     if touches_e4m3fn {
         return Err(site.refuse(Capability::E4m3Storage));
     }
+    let aie_lowering = Lowering::Aie { target, caps, npu };
     let planned = match &eqn.op {
-        elementwise_ops!() => elementwise::plan(ctx, Lowering::Aie(target))?,
+        elementwise_ops!() => elementwise::plan(ctx, aie_lowering)?,
         OpKind::Iota { .. } => return Err(site.refuse(Capability::UnfoldedIota)),
         side_output_ops!() => return Ok(plan_side_output(eqn)),
-        movement_ops!() => movement::plan_serialized(g, eqn, out_shape, target, odt, limits)?,
+        movement_ops!() => movement::plan_serialized(g, eqn, out_shape, aie_lowering, odt, limits)?,
         matmul_ops!() => matmul::plan_aie(ctx, target, caps, npu)?,
-        cast_ops!() => cast::plan_aie(ctx, target)?,
+        cast_ops!() => cast::plan_aie(ctx, aie_lowering)?,
         imported_ops!()
         | packed_ops!()
         | moe_ops!()

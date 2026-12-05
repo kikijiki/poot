@@ -281,12 +281,13 @@ fn add_of(name: &'static str, n: usize) -> Row {
 /// in the available memory").
 const FULL_TILE_ELEMENTS: usize = 2688;
 
-/// The device's `tile_local_bytes` is the measured limit: an add that exactly fills the tile runs and
-/// matches the oracle, and one element more per binding is refused by `package` as a typed tile-local limit
-/// naming the equation, before the toolchain runs (not as an `aiecc` allocation failure).
+/// The device's `tile_local_bytes` is the measured limit: an add that exactly fills the tile (2688 elements,
+/// 64512 bytes) runs uncut and matches the oracle, and one element more per binding in an un-cuttable
+/// single-row RMSNorm (`[1, 2689]` with weight `[2689]`, 64536 bytes) is refused by `package` as a typed
+/// tile-local limit naming the equation before the toolchain runs (not as an `aiecc` allocation failure).
 ///
-/// Mutation (limit): drop the `validate_recipe_tile_local` call in `validate_region_recipe`. The 2689-element
-/// add is admitted, linked, and `aiecc` fails with "Failed to allocate buffer"; the refusal assertion goes
+/// Mutation (limit): drop the `validate_recipe_tile_local` call in `validate_region_recipe`. The 2689-column
+/// norm is admitted, linked, and `aiecc` fails with "Failed to allocate buffer"; the refusal assertion goes
 /// red. Mutation (caps): `TILE_LOCAL_BYTES` of 65536; the first assertion fails.
 #[test]
 fn the_declared_tile_memory_is_the_size_that_links_and_runs() {
@@ -314,8 +315,17 @@ fn the_declared_tile_memory_is_the_size_that_links_and_runs() {
         true,
     );
 
-    let over = add_of("over_tile_add", FULL_TILE_ELEMENTS + 1);
-    let refusal = refusal_of(over.fixture.graph, target);
+    // One row of RMSNorm of 2689 columns with a weight needs 3 * 2689 * 4 * 2 = 64536 bytes and cannot be
+    // cut across columns: refused by packaging against the declared 64512-byte tile memory.
+    let over_norm = {
+        let cols = FULL_TILE_ELEMENTS + 1;
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![1, cols])).unwrap();
+        let w = b.constant("w", TensorType::f32(vec![cols])).unwrap();
+        let out = poot_graph_ir::ops::rmsnorm(&b, x, w, 1e-5).unwrap();
+        b.finish(out).unwrap()
+    };
+    let refusal = refusal_of(over_norm, target);
     let reserved_over = 3 * (FULL_TILE_ELEMENTS + 1) * 4 * 2;
     assert_eq!(
         refusal.missing,

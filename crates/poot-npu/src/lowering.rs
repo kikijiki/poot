@@ -5,12 +5,16 @@ use poot_graph_ir::{EditError, Eqn, Graph};
 use poot_graph_plan::{
     Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal, Plan, Region,
 };
-use poot_kernelgen::{AieMultiply, ContractionTiling};
+use poot_kernelgen::{
+    AieMultiply, AieRunTiling, ContractionTiling, KernelRequest, SerializedBinding,
+};
 use poot_target::{AieCaps, AieTargetId, VpuCaps};
 
 use crate::vpu_lowering::{lower_eqn, narrow_to_device_precision, plan_vpu_region};
+use crate::vpu_native::form_native_ops;
 use crate::xdna_lowering::{
-    aie_region_recipe, aie_shape_abi, check_shape_abi_limits, choose_tiling, validate_region_recipe,
+    aie_region_recipe, aie_shape_abi, check_shape_abi_limits, choose_run_tiling, choose_tiling,
+    validate_region_recipe,
 };
 
 /// The lowering of every NPU poot targets: the AMD XDNA region ABI and limit checks, and the Intel NPU's
@@ -39,6 +43,16 @@ impl NpuLowering for Lowering {
         choose_tiling(extents, multiply, target, caps)
     }
 
+    fn tile_serialized(
+        &self,
+        request: &KernelRequest,
+        bindings: &[SerializedBinding],
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<Option<AieRunTiling>, Capability> {
+        choose_run_tiling(request, bindings, target, caps)
+    }
+
     fn region_fits(
         &self,
         graph: &Graph,
@@ -53,6 +67,10 @@ impl NpuLowering for Lowering {
 
     fn narrow(&self, graph: &Graph, caps: &VpuCaps) -> Result<Graph, EditError> {
         narrow_to_device_precision(graph, caps)
+    }
+
+    fn form_native_ops(&self, graph: &Graph) -> Result<Graph, EditError> {
+        form_native_ops(graph)
     }
 
     fn supports_eqn(&self, graph: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<(), Capability> {

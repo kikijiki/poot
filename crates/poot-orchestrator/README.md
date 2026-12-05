@@ -16,12 +16,12 @@ It is a CLI you run locally in `nix develop`, which provides `cargo`/`pootc` to 
 ## Spend guard
 
 Every pod is created through one `SpendGuard` (the raw `POST /v2/pods` is private to the `runpod` module tree, so no
-other path can rent a pod). `run` and `exec` need `--budget-usd`, the most the run may spend on the pods it creates;
-there is no default and it never renews. It does not cover all a run can spend: a pod taken over from another run is
-only checked against it once (see "A pod's limit"). They also need a burn limit: `--max-burn-usd-per-hour`, or else it
-is derived as `--max-price-per-hour` plus 0.5 (a plan has one live pod, so its dearest allowed pod is the most it
-should burn). A plan with neither is refused before anything is built or rented (`--dry-run` rents nothing and needs
-neither). A pod has at least one GPU, and a pod the catalog prices at zero is not rented.
+other path can rent a pod). `run` and `exec` need `--budget-usd`, the most the run may spend across the pods it creates
+and the pods it takes over (see "A pod's limit"); there is no default and it never renews. They also need a burn limit:
+`--max-burn-usd-per-hour`, or else it is derived as `--max-price-per-hour` plus 0.5 (a plan has one live pod, so its
+dearest allowed pod is the most it should burn). A plan with neither is refused before anything is built or rented
+(`--dry-run` rents nothing and needs neither). A pod has at least one GPU, and a pod the catalog prices at zero is not
+rented.
 
 Before each create the guard refuses when
 
@@ -52,29 +52,31 @@ A process that takes over a pod another process left (an `exec` adopting a warm 
 resuming a dead sweep and its pod, booting or up) takes it through one claim and holds it for its own maximum pod age
 from then. If that is later than the pod's limit, the claim moves the limit, and it is admitted like spending: no halt
 is latched, the claiming run's budget covers what the claim gives it, and the balance keeps the reserve. For a resumed
-sweep, whose budget already counts its own pod up to the limit, that is the time added; for any other run it is the
-pod's price over the whole time from the claim.
+sweep that still holds its own pod, whose budget already counts the pod up to the limit, that is the time added; for
+any other run it is the pod's price over the whole time from the claim. A claim inside the pod's existing limit moves
+nothing and commits no new liability, so it needs no spend room at the takeover.
 
 Running the same `run` command again therefore always asks for a later limit than the pod has: the pod's was counted
 from its create, the resume counts from now. While a halt is latched such a resume is always refused, and a
 `--budget-usd` that only just covered the first run may not cover it.
 
-**The budget check at a claim is not a reservation.** The ledger keeps a pod under the run that created it, so nothing
-is booked to a run that took it over: that run's later checks (a replacement create, `settle`) do not count the pod, and
-it can spend the claimed pod's cost beyond its `--budget-usd`. The account's reserve and the pod's limit do count it.
+Each pod records who holds it and over which span (`pod_holders`): the creating run holds it from the create until
+another claim takes it over, and every admitted claim closes the previous holder's span at the claim time and opens the
+claiming run's span. Both per-run budgets (a replacement create, a later extension) and `settle` count pod spend by
+those holder spans, so a claimed pod's spend while held counts against the claimant and stops accruing against the
+previous holder.
 
 A refused claim changes nothing. An `exec` goes on to the next candidate or rents a pod (under a halt that create is
-refused too); a `run` passes over an idle pod it picked itself and provisions; `run --reuse-pod` fails; and a resume
-fails, leaving the dead run and its pod as they were, saying until when the pod may live: the same command is refused
-again until the cause is gone, and rents nothing. A claim never moves a limit earlier. A pod past its limit is not
-claimed (a resume deletes it and aborts its run, once it has taken the run: see "Taking a run to end it"), nor is one
-the ledger holds no live create of. A claim that succeeds ends every other unfinished run recording the pod, which only
-a gone process can have left: it is `aborted`, so it is neither resumed onto the pod nor abandoned with it.
+refused too); a `run` passes over an idle pod it picked itself for the next one, and provisions when none is left;
+`run --reuse-pod` fails; and a resume fails, leaving the dead run and its pod as they were, saying until when the pod
+may live: the same command is refused again until the cause is gone, and rents nothing. A claim never moves a limit
+earlier. A pod past its limit is not claimed (a resume deletes it and aborts its run, once it has taken the run: see
+"Taking a run to end it"), nor is one the ledger holds no live create of. A claim that succeeds ends every other
+unfinished run recording the pod, which only a gone process can have left: it is `aborted`, so it is neither resumed
+onto the pod nor abandoned with it.
 
-A pod's own removal timer is never armed for longer than is left of its limit. The limit is the create intent's
-`liability` divided by its `rate`. A create with no positive rate can no longer be made; a row that has one records no
-time it was admitted for, so its limit is the create itself: the next tick deletes that pod, no claim takes it, and the
-other pods are judged by their own limits.
+A pod's own removal timer is never armed for longer than is left of its limit. The limit (`expires_at`, unix seconds)
+is stored explicitly on the create intent and on the ledger row, never reconstructed from `liability / rate`.
 
 ### Create intents
 
@@ -96,13 +98,18 @@ never takes a pod whose intent is open.
 A background ticker calls the guard's `tick` every minute for the whole of `run` and `exec`, including while `--cmd` or a
 setup download runs: it reads `GET /v2/account/limits` (`spendRate.current` includes storage and pods made elsewhere) and
 latches a halt above the burn limit, resolves due intents, deletes pods past their own limit, and stops live pods
-when a halt in force says so (see "Halts"). The intents, the ledger and the halts live in the state database
-(`create_intents`, `ledger`, `halts`), so `halt` works with no scheduler running.
+when a halt in force says so (see "Halts"). The intents, the ledger, the holder spans and the halts live in the state
+database (`create_intents`, `ledger`, `pod_holders`, `halts`), so `halt` works with no scheduler running.
 
-After a run drains, `settle` compares the balance fall with the ledger. It is account-wide: the baseline is the balance
-at the run's first create, so pods or storage created or billed elsewhere in the window (another orchestrator, the
-console, a volume) can make the two differ and latch a `mismatch` halt. Only `halt --clear`, typed by a human, lifts it,
-and until then live pods are deleted after the gather window.
+After a run drains, `settle` compares the balance fall with the ledger. Runpod posts pod charges to the balance in steps
+about every five minutes, so a fall still short of `ledger - tolerance` (or a transient balance read failure) is polled
+every 15 s for up to 8 minutes until the step lands; a fall already above `ledger + tolerance` latches at once, while a
+balance that stays unreadable across the whole window logs `spend not settled` without latching a false mismatch. It is
+account-wide: the baseline is the balance at the run's first create or admitted pod claim, compared against holder spans
+and unresolved creates from then on, so pods or storage created or billed elsewhere in the window (another orchestrator,
+the console, a volume), or a charge that still has not posted after the 8-minute window, can make the two differ and
+latch a `mismatch` halt. Only `halt --clear`, typed by a human, lifts it, and until then live pods are deleted after the
+gather window.
 
 ### Halts
 
@@ -214,6 +221,13 @@ units and that copy alone.
 
 Pods of another state DB (another owner prefix) are never touched. Reaping the orphans of a dead orchestrator is
 right; a peer that is alive is not an orphan.
+
+A pod `--keep-pod` released is recorded **idle**, and `reap` leaves it alone while it is. A later `run` of its image
+takes the oldest idle pod it can, or the one `--reuse-pod` names. One it cannot take (over the price cap, unread,
+publishing no ssh endpoint, refused the claim) stays recorded as it was. A `run` records a pod it picked itself as
+terminated, which ends that protection, only when RunPod answers that the pod is gone: the read is a 404, or reports it
+`TERMINATED`. A failed read says nothing of the pod, and a stopped one still exists. Such a pod stays idle until its
+limit ends it ("A pod's limit") or a successful list no longer shows it.
 
 ## The end of a keep-warm window
 
@@ -446,6 +460,11 @@ not resume (its pod gone or past its limit). While the delete is at RunPod the r
 alive, so nothing claims the run or its pod; a refused delete hands the run back to the gone process it was taken from,
 to be tried again. A `run` of the same request that starts during that delete sees a live owner, so it goes on to a
 run of its own, which may rent, even if the delete is then refused.
+
+`reap` takes each orphan pod before its delete too: in one transaction it checks again that no unfinished run holds the
+pod and its record is not `idle`, and marks the record `reaping`, which refuses a concurrent claim while the delete is
+at RunPod (and if the delete fails, until a later `reap` finishes it). A pod another process claimed since the
+protection list was read is left alone.
 
 ## Incremental gather
 

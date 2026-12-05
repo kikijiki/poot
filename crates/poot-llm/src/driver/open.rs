@@ -371,7 +371,7 @@ pub struct WidthSplit {
     pub wide_blob_cache: Option<PathBuf>,
     /// The device of the narrower steps.
     pub narrow: BackendChoice,
-    /// The fewest tokens per row of a step the wide device runs.
+    /// The fewest tokens per row of a step the wide device runs, at least two.
     pub wide_from: NonZeroUsize,
 }
 
@@ -381,12 +381,12 @@ pub struct WidthSplit {
 ///
 /// # Errors
 ///
-/// [`InvalidOptions::WideDeviceUnnamed`] for an `auto` wide device and
-/// [`InvalidOptions::WideBlobCacheMissing`] for a wide Intel NPU with no [`WidthSplit::wide_blob_cache`],
-/// before any device opens; step widths or a blob cache for a wide device that is not the Intel NPU
-/// ([`InvalidOptions::StepWidthsNotConfigurable`], [`InvalidOptions::BlobCacheNotConfigurable`]); a device that
-/// fails to open, or is not in this build ([`InvalidOptions::BackendNotBuilt`]); two devices that each have
-/// memory of their own ([`InvalidOptions::SplitOverTwoOwnMemories`]).
+/// [`InvalidOptions::WideDeviceUnnamed`] for an `auto` wide device, [`InvalidOptions::WideFromOne`] for a
+/// [`WidthSplit::wide_from`] of one, and [`InvalidOptions::WideBlobCacheMissing`] for a wide Intel NPU with no
+/// [`WidthSplit::wide_blob_cache`], before any device opens; step widths or a blob cache for a wide device that is
+/// not the Intel NPU ([`InvalidOptions::StepWidthsNotConfigurable`], [`InvalidOptions::BlobCacheNotConfigurable`]);
+/// a device that fails to open, or is not in this build ([`InvalidOptions::BackendNotBuilt`]); two devices that
+/// each have memory of their own ([`InvalidOptions::SplitOverTwoOwnMemories`]).
 pub fn open_split(split: &WidthSplit) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
     coordinate(split, Timing::Counters)
 }
@@ -411,6 +411,9 @@ fn coordinate(
 ) -> Result<(Box<dyn DeviceGroup>, Placement), DriverError> {
     if split.wide == BackendChoice::Auto {
         return Err(InvalidOptions::WideDeviceUnnamed.into());
+    }
+    if split.wide_from == NonZeroUsize::MIN {
+        return Err(InvalidOptions::WideFromOne.into());
     }
     if split.wide == BackendChoice::Vpu && split.wide_blob_cache.is_none() {
         return Err(InvalidOptions::WideBlobCacheMissing.into());
@@ -761,6 +764,34 @@ mod split_tests {
             ))),
             InvalidOptions::BlobCacheNotConfigurable { backend: "wgpu" }
         );
+    }
+
+    /// A split from one token would send every step to the wide device, which never picks: `open_split` and
+    /// `open_timed_split` refuse it with `WideFromOne` before opening any hardware device.
+    ///
+    /// Mutation: drop the `wide_from == NonZeroUsize::MIN` check in `coordinate`; `Vpu` hits `BackendNotBuilt`
+    /// (or opens the NPU) instead of `WideFromOne`.
+    #[test]
+    fn a_split_from_one_token_is_refused_before_any_device_opens() {
+        for candidate in [
+            WidthSplit {
+                wide_from: NonZeroUsize::MIN,
+                ..split(BackendChoice::Vpu, &[128], Some("npu-blobs"))
+            },
+            WidthSplit {
+                wide_from: NonZeroUsize::MIN,
+                ..split(BackendChoice::Wgpu, &[], None)
+            },
+        ] {
+            assert_eq!(refusal(open_split(&candidate)), InvalidOptions::WideFromOne);
+            assert_eq!(
+                refusal(open_timed_split(
+                    &candidate,
+                    DetailedTiming::default_diagnostic()
+                )),
+                InvalidOptions::WideFromOne
+            );
+        }
     }
 }
 

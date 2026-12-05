@@ -283,8 +283,6 @@ impl Driver<Serving> {
             return Err(InvalidOptions::ContiguousServesOneRow.into());
         }
         self.check_draft()?;
-        // A split from one token over a wide device that declares widths needs a layout that pads.
-        self.settings.chunks.check()?;
         self.plan_hidden_carry();
         let kv = match shapes.layout {
             AdmittedKvLayout::Contiguous => KvLayout::Contiguous,
@@ -294,7 +292,7 @@ impl Driver<Serving> {
             Warm::Admitted => self.settings.chunks.admitted_pieces(),
             Warm::Prompts(lens) => lens
                 .iter()
-                .flat_map(|&len| self.settings.chunks.plan(len))
+                .flat_map(|&len| self.settings.chunks.plan(len, true))
                 .collect(),
         };
         pieces.push(Piece::Decode);
@@ -308,10 +306,14 @@ impl Driver<Serving> {
                 for &head in shapes.heads {
                     for &piece in &pieces {
                         let key = self.piece_key(piece);
-                        if !self.settings.chunks.prepares(rows, shapes.rows, key.0) {
+                        if !self
+                            .settings
+                            .chunks
+                            .prepares(rows, shapes.rows, key.0, key.1)
+                        {
                             continue;
                         }
-                        let target = ModelRole::Target;
+                        let (target, head) = (ModelRole::Target, self.entry_head(key, head));
                         self.prepare_entry(target, kv, key, rows, head, adapters)?;
                     }
                 }
@@ -324,14 +326,14 @@ impl Driver<Serving> {
         for adapters in adapters {
             for &rows in &row_counts {
                 for &width in shapes.windows {
+                    let key = (width.get(), LogitRows::All);
                     if !self
                         .settings
                         .chunks
-                        .prepares(rows, shapes.rows, width.get())
+                        .prepares(rows, shapes.rows, key.0, key.1)
                     {
                         continue;
                     }
-                    let key = (width.get(), LogitRows::All);
                     self.prepare_entry(
                         ModelRole::Target,
                         kv,
@@ -362,7 +364,11 @@ impl Driver<Serving> {
         let adapters = std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some));
         for adapters in adapters {
             for rows in self.settings.chunks.row_counts(shapes.rows) {
-                if !self.settings.chunks.prepares(rows, shapes.rows, decode.0) {
+                if !self
+                    .settings
+                    .chunks
+                    .prepares(rows, shapes.rows, decode.0, decode.1)
+                {
                     continue;
                 }
                 for &head in shapes.heads {
@@ -500,7 +506,11 @@ impl Driver<Serving> {
         let window = (speculation.window.get(), LogitRows::All);
         for adapters in std::iter::once(None).chain(shapes.adapters.iter().copied().map(Some)) {
             for rows in self.settings.chunks.row_counts(shapes.rows) {
-                if !self.settings.chunks.prepares(rows, shapes.rows, window.0) {
+                if !self
+                    .settings
+                    .chunks
+                    .prepares(rows, shapes.rows, window.0, window.1)
+                {
                     continue;
                 }
                 for &head in heads {
@@ -705,7 +715,7 @@ impl Driver<Serving> {
             Warm::Admitted => self.settings.chunks.admitted_pieces(),
             Warm::Prompts(lens) => lens
                 .iter()
-                .flat_map(|&len| self.settings.chunks.plan(len))
+                .flat_map(|&len| self.settings.chunks.plan(len, true))
                 .collect(),
         };
         let mut seen = HashSet::new();
@@ -719,10 +729,15 @@ impl Driver<Serving> {
                 continue;
             }
             for rows in self.settings.chunks.row_counts(shapes.rows) {
-                if !self.settings.chunks.prepares(rows, shapes.rows, width.0) {
+                if !self
+                    .settings
+                    .chunks
+                    .prepares(rows, shapes.rows, width.0, width.1)
+                {
                     continue;
                 }
                 for &head in shapes.heads {
+                    let head = self.entry_head(width, head);
                     for &carried in &combinations {
                         let key =
                             self.step_key(ModelRole::Target, kv, width, rows, head, None, carried);
@@ -766,7 +781,9 @@ impl<S: State> Driver<S> {
             if !row_counts.contains(&rows) {
                 row_counts.push(rows);
             }
+            // The heads a step can pick through: a width split's wide device never picks.
             match key.head {
+                _ if self.step_runs_wide(tokens.get(), key.shape.logits) => {}
                 EntrySuffix::Logits => heads.with_logits = true,
                 EntrySuffix::Sample(spec) if !heads.suffix.contains(&spec) => {
                     heads.suffix.push(spec)

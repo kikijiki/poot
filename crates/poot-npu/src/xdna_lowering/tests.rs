@@ -11,8 +11,8 @@ use poot_graph_ir::op::RedOp;
 use poot_graph_ir::{Builder, EditError, Eqn, Graph, TensorType};
 use poot_graph_plan::test_support::roomy_body_limits;
 use poot_graph_plan::{
-    AieAbiRefusal, Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal, NpuTarget,
-    Plan, PlanError, Planned, Region, Target, plan_eqn_choice,
+    AieAbiRefusal, AieSchedule, Capability, KernelChoice, NpuHandle, NpuLowering, NpuRegionRefusal,
+    NpuTarget, Plan, PlanError, Planned, Region, Target, plan_eqn_choice,
 };
 use poot_kernelgen::{AieMultiply, ContractionTiling};
 use poot_npu_artifacts::{
@@ -568,7 +568,7 @@ fn planned_tiling([m, k, n]: [usize; 3]) -> (usize, usize) {
     let g = matmul_graph(vec![m, k], vec![k, n], DType::F32);
     let planned = plan_aie_with(&g, xdna_like_caps()).unwrap();
     let KernelChoice::Serialized {
-        contraction: Some(contraction),
+        schedule: AieSchedule::Contraction(contraction),
         bindings,
         ..
     } = &planned.choice
@@ -844,6 +844,18 @@ impl NpuLowering for FaultyMatrixUnit {
         }
     }
 
+    fn tile_serialized(
+        &self,
+        request: &poot_kernelgen::KernelRequest,
+        bindings: &[poot_kernelgen::SerializedBinding],
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<Option<poot_kernelgen::AieRunTiling>, Capability> {
+        self.0
+            .lowering()
+            .tile_serialized(request, bindings, target, caps)
+    }
+
     fn region_fits(
         &self,
         graph: &Graph,
@@ -859,6 +871,10 @@ impl NpuLowering for FaultyMatrixUnit {
 
     fn narrow(&self, graph: &Graph, caps: &VpuCaps) -> Result<Graph, EditError> {
         self.0.lowering().narrow(graph, caps)
+    }
+
+    fn form_native_ops(&self, graph: &Graph) -> Result<Graph, EditError> {
+        self.0.lowering().form_native_ops(graph)
     }
 
     fn supports_eqn(&self, graph: &Graph, eqn: &Eqn, caps: &VpuCaps) -> Result<(), Capability> {
@@ -920,7 +936,7 @@ fn contraction_of(
         panic!("one matmul: {:?}", program.graph().eqns());
     };
     let KernelChoice::Serialized {
-        contraction: Some(contraction),
+        schedule: AieSchedule::Contraction(contraction),
         ..
     } = program.kernel_choice(eqn)
     else {
@@ -1479,4 +1495,213 @@ fn a_zero_element_tensor_on_an_aie_core_is_an_aie_abi_refusal() {
             index: 0
         }))
     ));
+}
+
+fn compile_aie_program(g: &Graph, caps: AieCaps) -> poot_graph_plan::Program {
+    let target = Target::Npu(NpuTarget::Aie {
+        target: AieTargetId::Xdna2,
+        caps,
+    });
+    poot_graph_plan::compile(
+        g,
+        &target,
+        &poot_graph_plan::CompileOptions {
+            npu: Some(npu_lowering()),
+            ..poot_graph_plan::CompileOptions::new(poot_graph_plan::CompileLimits::STANDARD)
+        },
+    )
+    .unwrap()
+}
+
+/// POOT-1730: a broadcast binary whose operand exceeds tile memory cuts into runs repeating the broadcast
+/// operand via the shim's outer `stride == 0` repeat loop; more than 64 repeats split across tiles so each
+/// tile stays within the 64-repeat limit; a small broadcast operand that fits in one tile is held across all
+/// runs instead of re-streamed.
+#[test]
+fn oversized_broadcast_binaries_cut_with_outer_repeat_or_held_operand() {
+    let window = |end: &FifoEnd| match *end {
+        FifoEnd::Host { binding, window } => (binding, window.offset, window.sizes, window.strides),
+        FifoEnd::Tile { .. } => panic!("expected host FIFO end"),
+    };
+
+    // Causal mask shape: `[1, 14, 64, 256] + [1, 1, 64, 256]` (mask is 65536 B > 64512 B).
+    let mask_add = add_graph(vec![1, 14, 64, 256], vec![1, 1, 64, 256], DType::F32);
+    let program = compile_aie_program(&mask_add, xdna_like_caps());
+    let [region] = program.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, programs) = super::region_link(&program, region).unwrap();
+    assert_eq!(recipe.tiles().len(), 1);
+    assert_eq!(programs.len(), 1);
+    assert!(programs[0].carried.is_none());
+    assert!(recipe.tiles()[0].steps > 1);
+    assert!(recipe.tile_local_bytes() <= 64_512);
+    // The broadcast operand (binding 1) repeats 14 times via outer `stride == 0`.
+    assert_eq!(
+        window(&recipe.fifos()[1].producer),
+        (1, 0, [14, 1, 1, 16384], [0, 0, 0, 1])
+    );
+
+    // More than 64 repeats: `[1, 128, 16, 256] + [1, 1, 16, 256]` splits across 2 tiles of 64 repeats each,
+    // sharing one broadcast FIFO across both tiles.
+    let big_repeat = add_graph(vec![1, 128, 16, 256], vec![1, 1, 16, 256], DType::F32);
+    let program = compile_aie_program(&big_repeat, xdna_like_caps());
+    let [region] = program.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&program, region).unwrap();
+    assert_eq!(recipe.tiles().len(), 2);
+    assert_eq!(
+        window(&recipe.fifos()[2].producer),
+        (1, 0, [64, 1, 1, 4096], [0, 0, 0, 1])
+    );
+    assert_eq!(recipe.fifos()[2].consumers.len(), 2);
+
+    // Held small broadcast operand: `Ge [1, 1, 64, 1] >= [1, 1, 1, 256]` holds the 256-element RHS in one
+    // depth-1 FIFO across all runs.
+    let ge = graph_of(|b| {
+        let x = b.constant("a", TensorType::f32(vec![1, 1, 64, 1])).unwrap();
+        let y = b
+            .constant("b", TensorType::f32(vec![1, 1, 1, 256]))
+            .unwrap();
+        b.binary(poot_graph_ir::ElementwiseBinOp::Ge, x, y).unwrap()
+    });
+    let program = compile_aie_program(&ge, xdna_like_caps());
+    let [region] = program.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&program, region).unwrap();
+    assert_eq!(recipe.tiles().len(), 1);
+    assert!(recipe.tiles()[0].steps > 1);
+    assert_eq!(recipe.fifos()[1].per_run, 1);
+    assert_eq!(
+        window(&recipe.fifos()[1].producer),
+        (1, 0, [1, 1, 1, 256], [0, 0, 0, 1])
+    );
+}
+
+/// POOT-1730: gather whose table exceeds tile memory cuts along the inner table dimension in runs (holding
+/// the index), or tiles the inner dimension across tiles and steps over indices when both exceed a tile.
+#[test]
+fn oversized_gather_cuts_along_inner_and_index_dimensions() {
+    let gather_graph = |table: Vec<usize>, indices: Vec<usize>| {
+        graph_of(|b| {
+            let t = b.constant("t", TensorType::f32(table)).unwrap();
+            let i = b
+                .constant("i", TensorType::new(indices, DType::I32))
+                .unwrap();
+            b.gather(t, 0, i).unwrap()
+        })
+    };
+
+    // `[256, 64]` (65536 B) by `[1, 64]`: 1 tile, inner cut in 4 steps, held index FIFO.
+    let g1 = gather_graph(vec![256, 64], vec![1, 64]);
+    let p1 = compile_aie_program(&g1, xdna_like_caps());
+    let [r1] = p1.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe1, _) = super::region_link(&p1, r1).unwrap();
+    assert_eq!(recipe1.tiles().len(), 1);
+    assert_eq!(recipe1.tiles()[0].steps, 4);
+    assert_eq!(recipe1.fifos()[1].per_run, 1);
+    assert!(recipe1.tile_local_bytes() <= 64_512);
+
+    // `[1024, 16]` (131072 B) by `[1, 8192]` (65536 B): neither table nor index fits whole in a tile, so
+    // it tiles the inner dimension across tiles and steps over indices (`InnerTilesIndexSteps`).
+    let g2 = gather_graph(vec![1024, 16], vec![1, 8192]);
+    let p2 = compile_aie_program(&g2, xdna_like_caps());
+    let [r2] = p2.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe2, _) = super::region_link(&p2, r2).unwrap();
+    assert!(recipe2.tiles().len() > 1);
+    assert!(recipe2.tiles()[0].steps > 1);
+    assert!(recipe2.tile_local_bytes() <= 64_512);
+}
+
+/// POOT-1730: equations that fit whole in a tile stay uncut and chain in one region; oversized equations cut
+/// into runs and form separate regions so their streamed FIFOs never collide with another equation's body.
+#[test]
+fn uncut_equations_still_chain_while_cut_equations_isolate_into_regions() {
+    let chain = |shape: Vec<usize>| {
+        graph_of(|b| {
+            let x = b.constant("x", TensorType::f32(shape.clone())).unwrap();
+            let y = b.constant("y", TensorType::f32(shape.clone())).unwrap();
+            let z = b.constant("z", TensorType::f32(shape)).unwrap();
+            let sum = b
+                .binary(poot_graph_ir::ElementwiseBinOp::Add, x, y)
+                .unwrap();
+            b.binary(poot_graph_ir::ElementwiseBinOp::Mul, sum, z)
+                .unwrap()
+        })
+    };
+
+    let small = compile_aie_program(&chain(vec![1, 4, 64]), xdna_like_caps());
+    assert_eq!(small.regions().len(), 1, "small equations chain on-chip");
+
+    let big = compile_aie_program(&chain(vec![1, 64, 896]), xdna_like_caps());
+    assert_eq!(
+        big.regions().len(),
+        2,
+        "cut equations each form their own region"
+    );
+    for region in big.regions() {
+        let (recipe, _) = super::region_link(&big, region).unwrap();
+        assert!(recipe.tile_local_bytes() <= 64_512);
+    }
+}
+
+/// POOT-1730: a self-binary `x + x` over an oversized tensor shares one host read binding across both input
+/// FIFOs in the run recipe.
+#[test]
+fn oversized_self_binary_links_both_operands_from_one_host_binding() {
+    let g = graph_of(|b| {
+        let x = b.constant("x", TensorType::f32(vec![1, 64, 896])).unwrap();
+        b.binary(poot_graph_ir::ElementwiseBinOp::Add, x, x)
+            .unwrap()
+    });
+    let program = compile_aie_program(&g, xdna_like_caps());
+    let [region] = program.regions() else {
+        panic!("one region expected");
+    };
+    let (recipe, _) = super::region_link(&program, region).unwrap();
+    assert_eq!(recipe.abi().bindings().len(), 2);
+    assert_eq!(recipe.fifos().len(), 3);
+    assert!(matches!(
+        recipe.fifos()[0].producer,
+        FifoEnd::Host { binding: 0, .. }
+    ));
+    assert!(matches!(
+        recipe.fifos()[1].producer,
+        FifoEnd::Host { binding: 0, .. }
+    ));
+    assert!(matches!(
+        recipe.fifos()[2].consumers[0],
+        FifoEnd::Host { binding: 1, .. }
+    ));
+}
+
+/// POOT-1730: `validate_shim_transfer` enforces the measured XDNA2 outer-repeat (`stride == 0`) boundaries:
+/// up to 64 repeats on the outermost loop are allowed (and 65 refused); strided inner loops past `D1 = 1023`
+/// are refused while `D2` past 1023 is allowed.
+#[test]
+fn validate_shim_transfer_enforces_outer_repeat_and_inner_loop_bounds() {
+    let caps = xdna_like_caps();
+    let check = |sizes: [u64; 4], strides: [u64; 4]| {
+        super::validate_shim_transfer(
+            crate::DmaWindow {
+                offset: 0,
+                sizes,
+                strides,
+            },
+            &caps,
+        )
+    };
+    // Contiguous outer repeat: 64 ok, 65 refused.
+    assert!(check([64, 1, 1, 16384], [0, 0, 0, 1]).is_ok());
+    assert!(check([65, 1, 1, 16384], [0, 0, 0, 1]).is_err());
+    // Strided outer repeat: inner D1 <= 1023 ok, 1024 refused; outer inner-dim D2 > 1023 ok.
+    assert!(check([4, 1, 1023, 16], [0, 0, 32, 1]).is_ok());
+    assert!(check([4, 1, 1024, 16], [0, 0, 32, 1]).is_err());
+    assert!(check([4, 2000, 2, 16], [0, 64, 32, 1]).is_ok());
 }

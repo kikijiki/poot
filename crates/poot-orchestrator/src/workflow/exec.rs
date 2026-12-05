@@ -1,7 +1,10 @@
 //! `exec`: one command on a (possibly warm) pod, with its TTL, spend and teardown.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{
-    Cancelled, Context, Db, DigestResolver, Duration, ExecArgs, ExecOwner, HashMap, Instant,
+    Cancelled, Clock, Context, Db, DigestResolver, Duration, ExecArgs, ExecOwner, HashMap, Instant,
     PROVISION_POLL_INTERVAL, Path, PathBuf, PodApi, PodClaim, PodCreate, PodState, ProvisionCfg,
     Provisioned, RegistryV2Resolver, Remote, Result, Run, RunArgs, RunPod, SpendGuard, SpendLimits,
     SpendPolicy, SystemClock, SystemTime, TICK_INTERVAL, Ticker, UNIX_EPOCH, WarmExec, Write,
@@ -186,21 +189,17 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
     let logpath = logs_dir().join(format!("{run_id}.log"));
     set_log_sink(&logpath);
     let scratch = Scratch::new("exec")?;
+    let finalized = Arc::new(AtomicBool::new(false));
     {
         let state_db = state_db.to_string();
         let run_id = run_id.clone();
         let keep = a.keep;
+        let finalized = Arc::clone(&finalized);
         let installed = install_signal_teardown(
-            move || match (Db::open(&state_db), RunPod::new(key.clone())) {
-                (Ok(hdb), Ok(hrp)) => {
-                    if let Err(e) = exec_signal_teardown(&hdb, &hrp, &run_id, keep) {
-                        log(format!("  {e:#}"));
-                    }
-                }
-                (Err(e), _) | (_, Err(e)) => log(format!(
-                    "signal received but run {run_id} could not be torn down and its pod may still \
-                     be billing: {e:#}"
-                )),
+            move || {
+                exec_signal_handler(&finalized, &run_id, keep, || {
+                    Ok((Db::open(&state_db)?, RunPod::new(key.clone())?))
+                });
             },
             || std::process::exit(130),
         );
@@ -231,12 +230,7 @@ pub(crate) fn cmd_exec(db: &Db, state_db: &str, a: ExecArgs) -> Result<()> {
     )?;
     let remote = ssh::Endpoint::new(pod.host.clone(), pod.port, ssh_key, scratch.known_hosts());
     let end = exec_on_pod(db, &rp, &remote, &a, &run_id, &logpath, &pod);
-    drop(ticker);
-    settle_spend(&rp);
-    if let Some(line) = end.pod_left {
-        log(line);
-    }
-    end.result
+    settle_exec_end(end, &finalized, &rp, ticker, &SystemClock::start())
 }
 
 /// What every spending command runs under: the one guard that creates pods and the ticker that keeps looking at the
@@ -270,12 +264,59 @@ pub(super) fn spend_session<'a>(
 
 /// After the work drains, compare the balance delta with the ledger. A failed read is logged, never fatal: the
 /// work is already done and the next create re-reads the balance.
-pub(super) fn settle_spend(guard: &SpendGuard<'_>) {
-    match guard.settle() {
+pub(super) fn settle_spend(guard: &SpendGuard<'_>, clock: &dyn Clock) {
+    match guard.settle(clock) {
         Ok((delta, ledger)) => log(format!(
             "spend settled: the balance fell {delta:.2} USD, the ledger accounts for {ledger:.2} USD"
         )),
         Err(e) => log(format!("spend not settled: {e:#}")),
+    }
+}
+
+/// Post-command settlement for `exec`: once the pod's normal end succeeded, disarm signal pod-teardown and
+/// print any kept-pod notice before waiting on [`settle_spend`], then stop `ticker`.
+pub(super) fn settle_exec_end(
+    end: ExecEnd,
+    finalized: &AtomicBool,
+    rp: &SpendGuard<'_>,
+    ticker: Ticker,
+    clock: &dyn Clock,
+) -> Result<()> {
+    if end.teardown_ok {
+        finalized.store(true, Ordering::SeqCst);
+    }
+    if let Some(line) = end.pod_left {
+        log(line);
+    }
+    settle_spend(rp, clock);
+    drop(ticker);
+    end.result
+}
+
+/// Signal handler body for `cmd_exec`: skip pod teardown and status rewrite once [`exec_on_pod`] has finalized
+/// the pod, so a signal during [`settle_spend`] does not delete a kept-warm or adopted pod or overwrite `"done"`.
+pub(super) fn exec_signal_handler<P: PodApi>(
+    finalized: &AtomicBool,
+    run_id: &str,
+    keep: bool,
+    open: impl FnOnce() -> Result<(Db, P)>,
+) {
+    if finalized.load(Ordering::SeqCst) {
+        log(format!(
+            "signal received while settling spend for exec {run_id}; pod is already finalized"
+        ));
+        return;
+    }
+    match open() {
+        Ok((hdb, hrp)) => {
+            if let Err(e) = exec_signal_teardown(&hdb, &hrp, run_id, keep) {
+                log(format!("  {e:#}"));
+            }
+        }
+        Err(e) => log(format!(
+            "signal received but run {run_id} could not be torn down and its pod may still \
+             be billing: {e:#}"
+        )),
     }
 }
 
@@ -326,7 +367,10 @@ pub(super) fn exec_signal_teardown<P: PodApi + ?Sized>(
 /// How [`exec_on_pod`] ended.
 pub(super) struct ExecEnd {
     pub(super) result: Result<()>,
-    /// For a pod the exec left alive on purpose: what removes it, and when. The command prints it last.
+    /// Whether the pod's normal end (delete, `--keep-warm` or `--keep`) succeeded, so a later signal must not
+    /// tear it down or rewrite the run's status.
+    pub(super) teardown_ok: bool,
+    /// For a pod the exec left alive on purpose: what removes it, and when.
     pub(super) pod_left: Option<String>,
 }
 
@@ -437,6 +481,7 @@ pub(super) fn exec_on_pod<P: PodApi + ?Sized, R: Remote + ?Sized>(
         Ok((false, _)) => Err(anyhow!("command exited non-zero")),
         Err(e) => Err(e),
     };
+    let teardown_ok = teardown.is_ok();
     let result = match (teardown, command) {
         // A pod that could not be deleted is the louder failure: it keeps billing.
         (Err(teardown_error), command) => {
@@ -452,7 +497,11 @@ pub(super) fn exec_on_pod<P: PodApi + ?Sized, R: Remote + ?Sized>(
         },
         (Ok(()), command) => command,
     };
-    ExecEnd { result, pod_left }
+    ExecEnd {
+        result,
+        teardown_ok,
+        pod_left,
+    }
 }
 
 /// A pod kept warm: for how long it may be adopted, until when, and when it removes itself (unix seconds).

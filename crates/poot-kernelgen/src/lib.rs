@@ -47,13 +47,13 @@ pub use attention::{
 pub use block_top_k::{BlockTopKSpec, LANES as BLOCK_TOP_K_LANES};
 pub use error::{BodyResource, BodyStage, KernelGenError};
 pub use request::{
-    AieFragmentContraction, AieOp, BodyUse, CastSpec, ContractionSpec, DenseTiledContraction,
-    ErrorBound, ExpertGroupSpec, Fold, FragmentUse, Generated, IndexedContraction, KernelLaunch,
-    KernelRequest, KernelRequirements, LaunchOwnership, MatmulShapes, NumericalContract,
-    PackedContraction, PackedRequest, PackedRows, PointwiseForm, PointwiseSpec, RopeKernelSpec,
-    RowSpec, SerializedAccess, SerializedBinding, SerializedGenerated, TopKSpec, UnmeasurableLds,
-    ViewOperand, Workgroup, fold_groups, generate, index_bound, packed_threads,
-    serialized_schedule,
+    AieFragmentContraction, AieOp, AieRunTiling, BodyUse, CastSpec, CollapsedBroadcast,
+    ContractionSpec, DenseTiledContraction, ErrorBound, ExpertGroupSpec, Fold, FragmentUse,
+    GatherCut, Generated, IndexedContraction, KernelLaunch, KernelRequest, KernelRequirements,
+    LaunchOwnership, MatmulShapes, NumericalContract, PackedContraction, PackedRequest, PackedRows,
+    PointwiseForm, PointwiseSpec, RopeKernelSpec, RowSpec, SerializedAccess, SerializedBinding,
+    SerializedGenerated, TopKSpec, UnmeasurableLds, ViewOperand, Workgroup, fold_groups, generate,
+    index_bound, packed_threads, serialized_schedule,
 };
 pub use scan::{ScanKernel, ScanSpec};
 pub use stable_rank::{STABLE_RANK_MAX_LANES, StableRankSpec};

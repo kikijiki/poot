@@ -239,9 +239,10 @@ fn an_equation_that_fits_no_region_is_a_typed_refusal_naming_it() {
 }
 
 /// The tile-local memory bounds an equation as it bounds a region: a core's FIFO buffers must fit its
-/// tile, so an add whose three double-buffered tensors take 144 bytes is refused with a typed
-/// capability naming it when the tile holds 143, and compiles when it holds 144. It is the planner's
-/// refusal at compile, not a toolchain failure at load.
+/// tile. An add of 6 elements takes 144 bytes whole (fits uncut at 144), cuts into runs down to 1 element
+/// (24 bytes) when tighter, and is refused when even one element cannot fit (23 bytes). A single-row norm
+/// of 6 columns (144 bytes) cannot be cut across columns, so it compiles at 144 and is refused at 143.
+/// Both are the planner's refusal at compile, not a toolchain failure at load.
 ///
 /// Mutation: drop the `validate_recipe_tile_local` call in `validate_region_recipe`. The compile
 /// succeeds and the refusal expectation fails.
@@ -254,15 +255,48 @@ fn an_equation_past_the_tile_memory_is_refused_at_compile() {
     };
     assert!(
         compiled(&g, roomy).is_ok(),
-        "control: 144 bytes hold the add"
+        "control: 144 bytes hold the add uncut"
     );
-    let tight = AieCaps {
+    let cuttable = AieCaps {
+        tile_local_bytes: Queried::Known(24),
+        ..caps()
+    };
+    assert!(
+        compiled(&g, cuttable).is_ok(),
+        "24 bytes hold the add cut into 6 runs of 1 element"
+    );
+    let too_tight = AieCaps {
+        tile_local_bytes: Queried::Known(23),
+        ..caps()
+    };
+    let refusal = refused(compiled(&g, too_tight).unwrap_err());
+    assert_eq!(
+        refusal.missing,
+        Capability::AieLimit(AieLimitRefusal::Exceeded {
+            resource: "link recipe tile-local bytes",
+            needed: 144,
+            available: 23
+        })
+    );
+    // One row of RMSNorm of 6 columns with a weight needs 144 bytes and cannot be cut across columns.
+    let single_row_norm = {
+        let b = Builder::for_tests();
+        let x = b.constant("x", TensorType::f32(vec![1, 6])).unwrap();
+        let w = b.constant("w", TensorType::f32(vec![6])).unwrap();
+        let out = poot_graph_ir::ops::rmsnorm(&b, x, w, 1e-5).unwrap();
+        b.finish(out).unwrap()
+    };
+    assert!(
+        compiled(&single_row_norm, roomy).is_ok(),
+        "control: 144 bytes hold the single-row norm"
+    );
+    let tight_norm = AieCaps {
         tile_local_bytes: Queried::Known(143),
         ..caps()
     };
-    let refusal = refused(compiled(&g, tight).unwrap_err());
+    let norm_refusal = refused(compiled(&single_row_norm, tight_norm).unwrap_err());
     assert_eq!(
-        refusal.missing,
+        norm_refusal.missing,
         Capability::AieLimit(AieLimitRefusal::Exceeded {
             resource: "link recipe tile-local bytes",
             needed: 144,

@@ -232,7 +232,10 @@ struct ReapPass {
     failed: Vec<String>,
 }
 
-/// Delete every orphan of `listing`. A refused delete does not stop the pass.
+/// Delete every orphan of `listing`. Each non-forced target is taken in its own transaction before its
+/// `DELETE` is sent ([`Db::take_orphan_pod`]), so a pod another process claimed since [`Db::reap_protection`]
+/// was read is left alone and no claim can take the pod while the delete is at RunPod. A refused delete does
+/// not stop the pass.
 fn delete_listed<P: PodApi + ?Sized>(
     db: &Db,
     rp: &P,
@@ -257,17 +260,25 @@ fn delete_listed<P: PodApi + ?Sized>(
         failed: Vec::new(),
     };
     for id in &targets {
-        // Only a forced pass reaches a pod whose create is unresolved. It was rented, so it goes into the
-        // ledger before it is deleted: the money it billed is accounted for.
-        let listed = pods.iter().find(|pod| &pod.id == id);
-        for intent in db.open_intents()? {
-            if let Some(pod) = listed.filter(|pod| pod.name == owner.intent_name(intent.id)) {
-                let price = pod
-                    .cost_per_hr
-                    .filter(|cost| *cost > 0.0)
-                    .unwrap_or(intent.rate);
-                db.intent_created(intent.id, id, price, now_secs())?;
+        if force {
+            // Only a forced pass reaches a pod whose create is unresolved. It was rented, so it goes into the
+            // ledger before it is deleted: the money it billed is accounted for.
+            let listed = pods.iter().find(|pod| &pod.id == id);
+            for intent in db.open_intents()? {
+                if let Some(pod) = listed.filter(|pod| pod.name == owner.intent_name(intent.id)) {
+                    let price = pod
+                        .cost_per_hr
+                        .filter(|cost| *cost > 0.0)
+                        .unwrap_or(intent.rate);
+                    db.intent_created(intent.id, id, price, now_secs())?;
+                }
             }
+            db.fence_pod_reaping(id)?;
+        } else if !db.take_orphan_pod(id)? {
+            log(format!(
+                "pod {id} became protected since the list was read; leaving it alone"
+            ));
+            continue;
         }
         log(format!("reaping orphan pod {id}"));
         match delete_pod_confirmed(rp, id) {

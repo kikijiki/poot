@@ -124,7 +124,14 @@ fn the_version_gate_refuses_every_other_schema_without_writing_to_it() {
     drop(Db::open(fresh.to_str().unwrap()).unwrap());
     let made = shape(&fresh);
     assert_eq!(made.0, SCHEMA_VERSION);
-    for table in ["create_intents", "halts", "ledger", "runs", "state_meta"] {
+    for table in [
+        "create_intents",
+        "halts",
+        "ledger",
+        "pod_holders",
+        "runs",
+        "state_meta",
+    ] {
         assert!(made.1.iter().any(|t| t == table), "{table}: {made:?}");
     }
     drop(Db::open(fresh.to_str().unwrap()).unwrap());

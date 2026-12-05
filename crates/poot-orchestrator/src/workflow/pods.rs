@@ -199,6 +199,37 @@ pub(crate) fn pod_state<P: PodApi + ?Sized>(
     }
 }
 
+/// What one read says of a pod a `run` may take over without having it yet.
+pub(super) enum Offer {
+    /// RunPod publishes its ssh endpoint (host, port).
+    Up(String, u16),
+    /// RunPod answered that the pod is gone: 404, or the pod itself TERMINATED. Only this ends its record.
+    Gone,
+    /// It cannot be taken now, for this reason, and RunPod did not say it is gone: the read failed, the pod is
+    /// stopped or in error, or it publishes no ssh endpoint.
+    NotNow(String),
+}
+
+/// Ask RunPod about a pod on offer. Unlike [`pod_state`], which says whether a run's own pod is lost to it (and
+/// whoever acts on that deletes the pod), this says that a pod is gone only when RunPod does.
+pub(super) fn offered_pod<P: PodApi + ?Sized>(api: &P, pod_id: &str) -> Offer {
+    match api.get_pod(pod_id) {
+        Err(e) if e.downcast_ref::<PodNotFound>().is_some() => Offer::Gone,
+        Err(e) => Offer::NotNow(format!("RunPod could not be asked about it: {e:#}")),
+        Ok(pod) if pod.status == PodStatus::Terminated => Offer::Gone,
+        Ok(pod) if matches!(pod.status, PodStatus::Exited | PodStatus::Error) => {
+            Offer::NotNow(format!("RunPod reports it {}", pod.status))
+        }
+        Ok(pod) => match pod.ssh_endpoint() {
+            Some((host, port)) => Offer::Up(host, port),
+            None => Offer::NotNow(format!(
+                "RunPod reports it {} with no SSH endpoint",
+                pod.status
+            )),
+        },
+    }
+}
+
 /// Decide how to handle a resumable run, given what RunPod says about its recorded pod.
 pub(crate) fn resume_decision(run: &Run, pod: PodState) -> Resume {
     match (&run.pod_id, pod) {

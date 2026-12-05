@@ -183,10 +183,10 @@ pub(crate) enum StateCommand {
 /// What a plan may spend. Mandatory: there is no default budget.
 #[derive(Args, Debug, Clone, Copy)]
 pub(crate) struct SpendArgs {
-    /// the most this run may spend on the pods it creates (USD), counting each at its price over the pod's maximum
-    /// age. Taking over a pod another run left, for longer than that pod may live, is checked against it once, at
-    /// the takeover, and not counted after: the run can spend that pod's cost beyond this figure. It never renews:
-    /// the next run needs its own budget.
+    /// the most this run may spend in total (USD), counting every pod it creates at its price over the pod's
+    /// maximum age and every pod it takes over over the span it holds it (a takeover that extends a pod's limit
+    /// needs that room at the claim; one inside the pod's limit adds no new commitment, and its spend while held
+    /// still counts against any later create or extension). It never renews: the next run needs its own budget.
     #[arg(long, value_name = "USD", value_parser = parse_usd)]
     pub(crate) budget_usd: f64,
     /// latch a halt (no more creates) when the account's spend rate, which includes storage and pods made
@@ -458,9 +458,9 @@ pub(crate) struct RunArgs {
     /// run on this existing pod (one of this state database's, alive, not driven by a live run, inside the time it
     /// may live, and if kept warm still inside its window) instead of provisioning: the upload and setup still run,
     /// models already on its disk are not fetched again. The run then holds the pod for its own maximum pod age; if
-    /// that is longer than the pod had, it needs no latched halt, a budget that covers it (checked once) and the
-    /// balance reserve. The command takes this pod or fails, also when it resumes a dead run of the same request;
-    /// an unfinished run of a gone process that held the pod is aborted.
+    /// that is longer than the pod had, it needs no latched halt, a budget that covers it and the balance reserve,
+    /// and the pod is booked to this run from the claim on. The command takes this pod or fails, also when it
+    /// resumes a dead run of the same request; an unfinished run of a gone process that held the pod is aborted.
     #[arg(long, value_name = "POD_ID")]
     pub(crate) reuse_pod: Option<String>,
     /// add repeats to the result sets of an earlier run, named by its set id (`run-<epoch>-<pid>`, the prefix of

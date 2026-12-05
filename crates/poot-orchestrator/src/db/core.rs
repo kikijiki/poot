@@ -92,7 +92,7 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             cloud       TEXT NOT NULL,
             cost_per_hr REAL,            -- USD per hour as RunPod reported it at create; NULL if it did not
             image       TEXT NOT NULL,
-            status      TEXT NOT NULL,   -- provisioning | idle | busy | terminated
+            status      TEXT NOT NULL,   -- provisioning | idle | busy | unresponsive | reaping | terminated
             ssh_host    TEXT,
             ssh_port    INTEGER,
             current_run TEXT,
@@ -114,20 +114,31 @@ pub(super) fn create_schema(conn: &Connection) -> Result<()> {
             gpu         TEXT NOT NULL,
             cloud       TEXT NOT NULL,
             rate        REAL NOT NULL,   -- catalog USD per hour of the pod asked for
-            liability   REAL NOT NULL,   -- the most that pod can bill from the POST: rate times the longest it may
-                                         -- live, which is the pod's limit; a claim that gives it more time raises it
+            expires_at  INTEGER NOT NULL, -- unix seconds the pod may live to if created (sent_at + max_pod_age)
             state       TEXT NOT NULL CHECK (state IN ('open', 'created', 'refused', 'absent')),
             sent_at     INTEGER NOT NULL,
             missed_at   INTEGER,         -- the first resolving list that did not show the pod
             resolved_at INTEGER
         );
-        -- The SpendGuard's ledger: one row per pod a create is known to have rented.
+        -- The SpendGuard's ledger: one row per pod a create is known to have rented, with its explicit limit.
         CREATE TABLE ledger (
             intent       INTEGER PRIMARY KEY,
             pod_id       TEXT NOT NULL UNIQUE,
             price_per_hr REAL NOT NULL,
+            expires_at   INTEGER NOT NULL,
             deleted_at   INTEGER
         );
+        -- Who held each ledger pod, and over which span (unix seconds). `intent_created` opens the creator's row
+        -- at `sent_at`; each admitted claim closes the open row at the claim time and opens the claimant's. An
+        -- open row (`held_until IS NULL`) runs until `ledger.deleted_at` or `now`.
+        CREATE TABLE pod_holders (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            pod_id     TEXT NOT NULL,
+            run_id     TEXT NOT NULL,
+            held_from  INTEGER NOT NULL,
+            held_until INTEGER
+        );
+        CREATE UNIQUE INDEX pod_holders_current ON pod_holders (pod_id) WHERE held_until IS NULL;
         -- Every halt ever latched. A row with no `cleared_at` is latched; only a human clears it.
         CREATE TABLE halts (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,

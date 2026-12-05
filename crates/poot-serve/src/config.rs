@@ -13,6 +13,7 @@ use std::time::Duration;
 use clap::Parser;
 use poot_executor::DetailedTiming;
 use poot_llm::driver::MatmulPrecision;
+use poot_llm::driver::error::InvalidOptions;
 use poot_llm::driver::{BackendChoice, LoadOptions, UnknownBackend, WidthSplit};
 use poot_models::model::{KvDtype, UnknownKvDtype};
 use poot_target::{NotAPowerOfTwo, StepWidths};
@@ -124,12 +125,13 @@ pub(crate) struct ServeConfig {
     /// fails startup.
     #[arg(long, default_value = "single", value_name = "PLACEMENT", value_parser = parse_placement)]
     pub(crate) placement: PlacementSpec,
-    /// Split the model by step width over a second device (experimental): steps of at least `--wide-from`
-    /// tokens per row run on DEVICE, narrower ones on `--backend`'s device, which hands the sequence's KV
-    /// across. DEVICE is wgpu, rocm, ptx, vulkan or vpu (an Intel NPU, in a build with the `vpu` feature,
-    /// with `--wide-step-widths` and `--wide-blob-cache`); not `auto`, and not yet `xdna`, whose NPU declares
-    /// no step widths. A split serves generation only: no embedding request, no draft model and no adapter. A
-    /// model either device refuses fails startup.
+    /// Split the model by step width over a second device (experimental): the prompt pieces of at least
+    /// `--wide-from` tokens per row run on DEVICE, which never picks a token; `--backend`'s device runs
+    /// everything narrower, each prompt's last token and every decode step among it, and does all the
+    /// sampling. The two hand a sequence's KV across. DEVICE is wgpu, rocm, ptx, vulkan or vpu (an Intel NPU,
+    /// in a build with the `vpu` feature, with `--wide-step-widths` and `--wide-blob-cache`); not `auto`, and
+    /// not yet `xdna`, whose NPU declares no step widths. A split serves generation only: no embedding
+    /// request, no draft model and no adapter. A model either device refuses fails startup.
     #[arg(
         long,
         value_name = "DEVICE",
@@ -140,7 +142,8 @@ pub(crate) struct ServeConfig {
         conflicts_with = "placement"
     )]
     pub(crate) wide_device: Option<BackendChoice>,
-    /// With `--wide-device`: the fewest tokens per row of a step the wide device runs. At least 1.
+    /// With `--wide-device`: the fewest tokens per row of a step the wide device runs. At least 2, so that
+    /// a decode step is the narrow device's.
     #[arg(long, value_name = "TOKENS", value_parser = parse_wide_from, requires = "wide_device")]
     pub(crate) wide_from: Option<NonZeroUsize>,
     /// With `--wide-device vpu`: the step widths the Intel NPU is configured for, in tokens times rows, each a
@@ -467,6 +470,9 @@ pub(crate) enum ConfigError {
     Backend(#[from] UnknownBackend),
     #[error("the wide device of a split is named: auto is not one")]
     AutoWideDevice,
+    /// A split from one token, which the driver refuses too.
+    #[error("{}", InvalidOptions::WideFromOne)]
+    WideFromOne,
     /// The AMD XDNA2 NPU declares no step width, so no step of a split could be fed to it.
     #[error(
         "the AMD XDNA2 NPU declares no step widths yet, so it cannot be the wide device of a split"
@@ -486,7 +492,11 @@ fn parse_wide_device(raw: &str) -> Result<BackendChoice, ConfigError> {
 }
 
 fn parse_wide_from(raw: &str) -> Result<NonZeroUsize, ConfigError> {
-    positive(raw, "the split's step width")
+    let from = positive(raw, "the split's step width")?;
+    if from == NonZeroUsize::MIN {
+        return Err(ConfigError::WideFromOne);
+    }
+    Ok(from)
 }
 
 /// A comma list of step widths, each a power of two.

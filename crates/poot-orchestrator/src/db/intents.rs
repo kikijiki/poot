@@ -16,8 +16,8 @@ pub(crate) struct NewIntent<'a> {
     pub(crate) gpu: &'a str,
     pub(crate) cloud: &'a str,
     pub(crate) rate: f64,
-    /// `rate` times the longest the pod may live, counted from the POST: the plan's maximum pod age.
-    pub(crate) liability: f64,
+    /// Unix seconds the pod may live to if created (`sent_at` plus the plan's maximum pod age).
+    pub(crate) expires_at: i64,
 }
 
 /// An intent whose outcome is not known: a pod of its name may exist and bill.
@@ -27,9 +27,17 @@ pub(crate) struct OpenIntent {
     pub(crate) plan_id: String,
     pub(crate) class: String,
     pub(crate) rate: f64,
-    pub(crate) liability: f64,
+    /// Unix seconds the pod may live to if it was rented.
+    pub(crate) expires_at: i64,
     /// Unix seconds, taken just before the POST.
     pub(crate) sent_at: i64,
+}
+
+impl OpenIntent {
+    /// The most a pod rented by this intent can bill up to its limit.
+    pub(crate) fn liability(&self) -> f64 {
+        self.rate * (self.expires_at - self.sent_at).max(0) as f64 / 3600.0
+    }
 }
 
 /// Where an intent stands.
@@ -53,7 +61,7 @@ impl Db {
     /// Commit an open intent and return its id. Called by the spend guard inside its check transaction.
     pub(crate) fn insert_intent(&self, new: &NewIntent<'_>, at: i64) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, liability, state, sent_at)
+            "INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, expires_at, state, sent_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7)",
             params![
                 new.plan_id,
@@ -61,7 +69,7 @@ impl Db {
                 new.gpu,
                 new.cloud,
                 new.rate,
-                new.liability,
+                new.expires_at,
                 at
             ],
         )?;
@@ -71,7 +79,7 @@ impl Db {
     /// Every open intent, oldest first.
     pub(crate) fn open_intents(&self) -> Result<Vec<OpenIntent>> {
         let mut statement = self.conn.prepare(
-            "SELECT id, plan_id, class, rate, liability, sent_at FROM create_intents
+            "SELECT id, plan_id, class, rate, expires_at, sent_at FROM create_intents
              WHERE state = 'open' ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
@@ -80,7 +88,7 @@ impl Db {
                 plan_id: row.get(1)?,
                 class: row.get(2)?,
                 rate: row.get(3)?,
-                liability: row.get(4)?,
+                expires_at: row.get(4)?,
                 sent_at: row.get(5)?,
             })
         })?;
@@ -120,9 +128,10 @@ impl Db {
     }
 
     /// The create rented `pod_id` (its answer said so, or a list showed its name). One transaction closes the
-    /// intent, puts the pod in the ledger, records the pod and, while the plan's run is unfinished, makes it
-    /// that run's pod: from this commit on, a crash leaves a pod that a resume or `reap` can see. A `created`
-    /// intent is left as it is; one already closed `absent` takes the pod after all.
+    /// intent, puts the pod and its explicit limit in the ledger, records the creator's holder span from
+    /// `sent_at`, records the pod and, while the plan's run is unfinished, makes it that run's pod: from this
+    /// commit on, a crash leaves a pod that a resume or `reap` can see. A `created` intent is left as it is; one
+    /// already closed `absent` takes the pod after all.
     pub(crate) fn intent_created(
         &self,
         intent: i64,
@@ -139,14 +148,18 @@ impl Db {
             if closed == 0 {
                 return Ok(());
             }
-            self.conn.execute(
-                "INSERT INTO ledger (intent, pod_id, price_per_hr) VALUES (?1, ?2, ?3)",
-                params![intent, pod_id, price_per_hr],
-            )?;
-            let (plan_id, sent_at): (String, i64) = self.conn.query_row(
-                "SELECT plan_id, sent_at FROM create_intents WHERE id = ?1",
+            let (plan_id, sent_at, expires_at): (String, i64, i64) = self.conn.query_row(
+                "SELECT plan_id, sent_at, expires_at FROM create_intents WHERE id = ?1",
                 params![intent],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            self.conn.execute(
+                "INSERT INTO ledger (intent, pod_id, price_per_hr, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                params![intent, pod_id, price_per_hr, expires_at],
+            )?;
+            self.conn.execute(
+                "INSERT INTO pod_holders (pod_id, run_id, held_from) VALUES (?1, ?2, ?3)",
+                params![pod_id, &plan_id, sent_at],
             )?;
             self.conn.execute(
                 "INSERT OR IGNORE INTO pods (id, gpu_type, cloud, cost_per_hr, image, status, created_at, updated_at)

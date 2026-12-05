@@ -17,13 +17,18 @@ mod vpu_common;
 
 use std::time::{Duration, Instant};
 
+use poot_eval::test_support::StepFixture;
 use poot_eval::test_support::weight_map_oracle::oracle_for;
 use poot_executor::{Device, NoSync};
 use poot_executor_parity::{Fixture, fixture_weights, staged_on};
-use poot_graph_ir::{Builder, ElementwiseBinOp, ElementwiseUnOp, Slot, TensorType, Traced};
-use poot_tensor::DType;
+use poot_graph_ir::ops::{MaskedAttention, causal_mask_from_pos, masked_attention};
+use poot_graph_ir::{
+    Builder, ElementwiseBinOp, ElementwiseUnOp, IndexRange, Slot, TensorType, Traced,
+};
+use poot_tensor::float::f32_to_f16;
+use poot_tensor::{DType, HostTensor};
 
-use vpu_common::{constant, npu, store, x_step};
+use vpu_common::{constant, npu, slot_key, store, x_step};
 
 /// Qwen2.5-0.5B-Instruct: hidden width, feed-forward width, query heads, key/value heads, head dimension.
 const HIDDEN: usize = 896;
@@ -260,6 +265,126 @@ fn run_fragment(fixture: &Fixture) {
     poot_executor::Executor::unload(exec, exe).unwrap();
 }
 
+/// Two rows of masked grouped-query attention (`rows = 2`, 14 query heads over 2 key/value heads of 64) over a
+/// 16-position cache, each row at its own causal position range (`causal_mask_from_pos` + `masked_attention`),
+/// compiled under the narrowing contract and compared with the F32 CPU oracle (POOT-1735).
+///
+/// Mutation: lower `VpuOp::Add` with `auto_broadcast="numpy"` and no explicit `Broadcast` on the `[2, 1, 8, 16]`
+/// mask (`binary(e, &name, "Add")` in `emit_vpu`); `vpux-compiler` 8.3 aborts in `DecomposeAttention` with
+/// `Got non broadcastable dimensions pair : '28' and 4'`.
+fn masked_gqa_two_rows_fragment() -> Fixture {
+    const ROWS: usize = 2;
+    const CAP: usize = 16;
+    let b = Builder::for_tests();
+    let q_width = HEADS * HEAD_DIM;
+    let x = b
+        .slot_named(Slot::Activation, "x", f16(&[ROWS, TOKENS, HIDDEN]))
+        .unwrap();
+    let k_cache = b
+        .slot_named(
+            Slot::Activation,
+            "k_cache",
+            f16(&[ROWS, KV_HEADS, CAP, HEAD_DIM]),
+        )
+        .unwrap();
+    let v_cache = b
+        .slot_named(
+            Slot::Activation,
+            "v_cache",
+            f16(&[ROWS, KV_HEADS, CAP, HEAD_DIM]),
+        )
+        .unwrap();
+    let pos = b
+        .slot_named_ranged(
+            Slot::Activation,
+            "pos",
+            TensorType::new(vec![ROWS, TOKENS], DType::I32),
+            IndexRange::below(CAP).unwrap(),
+        )
+        .unwrap();
+    let x = b.cast(x, DType::F32).unwrap();
+    let k_cache = b.cast(k_cache, DType::F32).unwrap();
+    let v_cache = b.cast(v_cache, DType::F32).unwrap();
+    let q_w = b
+        .cast(
+            b.constant("q_w", f16(&[q_width, HIDDEN])).unwrap(),
+            DType::F32,
+        )
+        .unwrap();
+    let q_b = b
+        .cast(
+            b.constant("q_b", f16(&[1, 1, q_width])).unwrap(),
+            DType::F32,
+        )
+        .unwrap();
+    let q_b = b.broadcast(q_b, vec![ROWS, TOKENS, q_width]).unwrap();
+    let q = b
+        .binary(ElementwiseBinOp::Add, linear(&b, x, q_w), q_b)
+        .unwrap();
+    let q = b.reshape(q, vec![ROWS, TOKENS, HEADS, HEAD_DIM]).unwrap();
+    let q = b.transpose(q, vec![0, 2, 1, 3]).unwrap();
+    let mask = causal_mask_from_pos(&b, pos, CAP, None).unwrap();
+    let mixed = masked_attention(
+        &b,
+        MaskedAttention::new(q, k_cache, v_cache, HEADS / KV_HEADS, 0.125, mask),
+    )
+    .unwrap();
+    let mixed = b.transpose(mixed, vec![0, 2, 1, 3]).unwrap();
+    let mixed = b.reshape(mixed, vec![ROWS, TOKENS, q_width]).unwrap();
+    let o_w = b
+        .cast(
+            b.constant("o_w", f16(&[HIDDEN, q_width])).unwrap(),
+            DType::F32,
+        )
+        .unwrap();
+    let out = linear(&b, mixed, o_w);
+    let graph = b.finish(out).unwrap();
+    let store = store(&[
+        weight("q_w", &[q_width, HIDDEN], 11, 0.05),
+        weight("q_b", &[1, 1, q_width], 12, 0.1),
+        weight("o_w", &[HIDDEN, q_width], 13, 0.02),
+    ]);
+    let f16_slot = |name: &str, shape: &[usize], f: &dyn Fn(usize) -> f32| StepFixture {
+        key: slot_key(name),
+        tensor: HostTensor::f16(
+            shape.to_vec(),
+            (0..shape.iter().product::<usize>())
+                .map(|i| f32_to_f16(f(i)))
+                .collect(),
+        ),
+    };
+    let steps = (0..3)
+        .map(|s| {
+            // Row 0 advances from s, row 1 from 8 - s, so the two rows carry distinct causal masks every step.
+            let positions: Vec<i32> = (s..s + TOKENS)
+                .chain(8 - s..8 - s + TOKENS)
+                .map(|p| p as i32)
+                .collect();
+            vec![
+                f16_slot("x", &[ROWS, TOKENS, HIDDEN], &|i| {
+                    ((i * (s + 5)) % 19) as f32 / 9.0 - 1.0
+                }),
+                f16_slot("k_cache", &[ROWS, KV_HEADS, CAP, HEAD_DIM], &|i| {
+                    ((i * (s + 7) + 3) % 23) as f32 / 11.0 - 1.0
+                }),
+                f16_slot("v_cache", &[ROWS, KV_HEADS, CAP, HEAD_DIM], &|i| {
+                    ((i * (s + 11) + 5) % 29) as f32 / 14.0 - 1.0
+                }),
+                StepFixture {
+                    key: slot_key("pos"),
+                    tensor: HostTensor::i32(vec![ROWS, TOKENS], positions),
+                },
+            ]
+        })
+        .collect();
+    Fixture {
+        name: "qwen2_masked_gqa_two_rows",
+        graph,
+        store,
+        steps,
+    }
+}
+
 #[test]
 fn the_mlp_of_the_block_matches_the_oracle_on_the_npu() {
     run_fragment(&mlp_fragment());
@@ -268,4 +393,9 @@ fn the_mlp_of_the_block_matches_the_oracle_on_the_npu() {
 #[test]
 fn the_attention_core_of_the_block_matches_the_oracle_on_the_npu() {
     run_fragment(&attention_fragment());
+}
+
+#[test]
+fn two_rows_of_masked_grouped_query_attention_match_the_oracle_on_the_npu() {
+    run_fragment(&masked_gqa_two_rows_fragment());
 }

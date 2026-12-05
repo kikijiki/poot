@@ -440,12 +440,13 @@ pub enum InvalidOptions {
         /// Devices the executor names.
         devices: usize,
     },
-    /// A split at one token over a wide device that declares widths sends every step to it, padded to a
-    /// declared width; the model's state or the KV layout takes no padded step.
+    /// A width split from one token would send every step to the wide device, which never picks: the narrow
+    /// device runs a prompt's last token and every decode step, so a split starts at two tokens or more.
     #[error(
-        "a width split from one token pads every decode step to a declared width, which this model's state or KV layout does not take"
+        "a width split from one token would send every step to the wide device, which never picks a token: the \
+         narrow device runs a prompt's last token and every decode step, so the split starts at two tokens or more"
     )]
-    WideFromOneNeedsPadding,
+    WideFromOne,
     /// The wide device compiles a step of no width the driver can feed it: its target declares none (or
     /// none at least `wide_from` tokens, at most the prefill chunk and the trace limit, in a multiple of the
     /// model's granule).

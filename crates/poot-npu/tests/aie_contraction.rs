@@ -26,7 +26,7 @@ use poot_executor_parity::Fixture;
 use poot_graph_ir::op::OpKind;
 use poot_graph_ir::{Builder, FragmentDtype, MatmulPrecision, OperandPrecision, TensorType};
 use poot_graph_plan::{
-    Capability, CompileLimits, CompileOptions, KernelChoice, Program, Target, compile,
+    AieSchedule, Capability, CompileLimits, CompileOptions, KernelChoice, Program, Target, compile,
 };
 use poot_kernelgen::{AieMultiply, FragmentOperand, NumericalContract};
 use poot_npu::XdnaConfig;
@@ -150,7 +150,7 @@ fn planned(program: &Program, name: &str) -> Planned {
     match program.kernel_choice(eqn) {
         KernelChoice::Serialized {
             contract,
-            contraction: Some(contraction),
+            schedule: AieSchedule::Contraction(contraction),
             ..
         } => Planned {
             contract: *contract,

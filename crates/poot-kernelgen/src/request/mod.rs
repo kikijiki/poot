@@ -53,11 +53,13 @@ use crate::stable_rank::{StableRankSpec, stable_rank_body};
 use poot_graph_ir::{FragmentDtype, OperandPrecision};
 use poot_quant::format::WeightFormat;
 
+mod aie_tiling;
 mod contract;
 mod generate;
 mod serialized;
 mod spec;
 
+pub use aie_tiling::*;
 pub use contract::*;
 pub use generate::*;
 pub use serialized::*;

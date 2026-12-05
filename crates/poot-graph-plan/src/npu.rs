@@ -14,7 +14,9 @@
 use std::sync::Arc;
 
 use poot_graph_ir::{EditError, Eqn, Graph, ValueId};
-use poot_kernelgen::{AieMultiply, ContractionTiling};
+use poot_kernelgen::{
+    AieMultiply, AieRunTiling, ContractionTiling, KernelRequest, SerializedBinding,
+};
 use poot_npu_artifacts::{AieAbiMismatch, AieArtifactError};
 use poot_target::{AieCaps, AieTargetId, TargetId, VpuCaps, VpuTargetId};
 use poot_tensor::DType;
@@ -77,6 +79,22 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
         caps: &AieCaps,
     ) -> Result<ContractionTiling, Capability>;
 
+    /// AMD: how to cut a serialized non-contraction request over compute tiles and runs per tile so that its
+    /// link recipe fits `caps`: `None` when the whole-tensor one-tile recipe already fits (or when no cut fits,
+    /// leaving packaging to report the refusal), or `Some(tiling)` for the fewest tiles and fewest runs that fit.
+    ///
+    /// # Errors
+    ///
+    /// [`Capability::AieLimit`] when a cut's work per tile exceeds `core_work_per_run` or a limit needed to
+    /// decide a cut is unmeasured.
+    fn tile_serialized(
+        &self,
+        request: &KernelRequest,
+        bindings: &[SerializedBinding],
+        target: AieTargetId,
+        caps: &AieCaps,
+    ) -> Result<Option<AieRunTiling>, Capability>;
+
     /// AMD: whether `region` of `plans` is one artifact `caps` can link: the one definition of "a region
     /// fits", which packaging grows a region against and the loader enforces again on the linked artifact.
     ///
@@ -101,6 +119,15 @@ pub trait NpuLowering: std::fmt::Debug + Send + Sync {
     ///
     /// [`EditError`] when the narrowed graph is not a valid graph.
     fn narrow(&self, graph: &Graph, caps: &VpuCaps) -> Result<Graph, EditError>;
+
+    /// Intel: the graph transform that makes each chain of primitives the device computes with a native op of
+    /// its vendor compiler one composite equation, run on the narrowed graph before the pipeline's rewrites. It
+    /// is required, not an optimization: the chain's own equations are not all admitted.
+    ///
+    /// # Errors
+    ///
+    /// [`EditError`] when the rewritten graph is not a valid graph.
+    fn form_native_ops(&self, graph: &Graph) -> Result<Graph, EditError>;
 
     /// Intel: whether the lowering table has an opset op for `eqn`.
     ///
@@ -203,9 +230,9 @@ pub enum AieAbiRefusal {
         /// The value the equation produces.
         eqn: ValueId,
     },
-    /// A contraction cut over several tiles or runs of `K` shares a region with other equations: its FIFOs
+    /// A tiled equation (contraction or streamed run) shares a region with other equations: its FIFOs
     /// move parts of its tensors, so no other equation reads or feeds them on the array.
-    #[error("equation {eqn:?}: a tiled contraction is a region of its own")]
+    #[error("equation {eqn:?}: a tiled equation is a region of its own")]
     TiledNotAlone {
         /// The value the contraction produces.
         eqn: ValueId,

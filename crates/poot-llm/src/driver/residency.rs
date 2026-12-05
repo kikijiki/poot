@@ -38,11 +38,11 @@ use poot_models::model::StepSpec;
 use super::block_table::BLOCK_SIZE;
 use super::error::{DriverError, InvalidOptions, Unsupported};
 use super::ledger;
-use super::placement::Split;
+use super::placement::{Split, runs_wide};
 use super::step::{Lane, RowPlan};
 use super::suffix::{self, EntrySuffix};
 use super::{AdmittedKvLayout, Driver, Serving};
-use poot_models::model::KvLayout;
+use poot_models::model::{KvLayout, LogitRows};
 
 /// Which of the split's two devices hold the current contents of one row or block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -571,18 +571,33 @@ fn handoff_entry(entry: EntryId, program: &StagedProgram) -> HandoffEntry {
 }
 
 impl<S: super::State> Driver<S> {
-    /// Whether a row feeding `fed` tokens runs on a width split's wide device; always false for any other
-    /// placement.
-    pub(super) fn runs_wide(&self, fed: usize) -> bool {
+    /// Whether a step of `tokens` tokens per row read at `logits` runs on a width split's wide device
+    /// ([`runs_wide`]); always false for any other placement.
+    pub(super) fn step_runs_wide(&self, tokens: usize, logits: LogitRows) -> bool {
         self.runtime
             .placed
             .split()
-            .is_some_and(|split| fed >= split.wide_from.get())
+            .is_some_and(|split| runs_wide(split.wide_from, tokens, logits))
     }
 
-    /// Whether rows feeding `a` and `b` tokens run on the same device.
-    pub(super) fn same_device(&self, a: usize, b: usize) -> bool {
-        self.runs_wide(a) == self.runs_wide(b)
+    /// Whether the row `plan` feeds runs on a width split's wide device.
+    pub(super) fn row_runs_wide(&self, plan: &RowPlan) -> bool {
+        self.step_runs_wide(plan.feed.len(), plan.logits())
+    }
+
+    /// The head the entry of `tokens` tokens per row read at `logits` carries when `head` is asked for. A
+    /// width split's wide device never picks, so every entry it runs carries the greedy head, whose output no
+    /// step reads: the cheapest head, which every wide device lowers. Every other entry carries `head`.
+    pub(super) fn entry_head(
+        &self,
+        (tokens, logits): (usize, LogitRows),
+        head: EntrySuffix,
+    ) -> EntrySuffix {
+        if self.step_runs_wide(tokens, logits) {
+            EntrySuffix::GREEDY
+        } else {
+            head
+        }
     }
 }
 
@@ -620,7 +635,7 @@ impl Driver<Serving> {
         let Some(split) = self.runtime.placed.split() else {
             return Ok(());
         };
-        let device = split.device_for(key.shape.tokens.get());
+        let device = split.device_for(key.shape);
         self.hand_off_to(device, lanes, plans, steps)?;
         self.written_on(device, lanes, plans, steps);
         Ok(())

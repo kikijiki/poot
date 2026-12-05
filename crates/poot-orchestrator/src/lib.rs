@@ -571,7 +571,7 @@ frameworks.transformers = { support = true, precision = "bf16" }
                 gpu: "NVIDIA L40S",
                 cloud: "SECURE",
                 rate: 0.22,
-                liability: 0.66,
+                expires_at: 90 + 3 * 3600,
             },
             90,
         )

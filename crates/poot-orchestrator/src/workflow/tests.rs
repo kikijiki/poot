@@ -11,7 +11,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 mod left_runs;
+mod orphan_reap;
 mod pod_limits;
+mod settle_signals;
 mod takeover;
 mod warm_window;
 
@@ -295,6 +297,10 @@ struct FakePods {
     late_cuda: RefCell<std::collections::VecDeque<Option<String>>>,
     late_reported: RefCell<HashMap<String, String>>,
     reads: RefCell<HashMap<String, u32>>,
+    /// Fail this many reads of a pod, whichever it is, the way an API error does, then answer.
+    refuse_next_reads: Cell<u32>,
+    /// The status a read reports for these pods; any other reads as running.
+    statuses: RefCell<HashMap<String, PodStatus>>,
     /// A pod seeded without an SSH endpoint publishes it from this read of the pod on.
     publishes_ssh_at_read: Cell<Option<u32>>,
 }
@@ -339,11 +345,21 @@ impl PodApi for FakePods {
             *n += 1;
             *n
         };
+        if self.refuse_next_reads.get() > 0 {
+            self.refuse_next_reads.set(self.refuse_next_reads.get() - 1);
+            return Err(anyhow!("get_pod {id} failed (502): bad gateway"));
+        }
         self.cloud
             .borrow()
             .iter()
             .find(|p| p.0 == id)
             .map(|entry| Pod {
+                status: self
+                    .statuses
+                    .borrow()
+                    .get(id)
+                    .copied()
+                    .unwrap_or(PodStatus::Running),
                 cost_per_hr: self.read_cost.get(),
                 cuda_version: self.reported_cuda.borrow().get(id).cloned().or_else(|| {
                     (reads >= 3)
@@ -462,8 +478,8 @@ impl PodCreate for FakePods {
 
 /// The admission of a fake, which budgets nothing: every claim the database accepts goes through. The guard's own
 /// admission is tested against the Runpod mock (`pod_limits`).
-fn unbudgeted() -> ClaimAdmission<'static> {
-    Box::new(|_| Ok(Ok(())))
+fn unbudgeted<'a>() -> ClaimAdmission<'a> {
+    Box::new(|_| Ok(Ok(Box::new(|| {}))))
 }
 
 /// [`FakePods`] that records its creates in a state database the way the guard does: an intent before the
@@ -493,6 +509,7 @@ impl PodApi for Recorded<'_> {
 impl PodCreate for Recorded<'_> {
     fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
         let cloud = spec.cloud_type.to_string();
+        let at = now_secs();
         let intent = self.db.insert_intent(
             &NewIntent {
                 plan_id: spec.run_id,
@@ -501,9 +518,9 @@ impl PodCreate for Recorded<'_> {
                 cloud: &cloud,
                 rate: 1.0,
                 // A pod held for 1000 h: longer than any timer a test arms on it.
-                liability: 1_000.0,
+                expires_at: at + 1_000 * 3600,
             },
-            now_secs(),
+            at,
         )?;
         match self.pods.create_pod(spec) {
             Ok(pod) => {
@@ -1182,7 +1199,7 @@ fn halt_now_waits_for_the_pod_of_an_unresolved_create_and_deletes_it() {
 
     assert_eq!(*cloud.deleted.borrow(), ["late-pod"]);
     assert!(db.open_intents().unwrap().is_empty());
-    let billed = db.spend_pods(None, 0).unwrap();
+    let billed = db.spend_holds(None, None).unwrap();
     assert_eq!(billed.len(), 1);
     assert!(billed[0].deleted_at.is_some());
 }
@@ -1587,7 +1604,7 @@ fn ledger_intent(db: &Db, plan: &str, sent_at: i64) -> i64 {
             gpu: "NVIDIA GeForce RTX 3090",
             cloud: "SECURE",
             rate: 0.22,
-            liability: 0.66,
+            expires_at: sent_at + 3 * 3600,
         },
         sent_at,
     )

@@ -298,7 +298,7 @@ fn adopt(db: &Db, warm: &WarmExec, run_id: &str, owner: &ExecOwner) -> Result<()
         endpoint: Some((&warm.host, warm.port)),
         warm: Some(warm),
     };
-    db.claim_pod(&claim, Box::new(|_| Ok(Ok(()))))
+    db.claim_pod(&claim, Box::new(|_| Ok(Ok(Box::new(|| {})))))
         .unwrap()
         .map(drop)
 }

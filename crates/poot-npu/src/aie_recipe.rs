@@ -141,9 +141,9 @@ pub struct AieFifo {
 pub struct AieTile {
     /// For each parameter of the tile's body, in parameter order, the FIFO that parameter is wired to.
     pub ports: Vec<usize>,
-    /// Steps of the tile's program: its first body runs once, then its carried body `steps - 1` times. A
-    /// port whose FIFO moves `steps` buffers takes the next one each step; a port whose FIFO moves one holds
-    /// it for every step. One for a body that runs once over whole tensors.
+    /// Steps of the tile's program: either one body run `steps` times, or a first body once and a carried
+    /// body `steps - 1` times. A port whose FIFO moves `steps` buffers takes the next one each step; a port
+    /// whose FIFO moves one holds it for every step. One for a body that runs once over whole tensors.
     pub steps: u32,
 }
 
@@ -173,7 +173,7 @@ impl AieLinkRecipe {
     /// direction; every binding must have a host end, and the windows
     /// that drain a written binding must move each of its elements exactly once; every tile port must be the end of
     /// exactly the FIFO the tile lists for it; and every tile port must move either one buffer or one per
-    /// step of its tile, one for a port the tile writes.
+    /// step of its tile.
     pub fn new(
         target: AieTargetId,
         abi: AieShapeAbi,
@@ -264,6 +264,15 @@ impl AieLinkRecipe {
                             }
                             .into());
                         }
+                        // Only the outermost non-trivial loop may have stride 0 (the shim's hardware repeat).
+                        let loops: Vec<(u64, u64)> = window.loops().collect();
+                        if loops.len() > 1
+                            && loops[..loops.len() - 1]
+                                .iter()
+                                .any(|&(_, stride)| stride == 0)
+                        {
+                            return Err(RecipeFault::InnerZeroStride { fifo: fifo_index }.into());
+                        }
                         host_ends[binding] += 1;
                         host_elements[binding] =
                             host_elements[binding].saturating_add(moved.unwrap_or(u64::MAX));
@@ -335,9 +344,8 @@ impl AieLinkRecipe {
             let mut streams = 0;
             for (port, &fifo) in placed.ports.iter().enumerate() {
                 let fifo = &fifos[fifo];
-                let writes = fifo.producer == FifoEnd::Tile { tile, port };
                 let held = fifo.per_run == 1;
-                if !held && (fifo.per_run != placed.steps || writes) {
+                if !held && fifo.per_run != placed.steps {
                     return Err(RecipeFault::PortRate {
                         tile,
                         port,

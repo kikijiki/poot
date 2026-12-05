@@ -19,18 +19,21 @@
 //!
 //! After a create it refuses a pod whose answer carries no price (it deletes it and latches a halt).
 //!
-//! A pod's limit is its own: the create records it from its plan's maximum pod age, and every process judges the
-//! pod, and counts what it may still bill, by that record, never by its own plan. A run that takes over a pod
-//! another process left (an adopted or reused pod, a resumed sweep's) holds it for its own plan's maximum pod age
-//! from that claim; when that is later than the pod's limit, the claim moves the limit and is admitted like
-//! spending: no halt latched, the claiming plan's budget covers what the claim gives it, and the balance keeps the
-//! reserve. A claim never moves the limit earlier, and neither a pod past it nor one the ledger does not hold is
-//! claimed. The budget check of a claim is not a reservation: the pod stays booked under the plan that created it.
+//! A pod's limit is its own: the create records it explicitly (`ledger.expires_at`) from its plan's maximum pod
+//! age, and every process judges the pod, and counts what it may still bill, by that record, never by its own
+//! plan. Each pod also records who holds it and over which span (`pod_holders`): the creating plan holds it from
+//! the create until another run claims it, and every admitted claim closes the open span at the claim time and
+//! opens the claimant's. When a claim's wanted end (`now + max_pod_age`) is later than the pod's limit, the claim
+//! moves the limit and is admitted like spending: no halt latched, the claiming plan's budget covers what the
+//! claim gives it, and the balance keeps the reserve. A claim never moves the limit earlier, and neither a pod
+//! past it nor one the ledger does not hold is claimed. Both per-plan budgets and [`SpendGuard::settle`] count pod
+//! spend by holder span.
 //!
 //! [`SpendGuard::tick`] reads the account's spend rate, latches a halt above the plan's maximum burn, resolves
 //! due intents, deletes pods past their limit and runs the hard stop of the latched halts that have one
 //! ([`PodStop`]): creates stopped, a bounded time to gather (none for `halt --now`), then every live pod
-//! deleted. [`SpendGuard::settle`] compares the balance delta with the ledger once work is drained.
+//! deleted. [`SpendGuard::settle`] compares the balance delta with the ledger once work is drained, waiting up
+//! to a bounded posting window when a lagging billing step leaves the delta short of the ledger.
 //!
 //! Design: POOT-ADR-0121, design sections 5.5 to 5.7.
 
@@ -43,9 +46,10 @@ use anyhow::{Context, Result};
 
 use super::intents::{CreateHold, is_due, resolve_intents};
 use super::{CatalogPrice, CreateError, CreateSpec, GpuCatalog, Pod, RunPod};
+use crate::clock::Clock;
 use crate::db::{
     ClaimAdmission, ClaimRefused, Db, Halt, HaltKind, IntentOutcome, LedgerPod, NewIntent,
-    OpenIntent, PodClaim, PodStop,
+    OnClaimCommitted, OpenIntent, PodClaim, PodHold, PodStop,
 };
 use crate::logging::log;
 use crate::workflow::{PodApi, PodCreate};
@@ -53,8 +57,8 @@ use crate::workflow::{PodApi, PodCreate};
 /// What one plan may spend.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SpendPolicy {
-    /// The most this plan may spend on the pods it creates (USD). Mandatory, no default, never renews. A claim of
-    /// another plan's pod is checked against it once and not booked to it.
+    /// The most this plan may spend in total (USD), across the pods it creates and the holder spans of pods it
+    /// takes over. Mandatory, no default, never renews.
     pub(crate) budget_usd: f64,
     /// A spend rate above this (USD per hour, account-wide) latches a halt.
     pub(crate) max_burn_usd_per_hour: f64,
@@ -78,6 +82,10 @@ pub(crate) struct SpendLimits {
     /// A balance delta may differ from the ledger by this fraction of the ledger (or `settle_floor_usd`).
     pub(crate) settle_tolerance: f64,
     pub(crate) settle_floor_usd: f64,
+    /// How long [`SpendGuard::settle`] waits for a lagging balance to catch up to the ledger before latching a
+    /// mismatch, and how often it looks. Runpod posts pod charges in steps about every five minutes.
+    pub(crate) settle_window: Duration,
+    pub(crate) settle_poll: Duration,
 }
 
 impl SpendLimits {
@@ -88,6 +96,8 @@ impl SpendLimits {
         max_creates_per_hour: 6,
         settle_tolerance: 0.25,
         settle_floor_usd: 0.25,
+        settle_window: Duration::from_secs(8 * 60),
+        settle_poll: Duration::from_secs(15),
     };
 }
 
@@ -135,31 +145,47 @@ pub(crate) struct SpendGuard<'a> {
     policy: SpendPolicy,
     limits: SpendLimits,
     now: Box<dyn Fn() -> i64 + 'a>,
-    /// Unix seconds this guard was built: the ledger rows from then on are this process's spend.
-    started_at: i64,
-    /// The balance first read by this guard, the baseline of [`SpendGuard::settle`].
-    first_balance: Cell<Option<f64>>,
+    /// The balance first read when this guard committed a create or admitted a pod claim, and the unix second it
+    /// was read at: the baseline of [`SpendGuard::settle`].
+    baseline: Cell<Option<(f64, i64)>>,
 }
 
-fn hours(duration: Duration) -> f64 {
-    duration.as_secs_f64() / 3600.0
+/// Unix second a holder span stops accruing at, evaluated at `now`.
+fn hold_end(hold: &PodHold, now: i64) -> i64 {
+    match (hold.held_until, hold.deleted_at) {
+        (Some(until), Some(deleted)) => until.min(deleted),
+        (Some(until), None) => until,
+        (None, Some(deleted)) => deleted,
+        (None, None) => now,
+    }
 }
 
-/// What a ledger pod has billed, at its price.
-fn accrued(pod: &LedgerPod, now: i64) -> f64 {
-    let end = pod.deleted_at.unwrap_or(now);
-    pod.price_per_hr * (end - pod.created_at).max(0) as f64 / 3600.0
+/// What one holder span of a rented pod has billed, at the pod's price.
+fn accrued(hold: &PodHold, now: i64) -> f64 {
+    accrued_since(hold, hold.held_from, now)
 }
 
-/// What the pod an open intent may have rented has billed: it is charged as if it lived from the POST, to at
-/// most the intent's own liability, because nothing else says whether or when it ended.
-fn accrued_open(intent: &OpenIntent, now: i64) -> f64 {
-    (intent.rate * (now - intent.sent_at).max(0) as f64 / 3600.0).min(intent.liability)
+/// What one holder span of a rented pod has billed in `[since, now]`, at the pod's price.
+fn accrued_since(hold: &PodHold, since: i64, now: i64) -> f64 {
+    let from = hold.held_from.max(since);
+    hold.price_per_hr * (hold_end(hold, now) - from).max(0) as f64 / 3600.0
+}
+
+/// What the pod an open intent may have rented has billed in `[since, now]`: it is charged as if it lived from
+/// the POST, to at most the intent's own limit, because nothing else says whether or when it ended.
+fn accrued_open_since(intent: &OpenIntent, since: i64, now: i64) -> f64 {
+    let from = intent.sent_at.max(since);
+    intent.rate * (now.min(intent.expires_at) - from).max(0) as f64 / 3600.0
 }
 
 /// What a live pod may still bill before its own limit.
 fn remaining_commitment(pod: &LedgerPod, now: i64) -> f64 {
     pod.price_per_hr * (pod.expires_at - now).max(0) as f64 / 3600.0
+}
+
+/// What an open holder span on a live pod may still bill before the pod's limit.
+fn remaining_hold_commitment(hold: &PodHold, now: i64) -> f64 {
+    hold.price_per_hr * (hold.expires_at - now).max(0) as f64 / 3600.0
 }
 
 /// The halt a definite refusal latches: the ones no other candidate could escape.
@@ -180,15 +206,13 @@ impl<'a> SpendGuard<'a> {
         limits: SpendLimits,
         now: impl Fn() -> i64 + 'a,
     ) -> SpendGuard<'a> {
-        let started_at = now();
         SpendGuard {
             rp,
             db,
             policy,
             limits,
             now: Box::new(now),
-            started_at,
-            first_balance: Cell::new(None),
+            baseline: Cell::new(None),
         }
     }
 
@@ -257,12 +281,10 @@ impl<'a> SpendGuard<'a> {
             .map_err(|e| SpendRefusal::BalanceUnreadable(format!("{e:#}")))
     }
 
-    /// [`SpendGuard::balance`] for a create: the first one read is the baseline of [`SpendGuard::settle`].
-    fn read_balance(&self) -> Result<f64> {
-        let balance = self.balance()?;
-        self.first_balance
-            .set(self.first_balance.get().or(Some(balance)));
-        Ok(balance)
+    /// Record `(balance, at)` as the baseline of [`SpendGuard::settle`] if this guard has none yet.
+    fn record_baseline(&self, balance: f64, at: i64) {
+        self.baseline
+            .set(self.baseline.get().or(Some((balance, at))));
     }
 
     /// The checks that read the ledger (schema, halt, class, breakers, budget, reserve) and, when they pass, the
@@ -270,9 +292,9 @@ impl<'a> SpendGuard<'a> {
     /// the same room. `price` is what the new pod bills per hour, `balance` the account balance read just
     /// before.
     ///
-    /// The intent is committed here, before the POST, with the most the pod can bill. Until the create's outcome
-    /// is known that stays committed against the budget and the reserve, and no other create of the class is
-    /// sent.
+    /// The intent is committed here, before the POST, with the pod's limit (`expires_at`). Until the create's
+    /// outcome is known that stays committed against the budget and the reserve, and no other create of the class
+    /// is sent.
     fn reserve(
         &self,
         spec: &CreateSpec<'_>,
@@ -283,7 +305,9 @@ impl<'a> SpendGuard<'a> {
             return Ok(Err(SpendRefusal::SchemaChanged));
         }
         let now = self.now();
-        let liability = price * hours(self.policy.max_pod_age);
+        let ttl_secs = self.policy.max_pod_age.as_secs() as i64;
+        let expires_at = now + ttl_secs;
+        let liability = price * ttl_secs as f64 / 3600.0;
         if let Err(refusal) = self.check_before_create(spec, price, liability, balance, now)? {
             return Ok(Err(refusal));
         }
@@ -295,7 +319,7 @@ impl<'a> SpendGuard<'a> {
                 gpu: spec.gpu_type_id,
                 cloud: &cloud,
                 rate: price,
-                liability,
+                expires_at,
             },
             now,
         )?))
@@ -328,8 +352,8 @@ impl<'a> SpendGuard<'a> {
         Ok(self.check_reserve(&live, &open, balance, liability, price, now))
     }
 
-    /// Whether `plan`'s budget covers `added` USD on top of what its pods have billed and what they and its open
-    /// creates may still bill.
+    /// Whether `plan`'s budget covers `added` USD on top of what its holder spans have billed and what its open
+    /// holder spans and open creates may still bill.
     fn check_budget(
         &self,
         plan: &str,
@@ -337,18 +361,21 @@ impl<'a> SpendGuard<'a> {
         added: f64,
         now: i64,
     ) -> Result<Result<(), SpendRefusal>> {
-        let mine = self.db.spend_pods(Some(plan), 0)?;
-        let spent: f64 = mine.iter().map(|pod| accrued(pod, now)).sum();
+        let mine = self.db.spend_holds(Some(plan), None)?;
+        let spent: f64 = mine
+            .iter()
+            .map(|hold| accrued(hold, now))
+            .fold(0.0, |total, cost| total + cost);
         let committed: f64 = mine
             .iter()
-            .filter(|pod| pod.deleted_at.is_none())
-            .map(|pod| remaining_commitment(pod, now))
+            .filter(|hold| hold.held_until.is_none() && hold.deleted_at.is_none())
+            .map(|hold| remaining_hold_commitment(hold, now))
             .chain(
                 open.iter()
                     .filter(|intent| intent.plan_id == plan)
-                    .map(|intent| intent.liability),
+                    .map(OpenIntent::liability),
             )
-            .sum();
+            .fold(0.0, |total, cost| total + cost);
         Ok(if spent + committed + added > self.policy.budget_usd {
             Err(SpendRefusal::OverBudget {
                 budget: self.policy.budget_usd,
@@ -375,16 +402,17 @@ impl<'a> SpendGuard<'a> {
         let committed: f64 = live
             .iter()
             .map(|pod| remaining_commitment(pod, now))
-            .chain(open.iter().map(|intent| intent.liability))
-            .sum::<f64>()
+            .chain(open.iter().map(OpenIntent::liability))
+            .fold(0.0, |total, cost| total + cost)
             + added;
         let rates: f64 = live
             .iter()
             .map(|pod| pod.price_per_hr)
             .chain(open.iter().map(|intent| intent.rate))
-            .sum::<f64>()
+            .fold(0.0, |total, rate| total + rate)
             + added_rate;
-        let reserve = self.limits.reserve_margin_usd + rates * hours(self.limits.gather_window);
+        let reserve = self.limits.reserve_margin_usd
+            + rates * (self.limits.gather_window.as_secs_f64() / 3600.0);
         if balance - committed < reserve {
             return Err(SpendRefusal::BelowReserve {
                 balance,
@@ -395,17 +423,19 @@ impl<'a> SpendGuard<'a> {
         Ok(())
     }
 
-    /// The spend half of a claim of a pod another process left, run inside the claim's transaction. The claiming plan
-    /// holds the pod for its maximum pod age from now. When that is past the pod's limit the claim extends it, a
-    /// spending decision (POOT-ADR-0121): refused under a latched halt, when the plan's budget does not cover what
-    /// the claim gives it, or when the balance would not keep the reserve; admitted, the limit moves. The budget is
-    /// checked here once: the ledger keeps the pod under the plan that created it, so another plan's claim books
-    /// nothing to the claimant. `balance` was read before the transaction and only an extension needs it.
-    fn admit_claim(
-        &self,
+    /// The spend half of a claim of a pod another process left, run inside the claim's transaction. The claiming
+    /// plan holds the pod for its maximum pod age from now. When that is past the pod's limit the claim extends
+    /// it, a spending decision (POOT-ADR-0121): refused under a latched halt, when the plan's budget does not
+    /// cover what the claim gives it, or when the balance would not keep the reserve; admitted, the limit moves.
+    /// Every admitted claim closes the previous holder's span at `now` and opens `claim.run_id`'s span so later
+    /// budget checks and [`SpendGuard::settle`] count the pod by holder. `balance` was read at `balance_at` before
+    /// the transaction.
+    fn admit_claim<'s>(
+        &'s self,
         claim: &PodClaim<'_>,
         balance: Result<f64, SpendRefusal>,
-    ) -> Result<Result<(), ClaimRefused>> {
+        balance_at: i64,
+    ) -> Result<Result<OnClaimCommitted<'s>, ClaimRefused>> {
         if !self.db.schema_is_current()? {
             return Ok(Err(ClaimRefused::Spend(SpendRefusal::SchemaChanged)));
         }
@@ -418,37 +448,40 @@ impl<'a> SpendGuard<'a> {
             return Ok(Err(ClaimRefused::PastLimit));
         }
         let until = now + self.policy.max_pod_age.as_secs() as i64;
-        if until <= pod.expires_at {
-            return Ok(Ok(()));
+        if until > pod.expires_at {
+            if let Some(Halt { kind, reason, .. }) = self.db.spend_halt()? {
+                return Ok(Err(ClaimRefused::Spend(SpendRefusal::Halted {
+                    kind,
+                    reason,
+                })));
+            }
+            let open = self.db.open_intents()?;
+            let costs = |from: i64| pod.price_per_hr * (until - from) as f64 / 3600.0;
+            // The account's commitments already count the pod up to its limit, and its rate.
+            let added = costs(pod.expires_at);
+            // So does the budget of the plan that currently holds it (a resumed run's own pod); any other plan has
+            // no open commitment on the pod, and takes it for all the time from now.
+            let own = pod.holder == claim.run_id;
+            let new_to_plan = if own { added } else { costs(now) };
+            if let Err(refusal) = self.check_budget(claim.run_id, &open, new_to_plan, now)? {
+                return Ok(Err(ClaimRefused::Spend(refusal)));
+            }
+            let reserve = balance
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|&balance| self.check_reserve(&live, &open, balance, added, 0.0, now));
+            if let Err(refusal) = reserve {
+                return Ok(Err(ClaimRefused::Spend(refusal)));
+            }
         }
-        if let Some(Halt { kind, reason, .. }) = self.db.spend_halt()? {
-            return Ok(Err(ClaimRefused::Spend(SpendRefusal::Halted {
-                kind,
-                reason,
-            })));
-        }
-        let open = self.db.open_intents()?;
-        let costs = |from: i64| pod.price_per_hr * (until - from) as f64 / 3600.0;
-        // The account's commitments already count the pod up to its limit, and its rate.
-        let added = costs(pod.expires_at);
-        // So does the budget of the plan that created it, a resumed run's own pod; any other plan has none of the
-        // pod yet, and takes it for all the time from now.
-        let own = self
-            .db
-            .spend_pods(Some(claim.run_id), 0)?
-            .iter()
-            .any(|mine| mine.pod_id == pod.pod_id);
-        let new_to_plan = if own { added } else { costs(now) };
-        if let Err(refusal) = self.check_budget(claim.run_id, &open, new_to_plan, now)? {
-            return Ok(Err(ClaimRefused::Spend(refusal)));
-        }
-        let reserve =
-            balance.and_then(|balance| self.check_reserve(&live, &open, balance, added, 0.0, now));
-        if let Err(refusal) = reserve {
-            return Ok(Err(ClaimRefused::Spend(refusal)));
-        }
-        self.db.spend_extend_pod(claim.pod_id, until)?;
-        Ok(Ok(()))
+        self.db
+            .spend_claim_pod(claim.pod_id, claim.run_id, now, until)?;
+        let recorded = balance.ok();
+        Ok(Ok(Box::new(move || {
+            if let Some(balance) = recorded {
+                self.record_baseline(balance, balance_at);
+            }
+        })))
     }
 
     /// Delete one ledger pod at Runpod and record it gone. A failed delete leaves it live in the ledger.
@@ -534,30 +567,78 @@ impl<'a> SpendGuard<'a> {
         }
     }
 
-    /// After a plan drains, compare what the balance lost with what the ledger says this process spent, and
-    /// latch a halt when they differ by more than the tolerance. Returns the two figures `(balance delta, ledger)`.
-    pub(crate) fn settle(&self) -> Result<(f64, f64)> {
-        let now = self.now();
-        let Some(first) = self.first_balance.get() else {
-            return Ok((0.0, 0.0));
-        };
-        let last = self.rp.balance().context("balance after the drain")?;
-        let delta = first - last;
-        // A create still unresolved may have rented a pod, so it counts like one.
-        let ledger: f64 = self
+    /// What the ledger says was spent in `[since, now]`, across active holder spans and open create intents (each
+    /// capped at its own limit).
+    fn ledger_since(&self, since: i64, now: i64) -> Result<f64> {
+        Ok(self
             .db
-            .spend_pods(None, self.started_at)?
+            .spend_holds(None, Some(since))?
             .iter()
-            .map(|pod| accrued(pod, now))
+            .map(|hold| accrued_since(hold, since, now))
             .chain(
                 self.db
                     .open_intents()?
                     .iter()
-                    .filter(|intent| intent.sent_at >= self.started_at)
-                    .map(|intent| accrued_open(intent, now)),
+                    .filter(|intent| intent.expires_at > since)
+                    .map(|intent| accrued_open_since(intent, since, now)),
             )
-            .sum();
-        let tolerance = (ledger * self.limits.settle_tolerance).max(self.limits.settle_floor_usd);
+            .fold(0.0, |total, cost| total + cost))
+    }
+
+    /// After a plan drains, compare what the balance lost with what the ledger says was spent since this guard's
+    /// first create or admitted claim, and latch a halt when they differ by more than the tolerance. Runpod posts
+    /// pod charges to the balance in steps about every five minutes, so an early read that falls short of
+    /// `ledger - tolerance` (or a transient read failure) is retried up to [`SpendLimits::settle_window`]; an
+    /// overspend past `ledger + tolerance` latches at once. Returns the two figures `(balance delta, ledger)`.
+    pub(crate) fn settle(&self, clock: &dyn Clock) -> Result<(f64, f64)> {
+        let Some((first, since)) = self.baseline.get() else {
+            return Ok((0.0, 0.0));
+        };
+        let started = clock.elapsed();
+        let mut slept = Duration::ZERO;
+        let mut logged_wait = false;
+        let (delta, ledger, tolerance) = loop {
+            let result = self.rp.balance();
+            let waited = clock.elapsed().saturating_sub(started).max(slept);
+            let pause = self
+                .limits
+                .settle_poll
+                .min(self.limits.settle_window.saturating_sub(waited));
+            let last = match result {
+                Ok(last) => last,
+                Err(e) => {
+                    if waited >= self.limits.settle_window || pause.is_zero() {
+                        return Err(e).context("balance after the drain");
+                    }
+                    log(format!(
+                        "  balance unreadable after the drain, retrying in {}s: {e:#}",
+                        pause.as_secs()
+                    ));
+                    clock.sleep(pause);
+                    slept += pause;
+                    continue;
+                }
+            };
+            let now = self.now();
+            let delta = first - last;
+            let ledger = self.ledger_since(since, now)?;
+            let tolerance =
+                (ledger * self.limits.settle_tolerance).max(self.limits.settle_floor_usd);
+            if ledger - delta <= tolerance || waited >= self.limits.settle_window || pause.is_zero()
+            {
+                break (delta, ledger, tolerance);
+            }
+            if !logged_wait {
+                log(format!(
+                    "  balance fell {delta:.2} USD so far against {ledger:.2} USD in the ledger; \
+                     waiting up to {}s for charges to post",
+                    self.limits.settle_window.as_secs()
+                ));
+                logged_wait = true;
+            }
+            clock.sleep(pause);
+            slept += pause;
+        };
         if (delta - ledger).abs() > tolerance {
             self.latch(
                 HaltKind::Mismatch,
@@ -574,11 +655,13 @@ impl PodCreate for SpendGuard<'_> {
     fn create_pod(&self, spec: &CreateSpec<'_>) -> Result<Pod> {
         self.refuse_if_halted()?;
         let price = self.catalog_price(spec)?;
-        let balance = self.read_balance()?;
+        let read_at = self.now();
+        let balance = self.balance()?;
         let intent = self
             .db
             .spend_atomically(|| self.reserve(spec, price, balance))?
             .map_err(anyhow::Error::new)?;
+        self.record_baseline(balance, read_at);
         let pod = match self.rp.post_pod(spec, &spec.owner.intent_name(intent)) {
             Ok(pod) => pod,
             Err(e) => {
@@ -643,8 +726,9 @@ impl PodCreate for SpendGuard<'_> {
 
     fn claim_admission(&self) -> ClaimAdmission<'_> {
         // The network read happens before the claim's transaction, never inside it.
+        let balance_at = self.now();
         let balance = self.balance();
-        Box::new(move |claim| self.admit_claim(claim, balance))
+        Box::new(move |claim| self.admit_claim(claim, balance, balance_at))
     }
 }
 
@@ -725,7 +809,8 @@ impl Drop for Ticker {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
 
     use super::*;
     use crate::clock::{SystemClock, iso_from_secs};
@@ -759,10 +844,31 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct TestClock(Arc<AtomicI64>);
+
+    impl TestClock {
+        fn new() -> TestClock {
+            TestClock(Arc::new(AtomicI64::new(1_000_000)))
+        }
+
+        fn get(&self) -> i64 {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn set(&self, secs: i64) {
+            self.0.store(secs, Ordering::SeqCst);
+        }
+
+        fn secs(&self) -> i64 {
+            self.get() - 1_000_000
+        }
+    }
+
     struct Rig {
         mock: Mock,
         db: Db,
-        clock: Rc<Cell<i64>>,
+        clock: TestClock,
     }
 
     impl Rig {
@@ -770,12 +876,12 @@ mod tests {
             Rig {
                 mock: Mock::start(),
                 db: Db::open(":memory:").unwrap(),
-                clock: Rc::new(Cell::new(1_000_000)),
+                clock: TestClock::new(),
             }
         }
 
         fn guard(&self, policy: SpendPolicy, limits: SpendLimits) -> SpendGuard<'_> {
-            let clock = Rc::clone(&self.clock);
+            let clock = self.clock.clone();
             SpendGuard::new(
                 RunPod::with_base("key".into(), self.mock.base.clone()).unwrap(),
                 &self.db,
@@ -814,6 +920,16 @@ mod tests {
                 .into_iter()
                 .map(|pod| pod.pod_id)
                 .collect()
+        }
+    }
+
+    impl Clock for Rig {
+        fn elapsed(&self) -> Duration {
+            Duration::from_secs(self.clock.secs().max(0) as u64)
+        }
+
+        fn sleep(&self, d: Duration) {
+            self.clock.0.fetch_add(d.as_secs() as i64, Ordering::SeqCst);
         }
     }
 
@@ -1361,7 +1477,7 @@ mod tests {
         rig.create(&guard, "run-1").unwrap(); // reads balance 10.0 first
         rig.clock.set(rig.clock.get() + HOUR);
         rig.mock.state.lock().unwrap().balance = Some(9.78); // the 0.22 the pod accrued
-        let (delta, ledger) = guard.settle().unwrap();
+        let (delta, ledger) = guard.settle(&rig).unwrap();
         assert!((delta - 0.22).abs() < 1e-9 && (ledger - 0.22).abs() < 1e-9);
         assert!(
             rig.db.spend_halt().unwrap().is_none(),
@@ -1369,11 +1485,255 @@ mod tests {
         );
 
         rig.mock.state.lock().unwrap().balance = Some(7.0); // 3 USD vanished
-        guard.settle().unwrap();
+        guard.settle(&rig).unwrap();
         assert_eq!(
             rig.db.spend_halt().unwrap().unwrap().kind,
             HaltKind::Mismatch
         );
+    }
+
+    /// POOT-1672 (acceptance 1): Runpod posts pod charges to the balance in steps about every five minutes, and
+    /// the final step can land several minutes after the pod is deleted. A mock whose balance sits flat for 280 s
+    /// after teardown before posting the run's tail settles without latching a halt, and stops polling once the
+    /// step lands. Mutation: set `settle_window` to zero (one immediate read) and a `mismatch` halt is latched.
+    #[test]
+    fn a_late_posting_balance_settles_without_a_halt() {
+        let rig = Rig::new();
+        let mock_clock = rig.clock.clone();
+        {
+            let mut state = rig.mock.state.lock().unwrap();
+            state.gpu_price = 8.76;
+            state.on_balance = Some(Box::new(move || {
+                // Steps every ~5m 05s, final step 280 s (4.67 min) after teardown at 728 s.
+                Some(match mock_clock.secs() {
+                    ..305 => 50.0,
+                    305..610 => 50.0 - 0.74,
+                    610..1008 => 50.0 - 1.19,
+                    _ => 50.0 - 1.77,
+                })
+            }));
+        }
+        let guard = rig.guard(
+            SpendPolicy {
+                budget_usd: 20.0,
+                max_burn_usd_per_hour: 10.0,
+                max_pod_age: Duration::from_secs(HOUR as u64),
+            },
+            roomy(),
+        );
+
+        let pod = rig.create(&guard, "run-1").unwrap();
+        rig.at(728);
+        guard.delete_pod(&pod.id).unwrap();
+        let (delta, ledger) = guard.settle(&rig).unwrap();
+
+        assert!(
+            rig.db.spend_halt().unwrap().is_none(),
+            "late posting inside the window must not latch: {:?}",
+            rig.db.spend_halt().unwrap()
+        );
+        assert!((delta - 1.77).abs() < 1e-9, "{delta}");
+        assert!((ledger - 8.76 * 728.0 / 3600.0).abs() < 1e-9, "{ledger}");
+        assert_eq!(rig.clock.secs(), 728 + 285, "stopped once the step posted");
+        rig.create(&guard, "run-2")
+            .expect("the next run is admitted");
+    }
+
+    /// POOT-1672 (acceptance 2): a real mismatch still latches a human-cleared `mismatch` halt:
+    /// - an immediate overspend above `ledger + tolerance` latches at once without waiting,
+    /// - a late-posting step that overspends past `ledger + tolerance` latches as soon as it lands, and
+    /// - an undercount whose missing charge still has not posted after `settle_window` latches when the window
+    ///   ends.
+    #[test]
+    fn a_real_balance_mismatch_still_latches_a_human_cleared_halt() {
+        let run_case = |balance_at: Box<dyn FnMut(i64) -> f64 + Send>| {
+            let rig = Rig::new();
+            let mock_clock = rig.clock.clone();
+            {
+                let mut state = rig.mock.state.lock().unwrap();
+                state.gpu_price = 8.76;
+                let mut balance_at = balance_at;
+                state.on_balance = Some(Box::new(move || Some(balance_at(mock_clock.secs()))));
+            }
+            let guard = rig.guard(
+                SpendPolicy {
+                    budget_usd: 25.0,
+                    max_burn_usd_per_hour: 10.0,
+                    max_pod_age: Duration::from_secs(HOUR as u64),
+                },
+                roomy(),
+            );
+            let pod = rig.create(&guard, "run-1").unwrap();
+            rig.at(728);
+            guard.delete_pod(&pod.id).unwrap();
+            let (delta, ledger) = guard.settle(&rig).unwrap();
+            let reads = rig.mock.count("GET /v2/billing/balance");
+            let halt = rig.db.spend_halt().unwrap();
+            let next = rig.create(&guard, "run-2");
+            let cleared_admits = if halt.is_some() {
+                rig.db.clear_halt(rig.clock.get()).unwrap();
+                rig.create(&guard, "run-2").is_ok()
+            } else {
+                false
+            };
+            (
+                delta,
+                ledger,
+                rig.clock.secs(),
+                reads,
+                halt,
+                next,
+                cleared_admits,
+            )
+        };
+
+        // 1. Immediate overspend: balance fell by 3.00 USD against 1.77 USD in the ledger.
+        let (delta, _, ended_at, reads, halt, next, cleared_admits) =
+            run_case(Box::new(|t| if t == 0 { 50.0 } else { 50.0 - 3.00 }));
+        assert!((delta - 3.00).abs() < 1e-9);
+        assert_eq!(ended_at, 728, "overspend latches without waiting");
+        assert_eq!(
+            reads, 2,
+            "one read at create, one at settle, one refused before network"
+        );
+        assert_eq!(halt.unwrap().kind, HaltKind::Mismatch);
+        assert!(matches!(
+            refusal(&next.unwrap_err()),
+            SpendRefusal::Halted {
+                kind: HaltKind::Mismatch,
+                ..
+            }
+        ));
+        assert!(cleared_admits, "human clear lifts the latch");
+
+        // 2. Late overspend: initial read undercounts (1.19), then the 80 s step drops total fall to 2.60 USD.
+        let (delta, _, ended_at, _, halt, next, _) = run_case(Box::new(|t| match t {
+            0 => 50.0,
+            ..808 => 50.0 - 1.19,
+            _ => 50.0 - 2.60,
+        }));
+        assert!((delta - 2.60).abs() < 1e-9);
+        assert_eq!(
+            ended_at,
+            728 + 90,
+            "stops as soon as the overspend step posts"
+        );
+        assert_eq!(halt.unwrap().kind, HaltKind::Mismatch);
+        assert!(matches!(
+            refusal(&next.unwrap_err()),
+            SpendRefusal::Halted {
+                kind: HaltKind::Mismatch,
+                ..
+            }
+        ));
+
+        // 3. Missing charge never posts inside `settle_window` (only after it): bounded wait, then latches.
+        let window = SpendLimits::STANDARD.settle_window.as_secs() as i64;
+        let (delta, _, ended_at, _, halt, next, _) = run_case(Box::new(move |t| match t {
+            0 => 50.0,
+            _ if t <= 728 + window => 50.0 - 1.19,
+            _ => 50.0 - 1.77,
+        }));
+        assert!((delta - 1.19).abs() < 1e-9);
+        assert_eq!(ended_at, 728 + window, "waited up to the bound and stopped");
+        assert_eq!(halt.unwrap().kind, HaltKind::Mismatch);
+        assert!(matches!(
+            refusal(&next.unwrap_err()),
+            SpendRefusal::Halted {
+                kind: HaltKind::Mismatch,
+                ..
+            }
+        ));
+    }
+
+    /// POOT-1672 review (Finding 2): `settle` polls up to 33 times across `settle_window`, so a transient 503 on
+    /// `GET /v2/billing/balance` must retry within the window instead of discarding `first_balance`, while an
+    /// outage across the whole window returns `Err` at the bound without latching a false `mismatch` halt.
+    #[test]
+    fn a_transient_balance_outage_during_settle_retries_within_the_window() {
+        let policy = SpendPolicy {
+            budget_usd: 25.0,
+            max_burn_usd_per_hour: 10.0,
+            max_pod_age: Duration::from_secs(HOUR as u64),
+        };
+
+        // 1. Transient 503 on the first settle poll and again mid-poll, then the step lands inside tolerance.
+        let rig = Rig::new();
+        let mock_clock = rig.clock.clone();
+        {
+            let mut state = rig.mock.state.lock().unwrap();
+            state.gpu_price = 8.76;
+            state.on_balance = Some(Box::new(move || match mock_clock.secs() {
+                0 => Some(50.0),
+                728 | 803 => None,
+                ..1008 => Some(50.0 - 1.19),
+                _ => Some(50.0 - 1.77),
+            }));
+        }
+        let guard = rig.guard(policy, roomy());
+        let pod = rig.create(&guard, "run-1").unwrap();
+        rig.at(728);
+        guard.delete_pod(&pod.id).unwrap();
+        let (delta, ledger) = guard.settle(&rig).unwrap();
+        assert!((delta - 1.77).abs() < 1e-9);
+        assert!((ledger - 8.76 * 728.0 / 3600.0).abs() < 1e-9);
+        assert_eq!(rig.clock.secs(), 728 + 285);
+        assert!(rig.db.spend_halt().unwrap().is_none());
+
+        // 2. Transient 503 mid-poll followed by an overspend still latches `HaltKind::Mismatch`.
+        let rig = Rig::new();
+        let mock_clock = rig.clock.clone();
+        {
+            let mut state = rig.mock.state.lock().unwrap();
+            state.gpu_price = 8.76;
+            state.on_balance = Some(Box::new(move || match mock_clock.secs() {
+                0 => Some(50.0),
+                728 => Some(50.0 - 1.19),
+                743 => None,
+                _ => Some(50.0 - 2.60),
+            }));
+        }
+        let guard = rig.guard(policy, roomy());
+        let pod = rig.create(&guard, "run-1").unwrap();
+        rig.at(728);
+        guard.delete_pod(&pod.id).unwrap();
+        let (delta, _) = guard.settle(&rig).unwrap();
+        assert!((delta - 2.60).abs() < 1e-9);
+        assert_eq!(rig.clock.secs(), 728 + 30);
+        assert_eq!(
+            rig.db.spend_halt().unwrap().unwrap().kind,
+            HaltKind::Mismatch
+        );
+
+        // 3. Persistent 503 across the rest of `settle_window`: stops at the bound with `Err` and no false latch.
+        let window = SpendLimits::STANDARD.settle_window.as_secs() as i64;
+        for initial_read_ok in [false, true] {
+            let rig = Rig::new();
+            let mock_clock = rig.clock.clone();
+            {
+                let mut state = rig.mock.state.lock().unwrap();
+                state.gpu_price = 8.76;
+                state.on_balance = Some(Box::new(move || match mock_clock.secs() {
+                    0 => Some(50.0),
+                    728 if initial_read_ok => Some(50.0 - 1.19),
+                    _ => None,
+                }));
+            }
+            let guard = rig.guard(policy, roomy());
+            let pod = rig.create(&guard, "run-1").unwrap();
+            rig.at(728);
+            guard.delete_pod(&pod.id).unwrap();
+            let err = guard.settle(&rig).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("balance after the drain"),
+                "{err:#}"
+            );
+            assert_eq!(rig.clock.secs(), 728 + window, "waited up to settle_window");
+            assert!(
+                rig.db.spend_halt().unwrap().is_none(),
+                "unreadable balance must not latch a false mismatch halt"
+            );
+        }
     }
 
     /// SC-006, the guard's half: a 5xx, a dropped connection and an unreadable 201 each prove nothing, so the
@@ -1473,7 +1833,7 @@ mod tests {
         rig.mock.state.lock().unwrap().balance = Some(2.0);
         rig.mock.state.lock().unwrap().drop_create = true;
         rig.create(&guard, "run-1").unwrap_err();
-        assert_eq!(rig.db.open_intents().unwrap()[0].liability, 0.22 * 3.0);
+        assert_eq!(rig.db.open_intents().unwrap()[0].liability(), 0.22 * 3.0);
 
         rig.mock.state.lock().unwrap().drop_create = false;
         let error = create_for(&rig.db, &guard, "run-2", "NVIDIA A40").unwrap_err();
@@ -1485,7 +1845,7 @@ mod tests {
 
         rig.mock.state.lock().unwrap().list_fails = true;
         rig.clock.set(rig.clock.get() + 10 * HOUR);
-        let (_, ledger) = guard.settle().unwrap();
+        let (_, ledger) = guard.settle(&rig).unwrap();
         assert!((ledger - 0.66).abs() < 1e-9, "{ledger}");
     }
 
@@ -1563,12 +1923,9 @@ mod tests {
     /// close the intent early. Mutation: pass the time the tick began as the list's time.
     #[test]
     fn a_list_is_dated_when_it_is_requested_not_when_the_tick_began() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicI64, Ordering};
-
         let rig = Rig::new();
         let slow = Arc::new(AtomicI64::new(0));
-        let (clock, delay) = (Rc::clone(&rig.clock), Arc::clone(&slow));
+        let (clock, delay) = (rig.clock.clone(), Arc::clone(&slow));
         let guard = SpendGuard::new(
             RunPod::with_base("key".into(), rig.mock.base.clone()).unwrap(),
             &rig.db,
@@ -1852,7 +2209,8 @@ mod tests {
         create_for(&rig.db, &short, "run-short", "short").unwrap();
 
         rig.at(2 * HOUR);
-        let (_, ledger) = short.settle().unwrap();
+        rig.mock.state.lock().unwrap().balance = Some(10.0 - 2.0 * (0.22 + 0.22));
+        let (_, ledger) = short.settle(&rig).unwrap();
 
         assert!((ledger - 2.0 * (0.22 + 0.22)).abs() < 1e-9, "{ledger}");
     }
@@ -1872,7 +2230,7 @@ mod tests {
 
         let mut ticking = None;
         db.spend_atomically(|| {
-            db.spend_extend_pod("pod-1", 1_000_000 + 12 * HOUR)?;
+            db.spend_claim_pod("pod-1", "run-2", 1_000_000, 1_000_000 + 12 * HOUR)?;
             let (path, rp) = (path.clone(), client());
             ticking = Some(std::thread::spawn(move || {
                 let db = Db::open(&path).unwrap();
@@ -1924,9 +2282,8 @@ mod tests {
         assert!(rig.open_ids().is_empty());
     }
 
-    /// A ledger row whose create recorded no rate has no time it was admitted for, so its limit is its create. It
-    /// stops nothing else: a tick deletes it and leaves the others to their own limits, and the list pass and
-    /// `halt --now` still act. Mutation: read the limit as `liability / rate` with no case for a rate of zero.
+    /// A ledger row whose create recorded its create instant as its limit (and zero price) stops nothing else: a
+    /// tick deletes it and leaves the others to their own limits, and the list pass and `halt --now` still act.
     #[test]
     fn a_create_that_recorded_no_rate_blocks_nothing() {
         let rig = Rig::new();
@@ -1941,7 +2298,7 @@ mod tests {
                     gpu: "NVIDIA GeForce RTX 3090",
                     cloud: "COMMUNITY",
                     rate: 0.0,
-                    liability: 0.0,
+                    expires_at: rig.clock.get(),
                 },
                 rig.clock.get(),
             )

@@ -106,7 +106,9 @@ pub use passes::{
     declare_operand_precision, elide_noop_transposes, flash_attention, fold_iota, fuse, legalize,
     rope_fusion, routed_expert_sites, slice_of_concat, with_operand_precision,
 };
-pub use planner::{AieContraction, KernelChoice, NoDispatch, Planned, region_member_work};
+pub use planner::{
+    AieContraction, AieSchedule, KernelChoice, NoDispatch, Planned, region_member_work,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use planner::{plan_eqn, plan_eqn_choice, plan_eqn_views};
 pub use predicates::{

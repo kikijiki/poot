@@ -276,123 +276,21 @@ const PLANNING_BF16_KV: &[(usize, &str)] = &[(
 )];
 
 /// The equations that plan and fit no region of their own, which both cache dtypes share.
-const PACKAGING_SHARED: &[(usize, &str)] = &[
-    (
-        1,
-        "binary Add F32[1, 14, 64, 256] F32[1, 1, 64, 256] -> F32[1, 14, 64, 256]: link recipe tile-local bytes: needed 3801088, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Add F32[1, 14, 64, 64] F32[1, 14, 64, 64] -> F32[1, 14, 64, 64]: link recipe tile-local bytes: needed 1376256, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Add F32[1, 2, 64, 64] F32[1, 2, 64, 64] -> F32[1, 2, 64, 64]: link recipe tile-local bytes: needed 196608, the target offers 64512",
-    ),
-    (
-        2,
-        "binary Add F32[1, 64, 128] F32[1, 64, 128] -> F32[1, 64, 128]: link recipe tile-local bytes: needed 196608, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Add F32[1, 64, 4864] F32(1.0) -> F32[1, 64, 4864]: link recipe tile-local bytes: needed 4980736, the target offers 64512",
-    ),
-    (
-        3,
-        "binary Add F32[1, 64, 896] F32[1, 64, 896] -> F32[1, 64, 896]: link recipe tile-local bytes: needed 1376256, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Div F32[1, 14, 64, 256] F32[1, 14, 64, 1] -> F32[1, 14, 64, 256]: link recipe tile-local bytes: needed 3677184, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Div F32[1, 64, 4864] F32[1, 64, 4864] -> F32[1, 64, 4864]: link recipe tile-local bytes: needed 7471104, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Ge F32[1, 1, 64, 1] F32[1, 1, 1, 256] -> F32[1, 1, 64, 256]: link recipe tile-local bytes: needed 133632, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Mul F32[1, 1, 64, 256] F32(1000000000.0) -> F32[1, 1, 64, 256]: link recipe tile-local bytes: needed 262144, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Mul F32[1, 14, 64, 256] F32(0.125) -> F32[1, 14, 64, 256]: link recipe tile-local bytes: needed 3670016, the target offers 64512",
-    ),
-    (
-        2,
-        "binary Mul F32[1, 14, 64, 64] F32[1, 1, 64, 64] -> F32[1, 14, 64, 64]: link recipe tile-local bytes: needed 950272, the target offers 64512",
-    ),
-    (
-        2,
-        "binary Mul F32[1, 2, 64, 64] F32[1, 1, 64, 64] -> F32[1, 2, 64, 64]: link recipe tile-local bytes: needed 163840, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Mul F32[1, 64, 4864] F32[1, 64, 4864] -> F32[1, 64, 4864]: link recipe tile-local bytes: needed 7471104, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Sub F32[1, 1, 64, 256] F32(1.0) -> F32[1, 1, 64, 256]: link recipe tile-local bytes: needed 262144, the target offers 64512",
-    ),
-    (
-        1,
-        "binary Sub F32[1, 14, 64, 256] F32[1, 14, 64, 1] -> F32[1, 14, 64, 256]: link recipe tile-local bytes: needed 3677184, the target offers 64512",
-    ),
-    (
-        1,
-        "cast F32 BF16[1, 64, 896] -> F32[1, 64, 896]: link recipe tile-local bytes: needed 688128, the target offers 64512",
-    ),
-    (
-        2,
-        "fused_row F32[1, 64, 896] F32[896] -> F32[1, 64, 896]: link recipe tile-local bytes: needed 924672, the target offers 64512",
-    ),
-    (
-        2,
-        "gather F32[256, 64] I32[1, 64] -> F32[1, 64, 64]: link recipe tile-local bytes: needed 164352, the target offers 64512",
-    ),
-    (
-        2,
-        "reduce F32[1, 14, 64, 256] -> F32[1, 14, 64, 1]: link recipe tile-local bytes: needed 1842176, the target offers 64512",
-    ),
-    (
-        1,
-        "unary Exp F32[1, 14, 64, 256] -> F32[1, 14, 64, 256]: link recipe tile-local bytes: needed 3670016, the target offers 64512",
-    ),
-    (
-        1,
-        "unary Exp F32[1, 64, 4864] -> F32[1, 64, 4864]: link recipe tile-local bytes: needed 4980736, the target offers 64512",
-    ),
-    (
-        1,
-        "unary Neg F32[1, 14, 64, 32] -> F32[1, 14, 64, 32]: link recipe tile-local bytes: needed 458752, the target offers 64512",
-    ),
-    (
-        1,
-        "unary Neg F32[1, 2, 64, 32] -> F32[1, 2, 64, 32]: link recipe tile-local bytes: needed 65536, the target offers 64512",
-    ),
-    (
-        1,
-        "unary Neg F32[1, 64, 4864] -> F32[1, 64, 4864]: link recipe tile-local bytes: needed 4980736, the target offers 64512",
-    ),
-];
+/// POOT-1730: every elementwise (unary, binary, broadcast, literal), cast, reduce, fused norm and gather
+/// equation of the step is cut into runs/tiles when it exceeds tile memory, so none remains here.
+const PACKAGING_SHARED: &[(usize, &str)] = &[];
 /// As [`PACKAGING_SHARED`], only with the F32 cache.
 const PACKAGING_F32_KV: &[(usize, &str)] = &[];
 /// As [`PACKAGING_SHARED`], only with the BF16 cache.
-const PACKAGING_BF16_KV: &[(usize, &str)] = &[(
-    2,
-    "cast F32 BF16[1, 2, 256, 64] -> F32[1, 2, 256, 64]: link recipe tile-local bytes: needed 393216, the target offers 64512",
-)];
+const PACKAGING_BF16_KV: &[(usize, &str)] = &[];
 
 /// Every refusal of the step on XDNA2, pinned by op, shapes and what is missing: what the planner refuses of each
 /// equation, and which of the equations it plans fit no region.
 ///
 /// Mutation: in `plan_aie_eqn` give `cast_ops!` back to the `GpuOnly` arm; the casts come back as planner
 /// refusals. Mutation: in `serialized_pointwise` refuse a literal operand, or an operand whose shape is not the
-/// output's; the binaries of that kind come back as planner refusals. Mutation: in `every_refusal` drop the
-/// refusals the packaging walk reports; the packaging list is empty and no longer matches.
+/// output's; the binaries of that kind come back as planner refusals. Mutation: in `choose_run_tiling` return
+/// `Ok(None)`; all 33 (35 with BF16 KV) oversized equations come back as packaging refusals.
 #[test]
 fn the_traced_qwen2_step_is_refused_on_xdna2_line_by_line() {
     let cases = [

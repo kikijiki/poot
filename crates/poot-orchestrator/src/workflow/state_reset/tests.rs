@@ -255,7 +255,7 @@ impl Services for FakeServices {
 
 fn dashboard<'a>(old: &Old, services: &'a FakeServices) -> Dashboard<'a> {
     let new_binary = old.dir.join("this-binary");
-    std::fs::write(&new_binary, "schema 5 build").unwrap();
+    std::fs::write(&new_binary, format!("schema {SCHEMA_VERSION} build")).unwrap();
     Dashboard {
         services,
         new_binary,
@@ -309,15 +309,15 @@ fn a_reset_backs_up_keeps_the_state_id_and_the_halt_and_restarts_the_dashboard()
 
     assert_eq!(
         std::fs::read_to_string(&dashboard.installed_binary).unwrap(),
-        "schema 5 build"
+        format!("schema {SCHEMA_VERSION} build")
     );
     assert_eq!(
         *services.calls.borrow(),
         [
-            "stop poot-reconcile.timer v4",
-            "stop poot-dashboard.service v4",
-            "start poot-dashboard.service v5",
-            "start poot-reconcile.timer v5",
+            "stop poot-reconcile.timer v4".to_string(),
+            "stop poot-dashboard.service v4".to_string(),
+            format!("start poot-dashboard.service v{SCHEMA_VERSION}"),
+            format!("start poot-reconcile.timer v{SCHEMA_VERSION}"),
         ]
     );
     assert_eq!(
@@ -605,8 +605,9 @@ fn a_reset_without_a_pod_list_changes_nothing() {
 /// database is rebuilt, which is an older binary undoing a schema.
 #[test]
 fn only_an_older_schema_is_reset() {
+    let newer = SCHEMA_VERSION + 1;
     let old = Old::new("newer");
-    old.sql("PRAGMA user_version = 6");
+    old.sql(&format!("PRAGMA user_version = {newer}"));
     let before = old.contents();
     let why = refusal(reset_state(
         &old.path,
@@ -615,7 +616,7 @@ fn only_an_older_schema_is_reset() {
         NOW,
         &Waits::default(),
     ));
-    assert!(matches!(why, ResetRefusal::Newer(6)), "{why}");
+    assert!(matches!(why, ResetRefusal::Newer(v) if v == newer), "{why}");
     assert_eq!(old.contents(), before);
 
     let current = old.dir.join("current.db");
@@ -655,7 +656,7 @@ fn a_database_with_intents_refuses_while_one_is_open_and_never_reuses_a_name() {
         gpu: "g",
         cloud: "SECURE",
         rate: 0.22,
-        liability: 0.66,
+        expires_at: 100 + 3 * 3600,
     };
     let (open, name) = {
         let db = Db::open(path.to_str().unwrap()).unwrap();
@@ -714,7 +715,7 @@ fn a_pod_adopted_moments_ago_is_too_young_to_reset() {
                     gpu: "g",
                     cloud: "SECURE",
                     rate: 0.22,
-                    liability: 0.66,
+                    expires_at: NOW - 1000 + 3 * 3600,
                 },
                 NOW - 1000,
             )
@@ -1022,4 +1023,108 @@ fn only_the_served_database_involves_the_dashboard() {
         &home
     ));
     assert!(!dashboard_reads(&old.path, &home));
+}
+
+/// POOT-1720: a real schema-5 database (with `create_intents.liability`, `ledger` without `expires_at`, and no
+/// `pod_holders`) is refused by `Db::open` with the `state reset` message and left untouched; `reset_state`
+/// refuses it while an intent is open or a pod is young, then backs it up and rebuilds schema 6 carrying
+/// `state_id`, latched halts and the `create_intents` sequence.
+#[test]
+fn a_schema_5_database_is_refused_until_state_reset_switches_it_to_schema_6() {
+    const SCHEMA_5: &str = "
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, git_ref TEXT NOT NULL,
+            scenario TEXT NOT NULL, models TEXT NOT NULL, gpu_types TEXT NOT NULL, image TEXT NOT NULL,
+            status TEXT NOT NULL, pod_id TEXT, ssh_host TEXT, ssh_port INTEGER,
+            kind TEXT NOT NULL DEFAULT 'sweep', warm_until TEXT, owner_hostname TEXT, owner_pid INTEGER,
+            owner_boot_id TEXT, owner_start_ticks TEXT, owner_pid_ns TEXT,
+            repeats INTEGER NOT NULL DEFAULT 1, set_id TEXT);
+        CREATE TABLE model_runs (run_id TEXT NOT NULL, model TEXT NOT NULL,
+            setup_done INTEGER NOT NULL DEFAULT 0, sweep_done INTEGER NOT NULL DEFAULT 0, pod_run_id TEXT,
+            gathered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, model));
+        CREATE TABLE pods (id TEXT PRIMARY KEY, gpu_type TEXT NOT NULL, cloud TEXT NOT NULL, cost_per_hr REAL,
+            image TEXT NOT NULL, status TEXT NOT NULL, ssh_host TEXT, ssh_port INTEGER, current_run TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE create_intents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, plan_id TEXT NOT NULL, class TEXT NOT NULL,
+            gpu TEXT NOT NULL, cloud TEXT NOT NULL, rate REAL NOT NULL, liability REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('open', 'created', 'refused', 'absent')),
+            sent_at INTEGER NOT NULL, missed_at INTEGER, resolved_at INTEGER);
+        CREATE TABLE ledger (
+            intent INTEGER PRIMARY KEY, pod_id TEXT NOT NULL UNIQUE,
+            price_per_hr REAL NOT NULL, deleted_at INTEGER);
+        CREATE TABLE halts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, reason TEXT NOT NULL,
+            set_at INTEGER NOT NULL, cleared_at INTEGER);
+        INSERT INTO state_meta (key, value) VALUES ('state_id', '5cafef00');
+        INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, liability, state, sent_at, resolved_at)
+        VALUES ('run-v5', 'c', 'g', 'SECURE', 0.22, 0.66, 'created', 100, 101);
+        INSERT INTO ledger (intent, pod_id, price_per_hr, deleted_at) VALUES (1, 'pod-v5', 0.22, 500);
+        INSERT INTO create_intents (plan_id, class, gpu, cloud, rate, liability, state, sent_at)
+        VALUES ('run-v5-open', 'c', 'g', 'SECURE', 0.22, 0.66, 'open', 600);
+        INSERT INTO halts (kind, reason, set_at) VALUES ('drain', 'v5 drain', 700);
+        PRAGMA user_version = 5;
+    ";
+
+    let old = Old::new("from-v5");
+    let path = old.dir.join("v5.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!("PRAGMA journal_mode=WAL; {SCHEMA_5}"))
+        .unwrap();
+
+    let open_err = Db::open(path.to_str().unwrap())
+        .err()
+        .expect("schema 5 must be refused");
+    let msg = format!("{open_err:#}");
+    assert!(
+        msg.contains("has schema version 5, this build needs 6"),
+        "{msg}"
+    );
+    assert!(msg.contains("poot-orchestrator state reset"), "{msg}");
+    assert_eq!(contents_of(&path).0, 5, "refused open must not write");
+
+    let why = refusal(reset_state(
+        &path,
+        &Listed::default(),
+        None,
+        NOW,
+        &Waits::default(),
+    ));
+    assert!(
+        matches!(&why, ResetRefusal::OpenCreates(names) if *names == ["poot-orch-5cafef00-i2"]),
+        "{why}"
+    );
+
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("UPDATE create_intents SET state = 'absent', resolved_at = 900 WHERE id = 2")
+        .unwrap();
+
+    let report = reset_state(&path, &Listed::default(), None, NOW, &Waits::default()).unwrap();
+    assert_eq!(report.halts_carried, 1);
+    assert_eq!(contents_of(&report.backup).0, 5);
+
+    let db = Db::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        db.pod_owner_prefix().unwrap().intent_name(1),
+        "poot-orch-5cafef00-i1"
+    );
+    assert_eq!(db.spend_halt().unwrap().unwrap().reason, "v5 drain");
+    assert_eq!(
+        db.insert_intent(
+            &NewIntent {
+                plan_id: "run-v6",
+                class: "c",
+                gpu: "g",
+                cloud: "SECURE",
+                rate: 0.22,
+                expires_at: NOW + 3600,
+            },
+            NOW,
+        )
+        .unwrap(),
+        3
+    );
 }

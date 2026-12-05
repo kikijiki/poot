@@ -93,7 +93,7 @@ pub(crate) fn prompt(handle: &ModelHandle, tokens: usize) -> Vec<u32> {
 /// The first `tokens` token ids of a count written out, `1, 2, 3, ...`: what follows depends on where in the
 /// count it stands, so a cache whose rows sit at the wrong positions changes the tokens.
 pub(crate) fn counting_prompt(handle: &ModelHandle, tokens: usize) -> Vec<u32> {
-    let text: String = (1..60).map(|i| format!("{i}, ")).collect();
+    let text: String = (1..80).map(|i| format!("{i}, ")).collect();
     let ids = handle.text().encode(&text).expect("the prompt encodes");
     assert!(ids.len() >= tokens, "the count is {} tokens", ids.len());
     ids[..tokens].to_vec()

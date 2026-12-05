@@ -1106,6 +1106,9 @@ fn front_end<'t>(
         pipeline.run("fold_iota", transform::fold_iota)?;
         pipeline.run("cse", transform::cse)?;
         pipeline.require("narrow_to_device_precision", |g| lowering.narrow(g, caps))?;
+        // The chains the device computes with a native op become composites on the graph it runs, so they are
+        // the FP16 chains, and before any rewrite could take one apart.
+        pipeline.require("form_native_ops", |g| lowering.form_native_ops(g))?;
     }
     let (canonical, numerical_declines) = transform::canonicalize_with_declines(pipeline.graph())?;
     pipeline.after_apply("canonicalize", canonical)?;

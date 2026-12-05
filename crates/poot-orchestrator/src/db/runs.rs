@@ -82,10 +82,15 @@ pub(crate) struct PodClaim<'a> {
     pub warm: Option<&'a WarmExec>,
 }
 
+/// What [`ClaimAdmission`] runs once [`Db::claim_pod`] has committed the claim.
+pub(crate) type OnClaimCommitted<'a> = Box<dyn FnOnce() + 'a>;
+
 /// The spend half of a claim: what whoever pays for it decides inside [`Db::claim_pod`]'s transaction, and records
 /// there when it admits the claim.
-pub(crate) type ClaimAdmission<'a> =
-    Box<dyn FnOnce(&PodClaim<'_>) -> Result<std::result::Result<(), ClaimRefused>> + 'a>;
+pub(crate) type ClaimAdmission<'a> = Box<
+    dyn FnOnce(&PodClaim<'_>) -> Result<std::result::Result<OnClaimCommitted<'a>, ClaimRefused>>
+        + 'a,
+>;
 
 /// Why [`Db::claim_pod`] refused a claim. Nothing was changed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -842,9 +847,10 @@ impl Db {
     ///
     /// Refused, changing nothing, when a warm window on the pod has ended, also while the pod was being looked at
     /// (the pod is then the deleter's); when another unfinished run whose owner is not provably dead records it;
-    /// or when the pod, the claiming run or `claim.warm` is no longer as the caller saw it; and when `admit`, run
-    /// inside the transaction once the claim is otherwise good, refuses it. The time is read under the write lock
-    /// that [`Self::expired_warm_execs`] reads under too, so a pod it returned is never claimed afterwards.
+    /// when `reap` has taken the pod or its record is `terminated`; or when the pod, the claiming run or `claim.warm`
+    /// is no longer as the caller saw it; and when `admit`, run inside the transaction once the claim is otherwise
+    /// good, refuses it. The time is read under the write lock that [`Self::expired_warm_execs`] reads under too, so a
+    /// pod it returned is never claimed afterwards.
     pub(crate) fn claim_pod(
         &self,
         claim: &PodClaim<'_>,
@@ -881,17 +887,18 @@ impl Db {
                 return Ok(Err(ClaimRefused::Held(other.id.clone())));
             }
         }
-        let terminated: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pods WHERE id=?1 AND status='terminated')",
+        let ended: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pods WHERE id=?1 AND status IN ('terminated', 'reaping'))",
             params![claim.pod_id],
             |row| row.get(0),
         )?;
-        if !probed_row_stands || terminated {
+        if !probed_row_stands || ended {
             return Ok(Err(ClaimRefused::Changed));
         }
-        if let Err(refused) = admit(claim)? {
-            return Ok(Err(refused));
-        }
+        let on_commit = match admit(claim)? {
+            Ok(on_commit) => on_commit,
+            Err(refused) => return Ok(Err(refused)),
+        };
         tx.execute(
             "UPDATE runs SET status='done', updated_at=?3 WHERE pod_id=?1 AND id<>?2 AND status='warm'",
             params![claim.pod_id, claim.run_id, now],
@@ -951,6 +958,7 @@ impl Db {
             params![claim.pod_id, claim.run_id, now],
         )?;
         tx.commit()?;
+        on_commit();
         Ok(Ok(aborted))
     }
 
@@ -1097,6 +1105,33 @@ impl Db {
         }
         snapshot.commit()?;
         Ok(protection)
+    }
+
+    /// Take a listed orphan pod (`pod_id`, already past [`reap_targets`](crate::workflow::reap_targets) so no open
+    /// create intent names it) before `reap` deletes it: in one `IMMEDIATE` transaction, check again that no
+    /// unfinished run records `pod_id` and its pod record is not `idle`, and mark the pod record `reaping`
+    /// ([`Self::fence_pod_reaping`]) so no concurrent [`Self::claim_pod`] can take it while the delete is at RunPod.
+    /// False, changing nothing, when another process claimed or released the pod since the protection list was read.
+    pub(crate) fn take_orphan_pod(&self, pod_id: &str) -> Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let protected: bool = tx.query_row(
+            concat!(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE pod_id=?1 AND ",
+                unfinished!(),
+                ") OR EXISTS (SELECT 1 FROM pods WHERE id=?1 AND status='idle')"
+            ),
+            params![pod_id],
+            |row| row.get(0),
+        )?;
+        if protected {
+            return Ok(false);
+        }
+        self.fence_pod_reaping(pod_id)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// The pod_id recorded for a run, if any (card 230). The SIGINT/SIGTERM handler calls this on a fresh

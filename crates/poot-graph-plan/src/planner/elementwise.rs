@@ -102,7 +102,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
     let fold = match lowering {
         Lowering::Gpu { caps, .. } => elementwise_fold(g, eqn, out_shape, out_numel, caps),
         // A sequential loop has no grid to fold onto.
-        Lowering::Aie(_) => kg::Fold::flat(out_numel),
+        Lowering::Aie { .. } => kg::Fold::flat(out_numel),
     };
     let generate = |request: KernelRequest| Planned::lowered(site, request, lowering);
     let planned = match &eqn.op {
@@ -479,7 +479,7 @@ pub(super) fn plan(ctx: &PlanCtx<'_>, lowering: Lowering<'_>) -> Result<Planned,
                 // the generator without workgroup memory.
                 width: match lowering {
                     Lowering::Gpu { .. } => row_parallel_width(n_cols),
-                    Lowering::Aie(_) => 1,
+                    Lowering::Aie { .. } => 1,
                 },
             }))?
         }

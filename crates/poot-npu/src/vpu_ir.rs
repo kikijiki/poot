@@ -62,8 +62,18 @@ pub enum VpuOp {
     Subtract,
     /// Elementwise `Multiply` with numpy broadcasting.
     Multiply,
-    /// Elementwise `Divide` with numpy broadcasting.
+    /// Elementwise `Divide` with numpy broadcasting. Used for a finite-reciprocal literal divisor, a computed
+    /// divisor proven in `[2^-13, 16384]`, or a square-root divisor whose radicand is proven in `[2^-13, 65504]`.
     Divide,
+    /// Elementwise `Divide` with branch-free operand rescaling (POOT-1716): used when a computed divisor is proven
+    /// in `[2^-13, 65504]` (`negative: false`) or `[-65504, -2^-13]` (`negative: true`), where bare `Divide` would
+    /// either flush `1 / d` below `2^-14` to zero (past `16384`) or have a negative divisor clamped to `1e-4` by
+    /// the vendor compiler. Both operands are scaled by `+-0.125` where `|d| > 8192` and `+-1.0` otherwise, so the
+    /// hardware `Divide` always sees a positive divisor in `[2^-13, 8188]`.
+    ScaledDivide {
+        /// Whether the proven divisor interval is negative (`[-65504, -2^-13]`) rather than positive.
+        negative: bool,
+    },
     /// Elementwise `Maximum` with numpy broadcasting.
     Maximum,
     /// Elementwise `a >= b` as `1` or `0` in the operands' element type: `GreaterEqual`, then a `Convert` of
@@ -75,6 +85,16 @@ pub enum VpuOp {
     Negative,
     /// Elementwise `Sqrt`.
     Sqrt,
+    /// RMS normalization over the last axis, with a scale of one: `x / sqrt(mean(x^2) + epsilon)`, `epsilon` an
+    /// F32 given as its bits. Lowered through the vendor compiler's own `RMS` op (opset `ie_internal_opset`), which
+    /// computes `mean(x^2) + epsilon` in FP32 internally, with per-row `0.125` pre-scaling when `max(|x|) > 8192`
+    /// so `rms` stays at most `8188` and its FP16 reciprocal never flushes to zero (POOT-1716).
+    Rms {
+        /// The epsilon under the root, as F32 bits.
+        epsilon: u32,
+    },
+    /// `Swish` with a beta of one: `x / (1 + exp(-x))`.
+    Swish,
     /// `ReduceSum` over one axis.
     ReduceSum {
         /// The reduced axis.
